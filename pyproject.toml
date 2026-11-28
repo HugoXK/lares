@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -29,9 +29,9 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["ruff>=0.6", "coverage>=7"]
-postgres = ["psycopg[binary]>=3.1"]
-oidc = ["PyJWT[crypto]>=2.8"]
+dev = ["ruff>=0.17.6", "coverage>=7.17.5"]
+postgres = ["psycopg[binary]>=3.3.9"]
+oidc = ["PyJWT[crypto]>=2.15.1"]
 
 [project.scripts]
 lares = "lares.cli:main"
