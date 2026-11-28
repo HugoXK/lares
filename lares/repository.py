@@ -1643,6 +1643,17 @@ class SqliteRepository:
         }
 
     def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        value = self._normalize_job(job)
+        self._execute(
+            "INSERT OR REPLACE INTO jobs "
+            "(id, tenant_id, type, payload, status, attempts, max_attempts, "
+            "available_at, locked_at, error, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            self._job_params(value),
+        )
+        return value
+
+    def _normalize_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
         now = time.time()
         value = dict(job)
         value.setdefault("id", "job_" + uuid.uuid4().hex[:16])
@@ -1655,27 +1666,23 @@ class SqliteRepository:
         value.setdefault("locked_at", None)
         value.setdefault("error", None)
         value["updated_at"] = now
-        self._execute(
-            "INSERT OR REPLACE INTO jobs "
-            "(id, tenant_id, type, payload, status, attempts, max_attempts, "
-            "available_at, locked_at, error, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                value["id"],
-                value["tenant_id"],
-                value["type"],
-                json.dumps(value.get("payload", {}), ensure_ascii=False),
-                value["status"],
-                int(value["attempts"]),
-                int(value["max_attempts"]),
-                float(value["available_at"]),
-                value["locked_at"],
-                value["error"],
-                float(value["created_at"]),
-                float(value["updated_at"]),
-            ),
-        )
         return value
+
+    def _job_params(self, value: Dict[str, Any]) -> tuple:
+        return (
+            value["id"],
+            value["tenant_id"],
+            value["type"],
+            json.dumps(value.get("payload", {}), ensure_ascii=False),
+            value["status"],
+            int(value["attempts"]),
+            int(value["max_attempts"]),
+            float(value["available_at"]),
+            value["locked_at"],
+            value["error"],
+            float(value["created_at"]),
+            float(value["updated_at"]),
+        )
 
     def claim_job(
         self, now: float, lease: float = 300

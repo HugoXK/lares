@@ -837,6 +837,30 @@ class PostgresRepository(SqliteRepository):
             ),
         )
 
+    # -------------------------------------------------------------------- jobs
+    def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        value = self._normalize_job(job)
+        self._upsert(
+            "jobs",
+            (
+                "id",
+                "tenant_id",
+                "type",
+                "payload",
+                "status",
+                "attempts",
+                "max_attempts",
+                "available_at",
+                "locked_at",
+                "error",
+                "created_at",
+                "updated_at",
+            ),
+            "id",
+            self._job_params(value),
+        )
+        return value
+
     # --------------------------------------------------------------- webhooks
     def record_webhook_event(
         self,
