@@ -1,0 +1,2032 @@
+"""Application service.
+
+The service owns the use cases. Storage, the model, the clock, and the policy are
+injected, so the same code runs against the in-memory repository in tests, the
+SQLite repository locally, and a future Postgres adapter in production.
+
+The chat path (screen, retrieve, generate, stream) and the agent path (memory
+extraction, reconciliation, relationship updates) are split: with
+``async_extraction`` enabled, writes happen on a background worker so the reply
+latency never depends on them.
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__
+from .auth import (
+    ROLES,
+    authenticate,
+    current_principal,
+    current_tenant,
+    require_role,
+    reset_principal,
+    set_principal,
+    sign_session,
+)
+from .embeddings import EmbeddingProvider, build_provider
+from .errors import ApiError, Forbidden, LaresError
+from .extract import extract_memories
+from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
+from .maintenance import (
+    enqueue_maintenance as enqueue_maintenance_job,
+)
+from .maintenance import (
+    run_maintenance as run_maintenance_pass,
+)
+from .memory import (
+    DEFAULT_HALF_LIFE,
+    fork,
+    new_memory,
+    plan_writes,
+    retrieve,
+    rollback,
+    tombstone,
+)
+from .observability import Metrics
+from .pagination import paginate
+from .payments import handle_stripe_event, verify_stripe_signature
+from .persona import PersonaSpec, score_reply
+from .proactive import Candidate
+from .proactive import select as select_proactive
+from .proactive import utility as candidate_utility
+from .repository import InMemoryRepository, Repository
+from .runtime import LarState, interact
+from .safety import Policy, screen
+from .validation import (
+    MAX_DESCRIPTION,
+    MAX_NAME,
+    MAX_PROMPT,
+    MAX_REASON,
+    MAX_TEXT,
+    MAX_USER_ID,
+    ensure_allowed,
+    optional_str,
+    require_int,
+    require_number,
+    require_str,
+    validate_canon,
+    validate_card,
+)
+
+SUPPORT_REPLY = (
+    "I'm really sorry you're feeling this way. I'm not able to help with this "
+    "the way a person can. Please reach out to a local crisis line or someone "
+    "you trust right now. If you are in immediate danger, contact emergency "
+    "services."
+)
+
+POLICY_FALLBACK_REPLY = (
+    "I'd rather not go there. Let's talk about something else — "
+    "how has your day been?"
+)
+
+STREAM_ERROR_REPLY = "I lost my thread for a moment. Say that again?"
+
+# Embedding calls are an enhancement: after repeated provider failures the
+# service opens a short circuit and falls back to keyword retrieval instead of
+# paying the timeout on every turn.
+EMBEDDING_FAILURE_THRESHOLD = 3
+EMBEDDING_COOLDOWN = 60.0
+
+PLANS: Dict[str, float] = {"free": 0.0, "plus": 9.99, "pro": 19.99}
+
+
+@dataclass
+class ExtractionRecord:
+    """A queued extraction job: everything the agent path needs to write."""
+
+    conversation_id: str
+    character_id: str
+    user_id: str
+    branch_id: str
+    turn: int
+    text: str
+    source_id: str
+
+
+@dataclass
+class StreamHandle:
+    """A streaming reply: meta first, then chunk/done/error frames."""
+
+    meta: Dict[str, Any]
+    events: Iterator[Dict[str, Any]]
+    payload: Dict[str, Any] = field(default_factory=dict)
+
+
+class App:
+    """Repository-backed Lares service."""
+
+    def __init__(
+        self,
+        *,
+        token: Optional[str] = None,
+        auth_secret: Optional[str] = None,
+        stripe_webhook_secret: Optional[str] = None,
+        webhook_tolerance: int = 300,
+        oidc_verifier: Optional[Any] = None,
+        policy: Optional[Policy] = None,
+        repository: Optional[Repository] = None,
+        gateway: Optional[ModelGateway] = None,
+        clock: Optional[Any] = None,
+        async_extraction: bool = False,
+        history_max_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        consolidation_min_age_days: float = 14.0,
+        retention_days: float = 90.0,
+        embedding_provider: Optional[EmbeddingProvider] = None,
+        metrics: Optional[Metrics] = None,
+    ) -> None:
+        self.token = token
+        self.auth_secret = auth_secret
+        self.stripe_webhook_secret = stripe_webhook_secret
+        self.webhook_tolerance = max(0, int(webhook_tolerance))
+        self.oidc_verifier = oidc_verifier
+        self.policy = policy or Policy()
+        self.repo: Repository = repository or InMemoryRepository()
+        self.gateway: ModelGateway = gateway or DeterministicGateway()
+        self._clock = clock or time.time
+        self.async_extraction = bool(async_extraction)
+        self.history_max_chars = max(0, int(history_max_chars))
+        self.consolidation_min_age_days = max(0.0, float(consolidation_min_age_days))
+        self.retention_days = max(0.0, float(retention_days))
+        self.embedding_provider: EmbeddingProvider = (
+            embedding_provider or build_provider()
+        )
+        self.metrics: Metrics = metrics or Metrics()
+        self._embed_lock = threading.Lock()
+        self._embed_failures = 0
+        self._embed_open_until = 0.0
+        attach = getattr(self.gateway, "attach_metrics", None)
+        if attach is not None:
+            attach(self.metrics)
+
+        self._extraction_queue: "queue.Queue[ExtractionRecord]" = queue.Queue()
+        self._extraction_cond = threading.Condition()
+        self._extraction_pending = 0
+        self._extraction_thread: Optional[threading.Thread] = None
+        self._extraction_stop = False
+
+    def now(self) -> float:
+        return float(self._clock())
+
+    def _engine_name(self) -> str:
+        name = getattr(self.gateway, "name", None)
+        if name:
+            return str(name)
+        return type(self.gateway).__name__
+
+    @staticmethod
+    def _query_int(query: Dict[str, List[str]], key: str, default: int) -> int:
+        raw = query.get(key, [str(default)])[0]
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise ApiError(400, "bad_request", f"{key} must be an integer")
+
+    # ------------------------------------------------------------ chat helpers
+    def _history(
+        self,
+        conversation_id: str,
+        *,
+        before_index: Optional[int] = None,
+    ) -> List[Dict[str, str]]:
+        messages = self.repo.list_messages(conversation_id)
+        if before_index is not None:
+            messages = messages[:before_index]
+        return [
+            {"role": message["role"], "text": message["text"]}
+            for message in messages
+            if message["role"] in ("user", "assistant")
+        ]
+
+    # ------------------------------------------------------------- embeddings
+    def _embed_texts(self, texts: List[str]) -> List[List[float]]:
+        """Embed via the provider; never let provider failure break a path."""
+
+        now = self.now()
+        with self._embed_lock:
+            if now < self._embed_open_until:
+                return []
+        try:
+            vectors = self.embedding_provider.embed(texts)
+        except Exception:
+            self._record_embed_failure(now)
+            return []
+        if len(vectors) != len(texts):
+            self._record_embed_failure(now)
+            return []
+        with self._embed_lock:
+            self._embed_failures = 0
+            self._embed_open_until = 0.0
+        return [list(vector) for vector in vectors]
+
+    def _record_embed_failure(self, now: float) -> None:
+        self.metrics.inc("lares_embedding_failures_total")
+        with self._embed_lock:
+            self._embed_failures += 1
+            if self._embed_failures >= EMBEDDING_FAILURE_THRESHOLD:
+                self._embed_failures = 0
+                self._embed_open_until = now + EMBEDDING_COOLDOWN
+
+    def _embed_query(self, text: str) -> Optional[List[float]]:
+        vectors = self._embed_texts([text])
+        return vectors[0] if vectors else None
+
+    def _embed_and_store(self, memories: List[Any]) -> None:
+        if not memories:
+            return
+        try:
+            vectors = self._embed_texts([memory.text for memory in memories])
+            for memory, vector in zip(memories, vectors):
+                self.repo.save_embedding(
+                    memory.id, self.embedding_provider.name, vector
+                )
+        except Exception:
+            # Vectors are an enhancement; the relic itself is already durable.
+            return
+
+    def _copy_embeddings(self, clones: List[Any]) -> None:
+        """Replicate fork source vectors onto the cloned relic ids."""
+
+        if not clones:
+            return
+        try:
+            parents = [clone.parent_id for clone in clones if clone.parent_id]
+            source_vectors = self.repo.get_embeddings(parents) if parents else {}
+            for clone in clones:
+                vector = source_vectors.get(clone.parent_id or "")
+                if vector:
+                    self.repo.save_embedding(
+                        clone.id, self.embedding_provider.name, vector
+                    )
+        except Exception:
+            return
+
+    def _retrieve_memories(
+        self,
+        character_id: str,
+        branch: str,
+        text: str,
+        now: float,
+        *,
+        k: int = 4,
+        max_chars: int = 800,
+    ) -> List[Any]:
+        """Retrieve with the hybrid keyword + vector score."""
+
+        pool = self.repo.list_memories(character_id, branch)
+        query_embedding = self._embed_query(text)
+        embeddings: Dict[str, List[float]] = {}
+        if query_embedding:
+            embeddings = self.repo.get_embeddings([memory.id for memory in pool])
+        used = retrieve(
+            pool,
+            text,
+            now,
+            k=k,
+            max_chars=max_chars,
+            branch=branch,
+            query_embedding=query_embedding,
+            embeddings=embeddings,
+        )
+        for memory in used:
+            self.repo.save_memory(memory)
+        return used
+
+    def _screen_reply(self, reply: str) -> Tuple[str, Dict[str, Any]]:
+        """Enforce the output-side policy. Returns (delivered_text, verdict)."""
+
+        verdict = screen(reply, self.policy)
+        if verdict["action"] == "block":
+            return POLICY_FALLBACK_REPLY, verdict
+        if verdict["action"] == "support":
+            return SUPPORT_REPLY, verdict
+        return reply, verdict
+
+    # --------------------------------------------------------------- extraction
+    def _apply_extraction(self, record: ExtractionRecord) -> Dict[str, Any]:
+        """Run the agent-path write pipeline for one settled turn."""
+
+        candidates = extract_memories(record.text)
+        existing = self.repo.list_memories(
+            record.character_id, record.branch_id
+        )
+        plan = plan_writes(
+            existing,
+            candidates,
+            branch_id=record.branch_id,
+            source_turn=record.turn,
+            source_id=record.source_id,
+            created_at=self.now(),
+            meta={
+                "character_id": record.character_id,
+                "user_id": record.user_id,
+            },
+        )
+
+        for memory in plan.refreshed + plan.superseded + plan.writes:
+            self.repo.save_memory(memory)
+        self._embed_and_store(plan.writes)
+
+        if plan.writes:
+            self._append_event(
+                "memory.written",
+                {"ids": [memory.id for memory in plan.writes], "turn": record.turn},
+                session_id=record.conversation_id,
+            )
+        if plan.superseded:
+            self._append_event(
+                "memory.superseded",
+                {
+                    "ids": [memory.id for memory in plan.superseded],
+                    "reason": "contradiction",
+                },
+                session_id=record.conversation_id,
+            )
+
+        summary = {
+            "written": len(plan.writes),
+            "skipped": len(plan.skipped),
+            "superseded": len(plan.superseded),
+        }
+        if plan.writes or plan.skipped or plan.superseded:
+            self._append_event(
+                "extraction.applied",
+                dict(summary, turn=record.turn),
+                session_id=record.conversation_id,
+            )
+        return summary
+
+    def apply_extraction_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        record = ExtractionRecord(
+            conversation_id=str(payload["conversation_id"]),
+            character_id=str(payload["character_id"]),
+            user_id=str(payload.get("user_id") or "keeper"),
+            branch_id=str(payload.get("branch_id") or "main"),
+            turn=int(payload.get("turn", 0)),
+            text=str(payload.get("text") or ""),
+            source_id=str(payload.get("source_id") or ""),
+        )
+        return self._apply_extraction(record)
+
+    def _queue_extraction(self, record: ExtractionRecord) -> None:
+        with self._extraction_cond:
+            self._extraction_pending += 1
+        self._extraction_queue.put(record)
+        if self._extraction_thread is None or not self._extraction_thread.is_alive():
+            self._extraction_thread = threading.Thread(
+                target=self._extraction_loop, daemon=True, name="lares-extraction"
+            )
+            self._extraction_stop = False
+            self._extraction_thread.start()
+
+    def _extraction_loop(self) -> None:
+        while not self._extraction_stop:
+            try:
+                record = self._extraction_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                self._apply_extraction(record)
+            except Exception:
+                pass
+            finally:
+                self._extraction_queue.task_done()
+                with self._extraction_cond:
+                    self._extraction_pending -= 1
+                    self._extraction_cond.notify_all()
+
+    def drain_extraction(self, timeout: float = 5.0) -> bool:
+        """Wait for queued extractions to finish. Returns True when drained."""
+
+        with self._extraction_cond:
+            self._extraction_cond.wait_for(
+                lambda: self._extraction_pending == 0, timeout
+            )
+            return self._extraction_pending == 0
+
+    def stop_extraction_worker(self, timeout: float = 5.0) -> None:
+        self._extraction_stop = True
+        thread = self._extraction_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        self._extraction_thread = None
+
+    # -------------------------------------------------------------- characters
+    def create_character(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        payload = payload or {}
+        card = payload.get("card")
+        if card is not None:
+            card = validate_card(card)
+        else:
+            card = {
+                "name": require_str(payload, "name", max_length=MAX_NAME),
+                "description": optional_str(
+                    payload, "description", max_length=MAX_DESCRIPTION
+                )
+                or "",
+                "personality": optional_str(
+                    payload, "personality", max_length=MAX_PROMPT
+                )
+                or "",
+                "system_prompt": optional_str(
+                    payload, "system_prompt", max_length=MAX_PROMPT
+                )
+                or "",
+                "first_mes": optional_str(payload, "greeting", max_length=MAX_TEXT)
+                or "",
+                "canon": validate_canon(payload.get("canon")),
+            }
+
+        spec = PersonaSpec.from_card(card)
+        character = {
+            "id": "lar_" + uuid.uuid4().hex[:12],
+            "name": spec.name,
+            "card": card,
+            "created_at": self.now(),
+            "tenant_id": current_tenant(),
+        }
+        self.repo.save_character(character)
+        self.repo.save_state(LarState(lar_id=character["id"]))
+        return self._character_summary(character)
+
+    def list_characters(self) -> List[Dict[str, Any]]:
+        return [
+            self._character_summary(item)
+            for item in self.repo.list_characters(tenant_id=current_tenant())
+        ]
+
+    def get_character(self, character_id: str) -> Dict[str, Any]:
+        return self._character_summary(self._require_character(character_id))
+
+    def _require_character(self, character_id: str) -> Dict[str, Any]:
+        character = self.repo.get_character(
+            character_id, tenant_id=current_tenant()
+        )
+        if character is None:
+            raise ApiError(404, "not_found", "character not found")
+        return character
+
+    def _character_summary(self, character: Dict[str, Any]) -> Dict[str, Any]:
+        spec = PersonaSpec.from_card(character["card"])
+        return {
+            "id": character["id"],
+            "name": spec.name,
+            "greeting": spec.greeting,
+            "canon_count": len(spec.canon),
+            "spec_issues": spec.validate(),
+            "created_at": character["created_at"],
+        }
+
+    # ------------------------------------------------------------ conversations
+    def create_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        character = self._require_character(str(payload.get("character_id") or ""))
+        conversation = {
+            "id": "conv_" + uuid.uuid4().hex[:12],
+            "character_id": character["id"],
+            "user_id": str(payload.get("user_id") or "keeper"),
+            "branch_id": "main",
+            "parent_id": None,
+            "turn": 0,
+            "created_at": self.now(),
+            "tenant_id": current_tenant(),
+        }
+        self.repo.save_conversation(conversation)
+        return self._conversation_summary(conversation)
+
+    def list_conversations(self, character_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        return [
+            self._conversation_summary(item)
+            for item in self.repo.list_conversations(
+                character_id, tenant_id=current_tenant()
+            )
+        ]
+
+    def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
+        return self._conversation_summary(self._require_conversation(conversation_id))
+
+    def _require_conversation(self, conversation_id: str) -> Dict[str, Any]:
+        conversation = self.repo.get_conversation(
+            conversation_id, tenant_id=current_tenant()
+        )
+        if conversation is None:
+            raise ApiError(404, "not_found", "conversation not found")
+        return conversation
+
+    def _conversation_summary(self, conversation: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": conversation["id"],
+            "character_id": conversation["character_id"],
+            "user_id": conversation["user_id"],
+            "branch_id": conversation["branch_id"],
+            "parent_id": conversation.get("parent_id"),
+            "turn": int(conversation["turn"]),
+            "message_count": len(self.repo.list_messages(conversation["id"])),
+            "created_at": conversation["created_at"],
+        }
+
+    def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
+        self._require_conversation(conversation_id)
+        return self.repo.list_messages(conversation_id)
+
+    def branch_conversation(
+        self, conversation_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        parent = self._require_conversation(conversation_id)
+        child = {
+            "id": "conv_" + uuid.uuid4().hex[:12],
+            "character_id": parent["character_id"],
+            "user_id": parent["user_id"],
+            "branch_id": "branch_" + uuid.uuid4().hex[:12],
+            "parent_id": conversation_id,
+            "turn": int(parent["turn"]),
+            "created_at": self.now(),
+            "tenant_id": parent.get("tenant_id", current_tenant()),
+        }
+        self.repo.save_conversation(child)
+
+        copied = []
+        for message in self.repo.list_messages(conversation_id):
+            copied.append(
+                {
+                    "id": "msg_" + uuid.uuid4().hex[:12],
+                    "conversation_id": child["id"],
+                    "role": message["role"],
+                    "text": message["text"],
+                    "turn": int(message["turn"]),
+                    "sequence": int(message.get("sequence", 0)),
+                    "engine": message.get("engine"),
+                    "created_at": message["created_at"],
+                    "meta": dict(message.get("meta") or {}, copied_from=message["id"]),
+                }
+            )
+        self.repo.replace_messages(child["id"], copied)
+
+        source = self.repo.list_memories(parent["character_id"], parent["branch_id"])
+        clones = fork(source, parent["branch_id"], child["branch_id"])
+        for clone in clones:
+            self.repo.save_memory(clone)
+        self._copy_embeddings(clones)
+
+        self._append_event(
+            "conversation.branched",
+            {"parent_id": conversation_id, "child_id": child["id"]},
+            session_id=child["id"],
+        )
+        return self._conversation_summary(child)
+
+    def rollback_conversation(
+        self, conversation_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        conversation = self._require_conversation(conversation_id)
+        to_turn = require_int(
+            payload,
+            "to_turn",
+            minimum=0,
+            maximum=int(conversation["turn"]),
+            default=0,
+        )
+
+        source = self.repo.list_memories(
+            conversation["character_id"], conversation["branch_id"]
+        )
+        changed = rollback(source, conversation["branch_id"], to_turn)
+        for memory in changed:
+            self.repo.save_memory(memory)
+
+        messages = [
+            message
+            for message in self.repo.list_messages(conversation_id)
+            if int(message.get("turn", 0)) <= to_turn
+        ]
+        self.repo.replace_messages(conversation_id, messages)
+        conversation["turn"] = to_turn
+        self.repo.save_conversation(conversation)
+
+        self._append_event(
+            "conversation.rolled_back",
+            {"to_turn": to_turn, "tombstoned": len(changed)},
+            session_id=conversation_id,
+        )
+        return {
+            "rolled_back": [memory.to_dict() for memory in changed],
+            "conversation": self._conversation_summary(conversation),
+        }
+
+    # ------------------------------------------------------------------ messages
+    def _chat_prelude(
+        self,
+        conversation_id: str,
+        payload: Dict[str, Any],
+        now: float,
+    ) -> Dict[str, Any]:
+        """Shared chat-path prelude: validate, screen, persist the user turn."""
+
+        conversation = self._require_conversation(conversation_id)
+        character = self._require_character(conversation["character_id"])
+        spec = PersonaSpec.from_card(character["card"])
+
+        text = require_str(payload, "text", max_length=MAX_TEXT)
+
+        verdict = screen(text, self.policy)
+        if verdict["action"] == "block":
+            self.repo.append_moderation(
+                {
+                    "content_type": "message",
+                    "content_id": None,
+                    "action": "block",
+                    "labels": verdict["labels"],
+                    "reporter_id": conversation["user_id"],
+                    "reason": "policy",
+                }
+            )
+            raise ApiError(
+                403,
+                "policy_blocked",
+                "message blocked by policy",
+                {"labels": verdict["labels"]},
+            )
+
+        history = self._history(conversation_id)
+
+        conversation["turn"] = int(conversation["turn"]) + 1
+        self.repo.save_conversation(conversation)
+        turn = int(conversation["turn"])
+        branch = conversation["branch_id"]
+        user_id = conversation["user_id"]
+
+        user_message = self._append_message(conversation_id, "user", text, turn)
+        self._append_event(
+            "message.user", {"turn": turn, "text": text}, session_id=conversation_id
+        )
+
+        return {
+            "conversation": conversation,
+            "character": character,
+            "spec": spec,
+            "text": text,
+            "verdict": verdict,
+            "history": history,
+            "turn": turn,
+            "branch": branch,
+            "user_id": user_id,
+            "user_message": user_message,
+        }
+
+    def _extract_and_write(
+        self, context: Dict[str, Any], turn: int
+    ) -> Dict[str, Any]:
+        """Run or queue the agent-path extraction for a settled turn."""
+
+        record = ExtractionRecord(
+            conversation_id=context["conversation"]["id"],
+            character_id=context["character"]["id"],
+            user_id=context["user_id"],
+            branch_id=context["branch"],
+            turn=turn,
+            text=context["text"],
+            source_id=context["user_message"]["id"],
+        )
+        if self.async_extraction:
+            self._queue_extraction(record)
+            return {"status": "queued"}
+
+        summary = self._apply_extraction(record)
+        summary["status"] = "applied"
+        return summary
+
+    def _finalize_reply(
+        self,
+        context: Dict[str, Any],
+        reply: str,
+        turn: int,
+        *,
+        engine: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Persist the assistant turn and run the agent path."""
+
+        resolved_engine = engine or self._engine_name()
+        delivered, screen_verdict = self._screen_reply(reply)
+        critic = score_reply(context["spec"], delivered)
+
+        meta: Dict[str, Any] = {}
+        if screen_verdict["action"] != "allow":
+            meta["screened"] = True
+            meta["screen_action"] = screen_verdict.get("action")
+
+        assistant = self._append_message(
+            context["conversation"]["id"],
+            "assistant",
+            delivered,
+            turn,
+            engine=resolved_engine,
+            meta=meta,
+        )
+        if screen_verdict["action"] != "allow":
+            self.repo.append_moderation(
+                {
+                    "content_type": "message",
+                    "content_id": assistant["id"],
+                    "action": "screened",
+                    "labels": list(screen_verdict.get("labels") or []),
+                    "reporter_id": "system:safety",
+                    "reason": "output policy: "
+                    + str(screen_verdict.get("action")),
+                    "created_at": self.now(),
+                }
+            )
+
+        self._append_event(
+            "message.assistant",
+            {"turn": turn, "engine": resolved_engine},
+            session_id=context["conversation"]["id"],
+        )
+
+        extraction = self._extract_and_write(context, turn)
+
+        relationship = self._touch_relationship(
+            context["character"]["id"], context["user_id"], self.now()
+        )
+        state = self.repo.get_state(context["character"]["id"]) or LarState(
+            lar_id=context["character"]["id"]
+        )
+        interact(state, self.now(), sentiment=0.1)
+        self.repo.save_state(state)
+
+        return {
+            "reply": delivered,
+            "engine": resolved_engine,
+            "critic": critic,
+            "extraction": extraction,
+            "memories_used": [],
+            "memory_written": [],
+            "relationship": relationship,
+            "turn": turn,
+        }
+
+    def post_message(
+        self,
+        conversation_id: str,
+        payload: Dict[str, Any],
+        *,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        now = self.now() if now is None else now
+        context = self._chat_prelude(conversation_id, payload, now)
+
+        if context["verdict"]["action"] == "support":
+            assistant = self._append_message(
+                conversation_id,
+                "assistant",
+                SUPPORT_REPLY,
+                context["turn"],
+                engine="safety",
+            )
+            self.repo.append_moderation(
+                {
+                    "content_type": "message",
+                    "content_id": assistant["id"],
+                    "action": "support",
+                    "labels": context["verdict"]["labels"],
+                    "reporter_id": context["user_id"],
+                    "reason": "self_harm",
+                }
+            )
+            self._append_event(
+                "message.assistant",
+                {"turn": context["turn"], "engine": "safety"},
+                session_id=conversation_id,
+            )
+            return {
+                "reply": SUPPORT_REPLY,
+                "engine": "safety",
+                "memories_used": [],
+                "critic": None,
+                "memory_written": [],
+                "relationship": self._relationship(
+                    context["character"]["id"], context["user_id"]
+                ),
+                "turn": context["turn"],
+            }
+
+        used = self._retrieve_memories(
+            context["character"]["id"],
+            context["branch"],
+            context["text"],
+            now,
+        )
+        reply = self.gateway.reply(
+            context["spec"],
+            used,
+            context["text"],
+            history=context["history"],
+        )
+
+        result = self._finalize_reply(context, reply, context["turn"])
+        result["memories_used"] = [memory.to_dict() for memory in used]
+        result["memory_written"] = [
+            memory
+            for memory in self.repo.list_memories(
+                context["character"]["id"], context["branch"]
+            )
+            if memory.source_turn == context["turn"]
+            and memory.source_id == context["user_message"]["id"]
+        ]
+        if result["extraction"].get("status") == "applied":
+            result["memory_written"] = [
+                memory.to_dict() for memory in result["memory_written"]
+            ]
+        else:
+            result["memory_written"] = []
+        return result
+
+    def open_stream(
+        self,
+        conversation_id: str,
+        payload: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
+        *,
+        now: Optional[float] = None,
+    ) -> StreamHandle:
+        """Authenticate and start a streaming reply."""
+
+        principal = authenticate(
+            headers or {},
+            static_token=self.token,
+            auth_secret=self.auth_secret,
+            oidc_verifier=self.oidc_verifier,
+        )
+        if principal is None:
+            principal = {
+                "sub": "local",
+                "mode": "local",
+                "tenant_id": "default",
+                "roles": ["admin"],
+            }
+        set_principal(principal)
+        try:
+            return self.stream_message(conversation_id, payload, now=now)
+        except Exception:
+            self.clear_principal()
+            raise
+
+    def clear_principal(self) -> None:
+        set_principal({})
+
+    def stream_message(
+        self,
+        conversation_id: str,
+        payload: Dict[str, Any],
+        *,
+        now: Optional[float] = None,
+    ) -> StreamHandle:
+        """Stream a memory-grounded reply token by token.
+
+        The generator yields ``{"event": "chunk", "text": ...}`` frames and a
+        final ``{"event": "done", "payload": ...}`` frame. Finalization runs in
+        ``finally`` so the turn is persisted even if the client disconnects
+        mid-stream.
+        """
+
+        now = self.now() if now is None else now
+        context = self._chat_prelude(conversation_id, payload, now)
+
+        if context["verdict"]["action"] == "support":
+            handle = StreamHandle(
+                meta={
+                    "turn": context["turn"],
+                    "engine": "safety",
+                    "critic": None,
+                },
+                events=self._support_stream(context),
+            )
+            return handle
+
+        used = self._retrieve_memories(
+            context["character"]["id"],
+            context["branch"],
+            context["text"],
+            now,
+        )
+
+        streamer = getattr(self.gateway, "stream_reply", None)
+        if streamer is None:
+            def streamer(spec, memories, user_text, history=()):
+                for chunk in str(
+                    self.gateway.reply(spec, memories, user_text, history=history)
+                ).split(" "):
+                    yield chunk + " "
+
+        engine = self._engine_name()
+        meta = {
+            "turn": context["turn"],
+            "engine": engine,
+            "critic": None,
+        }
+        handle = StreamHandle(meta=meta, events=self._stream_events(context, used, streamer, engine))
+        return handle
+
+    def _support_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+        turn = context["turn"]
+        assistant = self._append_message(
+            context["conversation"]["id"],
+            "assistant",
+            SUPPORT_REPLY,
+            turn,
+            engine="safety",
+        )
+        self.repo.append_moderation(
+            {
+                "content_type": "message",
+                "content_id": assistant["id"],
+                "action": "support",
+                "labels": context["verdict"]["labels"],
+                "reporter_id": context["user_id"],
+                "reason": "self_harm",
+            }
+        )
+        self._append_event(
+            "message.assistant",
+            {"turn": turn, "engine": "safety"},
+            session_id=context["conversation"]["id"],
+        )
+        for chunk in (SUPPORT_REPLY,):
+            yield {"event": "chunk", "text": chunk}
+        yield {
+            "event": "done",
+            "payload": {
+                "reply": SUPPORT_REPLY,
+                "engine": "safety",
+                "critic": None,
+                "memories_used": [],
+                "memory_written": [],
+                "relationship": self._relationship(
+                    context["character"]["id"], context["user_id"]
+                ),
+                "turn": turn,
+            },
+        }
+
+    def _stream_events(
+        self,
+        context: Dict[str, Any],
+        used: List[Any],
+        streamer: Callable[..., Iterator[str]],
+        engine: str,
+    ) -> Iterator[Dict[str, Any]]:
+        parts: List[str] = []
+        stream_error: Optional[LaresError] = None
+        started = time.monotonic()
+        first_delta = True
+        try:
+            for delta in streamer(
+                context["spec"],
+                used,
+                context["text"],
+                history=context["history"],
+            ):
+                if first_delta:
+                    first_delta = False
+                    self.metrics.observe(
+                        "lares_stream_ttft_seconds",
+                        time.monotonic() - started,
+                        labels={"engine": engine},
+                    )
+                parts.append(delta)
+                yield {"event": "chunk", "text": delta}
+        except LaresError as error:
+            stream_error = error
+            self.metrics.inc("lares_stream_errors_total", labels={"engine": engine})
+            yield {
+                "event": "error",
+                "payload": {"code": error.code, "message": error.message},
+            }
+        finally:
+            reply = "".join(parts)
+            if not reply.strip():
+                reply = STREAM_ERROR_REPLY
+            payload = self._finalize_reply(context, reply, context["turn"], engine=engine)
+            payload["memories_used"] = [memory.to_dict() for memory in used]
+            if payload["extraction"].get("status") == "applied":
+                payload["memory_written"] = [
+                    memory.to_dict()
+                    for memory in self.repo.list_memories(
+                        context["character"]["id"], context["branch"]
+                    )
+                    if memory.source_turn == context["turn"]
+                    and memory.source_id == context["user_message"]["id"]
+                ]
+            else:
+                payload["memory_written"] = []
+
+        if stream_error is None:
+            yield {"event": "done", "payload": payload}
+
+    def regenerate(
+        self, conversation_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        conversation = self._require_conversation(conversation_id)
+        character = self._require_character(conversation["character_id"])
+        spec = PersonaSpec.from_card(character["card"])
+
+        messages = self.repo.list_messages(conversation_id)
+        assistant_index = None
+        for index in range(len(messages) - 1, -1, -1):
+            if messages[index]["role"] == "assistant":
+                assistant_index = index
+                break
+        if assistant_index is None:
+            raise ApiError(400, "bad_request", "no assistant message to regenerate")
+
+        user_index = None
+        for index in range(assistant_index - 1, -1, -1):
+            if messages[index]["role"] == "user":
+                user_index = index
+                break
+        if user_index is None:
+            raise ApiError(400, "bad_request", "no user message before the assistant reply")
+
+        user_text = messages[user_index]["text"]
+        history = self._history(conversation_id, before_index=user_index)
+        used = self._retrieve_memories(
+            character["id"],
+            conversation["branch_id"],
+            user_text,
+            self.now(),
+        )
+        reply = self.gateway.reply(spec, used, user_text, history=history)
+        delivered, screen_verdict = self._screen_reply(reply)
+        critic = score_reply(spec, delivered)
+
+        messages[assistant_index]["text"] = delivered
+        messages[assistant_index]["engine"] = self._engine_name()
+        if screen_verdict["action"] != "allow":
+            messages[assistant_index]["meta"]["screened"] = True
+            messages[assistant_index]["meta"]["screen_action"] = screen_verdict.get(
+                "action"
+            )
+            self.repo.append_moderation(
+                {
+                    "content_type": "message",
+                    "content_id": messages[assistant_index]["id"],
+                    "action": "screened",
+                    "labels": list(screen_verdict.get("labels") or []),
+                    "reporter_id": conversation["user_id"],
+                    "reason": "output policy: "
+                    + str(screen_verdict.get("action")),
+                    "created_at": self.now(),
+                }
+            )
+        self.repo.replace_messages(conversation_id, messages)
+        self._append_event(
+            "message.regenerated",
+            {"turn": messages[assistant_index].get("turn")},
+            session_id=conversation_id,
+        )
+        return {
+            "reply": delivered,
+            "engine": self._engine_name(),
+            "critic": critic,
+            "memories_used": [memory.to_dict() for memory in used],
+            "turn": messages[assistant_index].get("turn"),
+            "message_id": messages[assistant_index]["id"],
+        }
+
+    def _append_message(
+        self,
+        conversation_id: str,
+        role: str,
+        text: str,
+        turn: int,
+        *,
+        engine: Optional[str] = None,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        message = {
+            "id": "msg_" + uuid.uuid4().hex[:12],
+            "conversation_id": conversation_id,
+            "role": role,
+            "text": text,
+            "turn": int(turn),
+            "sequence": int(turn) * 2 + (0 if role == "user" else 1),
+            "engine": engine,
+            "created_at": self.now(),
+            "meta": dict(meta or {}),
+        }
+        self.repo.append_message(message)
+        return message
+
+    # ---------------------------------------------------------------- memories
+    def list_memories(
+        self,
+        character_id: str,
+        *,
+        branch: Optional[str] = None,
+        include_all: bool = False,
+    ) -> List[Dict[str, Any]]:
+        self._require_character(character_id)
+        return [
+            memory.to_dict()
+            for memory in self.repo.list_memories(character_id, branch, include_all)
+        ]
+
+    def correct_memory(self, memory_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        old = self.repo.get_memory(memory_id)
+        if old is None:
+            raise ApiError(404, "not_found", "memory not found")
+        character_id = old.meta.get("character_id")
+        if current_principal() and character_id:
+            self._require_character(str(character_id))
+
+        text = require_str(payload, "text", max_length=MAX_TEXT)
+
+        corrected = new_memory(
+            old.kind,
+            text,
+            importance=max(old.importance, 0.7),
+            confidence=0.9,
+            created_at=self.now(),
+            branch_id=old.branch_id,
+            source_turn=old.source_turn,
+            source_id=old.source_id,
+            meta=dict(old.meta, corrected_from=old.id),
+        )
+        old.status = "superseded"
+        old.meta["superseded_by"] = corrected.id
+        self.repo.save_memory(old)
+        self.repo.save_memory(corrected)
+        self._embed_and_store([corrected])
+        self._append_event(
+            "memory.corrected",
+            {"old_id": old.id, "new_id": corrected.id},
+        )
+        return {"memory": corrected.to_dict(), "superseded": old.to_dict()}
+
+    def delete_memory(self, memory_id: str) -> Dict[str, Any]:
+        memory = self.repo.get_memory(memory_id)
+        if memory is None:
+            raise ApiError(404, "not_found", "memory not found")
+        character_id = memory.meta.get("character_id")
+        if current_principal() and character_id:
+            self._require_character(str(character_id))
+        tombstone(memory)
+        self.repo.save_memory(memory)
+        self._append_event("memory.tombstoned", {"id": memory.id})
+        return {"memory": memory.to_dict()}
+
+    def pin_memory(self, memory_id: str, *, pinned: bool) -> Dict[str, Any]:
+        """Pin (or unpin) a relic. Pinned relics never decay."""
+
+        memory = self.repo.get_memory(memory_id)
+        if memory is None:
+            raise ApiError(404, "not_found", "memory not found")
+        character_id = memory.meta.get("character_id")
+        if current_principal() and character_id:
+            self._require_character(str(character_id))
+
+        if pinned:
+            memory.meta["pinned"] = True
+        else:
+            memory.meta.pop("pinned", None)
+        self.repo.save_memory(memory)
+        self._append_event(
+            "memory.pinned" if pinned else "memory.unpinned", {"id": memory.id}
+        )
+        return {"memory": memory.to_dict()}
+
+    # ------------------------------------------------------------- maintenance
+    def run_maintenance(
+        self,
+        *,
+        half_life: float = DEFAULT_HALF_LIFE,
+        min_age_days: Optional[float] = None,
+        consolidate: bool = True,
+        now: Optional[float] = None,
+        retention_days: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Run one decay + consolidation pass over active relics."""
+
+        report = run_maintenance_pass(
+            self,
+            now=now if now is not None else self.now(),
+            half_life=half_life,
+            min_age_days=self.consolidation_min_age_days
+            if min_age_days is None
+            else min_age_days,
+            consolidate=consolidate,
+            retention_days=self.retention_days
+            if retention_days is None
+            else retention_days,
+        )
+        return report.to_dict()
+
+    def schedule_maintenance(
+        self,
+        *,
+        delay: float = 0.0,
+        recurring_interval: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Seed a maintenance job on the durable queue."""
+
+        job = enqueue_maintenance_job(
+            self,
+            delay=delay,
+            recurring_interval=recurring_interval,
+            tenant_id=current_tenant(),
+            now=self.now(),
+        )
+        return {"job": job, "status": "queued"}
+
+    # -------------------------------------------------------------------- DSAR
+    def _require_dsar_access(self, user_id: str) -> None:
+        """Data-subject access is limited to the owner or an admin."""
+
+        principal = current_principal()
+        if principal and "admin" in (principal.get("roles") or []):
+            return
+        if principal and principal.get("mode") == "static":
+            # The static service token is operator-equivalent.
+            return
+        if principal and principal.get("sub") == user_id:
+            return
+        if not (self.token or self.auth_secret):
+            # Local mode with authentication disabled.
+            return
+        raise Forbidden("dsar access is limited to the account owner or an admin")
+
+    def dsar_export(self, user_id: str) -> Dict[str, Any]:
+        """Export every piece of stored data about one user (GDPR art. 15)."""
+
+        self._require_dsar_access(user_id)
+        now = self.now()
+
+        memories = [
+            memory.to_dict()
+            for memory in self.repo.list_memories(include_all=True)
+            if memory.meta.get("user_id") == user_id
+        ]
+
+        conversations = []
+        for conversation in self.repo.list_conversations():
+            if conversation.get("user_id") != user_id:
+                continue
+            conversations.append(
+                {
+                    **conversation,
+                    "messages": self.repo.list_messages(conversation["id"]),
+                }
+            )
+
+        relationships = []
+        for character in self.repo.list_characters():
+            relationship = self.repo.get_relationship(character["id"], user_id)
+            if relationship is not None:
+                relationships.append(relationship)
+
+        transactions = self.repo.list_transactions(
+            user_id, tenant_id=None, limit=1000
+        )
+        moderation = [
+            log
+            for log in self.repo.list_moderation(1000, tenant_id=None)
+            if log.get("reporter_id") == user_id
+        ]
+
+        return {
+            "generated_at": now,
+            "user_id": user_id,
+            "version": __version__,
+            "memories": memories,
+            "conversations": conversations,
+            "relationships": relationships,
+            "transactions": transactions,
+            "moderation": moderation,
+        }
+
+    def dsar_erase(self, user_id: str) -> Dict[str, Any]:
+        """Hard-delete every piece of stored data about one user (GDPR art. 17).
+
+        Tombstones are the normal delete; this is erasure. The only surviving
+        record is an audit event with counts, no personal text.
+        """
+
+        self._require_dsar_access(user_id)
+        erased = self.repo.hard_delete_user_data(user_id)
+        self.repo.append_event(
+            {
+                "type": "dsar.erased",
+                "payload": {"user_id": user_id, "erased": erased},
+                "session_id": None,
+                "created_at": self.now(),
+            }
+        )
+        return {"erased": erased}
+
+    # ------------------------------------------------------------ relationships
+    def _relationship(self, character_id: str, user_id: str) -> Dict[str, Any]:
+        relationship = self.repo.get_relationship(character_id, user_id)
+        if relationship is None:
+            relationship = {
+                "character_id": character_id,
+                "user_id": user_id,
+                "affinity": 0.0,
+                "level": 0,
+                "interactions": 0,
+                "last_interaction_at": None,
+            }
+            self.repo.save_relationship(relationship)
+        return relationship
+
+    def _touch_relationship(
+        self, character_id: str, user_id: str, now: float
+    ) -> Dict[str, Any]:
+        relationship = self._relationship(character_id, user_id)
+        relationship["affinity"] = min(1.0, float(relationship["affinity"]) + 0.01)
+        relationship["interactions"] = int(relationship["interactions"]) + 1
+        relationship["level"] = min(5, int(relationship["affinity"] * 5))
+        relationship["last_interaction_at"] = now
+        self.repo.save_relationship(relationship)
+        return relationship
+
+    def get_relationship(
+        self, character_id: str, user_id: str = "keeper"
+    ) -> Dict[str, Any]:
+        self._require_character(character_id)
+        return self._relationship(character_id, user_id)
+
+    # -------------------------------------------------------------- proactivity
+    def decide_proactive(
+        self, payload: Dict[str, Any], *, now: Optional[float] = None
+    ) -> Dict[str, Any]:
+        now = self.now() if now is None else now
+        raw_candidates = payload.get("candidates") or []
+        if not isinstance(raw_candidates, list) or len(raw_candidates) > 100:
+            raise ApiError(
+                400,
+                "bad_request",
+                "candidates must be a list of at most 100 items",
+            )
+
+        def number(raw: Dict[str, Any], key: str, default: float) -> float:
+            value = raw.get(key, default)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ApiError(400, "bad_request", f"{key} must be a number")
+            return float(value)
+
+        candidates = []
+        for raw in raw_candidates:
+            if not isinstance(raw, dict):
+                raise ApiError(400, "bad_request", "candidate items must be objects")
+            candidates.append(
+                Candidate(
+                    kind=str(raw.get("kind") or "check_in")[:40],
+                    relationship_gain=number(raw, "relationship_gain", 0.0),
+                    event_value=number(raw, "event_value", 0.0),
+                    interruption_cost=number(raw, "interruption_cost", 0.0),
+                    cost=number(raw, "cost", 0.0),
+                    scheduled_at=number(raw, "scheduled_at", now),
+                )
+            )
+
+        state = payload.get("state") or {}
+        if not isinstance(state, dict):
+            raise ApiError(400, "bad_request", "state must be an object")
+        quiet = state.get("quiet") or [22, 8]
+        if not isinstance(quiet, list) or len(quiet) != 2:
+            raise ApiError(400, "bad_request", "quiet must be [start_hour, end_hour]")
+        try:
+            quiet_hours = (int(quiet[0]), int(quiet[1]))
+            max_per_day = int(state.get("max_per_day", 2))
+            sent_today = int(state.get("sent_today", 0))
+            min_gap = float(state.get("min_gap", 4 * 3600))
+            last_sent_at = state.get("last_sent_at")
+            if last_sent_at is not None:
+                last_sent_at = float(last_sent_at)
+            tz_offset = float(state.get("tz_offset_hours", 0.0))
+            threshold = float(state.get("threshold", 0.0))
+        except (TypeError, ValueError):
+            raise ApiError(400, "bad_request", "state contains invalid numbers")
+
+        selected = select_proactive(
+            candidates,
+            now,
+            max_per_day=max_per_day,
+            sent_today=sent_today,
+            min_gap=min_gap,
+            last_sent_at=last_sent_at,
+            quiet=quiet_hours,
+            tz_offset_hours=tz_offset,
+            opt_in=bool(state.get("opt_in", True)),
+            threshold=threshold,
+        )
+
+        result = {
+            "selected": [asdict(candidate) for candidate in selected],
+            "utilities": [
+                {"kind": candidate.kind, "utility": candidate_utility(candidate)}
+                for candidate in candidates
+            ],
+        }
+
+        character_id = payload.get("character_id")
+        user_id = payload.get("user_id")
+        if character_id and current_principal():
+            self._require_character(str(character_id))
+        if character_id and user_id:
+            self.repo.append_proactive(
+                {
+                    "id": "pro_" + uuid.uuid4().hex[:16],
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "kind": "decision",
+                    "payload": {"candidates": len(candidates)},
+                    "decision": result,
+                    "created_at": now,
+                }
+            )
+        return result
+
+    def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        self._require_character(character_id)
+        return self.repo.list_proactive(character_id, limit)
+
+    # -------------------------------------------------------------------- auth
+    def create_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.auth_secret:
+            raise ApiError(400, "auth_not_configured", "session auth is not configured")
+        user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
+        ttl = require_int(
+            payload, "ttl", minimum=60, maximum=30 * 86400, default=24 * 3600
+        )
+        tenant_id = (
+            optional_str(payload, "tenant_id", max_length=64) or "default"
+        )
+        raw_roles = payload.get("roles") or ["member"]
+        if not isinstance(raw_roles, list) or not raw_roles or len(raw_roles) > 5:
+            raise ApiError(
+                400, "bad_request", "roles must be a non-empty list of at most 5"
+            )
+        roles = []
+        for role in raw_roles:
+            if not isinstance(role, str):
+                raise ApiError(400, "bad_request", "roles must be strings")
+            roles.append(ensure_allowed(role, ROLES, "role"))
+        if "admin" in roles and "admin" not in current_principal().get("roles", []):
+            raise ApiError(
+                403,
+                "forbidden",
+                "admin role requires an authenticated admin principal",
+            )
+        token, expires_at = sign_session(
+            user_id,
+            self.auth_secret,
+            ttl=ttl,
+            tenant_id=tenant_id,
+            roles=roles,
+        )
+        return {
+            "token": token,
+            "token_type": "Bearer",
+            "user_id": user_id,
+            "tenant_id": tenant_id,
+            "roles": roles,
+            "expires_at": expires_at,
+        }
+
+    # ------------------------------------------------------------------ billing
+    def create_subscription(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
+        plan = ensure_allowed(
+            require_str(payload, "plan", max_length=20), PLANS, "plan"
+        )
+        now = self.now()
+        days = require_int(
+            payload, "duration_days", minimum=1, maximum=3650, default=30
+        )
+        tenant_id = current_tenant()
+        subscription = {
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "plan": plan,
+            "status": "active" if plan != "free" else "free",
+            "expires_at": None if plan == "free" else now + days * 86400,
+            "updated_at": now,
+        }
+        self.repo.save_subscription(subscription)
+
+        transaction = {
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "sku": f"plan.{plan}",
+            "amount": PLANS[plan],
+            "currency": "USD",
+            "provider": optional_str(payload, "provider", max_length=40)
+            or "internal",
+            "status": "succeeded",
+            "created_at": now,
+        }
+        self.repo.append_transaction(transaction)
+        self._append_event(
+            "billing.subscribed", {"user_id": user_id, "plan": plan}
+        )
+        return {"subscription": subscription, "transaction": transaction}
+
+    def buy_coins(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
+        amount = require_number(payload, "amount", minimum=0.01, maximum=10000)
+        sku = optional_str(payload, "sku", max_length=80) or "coins"
+        currency = (optional_str(payload, "currency", max_length=3) or "USD").upper()
+        provider = optional_str(payload, "provider", max_length=40) or "internal"
+
+        transaction = {
+            "tenant_id": current_tenant(),
+            "user_id": user_id,
+            "sku": sku,
+            "amount": amount,
+            "currency": currency,
+            "provider": provider,
+            "status": "succeeded",
+            "created_at": self.now(),
+        }
+        self.repo.append_transaction(transaction)
+        self._append_event(
+            "billing.coins", {"user_id": user_id, "amount": amount}
+        )
+        return {"transaction": transaction}
+
+    def get_billing(self, user_id: str) -> Dict[str, Any]:
+        tenant_id = current_tenant()
+        subscription = self.repo.get_subscription(
+            user_id, tenant_id=tenant_id
+        ) or {
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "plan": "free",
+            "status": "free",
+            "expires_at": None,
+            "updated_at": None,
+        }
+        return {
+            "subscription": subscription,
+            "transactions": self.repo.list_transactions(
+                user_id, tenant_id=tenant_id, limit=50
+            ),
+        }
+
+    def handle_payment_webhook(
+        self,
+        provider: str,
+        raw_body: bytes,
+        headers: Dict[str, str],
+        *,
+        now: Optional[float] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        if provider != "stripe":
+            raise ApiError(404, "not_found", "unknown webhook provider")
+        if not self.stripe_webhook_secret:
+            raise ApiError(
+                400,
+                "webhook_not_configured",
+                "Stripe webhook secret is not configured",
+            )
+        header = (
+            headers.get("Stripe-Signature")
+            or headers.get("stripe-signature")
+            or ""
+        )
+        event = verify_stripe_signature(
+            raw_body,
+            header,
+            self.stripe_webhook_secret,
+            tolerance=self.webhook_tolerance,
+            now=now,
+        )
+        result = handle_stripe_event(event, self.repo, now=now)
+        self._append_event(
+            "billing.webhook",
+            {
+                "provider": "stripe",
+                "event_id": result.get("event_id"),
+                "type": result.get("type"),
+                "duplicate": result.get("duplicate", False),
+            },
+        )
+        return 200, result
+
+    # --------------------------------------------------------------- moderation
+    def report(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        content_type = ensure_allowed(
+            require_str(payload, "content_type", max_length=30),
+            {"message", "user", "character", "profile"},
+            "content_type",
+        )
+        raw_labels = payload.get("labels") or []
+        if not isinstance(raw_labels, list) or len(raw_labels) > 20:
+            raise ApiError(
+                400, "bad_request", "labels must be a list of at most 20 items"
+            )
+        labels = [str(label)[:100] for label in raw_labels]
+        log = {
+            "id": "mod_" + uuid.uuid4().hex[:16],
+            "tenant_id": current_tenant(),
+            "content_type": content_type,
+            "content_id": optional_str(payload, "content_id", max_length=200),
+            "action": "report",
+            "labels": labels,
+            "reporter_id": optional_str(
+                payload, "reporter_id", max_length=MAX_USER_ID
+            ),
+            "reason": optional_str(payload, "reason", max_length=MAX_REASON),
+            "created_at": self.now(),
+        }
+        self.repo.append_moderation(log)
+        return {"id": log["id"], "status": "received"}
+
+    def block(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
+        target_id = require_str(payload, "target_id", max_length=MAX_USER_ID)
+        tenant_id = current_tenant()
+        self.repo.add_block(user_id, target_id, tenant_id=tenant_id)
+        self.repo.append_moderation(
+            {
+                "tenant_id": tenant_id,
+                "content_type": "user",
+                "content_id": target_id,
+                "action": "block",
+                "labels": [],
+                "reporter_id": user_id,
+                "reason": optional_str(payload, "reason", max_length=MAX_REASON),
+                "created_at": self.now(),
+            }
+        )
+        return {"blocked": True, "user_id": user_id, "target_id": target_id}
+
+    def list_moderation(self, limit: int = 100) -> List[Dict[str, Any]]:
+        return self.repo.list_moderation(limit, tenant_id=current_tenant())
+
+    # ------------------------------------------------------------------- events
+    def list_events(
+        self, session_id: Optional[str] = None, limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        return self.repo.list_events(session_id, limit)
+
+    def _append_event(
+        self,
+        event_type: str,
+        payload: Dict[str, Any],
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
+        self.repo.append_event(
+            {
+                "type": event_type,
+                "payload": payload,
+                "session_id": session_id,
+                "created_at": self.now(),
+            }
+        )
+
+    # -------------------------------------------------------------------- meta
+    def health(self) -> Dict[str, Any]:
+        stats = self.repo.stats()
+        return {
+            "status": "ok",
+            "version": __version__,
+            "auth": bool(self.token or self.auth_secret),
+            "gateway": self._engine_name(),
+            **stats,
+        }
+
+    def readiness(self) -> Dict[str, Any]:
+        try:
+            stats = self.repo.stats()
+        except Exception as error:  # pragma: no cover - defensive
+            raise ApiError(503, "not_ready", f"repository check failed: {error}")
+        return {
+            "status": "ready",
+            "version": __version__,
+            "checks": {"repository": "ok"},
+            "stats": stats,
+        }
+
+    @staticmethod
+    def openapi() -> Dict[str, Any]:
+        from importlib.resources import files
+
+        return json.loads(
+            files("lares").joinpath("openapi.json").read_text(encoding="utf-8")
+        )
+
+    # ----------------------------------------------------------------- routing
+    def dispatch(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        headers = headers or {}
+        body = body or {}
+        parsed = urlparse(path)
+        parts = [part for part in parsed.path.split("/") if part]
+        query = parse_qs(parsed.query)
+
+        principal_token = None
+        try:
+            if parsed.path == "/v1/auth/session":
+                if headers.get("Authorization") or headers.get("authorization"):
+                    principal = authenticate(
+                        headers,
+                        static_token=self.token,
+                        auth_secret=self.auth_secret,
+                        oidc_verifier=self.oidc_verifier,
+                    )
+                else:
+                    principal = {
+                        "sub": "anonymous",
+                        "mode": "open",
+                        "tenant_id": "default",
+                        "roles": ["member"],
+                    }
+            elif parts in (["health"], ["ready"], ["metrics"], ["openapi.json"]):
+                principal = {
+                    "sub": "anonymous",
+                    "mode": "open",
+                    "tenant_id": "default",
+                    "roles": ["member"],
+                }
+            else:
+                principal = authenticate(
+                    headers,
+                    static_token=self.token,
+                    auth_secret=self.auth_secret,
+                    oidc_verifier=self.oidc_verifier,
+                )
+                if principal is None:
+                    principal = {
+                        "sub": "local",
+                        "mode": "local",
+                        "tenant_id": "default",
+                        "roles": ["admin"],
+                    }
+            principal_token = set_principal(principal)
+
+            if method == "GET" and parts == ["health"]:
+                return 200, self.health()
+
+            if method == "GET" and parts == ["ready"]:
+                return 200, self.readiness()
+
+            if method == "GET" and parts == ["openapi.json"]:
+                return 200, self.openapi()
+
+            if parts[:1] != ["v1"]:
+                raise ApiError(404, "not_found", "route not found")
+
+            if method == "POST" and parts == ["v1", "auth", "session"]:
+                return 201, self.create_session(body)
+
+            if method == "GET" and parts == ["v1", "auth", "me"]:
+                return 200, dict(current_principal())
+
+            if method == "GET" and parts == ["v1", "admin", "stats"]:
+                require_role("admin")
+                return 200, {
+                    "tenant_id": current_tenant(),
+                    "principal": dict(current_principal()),
+                    "stats": self.repo.stats(),
+                }
+
+            if method == "GET" and parts == ["v1", "characters"]:
+                items, next_cursor = paginate(
+                    self.list_characters(),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="characters",
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
+
+            if method == "POST" and parts == ["v1", "characters"]:
+                return 201, self.create_character(body)
+
+            if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
+                return 200, self.get_character(parts[2])
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "characters"]
+                and parts[3] == "memories"
+            ):
+                branch = query.get("branch", [None])[0]
+                include_all = query.get("status", [""])[0] == "all"
+                items, next_cursor = paginate(
+                    self.list_memories(
+                        parts[2], branch=branch, include_all=include_all
+                    ),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="memories",
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
+
+            if method == "GET" and parts == ["v1", "conversations"]:
+                character_id = query.get("character_id", [None])[0]
+                items, next_cursor = paginate(
+                    self.list_conversations(character_id),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="conversations",
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
+
+            if method == "POST" and parts == ["v1", "conversations"]:
+                return 201, self.create_conversation(body)
+
+            if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "conversations"]:
+                return 200, self.get_conversation(parts[2])
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "conversations"]
+                and parts[3] == "messages"
+            ):
+                items, next_cursor = paginate(
+                    self.list_messages(parts[2]),
+                    limit=self._query_int(query, "limit", 50),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="messages",
+                    value_key=lambda message: (
+                        float(message.get("sequence", 0)),
+                        str(message.get("id")),
+                    ),
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "conversations"]
+                and parts[3] == "messages"
+            ):
+                return 200, self.post_message(parts[2], body)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "conversations"]
+                and parts[3] == "regenerate"
+            ):
+                return 200, self.regenerate(parts[2], body)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "conversations"]
+                and parts[3] == "branch"
+            ):
+                return 201, self.branch_conversation(parts[2], body)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "conversations"]
+                and parts[3] == "rollback"
+            ):
+                return 200, self.rollback_conversation(parts[2], body)
+
+            if method == "PATCH" and len(parts) == 3 and parts[:2] == ["v1", "memories"]:
+                return 200, self.correct_memory(parts[2], body)
+
+            if method == "DELETE" and len(parts) == 3 and parts[:2] == ["v1", "memories"]:
+                return 200, self.delete_memory(parts[2])
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "memories"]
+                and parts[3] in ("pin", "unpin")
+            ):
+                return 200, self.pin_memory(parts[2], pinned=parts[3] == "pin")
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "dsar"]
+                and parts[3] == "export"
+            ):
+                return 200, self.dsar_export(parts[2])
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "dsar"]
+                and parts[3] == "erase"
+            ):
+                return 200, self.dsar_erase(parts[2])
+
+            if (
+                method == "POST"
+                and parts[:2] == ["v1", "maintenance"]
+                and parts[2:] == ["run"]
+            ):
+                require_role("admin")
+                return 200, self.run_maintenance()
+
+            if (
+                method == "POST"
+                and parts[:2] == ["v1", "maintenance"]
+                and parts[2:] == ["schedule"]
+            ):
+                require_role("admin")
+                interval = body.get("recurring_interval")
+                if interval is not None:
+                    interval = float(interval)
+                return 202, self.schedule_maintenance(
+                    delay=float(body.get("delay") or 0.0),
+                    recurring_interval=interval,
+                )
+
+            if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "relationships"]:
+                user_id = query.get("user_id", ["keeper"])[0]
+                return 200, self.get_relationship(parts[2], user_id)
+
+            if method == "POST" and parts == ["v1", "proactive", "decide"]:
+                return 200, self.decide_proactive(body)
+
+            if method == "GET" and parts == ["v1", "proactive"]:
+                character_id = query.get("character_id", [""])[0]
+                if not character_id:
+                    raise ApiError(400, "bad_request", "character_id is required")
+                items, next_cursor = paginate(
+                    self.list_proactive(character_id, limit=1000),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="proactive",
+                    reverse=True,
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
+
+            if method == "GET" and parts == ["v1", "events"]:
+                session_id = query.get("session_id", [None])[0]
+                if session_id:
+                    self._require_conversation(session_id)
+                else:
+                    require_role("admin")
+                items, next_cursor = paginate(
+                    self.list_events(session_id, 1000),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="events",
+                    reverse=True,
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
+
+            if method == "POST" and parts == ["v1", "billing", "subscribe"]:
+                return 201, self.create_subscription(body)
+
+            if method == "POST" and parts == ["v1", "billing", "coins"]:
+                return 201, self.buy_coins(body)
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "billing", "subscription"]
+            ):
+                return 200, self.get_billing(parts[3])
+
+            if method == "POST" and parts == ["v1", "moderation", "report"]:
+                return 201, self.report(body)
+
+            if method == "POST" and parts == ["v1", "moderation", "block"]:
+                return 201, self.block(body)
+
+            if method == "GET" and parts == ["v1", "moderation", "logs"]:
+                require_role("admin")
+                items, next_cursor = paginate(
+                    self.list_moderation(1000),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="moderation",
+                    reverse=True,
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
+
+            raise ApiError(404, "not_found", "route not found")
+
+        except LaresError as error:
+            return error.status, error.to_payload()
+        except Exception as error:  # pragma: no cover - defensive boundary
+            return 500, {"error": {"code": "internal_error", "message": str(error)}}
+        finally:
+            if principal_token is not None:
+                reset_principal(principal_token)

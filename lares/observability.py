@@ -1,0 +1,177 @@
+"""Structured logging, request IDs, and Prometheus-style metrics."""
+
+from __future__ import annotations
+
+import json
+import logging
+import sys
+import threading
+import time
+import uuid
+from collections import defaultdict
+from contextvars import ContextVar
+from typing import Any, Dict, Iterable, Mapping, Optional
+
+request_id_var: ContextVar[str] = ContextVar("lares_request_id", default="-")
+
+
+def new_request_id() -> str:
+    return "req_" + uuid.uuid4().hex[:16]
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload: Dict[str, Any] = {
+            "ts": round(time.time(), 6),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            "request_id": request_id_var.get("-"),
+        }
+        fields = getattr(record, "fields", None)
+        if isinstance(fields, dict):
+            payload.update(fields)
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def configure_logging(level: str = "INFO", json_format: bool = True) -> None:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(
+        JsonFormatter()
+        if json_format
+        else logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(level.upper())
+
+
+def log_event(logger: logging.Logger, message: str, **fields: Any) -> None:
+    logger.info(message, extra={"fields": fields})
+
+
+def _label_string(labels: Optional[Mapping[str, Any]]) -> str:
+    if not labels:
+        return ""
+    parts = []
+    for key in sorted(labels):
+        value = str(labels[key]).replace("\\", "\\\\").replace('"', '\\"')
+        parts.append(f'{key}="{value}"')
+    return "{" + ",".join(parts) + "}"
+
+
+def _base_name(series: str) -> str:
+    return series.split("{", 1)[0]
+
+
+class Metrics:
+    """A small, dependency-free metrics registry.
+
+    Renders Prometheus text exposition. Counters and histograms are monotonic;
+    gauges are last-write-wins.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counters: Dict[str, float] = defaultdict(float)
+        self._gauges: Dict[str, float] = defaultdict(float)
+        self._hist_sum: Dict[str, float] = defaultdict(float)
+        self._hist_count: Dict[str, int] = defaultdict(int)
+
+    def inc(
+        self,
+        name: str,
+        value: float = 1.0,
+        labels: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        series = name + _label_string(labels)
+        with self._lock:
+            self._counters[series] += value
+
+    def gauge(
+        self,
+        name: str,
+        value: float,
+        labels: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        series = name + _label_string(labels)
+        with self._lock:
+            self._gauges[series] = value
+
+    def observe(
+        self,
+        name: str,
+        value: float,
+        labels: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        series = name + _label_string(labels)
+        with self._lock:
+            self._hist_sum[series] += value
+            self._hist_count[series] += 1
+
+    def render(self) -> str:
+        with self._lock:
+            counters = dict(self._counters)
+            gauges = dict(self._gauges)
+            hist_sum = dict(self._hist_sum)
+            hist_count = dict(self._hist_count)
+
+        lines = []
+        emitted = set()
+
+        for series, value in sorted(counters.items()):
+            base = _base_name(series)
+            if base not in emitted:
+                lines.append(f"# TYPE {base} counter")
+                emitted.add(base)
+            lines.append(f"{series} {value:g}")
+
+        for series, value in sorted(gauges.items()):
+            base = _base_name(series)
+            if base not in emitted:
+                lines.append(f"# TYPE {base} gauge")
+                emitted.add(base)
+            lines.append(f"{series} {value:g}")
+
+        for series, total in sorted(hist_sum.items()):
+            base = _base_name(series)
+            if base not in emitted:
+                lines.append(f"# TYPE {base} summary")
+                emitted.add(base)
+            count = hist_count.get(series, 0)
+            lines.append(f"{series}_sum {total:g}")
+            lines.append(f"{series}_count {count}")
+
+        return "\n".join(lines) + ("\n" if lines else "")
+
+
+class Timer:
+    """Context manager that records a duration observation."""
+
+    def __init__(
+        self,
+        metrics: Metrics,
+        name: str,
+        labels: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        self.metrics = metrics
+        self.name = name
+        self.labels = labels
+        self.started = 0.0
+
+    def __enter__(self) -> "Timer":
+        self.started = time.perf_counter()
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.metrics.observe(self.name, time.perf_counter() - self.started, self.labels)
+
+
+def count_by_status(statuses: Iterable[int]) -> Dict[str, int]:
+    result: Dict[str, int] = {}
+    for status in statuses:
+        bucket = f"{status // 100}xx"
+        result[bucket] = result.get(bucket, 0) + 1
+    return result
