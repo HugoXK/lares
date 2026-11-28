@@ -15,9 +15,9 @@
 
 <p align="center">
   <a href="https://github.com/HugoXK/lares/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/HugoXK/lares/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.9-3776AB?logo=python&logoColor=white">
+  <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.11-3776AB?logo=python&logoColor=white">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-success">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-288-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-289-brightgreen">
   <img alt="Coverage" src="https://img.shields.io/badge/coverage-87%25-green">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache_2.0-green"></a>
   <img alt="Status" src="https://img.shields.io/badge/status-v0.1%20in%20development-f59e0b">
@@ -32,7 +32,7 @@
 ---
 
 > **Status:** `v0.1.0` in development (2026-11). The engine, the HTTP service, and
-> the reference adapters are implemented and tested: **288 tests**, **87%
+> the reference adapters are implemented and tested: **289 tests**, **87%
 > coverage**, CompanionBench v0 + v1 passing, `ruff` clean. The DeepSeek Harness
 > plugin, the mobile client, and the model-backed critic are next. This is a
 > production-shaped reference, not a finished consumer app.
@@ -217,7 +217,7 @@ The name also gives the product a vocabulary instead of a feature list:
 | Metric | Value |
 | --- | --- |
 | Runtime dependencies | 0 (stdlib only) |
-| Test suite | 288 tests, 14 optional integration tests skipped locally |
+| Test suite | 289 tests, 14 optional integration tests skipped locally |
 | Coverage | 87% (gate: 80%) |
 | Schema | v7 (`memory_embeddings`, tenancy, jobs, idempotency) |
 | CompanionBench | v0 + v1 PASS |
@@ -361,7 +361,7 @@ proactivity: [`docs/PROACTIVITY.md`](docs/PROACTIVITY.md) · safety:
 
 ## Quick start
 
-Requirements: **Python 3.9+**. No third-party runtime packages.
+Requirements: **Python 3.11+**. No third-party runtime packages.
 
 ```bash
 git clone https://github.com/HugoXK/lares.git
@@ -752,7 +752,7 @@ python3 -m pip install -e ".[dev]"
 ```
 
 The tests use an in-memory repository and fakes for the model and embedder; no
-network is required. CI runs the suite on Python 3.9, 3.11, and 3.12, lints and
+network is required. CI runs the suite on Python 3.11, 3.12, and 3.13, lints and
 enforces coverage on 3.12, starts the server and probes `/health`, builds the
 Docker image, and runs the repository contract against `postgres:16`.
 
@@ -790,7 +790,7 @@ Docker image, and runs the repository contract against `postgres:16`.
 | `lares/payments.py` | billing ledger + Stripe webhook verification |
 | `lares/config.py`, `lares/factory.py` | environment + composition root |
 | `lares/openapi.json` | OpenAPI 3 document |
-| `tests/` | 288 `unittest` tests with fakes |
+| `tests/` | 289 `unittest` tests with fakes |
 | `docs/` | design, architecture, API, memory, persona, operations, safety |
 | `examples/` | SillyTavern V2 sample card |
 | `plugins/dsh-plugin-lares/` | DeepSeek Harness bridge (skeleton) |
