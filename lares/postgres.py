@@ -16,7 +16,7 @@ import json
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .memory import Memory
 from .repository import SqliteRepository
@@ -244,6 +244,37 @@ TRUNCATE_TABLES = (
 )
 
 
+def upsert_sql(
+    table: str,
+    columns: Sequence[str],
+    conflict: Union[str, Sequence[str]],
+) -> str:
+    """Build a Postgres upsert with a correctly shaped conflict target.
+
+    ``conflict`` is either one column or a sequence. A composite target must be
+    ``ON CONFLICT (a, b)`` — wrapping it twice is a syntax error, so normalize
+    before interpolating.
+    """
+
+    conflict_columns = (
+        (conflict,) if isinstance(conflict, str) else tuple(conflict)
+    )
+    placeholders = ", ".join("?" for _ in columns)
+    updates = ", ".join(
+        f"{column} = EXCLUDED.{column}"
+        for column in columns
+        if column not in conflict_columns
+    )
+    statement = (
+        f"INSERT INTO {table} ({', '.join(columns)}) "
+        f"VALUES ({placeholders}) "
+        f"ON CONFLICT ({', '.join(conflict_columns)}) "
+    )
+    if not updates:
+        return statement + "DO NOTHING"
+    return statement + f"DO UPDATE SET {updates}"
+
+
 class PostgresRepository(SqliteRepository):
     """Durable Postgres adapter sharing the SQLite contract."""
 
@@ -409,21 +440,10 @@ class PostgresRepository(SqliteRepository):
         self,
         table: str,
         columns: Sequence[str],
-        conflict: str,
+        conflict: Union[str, Sequence[str]],
         values: Sequence[Any],
     ) -> None:
-        placeholders = ", ".join("?" for _ in columns)
-        updates = ", ".join(
-            f"{column} = EXCLUDED.{column}"
-            for column in columns
-            if column not in conflict
-        )
-        sql = (
-            f"INSERT INTO {table} ({', '.join(columns)}) "
-            f"VALUES ({placeholders}) ON CONFLICT ({conflict}) "
-            f"DO UPDATE SET {updates}"
-        )
-        self._execute(sql, values)
+        self._execute(upsert_sql(table, columns, conflict), values)
 
     # -------------------------------------------------------------- characters
     def save_character(self, character: Dict[str, Any]) -> None:
