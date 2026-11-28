@@ -1,0 +1,75 @@
+# Changelog
+
+## 0.1.0 — in development
+
+The first public release will be `0.1.0`. Until then this section is the working
+record.
+
+- **Core**: dependency-free persona compiler, causal memory, branch
+  fork/rollback, proactive utility, safety gates, and persistent Lar state.
+- **Persistence**: `Repository` port with `InMemoryRepository`,
+  `SqliteRepository`, and optional `PostgresRepository` (schema v7, migrations,
+  idempotency table, tenant-scoped characters/conversations/billing/moderation,
+  jobs table). The Postgres contract runs in CI against `postgres:16`.
+- **Service**: repository-backed `App` with injected clock, model, and policy.
+- **Model**: `DeterministicGateway` and `OpenAICompatibleGateway` (DeepSeek,
+  vLLM, Ollama, any chat-completions endpoint) with `RetryingGateway`
+  (attempts + exponential backoff; streams retry only before the first token
+  reaches the client) and `FallbackGateway` (secondary provider), composed in
+  `build_gateway` from `LARES_MODEL_RETRIES` / `LARES_MODEL_FALLBACK_*`.
+- **Auth**: static bearer token and HMAC-signed session tokens.
+- **Edge**: rate limiting, body limits, CORS, request IDs, structured errors,
+  and access logs.
+- **Idempotency**: body hash, TTL expiry, and `409 idempotency_conflict` on
+  reuse with a different request.
+- **Validation**: bounded names, prompts, messages, amounts, cards, and
+  candidate lists; violations return `400`.
+- **Observability**: Prometheus `GET /metrics`, `GET /ready`, JSON access logs,
+  and request correlation.
+- **API**: auth sessions, character/conversation lists, regenerate, branch,
+  rollback, memory correction/tombstone, proactive decisions/history, life-log
+  events, billing, and moderation.
+- **Pagination**: opaque cursor pagination on list endpoints with `limit` and
+  `next_cursor`.
+- **OpenAPI**: versioned document served at `GET /openapi.json`.
+- **Migrations**: `lares db check` and `lares db migrate`; schema v7.
+- **Durable jobs**: `JobQueue` + `Worker` with pending/running/done/failed
+  states, attempts, leases, retries, stale-job recovery, and CLI `lares worker`.
+- **Tenancy and RBAC**: tenant-scoped characters/conversations, tenant/role
+  claims in session tokens, admin-only stats and moderation logs, and a
+  bootstrap rule that prevents unauthenticated admin minting.
+- **Chat pipeline**: input/output screening, token streaming, an async
+  extraction worker, and write reconciliation (dedupe/supersede).
+- **CJK retrieval**: deterministic character-bigram matching with a substring
+  boost.
+- **Semantic retrieval**: per-relic embeddings in `memory_embeddings` (schema
+  v7) blended into the relevance score; deterministic signed-hash embedder by
+  default, OpenAI-compatible `POST /embeddings` when
+  `LARES_EMBEDDING_BASE_URL/_API_KEY/_MODEL` are set; provider errors degrade to
+  keyword retrieval instead of failing the turn, and three consecutive failures
+  open a 60s circuit so a slow provider cannot stall every chat turn.
+- **Maintenance**: decay + deterministic consolidation (`lares maintain`,
+  `POST /v1/maintenance/run|schedule`, recurring `maintenance.tick` job);
+  clusters never cross branches; pinned relics skip decay at the kernel level;
+  `POST /v1/memories/:id/pin|unpin`; embedding backfill for missing vectors;
+  retention pruning of events and finished jobs (`LARES_RETENTION_DAYS`,
+  default 90, `0` disables) that always keeps the `dsar.erased` audit event.
+- **DSAR**: `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase`
+  (GDPR art. 15/17): owner/admin-gated hard delete across memories, embeddings,
+  conversations, messages, relationships, billing, moderation, proactive, and
+  events — implemented for in-memory, SQLite, and Postgres adapters; the
+  `dsar.erased` audit event survives by design.
+- **Model observability**: `lares_model_failures_total`,
+  `lares_model_retries_total`, `lares_model_fallback_total`,
+  `lares_stream_ttft_seconds`, and `lares_stream_errors_total`.
+- **CompanionBench v1**: conversation-scale checks on the real service —
+  contradiction rate after preference flips (EN + CJK), future-leak replay
+  through fork/rollback, correction acceptance, a simulated week of proactive
+  decisions, and a model-judge port; `lares bench` runs v0 and v1 together.
+- **Scheduler**: reference proactive scheduler with idle detection.
+- **Packaging**: Dockerfile, docker-compose, non-root image, healthcheck,
+  graceful SIGTERM shutdown, dependency-free load smoke, coverage gate, CI smoke
+  and Docker jobs.
+- **Tests**: 230+ tests, coverage gate at 80%.
+- **Docs**: bilingual README, design, architecture, API, operations, memory,
+  persona, proactivity, safety, and roadmap.

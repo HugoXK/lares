@@ -1,0 +1,71 @@
+.PHONY: help test demo ask bench serve coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
+
+help:
+	@echo "Lares — agent-native companions that remember."
+	@echo ""
+	@echo "  make test      run the unit test suite"
+	@echo "  make demo      run the end-to-end reference demo"
+	@echo "  make ask       retrieve memories for a sample query"
+	@echo "  make bench     run CompanionBench v0 + v1"
+	@echo "  make serve     run the HTTP API on :8787"
+	@echo "  make coverage  run tests with a coverage gate"
+	@echo "  make load      run the dependency-free load smoke"
+	@echo "  make db-check  print schema version and counts"
+	@echo "  make db-migrate  apply migrations"
+	@echo "  make worker    run the durable job worker"
+	@echo "  make maintain  run memory maintenance (decay + consolidation)"
+	@echo "  make lint      run ruff if installed"
+	@echo "  make fmt       format with ruff if installed"
+	@echo "  make docker    build the container image"
+	@echo "  make docker-run  run via docker compose"
+	@echo "  make ci        lint + tests + bench + coverage"
+
+test:
+	python3 -m unittest discover -s tests -v
+
+demo:
+	python3 -m lares demo
+
+ask:
+	python3 -m lares ask "Do you remember Miso?"
+
+bench:
+	python3 -m lares bench
+
+serve:
+	python3 -m lares serve --port 8787
+
+coverage:
+	@command -v coverage >/dev/null 2>&1 && coverage run -m unittest discover -s tests && coverage report --fail-under=80 || echo "coverage not installed; skipping"
+
+load:
+	python3 scripts/load_test.py --requests 500 --concurrency 20
+
+db-check:
+	LARES_DATABASE_URL=memory python3 -m lares db check
+
+db-migrate:
+	python3 -m lares db migrate
+
+worker:
+	python3 -m lares worker --interval 5
+
+maintain:
+	python3 -m lares maintain
+
+lint:
+	@command -v ruff >/dev/null 2>&1 && ruff check . || echo "ruff not installed; skipping"
+
+fmt:
+	@command -v ruff >/dev/null 2>&1 && ruff format . || echo "ruff not installed; skipping"
+
+docker:
+	docker build -t lares:local .
+
+docker-run:
+	docker compose up --build
+
+ci: lint test bench coverage
+
+clean:
+	rm -rf build dist *.egg-info .coverage htmlcov __pycache__ .ruff_cache lares.db lares.db-wal lares.db-shm

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security report
+    url: https://github.com/HugoXK/lares/blob/main/SECURITY.md
+    about: Please report vulnerabilities privately, not in a public issue.
+  - name: Design and operations docs
+    url: https://github.com/HugoXK/lares/tree/main/docs
+    about: Read the design, architecture, API, and safety contracts first.

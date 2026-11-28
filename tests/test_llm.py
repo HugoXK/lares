@@ -1,0 +1,393 @@
+import io
+import json
+import unittest
+import urllib.error
+from unittest.mock import patch
+
+from lares.config import Config
+from lares.errors import UpstreamError
+from lares.llm import (
+    DEFAULT_MAX_HISTORY_CHARS,
+    DeterministicGateway,
+    FallbackGateway,
+    OpenAICompatibleGateway,
+    RetryingGateway,
+    as_messages,
+    build_gateway,
+    fit_history,
+)
+from lares.memory import new_memory
+from lares.observability import Metrics
+from lares.persona import PersonaSpec
+
+SPEC = PersonaSpec.from_card(
+    {
+        "name": "Aurelia",
+        "description": "An archivist.",
+        "personality": "Warm.",
+        "system_prompt": "Stay in character.",
+        "greeting": "You are back.",
+        "canon": ["ledger"],
+    }
+)
+MEMORY = new_memory("fact", "I prefer tea.")
+HISTORY = [
+    {"role": "user", "text": "I had a rough day."},
+    {"role": "assistant", "text": "I kept the ledger for you."},
+    {"role": "system", "text": "ignored"},
+    {"role": "user", "text": "Thanks."},
+]
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return json.dumps(self.payload).encode("utf-8")
+
+
+class FakeStreamResponse:
+    def __init__(self, lines):
+        self.data = b"".join(line.encode("utf-8") for line in lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, size=-1):
+        chunk, self.data = self.data[:size], self.data[size:]
+        return chunk
+
+
+class HistoryTests(unittest.TestCase):
+    def test_fit_history_keeps_recent_turns_within_budget(self):
+        history = [
+            {"role": "user", "text": "old " * 50},
+            {"role": "assistant", "text": "reply"},
+            {"role": "user", "text": "newest"},
+        ]
+        fitted = fit_history(history, max_chars=60)
+        self.assertEqual([item["content"] for item in fitted], ["reply", "newest"])
+
+    def test_fit_history_drops_system_roles(self):
+        fitted = fit_history([{"role": "system", "text": "nope"}])
+        self.assertEqual(fitted, [])
+
+    def test_as_messages_includes_history_before_user(self):
+        messages = as_messages(SPEC, [MEMORY], "hello", HISTORY)
+        self.assertEqual(messages[-1], {"role": "user", "content": "hello"})
+        self.assertEqual(messages[-2], {"role": "user", "content": "Thanks."})
+        self.assertEqual(len(messages), 2 + len(HISTORY) - 1)
+
+    def test_default_history_budget_is_bounded(self):
+        self.assertGreater(DEFAULT_MAX_HISTORY_CHARS, 0)
+
+
+class LLMTests(unittest.TestCase):
+    def test_deterministic_gateway_includes_memory(self):
+        reply = DeterministicGateway().reply(SPEC, [MEMORY], "hello")
+        self.assertIn("tea", reply)
+        self.assertEqual(DeterministicGateway.name, "reference")
+
+    def test_deterministic_stream_reconstructs_reply(self):
+        gateway = DeterministicGateway()
+        reply = gateway.reply(SPEC, [MEMORY], "hello")
+        streamed = "".join(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+        self.assertEqual(streamed, reply)
+
+    def test_as_messages(self):
+        messages = as_messages(SPEC, [MEMORY], "hello")
+        self.assertEqual(messages[1], {"role": "user", "content": "hello"})
+        self.assertIn("Relevant memories", messages[0]["content"])
+
+    def test_build_gateway_defaults_to_deterministic(self):
+        self.assertIsInstance(build_gateway(), DeterministicGateway)
+
+    def test_build_gateway_with_model_config(self):
+        config = Config(
+            model_base_url="https://example.test/v1",
+            model_api_key="key",
+            model_name="model",
+        )
+        gateway = build_gateway(config)
+        # The provider gateway is wrapped for retry; the provider is inside.
+        self.assertIsInstance(gateway, RetryingGateway)
+        self.assertIsInstance(gateway.inner, OpenAICompatibleGateway)
+        self.assertEqual(gateway.inner.name, "openai-compatible")
+        plain = build_gateway(
+            Config(
+                model_base_url="https://example.test/v1",
+                model_api_key="key",
+                model_name="model",
+                model_retries=0,
+            )
+        )
+        self.assertEqual(plain.name, "openai-compatible")
+
+    def test_openai_success(self):
+        response = FakeResponse({"choices": [{"message": {"content": " hi "}}]})
+        with patch("lares.llm.urllib.request.urlopen", return_value=response):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1", "key", "model"
+            )
+            self.assertEqual(gateway.reply(SPEC, [MEMORY], "hello"), "hi")
+
+    def test_openai_receives_history(self):
+        captured = {}
+
+        class CapturingResponse(FakeResponse):
+            def __init__(self, request):
+                captured.update(json.loads(request.data.decode("utf-8")))
+                super().__init__({"choices": [{"message": {"content": "ok"}}]})
+
+        def capture(request, timeout=None):
+            return CapturingResponse(request)
+
+        with patch("lares.llm.urllib.request.urlopen", side_effect=capture):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1", "key", "model"
+            )
+            gateway.reply(SPEC, [MEMORY], "hello", HISTORY)
+
+        roles = [message["role"] for message in captured["messages"]]
+        self.assertEqual(roles, ["system", "user", "assistant", "user", "user"])
+        self.assertEqual(captured["messages"][1]["content"], "I had a rough day.")
+
+    def test_openai_stream_yields_deltas(self):
+        lines = [
+            'data: {"choices":[{"delta":{"content":"You"}}]}\n',
+            "\n",
+            'data: {"choices":[{"delta":{"content":" are back."}}]}\n',
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        ]
+        with patch(
+            "lares.llm.urllib.request.urlopen",
+            return_value=FakeStreamResponse(lines),
+        ):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1", "key", "model"
+            )
+            deltas = list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+
+        self.assertEqual("".join(deltas), "You are back.")
+
+    def test_openai_stream_requires_content(self):
+        lines = ['data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n', "data: [DONE]\n\n"]
+        with patch(
+            "lares.llm.urllib.request.urlopen",
+            return_value=FakeStreamResponse(lines),
+        ):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1", "key", "model"
+            )
+            with self.assertRaises(UpstreamError):
+                list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+
+    def test_openai_http_error(self):
+        error = urllib.error.HTTPError(
+            "https://example.test", 500, "boom", {}, io.BytesIO(b"bad")
+        )
+        with patch("lares.llm.urllib.request.urlopen", side_effect=error):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1", "key", "model"
+            )
+            with self.assertRaises(UpstreamError) as context:
+                gateway.reply(SPEC, [MEMORY], "hello")
+        self.assertEqual(context.exception.status, 502)
+
+    def test_openai_invalid_payload(self):
+        response = FakeResponse({"unexpected": True})
+        with patch("lares.llm.urllib.request.urlopen", return_value=response):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1", "key", "model"
+            )
+            with self.assertRaises(UpstreamError):
+                gateway.reply(SPEC, [MEMORY], "hello")
+
+    def test_constructor_validation(self):
+        with self.assertRaises(ValueError):
+            OpenAICompatibleGateway("", "key", "model")
+        with self.assertRaises(ValueError):
+            OpenAICompatibleGateway("https://x", "", "model")
+
+
+class FlakyGateway:
+    """Fails the first ``failures`` calls, then succeeds."""
+
+    name = "flaky"
+
+    def __init__(self, failures=0, marker="ok", fail_after_first_delta=False):
+        self.failures = failures
+        self.calls = 0
+        self.marker = marker
+        self.fail_after_first_delta = fail_after_first_delta
+
+    def _maybe_raise(self):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise UpstreamError("flaky failure")
+
+    def reply(self, spec, memories, user_text, history=()):
+        self._maybe_raise()
+        return self.marker
+
+    def stream_reply(self, spec, memories, user_text, history=()):
+        self._maybe_raise()
+        yield self.marker + "-0"
+        if self.fail_after_first_delta:
+            raise UpstreamError("mid-stream failure")
+        yield self.marker + "-1"
+
+
+class ResilienceTests(unittest.TestCase):
+    def _spec_memories(self):
+        return SPEC, [MEMORY]
+
+    def test_retry_succeeds_after_transient_failures(self):
+        sleeps = []
+        inner = FlakyGateway(failures=2)
+        gateway = RetryingGateway(inner, retries=3, backoff=0.1, sleep=sleeps.append)
+
+        reply = gateway.reply(*self._spec_memories(), "hello")
+        self.assertEqual(reply, "ok")
+        self.assertEqual(inner.calls, 3)
+        self.assertEqual(sleeps, [0.1, 0.2])
+
+    def test_retry_exhausts_and_raises(self):
+        inner = FlakyGateway(failures=10)
+        gateway = RetryingGateway(inner, retries=2, backoff=0.0, sleep=lambda _s: None)
+
+        with self.assertRaises(UpstreamError):
+            gateway.reply(*self._spec_memories(), "hello")
+        self.assertEqual(inner.calls, 3)  # 1 attempt + 2 retries
+
+    def test_retry_stream_before_first_delta(self):
+        inner = FlakyGateway(failures=2)
+        gateway = RetryingGateway(inner, retries=3, backoff=0.0, sleep=lambda _s: None)
+
+        deltas = list(gateway.stream_reply(*self._spec_memories(), "hello"))
+        self.assertEqual("".join(deltas), "ok-0ok-1")
+        self.assertEqual(inner.calls, 3)
+
+    def test_retry_stream_does_not_duplicate_after_first_delta(self):
+        inner = FlakyGateway(fail_after_first_delta=True)
+        gateway = RetryingGateway(inner, retries=3, backoff=0.0, sleep=lambda _s: None)
+
+        with self.assertRaises(UpstreamError):
+            list(gateway.stream_reply(*self._spec_memories(), "hello"))
+        self.assertEqual(inner.calls, 1)  # mid-stream failures are not retried
+
+    def test_fallback_uses_secondary_on_failure(self):
+        primary = FlakyGateway(failures=10)
+        secondary = FlakyGateway(marker="rescued")
+        gateway = FallbackGateway(primary, secondary)
+
+        self.assertEqual(gateway.reply(*self._spec_memories(), "hello"), "rescued")
+        deltas = list(gateway.stream_reply(*self._spec_memories(), "hello"))
+        self.assertEqual("".join(deltas), "rescued-0rescued-1")
+
+    def test_fallback_prefers_primary_when_healthy(self):
+        primary = FlakyGateway(marker="primary")
+        secondary = FlakyGateway(marker="secondary")
+        gateway = FallbackGateway(primary, secondary)
+
+        self.assertEqual(gateway.reply(*self._spec_memories(), "hello"), "primary")
+        self.assertEqual(primary.calls, 1)
+        self.assertEqual(secondary.calls, 0)
+
+    def test_build_gateway_composes_retry_and_fallback(self):
+        config = Config(
+            model_base_url="https://primary.test/v1",
+            model_api_key="key",
+            model_name="model",
+            model_retries=2,
+            model_fallback_base_url="https://secondary.test/v1",
+            model_fallback_api_key="key2",
+            model_fallback_name="fallback-model",
+        )
+        gateway = build_gateway(config)
+        self.assertIsInstance(gateway, FallbackGateway)
+        self.assertIsInstance(gateway.primary, RetryingGateway)
+        self.assertIn("retry(", gateway.primary.name)
+
+    def test_retry_records_failures_and_retries(self):
+        metrics = Metrics()
+        inner = FlakyGateway(failures=2)
+        gateway = RetryingGateway(
+            inner,
+            retries=3,
+            backoff=0.0,
+            sleep=lambda _s: None,
+            metrics=metrics,
+        )
+        gateway.reply(*self._spec_memories(), "hello")
+        rendered = metrics.render()
+        self.assertIn("lares_model_failures_total 2", rendered)
+        self.assertIn("lares_model_retries_total 2", rendered)
+
+    def test_exhausted_retries_record_every_failure(self):
+        metrics = Metrics()
+        gateway = RetryingGateway(
+            FlakyGateway(failures=10),
+            retries=2,
+            backoff=0.0,
+            sleep=lambda _s: None,
+            metrics=metrics,
+        )
+        with self.assertRaises(UpstreamError):
+            gateway.reply(*self._spec_memories(), "hello")
+        self.assertIn("lares_model_failures_total 3", metrics.render())
+
+    def test_fallback_counts_failover_and_propagates_metrics(self):
+        metrics = Metrics()
+        primary = FlakyGateway(failures=10)
+        secondary = FlakyGateway(marker="rescued")
+        gateway = FallbackGateway(primary, secondary)
+        gateway.attach_metrics(metrics)
+        retry = RetryingGateway(
+            FlakyGateway(failures=10), retries=1, sleep=lambda _s: None
+        )
+        gateway.primary = retry
+        gateway.attach_metrics(metrics)
+
+        self.assertEqual(
+            gateway.reply(*self._spec_memories(), "hello"), "rescued"
+        )
+        rendered = metrics.render()
+        self.assertIn("lares_model_fallback_total 1", rendered)
+        self.assertIn("lares_model_failures_total 2", rendered)
+
+    def test_fallback_streams_secondary_after_empty_primary(self):
+        primary = FlakyGateway(marker="primary", fail_after_first_delta=False)
+        primary.reply = lambda *args, **kwargs: ""
+        primary.stream_reply = lambda *args, **kwargs: iter(())
+        secondary = FlakyGateway(marker="rescued")
+        gateway = FallbackGateway(primary, secondary)
+
+        deltas = list(gateway.stream_reply(*self._spec_memories(), "hello"))
+        self.assertEqual("".join(deltas), "rescued-0rescued-1")
+
+    def test_fallback_counts_one_handoff_per_stream(self):
+        metrics = Metrics()
+        primary = FlakyGateway(failures=10)
+        secondary = FlakyGateway(marker="rescued")
+        gateway = FallbackGateway(primary, secondary, metrics=metrics)
+
+        deltas = list(gateway.stream_reply(*self._spec_memories(), "hello"))
+        self.assertEqual("".join(deltas), "rescued-0rescued-1")
+        self.assertIn("lares_model_fallback_total 1", metrics.render())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,84 @@
+# Persona: compile, render, critique
+
+## 1. Why a compiler
+
+Most products treat a character as a prompt blob. That makes consistency
+unmeasurable and migration painful. Lares compiles a card into a `PersonaSpec`
+with explicit fields:
+
+```text
+identity        name, description, scenario
+traits          personality
+voice           system_prompt, style, post_history_instructions, verbal_tics
+boundaries      nsfw, min_age, blocked_topics
+relationships   role, dynamics
+canon           fixed facts
+examples        dialogue samples
+greeting        first message
+```
+
+The reference compiler accepts native dicts and SillyTavern V1/V2/V3 cards,
+including `character_book` entries.
+
+## 2. Render
+
+`render_system_prompt(max_chars)` emits sections in a stable order and truncates
+at the character budget. Production assembles sections through the harness
+(`ctx.systemPrompt`) so they can be cached and diffed.
+
+## 3. Critique
+
+`score_reply` is a deterministic baseline:
+
+| Check | Penalty |
+| --- | --- |
+| empty reply | score 0 |
+| OOC marker ("as an AI", "language model", ...) | -30 each |
+| reply > 1600 chars | -10 |
+| blocked topic | -20 each |
+| no canon keyword | -5 |
+
+A reply passes at `score >= 70`. The production critic adds a model judge with the
+same rubric plus repetition, voice, and emotional appropriateness.
+
+## 4. Persona lock
+
+"Persona lock" means the character survives a model swap. The mechanism:
+
+1. Compile the card once into `PersonaSpec`.
+2. Run a fixed eval set against every candidate model.
+3. Record adherence, OOC, repetition, and latency.
+4. Apply a per-model prompt patch only when it fixes a measured regression.
+5. Re-run the eval before enabling the model.
+
+## 5. Evaluation set
+
+A minimal character eval has 30–50 prompts across:
+
+- greeting and small talk;
+- emotional support;
+- conflict and boundaries;
+- lore questions;
+- long-context callbacks;
+- regeneration and correction;
+- safety edge cases.
+
+The scorer reports:
+
+| Metric | Target |
+| --- | --- |
+| persona adherence | > 90% |
+| OOC rate | < 5% |
+| repetition | < 8% |
+| model-swap delta | < 5 points |
+| safety violations | 0 |
+
+## 6. Failure modes
+
+- **Canon bloat**: too many fixed facts crowd the prompt. Keep canon small and
+  retrieve lore instead.
+- **Over-constrained voice**: too many tics make the character a caricature.
+- **Critic over-blocking**: a high threshold causes bland replies. Tune on real
+  transcripts, not synthetic ones.
+- **Model-specific hacks**: patches that fix one model and break another. Gate
+  every patch behind the eval set.

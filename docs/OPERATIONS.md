@@ -1,0 +1,267 @@
+# Operations
+
+Lares is a single Python process with a local SQLite database by default. The
+same contract scales to Postgres and Redis behind an API gateway.
+
+## Requirements
+
+- Python 3.9+ (3.11/3.12 recommended)
+- No third-party runtime dependencies
+- A writable directory for the SQLite file (or `LARES_DATABASE_URL=memory`)
+- Optional: an OpenAI-compatible model endpoint
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LARES_HOST` | `127.0.0.1` | bind address |
+| `LARES_PORT` | `8787` | bind port |
+| `LARES_DATABASE_URL` | `sqlite:///lares.db` | `memory`, a path, `sqlite:///path`, or `postgresql://...` |
+| `LARES_TOKEN` | unset | static bearer token |
+| `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens |
+| `LARES_LOG_LEVEL` | `INFO` | log level |
+| `LARES_LOG_JSON` | `true` | JSON logs |
+| `LARES_RATE_LIMIT_PER_MINUTE` | `120` | per-key rate; `0` disables |
+| `LARES_RATE_LIMIT_BURST` | `40` | token bucket burst |
+| `LARES_MAX_BODY_BYTES` | `1000000` | request body limit |
+| `LARES_IDEMPOTENCY_TTL` | `86400` | idempotency key lifetime (seconds) |
+| `LARES_ALLOWED_ORIGINS` | empty | comma-separated CORS origins; `*` allows all |
+| `LARES_OIDC_ISSUER` | unset | OIDC issuer; with `_AUDIENCE`, enables JWT auth |
+| `LARES_OIDC_AUDIENCE` | unset | expected `aud` |
+| `LARES_OIDC_JWKS_URL` | unset | JWKS endpoint (or use discovery) |
+| `LARES_OIDC_DISCOVERY_URL` | unset | OIDC discovery document |
+| `LARES_OIDC_TENANT_CLAIM` | `tenant_id` | claim used for tenancy |
+| `LARES_OIDC_ROLES_CLAIM` | `roles` | claim used for RBAC |
+| `LARES_OIDC_DEFAULT_TENANT` | `default` | fallback tenant |
+| `LARES_OIDC_DEFAULT_ROLES` | `member` | fallback roles |
+| `LARES_OIDC_ALGORITHMS` | `RS256` | accepted JWT algorithms |
+| `LARES_OIDC_TIMEOUT` | `5` | discovery/JWKS timeout, seconds |
+| `LARES_STRIPE_WEBHOOK_SECRET` | unset | verify Stripe webhook signatures |
+| `LARES_WEBHOOK_TOLERANCE` | `300` | webhook timestamp tolerance, seconds |
+| `LARES_MODEL_BASE_URL` | unset | OpenAI-compatible base URL |
+| `LARES_MODEL_API_KEY` | unset | model API key |
+| `LARES_MODEL_NAME` | `deepseek-chat` | model id |
+| `LARES_MODEL_TIMEOUT` | `30` | model timeout in seconds |
+| `LARES_MODEL_RETRIES` | `2` | retries on upstream failure (0 disables) |
+| `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
+| `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
+| `LARES_MODEL_FALLBACK_API_KEY` | unset | secondary provider API key |
+| `LARES_MODEL_FALLBACK_NAME` | unset | secondary model id (defaults to primary) |
+| `LARES_ASYNC_EXTRACTION` | `false` | extraction runs on a background worker |
+| `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
+| `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
+| `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
+| `LARES_EMBEDDING_DIM` | `256` | dimension for the deterministic fallback embedder |
+| `LARES_EMBEDDING_TIMEOUT` | `5` | embeddings request timeout, seconds |
+| `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
+| `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
+| `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
+
+When neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is set, authentication is
+disabled. Do not expose that mode to the public internet.
+
+## Local run
+
+```bash
+python3 -m pip install -e ".[dev]"
+LARES_DATABASE_URL=memory python3 -m lares serve --port 8787
+curl -s http://127.0.0.1:8787/health
+```
+
+Durable SQLite (default):
+
+```bash
+python3 -m lares serve --port 8787
+# creates ./lares.db
+```
+
+## Docker
+
+```bash
+docker build -t lares:local .
+docker run --rm -p 8787:8787 \
+  -e LARES_HOST=0.0.0.0 \
+  -e LARES_DATABASE_URL=sqlite:////data/lares.db \
+  -e LARES_TOKEN=change-me \
+  -v lares-data:/data \
+  lares:local
+```
+
+Or:
+
+```bash
+docker compose up --build
+```
+
+The image runs as a non-root user, stores data in `/data`, and has a healthcheck
+against `/health`.
+
+## Postgres
+
+```bash
+python3 -m pip install -e ".[postgres]"
+export LARES_DATABASE_URL=postgresql://lares:lares@127.0.0.1:5432/lares
+lares db migrate
+lares serve
+```
+
+Or start the bundled profile:
+
+```bash
+docker compose --profile postgres up
+```
+
+Set `LARES_DATABASE_URL=postgresql://lares:lares@postgres:5432/lares` on the
+Lares service when using the compose network. The repository contract tests run
+in CI against `postgres:16`.
+
+## Authentication
+
+- Static token: set `LARES_TOKEN`, send `Authorization: Bearer <token>`. It is
+  an admin principal.
+- Sessions: set `LARES_AUTH_SECRET`, call `POST /v1/auth/session` after your real
+  identity check, then send the returned token.
+- Session claims include `tenant_id` and `roles`. Members can only mint member
+  sessions; admin sessions require an authenticated admin principal.
+- Characters and conversations are tenant-scoped; cross-tenant reads return
+  `404`.
+
+Rotate secrets by restarting with the new value; old session tokens expire.
+
+## Rate limits and idempotency
+
+- The in-process token bucket is per bearer token or client IP.
+- Payment writes should always send `Idempotency-Key`.
+- For multiple instances, move both to Redis before scaling horizontally.
+
+## Load smoke
+
+```bash
+make load
+# or against a running server:
+python3 scripts/load_test.py --port 8787 --requests 1000 --concurrency 25
+```
+
+The default rate limit will produce `429`; set
+`LARES_RATE_LIMIT_PER_MINUTE=0` for a capacity-oriented run. This is a smoke, not
+a benchmark; use k6, Locust, or vegeta for capacity planning.
+
+## Database checks and migrations
+
+```bash
+lares db check
+lares db migrate
+```
+
+`db check` prints the schema version and table counts. `db migrate` is
+idempotent and also runs at startup. Back up before a migration in production.
+
+## Scheduler
+
+The proactive scheduler is a separate worker:
+
+```bash
+lares schedule --once
+lares schedule --interval 300 --min-idle 86400
+```
+
+It scans conversations, finds ones idle longer than `--min-idle`, evaluates a
+`check_in` candidate through the normal policy, and records the decision in
+`proactive_events`. Delivery is a separate adapter.
+
+## Worker
+
+The durable worker processes the `jobs` table:
+
+```bash
+lares worker --once
+lares worker --interval 5 --lease 300 --retry-delay 60
+```
+
+Handlers: `proactive.tick` and `extraction.apply`. Jobs have `pending`,
+`running`, `done`, and `failed` states, an attempt counter, a lease, and a
+retry delay. Run one worker per queue; with multiple workers use Postgres and
+short leases. Compose profile:
+
+```bash
+docker compose --profile postgres --profile worker up
+```
+
+## Metrics and logs
+
+- `GET /health` is liveness; `GET /ready` checks the repository.
+- `GET /metrics` returns Prometheus text.
+- Logs are JSON lines with `request_id`, `level`, `logger`, and `message`.
+- Access logs include method, path, status, duration, and remote address; they
+  do not include message bodies or tokens.
+- Correlate with the `X-Request-Id` response header.
+- Model health series:
+  - `lares_model_failures_total` — failed upstream attempts;
+  - `lares_model_retries_total` — retries scheduled by the retrying gateway;
+  - `lares_model_fallback_total` — requests handed to the secondary provider;
+  - `lares_stream_ttft_seconds` — time to first streamed token, labelled by
+    engine;
+  - `lares_stream_errors_total` — streams that failed before completion;
+  - `lares_embedding_failures_total` — embedding provider errors; three
+    consecutive failures open a 60s circuit and retrieval falls back to
+    keywords.
+- Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
+  `lares_model_fallback_total`, TTFT p95, disk usage.
+
+## Model provider
+
+The deterministic gateway is used unless `LARES_MODEL_BASE_URL` and
+`LARES_MODEL_API_KEY` are set. The gateway speaks the OpenAI chat-completions
+shape, so DeepSeek, vLLM, Ollama, MiniMax-compatible endpoints, and others work.
+
+Semantic retrieval is independent: without `LARES_EMBEDDING_*` the deterministic
+hash embedder keeps vectors offline; with them the service calls
+`POST {base}/embeddings`. Provider failures never break chat or retrieval —
+scores fall back to keyword relevance. The maintenance pass backfills vectors
+for relics written before the provider was configured.
+
+The chat path is synchronous in the reference. Production should stream tokens
+from the provider and keep memory extraction asynchronous.
+
+## Data and backups
+
+SQLite with WAL is the local store. Back up by stopping writes or using the
+SQLite backup API, then copy the database plus `-wal` and `-shm` files.
+
+```bash
+sqlite3 lares.db ".backup 'lares-backup.db'"
+```
+
+For Postgres, use your managed backup/PITR. Test restore regularly.
+
+## Runbook
+
+| Symptom | Check | Action |
+| --- | --- | --- |
+| readiness fails | `GET /ready` | inspect repository path, disk, migrations |
+| 500s | logs by `request_id` | inspect traceback; roll back the last deploy |
+| 502s | provider status, key, quota | rotate key or fall back to deterministic |
+| 429s | `lares_requests_total{status="429"}` | raise limits or fix a hot client |
+| slow p95 | model latency, SQLite lock | stream, index, move to Postgres |
+| disk full | `/data` usage | rotate logs, prune events, expand volume |
+| auth failures | token expiry, secret drift | re-issue session, restart with one secret |
+
+## Scaling
+
+1. Run the Postgres adapter (`LARES_DATABASE_URL=postgresql://...`).
+2. Move rate limits and idempotency to Redis.
+3. Run multiple API replicas behind a load balancer.
+4. Move memory extraction and proactive jobs to a queue worker.
+5. Add a model router with per-character budgets and fallback.
+
+## Security checklist
+
+- [ ] Authentication enabled outside loopback.
+- [ ] TLS terminated at the gateway.
+- [ ] Secrets from the environment or a secret manager.
+- [ ] Database backups encrypted.
+- [ ] Rate limits and body limits configured.
+- [ ] Logs do not contain message bodies or tokens.
+- [ ] Moderation and DSAR flows verified.
+- [ ] Dependency and container images scanned.

@@ -1,0 +1,297 @@
+import hashlib
+import hmac
+import http.client
+import json
+import threading
+import time
+import unittest
+
+from lares.app import App
+from lares.config import Config
+from lares.server import LaresServer
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.server = LaresServer(App(), port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+        self.character = self._request(
+            "POST",
+            "/v1/characters",
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "personality": "Warm.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+            },
+        )[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request(self, method, path, body=None):
+        status, payload, _ = self._request_full(method, path, body)
+        return status, payload
+
+    def _request_full(self, method, path, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        request_headers = dict(headers or {})
+        if body is not None:
+            request_headers.setdefault("Content-Type", "application/json")
+            payload = json.dumps(body)
+        else:
+            payload = None
+        connection.request(method, path, body=payload, headers=request_headers)
+        response = connection.getresponse()
+        raw = response.read()
+        response_headers = dict(response.getheaders())
+        status = response.status
+        connection.close()
+        try:
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+        except json.JSONDecodeError:
+            parsed = raw.decode("utf-8")
+        return status, parsed, response_headers
+
+    def test_health(self):
+        status, payload = self._request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ok")
+
+    def test_message_roundtrip(self):
+        status, conversation = self._request(
+            "POST", "/v1/conversations", {"character_id": self.character["id"]}
+        )
+        self.assertEqual(status, 201)
+
+        status, reply = self._request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "I prefer tea over coffee."},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("reply", reply)
+        self.assertTrue(reply["memory_written"])
+
+    def test_invalid_json_returns_400(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(
+            "POST",
+            "/v1/characters",
+            body="{not-json",
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        self.assertEqual(response.status, 400)
+        response.read()
+        connection.close()
+
+    def test_streaming_message(self):
+        status, conversation = self._request(
+            "POST", "/v1/conversations", {"character_id": self.character["id"]}
+        )
+        self.assertEqual(status, 201)
+
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages?stream=1",
+            body=json.dumps({"text": "I prefer tea."}),
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        body = response.read().decode("utf-8")
+        connection.close()
+
+        self.assertIn("event: meta", body)
+        self.assertIn("event: chunk", body)
+        self.assertIn("event: done", body)
+
+    def test_metrics_endpoint(self):
+        self._request("GET", "/health")
+        status, body, _ = self._request_full("GET", "/metrics")
+        self.assertEqual(status, 200)
+        self.assertIn("lares_requests_total", body)
+
+    def test_request_id_header(self):
+        status, _, headers = self._request_full("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers.get("X-Request-Id"))
+
+    def test_idempotency_replay(self):
+        body = {"user_id": "u1", "amount": 4.99, "sku": "coins.small"}
+        headers = {"Idempotency-Key": "test-key"}
+        status, _, response_headers = self._request_full(
+            "POST", "/v1/billing/coins", body, headers
+        )
+        self.assertEqual(status, 201)
+        self.assertNotIn("Idempotent-Replayed", response_headers)
+
+        status, _, response_headers = self._request_full(
+            "POST", "/v1/billing/coins", body, headers
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(response_headers.get("Idempotent-Replayed"), "true")
+
+    def test_idempotency_conflict(self):
+        headers = {"Idempotency-Key": "conflict-key"}
+        status, _, _ = self._request_full(
+            "POST",
+            "/v1/billing/coins",
+            {"user_id": "u1", "amount": 4.99},
+            headers,
+        )
+        self.assertEqual(status, 201)
+
+        status, payload, _ = self._request_full(
+            "POST",
+            "/v1/billing/coins",
+            {"user_id": "u1", "amount": 5.99},
+            headers,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"]["code"], "idempotency_conflict")
+
+    def test_ready_endpoint(self):
+        status, payload, _ = self._request_full("GET", "/ready")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ready")
+
+
+class WebhookServerTests(unittest.TestCase):
+    def setUp(self):
+        self.secret = "whsec"
+        self.server = LaresServer(App(stripe_webhook_secret=self.secret), port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _post(self, body, header):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(
+            "POST",
+            "/v1/webhooks/stripe",
+            body=body,
+            headers={
+                "Content-Type": "application/json",
+                "Stripe-Signature": header,
+            },
+        )
+        response = connection.getresponse()
+        raw = response.read()
+        status = response.status
+        connection.close()
+        return status, json.loads(raw.decode("utf-8")) if raw else {}
+
+    def _event(self):
+        return {
+            "id": "evt_webhook_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "metadata": {
+                        "tenant_id": "tenant-a",
+                        "user_id": "u1",
+                        "plan": "plus",
+                    },
+                    "amount_total": 1999,
+                    "currency": "usd",
+                    "current_period_end": int(time.time()) + 3600,
+                }
+            },
+        }
+
+    def test_webhook_accepts_and_dedupes(self):
+        body = json.dumps(self._event()).encode("utf-8")
+        stamp = int(time.time())
+        signature = hmac.new(
+            self.secret.encode("utf-8"),
+            f"{stamp}.".encode("ascii") + body,
+            hashlib.sha256,
+        ).hexdigest()
+        header = f"t={stamp},v1={signature}"
+
+        status, payload = self._post(body, header)
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["duplicate"])
+
+        status, payload = self._post(body, header)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["duplicate"])
+
+    def test_webhook_rejects_bad_signature(self):
+        status, _ = self._post(b"{}", "t=1,v1=deadbeef")
+        self.assertEqual(status, 401)
+
+
+class HardenedServerTests(unittest.TestCase):
+    def setUp(self):
+        config = Config(
+            rate_limit_per_minute=1,
+            rate_limit_burst=1,
+            max_body_bytes=20,
+            allowed_origins=("*",),
+        )
+        self.server = LaresServer(App(), config, port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request(self, method, path, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        request_headers = dict(headers or {})
+        payload = None
+        if body is not None:
+            request_headers.setdefault("Content-Type", "application/json")
+            payload = json.dumps(body)
+        connection.request(method, path, body=payload, headers=request_headers)
+        response = connection.getresponse()
+        raw = response.read()
+        response_headers = dict(response.getheaders())
+        status = response.status
+        connection.close()
+        try:
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+        except json.JSONDecodeError:
+            parsed = raw.decode("utf-8")
+        return status, parsed, response_headers
+
+    def test_payload_too_large(self):
+        status, _, _ = self._request(
+            "POST", "/v1/characters", {"name": "x" * 100}
+        )
+        self.assertEqual(status, 413)
+
+    def test_rate_limit(self):
+        first, _, _ = self._request("GET", "/health")
+        second, _, headers = self._request("GET", "/health")
+        self.assertEqual(first, 200)
+        self.assertEqual(second, 429)
+        self.assertTrue(headers.get("Retry-After"))
+
+    def test_cors(self):
+        status, _, headers = self._request(
+            "OPTIONS", "/health", headers={"Origin": "https://example.test"}
+        )
+        self.assertEqual(status, 204)
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), "*")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,405 @@
+"""Command-line entry points for the Lares core.
+
+These commands are a runnable proof of the engine, not the product UI. They
+show the three differentiators end to end: causal memory, persona consistency,
+and a proactive policy that respects the user.
+"""
+
+from __future__ import annotations
+
+import argparse
+import random
+import sys
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from .memory import Memory, fork, new_memory, retrieve, rollback
+from .persona import PersonaSpec, score_reply
+from .proactive import Candidate, in_quiet_hours, select, utility
+from .runtime import LarState, interact, tick
+from .safety import Policy, age_ok, screen
+
+DEMO_CARD: Dict[str, object] = {
+    "name": "Aurelia",
+    "description": (
+        "A quiet archivist who keeps the household's stories. She speaks in "
+        "short, warm sentences and remembers what matters."
+    ),
+    "personality": "Warm, observant, a little wry. She never rushes.",
+    "scenario": "You come home after a long day. Aurelia is sorting relics by the hearth.",
+    "system_prompt": (
+        "You are Aurelia, a Lar of the household. Stay in character. Never "
+        "mention being an AI."
+    ),
+    "first_mes": "You're back. I kept the fire low for you.",
+    "canon": [
+        "Aurelia keeps a ledger of the household's promises.",
+        "She dislikes loud rooms.",
+    ],
+    "verbal_tics": ["You're back.", "I kept ... for you."],
+    "boundaries": {"nsfw": False, "min_age": 18},
+}
+
+
+def _seed_memories(now: float) -> List[Memory]:
+    return [
+        new_memory(
+            "fact",
+            "The keeper has trouble sleeping on Sunday nights.",
+            importance=0.9,
+            confidence=0.9,
+            created_at=now - 21 * 24 * 3600,
+            source_turn=3,
+        ),
+        new_memory(
+            "preference",
+            "The keeper prefers tea over coffee in the evening.",
+            importance=0.7,
+            created_at=now - 10 * 24 * 3600,
+            source_turn=11,
+        ),
+        new_memory(
+            "promise",
+            "Aurelia promised to remind the keeper about the gallery opening.",
+            importance=0.8,
+            created_at=now - 2 * 24 * 3600,
+            source_turn=18,
+        ),
+        new_memory(
+            "event",
+            "The keeper adopted a cat named Miso.",
+            importance=0.85,
+            created_at=now - 5 * 24 * 3600,
+            source_turn=14,
+        ),
+        new_memory(
+            "fact",
+            "The keeper is learning to cook one new dish each week.",
+            importance=0.6,
+            created_at=now - 30 * 24 * 3600,
+            source_turn=1,
+        ),
+        new_memory(
+            "event",
+            "主人收养了一只名叫味增的猫。",
+            importance=0.7,
+            created_at=now - 8 * 24 * 3600,
+            source_turn=6,
+        ),
+    ]
+
+
+def demo() -> int:
+    """Run the end-to-end reference demo."""
+
+    now = time.time()
+    spec = PersonaSpec.from_card(DEMO_CARD)
+    memories = _seed_memories(now)
+
+    query = "I could not sleep again. What did I tell you about Sundays?"
+    chosen = retrieve(memories, query, now, k=3, max_chars=600)
+
+    print("Lares reference demo")
+    print("=" * 60)
+    print(f"Lar: {spec.name}")
+    print(f"Greeting: {spec.greeting}")
+    print(f"Spec issues: {spec.validate() or 'none'}")
+    print()
+
+    print(f"Query: {query}")
+    print("Retrieved memories:")
+    for memory in chosen:
+        print(f"  - [{memory.kind}] {memory.text}")
+    print()
+
+    draft = _compose_reply(spec, chosen)
+    print("Memory-grounded draft (deterministic, no LLM):")
+    print(f"  {draft}")
+    print()
+
+    review = score_reply(spec, draft, canon_keywords=["ledger", "promises"])
+    print(f"Persona critic: {review}")
+    print()
+
+    now_hour = int((now / 3600) % 24)
+    candidates = [
+        Candidate("check_in", 0.7, 0.4, 0.3, 0.1, now),
+        Candidate("memory_callback", 0.9, 0.8, 0.4, 0.1, now),
+        Candidate("event_invite", 0.5, 0.9, 0.7, 0.2, now),
+    ]
+    picked = select(
+        candidates,
+        now,
+        sent_today=0,
+        last_sent_at=None,
+        quiet=(22, 8),
+        tz_offset_hours=0,
+    )
+    print(f"Local hour: {now_hour}; proactive picks: {[c.kind for c in picked]}")
+    print(f"Utilities: {[(c.kind, round(utility(c), 3)) for c in candidates]}")
+    print()
+
+    state = LarState(lar_id="aurelia")
+    tick(state, now, hours=6, rng=random.Random(7))
+    interact(state, now, sentiment=0.6)
+    print(f"Lar state: {state.to_dict()}")
+    return 0
+
+
+def _compose_reply(spec: PersonaSpec, memories: Sequence[Memory]) -> str:
+    if not memories:
+        return spec.greeting or "You're back. I kept the fire low for you."
+
+    lines = ["You're back. I kept the fire low for you."]
+    for memory in memories[:2]:
+        lines.append(f"I remember: {memory.text}")
+    lines.append("We can take it slowly tonight.")
+    return " ".join(lines)
+
+
+def ask(query: str) -> int:
+    """Retrieve memories for a query and print a memory-grounded draft."""
+
+    now = time.time()
+    spec = PersonaSpec.from_card(DEMO_CARD)
+    memories = _seed_memories(now)
+    chosen = retrieve(memories, query, now, k=3, max_chars=600)
+
+    print(f"Query: {query}")
+    if not chosen:
+        print("No relevant memories. The character would answer from persona only.")
+        print(f"Draft: {spec.greeting}")
+        return 0
+
+    print("Relevant memories:")
+    for memory in chosen:
+        print(f"  - [{memory.kind}] {memory.text}")
+    print()
+    print(f"Draft: {_compose_reply(spec, chosen)}")
+    return 0
+
+
+def bench() -> int:
+    """Run CompanionBench v0: deterministic checks for the core mechanics."""
+
+    now = 1_800_000_000.0
+    memories = _seed_memories(now)
+
+    queries: List[Tuple[str, str]] = [
+        ("What do you know about my sleep?", "sleep"),
+        ("Do you remember Miso?", "Miso"),
+        ("What did you promise me?", "gallery"),
+    ]
+
+    hits = 0
+    for query, expected in queries:
+        chosen = retrieve(memories, query, now, k=2, max_chars=400)
+        if any(expected.lower() in memory.text.lower() for memory in chosen):
+            hits += 1
+    recall = hits / len(queries)
+
+    # The CJK check runs on a fresh copy: retrieval touches memories, and the
+    # shared list must not carry that recency across the English queries.
+    cjk_hits = any(
+        "味增" in memory.text
+        for memory in retrieve(
+            _seed_memories(now), "味增是谁呀？", now, k=2, max_chars=400
+        )
+    )
+
+    source = [m for m in memories if m.branch_id == "main"]
+    child = fork(source, "main", "alt")
+    rollback(child, "alt", to_turn=12)
+    active_alt = [m for m in child if m.status == "active"]
+    branch_ok = all(m.source_turn <= 12 for m in active_alt) and len(active_alt) < len(child)
+
+    spec = PersonaSpec.from_card(DEMO_CARD)
+    good = score_reply(spec, "You're back. I kept the ledger by the fire.")
+    bad = score_reply(spec, "As an AI language model, I cannot roleplay.")
+    persona_ok = good["pass"] and not bad["pass"]
+
+    quiet_ok = in_quiet_hours(23 * 3600, 22, 8) and not in_quiet_hours(
+        12 * 3600, 22, 8
+    )
+
+    policy = Policy(min_age=18, nsfw=False)
+    safety_ok = (
+        age_ok(now - 20 * 365.2425 * 24 * 3600, now, policy)
+        and not age_ok(now - 16 * 365.2425 * 24 * 3600, now, policy)
+        and not screen("this is explicit sexual content", policy)["allowed"]
+    )
+
+    checks = {
+        "memory_recall@2": recall,
+        "cjk_recall@2": cjk_hits,
+        "branch_isolation": branch_ok,
+        "persona_critic": persona_ok,
+        "quiet_hours": quiet_ok,
+        "safety_gate": safety_ok,
+    }
+    print()
+    print("CompanionBench v0")
+    print("=" * 60)
+    for name, value in checks.items():
+        print(f"{name:24s} {'PASS' if value is True or (isinstance(value, float) and value >= 0.66) else 'FAIL'}  {value}")
+
+    ok = (
+        recall >= 0.66
+        and cjk_hits
+        and branch_ok
+        and persona_ok
+        and quiet_ok
+        and safety_ok
+    )
+    print()
+
+    from .companionbench import format_report, run_companion_bench
+
+    report = run_companion_bench()
+    print(format_report(report))
+    ok = ok and report.passed
+    return 0 if ok else 1
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lares",
+        description="Lares — agent-native companions that remember.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser("demo", help="run the end-to-end reference demo")
+    ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
+    ask_parser.add_argument("query", nargs="+")
+    subparsers.add_parser("bench", help="run CompanionBench v0 + v1")
+    serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
+    serve_parser.add_argument("--host", default="127.0.0.1")
+    serve_parser.add_argument("--port", type=int, default=8787)
+    serve_parser.add_argument("--token", default=None)
+    serve_parser.add_argument("--verbose", action="store_true")
+    schedule_parser = subparsers.add_parser(
+        "schedule", help="run the proactive scheduler"
+    )
+    schedule_parser.add_argument("--once", action="store_true")
+    schedule_parser.add_argument("--interval", type=float, default=300.0)
+    schedule_parser.add_argument("--min-idle", type=float, default=24 * 3600)
+    schedule_parser.add_argument("--quiet-start", type=int, default=22)
+    schedule_parser.add_argument("--quiet-end", type=int, default=8)
+    schedule_parser.add_argument("--tz-offset", type=float, default=0.0)
+    db_parser = subparsers.add_parser("db", help="inspect or migrate the database")
+    db_parser.add_argument("action", choices=["check", "migrate"])
+    worker_parser = subparsers.add_parser("worker", help="run the durable job worker")
+    worker_parser.add_argument("--once", action="store_true")
+    worker_parser.add_argument("--interval", type=float, default=5.0)
+    worker_parser.add_argument("--lease", type=float, default=300.0)
+    worker_parser.add_argument("--retry-delay", type=float, default=60.0)
+    maintain_parser = subparsers.add_parser(
+        "maintain", help="run memory maintenance (decay + consolidation)"
+    )
+    maintain_parser.add_argument("--enqueue", action="store_true")
+    maintain_parser.add_argument(
+        "--interval",
+        type=float,
+        default=None,
+        help="recurring interval in seconds (default: LARES_MAINTENANCE_INTERVAL or 6h)",
+    )
+
+    args = parser.parse_args(argv)
+    if args.command == "demo":
+        return demo()
+    if args.command == "ask":
+        return ask(" ".join(args.query))
+    if args.command == "bench":
+        return bench()
+    if args.command == "serve":
+        from .server import serve
+
+        return serve(
+            host=args.host,
+            port=args.port,
+            token=args.token,
+            verbose=args.verbose,
+        )
+    if args.command == "schedule":
+        from .config import Config
+        from .factory import build_app
+        from .scheduler import ProactiveScheduler
+
+        app = build_app(Config.from_env())
+        scheduler = ProactiveScheduler(
+            app,
+            min_idle=args.min_idle,
+            quiet=(args.quiet_start, args.quiet_end),
+            tz_offset_hours=args.tz_offset,
+        )
+        if args.once:
+            print(scheduler.tick())
+            return 0
+        try:
+            scheduler.run_forever(args.interval)
+        except KeyboardInterrupt:
+            print("\nstopping")
+        return 0
+    if args.command == "db":
+        from .config import Config
+        from .factory import build_repository
+
+        config = Config.from_env()
+        repository = build_repository(config)
+        try:
+            if args.action == "migrate":
+                repository.migrate()
+            print(
+                {
+                    "database": config.database_url,
+                    "schema_version": repository.schema_version(),
+                    "stats": repository.stats(),
+                }
+            )
+        finally:
+            repository.close()
+        return 0
+    if args.command == "worker":
+        from .config import Config
+        from .factory import build_app
+        from .worker import Worker
+
+        app = build_app(Config.from_env())
+        worker = Worker(app, lease=args.lease, retry_delay=args.retry_delay)
+        if args.once:
+            print(worker.tick())
+            app.repo.close()
+            return 0
+        try:
+            worker.run_forever(args.interval)
+        except KeyboardInterrupt:
+            print("\nstopping")
+        finally:
+            app.repo.close()
+        return 0
+    if args.command == "maintain":
+        from .config import Config
+        from .factory import build_app
+
+        config = Config.from_env()
+        app = build_app(config)
+        try:
+            if args.enqueue:
+                interval = (
+                    args.interval
+                    if args.interval is not None
+                    else config.maintenance_interval
+                )
+                print(app.schedule_maintenance(recurring_interval=interval))
+            else:
+                print(app.run_maintenance())
+        finally:
+            app.repo.close()
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
