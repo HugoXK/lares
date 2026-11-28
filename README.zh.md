@@ -14,9 +14,9 @@
 
 <p align="center">
   <a href="https://github.com/HugoXK/lares/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/HugoXK/lares/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.9-3776AB?logo=python&logoColor=white">
+  <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.11-3776AB?logo=python&logoColor=white">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-success">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-288-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-289-brightgreen">
   <img alt="Coverage" src="https://img.shields.io/badge/coverage-87%25-green">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache_2.0-green"></a>
   <img alt="Status" src="https://img.shields.io/badge/status-v0.1%20in%20development-f59e0b">
@@ -30,7 +30,7 @@
 
 ---
 
-> **状态：** `v0.1.0` 开发中（2026-11）。引擎、HTTP 服务与参考适配器已实现并通过测试：**288 个测试**、**87% 覆盖率**、CompanionBench v0 + v1 通过、`ruff` 干净。DeepSeek Harness 插件、移动端和模型侧评审器是下一步。这是生产形态的参考实现，不是完成态的消费级 App。
+> **状态：** `v0.1.0` 开发中（2026-11）。引擎、HTTP 服务与参考适配器已实现并通过测试：**289 个测试**、**87% 覆盖率**、CompanionBench v0 + v1 通过、`ruff` 干净。DeepSeek Harness 插件、移动端和模型侧评审器是下一步。这是生产形态的参考实现，不是完成态的消费级 App。
 
 Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住三件大多数聊天产品保不住的事：
 
@@ -153,7 +153,7 @@ Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住�
 | 指标 | 数值 |
 | --- | --- |
 | 运行时依赖 | 0（仅标准库） |
-| 测试套件 | 288 个测试，本地跳过 14 个可选集成测试 |
+| 测试套件 | 289 个测试，本地跳过 14 个可选集成测试 |
 | 覆盖率 | 87%（门槛 80%） |
 | Schema | v7（`memory_embeddings`、租户、任务、幂等） |
 | CompanionBench | v0 + v1 通过 |
@@ -283,7 +283,7 @@ flowchart TB
 
 ## 快速开始
 
-要求：**Python 3.9+**。无第三方运行时依赖。
+要求：**Python 3.11+**。无第三方运行时依赖。
 
 ```bash
 git clone https://github.com/HugoXK/lares.git
@@ -625,7 +625,7 @@ make demo        # 确定性端到端 demo
 python3 -m pip install -e ".[dev]"
 ```
 
-测试使用内存仓储和模型/嵌入器的 fake，不需要网络。CI 在 Python 3.9、3.11、3.12 上跑测试，在 3.12 上 lint 和覆盖率门槛，启动服务探测 `/health`，构建 Docker 镜像，并对 `postgres:16` 跑仓储契约。
+测试使用内存仓储和模型/嵌入器的 fake，不需要网络。CI 在 Python 3.11、3.12、3.13 上跑测试，在 3.12 上 lint 和覆盖率门槛，启动服务探测 `/health`，构建 Docker 镜像，并对 `postgres:16` 跑仓储契约。
 
 - **测试先行。** 每个可能回归的机制都要有测试：记忆、人格、主动、安全、流式、存储、租户。
 - **内核保持零依赖。** 引入依赖需要不可回避的理由，并在 PR 里说明。
@@ -657,7 +657,7 @@ python3 -m pip install -e ".[dev]"
 | `lares/payments.py` | 计费账本 + Stripe webhook 校验 |
 | `lares/config.py`、`lares/factory.py` | 环境配置 + 组合根 |
 | `lares/openapi.json` | OpenAPI 3 文档 |
-| `tests/` | 288 个 `unittest` 测试，使用 fake |
+| `tests/` | 289 个 `unittest` 测试，使用 fake |
 | `docs/` | 设计、架构、API、记忆、人格、运维、安全 |
 | `examples/` | SillyTavern V2 示例卡 |
 | `plugins/dsh-plugin-lares/` | DeepSeek Harness 桥接骨架 |

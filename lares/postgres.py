@@ -256,9 +256,15 @@ def upsert_sql(
     before interpolating.
     """
 
-    conflict_columns = (
-        (conflict,) if isinstance(conflict, str) else tuple(conflict)
-    )
+    if isinstance(conflict, str):
+        raw = conflict.strip()
+        if raw.startswith("(") and raw.endswith(")"):
+            raw = raw[1:-1]
+        conflict_columns = tuple(
+            part.strip() for part in raw.split(",") if part.strip()
+        )
+    else:
+        conflict_columns = tuple(conflict)
     placeholders = ", ".join("?" for _ in columns)
     updates = ", ".join(
         f"{column} = EXCLUDED.{column}"
@@ -587,7 +593,7 @@ class PostgresRepository(SqliteRepository):
                 "interactions",
                 "last_interaction_at",
             ),
-            "(character_id, user_id)",
+            ("character_id", "user_id"),
             (
                 relationship["character_id"],
                 relationship["user_id"],
@@ -690,7 +696,7 @@ class PostgresRepository(SqliteRepository):
         self._upsert(
             "subscriptions",
             ("tenant_id", "user_id", "plan", "status", "expires_at", "updated_at"),
-            "(tenant_id, user_id)",
+            ("tenant_id", "user_id"),
             (
                 subscription.get("tenant_id", "default"),
                 subscription["user_id"],
@@ -811,7 +817,7 @@ class PostgresRepository(SqliteRepository):
         self._upsert(
             "blocks",
             ("tenant_id", "user_id", "target_id", "created_at"),
-            "(tenant_id, user_id, target_id)",
+            ("tenant_id", "user_id", "target_id"),
             (tenant_id or "default", user_id, target_id, time.time()),
         )
 

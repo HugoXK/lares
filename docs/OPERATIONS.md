@@ -5,7 +5,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 
 ## Requirements
 
-- Python 3.9+ (3.11/3.12 recommended)
+- Python 3.11+ (3.12 recommended)
 - No third-party runtime dependencies
 - A writable directory for the SQLite file (or `LARES_DATABASE_URL=memory`)
 - Optional: an OpenAI-compatible model endpoint

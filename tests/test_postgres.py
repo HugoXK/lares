@@ -25,6 +25,11 @@ class UpsertSqlTests(unittest.TestCase):
         self.assertIn("created_at = EXCLUDED.created_at", sql)
         self.assertNotIn("tenant_id = EXCLUDED.tenant_id", sql)
 
+    def test_parenthesized_conflict_string_is_normalized(self):
+        sql = upsert_sql("pairs", ("a", "b", "c"), "(a, b)")
+        self.assertIn("ON CONFLICT (a, b)", sql)
+        self.assertNotIn("((", sql)
+
     def test_conflict_only_columns_do_nothing(self):
         sql = upsert_sql("pairs", ("a", "b"), ("a", "b"))
         self.assertTrue(sql.endswith("DO NOTHING"))
