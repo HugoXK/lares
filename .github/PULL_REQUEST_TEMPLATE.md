@@ -9,7 +9,7 @@
 
 ## Verification
 
-- [ ] `make ci` passes (lint, 285 tests, CompanionBench v0 + v1, coverage)
+- [ ] `make ci` passes (lint, 288 tests, CompanionBench v0 + v1, coverage)
 - [ ] A regression test covers the changed mechanic
 - [ ] `README.md`, `README.zh.md`, and the owning `docs/` page are updated when behavior is public
 - [ ] No secrets, tokens, or private transcripts are included
