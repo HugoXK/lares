@@ -32,7 +32,6 @@ class ServerTests(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(timeout=2)
 
     def _request(self, method, path, body=None):
         status, payload, _ = self._request_full(method, path, body)
@@ -164,6 +163,39 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["status"], "ready")
 
 
+class SessionCachingTests(unittest.TestCase):
+    """Session responses carry bearer tokens; they must never be cached."""
+
+    _request_full = ServerTests._request_full
+
+    def setUp(self):
+        self.server = LaresServer(App(auth_secret="test-secret"), port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_session_responses_are_not_cached(self):
+        headers = {"Idempotency-Key": "session-key"}
+        body = {"user_id": "u1", "roles": ["member"]}
+        status, first, _ = self._request_full(
+            "POST", "/v1/auth/session", body, headers
+        )
+        self.assertEqual(status, 201)
+        status, _, response_headers = self._request_full(
+            "POST", "/v1/auth/session", body, headers
+        )
+        self.assertEqual(status, 201)
+        # A replay would return the cached token with this header, and that
+        # token row would outlive a DSAR erase.
+        self.assertNotIn("Idempotent-Replayed", response_headers)
+        self.assertIsNone(self.server.app.repo.get_idempotency("session-key"))
+        self.assertEqual(first["user_id"], "u1")
+
+
 class WebhookServerTests(unittest.TestCase):
     def setUp(self):
         self.secret = "whsec"
@@ -175,7 +207,6 @@ class WebhookServerTests(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(timeout=2)
 
     def _post(self, body, header):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -251,7 +282,6 @@ class HardenedServerTests(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(timeout=2)
 
     def _request(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)

@@ -233,53 +233,28 @@ class RepositoryContract:
     def test_hard_delete_erases_blocks_and_cached_responses(self):
         self.repo.add_block("u1", "enemy")
         self.repo.add_block("u2", "friend")
-        self.repo.save_subscription(
-            {
-                "user_id": "u1",
-                "plan": "plus",
-                "status": "active",
-                "expires_at": 9.0,
-            }
-        )
-        self.repo.save_subscription(
-            {
-                "user_id": "u2",
-                "plan": "free",
-                "status": "active",
-                "expires_at": 9.0,
-            }
+        for user_id in ("u1", "u2"):
+            self.repo.save_subscription(
+                {"user_id": user_id, "plan": "plus", "status": "active",
+                 "expires_at": 9.0}
+            )
+        # u1's cached response carries its own id; u2's only mentions u1 in prose.
+        self.repo.save_idempotency(
+            "k-u1", "POST", "/v1/messages", 200,
+            {"reply": "hello", "relationship": {"user_id": "u1"},
+             "memory_written": [{"text": "My card is 4111 1111 1111 1111."}]},
         )
         self.repo.save_idempotency(
-            "k-u1",
-            "POST",
-            "/v1/messages",
-            200,
-            {
-                "reply": "hello",
-                "memories_used": [{"meta": {"user_id": "u1"}}],
-                "relationship": {"user_id": "u1"},
-                "memory_written": [
-                    {"text": "My card is 4111 1111 1111 1111."}
-                ],
-            },
-        )
-        self.repo.save_idempotency(
-            "k-u2",
-            "POST",
-            "/v1/messages",
-            200,
-            {
-                "reply": "u1 mentioned a card",
-                "memories_used": [{"meta": {"user_id": "u2"}}],
-                "relationship": {"user_id": "u2"},
-            },
+            "k-u2", "POST", "/v1/messages", 200,
+            {"reply": "u1 mentioned a card", "relationship": {"user_id": "u2"}},
         )
 
         erased = self.repo.hard_delete_user_data("u1")
 
-        self.assertEqual(erased["blocks"], 1)
-        self.assertEqual(erased["idempotency"], 1)
-        self.assertEqual(erased["subscriptions"], 1)
+        self.assertEqual(
+            (erased["blocks"], erased["idempotency"], erased["subscriptions"]),
+            (1, 1, 1),
+        )
         self.assertFalse(self.repo.is_blocked("u1", "enemy"))
         self.assertTrue(self.repo.is_blocked("u2", "friend"))
         self.assertIsNone(self.repo.get_idempotency("k-u1"))
@@ -289,44 +264,23 @@ class RepositoryContract:
 
     def test_erase_removes_cached_response_by_subject_message_id(self):
         self.repo.save_conversation(
-            {
-                "id": "conv_u1",
-                "character_id": "lar_1",
-                "user_id": "u1",
-                "branch_id": "main",
-                "parent_id": None,
-                "turn": 1,
-                "created_at": 1.0,
-            }
+            {"id": "conv_u1", "character_id": "lar_1", "user_id": "u1",
+             "branch_id": "main", "parent_id": None, "turn": 1,
+             "created_at": 1.0}
         )
         self.repo.append_message(
-            {
-                "id": "msg_u1",
-                "conversation_id": "conv_u1",
-                "role": "user",
-                "text": "hello",
-                "turn": 1,
-                "engine": None,
-                "created_at": 2.0,
-                "meta": {},
-            }
+            {"id": "msg_u1", "conversation_id": "conv_u1", "role": "user",
+             "text": "hello", "turn": 1, "engine": None, "created_at": 2.0,
+             "meta": {}}
         )
         self.repo.save_idempotency(
-            "k-msg",
-            "POST",
-            "/v1/messages",
-            200,
+            "k-msg", "POST", "/v1/messages", 200,
             {"reply": "cached", "source_ids": ["msg_u1"]},
         )
         self.repo.save_idempotency(
-            "k-other",
-            "POST",
-            "/v1/messages",
-            200,
-            {
-                "reply": "conv_u1 is just text, msg_u1 too",
-                "source_id": "msg_other",
-            },
+            "k-other", "POST", "/v1/messages", 200,
+            {"reply": "conv_u1 is just text, msg_u1 too",
+             "source_id": "msg_other"},
         )
 
         erased = self.repo.hard_delete_user_data("u1")
@@ -377,6 +331,57 @@ class RepositoryContract:
         self.assertIsNone(self.repo.get_idempotency("old"))
 
 
+    # Fault-injection hooks: adapters with a real connection override these.
+    def faulty_connection(self, real, fail_on):
+        return None
+
+    def count_rows(self, table):
+        raise NotImplementedError
+
+    def _erase_marker(self, user_id):
+        return {"type": "dsar.erased", "payload": {"user_id": user_id},
+                "session_id": None, "created_at": 1.0}
+
+    def test_erase_rolls_back_when_blocks_or_sweep_fails(self):
+        """A failure at blocks or the cache sweep must undo the whole erase."""
+
+        if self.faulty_connection(None, "x") is None:
+            self.skipTest("adapter cannot inject connection failures")
+        tables = ("blocks", "idempotency_keys", "conversations", "messages",
+                  "memories", "events")
+        for user_id in ("u1", "u2"):
+            self.repo.add_block(user_id, "enemy-" + user_id)
+            self.repo.save_idempotency("k-" + user_id, "POST", "/v1/messages",
+                                       200, {"relationship": {"user_id": user_id}})
+        before = {table: self.count_rows(table) for table in tables}
+
+        real = self.repo._connection
+        try:
+            for fail_on in ("DELETE FROM blocks", "DELETE FROM idempotency_keys"):
+                self.repo._connection = self.faulty_connection(real, fail_on)
+                with self.assertRaises(RuntimeError):
+                    self.repo.hard_delete_user_data(
+                        "u2", marker=self._erase_marker("u2"))
+                self.repo._connection = real
+                self.assertEqual({t: self.count_rows(t) for t in tables}, before,
+                                 "partial erase after " + fail_on)
+                self.assertFalse([e for e in self.repo.list_events(limit=100)
+                                  if e["type"] == "dsar.erased"])
+                self.assertTrue(self.repo.is_blocked("u2", "enemy-u2"))
+                self.assertIsNotNone(self.repo.get_idempotency("k-u2"))
+        finally:
+            self.repo._connection = real
+
+        erased = self.repo.hard_delete_user_data(
+            "u2", marker=self._erase_marker("u2"))
+        self.assertGreaterEqual(erased["blocks"], 1)
+        self.assertGreaterEqual(erased["idempotency"], 1)
+        self.assertFalse(self.repo.is_blocked("u2", "enemy-u2"))
+        self.assertTrue(self.repo.is_blocked("u1", "enemy-u1"))
+        self.assertIsNone(self.repo.get_idempotency("k-u2"))
+        self.assertIsNotNone(self.repo.get_idempotency("k-u1"))
+
+
 class InMemoryRepositoryTests(RepositoryContract, unittest.TestCase):
     def make_repo(self):
         return InMemoryRepository()
@@ -385,6 +390,26 @@ class InMemoryRepositoryTests(RepositoryContract, unittest.TestCase):
 class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
     def make_repo(self):
         return SqliteRepository(":memory:")
+
+    def faulty_connection(self, real, fail_on):
+        class Faulty:
+            def __init__(self, connection, failing_sql):
+                self._real, self._fail_on = connection, failing_sql
+
+            def execute(self, sql, *args, **kwargs):
+                if isinstance(sql, str) and sql.startswith(self._fail_on):
+                    raise RuntimeError("injected failure at " + self._fail_on)
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        return Faulty(real, fail_on)
+
+    def count_rows(self, table):
+        row = self.repo._connection.execute(
+            f"SELECT COUNT(*) AS n FROM {table}").fetchone()
+        return int(row[0])
 
     def test_schema_version(self):
         self.assertEqual(self.repo.schema_version(), 7)
