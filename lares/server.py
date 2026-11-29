@@ -1,7 +1,8 @@
 """Dependency-free HTTP server for the Lares service.
 
 The server is a local reference gateway, not a production edge: it has no TLS,
-no multi-tenant isolation, and an in-process rate limiter. It does include the
+relies on the service layer for tenant isolation, and uses an in-process rate
+limiter. It does include the
 production-shaped concerns that matter for the API contract: request IDs,
 structured errors, CORS, body limits, idempotency keys, metrics, and SSE.
 """

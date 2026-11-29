@@ -51,12 +51,16 @@ Out of scope:
 ## Tenancy and RBAC
 
 - Session tokens carry `tenant_id` and `roles`.
+- Session issuance is principal-bound: anonymous sessions are fixed to the
+  `default` tenant and the `anonymous` subject; member sessions must match the
+  caller's `tenant_id` and `user_id`; admin/static principals may cross tenants
+  explicitly and every such issuance emits an `auth.session.issued` audit event.
 - Characters and conversations are tenant-scoped; cross-tenant reads return
   `404`.
 - Admin routes (`/v1/admin/stats`, `/v1/moderation/logs`) require the `admin`
   role.
-- Unauthenticated session issuance can only mint a `member` token; admin tokens
-  require an authenticated admin principal such as `LARES_TOKEN`.
+- Admin tokens require an authenticated admin principal such as `LARES_TOKEN`;
+  unauthenticated callers can only mint member sessions.
 - Tenant isolation must be extended to billing and moderation tables before a
   multi-tenant launch.
 

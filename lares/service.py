@@ -1462,12 +1462,50 @@ class App:
     def create_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.auth_secret:
             raise ApiError(400, "auth_not_configured", "session auth is not configured")
-        user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
+
+        principal = current_principal()
+        mode = str(principal.get("mode") or "")
+        principal_roles = principal.get("roles") or []
+        privileged = "admin" in principal_roles or mode == "static"
+        requested_user = optional_str(payload, "user_id", max_length=MAX_USER_ID)
+        requested_tenant = optional_str(payload, "tenant_id", max_length=64)
+
+        if not principal or mode == "open":
+            # Unauthenticated callers may only get the default tenant and the
+            # anonymous subject; anything else would be a forged claim.
+            if requested_tenant not in (None, "default"):
+                raise ApiError(
+                    403,
+                    "forbidden",
+                    "anonymous sessions are limited to the default tenant",
+                )
+            if requested_user not in (None, "anonymous"):
+                raise ApiError(
+                    403,
+                    "forbidden",
+                    "anonymous sessions cannot choose another user_id",
+                )
+            user_id = "anonymous"
+            tenant_id = "default"
+        else:
+            user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
+            tenant_id = requested_tenant or "default"
+            if not privileged:
+                if tenant_id != current_tenant():
+                    raise ApiError(
+                        403,
+                        "forbidden",
+                        "session tenant must match the caller's tenant",
+                    )
+                if user_id != str(principal.get("sub") or ""):
+                    raise ApiError(
+                        403,
+                        "forbidden",
+                        "session user_id must match the caller's subject",
+                    )
+
         ttl = require_int(
             payload, "ttl", minimum=60, maximum=30 * 86400, default=24 * 3600
-        )
-        tenant_id = (
-            optional_str(payload, "tenant_id", max_length=64) or "default"
         )
         raw_roles = payload.get("roles") or ["member"]
         if not isinstance(raw_roles, list) or not raw_roles or len(raw_roles) > 5:
@@ -1479,7 +1517,7 @@ class App:
             if not isinstance(role, str):
                 raise ApiError(400, "bad_request", "roles must be strings")
             roles.append(ensure_allowed(role, ROLES, "role"))
-        if "admin" in roles and "admin" not in current_principal().get("roles", []):
+        if "admin" in roles and "admin" not in principal_roles:
             raise ApiError(
                 403,
                 "forbidden",
@@ -1492,6 +1530,20 @@ class App:
             tenant_id=tenant_id,
             roles=roles,
         )
+        if privileged:
+            # Cross-tenant issuance is explicit operator behaviour, never
+            # silent; ``subject_user_id`` avoids the DSAR erase payload key.
+            self._append_event(
+                "auth.session.issued",
+                {
+                    "actor_sub": principal.get("sub"),
+                    "actor_mode": mode,
+                    "actor_roles": list(principal_roles),
+                    "subject_user_id": user_id,
+                    "target_tenant": tenant_id,
+                    "roles": list(roles),
+                },
+            )
         return {
             "token": token,
             "token_type": "Bearer",

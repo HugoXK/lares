@@ -227,12 +227,15 @@ class AppTests(unittest.TestCase):
         self.assertEqual(len(logs["items"]), 2)
 
     def test_session_auth_flow(self):
-        app = App(auth_secret="secret")
+        app = App(token="dev", auth_secret="secret")
         status, _ = app.dispatch("GET", "/v1/characters")
         self.assertEqual(status, 401)
 
         status, session = app.dispatch(
-            "POST", "/v1/auth/session", {"user_id": "u1"}
+            "POST",
+            "/v1/auth/session",
+            {"user_id": "u1"},
+            {"Authorization": "Bearer dev"},
         )
         self.assertEqual(status, 201)
         headers = {"Authorization": f"Bearer {session['token']}"}
@@ -272,6 +275,10 @@ class AppTests(unittest.TestCase):
     def _session(
         self, app, user_id, tenant_id="default", roles=("member",), headers=None
     ):
+        if headers is None and app.token:
+            # Multi-tenant setup needs an operator-equivalent static token;
+            # anonymous issuance is limited to the default tenant (#19).
+            headers = {"Authorization": f"Bearer {app.token}"}
         status, payload = app.dispatch(
             "POST",
             "/v1/auth/session",
@@ -282,7 +289,7 @@ class AppTests(unittest.TestCase):
         return {"Authorization": f"Bearer {payload['token']}"}
 
     def test_tenant_isolation(self):
-        app = App(auth_secret="secret")
+        app = App(token="dev", auth_secret="secret")
         tenant_a = self._session(app, "a", "tenant-a")
         tenant_b = self._session(app, "b", "tenant-b")
 
