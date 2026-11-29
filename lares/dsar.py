@@ -120,6 +120,29 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
 GLOBAL_TABLES = ("schema_migrations", "characters")
 
 
+def event_owner_predicate(placeholder: str, payload_user_expr: str) -> str:
+    """SQL predicate that attributes an event row to the subject.
+
+    A row belongs to the subject when it sits in one of the subject's
+    conversations **or** its payload names the subject as its ``user_id``.
+    Erase has always used that union (``hard_delete_user_data`` on both
+    adapters); export must ask for the same rows, or a session-less
+    ``billing.*`` event is deleted for the subject yet missing from the copy
+    handed to them (#151). Asking in a single SELECT also means a row that
+    matches both sides comes back once, not twice.
+
+    ``placeholder`` is the adapter's parameter marker (``?`` on SQLite,
+    ``%s`` on Postgres); ``payload_user_expr`` reads the payload's
+    ``user_id``. The caller binds the subject id once per placeholder, in
+    order.
+    """
+
+    return (
+        "(session_id IN (SELECT id FROM conversations WHERE user_id = {p}) "
+        "OR {payload} = {p})".format(p=placeholder, payload=payload_user_expr)
+    )
+
+
 def _tables(mapping: Dict[str, object]) -> set:
     return set(mapping)
 

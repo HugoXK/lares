@@ -367,5 +367,129 @@ class DsarTests(unittest.TestCase):
         self.assertEqual(export["memories"], [])
 
 
+class DsarSessionlessEventExportTests(unittest.TestCase):
+    """#151: erase and export must attribute events with the same predicate.
+
+    ``billing.*`` events carry no ``session_id``; the payload names the
+    subject. Erase has always swept ``session_id OR payload.user_id``, while
+    export walked only the subject's conversations, so rows the erase deleted
+    were silently absent from the copy handed to the data subject.
+    """
+
+    def _export(self, app, user_id="u1"):
+        status, export = app.dispatch("GET", f"/v1/dsar/{user_id}/export", {})
+        self.assertEqual(status, 200)
+        return export
+
+    def _billing_events(self, export):
+        return [
+            event
+            for event in export["events"]
+            if str(event.get("type", "")).startswith("billing.")
+        ]
+
+    def test_sessionless_billing_events_are_exported(self):
+        for repository in (InMemoryRepository(), SqliteRepository(":memory:")):
+            with self.subTest(repository=type(repository).__name__):
+                app, character = make_app(repository=repository)
+                self.addCleanup(repository.close)
+                conversation = app.create_conversation(
+                    {"character_id": character["id"], "user_id": "u1"}
+                )
+                app.post_message(conversation["id"], {"text": "hello"})
+                app.buy_coins({"user_id": "u1", "amount": 4.99})
+                app.create_subscription({"user_id": "u1", "plan": "plus"})
+
+                billing = self._billing_events(self._export(app))
+                self.assertEqual(
+                    sorted(event["type"] for event in billing),
+                    ["billing.coins", "billing.subscribed"],
+                )
+                for event in billing:
+                    self.assertEqual(event["payload"]["user_id"], "u1")
+                    self.assertIsNone(event["session_id"])
+
+    def test_other_users_sessionless_billing_is_not_exported(self):
+        app, character = make_app()
+        app.create_conversation(
+            {"character_id": character["id"], "user_id": "u1"}
+        )
+        app.buy_coins({"user_id": "u2", "amount": 1.0})
+
+        export = self._export(app)
+        self.assertNotIn(
+            "billing.coins", [event["type"] for event in export["events"]]
+        )
+        self.assertFalse(
+            [
+                event
+                for event in export["events"]
+                if (event.get("payload") or {}).get("user_id") == "u2"
+            ]
+        )
+
+    def test_event_matching_both_attributes_is_exported_once(self):
+        app, character = make_app()
+        conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": "u1"}
+        )
+        # Both sides of the predicate match: the session belongs to the
+        # subject *and* the payload names the subject. A naive OR-join that
+        # concatenates the two selections returns this row twice.
+        app.repo.append_event(
+            {
+                "type": "message.assistant",
+                "session_id": conversation["id"],
+                "payload": {"user_id": "u1", "text": "matches both sides"},
+                "created_at": app.now(),
+            }
+        )
+
+        export = self._export(app)
+        ids = [
+            event["id"]
+            for event in export["events"]
+            if (event.get("payload") or {}).get("text") == "matches both sides"
+        ]
+        self.assertEqual(
+            len(ids), 1, "dual-attributed row exported %d times" % len(ids)
+        )
+
+    def test_every_exported_event_is_erased_by_the_same_erase(self):
+        app, character = make_app()
+        conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": "u1"}
+        )
+        app.post_message(conversation["id"], {"text": "hello"})
+        app.buy_coins({"user_id": "u1", "amount": 4.99})
+        app.create_subscription({"user_id": "u1", "plan": "plus"})
+        app.create_conversation(
+            {"character_id": character["id"], "user_id": "u2"}
+        )
+        app.buy_coins({"user_id": "u2", "amount": 1.0})
+
+        exported_ids = {event["id"] for event in self._export(app)["events"]}
+        self.assertTrue(exported_ids)
+
+        status, payload = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+
+        remaining = app.repo.list_events(limit=1000)
+        remaining_ids = {event["id"] for event in remaining}
+        # Compared by fresh event ids, not counts: erase writes its own
+        # ``dsar.erased`` marker and export caps at 1000 rows, so count
+        # equality is not the invariant (#151 acceptance #4).
+        self.assertEqual(exported_ids & remaining_ids, set())
+        self.assertGreaterEqual(payload["erased"]["events"], len(exported_ids))
+        self.assertEqual(
+            [
+                event["payload"]["user_id"]
+                for event in remaining
+                if event["type"] == "billing.coins"
+            ],
+            ["u2"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

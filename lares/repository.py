@@ -27,6 +27,7 @@ from typing import (
     Tuple,
 )
 
+from .dsar import event_owner_predicate
 from .errors import BadRequest
 from .memory import Memory
 from .runtime import LarState
@@ -343,7 +344,12 @@ class Repository(Protocol):
     def get_state(self, lar_id: str) -> Optional[LarState]: ...
 
     def append_event(self, event: Dict[str, Any]) -> None: ...
-    def list_events(self, session_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]: ...
+    def list_events(
+        self,
+        session_id: Optional[str] = None,
+        limit: int = 100,
+        owner_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]: ...
 
     def append_proactive(self, event: Dict[str, Any]) -> None: ...
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]: ...
@@ -571,11 +577,28 @@ class InMemoryRepository:
     def append_event(self, event: Dict[str, Any]) -> None:
         self.events.append(_identified(event, "evt_"))
 
-    def list_events(self, session_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_events(
+        self,
+        session_id: Optional[str] = None,
+        limit: int = 100,
+        owner_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
         values = self.events
-        if session_id is not None:
+        if owner_id is not None:
+            conversation_ids = {
+                conversation_id
+                for conversation_id, conversation in self.conversations.items()
+                if conversation.get("user_id") == owner_id
+            }
+            values = [
+                event
+                for event in values
+                if event.get("session_id") in conversation_ids
+                or (event.get("payload") or {}).get("user_id") == owner_id
+            ]
+        elif session_id is not None:
             values = [event for event in values if event.get("session_id") == session_id]
         return [copy.deepcopy(event) for event in values[-limit:]][::-1]
 
@@ -1712,8 +1735,23 @@ class SqliteRepository:
             if not self._transaction_depth:
                 self._connection.commit()
 
-    def list_events(self, session_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
-        if session_id is None:
+    def list_events(
+        self,
+        session_id: Optional[str] = None,
+        limit: int = 100,
+        owner_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        if owner_id is not None:
+            predicate = event_owner_predicate(
+                "?", "json_extract(payload, '$.user_id')"
+            )
+            rows = self._fetchall(
+                f"SELECT * FROM events WHERE {predicate} ORDER BY rowid DESC LIMIT ?",
+                (owner_id, owner_id, int(limit)),
+            )
+        elif session_id is None:
             rows = self._fetchall(
                 "SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (int(limit),)
             )
@@ -2225,10 +2263,8 @@ class SqliteRepository:
             ),
             (
                 "events",
-                "DELETE FROM events WHERE type != 'dsar.erased' "
-                "AND (session_id IN "
-                "(SELECT id FROM conversations WHERE user_id = ?) "
-                "OR json_extract(payload, '$.user_id') = ?)",
+                "DELETE FROM events WHERE type != 'dsar.erased' AND "
+                + event_owner_predicate("?", "json_extract(payload, '$.user_id')"),
                 (user_id, user_id),
             ),
             (
