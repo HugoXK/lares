@@ -14,8 +14,10 @@ import sqlite3
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
+from .errors import BadRequest
 from .memory import Memory
 from .runtime import LarState
 
@@ -156,6 +158,79 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at REAL NOT NULL
 );
 """
+
+OUTBOX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',
+    type TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+    occurred_at REAL NOT NULL, trace_id TEXT NOT NULL DEFAULT '',
+    causation_id TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, available_at REAL NOT NULL,
+    locked_by TEXT, locked_at REAL, lease_expires_at REAL,
+    published_at REAL, last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(published_at, available_at);
+CREATE TABLE IF NOT EXISTS outbox_consumers (
+    consumer TEXT NOT NULL, event_id TEXT NOT NULL, consumed_at REAL NOT NULL,
+    PRIMARY KEY (consumer, event_id)
+);
+"""
+
+OUTBOX_FIELDS = (
+    "id", "tenant_id", "type", "version", "occurred_at", "trace_id", "causation_id",
+    "payload", "attempts", "available_at", "locked_by", "locked_at", "lease_expires_at",
+    "published_at", "last_error",
+)
+
+
+def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
+    if isinstance(value, dict):
+        return any((key == "tenant_id" and str(item) != tenant_id)
+                   or _outbox_payload_has_foreign_tenant(item, tenant_id)
+                   for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(
+            _outbox_payload_has_foreign_tenant(item, tenant_id) for item in value
+        )
+    return False
+
+
+def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate an envelope and stamp the fields the bus owns."""
+
+    payload = event.get("payload") if isinstance(event, dict) else None
+    if not isinstance(payload, dict):
+        raise BadRequest("outbox payload must be an object")
+    if not str(event.get("type") or "").strip():
+        raise BadRequest("outbox event requires a type")
+    user_id = payload.get("user_id")
+    if not isinstance(user_id, str) or not user_id:
+        raise BadRequest("outbox payload must carry user_id")
+    tenant_id = str(event.get("tenant_id") or "default")
+    if _outbox_payload_has_foreign_tenant(payload, tenant_id):
+        raise BadRequest("outbox payload carries another tenant's id")
+    try:
+        json.dumps(payload, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise BadRequest("outbox payload must be JSON serialisable")
+    occurred_at = float(event.get("occurred_at") or time.time())
+    return {
+        "id": str(event.get("id") or ("obx_" + uuid.uuid4().hex[:16])),
+        "type": str(event["type"]).strip(),
+        "version": int(event.get("version", 1)),
+        "tenant_id": tenant_id,
+        "occurred_at": occurred_at,
+        "trace_id": str(event.get("trace_id") or ""),
+        "causation_id": str(event.get("causation_id") or ""),
+        "payload": copy.deepcopy(payload),
+        "attempts": 0,
+        "available_at": occurred_at,
+        "locked_by": None,
+        "locked_at": None,
+        "lease_expires_at": None,
+        "published_at": None,
+        "last_error": None,
+    }
 
 
 def _identified(record: Dict[str, Any], prefix: str) -> Dict[str, Any]:
@@ -301,6 +376,9 @@ class InMemoryRepository:
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self.embeddings: Dict[str, Dict[str, Any]] = {}
         self.webhook_events: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.outbox: List[Dict[str, Any]] = []
+        self.outbox_consumers: Dict[Tuple[str, str], float] = {}
+        self._outbox_lock = threading.RLock()
 
     def save_character(self, character: Dict[str, Any]) -> None:
         value = copy.deepcopy(character)
@@ -841,6 +919,81 @@ class InMemoryRepository:
         return None
 
 
+    # ------------------------------------------------------------------ outbox
+    @contextmanager
+    def transaction(self) -> Iterator["InMemoryRepository"]:
+        """Roll back the outbox journal only.
+
+        ``outbox`` rows and ``outbox_consumers`` offsets written through this
+        adapter's outbox methods are snapshotted (deep copy) and restored when
+        the block raises. Other InMemoryRepository writes (characters, conversations,
+        memories, ...) are not part of this journal.
+        """
+
+        with self._outbox_lock:
+            events = copy.deepcopy(self.outbox)
+            offsets = copy.deepcopy(self.outbox_consumers)
+            try:
+                yield self
+            except BaseException:
+                self.outbox, self.outbox_consumers = events, offsets
+                raise
+
+    def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        stored = _normalize_outbox_event(event)
+        with self._outbox_lock:
+            self.outbox.append(copy.deepcopy(stored))
+        return copy.deepcopy(stored)
+
+    def claim_outbox_events(self, consumer: str, limit: int = 10, lease_seconds: float = 60.0,
+                            *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        if not str(consumer or "").strip():
+            raise BadRequest("outbox consumer requires a name")
+        current = time.time() if now is None else float(now)
+        claimed: List[Dict[str, Any]] = []
+        with self._outbox_lock:
+            for row in self.outbox:
+                if len(claimed) >= max(0, int(limit)):
+                    break
+                if row["published_at"] is not None or float(row["available_at"]) > current:
+                    continue
+                if row.get("lease_expires_at") is not None and float(row["lease_expires_at"]) > current:
+                    continue
+                row.update(
+                    attempts=int(row["attempts"]) + 1,
+                    locked_by=consumer,
+                    locked_at=current,
+                    lease_expires_at=current + float(lease_seconds),
+                )
+                claimed.append(copy.deepcopy(row))
+        return claimed
+
+    def record_outbox_offset(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        key = (str(consumer), str(event_id))
+        with self._outbox_lock:
+            if key in self.outbox_consumers:
+                return False
+            self.outbox_consumers[key] = time.time() if now is None else float(now)
+            return True
+
+    def outbox_offset_recorded(self, consumer: str, event_id: str) -> bool:
+        return (str(consumer), str(event_id)) in self.outbox_consumers
+
+    def complete_outbox_event(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        """Fenced publish: only the live lease holder may complete the event."""
+
+        current = time.time() if now is None else float(now)
+        with self._outbox_lock:
+            for row in self.outbox:
+                if row["id"] != event_id or row.get("locked_by") != consumer:
+                    continue
+                expires = row.get("lease_expires_at")
+                if expires is None or float(expires) <= current:
+                    return False
+                row.update(published_at=current, locked_by=None, locked_at=None, lease_expires_at=None)
+                return True
+        return False
+
 class SqliteRepository:
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
 
@@ -857,6 +1010,10 @@ class SqliteRepository:
             self._connection.execute("PRAGMA foreign_keys=ON")
             self._connection.execute("PRAGMA busy_timeout=5000")
             self._migrate()
+            # Additive bootstrap: no versioned migration yet (#8 owns that).
+            self._connection.executescript(OUTBOX_SCHEMA)
+            self._connection.commit()
+        self._transaction_depth = 0
 
     # ------------------------------------------------------------------ schema
     def _migrate(self) -> None:
@@ -1071,7 +1228,8 @@ class SqliteRepository:
     def _execute(self, sql: str, params: Sequence[Any] = ()) -> None:
         with self._lock:
             self._connection.execute(sql, params)
-            self._connection.commit()
+            if not self._transaction_depth:
+                self._connection.commit()
 
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
         with self._lock:
@@ -1389,7 +1547,8 @@ class SqliteRepository:
     def append_event(self, event: Dict[str, Any]) -> None:
         with self._lock:
             self._insert_event(event)
-            self._connection.commit()
+            if not self._transaction_depth:
+                self._connection.commit()
 
     def list_events(self, session_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         if session_id is None:
@@ -2037,6 +2196,111 @@ class SqliteRepository:
             self._connection.commit()
             return max(0, cursor.rowcount)
 
+    @contextmanager
+    def transaction(self) -> Iterator["SqliteRepository"]:
+        with self._lock:
+            if self._transaction_depth:
+                raise RuntimeError("nested repository transactions are not supported")
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._transaction_depth = 1
+            try:
+                yield self
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+            finally:
+                self._transaction_depth = 0
+
+    def _sqlite_run(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
+        with self._lock:
+            cursor = self._connection.execute(sql, params)
+            if not self._transaction_depth:
+                self._connection.commit()
+            return cursor
+
+    def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        stored = _normalize_outbox_event(event)
+        sql = (
+            "INSERT OR REPLACE INTO outbox (" + ", ".join(OUTBOX_FIELDS) + ") "
+            "VALUES (" + ", ".join("?" for _ in OUTBOX_FIELDS) + ")"
+        )
+        params = tuple(
+            json.dumps(stored[field], ensure_ascii=False)
+            if field == "payload" else stored[field]
+            for field in OUTBOX_FIELDS
+        )
+        if self._transaction_depth:
+            self._sqlite_run(sql, params)
+        else:
+            with self.transaction():
+                self._sqlite_run(sql, params)
+        return stored
+
+    def claim_outbox_events(self, consumer: str, limit: int = 10, lease_seconds: float = 60.0,
+                            *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        if not str(consumer or "").strip():
+            raise BadRequest("outbox consumer requires a name")
+        if self._transaction_depth:
+            raise RuntimeError("cannot claim outbox events inside a transaction")
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                ids = [
+                    row["id"] for row in self._connection.execute(
+                        "SELECT id FROM outbox WHERE published_at IS NULL "
+                        "AND available_at <= ? "
+                        "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
+                        "ORDER BY available_at, id LIMIT ?",
+                        (current, current, max(0, int(limit))),
+                    ).fetchall()
+                ]
+                claimed = []
+                for event_id in ids:
+                    self._connection.execute(
+                        "UPDATE outbox SET attempts = attempts + 1, locked_by = ?, "
+                        "locked_at = ?, lease_expires_at = ? WHERE id = ?",
+                        (consumer, current, current + float(lease_seconds), event_id),
+                    )
+                    row = self._connection.execute(
+                        "SELECT * FROM outbox WHERE id = ?", (event_id,)
+                    ).fetchone()
+                    value = dict(row)
+                    value["payload"] = json.loads(value["payload"] or "{}")
+                    value["attempts"] = int(value["attempts"])
+                    claimed.append(value)
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+        return claimed
+
+    def record_outbox_offset(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        cursor = self._sqlite_run(
+            "INSERT OR IGNORE INTO outbox_consumers "
+            "(consumer, event_id, consumed_at) VALUES (?, ?, ?)",
+            (str(consumer), str(event_id), time.time() if now is None else float(now)),
+        )
+        return max(0, cursor.rowcount) > 0
+
+    def outbox_offset_recorded(self, consumer: str, event_id: str) -> bool:
+        return self._fetchone(
+            "SELECT 1 FROM outbox_consumers WHERE consumer = ? AND event_id = ?",
+            (str(consumer), str(event_id)),
+        ) is not None
+
+    def complete_outbox_event(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        """Fenced publish: only the live lease holder may complete the event."""
+
+        cursor = self._sqlite_run(
+            "UPDATE outbox SET published_at = ?, locked_by = NULL, locked_at = NULL, "
+            "lease_expires_at = NULL WHERE id = ? AND locked_by = ? "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at > ?",
+            (time.time() if now is None else float(now), str(event_id), str(consumer),
+             time.time() if now is None else float(now)),
+        )
+        return max(0, cursor.rowcount) > 0
     def close(self) -> None:
         with self._lock:
             self._connection.close()
