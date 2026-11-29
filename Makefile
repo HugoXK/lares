@@ -59,8 +59,17 @@ worker:
 maintain:
 	python3 -m lares maintain
 
+# Lint exit codes are load-bearing: a ruff failure must fail `make lint` / `make ci`.
+# A missing ruff is the only skip (local advisory); CI's lint job installs ruff and is
+# the authoritative gate, so an absent local ruff prints why and exits 0.
+RUFF ?= ruff
+
 lint:
-	@command -v ruff >/dev/null 2>&1 && ruff check . || echo "ruff not installed; skipping"
+	@if command -v $(RUFF) >/dev/null 2>&1; then \
+		$(RUFF) check .; \
+	else \
+		echo "ruff not installed; skipping lint (local advisory only; CI lint job is authoritative)"; \
+	fi
 
 fmt:
 	@command -v ruff >/dev/null 2>&1 && ruff format . || echo "ruff not installed; skipping"
