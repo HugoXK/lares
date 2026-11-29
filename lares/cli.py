@@ -179,8 +179,28 @@ def ask(query: str) -> int:
     return 0
 
 
-def bench() -> int:
-    """Run CompanionBench v0: deterministic checks for the core mechanics."""
+def bench(args: Optional[argparse.Namespace] = None) -> int:
+    """Run CompanionBench, or calibrate judge labels against human labels."""
+
+    if getattr(args, "mode", None) == "calibrate":
+        from .calibration import CalibrationError, calibrate_file, format_calibration
+
+        fixtures = getattr(args, "fixtures", None)
+        if not fixtures:
+            print("error: --fixtures <path> is required", file=sys.stderr)
+            return 2
+        try:
+            report = calibrate_file(fixtures, threshold=getattr(args, "threshold", None))
+        except CalibrationError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_calibration(report))
+        return 0
 
     now = 1_800_000_000.0
     memories = _seed_memories(now)
@@ -271,7 +291,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     subparsers.add_parser("demo", help="run the end-to-end reference demo")
     ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
     ask_parser.add_argument("query", nargs="+")
-    subparsers.add_parser("bench", help="run CompanionBench v0 + v1")
+    bench_parser = subparsers.add_parser(
+        "bench", help="run CompanionBench v0 + v1, or calibrate judge labels"
+    )
+    bench_parser.add_argument("mode", nargs="?", choices=["calibrate"], default=None)
+    bench_parser.add_argument("--fixtures", default=None)
+    bench_parser.add_argument("--json", action="store_true")
+    bench_parser.add_argument("--threshold", type=float, default=None)
     serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8787)
@@ -310,7 +336,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "ask":
         return ask(" ".join(args.query))
     if args.command == "bench":
-        return bench()
+        return bench(args)
     if args.command == "serve":
         from .server import serve
 
