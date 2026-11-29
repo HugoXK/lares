@@ -189,6 +189,13 @@ class ArtifactSmokeTests(unittest.TestCase):
         try:
             from setuptools import build_meta
         except ImportError:  # pragma: no cover - build tooling missing
+            if os.environ.get("LARES_REQUIRE_PACKAGING_SMOKE") == "1":
+                self.fail(
+                    "setuptools.build_meta is required: LARES_REQUIRE_PACKAGING_SMOKE=1 "
+                    "turns a missing build backend into a failure instead of a "
+                    "silent skip, so the packaging smoke cannot report green "
+                    "without building the wheel"
+                )
             self.skipTest("setuptools.build_meta unavailable")
         cwd = os.getcwd()
         os.chdir(src)
