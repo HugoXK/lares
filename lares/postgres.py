@@ -19,7 +19,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .memory import Memory
-from .repository import SqliteRepository
+from .repository import SqliteRepository, _idempotency_keys_for_user
 
 POSTGRES_SCHEMA = [
     """
@@ -925,8 +925,8 @@ class PostgresRepository(SqliteRepository):
         """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
 
         The connection runs with ``autocommit=True``, so an explicit
-        transaction block is required: the ten deletes and the optional
-        ``marker`` event commit together or not at all.
+        transaction block is required: the deletes, the idempotency-response
+        sweep, and the optional ``marker`` event commit together or not at all.
         """
 
         statements = (
@@ -964,6 +964,11 @@ class PostgresRepository(SqliteRepository):
                 (user_id,),
             ),
             (
+                "blocks",
+                "DELETE FROM blocks WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
                 "subscriptions",
                 "DELETE FROM subscriptions WHERE user_id = %s",
                 (user_id,),
@@ -979,9 +984,39 @@ class PostgresRepository(SqliteRepository):
         with self._lock:
             with self._connection.transaction():
                 with self._connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT id FROM conversations WHERE user_id = %s",
+                        (user_id,),
+                    )
+                    conversation_ids = [row["id"] for row in cursor.fetchall()]
+                    cursor.execute(
+                        "SELECT id FROM messages WHERE conversation_id IN "
+                        "(SELECT id FROM conversations WHERE user_id = %s)",
+                        (user_id,),
+                    )
+                    message_ids = [row["id"] for row in cursor.fetchall()]
                     for name, sql, params in statements:
                         cursor.execute(sql, params)
                         erased[name] = max(0, cursor.rowcount)
+                    cursor.execute("SELECT key, response FROM idempotency_keys")
+                    entries = []
+                    for row in cursor.fetchall():
+                        try:
+                            response = json.loads(row["response"])
+                        except (TypeError, ValueError):
+                            # Keep rows that cannot be inspected: erase must
+                            # never delete another user's cache on bad JSON.
+                            continue
+                        entries.append((row["key"], response))
+                    keys = _idempotency_keys_for_user(
+                        entries, user_id, conversation_ids, message_ids
+                    )
+                    for key in keys:
+                        cursor.execute(
+                            "DELETE FROM idempotency_keys WHERE key = %s",
+                            (key,),
+                        )
+                    erased["idempotency"] = len(keys)
                     if marker is not None:
                         payload = dict(marker.get("payload") or {})
                         payload["erased"] = erased

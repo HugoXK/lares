@@ -230,6 +230,111 @@ class RepositoryContract:
         self.assertTrue(self.repo.is_blocked("u", "t", "a"))
         self.assertFalse(self.repo.is_blocked("u", "t", "b"))
 
+    def test_hard_delete_erases_blocks_and_cached_responses(self):
+        self.repo.add_block("u1", "enemy")
+        self.repo.add_block("u2", "friend")
+        self.repo.save_subscription(
+            {
+                "user_id": "u1",
+                "plan": "plus",
+                "status": "active",
+                "expires_at": 9.0,
+            }
+        )
+        self.repo.save_subscription(
+            {
+                "user_id": "u2",
+                "plan": "free",
+                "status": "active",
+                "expires_at": 9.0,
+            }
+        )
+        self.repo.save_idempotency(
+            "k-u1",
+            "POST",
+            "/v1/messages",
+            200,
+            {
+                "reply": "hello",
+                "memories_used": [{"meta": {"user_id": "u1"}}],
+                "relationship": {"user_id": "u1"},
+                "memory_written": [
+                    {"text": "My card is 4111 1111 1111 1111."}
+                ],
+            },
+        )
+        self.repo.save_idempotency(
+            "k-u2",
+            "POST",
+            "/v1/messages",
+            200,
+            {
+                "reply": "u1 mentioned a card",
+                "memories_used": [{"meta": {"user_id": "u2"}}],
+                "relationship": {"user_id": "u2"},
+            },
+        )
+
+        erased = self.repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["blocks"], 1)
+        self.assertEqual(erased["idempotency"], 1)
+        self.assertEqual(erased["subscriptions"], 1)
+        self.assertFalse(self.repo.is_blocked("u1", "enemy"))
+        self.assertTrue(self.repo.is_blocked("u2", "friend"))
+        self.assertIsNone(self.repo.get_idempotency("k-u1"))
+        self.assertIsNotNone(self.repo.get_idempotency("k-u2"))
+        self.assertIsNone(self.repo.get_subscription("u1"))
+        self.assertIsNotNone(self.repo.get_subscription("u2"))
+
+    def test_erase_removes_cached_response_by_subject_message_id(self):
+        self.repo.save_conversation(
+            {
+                "id": "conv_u1",
+                "character_id": "lar_1",
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+            }
+        )
+        self.repo.append_message(
+            {
+                "id": "msg_u1",
+                "conversation_id": "conv_u1",
+                "role": "user",
+                "text": "hello",
+                "turn": 1,
+                "engine": None,
+                "created_at": 2.0,
+                "meta": {},
+            }
+        )
+        self.repo.save_idempotency(
+            "k-msg",
+            "POST",
+            "/v1/messages",
+            200,
+            {"reply": "cached", "source_ids": ["msg_u1"]},
+        )
+        self.repo.save_idempotency(
+            "k-other",
+            "POST",
+            "/v1/messages",
+            200,
+            {
+                "reply": "conv_u1 is just text, msg_u1 too",
+                "source_id": "msg_other",
+            },
+        )
+
+        erased = self.repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["idempotency"], 1)
+        self.assertIsNone(self.repo.get_idempotency("k-msg"))
+        self.assertIsNotNone(self.repo.get_idempotency("k-other"))
+
     def test_webhook_event_idempotency(self):
         self.assertTrue(
             self.repo.record_webhook_event(
