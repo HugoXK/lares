@@ -1315,7 +1315,7 @@ class App:
         """Hard-delete every piece of stored data about one user (GDPR art. 17).
 
         Tombstones are the normal delete; this is erasure. Surviving records:
-        the ``dsar.erased`` marker (counts only) and operator-only
+        the ``dsar.erased`` marker (``user_id`` + counts) and operator-only
         ``auth.session.issued`` rows; neither carries message text.
         """
 
