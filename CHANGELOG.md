@@ -35,6 +35,11 @@ record.
 - **Migrations**: `lares db check` and `lares db migrate`; schema v7.
 - **Durable jobs**: `JobQueue` + `Worker` with pending/running/done/failed
   states, attempts, leases, retries, stale-job recovery, and CLI `lares worker`.
+- **Outbox (#74)**: `outbox` + `outbox_consumers` tables; `append_outbox_event`
+  validates the envelope and joins the caller's transaction (SQLite
+  `BEGIN IMMEDIATE`, InMemory lock + snapshot rollback); `claim_outbox_events`
+  leases with expiry and a recorded `(consumer, event_id)` offset stops
+  redelivery. Dispatcher loop, Postgres, CLI, backoff/DLQ land with #3.
 - **Tenancy and RBAC**: tenant-scoped characters/conversations, tenant/role
   claims in session tokens, admin-only stats and moderation logs, and a
   bootstrap rule that prevents unauthenticated admin minting.
