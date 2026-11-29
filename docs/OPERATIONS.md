@@ -122,10 +122,19 @@ in CI against `postgres:16`.
   an admin principal.
 - Sessions: set `LARES_AUTH_SECRET`, call `POST /v1/auth/session` after your real
   identity check, then send the returned token.
-- Session claims include `tenant_id` and `roles`. Members can only mint member
-  sessions; admin sessions require an authenticated admin principal.
+- Session claims include `tenant_id` and `roles`. Issuance is principal-bound:
+  anonymous callers are limited to the `default` tenant and the `anonymous`
+  subject; members must match `current_tenant()` and their own `user_id`;
+  admin/static principals may cross tenants explicitly and every such issuance
+  emits `auth.session.issued` (operator-only via `GET /v1/events`).
 - Characters and conversations are tenant-scoped; cross-tenant reads return
   `404`.
+
+> **Upgrade note (#19) — release blocker.** Deployments upgrading across the
+> principal-bound session fix MUST rotate `LARES_AUTH_SECRET` (and any
+> previously exposed `LARES_TOKEN`) in the same release window. Pre-fix
+> stateless tokens stay valid until rotation; the code cannot revoke them.
+> Owner: deployment operator (Owner). No team-side rotation.
 
 Rotate secrets by restarting with the new value; old session tokens expire.
 

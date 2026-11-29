@@ -1508,6 +1508,8 @@ class App:
             payload, "ttl", minimum=60, maximum=30 * 86400, default=24 * 3600
         )
         raw_roles = payload.get("roles") or ["member"]
+        if isinstance(raw_roles, str):
+            raw_roles = [raw_roles]
         if not isinstance(raw_roles, list) or not raw_roles or len(raw_roles) > 5:
             raise ApiError(
                 400, "bad_request", "roles must be a non-empty list of at most 5"
@@ -2034,8 +2036,20 @@ class App:
                     self._require_conversation(session_id)
                 else:
                     require_role("admin")
+                events = self.list_events(session_id, 1000)
+                if session_id is None and str(
+                    current_principal().get("mode") or ""
+                ) not in ("static", "local"):
+                    # Issuance audit can name any tenant's subject; keep that
+                    # event class operator-only until events grow a tenant
+                    # column (schema change is a separate follow-up, #19).
+                    events = [
+                        event
+                        for event in events
+                        if event.get("type") != "auth.session.issued"
+                    ]
                 items, next_cursor = paginate(
-                    self.list_events(session_id, 1000),
+                    events,
                     limit=self._query_int(query, "limit", 20),
                     cursor=query.get("cursor", [None])[0],
                     sort_key="events",

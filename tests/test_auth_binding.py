@@ -114,6 +114,64 @@ class AuthBindingTests(unittest.TestCase):
         self.assertEqual(issued[0]["payload"]["target_tenant"], "tenant-b")
         self.assertEqual(issued[0]["payload"]["subject_user_id"], "bob")
 
+    def test_anonymous_cannot_request_admin_role(self):
+        status, payload = self._mint({"user_id": "anonymous", "roles": ["admin"]})
+        self.assertEqual(status, 403, payload)
+        self.assertNotIn("token", payload)
+
+    def test_member_cannot_self_sign_admin(self):
+        member = self._static_session("alice", "tenant-a")
+        status, payload = self._mint(
+            {"user_id": "alice", "tenant_id": "tenant-a", "roles": ["admin"]},
+            member,
+        )
+        self.assertEqual(status, 403, payload)
+
+    def test_member_without_tenant_is_rejected(self):
+        member = self._static_session("alice", "tenant-a")
+        status, payload = self._mint({"user_id": "alice"}, member)
+        self.assertEqual(status, 403, payload)
+
+    def test_roles_string_is_normalized_to_list(self):
+        member = self._static_session("alice", "tenant-a")
+        status, payload = self._mint(
+            {"user_id": "alice", "tenant_id": "tenant-a", "roles": "member"},
+            member,
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["roles"], ["member"])
+
+    def test_admin_cannot_read_another_tenants_issuance_audit(self):
+        admin_a = self._static_session("root-a", "tenant-a", ("admin",))
+        status, _ = self._mint({"user_id": "bob", "tenant_id": "tenant-b"}, STATIC)
+        self.assertEqual(status, 201)
+
+        status, events = self.app.dispatch("GET", "/v1/events", headers=admin_a)
+        self.assertEqual(status, 200)
+        self.assertFalse(
+            [e for e in events["items"] if e["type"] == "auth.session.issued"]
+        )
+
+        status, events = self.app.dispatch("GET", "/v1/events", headers=STATIC)
+        self.assertEqual(status, 200)
+        self.assertTrue(
+            [e for e in events["items"] if e["type"] == "auth.session.issued"]
+        )
+
+    def test_issuance_audit_survives_dsar_erase(self):
+        status, _ = self._mint({"user_id": "bob", "tenant_id": "tenant-b"}, STATIC)
+        self.assertEqual(status, 201)
+        status, _ = self.app.dispatch(
+            "POST", "/v1/dsar/bob/erase", {}, STATIC
+        )
+        self.assertEqual(status, 200)
+
+        status, events = self.app.dispatch("GET", "/v1/events", headers=STATIC)
+        self.assertEqual(status, 200)
+        audit = [e for e in events["items"] if e["type"] == "auth.session.issued"]
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[0]["payload"]["subject_user_id"], "bob")
+
 
 if __name__ == "__main__":
     unittest.main()

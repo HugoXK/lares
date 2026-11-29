@@ -18,6 +18,13 @@ record.
   reaches the client) and `FallbackGateway` (secondary provider), composed in
   `build_gateway` from `LARES_MODEL_RETRIES` / `LARES_MODEL_FALLBACK_*`.
 - **Auth**: static bearer token and HMAC-signed session tokens.
+- **Security (#19)**: session issuance is principal-bound — anonymous sessions
+  are fixed to the `default` tenant/`anonymous` subject, member sessions must
+  match `current_tenant()` and `principal.sub`, admin/static cross-tenant
+  issuance emits an operator-only `auth.session.issued` event; members renewing
+  without `tenant_id` on a non-default tenant now get `403`. Deployments
+  upgrading across this change **must rotate `LARES_AUTH_SECRET`** in the
+  release window (release blocker; Owner/deployment operator).
 - **Edge**: rate limiting, body limits, CORS, request IDs, structured errors,
   and access logs.
 - **Idempotency**: body hash, TTL expiry, and `409 idempotency_conflict` on

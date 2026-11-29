@@ -55,6 +55,14 @@ Out of scope:
   `default` tenant and the `anonymous` subject; member sessions must match the
   caller's `tenant_id` and `user_id`; admin/static principals may cross tenants
   explicitly and every such issuance emits an `auth.session.issued` audit event.
+### Audit retention (ADR-lite 0001)
+
+`auth.session.issued` rows retain `subject_user_id` after a DSAR erase for
+accountability: identifiers only (`actor_sub`, `actor_mode`, `actor_roles`,
+`subject_user_id`, `target_tenant`, `roles`), no message text, visible only to
+static/local operator principals. Policy wording is pending Security sign-off
+on #19; no schema change.
+
 - Characters and conversations are tenant-scoped; cross-tenant reads return
   `404`.
 - Admin routes (`/v1/admin/stats`, `/v1/moderation/logs`) require the `admin`
