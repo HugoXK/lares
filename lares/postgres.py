@@ -919,8 +919,15 @@ class PostgresRepository(SqliteRepository):
         )
 
     # ------------------------------------------------------------------- DSAR
-    def hard_delete_user_data(self, user_id: str) -> Dict[str, int]:
-        """Erase every row belonging to ``user_id``. DSAR only; no tombstones."""
+    def hard_delete_user_data(
+        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, int]:
+        """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
+
+        The connection runs with ``autocommit=True``, so an explicit
+        transaction block is required: the ten deletes and the optional
+        ``marker`` event commit together or not at all.
+        """
 
         statements = (
             (
@@ -970,10 +977,28 @@ class PostgresRepository(SqliteRepository):
 
         erased: Dict[str, int] = {}
         with self._lock:
-            with self._connection.cursor() as cursor:
-                for name, sql, params in statements:
-                    cursor.execute(sql, params)
-                    erased[name] = max(0, cursor.rowcount)
-            self._connection.commit()
+            with self._connection.transaction():
+                with self._connection.cursor() as cursor:
+                    for name, sql, params in statements:
+                        cursor.execute(sql, params)
+                        erased[name] = max(0, cursor.rowcount)
+                    if marker is not None:
+                        payload = dict(marker.get("payload") or {})
+                        payload["erased"] = erased
+                        cursor.execute(
+                            upsert_sql(
+                                "events",
+                                ("id", "session_id", "type", "payload", "created_at"),
+                                "id",
+                            ),
+                            (
+                                marker.get("id")
+                                or ("evt_" + uuid.uuid4().hex[:16]),
+                                marker.get("session_id"),
+                                marker["type"],
+                                json.dumps(payload, ensure_ascii=False),
+                                float(marker.get("created_at", time.time())),
+                            ),
+                        )
         return erased
 

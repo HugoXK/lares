@@ -4,6 +4,29 @@ import warnings
 from lares.app import App
 from lares.repository import SqliteRepository
 
+# Every table ``hard_delete_user_data`` touches, for atomicity assertions.
+ERASED_TABLES = (
+    "memory_embeddings",
+    "events",
+    "messages",
+    "conversations",
+    "memories",
+    "relationships",
+    "transactions",
+    "moderation_logs",
+    "subscriptions",
+    "proactive_events",
+)
+
+
+def table_counts(repo):
+    return {
+        table: repo._connection.execute(
+            f"SELECT COUNT(*) AS n FROM {table}"
+        ).fetchone()[0]
+        for table in ERASED_TABLES
+    }
+
 
 def make_app(repository=None, **kwargs):
     app = App(repository=repository, **kwargs)
@@ -166,8 +189,51 @@ class DsarTests(unittest.TestCase):
         self.assertEqual(transactions, [])
 
         events = self.app.repo.list_events(limit=1000)
-        self.assertTrue(
-            any(event["type"] == "dsar.erased" for event in events)
+        marker = next(
+            event for event in events if event["type"] == "dsar.erased"
+        )
+        # The marker is written by the erase itself, counts included.
+        self.assertEqual(marker["payload"]["user_id"], "u1")
+        self.assertEqual(marker["payload"]["erased"], payload["erased"])
+
+    def test_erase_is_atomic_when_a_delete_fails(self):
+        """A mid-way failure must roll the whole erase back, marker included."""
+
+        class FaultyConnection:
+            """Proxy that fails on the messages DELETE, delegates the rest."""
+
+            def __init__(self, real, fail_on):
+                self._real = real
+                self._fail_on = fail_on
+
+            def execute(self, sql, *args, **kwargs):
+                if isinstance(sql, str) and sql.startswith(self._fail_on):
+                    raise RuntimeError("injected failure at messages delete")
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        app, character = make_app(repository=SqliteRepository(":memory:"))
+        repo = app.repo
+        seed_activity(app, character, "u1")
+        before = table_counts(repo)
+
+        real_connection = repo._connection
+        repo._connection = FaultyConnection(real_connection, "DELETE FROM messages")
+        try:
+            status, payload = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        finally:
+            repo._connection = real_connection
+
+        self.assertEqual(status, 500)
+        self.assertEqual(payload["error"]["code"], "internal_error")
+        self.assertEqual(table_counts(repo), before)
+        self.assertFalse(
+            any(
+                event["type"] == "dsar.erased"
+                for event in repo.list_events(limit=1000)
+            )
         )
 
     def test_erase_removes_embeddings(self):

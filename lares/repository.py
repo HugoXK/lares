@@ -266,7 +266,9 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]: ...
 
     def stats(self) -> Dict[str, int]: ...
-    def hard_delete_user_data(self, user_id: str) -> Dict[str, int]: ...
+    def hard_delete_user_data(
+        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, int]: ...
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None: ...
@@ -680,8 +682,16 @@ class InMemoryRepository:
             "events": len(self.events),
         }
 
-    def hard_delete_user_data(self, user_id: str) -> Dict[str, int]:
-        """Erase every row belonging to ``user_id``. DSAR only; no tombstones."""
+    def hard_delete_user_data(
+        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, int]:
+        """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
+
+        ``marker`` is an optional audit event (``dsar.erased``) written by the
+        caller-supplied repository implementations that can do so atomically.
+        The in-memory store has no transaction, so it appends the marker after
+        the deletions, exactly like the previous service-level behaviour.
+        """
 
         erased: Dict[str, int] = {}
 
@@ -764,6 +774,18 @@ class InMemoryRepository:
             kept_events.append(event)
         self.events = kept_events
         erased["events"] = removed_events
+        if marker is not None:
+            payload = dict(marker.get("payload") or {})
+            payload["erased"] = erased
+            self.events.append(
+                {
+                    "id": marker.get("id") or ("evt_" + uuid.uuid4().hex[:16]),
+                    "session_id": marker.get("session_id"),
+                    "type": marker["type"],
+                    "payload": payload,
+                    "created_at": float(marker.get("created_at", time.time())),
+                }
+            )
         return erased
 
     # -------------------------------------------------------------- embeddings
@@ -1342,18 +1364,32 @@ class SqliteRepository:
         return LarState.from_dict(json.loads(row["payload"]))
 
     # ------------------------------------------------------------------ events
-    def append_event(self, event: Dict[str, Any]) -> None:
-        self._execute(
+    def _insert_event(
+        self,
+        event: Dict[str, Any],
+        erased: Optional[Dict[str, int]] = None,
+    ) -> None:
+        """Write one event row without committing (caller owns the transaction)."""
+
+        payload = dict(event.get("payload") or {})
+        if erased is not None:
+            payload["erased"] = erased
+        self._connection.execute(
             "INSERT OR REPLACE INTO events (id, session_id, type, payload, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
             (
                 event.get("id") or ("evt_" + uuid.uuid4().hex[:16]),
                 event.get("session_id"),
                 event["type"],
-                json.dumps(event.get("payload", {}), ensure_ascii=False),
+                json.dumps(payload, ensure_ascii=False),
                 float(event.get("created_at", time.time())),
             ),
         )
+
+    def append_event(self, event: Dict[str, Any]) -> None:
+        with self._lock:
+            self._insert_event(event)
+            self._connection.commit()
 
     def list_events(self, session_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         if session_id is None:
@@ -1846,52 +1882,88 @@ class SqliteRepository:
             "events": count("events"),
         }
 
-    def hard_delete_user_data(self, user_id: str) -> Dict[str, int]:
-        """Erase every row belonging to ``user_id``. DSAR only; no tombstones."""
+    def hard_delete_user_data(
+        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, int]:
+        """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
 
-        def delete(sql: str, params: tuple = (user_id,)) -> int:
-            with self._lock:
-                cursor = self._connection.execute(sql, params)
-                self._connection.commit()
-                return max(0, cursor.rowcount)
+        The ten deletes and the optional ``marker`` event share one SQLite
+        transaction: either every table is erased and the audit marker lands,
+        or any failure rolls the whole erase back. ``marker["payload"]`` gets
+        the per-table ``erased`` counts attached before it is stored.
+        """
+
+        statements = (
+            (
+                "embeddings",
+                "DELETE FROM memory_embeddings WHERE memory_id IN "
+                "(SELECT id FROM memories "
+                "WHERE json_extract(meta, '$.user_id') = ?)",
+                (user_id,),
+            ),
+            (
+                "events",
+                "DELETE FROM events WHERE type != 'dsar.erased' "
+                "AND (session_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?) "
+                "OR json_extract(payload, '$.user_id') = ?)",
+                (user_id, user_id),
+            ),
+            (
+                "messages",
+                "DELETE FROM messages WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "conversations",
+                "DELETE FROM conversations WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "memories",
+                "DELETE FROM memories WHERE json_extract(meta, '$.user_id') = ?",
+                (user_id,),
+            ),
+            (
+                "relationships",
+                "DELETE FROM relationships WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "transactions",
+                "DELETE FROM transactions WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "moderation",
+                "DELETE FROM moderation_logs WHERE reporter_id = ?",
+                (user_id,),
+            ),
+            (
+                "subscriptions",
+                "DELETE FROM subscriptions WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "proactive",
+                "DELETE FROM proactive_events WHERE user_id = ?",
+                (user_id,),
+            ),
+        )
 
         erased: Dict[str, int] = {}
-        erased["embeddings"] = delete(
-            "DELETE FROM memory_embeddings WHERE memory_id IN "
-            "(SELECT id FROM memories WHERE json_extract(meta, '$.user_id') = ?)"
-        )
-        erased["events"] = delete(
-            "DELETE FROM events WHERE type != 'dsar.erased' "
-            "AND (session_id IN "
-            "(SELECT id FROM conversations WHERE user_id = ?) "
-            "OR json_extract(payload, '$.user_id') = ?)",
-            (user_id, user_id),
-        )
-        erased["messages"] = delete(
-            "DELETE FROM messages WHERE conversation_id IN "
-            "(SELECT id FROM conversations WHERE user_id = ?)"
-        )
-        erased["conversations"] = delete(
-            "DELETE FROM conversations WHERE user_id = ?"
-        )
-        erased["memories"] = delete(
-            "DELETE FROM memories WHERE json_extract(meta, '$.user_id') = ?"
-        )
-        erased["relationships"] = delete(
-            "DELETE FROM relationships WHERE user_id = ?"
-        )
-        erased["transactions"] = delete(
-            "DELETE FROM transactions WHERE user_id = ?"
-        )
-        erased["moderation"] = delete(
-            "DELETE FROM moderation_logs WHERE reporter_id = ?"
-        )
-        erased["subscriptions"] = delete(
-            "DELETE FROM subscriptions WHERE user_id = ?"
-        )
-        erased["proactive"] = delete(
-            "DELETE FROM proactive_events WHERE user_id = ?"
-        )
+        with self._lock:
+            try:
+                for name, sql, params in statements:
+                    cursor = self._connection.execute(sql, params)
+                    erased[name] = max(0, cursor.rowcount)
+                if marker is not None:
+                    self._insert_event(marker, erased)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
         return erased
 
     # -------------------------------------------------------------- embeddings
