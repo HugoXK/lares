@@ -59,6 +59,19 @@ class AtomicityTests(unittest.TestCase):
             repo.append_outbox_event(event())
         self.assertEqual(len(repo.claim_outbox_events("s", now=1000.0)), 2)
 
+    def test_inmemory_rollback_undoes_claim_and_complete_mutations(self):
+        repo = InMemoryRepository()
+        stored = repo.append_outbox_event(event())
+        with self.assertRaises(RuntimeError):
+            with repo.transaction():
+                claimed = repo.claim_outbox_events("c", now=100.0, lease_seconds=10.0)
+                self.assertEqual(claimed[0]["attempts"], 1)
+                self.assertTrue(repo.complete_outbox_event("c", stored["id"], now=100.0))
+                raise RuntimeError("caller failed")
+        reclaimed = repo.claim_outbox_events("c", now=200.0)
+        self.assertEqual(len(reclaimed), 1)
+        self.assertEqual((reclaimed[0]["attempts"], reclaimed[0]["published_at"]), (1, None))
+
     def test_sqlite_atomicity_reopen_and_nested_rejection(self):
         path = os.path.join(tempfile.mkdtemp(), "la.db")
         repo = SqliteRepository(path)
@@ -104,9 +117,35 @@ class LeaseTests(unittest.TestCase):
         self.assertTrue(memory.record_outbox_offset("sink", stored["id"], now=100.0))
         self.assertFalse(memory.record_outbox_offset("sink", stored["id"], now=100.0))
         self.assertTrue(memory.outbox_offset_recorded("sink", stored["id"]))
-        self.assertTrue(memory.complete_outbox_event(stored["id"], now=100.0))
+        self.assertFalse(memory.complete_outbox_event("other", stored["id"], now=100.0))
+        self.assertTrue(memory.complete_outbox_event("sink", stored["id"], now=100.0))
         self.assertEqual(memory.claim_outbox_events("sink", now=1000.0), [])
 
+
+class FencingTests(unittest.TestCase):
+    def test_complete_is_fenced_to_the_live_lease_holder(self):
+        repo = SqliteRepository(os.path.join(tempfile.mkdtemp(), "fence.db"))
+        repo.append_outbox_event(event())
+        try:
+            claimed = repo.claim_outbox_events("a", now=100.0, lease_seconds=10.0)
+            self.assertFalse(repo.complete_outbox_event("b", claimed[0]["id"], now=105.0))
+            self.assertFalse(repo.complete_outbox_event("a", claimed[0]["id"], now=111.0))
+            reclaimed = repo.claim_outbox_events("b", now=111.0, lease_seconds=10.0)
+            self.assertEqual(len(reclaimed), 1)
+            self.assertTrue(repo.complete_outbox_event("b", reclaimed[0]["id"], now=112.0))
+            self.assertEqual(repo.claim_outbox_events("c", now=1000.0), [])
+        finally:
+            repo.close()
+
+    def test_short_lease_claimer_cannot_steal_a_live_row(self):
+        repo = SqliteRepository(os.path.join(tempfile.mkdtemp(), "steal.db"))
+        repo.append_outbox_event(event())
+        try:
+            self.assertEqual(len(repo.claim_outbox_events("a", now=100.0, lease_seconds=100.0)), 1)
+            self.assertEqual(repo.claim_outbox_events("b", now=150.0, lease_seconds=1.0), [])
+            self.assertEqual(len(repo.claim_outbox_events("b", now=201.0, lease_seconds=1.0)), 1)
+        finally:
+            repo.close()
 
 @unittest.skipUnless(FORK_SUPPORTED, "crash-injection test needs os.fork")
 class CrashInjectionTests(unittest.TestCase):
@@ -121,7 +160,7 @@ class CrashInjectionTests(unittest.TestCase):
                     continue
                 open(effect_path, "a", encoding="utf-8").write("delivered\n")
                 repo.record_outbox_offset("sink", row["id"], now=now)
-                repo.complete_outbox_event(row["id"], now=now)
+                repo.complete_outbox_event("sink", row["id"], now=now)
         pid = os.fork()
         if pid == 0:  # pragma: no cover - child process
             repo = SqliteRepository(path)

@@ -166,7 +166,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     occurred_at REAL NOT NULL, trace_id TEXT NOT NULL DEFAULT '',
     causation_id TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0, available_at REAL NOT NULL,
-    locked_by TEXT, locked_at REAL, published_at REAL, last_error TEXT
+    locked_by TEXT, locked_at REAL, lease_expires_at REAL,
+    published_at REAL, last_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(published_at, available_at);
 CREATE TABLE IF NOT EXISTS outbox_consumers (
@@ -177,7 +178,8 @@ CREATE TABLE IF NOT EXISTS outbox_consumers (
 
 OUTBOX_FIELDS = (
     "id", "tenant_id", "type", "version", "occurred_at", "trace_id", "causation_id",
-    "payload", "attempts", "available_at", "locked_by", "locked_at", "published_at", "last_error",
+    "payload", "attempts", "available_at", "locked_by", "locked_at", "lease_expires_at",
+    "published_at", "last_error",
 )
 
 
@@ -225,6 +227,7 @@ def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
         "available_at": occurred_at,
         "locked_by": None,
         "locked_at": None,
+        "lease_expires_at": None,
         "published_at": None,
         "last_error": None,
     }
@@ -919,8 +922,17 @@ class InMemoryRepository:
     # ------------------------------------------------------------------ outbox
     @contextmanager
     def transaction(self) -> Iterator["InMemoryRepository"]:
+        """Roll back the outbox journal only.
+
+        ``outbox`` rows and ``outbox_consumers`` offsets written through this
+        adapter's outbox methods are snapshotted (deep copy) and restored when
+        the block raises. Other InMemoryRepository writes (characters, conversations,
+        memories, ...) are not part of this journal.
+        """
+
         with self._outbox_lock:
-            events, offsets = list(self.outbox), dict(self.outbox_consumers)
+            events = copy.deepcopy(self.outbox)
+            offsets = copy.deepcopy(self.outbox_consumers)
             try:
                 yield self
             except BaseException:
@@ -945,12 +957,13 @@ class InMemoryRepository:
                     break
                 if row["published_at"] is not None or float(row["available_at"]) > current:
                     continue
-                if row["locked_at"] is not None and float(row["locked_at"]) + float(lease_seconds) > current:
+                if row.get("lease_expires_at") is not None and float(row["lease_expires_at"]) > current:
                     continue
                 row.update(
                     attempts=int(row["attempts"]) + 1,
                     locked_by=consumer,
                     locked_at=current,
+                    lease_expires_at=current + float(lease_seconds),
                 )
                 claimed.append(copy.deepcopy(row))
         return claimed
@@ -966,13 +979,19 @@ class InMemoryRepository:
     def outbox_offset_recorded(self, consumer: str, event_id: str) -> bool:
         return (str(consumer), str(event_id)) in self.outbox_consumers
 
-    def complete_outbox_event(self, event_id: str, *, now: Optional[float] = None) -> bool:
+    def complete_outbox_event(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        """Fenced publish: only the live lease holder may complete the event."""
+
         current = time.time() if now is None else float(now)
         with self._outbox_lock:
             for row in self.outbox:
-                if row["id"] == event_id:
-                    row.update(published_at=current, locked_by=None, locked_at=None)
-                    return True
+                if row["id"] != event_id or row.get("locked_by") != consumer:
+                    continue
+                expires = row.get("lease_expires_at")
+                if expires is None or float(expires) <= current:
+                    return False
+                row.update(published_at=current, locked_by=None, locked_at=None, lease_expires_at=None)
+                return True
         return False
 
 class SqliteRepository:
@@ -1528,7 +1547,8 @@ class SqliteRepository:
     def append_event(self, event: Dict[str, Any]) -> None:
         with self._lock:
             self._insert_event(event)
-            self._connection.commit()
+            if not self._transaction_depth:
+                self._connection.commit()
 
     def list_events(self, session_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         if session_id is None:
@@ -2176,7 +2196,6 @@ class SqliteRepository:
             self._connection.commit()
             return max(0, cursor.rowcount)
 
-    # ------------------------------------------------------------------ outbox
     @contextmanager
     def transaction(self) -> Iterator["SqliteRepository"]:
         with self._lock:
@@ -2232,17 +2251,17 @@ class SqliteRepository:
                     row["id"] for row in self._connection.execute(
                         "SELECT id FROM outbox WHERE published_at IS NULL "
                         "AND available_at <= ? "
-                        "AND (locked_at IS NULL OR locked_at + ? <= ?) "
+                        "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
                         "ORDER BY available_at, id LIMIT ?",
-                        (current, float(lease_seconds), current, max(0, int(limit))),
+                        (current, current, max(0, int(limit))),
                     ).fetchall()
                 ]
                 claimed = []
                 for event_id in ids:
                     self._connection.execute(
-                        "UPDATE outbox SET attempts = attempts + 1, "
-                        "locked_by = ?, locked_at = ? WHERE id = ?",
-                        (consumer, current, event_id),
+                        "UPDATE outbox SET attempts = attempts + 1, locked_by = ?, "
+                        "locked_at = ?, lease_expires_at = ? WHERE id = ?",
+                        (consumer, current, current + float(lease_seconds), event_id),
                     )
                     row = self._connection.execute(
                         "SELECT * FROM outbox WHERE id = ?", (event_id,)
@@ -2271,11 +2290,15 @@ class SqliteRepository:
             (str(consumer), str(event_id)),
         ) is not None
 
-    def complete_outbox_event(self, event_id: str, *, now: Optional[float] = None) -> bool:
+    def complete_outbox_event(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        """Fenced publish: only the live lease holder may complete the event."""
+
         cursor = self._sqlite_run(
-            "UPDATE outbox SET published_at = ?, locked_by = NULL, locked_at = NULL "
-            "WHERE id = ?",
-            (time.time() if now is None else float(now), str(event_id)),
+            "UPDATE outbox SET published_at = ?, locked_by = NULL, locked_at = NULL, "
+            "lease_expires_at = NULL WHERE id = ? AND locked_by = ? "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at > ?",
+            (time.time() if now is None else float(now), str(event_id), str(consumer),
+             time.time() if now is None else float(now)),
         )
         return max(0, cursor.rowcount) > 0
     def close(self) -> None:
