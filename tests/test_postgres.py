@@ -1,9 +1,17 @@
 import os
 import unittest
 
+from test_outbox import (
+    AdapterFailureContract,
+    EnvelopeTests,
+    FencingTests,
+    LeaseTests,
+    event,
+)
 from test_repository import RepositoryContract
 
 from lares.postgres import upsert_sql
+from lares.repository import InMemoryRepository
 
 DSN = os.getenv("LARES_TEST_POSTGRES_DSN")
 
@@ -186,6 +194,42 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
                 for event in self.repo.list_events(limit=10)
             )
         )
+
+
+def _postgres_repo():
+    from lares.postgres import PostgresRepository
+
+    repository = PostgresRepository(DSN)
+    repository.reset()
+    return repository
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresOutboxContract(
+    EnvelopeTests, LeaseTests, FencingTests, AdapterFailureContract,
+    unittest.TestCase,
+):
+    """The InMemory/SQLite outbox cases, widened by swapping the repo factory.
+
+    No assertion is copied: every case above runs against Postgres through the
+    same code path, with ``make_repo`` pointing at a reset Postgres repository.
+    """
+
+    make_repo = staticmethod(_postgres_repo)
+    make_memory = staticmethod(InMemoryRepository)
+
+    def test_append_rolls_back_with_the_caller_transaction(self):
+        repo = _postgres_repo()
+        try:
+            with self.assertRaises(RuntimeError):
+                with repo.transaction():
+                    repo.append_outbox_event(event())
+                    raise RuntimeError("caller failed")
+            self.assertEqual(repo.list_outbox_events(limit=5), [])
+        finally:
+            repo.close()
 
 
 if __name__ == "__main__":

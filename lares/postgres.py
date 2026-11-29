@@ -16,10 +16,17 @@ import json
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Sequence, Union
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
 
+from .errors import BadRequest
 from .memory import Memory
-from .repository import SqliteRepository, _idempotency_keys_for_user
+from .repository import (
+    OUTBOX_FIELDS,
+    SqliteRepository,
+    _idempotency_keys_for_user,
+    _normalize_outbox_event,
+)
 
 POSTGRES_SCHEMA = [
     """
@@ -235,12 +242,29 @@ POSTGRES_SCHEMA = [
         updated_at DOUBLE PRECISION NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS outbox (
+        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',
+        type TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+        occurred_at DOUBLE PRECISION NOT NULL, trace_id TEXT NOT NULL DEFAULT '',
+        causation_id TEXT NOT NULL DEFAULT '', payload JSONB NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, available_at DOUBLE PRECISION NOT NULL,
+        locked_by TEXT, locked_at DOUBLE PRECISION,
+        lease_expires_at DOUBLE PRECISION, published_at DOUBLE PRECISION,
+        last_error TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(published_at, available_at)",
+    "CREATE TABLE IF NOT EXISTS outbox_consumers (consumer TEXT NOT NULL, "
+    "event_id TEXT NOT NULL, consumed_at DOUBLE PRECISION NOT NULL, "
+    "PRIMARY KEY (consumer, event_id))",
 ]
 
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
-    "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings"
+    "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings, "
+    "outbox, outbox_consumers"
 )
 
 
@@ -297,6 +321,7 @@ class PostgresRepository(SqliteRepository):
         self.dsn = dsn
         self.path = dsn
         self._lock = threading.RLock()
+        self._transaction_depth = 0
         self._connection = psycopg.connect(
             dsn, row_factory=dict_row, autocommit=True
         )
@@ -430,6 +455,12 @@ class PostgresRepository(SqliteRepository):
             with self._connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
 
+    def _execute_count(self, sql: str, params: Sequence[Any] = ()) -> int:
+        with self._lock:
+            with self._connection.cursor() as cursor:
+                cursor.execute(sql, params)
+                return max(0, cursor.rowcount)
+
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[Dict[str, Any]]:
         with self._lock:
             with self._connection.cursor() as cursor:
@@ -441,6 +472,20 @@ class PostgresRepository(SqliteRepository):
             with self._connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
                 return list(cursor.fetchall())
+
+    @contextmanager
+    def transaction(self) -> Iterator["PostgresRepository"]:
+        """One real transaction; the SQLite override sends BEGIN IMMEDIATE."""
+
+        if self._transaction_depth:
+            raise RuntimeError("nested repository transactions are not supported")
+        with self._lock:
+            with self._connection.transaction():
+                self._transaction_depth = 1
+                try:
+                    yield self
+                finally:
+                    self._transaction_depth = 0
 
     def _upsert(
         self,
@@ -652,6 +697,129 @@ class PostgresRepository(SqliteRepository):
             }
             for row in rows
         ]
+
+    # ------------------------------------------------------------------ outbox
+    def _outbox_upsert(self, stored: Dict[str, Any]) -> None:
+        sql = upsert_sql("outbox", OUTBOX_FIELDS, "id").replace("?", "%s")
+        params = tuple(
+            json.dumps(stored[field], ensure_ascii=False)
+            if field == "payload" else stored[field]
+            for field in OUTBOX_FIELDS
+        )
+        self._execute(sql, params)
+
+    def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        stored = _normalize_outbox_event(event)
+        with self._lock:
+            if self._transaction_depth:
+                self._outbox_upsert(stored)
+            else:
+                with self._connection.transaction():
+                    self._outbox_upsert(stored)
+        return stored
+
+    def claim_outbox_events(self, consumer: str, limit: int = 10,
+                            lease_seconds: float = 60.0, *,
+                            now: Optional[float] = None,
+                            max_attempts: Optional[int] = None) -> List[Dict[str, Any]]:
+        if not str(consumer or "").strip():
+            raise BadRequest("outbox consumer requires a name")
+        if self._transaction_depth:
+            raise RuntimeError("cannot claim outbox events inside a transaction")
+        current = time.time() if now is None else float(now)
+        cap = None if max_attempts is None else max(0, int(max_attempts))
+        sql = (
+            "UPDATE outbox SET attempts = attempts + 1, locked_by = %s, "
+            "locked_at = %s, lease_expires_at = %s WHERE id IN ("
+            "SELECT id FROM outbox WHERE published_at IS NULL "
+            "AND available_at <= %s AND (lease_expires_at IS NULL "
+            "OR lease_expires_at <= %s) "
+            + ("AND attempts < %s " if cap is not None else "")
+            + "ORDER BY available_at, id LIMIT %s FOR UPDATE SKIP LOCKED) RETURNING *")
+        params: List[Any] = [str(consumer), current,
+                             current + float(lease_seconds), current, current]
+        if cap is not None:
+            params.append(cap)
+        params.append(max(0, int(limit)))
+        rows = self._fetchall(sql, tuple(params))
+        for row in rows:
+            payload = row["payload"]
+            row["payload"] = json.loads(payload) if isinstance(payload, str) else payload
+            row["attempts"] = int(row["attempts"])
+        return rows
+
+    def record_outbox_offset(self, consumer: str, event_id: str, *,
+                             now: Optional[float] = None) -> bool:
+        cursor = self._execute_count(
+            "INSERT INTO outbox_consumers (consumer, event_id, consumed_at) "
+            "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (str(consumer), str(event_id),
+             time.time() if now is None else float(now)),
+        )
+        return cursor > 0
+
+    def outbox_offset_recorded(self, consumer: str, event_id: str) -> bool:
+        return self._fetchone(
+            "SELECT 1 FROM outbox_consumers WHERE consumer = %s AND event_id = %s",
+            (str(consumer), str(event_id)),
+        ) is not None
+
+    def complete_outbox_event(self, consumer: str, event_id: str, *,
+                              now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        return self._execute_count(
+            "UPDATE outbox SET published_at = %s, locked_by = NULL, "
+            "locked_at = NULL, lease_expires_at = NULL "
+            "WHERE id = %s AND locked_by = %s "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at > %s",
+            (current, str(event_id), str(consumer), current),
+        ) > 0
+
+    def fail_outbox_event(self, consumer: str, event_id: str, *, error: str,
+                          retry_at: Optional[float] = None,
+                          now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        return self._execute_count(
+            "UPDATE outbox SET last_error = %s, available_at = %s, "
+            "locked_by = NULL, locked_at = NULL, lease_expires_at = NULL "
+            "WHERE id = %s AND locked_by = %s "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at > %s",
+            (str(error)[:500],
+             current if retry_at is None else float(retry_at),
+             str(event_id), str(consumer), current),
+        ) > 0
+
+    def replay_outbox_event(self, event_id: str, *,
+                            now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        return self._execute_count(
+            "UPDATE outbox SET attempts = 0, last_error = NULL, "
+            "available_at = %s, locked_by = NULL, locked_at = NULL, "
+            "lease_expires_at = NULL WHERE id = %s AND published_at IS NULL",
+            (current, str(event_id)),
+        ) > 0
+
+    def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
+                           max_attempts: int = 5) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM outbox WHERE published_at IS NULL"
+        params: List[Any] = []
+        if dead_letter:
+            sql += " AND attempts >= %s AND last_error IS NOT NULL"
+            params.append(int(max_attempts))
+        sql += " ORDER BY available_at, id LIMIT %s"
+        params.append(max(0, int(limit)))
+        values = []
+        for row in self._fetchall(sql, tuple(params)):
+            value = dict(row)
+            payload = value["payload"]
+            try:
+                value["payload"] = json.loads(payload) if isinstance(payload, str) else payload
+            except (TypeError, ValueError):
+                raise BadRequest("corrupt payload for event " + str(value["id"]))
+            value["attempts"] = int(value["attempts"])
+            values.append(value)
+        return values
+
 
     # -------------------------------------------------------------- proactive
     def append_proactive(self, event: Dict[str, Any]) -> None:

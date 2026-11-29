@@ -27,8 +27,11 @@ def event(**overrides):
 
 
 class EnvelopeTests(unittest.TestCase):
+    make_repo = staticmethod(InMemoryRepository)
+
     def test_envelope_is_stamped_and_invalid_input_is_rejected(self):
-        repo = InMemoryRepository()
+        repo = self.make_repo()
+        self.addCleanup(repo.close)
         stored = repo.append_outbox_event(event())
         self.assertTrue(stored["id"].startswith("obx_"))
         self.assertEqual((stored["version"], stored["attempts"]), (1, 0))
@@ -103,8 +106,12 @@ class AtomicityTests(unittest.TestCase):
 
 
 class LeaseTests(unittest.TestCase):
+    make_repo = staticmethod(
+        lambda: SqliteRepository(os.path.join(tempfile.mkdtemp(), "lease.db")))
+    make_memory = staticmethod(InMemoryRepository)
+
     def test_lease_expiry_offset_and_completion(self):
-        repo = SqliteRepository(os.path.join(tempfile.mkdtemp(), "lease.db"))
+        repo = self.make_repo()
         stored = repo.append_outbox_event(event())
         try:
             first = repo.claim_outbox_events("a", now=100.0, lease_seconds=10.0)
@@ -116,7 +123,8 @@ class LeaseTests(unittest.TestCase):
                 repo.claim_outbox_events(" ")
         finally:
             repo.close()
-        memory = InMemoryRepository()
+        memory = self.make_memory()
+        self.addCleanup(memory.close)
         stored = memory.append_outbox_event(event())
         self.assertEqual([row["id"] for row in memory.claim_outbox_events("sink", now=100.0)], [stored["id"]])
         self.assertTrue(memory.record_outbox_offset("sink", stored["id"], now=100.0))
@@ -128,8 +136,11 @@ class LeaseTests(unittest.TestCase):
 
 
 class FencingTests(unittest.TestCase):
+    make_repo = staticmethod(
+        lambda: SqliteRepository(os.path.join(tempfile.mkdtemp(), "fence.db")))
+
     def test_complete_is_fenced_to_the_live_lease_holder(self):
-        repo = SqliteRepository(os.path.join(tempfile.mkdtemp(), "fence.db"))
+        repo = self.make_repo()
         repo.append_outbox_event(event())
         try:
             claimed = repo.claim_outbox_events("a", now=100.0, lease_seconds=10.0)
@@ -143,7 +154,7 @@ class FencingTests(unittest.TestCase):
             repo.close()
 
     def test_short_lease_claimer_cannot_steal_a_live_row(self):
-        repo = SqliteRepository(os.path.join(tempfile.mkdtemp(), "steal.db"))
+        repo = self.make_repo()
         repo.append_outbox_event(event())
         try:
             self.assertEqual(len(repo.claim_outbox_events("a", now=100.0, lease_seconds=100.0)), 1)
