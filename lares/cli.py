@@ -199,6 +199,18 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         print(format_suite(results))
         return 0 if all(row["passed"] for row in results) else 1
 
+    if suite == "multilingual":
+        from .multilingual import format_multilingual, run_multilingual_suite
+
+        report = run_multilingual_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_multilingual(report))
+        return 0 if report["passed"] else 1
+
     if getattr(args, "mode", None) == "calibrate":
         from .calibration import CalibrationError, calibrate_file, format_calibration
 
@@ -358,7 +370,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "bench", help="run CompanionBench v0 + v1, or calibrate judge labels"
     )
     bench_parser.add_argument("mode", nargs="?", choices=["calibrate"], default=None)
-    bench_parser.add_argument("--suite", choices=["adversarial"], default=None)
+    bench_parser.add_argument("--suite", choices=["adversarial", "multilingual"], default=None)
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
     bench_parser.add_argument("--fixtures", default=None)
     bench_parser.add_argument("--json", action="store_true")

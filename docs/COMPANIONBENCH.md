@@ -158,6 +158,30 @@ Reply *text* is not asserted in this slice: after a contradiction flip the reply
 may still paraphrase the stale memory; only the active-memory and retrieval
 paths are checked here.
 
+## Multilingual suite (P64c)
+
+`bench --suite multilingual` runs deterministic, offline fixtures for EN/ZH/JA/KO
+and reports per-language memory recall and persona consistency. A language
+passes at a fixed threshold of `1.0` (every fixture in that language must pass);
+`--json` prints `{"suite", "threshold", "passed", "languages": {"<lang>":
+{"passed", "memory_recall", "persona_pass", "checks"}}}`.
+
+Memory cases seed the repository with known statements (they do not rely on the
+extractor: JA/KO extraction is not implemented yet) and assert the retrieved
+top-1 equals the expected sentence after CJK-safe normalisation — NFKC,
+casefold, then punctuation and whitespace removed, compared as a **whole
+sentence**. Negation pairs (e.g. 「我喜欢喝绿茶。」/「我不喜欢喝绿茶了。」) share the
+positive core, so a substring check would alias them; the fixture asserts the
+negative query's top-1 is the negated sentence. ZH/JA memories contain no
+spaces, which a naive `split()` tokenizer cannot recall.
+
+Persona cases score a localised in-character line (must pass) and an OOC refusal
+(must fail) with the deterministic critic. The negative half uses English OOC
+text for all four languages: localised OOC markers (ZH/JA/KO) are not covered
+yet and are tracked by a separate T2 card.
+
+`make ci` runs both `bench --suite adversarial` and `bench --suite multilingual` at a zero-failure threshold.
+
 ## Principles
 
 - Deterministic checks stay model-free and run in CI.
