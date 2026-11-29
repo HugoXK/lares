@@ -2,7 +2,7 @@ import unittest
 import warnings
 
 from lares.app import App
-from lares.repository import SqliteRepository
+from lares.repository import InMemoryRepository, SqliteRepository
 
 # Every table ``hard_delete_user_data`` touches, for atomicity assertions.
 ERASED_TABLES = (
@@ -159,6 +159,66 @@ class DsarTests(unittest.TestCase):
         ]
         self.assertEqual(len(u2_events), 1)
         self.assertEqual(u2_events[0]["payload"]["text"], "Coffee for me.")
+
+    def test_erase_removes_subject_outbox_events(self):
+        for repository in (
+            InMemoryRepository(),
+            SqliteRepository(":memory:"),
+        ):
+            with self.subTest(repository=type(repository).__name__):
+                try:
+                    app, _ = make_app(repository=repository)
+                    kept = repository.append_outbox_event(
+                        {
+                            "type": "message.user",
+                            "tenant_id": "default",
+                            "occurred_at": 1.0,
+                            "payload": {
+                                "user_id": "u2",
+                                "text": "u1 is mentioned in passing",
+                            },
+                        }
+                    )
+                    removed = repository.append_outbox_event(
+                        {
+                            "type": "message.user",
+                            "tenant_id": "default",
+                            "occurred_at": 1.0,
+                            "payload": {
+                                "user_id": "u1",
+                                "conversation_id": "conv_u1",
+                                "text": "My card is 4111 1111 1111 1111.",
+                            },
+                        }
+                    )
+                    repository.record_outbox_offset("probe", removed["id"])
+
+                    status, payload = app.dispatch(
+                        "POST", "/v1/dsar/u1/erase", {}
+                    )
+
+                    self.assertEqual(status, 200)
+                    self.assertEqual(payload["erased"]["outbox"], 1)
+                    remaining = repository.claim_outbox_events(
+                        "probe", now=10.0
+                    )
+                    self.assertEqual(
+                        [row["id"] for row in remaining], [kept["id"]]
+                    )
+                    self.assertNotIn(
+                        removed["id"], [row["id"] for row in remaining]
+                    )
+                    self.assertNotIn(
+                        "4111 1111 1111 1111",
+                        str(remaining[0]["payload"]),
+                    )
+                    self.assertFalse(
+                        repository.outbox_offset_recorded(
+                            "probe", removed["id"]
+                        )
+                    )
+                finally:
+                    repository.close()
 
     def test_erase_removes_everything(self):
         seed_activity(self.app, self.character, "u2")

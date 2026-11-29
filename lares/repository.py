@@ -887,6 +887,28 @@ class InMemoryRepository:
             del self.idempotency[key]
         erased["idempotency"] = len(idempotency_keys)
 
+        with self._outbox_lock:
+            outbox_ids = [
+                row["id"]
+                for row in self.outbox
+                if _json_references_user(
+                    row.get("payload"),
+                    user_id,
+                    conversation_ids + message_ids,
+                )
+            ]
+            if outbox_ids:
+                removed = set(outbox_ids)
+                self.outbox = [
+                    row for row in self.outbox if row["id"] not in removed
+                ]
+                self.outbox_consumers = {
+                    key: value
+                    for key, value in self.outbox_consumers.items()
+                    if key[1] not in removed
+                }
+        erased["outbox"] = len(outbox_ids)
+
         relationship_keys = [
             key for key in list(self.relationships) if key[1] == user_id
         ]
@@ -2142,11 +2164,11 @@ class SqliteRepository:
     ) -> Dict[str, int]:
         """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
 
-        The deletes, the idempotency-response sweep, and the optional ``marker``
-        event share one SQLite transaction: either every table is erased and the
-        audit marker lands, or any failure rolls the whole erase back.
-        ``marker["payload"]`` gets the per-table ``erased`` counts attached
-        before it is stored.
+        The deletes, the cached-response and outbox sweeps, and the optional
+        ``marker`` event share one SQLite transaction: either every table is
+        erased and the audit marker lands, or any failure rolls the whole erase
+        back. ``marker["payload"]`` gets the per-table ``erased`` counts
+        attached before it is stored.
         """
 
         statements = (
@@ -2253,6 +2275,38 @@ class SqliteRepository:
                         "DELETE FROM idempotency_keys WHERE key = ?", (key,)
                     )
                 erased["idempotency"] = len(keys)
+                outbox_ids = []
+                has_outbox = self._connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'outbox'"
+                ).fetchone() is not None
+                if has_outbox:
+                    for row in self._connection.execute(
+                        "SELECT id, payload FROM outbox"
+                    ):
+                        try:
+                            payload = json.loads(row["payload"] or "{}")
+                        except (TypeError, ValueError):
+                            continue
+                        if _json_references_user(
+                            payload, user_id, conversation_ids + message_ids
+                        ):
+                            outbox_ids.append(row["id"])
+                    has_offsets = self._connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                        "AND name = 'outbox_consumers'"
+                    ).fetchone() is not None
+                    for event_id in outbox_ids:
+                        self._connection.execute(
+                            "DELETE FROM outbox WHERE id = ?", (event_id,)
+                        )
+                        if has_offsets:
+                            self._connection.execute(
+                                "DELETE FROM outbox_consumers "
+                                "WHERE event_id = ?",
+                                (event_id,),
+                            )
+                erased["outbox"] = len(outbox_ids)
                 if marker is not None:
                     self._insert_event(marker, erased)
                 self._connection.commit()
