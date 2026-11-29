@@ -1,12 +1,8 @@
 import os
-import sys
 import unittest
 from unittest.mock import patch
 
 from lares.config import Config
-
-if sys.version_info >= (3, 14):  # TEMPORARY probe for #123, reverted in the next commit
-    raise RuntimeError("py314 probe: this must fail only test (py3.14)")
 
 
 class ConfigTests(unittest.TestCase):
