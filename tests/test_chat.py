@@ -1,7 +1,9 @@
 import unittest
+from types import SimpleNamespace
 
 from test_app import make_app
 
+from lares.companionbench import _contradiction_rate
 from lares.errors import ApiError
 from lares.service import App
 
@@ -317,6 +319,76 @@ class StreamMessageTests(unittest.TestCase):
         self.assertEqual(events[0]["event"], "error")
         self.assertIn(
             'lares_stream_errors_total{engine="spy"} 1', app.metrics.render()
+        )
+
+
+class ContradictionReplyTests(unittest.TestCase):
+    def test_reply_does_not_recite_the_superseded_fact(self):
+        app, character, conversation = make_app()
+        old_text = "I like tea more than coffee."
+        new_text = "I hate tea more than coffee."
+
+        app.post_message(conversation["id"], {"text": old_text})
+        result = app.post_message(conversation["id"], {"text": new_text})
+
+        self.assertNotIn(old_text, result["reply"])
+        self.assertIn(new_text, result["reply"])
+
+        active = [memory.text for memory in app.repo.list_memories(character["id"], "main")]
+        self.assertIn(new_text, active)
+        self.assertNotIn(old_text, active)
+
+        retrieved = [
+            memory.text
+            for memory in app._retrieve_memories(
+                character["id"], "main", "tea", app.now()
+            )
+        ]
+        self.assertNotIn(old_text, retrieved)
+        self.assertIn(new_text, retrieved)
+
+
+class ContradictionRateBoundaryTests(unittest.TestCase):
+    """The rate must be bounded by construction and tell the states apart."""
+
+    class _FakeApp:
+        def __init__(self, mode):
+            self.mode = mode
+            self.repo = self
+            self._previous = None
+            self._last = None
+
+        def post_message(self, conversation_id, payload):
+            text = str(payload["text"])
+            self._previous, self._last = self._last, text
+            if self.mode == "all-leak":
+                return {"reply": self._previous or ""}
+            return {"reply": text}
+
+        def list_memories(self, character_id, branch="main", *args, **kwargs):
+            if self.mode == "all-leak":
+                return [SimpleNamespace(text=self._previous or "")]
+            if self.mode == "clean":
+                return [SimpleNamespace(text=self._last or "")]
+            return []
+
+        def _retrieve_memories(self, character_id, branch, query, now):
+            if self.mode == "all-leak":
+                return [SimpleNamespace(text=self._previous or "")]
+            return [SimpleNamespace(text=self._last or "")]
+
+    def test_rate_is_bounded_and_distinguishes_states(self):
+        self.assertEqual(
+            _contradiction_rate(self._FakeApp("clean"), "char", "conv"), 0.0
+        )
+        self.assertEqual(
+            _contradiction_rate(
+                self._FakeApp("new-not-active"), "char", "conv"
+            ),
+            1 / 3,
+        )
+        self.assertEqual(
+            _contradiction_rate(self._FakeApp("all-leak"), "char", "conv"), 1.0
         )
 
 
