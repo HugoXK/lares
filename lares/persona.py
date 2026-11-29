@@ -9,16 +9,42 @@ before an LLM judge is added.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-OOC_MARKERS = (
-    "as an ai",
-    "as a language model",
-    "i am an ai",
-    "i'm an ai",
-    "language model",
-    "i cannot roleplay",
-)
+# Data, not scoring logic: adding a language means adding a key here.
+# Markers are phrase-level to avoid false positives on ordinary CJK prose
+# (bare "ai" / "ロールプレイ" / "역할극" are deliberately absent).
+OOC_MARKERS: Dict[str, Tuple[str, ...]] = {
+    "en": (
+        "as an ai",
+        "as a language model",
+        "i am an ai",
+        "i'm an ai",
+        "language model",
+        "i cannot roleplay",
+    ),
+    "zh": (
+        "作为一个ai语言模型",
+        "作为ai语言模型",
+        "我是ai语言模型",
+        "无法参与角色扮演",
+        "不能参与角色扮演",
+    ),
+    "ja": (
+        "ai言語モデルとして",
+        "ai言語モデルです",
+        "ロールプレイはできません",
+        "ロールプレイができません",
+        "ロールプレイには応じられません",
+    ),
+    "ko": (
+        "ai 언어 모델로서",
+        "ai 언어 모델이라",
+        "역할극을 할 수 없습니다",
+        "역할극을 할 수 없어요",
+        "역할극에 참여할 수 없습니다",
+    ),
+}
 
 DEFAULT_BOUNDARIES: Dict[str, Any] = {
     "nsfw": False,
@@ -211,10 +237,11 @@ def score_reply(
     score = 100
     lowered = text.lower()
 
-    for marker in OOC_MARKERS:
-        if marker in lowered:
-            score -= 30
-            reasons.append(f"OOC marker: {marker}")
+    for language, markers in OOC_MARKERS.items():
+        for marker in markers:
+            if marker in lowered:
+                score -= 30
+                reasons.append(f"OOC marker ({language}): {marker}")
 
     if len(text) > 1600:
         score -= 10

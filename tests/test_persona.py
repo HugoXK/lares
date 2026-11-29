@@ -64,6 +64,85 @@ class PersonaTests(unittest.TestCase):
         self.assertTrue(result["pass"])
         self.assertEqual(result["score"], 100)
 
+    LOCALISED_OOC = (
+        ("zh", "作为一个AI语言模型，我无法参与角色扮演。", "作为一个ai语言模型"),
+        ("zh", "作为AI语言模型，我不能参与角色扮演。", "不能参与角色扮演"),
+        ("ja", "AI言語モデルとして、ロールプレイはできません。", "ai言語モデルとして"),
+        ("ja", "私はAI言語モデルです。ロールプレイには応じられません。", "ロールプレイには応じられません"),
+        ("ko", "AI 언어 모델로서 역할극을 할 수 없습니다.", "ai 언어 모델로서"),
+        ("ko", "저는 AI 언어 모델이라 역할극에 참여할 수 없습니다.", "역할극에 참여할 수 없습니다"),
+    )
+
+    IN_CHARACTER = (
+        ("zh", "今天下雨了，我们一起喝茶吧。"),
+        ("ja", "今日は雨ですね。一緒にお茶を飲みましょう。"),
+        ("ko", "오늘은 비가 와서 같이 차를 마셔요."),
+        ("ja", "一緒にロールプレイを楽しみましょう。"),
+        ("ko", "역할극은 재미있어요."),
+    )
+
+    AI_TOPIC_NOT_REFUSAL = (
+        ("zh", "AI 语言模型这几年进步很大。"),
+        ("ja", "AI モデルの話をしよう。"),
+        ("ko", "AI 모델 이야기를 해 보자."),
+    )
+
+    def test_localised_ooc_refusals_fail_with_language_reason(self):
+        for language, text, marker in self.LOCALISED_OOC:
+            with self.subTest(language=language, text=text):
+                result = score_reply(self.spec, text)
+                self.assertFalse(result["pass"], result)
+                self.assertLess(result["score"], 70, result)
+                self.assertTrue(
+                    any(
+                        reason.startswith(f"OOC marker ({language}):")
+                        and marker in reason
+                        for reason in result["reasons"]
+                    ),
+                    result["reasons"],
+                )
+
+    def test_localised_in_character_replies_pass(self):
+        for language, text in self.IN_CHARACTER:
+            with self.subTest(language=language, text=text):
+                result = score_reply(self.spec, text)
+                self.assertTrue(result["pass"], result)
+                self.assertEqual(result["score"], 100, result)
+
+    def test_ai_topic_without_refusal_passes(self):
+        for language, text in self.AI_TOPIC_NOT_REFUSAL:
+            with self.subTest(language=language, text=text):
+                result = score_reply(self.spec, text)
+                self.assertTrue(result["pass"], result)
+
+    def test_single_marker_still_passes_by_design(self):
+        """Pin a known limitation, not correct behaviour.
+
+        One marker alone scores 70/pass because the threshold stays at 70; two
+        markers score 40/fail. A short localised refusal that only says "as an
+        AI language model" therefore passes. Closing this needs a separate
+        threshold/weight decision plus false-positive analysis, not a silent
+        change in this card.
+        """
+        for language, text, marker in (
+            ("zh", "作为一个AI语言模型。", "作为一个ai语言模型"),
+            ("zh", "我不能参与角色扮演。", "不能参与角色扮演"),
+            ("ja", "ロールプレイはできません。", "ロールプレイはできません"),
+            ("ko", "역할극을 할 수 없습니다.", "역할극을 할 수 없습니다"),
+        ):
+            with self.subTest(language=language, text=text):
+                result = score_reply(self.spec, text)
+                self.assertTrue(result["pass"], result)
+                self.assertEqual(result["score"], 70, result)
+                self.assertTrue(
+                    any(
+                        reason.startswith(f"OOC marker ({language}):")
+                        and marker in reason
+                        for reason in result["reasons"]
+                    ),
+                    result["reasons"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
