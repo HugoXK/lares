@@ -1064,15 +1064,19 @@ class InMemoryRepository:
         return copy.deepcopy(stored)
 
     def claim_outbox_events(self, consumer: str, limit: int = 10, lease_seconds: float = 60.0,
-                            *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+                            *, now: Optional[float] = None,
+                            max_attempts: Optional[int] = None) -> List[Dict[str, Any]]:
         if not str(consumer or "").strip():
             raise BadRequest("outbox consumer requires a name")
         current = time.time() if now is None else float(now)
+        cap = None if max_attempts is None else max(0, int(max_attempts))
         claimed: List[Dict[str, Any]] = []
         with self._outbox_lock:
             for row in self.outbox:
                 if len(claimed) >= max(0, int(limit)):
                     break
+                if cap is not None and int(row["attempts"]) >= cap:
+                    continue
                 if row["published_at"] is not None or float(row["available_at"]) > current:
                     continue
                 if row.get("lease_expires_at") is not None and float(row["lease_expires_at"]) > current:
@@ -1111,6 +1115,43 @@ class InMemoryRepository:
                 row.update(published_at=current, locked_by=None, locked_at=None, lease_expires_at=None)
                 return True
         return False
+
+    def fail_outbox_event(self, consumer: str, event_id: str, *, error: str,
+                          retry_at: Optional[float] = None,
+                          now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        with self._outbox_lock:
+            for row in self.outbox:
+                if row["id"] != event_id or row.get("locked_by") != consumer:
+                    continue
+                row.update(
+                    last_error=str(error)[:500],
+                    available_at=current if retry_at is None else float(retry_at),
+                    locked_by=None, locked_at=None, lease_expires_at=None,
+                )
+                return True
+        return False
+
+    def replay_outbox_event(self, event_id: str, *, now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        with self._outbox_lock:
+            for row in self.outbox:
+                if row["id"] != event_id or row["published_at"] is not None:
+                    continue
+                row.update(attempts=0, last_error=None, available_at=current,
+                           locked_by=None, locked_at=None, lease_expires_at=None)
+                return True
+        return False
+
+    def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
+                           max_attempts: int = 5) -> List[Dict[str, Any]]:
+        with self._outbox_lock:
+            rows = [copy.deepcopy(row) for row in self.outbox
+                    if row["published_at"] is None]
+        if dead_letter:
+            rows = [row for row in rows if int(row["attempts"]) >= int(max_attempts)
+                    and row.get("last_error")]
+        return rows[: max(0, int(limit))]
 
 class SqliteRepository:
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
@@ -2428,12 +2469,14 @@ class SqliteRepository:
         return stored
 
     def claim_outbox_events(self, consumer: str, limit: int = 10, lease_seconds: float = 60.0,
-                            *, now: Optional[float] = None) -> List[Dict[str, Any]]:
+                            *, now: Optional[float] = None,
+                            max_attempts: Optional[int] = None) -> List[Dict[str, Any]]:
         if not str(consumer or "").strip():
             raise BadRequest("outbox consumer requires a name")
         if self._transaction_depth:
             raise RuntimeError("cannot claim outbox events inside a transaction")
         current = time.time() if now is None else float(now)
+        cap = None if max_attempts is None else max(0, int(max_attempts))
         with self._lock:
             self._connection.execute("BEGIN IMMEDIATE")
             try:
@@ -2442,8 +2485,11 @@ class SqliteRepository:
                         "SELECT id FROM outbox WHERE published_at IS NULL "
                         "AND available_at <= ? "
                         "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
-                        "ORDER BY available_at, id LIMIT ?",
-                        (current, current, max(0, int(limit))),
+                        + ("" if cap is None else "AND attempts < ? ")
+                        + "ORDER BY available_at, id LIMIT ?",
+                        (current, current)
+                        + (() if cap is None else (cap,))
+                        + (max(0, int(limit)),),
                     ).fetchall()
                 ]
                 claimed = []
@@ -2491,6 +2537,47 @@ class SqliteRepository:
              time.time() if now is None else float(now)),
         )
         return max(0, cursor.rowcount) > 0
+
+    def fail_outbox_event(self, consumer: str, event_id: str, *, error: str,
+                          retry_at: Optional[float] = None,
+                          now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        cursor = self._sqlite_run(
+            "UPDATE outbox SET last_error = ?, available_at = ?, locked_by = NULL, "
+            "locked_at = NULL, lease_expires_at = NULL "
+            "WHERE id = ? AND locked_by = ?",
+            (str(error)[:500], current if retry_at is None else float(retry_at),
+             str(event_id), str(consumer)),
+        )
+        return max(0, cursor.rowcount) > 0
+
+    def replay_outbox_event(self, event_id: str, *, now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        cursor = self._sqlite_run(
+            "UPDATE outbox SET attempts = 0, last_error = NULL, available_at = ?, "
+            "locked_by = NULL, locked_at = NULL, lease_expires_at = NULL "
+            "WHERE id = ? AND published_at IS NULL",
+            (current, str(event_id)),
+        )
+        return max(0, cursor.rowcount) > 0
+
+    def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
+                           max_attempts: int = 5) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM outbox WHERE published_at IS NULL"
+        params: List[Any] = []
+        if dead_letter:
+            sql += " AND attempts >= ? AND last_error IS NOT NULL"
+            params.append(int(max_attempts))
+        sql += " ORDER BY available_at, id LIMIT ?"
+        params.append(max(0, int(limit)))
+        rows = self._fetchall(sql, tuple(params))
+        values = []
+        for row in rows:
+            value = dict(row)
+            value["payload"] = json.loads(value["payload"] or "{}")
+            value["attempts"] = int(value["attempts"])
+            values.append(value)
+        return values
     def close(self) -> None:
         with self._lock:
             self._connection.close()
