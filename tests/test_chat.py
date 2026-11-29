@@ -320,5 +320,31 @@ class StreamMessageTests(unittest.TestCase):
         )
 
 
+class ContradictionReplyTests(unittest.TestCase):
+    def test_reply_does_not_recite_the_superseded_fact(self):
+        app, character, conversation = make_app()
+        old_text = "I like tea more than coffee."
+        new_text = "I hate tea more than coffee."
+
+        app.post_message(conversation["id"], {"text": old_text})
+        result = app.post_message(conversation["id"], {"text": new_text})
+
+        self.assertNotIn(old_text, result["reply"])
+        self.assertIn(new_text, result["reply"])
+
+        active = [memory.text for memory in app.repo.list_memories(character["id"], "main")]
+        self.assertIn(new_text, active)
+        self.assertNotIn(old_text, active)
+
+        retrieved = [
+            memory.text
+            for memory in app._retrieve_memories(
+                character["id"], "main", "tea", app.now()
+            )
+        ]
+        self.assertNotIn(old_text, retrieved)
+        self.assertIn(new_text, retrieved)
+
+
 if __name__ == "__main__":
     unittest.main()

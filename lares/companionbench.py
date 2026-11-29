@@ -196,7 +196,8 @@ def _contradiction_rate(app: App, character_id: str, conversation_id: str) -> fl
     leaks = 0
     for old_text, new_text, query in flips:
         app.post_message(conversation_id, {"text": old_text})
-        app.post_message(conversation_id, {"text": new_text})
+        result = app.post_message(conversation_id, {"text": new_text})
+        reply = str(result.get("reply") or "")
 
         active = [memory.text for memory in _active_memories(app, character_id)]
         retrieved = [
@@ -206,6 +207,8 @@ def _contradiction_rate(app: App, character_id: str, conversation_id: str) -> fl
             )
         ]
         if old_text in active or old_text in retrieved:
+            leaks += 1
+        if old_text in reply:
             leaks += 1
         if new_text not in active:
             leaks += 1

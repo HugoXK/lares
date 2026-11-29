@@ -44,6 +44,7 @@ from .maintenance import (
 )
 from .memory import (
     DEFAULT_HALF_LIFE,
+    WritePlan,
     fork,
     new_memory,
     plan_writes,
@@ -312,16 +313,25 @@ class App:
         return reply, verdict
 
     # --------------------------------------------------------------- extraction
-    def _apply_extraction(self, record: ExtractionRecord) -> Dict[str, Any]:
-        """Run the agent-path write pipeline for one settled turn."""
-
-        candidates = extract_memories(record.text)
-        existing = self.repo.list_memories(
-            record.character_id, record.branch_id
+    def _extraction_record(
+        self, context: Dict[str, Any], turn: int
+    ) -> ExtractionRecord:
+        return ExtractionRecord(
+            conversation_id=context["conversation"]["id"],
+            character_id=context["character"]["id"],
+            user_id=context["user_id"],
+            branch_id=context["branch"],
+            turn=turn,
+            text=context["text"],
+            source_id=context["user_message"]["id"],
         )
-        plan = plan_writes(
-            existing,
-            candidates,
+
+    def _plan_extraction(self, record: ExtractionRecord) -> WritePlan:
+        """Plan the write pipeline without applying it."""
+
+        return plan_writes(
+            self.repo.list_memories(record.character_id, record.branch_id),
+            extract_memories(record.text),
             branch_id=record.branch_id,
             source_turn=record.turn,
             source_id=record.source_id,
@@ -332,6 +342,9 @@ class App:
             },
         )
 
+    def _apply_plan(
+        self, plan: WritePlan, record: ExtractionRecord
+    ) -> Dict[str, Any]:
         for memory in plan.refreshed + plan.superseded + plan.writes:
             self.repo.save_memory(memory)
         self._embed_and_store(plan.writes)
@@ -364,6 +377,29 @@ class App:
                 session_id=record.conversation_id,
             )
         return summary
+
+    def _apply_extraction(self, record: ExtractionRecord) -> Dict[str, Any]:
+        """Run the agent-path write pipeline for one settled turn."""
+
+        return self._apply_plan(self._plan_extraction(record), record)
+
+    def _contradiction_extraction(
+        self, context: Dict[str, Any], turn: int
+    ) -> Optional[Dict[str, Any]]:
+        """Pre-apply a contradiction flip so the reply sees the store's view.
+
+        Non-contradiction turns keep the normal order (reply first, write
+        after); only a plan that supersedes an active memory is applied before
+        composition, so the reply never recites a claim already replaced.
+        """
+
+        if self.async_extraction:
+            return None
+        record = self._extraction_record(context, turn)
+        plan = self._plan_extraction(record)
+        if not plan.superseded:
+            return None
+        return self._apply_plan(plan, record)
 
     def apply_extraction_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         record = ExtractionRecord(
@@ -686,15 +722,7 @@ class App:
     ) -> Dict[str, Any]:
         """Run or queue the agent-path extraction for a settled turn."""
 
-        record = ExtractionRecord(
-            conversation_id=context["conversation"]["id"],
-            character_id=context["character"]["id"],
-            user_id=context["user_id"],
-            branch_id=context["branch"],
-            turn=turn,
-            text=context["text"],
-            source_id=context["user_message"]["id"],
-        )
+        record = self._extraction_record(context, turn)
         if self.async_extraction:
             self._queue_extraction(record)
             return {"status": "queued"}
@@ -710,6 +738,7 @@ class App:
         turn: int,
         *,
         engine: Optional[str] = None,
+        extraction: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Persist the assistant turn and run the agent path."""
 
@@ -750,7 +779,8 @@ class App:
             session_id=context["conversation"]["id"],
         )
 
-        extraction = self._extract_and_write(context, turn)
+        if extraction is None:
+            extraction = self._extract_and_write(context, turn)
 
         relationship = self._touch_relationship(
             context["character"]["id"], context["user_id"], self.now()
@@ -817,6 +847,7 @@ class App:
                 "turn": context["turn"],
             }
 
+        extraction = self._contradiction_extraction(context, context["turn"])
         used = self._retrieve_memories(
             context["character"]["id"],
             context["branch"],
@@ -830,7 +861,9 @@ class App:
             history=context["history"],
         )
 
-        result = self._finalize_reply(context, reply, context["turn"])
+        result = self._finalize_reply(
+            context, reply, context["turn"], extraction=extraction
+        )
         result["memories_used"] = [memory.to_dict() for memory in used]
         result["memory_written"] = [
             memory
@@ -910,6 +943,7 @@ class App:
             )
             return handle
 
+        extraction = self._contradiction_extraction(context, context["turn"])
         used = self._retrieve_memories(
             context["character"]["id"],
             context["branch"],
@@ -931,7 +965,12 @@ class App:
             "engine": engine,
             "critic": None,
         }
-        handle = StreamHandle(meta=meta, events=self._stream_events(context, used, streamer, engine))
+        handle = StreamHandle(
+            meta=meta,
+            events=self._stream_events(
+                context, used, streamer, engine, extraction=extraction
+            ),
+        )
         return handle
 
     def _support_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
@@ -981,6 +1020,8 @@ class App:
         used: List[Any],
         streamer: Callable[..., Iterator[str]],
         engine: str,
+        *,
+        extraction: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         parts: List[str] = []
         stream_error: Optional[LaresError] = None
@@ -1013,7 +1054,13 @@ class App:
             reply = "".join(parts)
             if not reply.strip():
                 reply = STREAM_ERROR_REPLY
-            payload = self._finalize_reply(context, reply, context["turn"], engine=engine)
+            payload = self._finalize_reply(
+                context,
+                reply,
+                context["turn"],
+                engine=engine,
+                extraction=extraction,
+            )
             payload["memories_used"] = [memory.to_dict() for memory in used]
             if payload["extraction"].get("status") == "applied":
                 payload["memory_written"] = [
