@@ -32,6 +32,9 @@ ask:
 bench:
 	python3 -m lares bench
 
+bench-adversarial:
+	python3 -m lares bench --suite adversarial
+
 serve:
 	python3 -m lares serve --port 8787
 
@@ -65,7 +68,7 @@ docker:
 docker-run:
 	docker compose up --build
 
-ci: lint test bench coverage
+ci: lint test bench bench-adversarial coverage
 
 clean:
 	rm -rf build dist *.egg-info .coverage htmlcov __pycache__ .ruff_cache lares.db lares.db-wal lares.db-shm

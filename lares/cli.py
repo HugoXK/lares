@@ -182,6 +182,23 @@ def ask(query: str) -> int:
 def bench(args: Optional[argparse.Namespace] = None) -> int:
     """Run CompanionBench, or calibrate judge labels against human labels."""
 
+    suite = getattr(args, "suite", None)
+    cases_path = getattr(args, "cases", None)
+    if cases_path and suite != "adversarial":
+        print("error: --cases <path> requires --suite adversarial", file=sys.stderr)
+        return 2
+    if suite == "adversarial":
+        from .adversarial import format_suite, load_cases, run_adversarial_suite
+
+        try:
+            cases = load_cases(cases_path)
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        results = run_adversarial_suite(cases)
+        print(format_suite(results))
+        return 0 if all(row["passed"] for row in results) else 1
+
     if getattr(args, "mode", None) == "calibrate":
         from .calibration import CalibrationError, calibrate_file, format_calibration
 
@@ -295,6 +312,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "bench", help="run CompanionBench v0 + v1, or calibrate judge labels"
     )
     bench_parser.add_argument("mode", nargs="?", choices=["calibrate"], default=None)
+    bench_parser.add_argument("--suite", choices=["adversarial"], default=None)
+    bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
     bench_parser.add_argument("--fixtures", default=None)
     bench_parser.add_argument("--json", action="store_true")
     bench_parser.add_argument("--threshold", type=float, default=None)
