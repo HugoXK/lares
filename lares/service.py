@@ -1314,8 +1314,9 @@ class App:
     def dsar_erase(self, user_id: str) -> Dict[str, Any]:
         """Hard-delete every piece of stored data about one user (GDPR art. 17).
 
-        Tombstones are the normal delete; this is erasure. The only surviving
-        record is an audit event with counts, no personal text.
+        Tombstones are the normal delete; this is erasure. Surviving records:
+        the ``dsar.erased`` marker (counts only) and operator-only
+        ``auth.session.issued`` rows; neither carries message text.
         """
 
         self._require_dsar_access(user_id)

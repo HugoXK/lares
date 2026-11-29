@@ -111,7 +111,8 @@ Session issuance is principal-bound; a mismatch returns `403`:
 - Admin/static → may cross tenant/user; every issuance writes an
   `auth.session.issued` event, visible only to static/local operators.
 - Minting an admin session requires an authenticated admin principal, such as
-  the static `LARES_TOKEN`; roles accept a list or a single string.
+  the static `LARES_TOKEN`; roles accept a list or a single string, and an
+  empty list falls back to `["member"]`.
 - Characters and conversations are tenant-scoped. A cross-tenant read returns
   `404`, not `403`, so existence is not leaked.
 - `GET /v1/admin/stats` and `GET /v1/moderation/logs` require the `admin` role.

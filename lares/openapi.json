@@ -137,14 +137,26 @@
                     "description": "Defaults to default; members must match current_tenant()."
                   },
                   "roles": {
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "enum": [
-                        "member",
-                        "admin"
-                      ]
-                    },
+                    "description": "A list of roles or a single role string; a string is normalized to a list.",
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "member",
+                            "admin"
+                          ]
+                        }
+                      },
+                      {
+                        "type": "string",
+                        "enum": [
+                          "member",
+                          "admin"
+                        ]
+                      }
+                    ],
                     "default": [
                       "member"
                     ]
