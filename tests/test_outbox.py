@@ -158,7 +158,8 @@ class CrashInjectionTests(unittest.TestCase):
             for row in repo.claim_outbox_events("sink", now=now, lease_seconds=60.0):
                 if repo.outbox_offset_recorded("sink", row["id"]):
                     continue
-                open(effect_path, "a", encoding="utf-8").write("delivered\n")
+                with open(effect_path, "a", encoding="utf-8") as handle:
+                    handle.write("delivered\n")
                 repo.record_outbox_offset("sink", row["id"], now=now)
                 repo.complete_outbox_event("sink", row["id"], now=now)
         pid = os.fork()
@@ -178,7 +179,8 @@ class CrashInjectionTests(unittest.TestCase):
             self.assertEqual(repo.claim_outbox_events("sink", now=2000.0), [])
         finally:
             repo.close()
-        self.assertEqual(open(effect_path, "r", encoding="utf-8").read().count("delivered"), 1)
+        with open(effect_path, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read().count("delivered"), 1)
 
 
 if __name__ == "__main__":

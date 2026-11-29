@@ -4,8 +4,10 @@ import contextlib
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from lares import calibration
 from lares.cli import main
@@ -112,7 +114,9 @@ class AbstainTests(unittest.TestCase):
 class CliTests(unittest.TestCase):
     def test_calibrate_json_reports_per_dimension_kappa(self):
         code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE, "--json"])
-        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(code, 0)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("cannot read fixture", err)
         report = json.loads(out)
         by_name = {row["dimension"]: row for row in report["dimensions"]}
         self.assertEqual(report["threshold"], 0.5)
@@ -125,6 +129,22 @@ class CliTests(unittest.TestCase):
 
         code, _, err = _run(["bench", "calibrate"])
         self.assertEqual((code, "--fixtures" in err), (2, True))
+
+    def test_capture_tolerates_a_resource_warning_from_elsewhere(self):
+        real = calibration.calibrate_file
+
+        def noisy(*args, **kwargs):
+            print("ResourceWarning: unclosed database in <sqlite3.Connection>",
+                  file=sys.stderr)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(calibration, "calibrate_file", noisy):
+            code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE, "--json"])
+        self.assertEqual(code, 0)
+        self.assertIn("unclosed database", err)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("cannot read fixture", err)
+        self.assertIn("dimensions", json.loads(out))
         code, _, err = _run(["bench", "calibrate", "--fixtures", "/nonexistent.jsonl"])
         self.assertEqual((code, "cannot read fixture" in err), (2, True))
         code, out, _ = _run(["bench"])

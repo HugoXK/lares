@@ -434,6 +434,7 @@ class AppTests(unittest.TestCase):
         from lares.repository import SqliteRepository
 
         app = App(repository=SqliteRepository(":memory:"))
+        self.addCleanup(app.repo.close)
         character = app.create_character(
             {"name": "Aurelia", "description": "An archivist.", "greeting": "Hi."}
         )

@@ -103,6 +103,7 @@ class DsarTests(unittest.TestCase):
         """
         app, character = make_app(repository=SqliteRepository(":memory:"))
         repo = app.repo
+        self.addCleanup(repo.close)
         u1_conversation = app.create_conversation(
             {"character_id": character["id"], "user_id": "u1"}
         )
@@ -166,6 +167,7 @@ class DsarTests(unittest.TestCase):
             SqliteRepository(":memory:"),
         ):
             with self.subTest(repository=type(repository).__name__):
+                self.addCleanup(repository.close)
                 try:
                     app, _ = make_app(repository=repository)
                     kept = repository.append_outbox_event(
@@ -276,6 +278,7 @@ class DsarTests(unittest.TestCase):
 
         app, character = make_app(repository=SqliteRepository(":memory:"))
         repo = app.repo
+        self.addCleanup(repo.close)
         seed_activity(app, character, "u1")
         before = table_counts(repo)
 
@@ -350,6 +353,7 @@ class DsarTests(unittest.TestCase):
 
     def test_sqlite_erasure(self):
         app, character = make_app(repository=SqliteRepository(":memory:"))
+        self.addCleanup(app.repo.close)
         seed_activity(app, character, "u1")
 
         status, payload = app.dispatch("POST", "/v1/dsar/u1/erase", {})
