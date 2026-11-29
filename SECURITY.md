@@ -51,14 +51,30 @@ Out of scope:
 ## Tenancy and RBAC
 
 - Session tokens carry `tenant_id` and `roles`.
+- Session issuance is principal-bound: anonymous sessions are fixed to the
+  `default` tenant and the `anonymous` subject; member sessions must match the
+  caller's `tenant_id` and `user_id`; admin/static principals may cross tenants
+  explicitly and every such issuance emits an `auth.session.issued` audit event.
 - Characters and conversations are tenant-scoped; cross-tenant reads return
   `404`.
 - Admin routes (`/v1/admin/stats`, `/v1/moderation/logs`) require the `admin`
   role.
-- Unauthenticated session issuance can only mint a `member` token; admin tokens
-  require an authenticated admin principal such as `LARES_TOKEN`.
+- Admin tokens require an authenticated admin principal such as `LARES_TOKEN`;
+  unauthenticated callers can only mint member sessions.
 - Tenant isolation must be extended to billing and moderation tables before a
   multi-tenant launch.
+
+### Audit retention (ADR-lite 0001)
+
+`auth.session.issued` rows retain `subject_user_id` after a DSAR erase for
+accountability over privileged cross-tenant session issuance. Rows hold
+identifiers only (`actor_sub`, `actor_mode`, `actor_roles`, `subject_user_id`,
+`target_tenant`, `roles`) and never message text; `GET /v1/events` hides this
+class from every principal except static/local operators. These rows follow the
+normal event-retention cutoff (`LARES_RETENTION_DAYS`, default 90 days) and are
+removed by the maintenance pass; `dsar.erased` is the only permanently retained
+event type (it keeps `user_id` and counts as proof of erasure). DSAR erase
+removes content and relationships, not these accountability records.
 
 ## Known limitations
 
@@ -66,6 +82,8 @@ Out of scope:
 - Rate limiting and idempotency are in-process; not multi-instance safe.
 - The safety gate is a deterministic baseline, not a classifier.
 - SQLite is single-node; use Postgres for scale.
+- DSAR export does not include `auth.session.issued` audit rows; complete DSAR
+  access coverage for audit records is a P2 follow-up.
 
 The reference safety gate is not sufficient for production. See
 [`docs/SAFETY.md`](docs/SAFETY.md).

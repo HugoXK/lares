@@ -257,12 +257,15 @@ class DsarTests(unittest.TestCase):
         self.assertEqual(sum(second["erased"].values()), 0)
 
     def test_erase_requires_owner_or_admin_when_auth_enabled(self):
-        app, character = make_app(auth_secret="secret")
+        app, character = make_app(token="dev", auth_secret="secret")
         seed_activity(app, character, "u1")
         seed_activity(app, character, "u2")
 
         status, session = app.dispatch(
-            "POST", "/v1/auth/session", {"user_id": "u1"}
+            "POST",
+            "/v1/auth/session",
+            {"user_id": "u1"},
+            {"Authorization": "Bearer dev"},
         )
         self.assertEqual(status, 201)
         owner = {"Authorization": f"Bearer {session['token']}"}

@@ -79,22 +79,45 @@ curl -H 'Authorization: Bearer dev-secret' http://127.0.0.1:8787/v1/characters
 Signed session:
 
 ```bash
+# Anonymous deferral: fixed to the default tenant and the anonymous subject.
 curl -s -X POST http://127.0.0.1:8787/v1/auth/session \
   -H 'Content-Type: application/json' \
-  -d '{"user_id":"u1","ttl":86400}'
+  -d '{"ttl":86400}'
+
+# Member renewal: must match the caller's tenant and user_id.
+curl -s -X POST http://127.0.0.1:8787/v1/auth/session \
+  -H 'Authorization: Bearer <member-token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":"u1","tenant_id":"acme","roles":["member"]}'
+
+# Operator cross-tenant issuance: audited as auth.session.issued.
+curl -s -X POST http://127.0.0.1:8787/v1/auth/session \
+  -H 'Authorization: Bearer dev-secret' \
+  -H 'Content-Type: application/json' \
+  -d '{"user_id":"u1","tenant_id":"acme","roles":["member"]}'
 ```
 
 The token is `v1.<base64url(payload)>.<base64url(hmac)>` and is stateless. It
 carries `tenant_id` and `roles` (for example `["member"]` or `["admin"]`). In
 production, issue it only after a real identity check (OAuth, OIDC, SIWE, etc.).
 
-- Members can only mint member sessions.
+Session issuance is principal-bound; a mismatch returns `403`:
+
+- Anonymous (no bearer) → `tenant_id` forced to `default`, subject forced to
+  `anonymous`; naming another tenant or user_id returns `403`.
+- Member (signed session without `admin`) → must match `current_tenant()` and
+  `principal.sub`; renewing without `tenant_id` on a non-default tenant is
+  `403` (fail closed).
+- Admin/static → may cross tenant/user; every issuance writes an
+  `auth.session.issued` event, visible only to static/local operators.
 - Minting an admin session requires an authenticated admin principal, such as
-  the static `LARES_TOKEN`.
+  the static `LARES_TOKEN`; roles accept a list or a single string, and an
+  empty list falls back to `["member"]`.
 - Characters and conversations are tenant-scoped. A cross-tenant read returns
   `404`, not `403`, so existence is not leaked.
 - `GET /v1/admin/stats` and `GET /v1/moderation/logs` require the `admin` role.
-- `GET /v1/events` requires `session_id` (tenant-checked) or the `admin` role.
+- `GET /v1/events` requires `session_id` (tenant-checked) or the `admin` role;
+  the `auth.session.issued` class is operator-only.
 
 ## Pagination
 

@@ -114,19 +114,52 @@
           "auth"
         ],
         "summary": "Issue an HMAC-signed session token",
-        "security": [],
+        "description": "Issuance is bound to the caller principal. Anonymous callers are limited to the default tenant and the anonymous subject; member sessions must match the caller's tenant_id and user_id; admin/static principals may cross tenant/user explicitly and every such issuance emits an auth.session.issued audit event.",
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "user_id"
-                ],
                 "properties": {
                   "user_id": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Required for member/admin/static issuance; anonymous issuance omits it or uses anonymous."
+                  },
+                  "tenant_id": {
+                    "type": "string",
+                    "description": "Defaults to default; members must match current_tenant()."
+                  },
+                  "roles": {
+                    "description": "A list of roles or a single role string; a string is normalized to a list.",
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "member",
+                            "admin"
+                          ]
+                        }
+                      },
+                      {
+                        "type": "string",
+                        "enum": [
+                          "member",
+                          "admin"
+                        ]
+                      }
+                    ],
+                    "default": [
+                      "member"
+                    ]
                   },
                   "ttl": {
                     "type": "integer",
@@ -144,6 +177,9 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Issuance does not match the caller principal (tenant or user_id mismatch, or admin role without an admin principal)"
           }
         }
       }
@@ -711,6 +747,7 @@
           "events"
         ],
         "summary": "Life-log events",
+        "description": "The auth.session.issued event class is visible only to static/local operator principals.",
         "parameters": [
           {
             "name": "session_id",
