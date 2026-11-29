@@ -1124,6 +1124,9 @@ class InMemoryRepository:
             for row in self.outbox:
                 if row["id"] != event_id or row.get("locked_by") != consumer:
                     continue
+                expires = row.get("lease_expires_at")
+                if expires is None or float(expires) <= current:
+                    return False
                 row.update(
                     last_error=str(error)[:500],
                     available_at=current if retry_at is None else float(retry_at),
@@ -2545,9 +2548,10 @@ class SqliteRepository:
         cursor = self._sqlite_run(
             "UPDATE outbox SET last_error = ?, available_at = ?, locked_by = NULL, "
             "locked_at = NULL, lease_expires_at = NULL "
-            "WHERE id = ? AND locked_by = ?",
+            "WHERE id = ? AND locked_by = ? "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at > ?",
             (str(error)[:500], current if retry_at is None else float(retry_at),
-             str(event_id), str(consumer)),
+             str(event_id), str(consumer), current),
         )
         return max(0, cursor.rowcount) > 0
 
@@ -2574,7 +2578,10 @@ class SqliteRepository:
         values = []
         for row in rows:
             value = dict(row)
-            value["payload"] = json.loads(value["payload"] or "{}")
+            try:
+                value["payload"] = json.loads(value["payload"] or "{}")
+            except (TypeError, ValueError):
+                raise BadRequest("corrupt payload for event " + str(value["id"]))
             value["attempts"] = int(value["attempts"])
             values.append(value)
         return values

@@ -304,32 +304,34 @@ def _events(args: argparse.Namespace) -> int:
     import json
 
     from .config import Config
+    from .errors import BadRequest
     from .factory import build_repository
 
     repository = build_repository(Config.from_env())
     try:
         if args.action in ("list", "dlq"):
-            rows = repository.list_outbox_events(
-                limit=args.limit, dead_letter=args.action == "dlq"
-            )
+            try:
+                rows = repository.list_outbox_events(
+                    limit=args.limit, dead_letter=args.action == "dlq")
+            except BadRequest as error:
+                if args.json:
+                    print(json.dumps({"error": str(error)}))
+                else:
+                    print("error: " + str(error), file=sys.stderr)
+                return 2
             if args.json:
                 print(json.dumps(rows, ensure_ascii=False))
             else:
                 for row in rows:
-                    print(
-                        "%s %s attempts=%s last_error=%s"
-                        % (row["id"], row["type"], row["attempts"],
-                           row.get("last_error") or "-")
-                    )
+                    print("%s %s attempts=%s last_error=%s" % (
+                        row["id"], row["type"], row["attempts"],
+                        row.get("last_error") or "-"))
             return 0
         if args.action == "replay":
-            replayed = [event_id for event_id in args.ids
-                        if repository.replay_outbox_event(event_id)]
-            unknown = [event_id for event_id in args.ids if event_id not in replayed]
-            print(
-                json.dumps({"replayed": replayed, "unknown": unknown})
-                if args.json else {"replayed": len(replayed), "unknown": unknown}
-            )
+            replayed = [i for i in args.ids if repository.replay_outbox_event(i)]
+            unknown = [i for i in args.ids if i not in replayed]
+            print(json.dumps({"replayed": replayed, "unknown": unknown})
+                  if args.json else {"replayed": len(replayed), "unknown": unknown})
             return 1 if unknown else 0
         from .outbox import Dispatcher
 

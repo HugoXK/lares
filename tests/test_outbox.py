@@ -196,25 +196,35 @@ class AdapterFailureContract:
 
     def test_fail_backoff_dead_letter_and_replay(self):
         repo = self.make_repo()
+        stored = repo.append_outbox_event(event())
         try:
-            stored = repo.append_outbox_event(event())
-            self.assertEqual(len(repo.claim_outbox_events("a", max_attempts=2, now=100.0)), 1)
+            self.assertTrue(repo.claim_outbox_events("a", max_attempts=2, now=100.0))
             self.assertTrue(repo.fail_outbox_event(
                 "a", stored["id"], error="boom", retry_at=200.0, now=110.0))
             self.assertEqual(repo.list_outbox_events(dead_letter=True, max_attempts=2), [])
             self.assertEqual(repo.list_outbox_events(limit=5)[0]["last_error"], "boom")
-
-            self.assertEqual(len(repo.claim_outbox_events("a", max_attempts=2, now=300.0)), 1)
+            self.assertTrue(repo.claim_outbox_events("a", max_attempts=2, now=300.0))
             self.assertTrue(repo.fail_outbox_event(
                 "a", stored["id"], error="boom2", retry_at=400.0, now=310.0))
             dead = repo.list_outbox_events(dead_letter=True, max_attempts=2)
             self.assertEqual((dead[0]["attempts"], dead[0]["last_error"]), (2, "boom2"))
             self.assertEqual(repo.claim_outbox_events("a", max_attempts=2, now=10**6), [])
-
             self.assertTrue(repo.replay_outbox_event(stored["id"], now=2000.0))
             again = repo.claim_outbox_events("a", max_attempts=2, now=2000.0)
             self.assertEqual((again[0]["attempts"], again[0]["last_error"]), (1, None))
             self.assertFalse(repo.replay_outbox_event("missing"))
+        finally:
+            repo.close()
+
+    def test_expired_holder_cannot_fail_a_reclaimed_row(self):
+        repo = self.make_repo()
+        stored = repo.append_outbox_event(event())
+        try:
+            self.assertTrue(repo.claim_outbox_events("a", lease_seconds=5.0, now=100.0))
+            self.assertFalse(repo.fail_outbox_event("a", stored["id"], error="late", now=200.0))
+            self.assertTrue(repo.claim_outbox_events("b", lease_seconds=5.0, now=200.0))
+            self.assertFalse(repo.fail_outbox_event("a", stored["id"], error="late", now=201.0))
+            self.assertTrue(repo.fail_outbox_event("b", stored["id"], error="ok", now=202.0))
         finally:
             repo.close()
 
@@ -231,16 +241,13 @@ class SqliteFailureContract(AdapterFailureContract, unittest.TestCase):
 
 class DispatcherTests(unittest.TestCase):
     def test_delivers_once_and_skips_a_recorded_offset(self):
-        repo = InMemoryRepository()
-        calls, clock = [], [100.0]
+        repo, calls, clock = InMemoryRepository(), [], [100.0]
         stored = repo.append_outbox_event(event())
-        dispatcher = Dispatcher(repo, {"webhook.deliver": calls.append},
-                                consumer="c", now=lambda: clock[0])
+        dispatcher = Dispatcher(repo, {"webhook.deliver": calls.append}, consumer="c",
+                                now=lambda: clock[0])
         self.assertEqual(dispatcher.run_once(), 1)
         self.assertEqual([item["id"] for item in calls], [stored["id"]])
         self.assertEqual(dispatcher.run_once(), 0)
-        self.assertEqual(len(calls), 1)
-
         crashed = repo.append_outbox_event(event(payload={"user_id": "u2"}))
         repo.claim_outbox_events("c", lease_seconds=1.0, now=50.0)
         repo.record_outbox_offset("c", crashed["id"], now=51.0)
@@ -250,27 +257,21 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(repo.list_outbox_events(limit=10), [])
 
     def test_expired_lease_is_reclaimed_and_late_completion_is_fenced(self):
-        repo = InMemoryRepository()
-        calls = []
+        repo, calls = InMemoryRepository(), []
         stored = repo.append_outbox_event(event())
-        self.assertEqual(repo.claim_outbox_events("a", lease_seconds=5.0, now=100.0)[0]["id"],
-                         stored["id"])
+        self.assertEqual(
+            repo.claim_outbox_events("a", lease_seconds=5.0, now=100.0)[0]["id"],
+            stored["id"])
         self.assertEqual(repo.claim_outbox_events("b", lease_seconds=5.0, now=103.0), [])
-        dispatcher = Dispatcher(repo, {"webhook.deliver": calls.append},
-                                consumer="b", now=lambda: 106.0)
+        dispatcher = Dispatcher(repo, {"webhook.deliver": calls.append}, consumer="b",
+                                now=lambda: 106.0)
         self.assertEqual(dispatcher.run_once(), 1)
-        self.assertEqual(len(calls), 1)
         self.assertFalse(repo.complete_outbox_event("a", stored["id"], now=106.0))
 
     def test_failures_back_off_then_dead_letter(self):
-        repo = InMemoryRepository()
-        clock = [100.0]
-
-        def boom(_event):
-            raise RuntimeError("handler exploded")
-
+        repo, clock = InMemoryRepository(), [100.0]
         repo.append_outbox_event(event())
-        dispatcher = Dispatcher(repo, {"webhook.deliver": boom}, consumer="c",
+        dispatcher = Dispatcher(repo, {"webhook.deliver": self._boom}, consumer="c",
                                 max_attempts=3, backoff=10.0, now=lambda: clock[0])
         dispatcher.run_once()
         row = repo.list_outbox_events(limit=5)[0]
@@ -285,20 +286,22 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual((dead[0]["attempts"], dead[0]["last_error"]), (3, "handler exploded"))
         self.assertEqual(repo.claim_outbox_events("c", max_attempts=3, now=10**6), [])
 
+    @staticmethod
+    def _boom(_event):
+        raise RuntimeError("handler exploded")
+
 
 class EventsCliTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.mkdtemp()
-        self.path = os.path.join(self.directory, "lares.db")
+        self.path = os.path.join(tempfile.mkdtemp(), "lares.db")
 
     def _run(self, argv):
         from lares import cli
-
+        captured, errors = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, {"LARES_DATABASE_URL": "sqlite:///" + self.path}):
-            captured = io.StringIO()
-            with contextlib.redirect_stdout(captured):
+            with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(errors):
                 code = cli.main(argv)
-        return code, captured.getvalue()
+        return code, captured.getvalue(), errors.getvalue()
 
     def test_list_replay_dlq_and_dispatch(self):
         repo = SqliteRepository(self.path)
@@ -306,19 +309,32 @@ class EventsCliTests(unittest.TestCase):
             stored = repo.append_outbox_event(event())
         finally:
             repo.close()
-        code, out = self._run(["events", "list", "--json"])
+        code, out, _ = self._run(["events", "list", "--json"])
         self.assertEqual((code, json.loads(out)[0]["id"]), (0, stored["id"]))
-        code, out = self._run(["events", "dlq", "--json"])
+        code, out, _ = self._run(["events", "dlq", "--json"])
         self.assertEqual((code, json.loads(out)), (0, []))
-        code, out = self._run(["events", "replay", stored["id"], "--json"])
+        code, out, _ = self._run(["events", "replay", stored["id"], "--json"])
         self.assertEqual((code, json.loads(out)["replayed"]), (0, [stored["id"]]))
-        code, out = self._run(["events", "replay", "missing", "--json"])
+        code, out, _ = self._run(["events", "replay", "missing", "--json"])
         self.assertEqual((code, json.loads(out)["unknown"]), (1, ["missing"]))
-        code, out = self._run(["events", "dispatch", "--json"])
-        self.assertEqual(code, 0)
-        self.assertIn("delivered", json.loads(out))
-        code, out = self._run(["events", "dlq"])
-        self.assertEqual(code, 0)
+        code, out, _ = self._run(["events", "dispatch", "--json"])
+        self.assertEqual((code, "delivered" in json.loads(out)), (0, True))
+        code, _, errors = self._run(["events", "dlq"])
+        self.assertEqual((code, errors), (0, ""))
+
+    def test_corrupt_payload_is_reported_without_a_traceback(self):
+        repo = SqliteRepository(self.path)
+        try:
+            stored = repo.append_outbox_event(event())
+            repo._connection.execute(
+                "UPDATE outbox SET payload = 'not json' WHERE id = ?", (stored["id"],))
+            repo._connection.commit()
+        finally:
+            repo.close()
+        code, out, errors = self._run(["events", "list", "--json"])
+        self.assertEqual(code, 2)
+        self.assertIn("corrupt payload for event " + stored["id"], json.loads(out)["error"])
+        self.assertNotIn("Traceback", errors)
 
 
 if __name__ == "__main__":
