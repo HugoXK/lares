@@ -1319,14 +1319,14 @@ class App:
         """
 
         self._require_dsar_access(user_id)
-        erased = self.repo.hard_delete_user_data(user_id)
-        self.repo.append_event(
-            {
+        erased = self.repo.hard_delete_user_data(
+            user_id,
+            marker={
                 "type": "dsar.erased",
-                "payload": {"user_id": user_id, "erased": erased},
+                "payload": {"user_id": user_id},
                 "session_id": None,
                 "created_at": self.now(),
-            }
+            },
         )
         return {"erased": erased}
 
