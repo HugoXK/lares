@@ -83,17 +83,21 @@ class MemoryTests(unittest.TestCase):
                       if row["kind"] == "memory"]
             self.assertTrue(all(row["passed"] for row in memory), (language, memory))
 
-    def test_negation_probe_goes_red_on_a_wrong_expectation(self):
+    def test_wrong_expectation_and_substring_alias_are_red(self):
         cases = load_cases()
+        longer = "我每天喝绿茶，尤其是早上。"
         broken = [dict(case) for case in cases]
-        target = _case(broken, "zh-negation")
-        target["expect"] = "我喜欢喝绿茶。"
+        _case(broken, "zh-negation")["expect"] = "我喜欢喝绿茶。"
+        recall = _case(broken, "zh-recall")
+        recall["memories"], recall["query"], recall["expect"] = [longer], longer, "我每天喝绿茶。"
+        self.assertIn(normalize(recall["expect"]), normalize(longer))  # equal is required
         report = run_multilingual_suite(broken)
         self.assertFalse(report["languages"]["zh"]["passed"])
         self.assertTrue(report["languages"]["en"]["passed"])
-        row = _case(report["languages"]["zh"]["checks"], "zh-negation")
-        self.assertFalse(row["passed"])
-        self.assertIn("is not the expected sentence", row["reason"])
+        for case_id in ("zh-negation", "zh-recall"):
+            row = _case(report["languages"]["zh"]["checks"], case_id)
+            self.assertFalse(row["passed"], row)
+            self.assertIn("is not the expected sentence", row["reason"])
 
 
 class PersonaTests(unittest.TestCase):
