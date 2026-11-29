@@ -1,4 +1,4 @@
-"""P64d: reproducible signed bench report — envelope, hash, validator, verify."""
+"""P64d: content-hashed bench report — envelope, hash, validator, verify."""
 
 import contextlib
 import copy
