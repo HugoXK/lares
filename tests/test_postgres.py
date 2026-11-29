@@ -100,6 +100,13 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
     def test_schema_version(self):
         self.assertEqual(self.repo.schema_version(), 7)
 
+    def faulty_connection(self, real, fail_on):
+        return _FaultyConnection(real, fail_on)
+
+    def count_rows(self, table):
+        row = self.repo._fetchone(f"SELECT COUNT(*) AS n FROM {table}")
+        return int((row or {})["n"])
+
     # ------------------------------------------------------------------ DSAR
     def _table_counts(self):
         counts = {}

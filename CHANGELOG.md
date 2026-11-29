@@ -63,7 +63,9 @@ record.
   (GDPR art. 15/17): owner/admin-gated hard delete across memories, embeddings,
   conversations, messages, relationships, billing, moderation, proactive, and
   events — implemented for in-memory, SQLite, and Postgres adapters; the
-  `dsar.erased` audit event survives by design.
+  `dsar.erased` audit event survives by design. Blocks and cached idempotency
+  responses are erased too, in the same transaction; session endpoints are
+  never idempotency-cached.
 - **Model observability**: `lares_model_failures_total`,
   `lares_model_retries_total`, `lares_model_fallback_total`,
   `lares_stream_ttft_seconds`, and `lares_stream_errors_total`.

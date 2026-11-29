@@ -15,13 +15,80 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+)
 
 from .errors import BadRequest
 from .memory import Memory
 from .runtime import LarState
 
 SCHEMA_VERSION = 7
+
+
+def _json_references_user(
+    value: Any, user_id: str, related_ids: Sequence[str] = ()
+) -> bool:
+    """Report whether stored JSON belongs to ``user_id``.
+
+    Matching is structural, never a raw substring search: only a ``user_id``
+    field equal to ``user_id``, or an identifier field whose value is one of
+    ``related_ids`` (the subject's conversation and message ids), counts. A
+    cached response for another user whose prose merely mentions the subject
+    is therefore preserved.
+    """
+
+    related = set(related_ids)
+
+    def matches(node: Any) -> bool:
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if key == "user_id" and child == user_id:
+                    return True
+                if (
+                    isinstance(child, str)
+                    and child in related
+                    and (key == "id" or key.endswith("_id"))
+                ):
+                    return True
+                if key == "ids" or key.endswith("_ids"):
+                    if isinstance(child, (list, tuple)) and any(
+                        isinstance(item, str) and item in related
+                        for item in child
+                    ):
+                        return True
+                if matches(child):
+                    return True
+            return False
+        if isinstance(node, (list, tuple)):
+            return any(matches(item) for item in node)
+        return False
+
+    return matches(value)
+
+
+def _idempotency_keys_for_user(
+    entries: Iterable[Tuple[str, Any]],
+    user_id: str,
+    conversation_ids: Sequence[str] = (),
+    message_ids: Sequence[str] = (),
+) -> List[str]:
+    """Select cached idempotency responses that reference the subject."""
+
+    related_ids = list(conversation_ids) + list(message_ids)
+    return [
+        key
+        for key, response in entries
+        if _json_references_user(response, user_id, related_ids)
+    ]
 
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS characters (
@@ -788,6 +855,12 @@ class InMemoryRepository:
             del self.memories[memory_id]
         erased["memories"] = len(memory_ids)
 
+        message_ids = [
+            message["id"]
+            for conversation_id in conversation_ids
+            for message in self.messages.get(conversation_id, [])
+            if message.get("id")
+        ]
         erased["messages"] = sum(
             len(self.messages.pop(conversation_id, []) or [])
             for conversation_id in conversation_ids
@@ -795,6 +868,24 @@ class InMemoryRepository:
         for conversation_id in conversation_ids:
             self.conversations.pop(conversation_id, None)
         erased["conversations"] = len(conversation_ids)
+
+        block_keys = [key for key in list(self.blocks) if key[1] == user_id]
+        for key in block_keys:
+            self.blocks.discard(key)
+        erased["blocks"] = len(block_keys)
+
+        idempotency_keys = _idempotency_keys_for_user(
+            (
+                (key, value.get("response"))
+                for key, value in self.idempotency.items()
+            ),
+            user_id,
+            conversation_ids,
+            message_ids,
+        )
+        for key in idempotency_keys:
+            del self.idempotency[key]
+        erased["idempotency"] = len(idempotency_keys)
 
         relationship_keys = [
             key for key in list(self.relationships) if key[1] == user_id
@@ -817,7 +908,12 @@ class InMemoryRepository:
         ]
         erased["moderation"] = before - len(self.moderation)
 
-        erased["subscriptions"] = 1 if self.subscriptions.pop(user_id, None) else 0
+        subscription_keys = [
+            key for key in list(self.subscriptions) if key[1] == user_id
+        ]
+        for key in subscription_keys:
+            del self.subscriptions[key]
+        erased["subscriptions"] = len(subscription_keys)
 
         before = len(self.proactive)
         self.proactive = [
@@ -2046,10 +2142,11 @@ class SqliteRepository:
     ) -> Dict[str, int]:
         """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
 
-        The ten deletes and the optional ``marker`` event share one SQLite
-        transaction: either every table is erased and the audit marker lands,
-        or any failure rolls the whole erase back. ``marker["payload"]`` gets
-        the per-table ``erased`` counts attached before it is stored.
+        The deletes, the idempotency-response sweep, and the optional ``marker``
+        event share one SQLite transaction: either every table is erased and the
+        audit marker lands, or any failure rolls the whole erase back.
+        ``marker["payload"]`` gets the per-table ``erased`` counts attached
+        before it is stored.
         """
 
         statements = (
@@ -2100,6 +2197,11 @@ class SqliteRepository:
                 (user_id,),
             ),
             (
+                "blocks",
+                "DELETE FROM blocks WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
                 "subscriptions",
                 "DELETE FROM subscriptions WHERE user_id = ?",
                 (user_id,),
@@ -2114,9 +2216,43 @@ class SqliteRepository:
         erased: Dict[str, int] = {}
         with self._lock:
             try:
+                conversation_ids = [
+                    row["id"]
+                    for row in self._connection.execute(
+                        "SELECT id FROM conversations WHERE user_id = ?",
+                        (user_id,),
+                    )
+                ]
+                message_ids = [
+                    row["id"]
+                    for row in self._connection.execute(
+                        "SELECT id FROM messages WHERE conversation_id IN "
+                        "(SELECT id FROM conversations WHERE user_id = ?)",
+                        (user_id,),
+                    )
+                ]
                 for name, sql, params in statements:
                     cursor = self._connection.execute(sql, params)
                     erased[name] = max(0, cursor.rowcount)
+                entries = []
+                for row in self._connection.execute(
+                    "SELECT key, response FROM idempotency_keys"
+                ):
+                    try:
+                        response = json.loads(row["response"])
+                    except (TypeError, ValueError):
+                        # Keep rows that cannot be inspected: erase must never
+                        # delete another user's cache because of bad JSON.
+                        continue
+                    entries.append((row["key"], response))
+                keys = _idempotency_keys_for_user(
+                    entries, user_id, conversation_ids, message_ids
+                )
+                for key in keys:
+                    self._connection.execute(
+                        "DELETE FROM idempotency_keys WHERE key = ?", (key,)
+                    )
+                erased["idempotency"] = len(keys)
                 if marker is not None:
                     self._insert_event(marker, erased)
                 self._connection.commit()

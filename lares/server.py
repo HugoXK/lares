@@ -152,8 +152,14 @@ class _Handler(BaseHTTPRequestHandler):
                 return 400
 
         idempotency_key = self.headers.get("Idempotency-Key")
+        # Session responses carry a bearer token; a replay would outlive a DSAR
+        # erase, so never cache this route. Compare parsed segments, not the raw
+        # path: "/v1/auth/session/" and "/v1//auth/session" hit the same handler.
+        segments = [part for part in parsed.path.split("/") if part]
+        cacheable = segments != ["v1", "auth", "session"]
         if (
-            idempotency_key
+            cacheable
+            and idempotency_key
             and self.command in ("POST", "PATCH", "DELETE")
             and not wants_stream
         ):
@@ -210,7 +216,8 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
         if (
-            idempotency_key
+            cacheable
+            and idempotency_key
             and self.command in ("POST", "PATCH", "DELETE")
             and status < 500
             and not wants_stream

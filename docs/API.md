@@ -162,7 +162,9 @@ is thread-safe; the in-process worker drains on shutdown.
 Send `Idempotency-Key` on `POST`, `PATCH`, or `DELETE`. A replay returns the
 stored status and body with `Idempotent-Replayed: true`. A reused key with a
 different body or path returns `409 idempotency_conflict`. Keys expire after
-`LARES_IDEMPOTENCY_TTL` seconds (default 24h).
+`LARES_IDEMPOTENCY_TTL` seconds (default 24h). `POST /v1/auth/session` is never
+cached: a replayed bearer token would outlive the DSAR erase that removed the
+user.
 
 ```bash
 curl -X POST http://127.0.0.1:8787/v1/billing/coins \
@@ -291,8 +293,8 @@ Use them for request rate, error rate, latency, and saturation alerts.
 - DSAR: `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase`
   implement GDPR art. 15/17. Erasure is a hard delete across memories,
   stored embeddings, conversations, messages, relationships, transactions,
-  moderation reports, and events; the `dsar.erased` audit event survives by
-  design.
+  moderation reports, blocks, cached idempotency responses, and events, in one
+  transaction; the `dsar.erased` audit event survives by design.
 - Scheduler: run `lares schedule --interval 300` as a separate worker; it uses
   the same repository and policy.
 - Multi-tenancy: characters and conversations are tenant-scoped today; extend
