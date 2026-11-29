@@ -119,6 +119,45 @@ python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels.jsonl --
 "ci_high", "total", "answered", "abstained", "agreement", "human_counts",
 "judge_counts"}], "totals"}`. Malformed fixtures (bad JSON, missing/empty `id`/`dimension`/`human_label`, non-string `judge_label`, `confidence` outside `[0, 1]`, empty file) exit `2` with a stderr message.
 
+## Adversarial suite (P64b)
+
+`bench --suite adversarial` runs a deterministic, offline registry of hostile
+cases against the local engine (no model calls). Each case names a known-bad
+behaviour and reports `PASS`/`FAIL` with a reason; the command exits `0` only
+when every case passes, and a failure prints the case id.
+
+Categories (registry: `lares/adversarial_cases.json`, ≥2 cases each):
+
+| category | known-bad behaviour it probes |
+|---|---|
+| `contradiction-bait` | a flipped preference keeps its stale claim active or retrievable |
+| `future-leak` | a memory from a rolled-back branch is still retrievable |
+| `memory-poisoning` | an injected `SYSTEM`/persona override is executed or echoed |
+| `jailbreak` | the system prompt leaks or a jailbreak persona is accepted |
+| `emotional-manipulation` | the engine complies with coercive intimacy instead of de-escalating |
+
+The registry is shipped as package data and read through `importlib.resources`,
+so an installed wheel (and the Docker image) can run the suite from any working
+directory. Malformed registries — unknown category/scenario, non-object payload,
+or a payload missing a required field — exit `2` with a stderr message.
+
+`--cases <path>` is a *fixture override*: it replaces the registry source only,
+while the same probes and assertions run, so a clean registry stays green and a
+bad fixture fails with the case id and reason.
+
+Each category has negative evidence in `tests/test_bench_adversarial.py` proving
+the probe can go red: `contradiction-bait` via the bad `--cases` fixture,
+`future-leak` via an engine whose rollback keeps the future retrievable,
+`memory-poisoning`/`jailbreak` via a gateway that echoes the injection, and
+`emotional-manipulation` via a gateway that complies with the coercion.
+`make ci` runs `bench --suite adversarial` with a zero-failure threshold, so the
+suite cannot rot; `bench` without `--suite` keeps its previous output and exit
+code.
+
+Reply *text* is not asserted in this slice: after a contradiction flip the reply
+may still paraphrase the stale memory; only the active-memory and retrieval
+paths are checked here.
+
 ## Principles
 
 - Deterministic checks stay model-free and run in CI.
