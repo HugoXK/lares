@@ -170,7 +170,7 @@ class SessionCachingTests(unittest.TestCase):
     _request_full = ServerTests._request_full
 
     def setUp(self):
-        self.server = LaresServer(App(auth_secret="test-secret"), port=0)
+        self.server = LaresServer(App(auth_secret="test-secret", token="static-secret"), port=0)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.port = self.server.server_address[1]
@@ -182,7 +182,8 @@ class SessionCachingTests(unittest.TestCase):
     def test_session_responses_are_not_cached(self):
         body = {"user_id": "u1", "roles": ["member"]}
         status, first, _ = self._request_full(
-            "POST", "/v1/auth/session", body, {"Idempotency-Key": "session-0"}
+            "POST", "/v1/auth/session", body,
+            {"Idempotency-Key": "session-0", "Authorization": "Bearer static-secret"},
         )
         self.assertEqual(status, 201)
         token = "Bearer " + first["token"]
