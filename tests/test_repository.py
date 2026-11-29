@@ -414,6 +414,25 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
     def test_schema_version(self):
         self.assertEqual(self.repo.schema_version(), 7)
 
+    def test_erase_succeeds_without_outbox_tables(self):
+        # A database upgraded from before the outbox slice has schema v7 but
+        # no outbox tables. Erase must not fail just because it cannot sweep
+        # a journal that does not exist.
+        self.repo._execute("DROP TABLE outbox_consumers")
+        self.repo._execute("DROP TABLE outbox")
+        self.repo.save_idempotency(
+            "cached",
+            "POST",
+            "/v1/messages",
+            200,
+            {"relationship": {"user_id": "u1"}},
+        )
+
+        erased = self.repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["outbox"], 0)
+        self.assertEqual(erased["idempotency"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
