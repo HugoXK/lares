@@ -1,4 +1,5 @@
 import unittest
+import warnings
 
 from lares.app import App
 from lares.repository import SqliteRepository
@@ -67,6 +68,74 @@ class DsarTests(unittest.TestCase):
             all(memory["meta"]["user_id"] == "u1" for memory in payload["memories"])
         )
         self.assertEqual(other_conversation["user_id"], "u2")
+
+    def test_erase_does_not_mix_numbered_and_unnamed_placeholders(self):
+        """Python 3.14 rejects mixing numbered with unnamed placeholders.
+
+        The erase path used to bind a 1-tuple to a statement holding both an
+        unnamed ``?`` and a numbered ``?``-plus-index placeholder; sqlite3
+        only tolerated that with a deprecation warning, and 3.14 raises
+        ``ProgrammingError`` instead. The event DELETE also has to keep
+        matching by session *and* by payload owner.
+        """
+        app, character = make_app(repository=SqliteRepository(":memory:"))
+        repo = app.repo
+        u1_conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": "u1"}
+        )
+        u2_conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": "u2"}
+        )
+        # u1 event reached through its session ...
+        repo.append_event(
+            {
+                "type": "message.user",
+                "session_id": u1_conversation["id"],
+                "payload": {"text": "I prefer tea over coffee."},
+                "created_at": app.now(),
+            }
+        )
+        # ... and a u1 event with no session, only a payload owner.
+        repo.append_event(
+            {
+                "type": "memory.written",
+                "session_id": None,
+                "payload": {"user_id": "u1"},
+                "created_at": app.now(),
+            }
+        )
+        # u2's event must survive.
+        repo.append_event(
+            {
+                "type": "message.user",
+                "session_id": u2_conversation["id"],
+                "payload": {"text": "Coffee for me."},
+                "created_at": app.now(),
+            }
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            status, payload = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["erased"]["events"], 2)
+
+        remaining = repo.list_events(limit=100)
+        self.assertEqual(
+            sorted(event["type"] for event in remaining),
+            ["dsar.erased", "message.user"],
+        )
+        erased_marker = next(
+            event for event in remaining if event["type"] == "dsar.erased"
+        )
+        self.assertEqual(erased_marker["payload"]["user_id"], "u1")
+        u2_events = [
+            event
+            for event in remaining
+            if event["session_id"] == u2_conversation["id"]
+        ]
+        self.assertEqual(len(u2_events), 1)
+        self.assertEqual(u2_events[0]["payload"]["text"], "Coffee for me.")
 
     def test_erase_removes_everything(self):
         seed_activity(self.app, self.character, "u2")

@@ -1849,9 +1849,9 @@ class SqliteRepository:
     def hard_delete_user_data(self, user_id: str) -> Dict[str, int]:
         """Erase every row belonging to ``user_id``. DSAR only; no tombstones."""
 
-        def delete(sql: str) -> int:
+        def delete(sql: str, params: tuple = (user_id,)) -> int:
             with self._lock:
-                cursor = self._connection.execute(sql, (user_id,))
+                cursor = self._connection.execute(sql, params)
                 self._connection.commit()
                 return max(0, cursor.rowcount)
 
@@ -1864,7 +1864,8 @@ class SqliteRepository:
             "DELETE FROM events WHERE type != 'dsar.erased' "
             "AND (session_id IN "
             "(SELECT id FROM conversations WHERE user_id = ?) "
-            "OR json_extract(payload, '$.user_id') = ?1)"
+            "OR json_extract(payload, '$.user_id') = ?)",
+            (user_id, user_id),
         )
         erased["messages"] = delete(
             "DELETE FROM messages WHERE conversation_id IN "
