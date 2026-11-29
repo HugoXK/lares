@@ -152,9 +152,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return 400
 
         idempotency_key = self.headers.get("Idempotency-Key")
-        # Session responses carry an opaque bearer token; caching one would let
-        # a replay outlive a DSAR erase, so this route is never cached.
-        cacheable = parsed.path != "/v1/auth/session"
+        # Session responses carry a bearer token; a replay would outlive a DSAR
+        # erase, so never cache this route. Compare parsed segments, not the raw
+        # path: "/v1/auth/session/" and "/v1//auth/session" hit the same handler.
+        segments = [part for part in parsed.path.split("/") if part]
+        cacheable = segments != ["v1", "auth", "session"]
         if (
             cacheable
             and idempotency_key

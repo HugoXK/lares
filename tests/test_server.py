@@ -32,6 +32,7 @@ class ServerTests(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
+        self.thread.join(timeout=2)
 
     def _request(self, method, path, body=None):
         status, payload, _ = self._request_full(method, path, body)
@@ -179,21 +180,37 @@ class SessionCachingTests(unittest.TestCase):
         self.server.server_close()
 
     def test_session_responses_are_not_cached(self):
-        headers = {"Idempotency-Key": "session-key"}
         body = {"user_id": "u1", "roles": ["member"]}
         status, first, _ = self._request_full(
-            "POST", "/v1/auth/session", body, headers
+            "POST", "/v1/auth/session", body, {"Idempotency-Key": "session-0"}
         )
         self.assertEqual(status, 201)
-        status, _, response_headers = self._request_full(
-            "POST", "/v1/auth/session", body, headers
-        )
-        self.assertEqual(status, 201)
-        # A replay would return the cached token with this header, and that
-        # token row would outlive a DSAR erase.
-        self.assertNotIn("Idempotent-Replayed", response_headers)
-        self.assertIsNone(self.server.app.repo.get_idempotency("session-key"))
-        self.assertEqual(first["user_id"], "u1")
+        token = "Bearer " + first["token"]
+
+        for index, path in enumerate(
+            ("/v1/auth/session", "/v1/auth/session/", "/v1//auth/session"), start=1
+        ):
+            key = "session-key-" + str(index)
+            headers = {"Idempotency-Key": key, "Authorization": token}
+            status, issued, _ = self._request_full("POST", path, body, headers)
+            self.assertEqual(status, 201, path)
+            status, _, response_headers = self._request_full(
+                "POST", path, body, headers
+            )
+            self.assertEqual(status, 201, path)
+            # A replay would return the cached token with this header, and that
+            # token row would outlive a DSAR erase.
+            self.assertNotIn("Idempotent-Replayed", response_headers, path)
+            self.assertIsNone(self.server.app.repo.get_idempotency(key), path)
+            self.assertEqual(issued["user_id"], "u1")
+
+        # A 4xx has no user_id, so the sweep could never attribute it: never cache it.
+        for path in ("/v1/auth/session/", "/v1//auth/session"):
+            status, _, _ = self._request_full(
+                "POST", path, body, {"Idempotency-Key": "unauth"}
+            )
+            self.assertEqual(status, 401, path)
+            self.assertIsNone(self.server.app.repo.get_idempotency("unauth"), path)
 
 
 class WebhookServerTests(unittest.TestCase):
