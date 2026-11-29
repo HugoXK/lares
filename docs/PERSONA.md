@@ -33,10 +33,18 @@ at the character budget. Production assembles sections through the harness
 | Check | Penalty |
 | --- | --- |
 | empty reply | score 0 |
-| OOC marker ("as an AI", "language model", ...) | -30 each |
+| OOC marker (English, plus localised ZH/JA/KO refusal phrases) | -30 each |
 | reply > 1600 chars | -10 |
 | blocked topic | -20 each |
 | no canon keyword | -5 |
+
+Markers are module-level data (`OOC_MARKERS: Dict[str, Tuple[str, ...]]`); adding
+a language is a data change, not a new branch in `score_reply`. Each marker is a
+phrase, never a bare `ai` / `ロールプレイ` / `역할극`, so ordinary CJK prose passes.
+Because one marker is -30 and the threshold stays at `70`, a reply that asserts a
+single marker still passes (`70`); refusals are caught when a model phrase and a
+refusal phrase both appear, which matches the existing English behaviour. Reasons
+are emitted as `OOC marker (<lang>): <marker>` for eval consumers.
 
 A reply passes at `score >= 70`. The production critic adds a model judge with the
 same rubric plus repetition, voice, and emotional appropriateness.
