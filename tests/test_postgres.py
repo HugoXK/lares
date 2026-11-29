@@ -1,9 +1,14 @@
 import os
+import threading
+import time
 import unittest
 
+import test_outbox
+from test_outbox import AdapterFailureContract, event
 from test_repository import RepositoryContract
 
 from lares.postgres import upsert_sql
+from lares.repository import InMemoryRepository
 
 DSN = os.getenv("LARES_TEST_POSTGRES_DSN")
 
@@ -186,6 +191,167 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
                 for event in self.repo.list_events(limit=10)
             )
         )
+
+    def test_hard_delete_erases_subject_outbox_rows(self):
+        conversation = self._seed_dsar_user("u1")
+        message_id = self.repo._fetchone(
+            "SELECT id FROM messages WHERE conversation_id = %s LIMIT 1",
+            (conversation["id"],),
+        )["id"]
+        fixtures = {
+            "obx-u1": {"user_id": "u1", "conversation_id": conversation["id"]},
+            "obx-u1-conv": {"user_id": "u2", "causation_id": message_id},
+            "obx-u2": {"user_id": "u2", "text": "good morning"},
+            "obx-u2-mention": {"user_id": "u2", "note": "u1 said hello"},
+        }
+        for event_id, payload in fixtures.items():
+            self.repo.append_outbox_event(
+                {
+                    "id": event_id,
+                    "type": "message.user",
+                    "occurred_at": 1.0,
+                    "payload": payload,
+                }
+            )
+            self.repo.record_outbox_offset("probe", event_id)
+
+        erased = self.repo.hard_delete_user_data("u1", marker=self._marker("u1"))
+
+        self.assertEqual(erased["outbox"], 2)
+        remaining = {row["id"] for row in self.repo.list_outbox_events(limit=10)}
+        self.assertEqual(remaining, {"obx-u2", "obx-u2-mention"})
+        for event_id in ("obx-u1", "obx-u1-conv"):
+            self.assertFalse(self.repo.outbox_offset_recorded("probe", event_id))
+        for event_id in ("obx-u2", "obx-u2-mention"):
+            self.assertTrue(self.repo.outbox_offset_recorded("probe", event_id))
+        marker = self.repo.list_events(limit=10)[0]
+        self.assertEqual(marker["payload"]["erased"]["outbox"], 2)
+
+
+def _postgres_repo():
+    from lares.postgres import PostgresRepository
+
+    repository = PostgresRepository(DSN)
+    repository.reset()
+    return repository
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresOutboxContract(
+    test_outbox.EnvelopeTests, test_outbox.LeaseTests, test_outbox.FencingTests,
+    AdapterFailureContract, unittest.TestCase,
+):
+    """The InMemory/SQLite outbox cases, widened by swapping the repo factory.
+
+    No assertion is copied: every case above runs against Postgres through the
+    same code path, with ``make_repo`` pointing at a reset Postgres repository.
+    """
+
+    make_repo = staticmethod(_postgres_repo)
+    make_memory = staticmethod(InMemoryRepository)
+
+    def test_append_rolls_back_with_the_caller_transaction(self):
+        repo = _postgres_repo()
+        try:
+            with self.assertRaises(RuntimeError):
+                with repo.transaction():
+                    repo.append_outbox_event(event())
+                    raise RuntimeError("caller failed")
+            self.assertEqual(repo.list_outbox_events(limit=5), [])
+        finally:
+            repo.close()
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresClaimConcurrencyTests(unittest.TestCase):
+    """The claim's only new semantic: ``FOR UPDATE SKIP LOCKED`` never waits."""
+
+    ROWS = 40
+
+    def _seed(self):
+        repository = _postgres_repo()
+        for index in range(self.ROWS):
+            repository.append_outbox_event(
+                {
+                    "id": f"obx-{index:02d}",
+                    "type": "outbox.test",
+                    "occurred_at": 100.0 + index,
+                    "payload": {"user_id": "u1", "seq": index},
+                }
+            )
+        return repository
+
+    def test_claim_skips_rows_locked_by_another_connection(self):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        repository = self._seed()
+        self.addCleanup(repository.close)
+        holder = psycopg.connect(DSN, row_factory=dict_row)
+        self.addCleanup(holder.close)
+        try:
+            held = [
+                row["id"]
+                for row in holder.execute(
+                    "SELECT id FROM outbox ORDER BY id LIMIT 10 FOR UPDATE"
+                ).fetchall()
+            ]
+            self.assertEqual(len(held), 10)
+            repository._connection.execute("SET lock_timeout = '1500ms'")
+            self.addCleanup(
+                repository._connection.execute, "SET lock_timeout = 0"
+            )
+
+            started = time.perf_counter()
+            claimed = repository.claim_outbox_events(
+                "c1", limit=25, now=500.0, lease_seconds=60.0
+            )
+            elapsed = time.perf_counter() - started
+
+            claimed_ids = [row["id"] for row in claimed]
+            self.assertEqual(len(claimed_ids), 25)
+            self.assertEqual(set(claimed_ids) & set(held), set())
+            self.assertTrue(all(row["attempts"] == 1 for row in claimed))
+            self.assertLess(elapsed, 1.0)
+        finally:
+            holder.rollback()
+
+    def test_two_claimers_never_hold_the_same_row(self):
+        from lares.postgres import PostgresRepository
+
+        self._seed().close()
+        repositories = [PostgresRepository(DSN), PostgresRepository(DSN)]
+        for repository in repositories:
+            self.addCleanup(repository.close)
+        barrier = threading.Barrier(2)
+        claimed = [[], []]
+
+        def claim(slot):
+            barrier.wait()
+            claimed[slot].extend(
+                repositories[slot].claim_outbox_events(
+                    f"c{slot}", limit=25, now=500.0, lease_seconds=60.0
+                )
+            )
+
+        threads = [
+            threading.Thread(target=claim, args=(slot,)) for slot in (0, 1)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        first = {row["id"] for row in claimed[0]}
+        second = {row["id"] for row in claimed[1]}
+        self.assertEqual(first & second, set())
+        self.assertEqual(len(first | second), self.ROWS)
+        for rows in claimed:
+            self.assertTrue(all(row["attempts"] == 1 for row in rows))
 
 
 if __name__ == "__main__":
