@@ -990,7 +990,7 @@ class PostgresRepository(SqliteRepository):
                                 "events",
                                 ("id", "session_id", "type", "payload", "created_at"),
                                 "id",
-                            ),
+                            ).replace("?", "%s"),
                             (
                                 marker.get("id")
                                 or ("evt_" + uuid.uuid4().hex[:16]),
