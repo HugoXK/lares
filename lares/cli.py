@@ -298,6 +298,52 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     return 0 if ok else 1
 
 
+def _events(args: argparse.Namespace) -> int:
+    """Outbox verbs: read-only list/dlq plus replay and a one-batch dispatch."""
+
+    import json
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        if args.action in ("list", "dlq"):
+            try:
+                rows = repository.list_outbox_events(
+                    limit=args.limit, dead_letter=args.action == "dlq")
+            except BadRequest as error:
+                if args.json:
+                    print(json.dumps({"error": str(error)}))
+                else:
+                    print("error: " + str(error), file=sys.stderr)
+                return 2
+            if args.json:
+                print(json.dumps(rows, ensure_ascii=False))
+            else:
+                for row in rows:
+                    print("%s %s attempts=%s last_error=%s" % (
+                        row["id"], row["type"], row["attempts"],
+                        row.get("last_error") or "-"))
+            return 0
+        if args.action == "replay":
+            replayed = [i for i in args.ids if repository.replay_outbox_event(i)]
+            unknown = [i for i in args.ids if i not in replayed]
+            print(json.dumps({"replayed": replayed, "unknown": unknown})
+                  if args.json else {"replayed": len(replayed), "unknown": unknown})
+            return 1 if unknown else 0
+        from .outbox import Dispatcher
+
+        delivered = Dispatcher(
+            repository, {}, consumer="cli", batch=args.limit
+        ).run_once()
+        print(json.dumps({"delivered": delivered}) if args.json else delivered)
+        return 0
+    finally:
+        repository.close()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -348,6 +394,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="recurring interval in seconds (default: LARES_MAINTENANCE_INTERVAL or 6h)",
     )
+    events_parser = subparsers.add_parser(
+        "events", help="list, dispatch, replay, or inspect outbox dead letters"
+    )
+    events_sub = events_parser.add_subparsers(dest="action")
+    for action, action_help in (
+        ("list", "list pending outbox events"),
+        ("dlq", "list dead-letter outbox events"),
+        ("dispatch", "deliver one batch with no registered handlers"),
+    ):
+        action_parser = events_sub.add_parser(action, help=action_help)
+        action_parser.add_argument("--limit", type=int, default=50)
+        action_parser.add_argument("--json", action="store_true")
+    replay_parser = events_sub.add_parser("replay", help="re-deliver selected events")
+    replay_parser.add_argument("ids", nargs="+")
+    replay_parser.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "demo":
@@ -441,6 +502,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         finally:
             app.repo.close()
         return 0
+
+    if args.command == "events":
+        return _events(args)
 
     parser.print_help()
     return 0
