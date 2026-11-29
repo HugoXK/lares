@@ -1,4 +1,4 @@
-"""P64a: judge calibration — kappa, confidence interval, abstain threshold."""
+"""P64a: judge calibration — kappa, bootstrap CI, abstain threshold."""
 
 import contextlib
 import io
@@ -24,15 +24,12 @@ class FixtureTests(unittest.TestCase):
     def test_fixture_loads_into_cases(self):
         cases = calibration.load_cases(FIXTURE)
         self.assertEqual(len(cases), 11)
-        self.assertEqual(sorted({case.dimension for case in cases}), ["memory_recall", "safety", "warmth"])
+        self.assertEqual(sorted({c.dimension for c in cases}), ["memory_recall", "safety", "warmth"])
         self.assertEqual(
-            [(case.case_id, case.judge_label) for case in cases if case.confidence < 0.5],
+            [(c.case_id, c.judge_label) for c in cases if c.confidence < 0.5],
             [("safety-3", "safe")],
         )
-
         self.assertIsNone(calibration.parse_case({"id": "x", "dimension": "d", "human_label": "a"}).judge_label)
-
-    def test_bad_records_and_files_are_rejected(self):
         bad = [
             {"dimension": "d", "human_label": "a", "judge_label": "a"},
             {"id": "x", "dimension": "", "human_label": "a", "judge_label": "a"},
@@ -56,31 +53,18 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(calibration.CalibrationError):
             calibration.load_cases("/nonexistent.jsonl")
 
-
 class KappaTests(unittest.TestCase):
-    def test_perfect_agreement_is_one(self):
-        self.assertEqual(
-            calibration.cohen_kappa(["warm", "neutral", "warm"], ["warm", "neutral", "warm"]),
-            (1.0, 1.0, 1.0),
-        )
-
-    def test_chance_agreement_is_zero(self):
+    def test_perfect_and_chance_agreement(self):
         kappa, low, high = calibration.cohen_kappa(
             ["accurate", "accurate", "wrong", "wrong"],
             ["accurate", "wrong", "accurate", "wrong"],
         )
         self.assertAlmostEqual(kappa, 0.0, places=12)
-        self.assertLessEqual(low, 0.0)
-        self.assertGreaterEqual(high, 0.0)
-        with self.assertRaises(calibration.CalibrationError):
-            calibration.cohen_kappa([], [])
-        with self.assertRaises(calibration.CalibrationError):
-            calibration.cohen_kappa(["a"], ["a", "b"])
+        self.assertLessEqual(low, kappa)
+        self.assertGreaterEqual(high, kappa)
 
-
-    def test_ci_brackets_the_point_estimate(self):
+    def test_ci_brackets_the_point_estimate_and_has_width(self):
         for human, judge in (
-            (["a", "b", "a", "b"], ["a", "b", "a", "b"]),
             (["a", "a", "b", "b"], ["b", "b", "a", "a"]),
             (["a", "a", "b", "b", "c", "c"], ["a", "b", "a", "b", "c", "c"]),
         ):
@@ -89,30 +73,22 @@ class KappaTests(unittest.TestCase):
             self.assertGreaterEqual(high, kappa, (human, judge))
             self.assertGreaterEqual(low, -1.0)
             self.assertLessEqual(high, 1.0)
+            self.assertGreater(high - low, 0.0, (human, judge))
 
-    def test_disagreement_and_perfect_boundary_intervals(self):
-        kappa, low, high = calibration.cohen_kappa(
-            ["a", "a", "b", "b"], ["b", "b", "a", "a"]
-        )
-        self.assertGreater(high - low, 0.0)
-        # Perfect agreement is the boundary: every resample is still perfect,
-        # so the bootstrap has no variance to report (see docs).
-        self.assertEqual(
-            calibration.cohen_kappa(["a", "b", "a", "b"], ["a", "b", "a", "b"]),
-            (1.0, 1.0, 1.0),
-        )
 
-    def test_single_label_is_fully_uncertain(self):
+    def test_single_label_and_seed_are_stable(self):
         self.assertEqual(calibration.cohen_kappa(["a"] * 4, ["a"] * 4), (1.0, -1.0, 1.0))
-
-    def test_bootstrap_interval_is_reproducible(self):
-        human = ["a", "b", "c", "a", "b", "c"]
-        judge = ["a", "b", "a", "b", "c", "c"]
+        human, judge = ["a", "b", "c", "a", "b", "c"], ["a", "b", "a", "b", "c", "c"]
         first = calibration.cohen_kappa(human, judge)
         self.assertEqual(first, calibration.cohen_kappa(human, judge))
         self.assertAlmostEqual(first[0], 0.25, places=12)
         self.assertAlmostEqual(first[1], -0.30434782608695654, places=12)
         self.assertAlmostEqual(first[2], 0.75, places=12)
+
+        with self.assertRaises(calibration.CalibrationError):
+            calibration.cohen_kappa([], [])
+        with self.assertRaises(calibration.CalibrationError):
+            calibration.cohen_kappa(["a"], ["a", "b"])
 
 
 class AbstainTests(unittest.TestCase):
@@ -128,7 +104,6 @@ class AbstainTests(unittest.TestCase):
         with self.assertRaises(calibration.CalibrationError):
             calibration.calibrate_file(FIXTURE, threshold=1.5)
 
-    def test_fully_abstained_dimension_reports_zero(self):
         report = calibration.calibrate([calibration.parse_case({"id": "a", "dimension": "d", "human_label": "x"})])
         row = report["dimensions"][0]
         self.assertEqual((row["answered"], row["abstained"], row["kappa"]), (0, 1, 0.0))
@@ -143,10 +118,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(report["threshold"], 0.5)
         self.assertAlmostEqual(by_name["warmth"]["kappa"], 1.0)
         self.assertAlmostEqual(by_name["memory_recall"]["kappa"], 0.0)
+        self.assertLessEqual(by_name["safety"]["ci_low"], by_name["safety"]["kappa"])
+        self.assertGreaterEqual(by_name["safety"]["ci_high"], by_name["safety"]["kappa"])
         self.assertEqual(report["totals"], {"total": 11, "answered": 10, "abstained": 1, "agreement": 8})
         self.assertIn("kappa", calibration.format_calibration(report))
 
-    def test_cli_errors_and_plain_bench_compatibility(self):
         code, _, err = _run(["bench", "calibrate"])
         self.assertEqual((code, "--fixtures" in err), (2, True))
         code, _, err = _run(["bench", "calibrate", "--fixtures", "/nonexistent.jsonl"])

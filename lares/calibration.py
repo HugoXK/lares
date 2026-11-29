@@ -1,8 +1,7 @@
 """Judge calibration: Cohen's kappa, bootstrap CI, abstain threshold.
 
 Fixtures are JSONL, one judged case per line; a missing/``null``/``"abstain"``
-judge output, or confidence below the threshold, is an abstention excluded
-from kappa. No model is called.
+judge output or confidence below the threshold is an abstention, excluded from kappa.
 """
 
 from __future__ import annotations
@@ -32,15 +31,14 @@ class Case:
     confidence: float
 
 
-def _text(raw: Dict[str, Any], name: str, line_no: int) -> str:
-    value = raw.get(name)
-    if not isinstance(value, str) or not value.strip():
-        raise CalibrationError("line %d: %s must be a non-empty string" % (line_no, name))
-    return value.strip()
-
-
 def parse_case(raw: Any, *, line_no: int = 0) -> Case:
     """Validate one decoded JSONL record into a :class:`Case`."""
+
+    def text(name: str) -> str:
+        value = raw.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise CalibrationError("line %d: %s must be a non-empty string" % (line_no, name))
+        return value.strip()
 
     if not isinstance(raw, dict):
         raise CalibrationError("line %d: record must be a JSON object" % line_no)
@@ -56,8 +54,7 @@ def parse_case(raw: Any, *, line_no: int = 0) -> Case:
         raise CalibrationError("line %d: confidence must be a number" % line_no)
     if not 0.0 <= float(confidence) <= 1.0:
         raise CalibrationError("line %d: confidence must be within [0, 1]" % line_no)
-    return Case(_text(raw, "id", line_no), _text(raw, "dimension", line_no),
-                _text(raw, "human_label", line_no), judge_label, float(confidence))
+    return Case(text("id"), text("dimension"), text("human_label"), judge_label, float(confidence))
 
 
 def load_cases(path: str) -> List[Case]:
@@ -100,11 +97,10 @@ def cohen_kappa(
 ) -> Tuple[float, float, float]:
     """Analytic kappa with a deterministic percentile-bootstrap 95% interval.
 
-    The interval resamples the (human, judge) pairs with a fixed seed, so it is
-    reproducible; small samples yield wide intervals. Single-label input is
-    chance-degenerate: kappa is 1.0 with the full [-1, 1] interval. Perfect
-    agreement sits on the boundary where the bootstrap has no variance to
-    report, so its interval is the point itself.
+    Pairs are resampled with a fixed seed, so the interval is reproducible and
+    small samples stay wide. Single-label input is chance-degenerate: kappa 1.0
+    with the full [-1, 1] interval. Perfect agreement is the boundary where the
+    bootstrap has no variance to report, so its interval is the point itself.
     """
 
     if not human or len(human) != len(judge):
@@ -133,12 +129,6 @@ def cohen_kappa(
     return point, max(-1.0, min(point, percentile(0.025))), min(1.0, max(point, percentile(0.975)))
 
 
-def _check_threshold(threshold: Any) -> float:
-    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0.0 <= float(threshold) <= 1.0:
-        raise CalibrationError("threshold must be a number within [0, 1]")
-    return float(threshold)
-
-
 def _dimension_report(dimension: str, cases: Sequence[Case], threshold: float) -> Dict[str, Any]:
     answered = [c for c in cases if c.judge_label is not None and c.confidence >= threshold]
     human = [c.human_label for c in answered]
@@ -161,7 +151,10 @@ def _dimension_report(dimension: str, cases: Sequence[Case], threshold: float) -
 def calibrate(cases: Sequence[Case], *, threshold: Optional[float] = None) -> Dict[str, Any]:
     """Per-dimension kappa/CI/counts plus a totals block."""
 
-    limit = _check_threshold(DEFAULT_ABSTAIN_THRESHOLD if threshold is None else threshold)
+    limit = DEFAULT_ABSTAIN_THRESHOLD if threshold is None else threshold
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not 0.0 <= float(limit) <= 1.0:
+        raise CalibrationError("threshold must be a number within [0, 1]")
+    limit = float(limit)
     grouped: Dict[str, List[Case]] = {}
     for case in cases:
         grouped.setdefault(case.dimension, []).append(case)
@@ -185,8 +178,7 @@ def format_calibration(report: Dict[str, Any]) -> str:
         lines.append(
             "%-18s kappa %+.3f  95%% CI [%+.3f, %+.3f]  answered %d/%d  abstained %d"
             % (row["dimension"], row["kappa"], row["ci_low"], row["ci_high"],
-               row["answered"], row["total"], row["abstained"])
-        )
+               row["answered"], row["total"], row["abstained"]))
     totals = report["totals"]
     lines.append("total %d  answered %d  abstained %d  agreement %d" % (
         totals["total"], totals["answered"], totals["abstained"], totals["agreement"]))

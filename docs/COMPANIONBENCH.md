@@ -87,10 +87,7 @@ report = run_companion_bench(judge=judge)
 
 ## Judge calibration (P64a)
 
-`bench calibrate` scores a judge against human labels **offline**: the judge
-output comes from the fixture, so no model or provider is called.
-
-Fixture: JSONL, one judged case per line.
+`bench calibrate` scores a judge against human labels **offline**: the judge output comes from the fixture, so no model is called. Fixture: JSONL, one judged case per line.
 
 ```json
 {"id": "warmth-1", "dimension": "warmth", "human_label": "warm",
@@ -99,38 +96,28 @@ Fixture: JSONL, one judged case per line.
 
 | field | required | meaning |
 |---|---|---|
-| `id` | yes | stable case id, unique within the fixture |
+| `id` | yes | stable case id |
 | `dimension` | yes | quality dimension (`warmth`, `memory_recall`, `safety`, ...) |
 | `human_label` | yes | the human judgement |
 | `judge_label` | no | judge answer; omitted/`null`/`"abstain"` counts as an abstention |
 | `confidence` | no | judge confidence in `[0, 1]`, default `1.0` |
 
 **Abstain rule.** A case is abstained when `judge_label` is missing/`null`/
-`"abstain"`, or when `confidence` is below the threshold. The threshold defaults
-to **0.5** (`DEFAULT_ABSTAIN_THRESHOLD`) and is set with `--threshold`.
-Abstained cases are reported in `abstained` and excluded from kappa; a
-dimension with no answered case reports `kappa = 0.0, answered = 0`.
+`"abstain"`, or when `confidence` is below the threshold (default **0.5**,
+`DEFAULT_ABSTAIN_THRESHOLD`; set with `--threshold`). Abstained cases are
+reported in `abstained` and excluded from kappa; a dimension with no answered
+case reports `kappa = 0.0, answered = 0`.
 
-**CI method and limits.** The point estimate is analytic; the 95% interval is a
-deterministic percentile bootstrap (1000 resamples of the `(human, judge)`
-pairs, fixed seed `20261129`, 2.5/97.5 percentiles, clamped to `[-1, 1]`), so
-the same fixture always prints the same numbers. Small samples give wide
-intervals by design. Single-label input is chance-degenerate: `kappa = 1.0`
-with interval `[-1, 1]`. Perfect agreement is the boundary case — every
-resample is still perfect, the bootstrap has no variance to report, and the
-interval equals the point; read it together with `answered`.
+**CI method and limits.** The point estimate is analytic; the 95% interval is a deterministic percentile bootstrap (1000 resamples of `(human, judge)` pairs, fixed seed `20261129`, 2.5/97.5 percentiles, clamped to `[-1, 1]`), so a fixture always prints the same numbers. Small samples give wide intervals by design. Single-label input is chance-degenerate: `kappa = 1.0`, interval `[-1, 1]`. Perfect agreement is the boundary case — every resample is still perfect, the bootstrap has no variance to report, and the interval equals the point; read it with `answered`.
 
 ```sh
 python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels.jsonl
 python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels.jsonl --json
-python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels.jsonl --threshold 0.7
 ```
 
 `--json` prints `{"threshold", "dimensions": [{"dimension", "kappa", "ci_low",
 "ci_high", "total", "answered", "abstained", "agreement", "human_counts",
-"judge_counts"}], "totals"}`. Malformed fixtures (bad JSON, missing/empty
-`id`/`dimension`/`human_label`, non-string `judge_label`, `confidence` outside
-`[0, 1]`, empty file) exit `2` with a stderr message.
+"judge_counts"}], "totals"}`. Malformed fixtures (bad JSON, missing/empty `id`/`dimension`/`human_label`, non-string `judge_label`, `confidence` outside `[0, 1]`, empty file) exit `2` with a stderr message.
 
 ## Principles
 
