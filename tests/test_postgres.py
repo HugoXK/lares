@@ -1,13 +1,8 @@
 import os
 import unittest
 
-from test_outbox import (
-    AdapterFailureContract,
-    EnvelopeTests,
-    FencingTests,
-    LeaseTests,
-    event,
-)
+import test_outbox
+from test_outbox import AdapterFailureContract, event
 from test_repository import RepositoryContract
 
 from lares.postgres import upsert_sql
@@ -208,8 +203,8 @@ def _postgres_repo():
     DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
 )
 class PostgresOutboxContract(
-    EnvelopeTests, LeaseTests, FencingTests, AdapterFailureContract,
-    unittest.TestCase,
+    test_outbox.EnvelopeTests, test_outbox.LeaseTests, test_outbox.FencingTests,
+    AdapterFailureContract, unittest.TestCase,
 ):
     """The InMemory/SQLite outbox cases, widened by swapping the repo factory.
 
