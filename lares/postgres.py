@@ -25,6 +25,7 @@ from .repository import (
     OUTBOX_FIELDS,
     SqliteRepository,
     _idempotency_keys_for_user,
+    _json_references_user,
     _normalize_outbox_event,
 )
 
@@ -1185,6 +1186,31 @@ class PostgresRepository(SqliteRepository):
                             (key,),
                         )
                     erased["idempotency"] = len(keys)
+                    cursor.execute("SELECT id, payload FROM outbox")
+                    outbox_ids = []
+                    for row in cursor.fetchall():
+                        payload = row["payload"]
+                        if isinstance(payload, str):
+                            try:
+                                payload = json.loads(payload)
+                            except (TypeError, ValueError):
+                                # Keep rows that cannot be inspected: erase
+                                # must never delete another user's event on
+                                # bad JSON, exactly like the SQLite sweep.
+                                continue
+                        if _json_references_user(
+                            payload, user_id, conversation_ids + message_ids
+                        ):
+                            outbox_ids.append(row["id"])
+                    if outbox_ids:
+                        cursor.execute(
+                            "DELETE FROM outbox_consumers WHERE event_id = ANY(%s)",
+                            (outbox_ids,),
+                        )
+                        cursor.execute(
+                            "DELETE FROM outbox WHERE id = ANY(%s)", (outbox_ids,)
+                        )
+                    erased["outbox"] = len(outbox_ids)
                     if marker is not None:
                         payload = dict(marker.get("payload") or {})
                         payload["erased"] = erased
