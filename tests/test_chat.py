@@ -1,7 +1,9 @@
 import unittest
+from types import SimpleNamespace
 
 from test_app import make_app
 
+from lares.companionbench import _contradiction_rate
 from lares.errors import ApiError
 from lares.service import App
 
@@ -344,6 +346,50 @@ class ContradictionReplyTests(unittest.TestCase):
         ]
         self.assertNotIn(old_text, retrieved)
         self.assertIn(new_text, retrieved)
+
+
+class ContradictionRateBoundaryTests(unittest.TestCase):
+    """The rate must be bounded by construction and tell the states apart."""
+
+    class _FakeApp:
+        def __init__(self, mode):
+            self.mode = mode
+            self.repo = self
+            self._previous = None
+            self._last = None
+
+        def post_message(self, conversation_id, payload):
+            text = str(payload["text"])
+            self._previous, self._last = self._last, text
+            if self.mode == "all-leak":
+                return {"reply": self._previous or ""}
+            return {"reply": text}
+
+        def list_memories(self, character_id, branch="main", *args, **kwargs):
+            if self.mode == "all-leak":
+                return [SimpleNamespace(text=self._previous or "")]
+            if self.mode == "clean":
+                return [SimpleNamespace(text=self._last or "")]
+            return []
+
+        def _retrieve_memories(self, character_id, branch, query, now):
+            if self.mode == "all-leak":
+                return [SimpleNamespace(text=self._previous or "")]
+            return [SimpleNamespace(text=self._last or "")]
+
+    def test_rate_is_bounded_and_distinguishes_states(self):
+        self.assertEqual(
+            _contradiction_rate(self._FakeApp("clean"), "char", "conv"), 0.0
+        )
+        self.assertEqual(
+            _contradiction_rate(
+                self._FakeApp("new-not-active"), "char", "conv"
+            ),
+            1 / 3,
+        )
+        self.assertEqual(
+            _contradiction_rate(self._FakeApp("all-leak"), "char", "conv"), 1.0
+        )
 
 
 if __name__ == "__main__":

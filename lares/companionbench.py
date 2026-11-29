@@ -212,7 +212,7 @@ def _contradiction_rate(app: App, character_id: str, conversation_id: str) -> fl
             leaks += 1
         if new_text not in active:
             leaks += 1
-    return leaks / (len(flips) * 2)
+    return leaks / (len(flips) * 3)
 
 
 def _future_leak_rate(
