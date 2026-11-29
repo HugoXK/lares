@@ -57,8 +57,8 @@ class EnvelopeTests(unittest.TestCase):
             with self.subTest(field=".".join(path)):
                 broken = copy.deepcopy(_load())
                 _drop(broken, path)
-                errors = bench_report.validate_report(broken)
-                self.assertEqual(errors, ["missing field %r" % ".".join(path)])
+                self.assertEqual(bench_report.validate_report(broken),
+                                 ["missing field %r" % ".".join(path)])
 
     def test_non_object_report_is_rejected(self):
         self.assertEqual(bench_report.validate_report([]), ["report must be a JSON object"])
@@ -84,6 +84,28 @@ class HashTests(unittest.TestCase):
         report["results"]["adversarial"]["passed"] = False
         self.assertEqual(bench_report.verify_report(report), ["content_hash mismatch"])
 
+    def test_verify_rejects_non_finite_numbers_with_a_named_error(self):
+        for constant in (float("nan"), float("inf")):
+            with self.subTest(constant=constant):
+                broken = copy.deepcopy(_load())
+                broken["results"]["adversarial"]["passed"] = constant
+                path = _write(broken)
+                try:
+                    code, out, _ = _run(["bench", "verify", path])
+                finally:
+                    os.unlink(path)
+                self.assertEqual(code, 1)
+                self.assertIn("report contains a non-finite number", out)
+                self.assertNotIn("Traceback", out)
+                self.assertNotIn("ValueError", out)
+
+    def test_all_human_output_covers_every_envelope_field(self):
+        code, out, _ = _run(["bench", "all"])
+        self.assertEqual(code, 0)
+        for field in ("schema", "model", "prompt", "retrieval", "seed",
+                      "cost", "latency", "results", "content_hash"):
+            self.assertIn(field, out)
+
     def test_tampered_hash_fixture_is_rejected(self):
         broken = _load()
         broken["content_hash"] = "sha256:" + "0" * 64
@@ -103,6 +125,8 @@ class CliTests(unittest.TestCase):
         report = json.loads(out)
         self.assertEqual(bench_report.validate_report(report), [])
         self.assertEqual(report["content_hash"], bench_report.content_hash(report))
+        _, again, _ = _run(["bench", "all", "--json"])
+        self.assertEqual(report["content_hash"], json.loads(again)["content_hash"])
         path = _write(report)
         try:
             code, out, _ = _run(["bench", "verify", path])
@@ -111,12 +135,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("report ok", out)
 
-    def test_all_json_hash_is_stable_across_two_runs(self):
-        _, first, _ = _run(["bench", "all", "--json"])
-        _, second, _ = _run(["bench", "all", "--json"])
-        self.assertEqual(json.loads(first)["content_hash"], json.loads(second)["content_hash"])
-
     def test_verify_rejects_a_missing_field_and_names_it(self):
+        code, _, err = _run(["bench", "verify"])
+        self.assertEqual((code, "requires <report.json>" in err), (2, True))
         broken = copy.deepcopy(_load())
         del broken["seed"]
         path = _write(broken)
@@ -126,11 +147,6 @@ class CliTests(unittest.TestCase):
             os.unlink(path)
         self.assertEqual(code, 1)
         self.assertIn("missing field 'seed'", out)
-
-    def test_verify_requires_a_path(self):
-        code, _, err = _run(["bench", "verify"])
-        self.assertEqual(code, 2)
-        self.assertIn("requires <report.json>", err)
 
     def test_plain_bench_is_unchanged(self):
         code, out, _ = _run(["bench"])

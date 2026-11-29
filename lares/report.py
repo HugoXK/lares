@@ -1,10 +1,9 @@
-"""Reproducible CompanionBench report envelope: build, hash, validate, verify.
+"""Content-hashed CompanionBench report envelope: build, hash, validate, verify.
 
-The envelope records everything needed to reproduce a run (schema, model,
-prompt version, retrieval config, seed, cost, latency, per-category results)
-and carries a content hash over its canonical JSON. ``latency`` and the hash
-itself are excluded from the hash so two identical runs compare equal; the
-validator still requires the latency field to exist.
+The envelope records what a run needs to be reproduced (schema, model, prompt
+version, retrieval config, seed, cost, latency, per-category results) and hashes
+its canonical JSON. ``latency`` and the hash itself are excluded from the hash,
+so identical runs compare equal; latency is still a required field.
 """
 
 from __future__ import annotations
@@ -88,7 +87,11 @@ def verify_report(report: Any) -> List[str]:
     errors = validate_report(report)
     if errors:
         return errors
-    if report["content_hash"] != content_hash(report):
+    try:
+        expected = content_hash(report)
+    except ValueError:
+        return ["report contains a non-finite number"]
+    if report["content_hash"] != expected:
         return ["content_hash mismatch"]
     return []
 
@@ -113,21 +116,24 @@ def run_all_benchmarks() -> Dict[str, Any]:
 
 
 def format_report_envelope(report: Dict[str, Any]) -> str:
-    """Short human summary; ``--json`` carries the full envelope."""
-
     results = report["results"]
     adversarial = results.get("adversarial", {})
+    retrieval = report["retrieval"]
+    cost = report["cost"]
     lines = [
-        "Report %s" % report["content_hash"],
-        "schema %s | model %s | seed %s" % (
-            report["schema"], report["model"]["id"], report["seed"]
+        "content_hash %s" % report["content_hash"],
+        "schema %s | model %s | prompt %s | seed %s" % (
+            report["schema"], report["model"]["id"], report["prompt"]["version"], report["seed"]
         ),
+        "retrieval k=%s max_chars=%s" % (retrieval["k"], retrieval["max_chars"]),
+        "cost model_calls=%s usd=%s | latency wall_ms=%s" % (
+            cost["model_calls"], cost["usd"], report["latency"].get("wall_ms")
+        ),
+        "results: %s" % ", ".join(sorted(results)),
         "companionbench: %s" % ("PASS" if results["companionbench"].get("passed") else "FAIL"),
         "adversarial: %s (%s cases)" % (
             "PASS" if adversarial.get("passed") else "FAIL", len(adversarial.get("cases", []))
         ),
-        "multilingual: %s" % (
-            "PASS" if results["multilingual"].get("passed") else "FAIL"
-        ),
+        "multilingual: %s" % ("PASS" if results["multilingual"].get("passed") else "FAIL"),
     ]
     return "\n".join(lines)

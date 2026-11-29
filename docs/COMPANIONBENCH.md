@@ -182,24 +182,22 @@ yet and are tracked by a separate T2 card.
 
 `make ci` runs both `bench --suite adversarial` and `bench --suite multilingual` at a zero-failure threshold.
 
-## Reproducible report (P64d)
+## Content-hashed bench report (P64d)
 
-`bench all --json` runs the offline suites and prints a report envelope:
-`schema`, `model.id`, `prompt.version`, `retrieval` (`k`, `max_chars`), `seed`,
-`cost` (`model_calls`, `usd`), `latency`, `results` (per category) and
-`content_hash`. `bench verify <report.json>` exits `0` for a complete,
-untampered report and `1` otherwise; `2` when no path is given.
+`bench all --json` prints a content-hashed envelope: `schema`, `model.id`,
+`prompt.version`, `retrieval` (`k`, `max_chars`), `seed`, `cost` (`model_calls`,
+`usd`), `latency`, `results` (per category), `content_hash`. `bench verify
+<report.json>` exits `0` valid, `1` otherwise, `2` without a path.
 
-The hash is `sha256` over canonical JSON (sorted keys, no whitespace, fixed
-float formatting) of every field **except `latency` and `content_hash`**. Two
-runs with the same inputs therefore produce the same hash even though wall time
-differs; changing `seed` or any result changes it. `latency` is still a required
-field — structural completeness and hash coverage are separate rules.
+The hash is `sha256` over canonical JSON (sorted keys, no whitespace) of every
+field **except `latency` and `content_hash`**: same inputs give the same hash
+even when wall time differs, while a changed `seed` or result changes it;
+`latency` stays required — completeness and hash coverage are separate rules.
 
-Validator rejections name the missing path (`missing field 'model.id'`), and a
-`content_hash` that does not match the recomputed value is rejected as
-`content_hash mismatch`. Entries missing any reproducibility field, or edited
-after signing, do not verify.
+Rejections name the failure: `missing field 'model.id'`, `content_hash
+mismatch`, or `report contains a non-finite number`. Entries missing a
+reproducibility field, edited after hashing, or carrying `NaN`/`Infinity` do not
+verify.
 
 ## Principles
 
