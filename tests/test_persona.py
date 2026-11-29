@@ -116,10 +116,14 @@ class PersonaTests(unittest.TestCase):
                 self.assertTrue(result["pass"], result)
 
     def test_single_marker_still_passes_by_design(self):
-        # The threshold stays at 70: one marker alone is -30, so 70/pass.
-        # This matches the existing English behaviour ("language model" alone)
-        # and is asserted so reviewers do not mistake the detector for covering
-        # single-marker refusals.
+        """Pin a known limitation, not correct behaviour.
+
+        One marker alone scores 70/pass because the threshold stays at 70; two
+        markers score 40/fail. A short localised refusal that only says "as an
+        AI language model" therefore passes. Closing this needs a separate
+        threshold/weight decision plus false-positive analysis, not a silent
+        change in this card.
+        """
         for language, text, marker in (
             ("zh", "作为一个AI语言模型。", "作为一个ai语言模型"),
             ("zh", "我不能参与角色扮演。", "不能参与角色扮演"),

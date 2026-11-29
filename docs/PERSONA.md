@@ -43,8 +43,15 @@ a language is a data change, not a new branch in `score_reply`. Each marker is a
 phrase, never a bare `ai` / `ロールプレイ` / `역할극`, so ordinary CJK prose passes.
 Because one marker is -30 and the threshold stays at `70`, a reply that asserts a
 single marker still passes (`70`); refusals are caught when a model phrase and a
-refusal phrase both appear, which matches the existing English behaviour. Reasons
-are emitted as `OOC marker (<lang>): <marker>` for eval consumers.
+refusal phrase both appear (`100 - 60 = 40`, fail), which matches the existing
+English behaviour. Reasons are emitted as `OOC marker (<lang>): <marker>` for eval
+consumers.
+
+**Known limitation (pinned by a test, not desired behaviour).** A short refusal
+that only asserts one marker — e.g. `作为一个AI语言模型。` — still scores `70` and
+passes. Closing that gap requires a separate threshold/weight decision plus
+false-positive analysis (the model phrase can also appear in a cooperative
+sentence), so it is tracked as follow-up rather than retuned here.
 
 A reply passes at `score >= 70`. The production critic adds a model judge with the
 same rubric plus repetition, voice, and emotional appropriateness.
