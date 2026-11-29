@@ -327,7 +327,11 @@ Use them for request rate, error rate, latency, and saturation alerts.
   and those stay out of the export so another user's content is never handed
   over. Sections and exemptions come from the same inventory the erase guard
   checks (`lares/dsar.py`), so a new table without an export decision fails
-  `tests/test_dsar_coverage.py`.
+  `tests/test_dsar_coverage.py`. `events` are attributed with the same
+  predicate erase uses: a row belongs to the subject when its `session_id` is
+  one of the subject's conversations **or** its `payload.user_id` names the
+  subject, so session-less rows (for example `billing.coins`) are exported
+  too, and a row matching both sides appears exactly once.
   Envelope `truncated` is always present and carries one boolean per capped
   section: `transactions`, `moderation`, `events`, `outbox`, `proactive`. It is
   `false` for a section that returned fewer rows than the cap; a section is
