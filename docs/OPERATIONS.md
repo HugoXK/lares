@@ -1,0 +1,396 @@
+# Operations
+
+Lares is a single Python process with a local SQLite database by default. The
+same contract scales to Postgres and Redis behind an API gateway.
+
+## Requirements
+
+- Python 3.11+ (3.12 recommended)
+- No third-party runtime dependencies
+- A writable directory for the SQLite file (or `LARES_DATABASE_URL=memory`)
+- Optional: an OpenAI-compatible model endpoint
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LARES_HOST` | `127.0.0.1` | bind address |
+| `LARES_PORT` | `8787` | bind port |
+| `LARES_DATABASE_URL` | `sqlite:///lares.db` | `memory`, a path, `sqlite:///path`, or `postgresql://...` |
+| `LARES_TOKEN` | unset | static bearer token |
+| `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens |
+| `LARES_LOG_LEVEL` | `INFO` | log level |
+| `LARES_LOG_JSON` | `true` | JSON logs |
+| `LARES_RATE_LIMIT_PER_MINUTE` | `120` | per-key rate; `0` disables |
+| `LARES_RATE_LIMIT_BURST` | `40` | token bucket burst |
+| `LARES_MAX_BODY_BYTES` | `1000000` | request body limit |
+| `LARES_IDEMPOTENCY_TTL` | `86400` | idempotency key lifetime (seconds) |
+| `LARES_ALLOWED_ORIGINS` | empty | comma-separated CORS origins; `*` allows all |
+| `LARES_OIDC_ISSUER` | unset | OIDC issuer; with `_AUDIENCE`, enables JWT auth |
+| `LARES_OIDC_AUDIENCE` | unset | expected `aud` |
+| `LARES_OIDC_JWKS_URL` | unset | JWKS endpoint (or use discovery) |
+| `LARES_OIDC_DISCOVERY_URL` | unset | OIDC discovery document |
+| `LARES_OIDC_TENANT_CLAIM` | `tenant_id` | claim used for tenancy |
+| `LARES_OIDC_ROLES_CLAIM` | `roles` | claim used for RBAC |
+| `LARES_OIDC_DEFAULT_TENANT` | `default` | fallback tenant |
+| `LARES_OIDC_DEFAULT_ROLES` | `member` | fallback roles |
+| `LARES_OIDC_ALGORITHMS` | `RS256` | accepted JWT algorithms |
+| `LARES_OIDC_TIMEOUT` | `5` | discovery/JWKS timeout, seconds |
+| `LARES_STRIPE_WEBHOOK_SECRET` | unset | verify Stripe webhook signatures |
+| `LARES_WEBHOOK_TOLERANCE` | `300` | webhook timestamp tolerance, seconds |
+| `LARES_MODEL_BASE_URL` | unset | OpenAI-compatible base URL |
+| `LARES_MODEL_API_KEY` | unset | model API key |
+| `LARES_MODEL_NAME` | `deepseek-chat` | model id |
+| `LARES_MODEL_TIMEOUT` | `30` | model timeout in seconds |
+| `LARES_MODEL_RETRIES` | `2` | retries on upstream failure (0 disables) |
+| `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
+| `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
+| `LARES_MODEL_FALLBACK_API_KEY` | unset | secondary provider API key |
+| `LARES_MODEL_FALLBACK_NAME` | unset | secondary model id (defaults to primary) |
+| `LARES_USAGE_LEDGER` | `false` | record one usage/cost row per provider attempt |
+| `LARES_ASYNC_EXTRACTION` | `false` | extraction runs on a background worker |
+| `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
+| `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
+| `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
+| `LARES_EMBEDDING_DIM` | `256` | dimension for the deterministic fallback embedder |
+| `LARES_EMBEDDING_TIMEOUT` | `5` | embeddings request timeout, seconds |
+| `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
+| `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
+| `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
+
+When neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is set, authentication is
+disabled. `lares serve` then refuses to bind any non-loopback host: the DSAR
+endpoints (`/v1/dsar/{user_id}/export|erase`) accept an arbitrary `user_id` with
+no credentials, so a wildcard bind would be an unauthenticated export and erase
+of every user's data over the network. See [Binding](#binding).
+
+## Local run
+
+```bash
+python3 -m pip install -e ".[dev]"
+LARES_DATABASE_URL=memory python3 -m lares serve --port 8787
+curl -s http://127.0.0.1:8787/health
+```
+
+Durable SQLite (default):
+
+```bash
+python3 -m lares serve --port 8787
+# creates ./lares.db
+```
+
+## Docker
+
+```bash
+docker build -t lares:local .
+docker run --rm -p 8787:8787 \
+  -e LARES_HOST=0.0.0.0 \
+  -e LARES_DATABASE_URL=sqlite:////data/lares.db \
+  -e LARES_TOKEN=change-me \
+  -v lares-data:/data \
+  lares:local
+```
+
+Or:
+
+```bash
+docker compose up --build
+```
+
+The image runs as a non-root user, stores data in `/data`, and has a healthcheck
+against `/health`.
+
+## Postgres
+
+```bash
+python3 -m pip install -e ".[postgres]"
+export LARES_DATABASE_URL=postgresql://lares:lares@127.0.0.1:5432/lares
+lares db migrate
+lares serve
+```
+
+Or start the bundled profile:
+
+```bash
+docker compose --profile postgres up
+```
+
+Set `LARES_DATABASE_URL=postgresql://lares:lares@postgres:5432/lares` on the
+Lares service when using the compose network. The repository contract tests run
+in CI against `postgres:16`.
+
+## Binding
+
+The bind host is decided on the **resolved** addresses, never on the string.
+Loopback requires every address to be inside `127.0.0.0/8`; `::ffff:127.0.0.1`
+is normalised to `127.0.0.1` and allowed (`localhost` is judged by its resolved
+set). A host whose resolved set has no IPv4 address — `::1`, `::`, or a name
+that resolves only to IPv6 — is refused as an unsupported address family.
+`0.0.0.0` and any name that resolves off-box are not loopback, and a resolution
+failure fails closed. `""` and `None` are refused **before** resolution: they
+reach `bind()` as the wildcard, and `getaddrinfo("")` fails on its own. `--host ""` alone never gets there (`host or config.host` keeps the
+loopback default); the wildcard paths are `LaresServer(host="")` and
+`LARES_HOST=""` with `--host ""`.
+
+Loopback without auth starts silently. A non-loopback host with no
+authentication exits nonzero with the exposure on stderr (`--token`,
+`LARES_TOKEN` or `LARES_AUTH_SECRET` configure auth);
+`--allow-unauthenticated-public` opts in and prints one warning line naming the
+flag, the host and the open endpoints. The guard runs where the bind is decided,
+so library callers and the CLI hit the same check. IPv6 binds are out of scope:
+`address_family` stays `AF_INET`, so an IPv6-only host (`::1`, `::`) is refused
+explicitly with rc 2 and a message naming the host and the family, and IPv4-mapped
+addresses are normalised to their IPv4 form before the bind.
+
+## Authentication
+
+- Static token: set `LARES_TOKEN`, send `Authorization: Bearer <token>`. It is
+  an admin principal.
+- Sessions: set `LARES_AUTH_SECRET`, call `POST /v1/auth/session` after your real
+  identity check, then send the returned token.
+- Session claims include `tenant_id` and `roles`. Issuance is principal-bound:
+  anonymous callers are limited to the `default` tenant and the `anonymous`
+  subject; members must match `current_tenant()` and their own `user_id`;
+  admin/static principals may cross tenants explicitly and every such issuance
+  emits `auth.session.issued` (operator-only via `GET /v1/events`).
+- Characters and conversations are tenant-scoped; cross-tenant reads return
+  `404`.
+
+> **Upgrade note (#19) — release blocker.** Deployments upgrading across the
+> principal-bound session fix MUST rotate `LARES_AUTH_SECRET` (and any
+> previously exposed `LARES_TOKEN`) in the same release window. Pre-fix
+> stateless tokens stay valid until rotation; the code cannot revoke them.
+> Owner: deployment operator (Owner). No team-side rotation.
+
+Rotate secrets by restarting with the new value; old session tokens expire.
+
+## Rate limits and idempotency
+
+- The in-process token bucket is per bearer token or client IP.
+- Payment writes should always send `Idempotency-Key`.
+- For multiple instances, move both to Redis before scaling horizontally.
+
+## Load smoke
+
+```bash
+make load
+# or against a running server:
+python3 scripts/load_test.py --port 8787 --requests 1000 --concurrency 25
+```
+
+The default rate limit will produce `429`; set
+`LARES_RATE_LIMIT_PER_MINUTE=0` for a capacity-oriented run. This is a smoke, not
+a benchmark; use k6, Locust, or vegeta for capacity planning.
+
+## Database checks and migrations
+
+```bash
+lares db check
+lares db migrate
+```
+
+`db check` prints the schema version and table counts. `db migrate` is
+idempotent and also runs at startup. Back up before a migration in production.
+
+## Scheduler
+
+The proactive scheduler is a separate worker:
+
+```bash
+lares schedule --once
+lares schedule --interval 300 --min-idle 86400
+```
+
+It scans conversations, finds ones idle longer than `--min-idle`, evaluates a
+`check_in` candidate through the normal policy, and records the decision in
+`proactive_events`. Delivery is a separate adapter.
+
+## Worker
+
+The durable worker processes the `jobs` table:
+
+```bash
+lares worker --once
+lares worker --interval 5 --lease 300 --retry-delay 60
+```
+
+Handlers: `proactive.tick` and `extraction.apply`. Jobs have `pending`,
+`running`, `done`, and `failed` states, an attempt counter, a lease, and a
+retry delay. Run one worker per queue; with multiple workers use Postgres and
+short leases. Compose profile:
+
+```bash
+docker compose --profile postgres --profile worker up
+```
+
+## Metrics and logs
+
+- `GET /health` is liveness; `GET /ready` checks the repository.
+- `GET /metrics` returns Prometheus text.
+- Logs are JSON lines with `request_id`, `level`, `logger`, and `message`.
+- Access logs include method, path, status, duration, and remote address; they
+  do not include message bodies or tokens.
+- Correlate with the `X-Request-Id` response header.
+- Model health series:
+  - `lares_model_failures_total` — failed upstream attempts;
+  - `lares_model_retries_total` — retries scheduled by the retrying gateway;
+  - `lares_model_fallback_total` — requests handed to the secondary provider;
+  - `lares_stream_ttft_seconds` — time to first streamed token, labelled by
+    engine;
+  - `lares_stream_errors_total` — streams that failed before completion;
+  - `lares_embedding_failures_total` — embedding provider errors; three
+    consecutive failures open a 60s circuit and retrieval falls back to
+    keywords.
+- Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
+  - `lares_tokens_total` — prompt/completion tokens, labelled `kind` and
+    `model`; `model` is bounded to the price book's keys and any unpriced
+    provider name collapses to `*`, so an upstream cannot mint label values;
+  - `lares_cost_micros_total` — integer micro-cost, labelled `model` on the same
+    bounded values. Tenant identity is **not** a metric label: `/metrics` is
+    unauthenticated, so per-tenant spend is read from the ledger rows (`tenant_id`
+    there), never scraped from this series;
+  - `lares_usage_estimated_total` — rows priced from a local estimate because
+    the provider omitted usage;
+  - `lares_usage_ledger_failures_total` — best-effort writes that did not land;
+    alert on any sustained increase, since the turn itself still succeeds.
+- Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
+  `lares_model_fallback_total`, TTFT p95, disk usage, and a rising
+  `lares_usage_ledger_failures_total`.
+
+## Model provider
+
+The deterministic gateway is used unless `LARES_MODEL_BASE_URL` and
+`LARES_MODEL_API_KEY` are set. The gateway speaks the OpenAI chat-completions
+shape, so DeepSeek, vLLM, Ollama, MiniMax-compatible endpoints, and others work.
+
+Semantic retrieval is independent: without `LARES_EMBEDDING_*` the deterministic
+hash embedder keeps vectors offline; with them the service calls
+`POST {base}/embeddings`. Provider failures never break chat or retrieval —
+scores fall back to keyword relevance. The maintenance pass backfills vectors
+for relics written before the provider was configured.
+
+The chat path is synchronous in the reference. Production should stream tokens
+from the provider and keep memory extraction asynchronous.
+
+### Usage ledger
+
+Set `LARES_USAGE_LEDGER=1` to record one `usage_records` row per provider
+attempt. A retry is a second row; a fallback is priced against the secondary
+model that answered. Rows carry integer `cost_micros`, `price_version`,
+`estimated`, tenant/user/conversation/turn join keys, and `status`. Unknown
+models are still recorded at zero cost so an unpriced model is visible rather
+than silently dropped. When a provider reports both cached-token shapes,
+`prompt_tokens_details.cached_tokens` wins over `prompt_cache_hit_tokens`; the
+two are never summed, so a cache hit is priced once.
+
+A streaming generator belongs to the context that created it. Resuming a
+`stream_reply()` generator from another thread -- the next `next()`, or a
+`close()` once it has started -- raises `ValueError: ... was created in a
+different Context`. That is a `contextvars` limitation of the suspend/resume
+machinery, not usage accounting: the attempt is still recorded, as an
+`estimated` row with `status = error`, so its spend shows up as an estimate
+rather than being silently dropped or billed to another call.
+
+Ledger writes are best-effort: a database error increments
+`lares_usage_ledger_failures_total` and never fails the user's turn. Inspect the
+ledger directly until the `lares usage report` slice lands:
+
+```bash
+sqlite3 lares.db \
+  "SELECT model, COUNT(*) AS attempts, SUM(cost_micros) AS cost_micros,
+          SUM(estimated) AS estimated_rows
+   FROM usage_records GROUP BY model ORDER BY cost_micros DESC;"
+```
+
+DSAR erase deletes the subject's ledger rows and export includes them, so the
+ledger is part of the data subject contract, not an operator-only side table.
+
+## Data and backups
+
+SQLite with WAL is the local store. Back up by stopping writes or using the
+SQLite backup API, then copy the database plus `-wal` and `-shm` files.
+
+```bash
+sqlite3 lares.db ".backup 'lares-backup.db'"
+```
+
+For Postgres, use your managed backup/PITR. Test restore regularly.
+
+## Data subject requests (DSAR)
+
+`GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase` are
+owner/admin-gated. Erase is a hard delete inside a single transaction; the
+`dsar.erased` marker (subject id plus counts) is the only record the erase itself
+writes. Operator-only `auth.session.issued` rows also survive erasure — they
+carry `subject_user_id`, which the structural matcher deliberately does not
+treat as `user_id` — and neither record carries message text.
+
+Export returns memories, conversations with their messages, relationships,
+transactions, and moderation logs, while erase also clears embeddings, events,
+proactive records, blocks, subscriptions, idempotency keys, and outbox rows;
+#120 (slice G4) converges export and erase onto one inventory.
+
+On Postgres (#118) the `erased` payload has an `outbox` key (an
+integer) alongside the keys it already returned. Erase deletes the subject's
+`outbox` rows and the matching `outbox_consumers` offsets in the same
+transaction. Matching is structural: a `user_id` equal to the subject, or an
+`id` / `*_id` / `ids` / `*_ids` value equal to one of the subject's conversation
+or message ids — those keys are compared to the conversation and message ids,
+never to the user id, which is why an event carrying only `subject_user_id`
+survives. An event that belongs to another user is kept even when its free
+text mentions the subject — a row like `{"user_id":"u2","note":"u1 said hello"}`
+survives, and `tests/test_postgres.py` asserts exactly that. SQLite and
+in-memory erase already behaved this way (#97).
+
+`outbox` / `outbox_consumers` come from idempotent `CREATE TABLE IF NOT EXISTS`
+DDL replayed on connect, so an existing Postgres database gains them without a
+migration step. `schema_version()` stays 7 on both adapters: this is not a
+versioned migration and there is no downgrade path (#105 tracks closing that
+gap).
+
+The outbox is an API surface in this release: nothing in the running service
+appends events to it yet, and webhook delivery moves onto it in P01b-2b, which
+is not released. Rows appear only from code that calls `append_outbox_event`.
+If you do produce events, a `Dispatcher` with registered handlers must be
+running to deliver them — nothing consumes the table otherwise, so undelivered
+rows accumulate (and DSAR erase still removes the subject's rows and offsets).
+`lares events list|dlq|replay` inspect and requeue. `lares events dispatch`
+delivers one batch with the handler map the server registers
+(`App.outbox_handlers()`); pass `--handlers module:attribute` to supply a
+different map. When no handlers are registered it refuses before claiming
+anything — exit 1, `no handlers registered; refusing to claim outbox events`,
+no row touched and no dead-letter movement — so it can never burn the queue
+into failures. The default registry is empty in this release for the reason
+above; P01b-2b registers webhook delivery there.
+
+## Runbook
+
+| Symptom | Check | Action |
+| --- | --- | --- |
+| readiness fails | `GET /ready` | inspect repository path, disk, migrations |
+| 500s | logs by `request_id` | inspect traceback; roll back the last deploy |
+| 502s | provider status, key, quota | rotate key or fall back to deterministic |
+| 429s | `lares_requests_total{status="429"}` | raise limits or fix a hot client |
+| slow p95 | model latency, SQLite lock | stream, index, move to Postgres |
+| disk full | `/data` usage | rotate logs, prune events, expand volume |
+| auth failures | token expiry, secret drift | re-issue session, restart with one secret |
+
+## Scaling
+
+1. Run the Postgres adapter (`LARES_DATABASE_URL=postgresql://...`).
+2. Move rate limits and idempotency to Redis.
+3. Run multiple API replicas behind a load balancer.
+4. Move memory extraction and proactive jobs to a queue worker.
+5. Add a model router with per-character budgets and fallback.
+
+## Security checklist
+
+- [ ] Authentication enabled outside loopback.
+- [ ] TLS terminated at the gateway.
+- [ ] Secrets from the environment or a secret manager.
+- [ ] Database backups encrypted.
+- [ ] Rate limits and body limits configured.
+- [ ] Logs do not contain message bodies or tokens.
+- [ ] Moderation and DSAR flows verified.
+- [ ] Dependency and container images scanned.

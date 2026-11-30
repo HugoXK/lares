@@ -1,0 +1,189 @@
+"""The DSAR inventory: one table-driven source of truth for erase and export.
+
+The runtime table list is **not** here. The tests enumerate tables from the
+adapters (SQLite ``sqlite_master``; Postgres ``information_schema`` when a DSN
+is set) and compare that enumeration against this inventory, so adding a table
+turns the guard red instead of silently escaping both sides.
+
+This module only records the judgement about each table: which ``erased``
+counter proves the erase covers it, which export section carries it, and why a
+side is missing. Data changes here are the reviewable unit.
+"""
+
+from typing import Dict, Iterable, List, Optional
+
+# table -> key in ``hard_delete_user_data``'s ``erased`` result.
+ERASE_COVERED: Dict[str, str] = {
+    "memories": "memories",
+    "memory_embeddings": "embeddings",
+    "conversations": "conversations",
+    "messages": "messages",
+    "relationships": "relationships",
+    "transactions": "transactions",
+    "moderation_logs": "moderation",
+    "blocks": "blocks",
+    "subscriptions": "subscriptions",
+    "proactive_events": "proactive",
+    "events": "events",
+    "idempotency_keys": "idempotency",
+    "outbox": "outbox",
+    "outbox_consumers": "outbox",
+    "usage_records": "usage",
+    "jobs": "jobs",
+}
+
+# table -> one-line reason it is not erased by the subject's erase.
+ERASE_EXEMPTIONS: Dict[str, str] = {
+    "schema_migrations": "global migration ledger; no user linkage",
+    "characters": (
+        "tenant-owned persona definition; no user_id column (subject content "
+        "lives in conversations/memories)"
+    ),
+    "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
+    "webhook_events": (
+        "webhook envelope payload can embed user text; swept by the G2 slice in #120"
+    ),
+}
+
+# table -> export section that carries the subject's rows. ``conversations``
+# carries each conversation's messages, so ``messages`` has no section of its
+# own; the reason is recorded below.
+EXPORT_SECTIONS: Dict[str, str] = {
+    "memories": "memories",
+    "conversations": "conversations",
+    "relationships": "relationships",
+    "transactions": "transactions",
+    "moderation_logs": "moderation",
+    "events": "events",
+    "outbox": "outbox",
+    "subscriptions": "subscriptions",
+    "proactive_events": "proactive",
+    "usage_records": "usage",
+}
+
+# Every capped export section asks its adapter for at most this many rows;
+# ``App.dsar_export`` reports the section in ``truncated`` once the adapter
+# returned the full cap, because more rows may exist behind the window (#149).
+EXPORT_SECTION_CAP = 1000
+
+# table -> one-line reason it is not in the export envelope.
+EXPORT_EXEMPTIONS: Dict[str, str] = {
+    "messages": "nested under conversations: each conversation carries its own messages",
+    "memory_embeddings": (
+        "derived from memories; the vectors are recomputed from the exported "
+        "text rather than sent as a separate record"
+    ),
+    "outbox_consumers": (
+        "offset rows ride on the envelope ids they consume; the outbox section "
+        "already carries the subject's events"
+    ),
+    "idempotency_keys": (
+        "server-side idempotency cache; no repository list API (erase still "
+        "clears it)"
+    ),
+    "blocks": (
+        "erase clears blocks but the repository has no list API to enumerate "
+        "them; export omits them until one exists (#120 follow-up)"
+    ),
+    "schema_migrations": "global migration ledger; holds no subject content",
+    "characters": (
+        "tenant-owned persona definition; no user linkage, so there is nothing "
+        "to return for one subject"
+    ),
+    "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
+    "jobs": (
+        "internal durable work record: erase clears it (#174), but export does "
+        "not carry a subject's queued work"
+    ),
+    "webhook_events": (
+        "webhook envelope payload can embed user text; swept by the G2 slice in #120"
+    ),
+}
+
+# Row-level export exemptions: a deliberate omission of *some rows* of a table
+# that is otherwise exported. Keys are ``<table>.<subset>`` so they can never
+# collide with a table name, and they stay out of ``EXPORT_EXEMPTIONS`` so the
+# table-inventory guard keeps checking exactly one entry per real table.
+EXPORT_ROW_EXEMPTIONS: Dict[str, str] = {
+    "outbox.published": (
+        "delivered outbox rows are not returned: list_outbox_events only lists "
+        "unpublished rows (published_at IS NULL), and erase still sweeps both (#149)"
+    ),
+}
+
+# Erase counters that have no export section, each with the reason the data is
+# still reachable (or deliberately not returned). This is the named 5-vs-13
+# asymmetry: erase proves 13 counters, export emits 9 sections.
+ERASE_WITHOUT_EXPORT: Dict[str, str] = {
+    "embeddings": "carried by memory_embeddings: derived from the exported memories themselves",
+    "messages": "carried by conversations: every conversation embeds its messages",
+    "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
+    "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",
+    "jobs": "jobs: erase clears them; a queued job is internal work, not part of the subject record",
+}
+
+# Tables that are never the subject's own record on either side.
+GLOBAL_TABLES = ("schema_migrations", "characters")
+
+
+def event_owner_predicate(placeholder: str, payload_user_expr: str) -> str:
+    """SQL predicate that attributes an event row to the subject.
+
+    A row belongs to the subject when it sits in one of the subject's
+    conversations **or** its payload names the subject as its ``user_id``.
+    Erase has always used that union (``hard_delete_user_data`` on both
+    adapters); export must ask for the same rows, or a session-less
+    ``billing.*`` event is deleted for the subject yet missing from the copy
+    handed to them (#151). Asking in a single SELECT also means a row that
+    matches both sides comes back once, not twice.
+
+    ``placeholder`` is the adapter's parameter marker (``?`` on SQLite,
+    ``%s`` on Postgres); ``payload_user_expr`` reads the payload's
+    ``user_id``. The caller binds the subject id once per placeholder, in
+    order.
+    """
+
+    return (
+        "(session_id IN (SELECT id FROM conversations WHERE user_id = {p}) "
+        "OR {payload} = {p})".format(p=placeholder, payload=payload_user_expr)
+    )
+
+
+def _tables(mapping: Dict[str, object]) -> set:
+    return set(mapping)
+
+
+def missing_erase(tables: Iterable[str]) -> List[str]:
+    """Tables with neither an erase counter nor a reasoned exemption."""
+
+    known = _tables(ERASE_COVERED) | _tables(ERASE_EXEMPTIONS)
+    return sorted(set(tables) - known)
+
+
+def missing_export(tables: Iterable[str]) -> List[str]:
+    """Tables with neither an export section nor a reasoned exemption."""
+
+    known = _tables(EXPORT_SECTIONS) | _tables(EXPORT_EXEMPTIONS)
+    return sorted(set(tables) - known)
+
+
+def unnamed_erase_keys() -> List[str]:
+    """Erase counters that have no export section and no recorded reason."""
+
+    exported = set(EXPORT_SECTIONS.values())
+    return sorted(set(ERASE_COVERED.values()) - exported - _tables(ERASE_WITHOUT_EXPORT))
+
+
+def export_exemptions() -> Dict[str, str]:
+    """The reason map the export envelope publishes.
+
+    Table-level exemptions come first, then the row-level ones: the envelope
+    names every omission, whether it withholds a whole table or a subset of a
+    table's rows (#149).
+    """
+
+    return {**EXPORT_EXEMPTIONS, **EXPORT_ROW_EXEMPTIONS}
+
+
+def export_section(table: str) -> Optional[str]:
+    return EXPORT_SECTIONS.get(table)

@@ -1,0 +1,96 @@
+import os
+import unittest
+from unittest.mock import patch
+
+from lares.config import Config
+
+
+class ConfigTests(unittest.TestCase):
+    def test_defaults(self):
+        config = Config()
+        self.assertEqual(config.host, "127.0.0.1")
+        self.assertEqual(config.port, 8787)
+        self.assertEqual(config.sqlite_path, "lares.db")
+
+    def test_is_postgres(self):
+        self.assertTrue(Config(database_url="postgresql://x").is_postgres)
+        self.assertTrue(Config(database_url="postgres://x").is_postgres)
+        self.assertFalse(Config(database_url="sqlite:///x").is_postgres)
+        self.assertFalse(Config(database_url="memory").is_postgres)
+
+    def test_sqlite_path_variants(self):
+        self.assertEqual(Config(database_url="memory").sqlite_path, ":memory:")
+        self.assertEqual(
+            Config(database_url="sqlite:///tmp/lares.db").sqlite_path, "tmp/lares.db"
+        )
+        self.assertEqual(Config(database_url="/tmp/x.db").sqlite_path, "/tmp/x.db")
+
+    def test_from_env(self):
+        env = {
+            "LARES_HOST": "0.0.0.0",
+            "LARES_PORT": "9000",
+            "LARES_DATABASE_URL": "sqlite:///data/lares.db",
+            "LARES_TOKEN": "secret",
+            "LARES_LOG_JSON": "false",
+            "LARES_RATE_LIMIT_PER_MINUTE": "30",
+            "LARES_RATE_LIMIT_BURST": "5",
+            "LARES_ALLOWED_ORIGINS": "https://a.example,https://b.example",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            config = Config.from_env()
+        self.assertEqual(config.host, "0.0.0.0")
+        self.assertEqual(config.port, 9000)
+        self.assertEqual(config.token, "secret")
+        self.assertFalse(config.log_json)
+        self.assertEqual(config.rate_limit_per_minute, 30)
+        self.assertEqual(config.rate_limit_burst, 5)
+        self.assertEqual(
+            config.allowed_origins, ("https://a.example", "https://b.example")
+        )
+
+    def test_invalid_numbers_fall_back(self):
+        with patch.dict(os.environ, {"LARES_PORT": "not-a-number"}, clear=False):
+            config = Config.from_env()
+        self.assertEqual(config.port, 8787)
+
+    def test_embedding_and_retention_config(self):
+        env = {
+            "LARES_EMBEDDING_BASE_URL": "https://api.test/v1",
+            "LARES_EMBEDDING_API_KEY": "key",
+            "LARES_EMBEDDING_MODEL": "embed-1",
+            "LARES_EMBEDDING_DIM": "64",
+            "LARES_EMBEDDING_TIMEOUT": "2.5",
+            "LARES_RETENTION_DAYS": "30",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            config = Config.from_env()
+        self.assertEqual(config.embedding_base_url, "https://api.test/v1")
+        self.assertEqual(config.embedding_api_key, "key")
+        self.assertEqual(config.embedding_model, "embed-1")
+        self.assertEqual(config.embedding_dim, 64)
+        self.assertEqual(config.embedding_timeout, 2.5)
+        self.assertEqual(config.retention_days, 30.0)
+
+    def test_stripe_config(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LARES_STRIPE_WEBHOOK_SECRET": "whsec",
+                "LARES_WEBHOOK_TOLERANCE": "60",
+            },
+            clear=False,
+        ):
+            config = Config.from_env()
+        self.assertEqual(config.stripe_webhook_secret, "whsec")
+        self.assertEqual(config.webhook_tolerance, 60)
+
+    def test_idempotency_ttl(self):
+        self.assertEqual(Config().idempotency_ttl, 24 * 3600)
+        with patch.dict(
+            os.environ, {"LARES_IDEMPOTENCY_TTL": "3600"}, clear=False
+        ):
+            self.assertEqual(Config.from_env().idempotency_ttl, 3600)
+
+
+if __name__ == "__main__":
+    unittest.main()

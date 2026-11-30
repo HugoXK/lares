@@ -1,0 +1,495 @@
+import unittest
+import warnings
+
+from lares.app import App
+from lares.repository import InMemoryRepository, SqliteRepository
+
+# Every table ``hard_delete_user_data`` touches, for atomicity assertions.
+ERASED_TABLES = (
+    "memory_embeddings",
+    "events",
+    "messages",
+    "conversations",
+    "memories",
+    "relationships",
+    "transactions",
+    "moderation_logs",
+    "subscriptions",
+    "proactive_events",
+)
+
+
+def table_counts(repo):
+    return {
+        table: repo._connection.execute(
+            f"SELECT COUNT(*) AS n FROM {table}"
+        ).fetchone()[0]
+        for table in ERASED_TABLES
+    }
+
+
+def make_app(repository=None, **kwargs):
+    app = App(repository=repository, **kwargs)
+    character = app.create_character(
+        {
+            "name": "Aurelia",
+            "description": "A quiet archivist.",
+            "system_prompt": "You are Aurelia.",
+            "greeting": "You're back.",
+            "canon": ["Aurelia keeps the ledger."],
+        }
+    )
+    return app, character
+
+
+def seed_activity(app, character, user_id):
+    conversation = app.create_conversation(
+        {"character_id": character["id"], "user_id": user_id}
+    )
+    app.post_message(conversation["id"], {"text": "I prefer tea over coffee."})
+    app.buy_coins({"user_id": user_id, "amount": 4.99})
+    app.report(
+        {
+            "content_type": "message",
+            "content_id": "m1",
+            "reporter_id": user_id,
+            "reason": "spam",
+        }
+    )
+    return conversation
+
+
+class DsarTests(unittest.TestCase):
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.conversation = seed_activity(self.app, self.character, "u1")
+
+    def _dispatch(self, method, path, body=None, headers=None):
+        status, payload = self.app.dispatch(method, path, body or {}, headers or {})
+        return status, payload
+
+    def test_export_contains_all_user_data(self):
+        status, payload = self._dispatch("GET", "/v1/dsar/u1/export")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["user_id"], "u1")
+        self.assertEqual(len(payload["memories"]), 1)
+        self.assertEqual(len(payload["conversations"]), 1)
+        self.assertEqual(len(payload["conversations"][0]["messages"]), 2)
+        self.assertEqual(len(payload["transactions"]), 1)
+        self.assertEqual(len(payload["moderation"]), 1)
+        self.assertEqual(len(payload["relationships"]), 1)
+
+    def test_export_excludes_other_users(self):
+        other_conversation = seed_activity(self.app, self.character, "u2")
+        status, payload = self._dispatch("GET", "/v1/dsar/u1/export")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [conversation["user_id"] for conversation in payload["conversations"]],
+            ["u1"],
+        )
+        self.assertTrue(
+            all(memory["meta"]["user_id"] == "u1" for memory in payload["memories"])
+        )
+        self.assertEqual(other_conversation["user_id"], "u2")
+
+    def test_erase_does_not_mix_numbered_and_unnamed_placeholders(self):
+        """Python 3.14 rejects mixing numbered with unnamed placeholders.
+
+        The erase path used to bind a 1-tuple to a statement holding both an
+        unnamed ``?`` and a numbered ``?``-plus-index placeholder; sqlite3
+        only tolerated that with a deprecation warning, and 3.14 raises
+        ``ProgrammingError`` instead. The event DELETE also has to keep
+        matching by session *and* by payload owner.
+        """
+        app, character = make_app(repository=SqliteRepository(":memory:"))
+        repo = app.repo
+        self.addCleanup(repo.close)
+        u1_conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": "u1"}
+        )
+        u2_conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": "u2"}
+        )
+        # u1 event reached through its session ...
+        repo.append_event(
+            {
+                "type": "message.user",
+                "session_id": u1_conversation["id"],
+                "payload": {"text": "I prefer tea over coffee."},
+                "created_at": app.now(),
+            }
+        )
+        # ... and a u1 event with no session, only a payload owner.
+        repo.append_event(
+            {
+                "type": "memory.written",
+                "session_id": None,
+                "payload": {"user_id": "u1"},
+                "created_at": app.now(),
+            }
+        )
+        # u2's event must survive.
+        repo.append_event(
+            {
+                "type": "message.user",
+                "session_id": u2_conversation["id"],
+                "payload": {"text": "Coffee for me."},
+                "created_at": app.now(),
+            }
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            status, payload = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["erased"]["events"], 2)
+
+        remaining = repo.list_events(limit=100)
+        self.assertEqual(
+            sorted(event["type"] for event in remaining),
+            ["dsar.erased", "message.user"],
+        )
+        erased_marker = next(
+            event for event in remaining if event["type"] == "dsar.erased"
+        )
+        self.assertEqual(erased_marker["payload"]["user_id"], "u1")
+        u2_events = [
+            event
+            for event in remaining
+            if event["session_id"] == u2_conversation["id"]
+        ]
+        self.assertEqual(len(u2_events), 1)
+        self.assertEqual(u2_events[0]["payload"]["text"], "Coffee for me.")
+
+    def test_erase_removes_subject_outbox_events(self):
+        for repository in (
+            InMemoryRepository(),
+            SqliteRepository(":memory:"),
+        ):
+            with self.subTest(repository=type(repository).__name__):
+                self.addCleanup(repository.close)
+                try:
+                    app, _ = make_app(repository=repository)
+                    kept = repository.append_outbox_event(
+                        {
+                            "type": "message.user",
+                            "tenant_id": "default",
+                            "occurred_at": 1.0,
+                            "payload": {
+                                "user_id": "u2",
+                                "text": "u1 is mentioned in passing",
+                            },
+                        }
+                    )
+                    removed = repository.append_outbox_event(
+                        {
+                            "type": "message.user",
+                            "tenant_id": "default",
+                            "occurred_at": 1.0,
+                            "payload": {
+                                "user_id": "u1",
+                                "conversation_id": "conv_u1",
+                                "text": "My card is 4111 1111 1111 1111.",
+                            },
+                        }
+                    )
+                    repository.record_outbox_offset("probe", removed["id"])
+
+                    status, payload = app.dispatch(
+                        "POST", "/v1/dsar/u1/erase", {}
+                    )
+
+                    self.assertEqual(status, 200)
+                    self.assertEqual(payload["erased"]["outbox"], 1)
+                    remaining = repository.claim_outbox_events(
+                        "probe", now=10.0
+                    )
+                    self.assertEqual(
+                        [row["id"] for row in remaining], [kept["id"]]
+                    )
+                    self.assertNotIn(
+                        removed["id"], [row["id"] for row in remaining]
+                    )
+                    self.assertNotIn(
+                        "4111 1111 1111 1111",
+                        str(remaining[0]["payload"]),
+                    )
+                    self.assertFalse(
+                        repository.outbox_offset_recorded(
+                            "probe", removed["id"]
+                        )
+                    )
+                finally:
+                    repository.close()
+
+    def test_erase_removes_everything(self):
+        seed_activity(self.app, self.character, "u2")
+
+        status, payload = self._dispatch("POST", "/v1/dsar/u1/erase")
+        self.assertEqual(status, 200)
+        self.assertGreater(payload["erased"]["memories"], 0)
+        self.assertGreater(payload["erased"]["messages"], 0)
+        self.assertEqual(payload["erased"]["conversations"], 1)
+        self.assertGreaterEqual(payload["erased"]["relationships"], 1)
+        self.assertGreaterEqual(payload["erased"]["transactions"], 1)
+
+        remaining_conversations = [
+            conversation
+            for conversation in self.app.repo.list_conversations()
+        ]
+        self.assertEqual(
+            [conversation["user_id"] for conversation in remaining_conversations],
+            ["u2"],
+        )
+
+        memories = self.app.repo.list_memories(include_all=True)
+        self.assertTrue(
+            all(memory.meta.get("user_id") != "u1" for memory in memories)
+        )
+
+        transactions = self.app.repo.list_transactions("u1", limit=100)
+        self.assertEqual(transactions, [])
+
+        events = self.app.repo.list_events(limit=1000)
+        marker = next(
+            event for event in events if event["type"] == "dsar.erased"
+        )
+        # The marker is written by the erase itself, counts included.
+        self.assertEqual(marker["payload"]["user_id"], "u1")
+        self.assertEqual(marker["payload"]["erased"], payload["erased"])
+
+    def test_erase_is_atomic_when_a_delete_fails(self):
+        """A mid-way failure must roll the whole erase back, marker included."""
+
+        class FaultyConnection:
+            """Proxy that fails on the messages DELETE, delegates the rest."""
+
+            def __init__(self, real, fail_on):
+                self._real = real
+                self._fail_on = fail_on
+
+            def execute(self, sql, *args, **kwargs):
+                if isinstance(sql, str) and sql.startswith(self._fail_on):
+                    raise RuntimeError("injected failure at messages delete")
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        app, character = make_app(repository=SqliteRepository(":memory:"))
+        repo = app.repo
+        self.addCleanup(repo.close)
+        seed_activity(app, character, "u1")
+        before = table_counts(repo)
+
+        real_connection = repo._connection
+        repo._connection = FaultyConnection(real_connection, "DELETE FROM messages")
+        try:
+            status, payload = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        finally:
+            repo._connection = real_connection
+
+        self.assertEqual(status, 500)
+        self.assertEqual(payload["error"]["code"], "internal_error")
+        self.assertEqual(table_counts(repo), before)
+        self.assertFalse(
+            any(
+                event["type"] == "dsar.erased"
+                for event in repo.list_events(limit=1000)
+            )
+        )
+
+    def test_erase_removes_embeddings(self):
+        memories = self.app.repo.list_memories(include_all=True)
+        self.assertTrue(
+            self.app.repo.get_embeddings([memory.id for memory in memories])
+        )
+
+        status, payload = self._dispatch("POST", "/v1/dsar/u1/erase")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(payload["erased"]["embeddings"], 1)
+        self.assertEqual(
+            self.app.repo.get_embeddings([memory.id for memory in memories]), {}
+        )
+
+    def test_erase_is_idempotent(self):
+        status, first = self._dispatch("POST", "/v1/dsar/u1/erase")
+        self.assertEqual(status, 200)
+        status, second = self._dispatch("POST", "/v1/dsar/u1/erase")
+        self.assertEqual(status, 200)
+        self.assertEqual(sum(second["erased"].values()), 0)
+
+    def test_erase_requires_owner_or_admin_when_auth_enabled(self):
+        app, character = make_app(token="dev", auth_secret="secret")
+        seed_activity(app, character, "u1")
+        seed_activity(app, character, "u2")
+
+        status, session = app.dispatch(
+            "POST",
+            "/v1/auth/session",
+            {"user_id": "u1"},
+            {"Authorization": "Bearer dev"},
+        )
+        self.assertEqual(status, 201)
+        owner = {"Authorization": f"Bearer {session['token']}"}
+
+        status, _ = app.dispatch("GET", "/v1/dsar/u2/export", {}, owner)
+        self.assertEqual(status, 403)
+
+        status, payload = app.dispatch("GET", "/v1/dsar/u1/export", {}, owner)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["user_id"], "u1")
+
+    def test_static_token_is_operator_equivalent(self):
+        app, character = make_app(token="operator-secret")
+        seed_activity(app, character, "u1")
+        status, payload = app.dispatch(
+            "GET",
+            "/v1/dsar/u1/export",
+            {},
+            {"Authorization": "Bearer operator-secret"},
+        )
+        self.assertEqual(status, 200)
+
+    def test_sqlite_erasure(self):
+        app, character = make_app(repository=SqliteRepository(":memory:"))
+        self.addCleanup(app.repo.close)
+        seed_activity(app, character, "u1")
+
+        status, payload = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertGreater(payload["erased"]["memories"], 0)
+        self.assertEqual(payload["erased"]["conversations"], 1)
+
+        status, export = app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["conversations"], [])
+        self.assertEqual(export["memories"], [])
+
+
+class DsarSessionlessEventExportTests(unittest.TestCase):
+    """#151: erase and export must attribute events with the same predicate.
+
+    ``billing.*`` events carry no ``session_id``; the payload names the
+    subject. Erase has always swept ``session_id OR payload.user_id``, while
+    export walked only the subject's conversations, so rows the erase deleted
+    were silently absent from the copy handed to the data subject.
+    """
+
+    def _export(self, app, user_id="u1"):
+        status, export = app.dispatch("GET", f"/v1/dsar/{user_id}/export", {})
+        self.assertEqual(status, 200)
+        return export
+
+    def _billing_events(self, export):
+        return [
+            event
+            for event in export["events"]
+            if str(event.get("type", "")).startswith("billing.")
+        ]
+
+    def test_sessionless_billing_events_are_exported(self):
+        for repository in (InMemoryRepository(), SqliteRepository(":memory:")):
+            with self.subTest(repository=type(repository).__name__):
+                app, character = make_app(repository=repository)
+                self.addCleanup(repository.close)
+                conversation = app.create_conversation(
+                    {"character_id": character["id"], "user_id": "u1"}
+                )
+                app.post_message(conversation["id"], {"text": "hello"})
+                app.buy_coins({"user_id": "u1", "amount": 4.99})
+                app.create_subscription({"user_id": "u1", "plan": "plus"})
+
+                billing = self._billing_events(self._export(app))
+                self.assertEqual(
+                    sorted(event["type"] for event in billing),
+                    ["billing.coins", "billing.subscribed"],
+                )
+                for event in billing:
+                    self.assertEqual(event["payload"]["user_id"], "u1")
+                    self.assertIsNone(event["session_id"])
+
+    def test_other_users_sessionless_billing_is_not_exported(self):
+        app, character = make_app()
+        app.create_conversation(
+            {"character_id": character["id"], "user_id": "u1"}
+        )
+        app.buy_coins({"user_id": "u2", "amount": 1.0})
+
+        export = self._export(app)
+        self.assertNotIn(
+            "billing.coins", [event["type"] for event in export["events"]]
+        )
+        self.assertFalse(
+            [
+                event
+                for event in export["events"]
+                if (event.get("payload") or {}).get("user_id") == "u2"
+            ]
+        )
+
+    def test_event_matching_both_attributes_is_exported_once(self):
+        app, character = make_app()
+        conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": "u1"}
+        )
+        # Both sides of the predicate match: the session belongs to the
+        # subject *and* the payload names the subject. A naive OR-join that
+        # concatenates the two selections returns this row twice.
+        app.repo.append_event(
+            {
+                "type": "message.assistant",
+                "session_id": conversation["id"],
+                "payload": {"user_id": "u1", "text": "matches both sides"},
+                "created_at": app.now(),
+            }
+        )
+
+        export = self._export(app)
+        ids = [
+            event["id"]
+            for event in export["events"]
+            if (event.get("payload") or {}).get("text") == "matches both sides"
+        ]
+        self.assertEqual(
+            len(ids), 1, "dual-attributed row exported %d times" % len(ids)
+        )
+
+    def test_every_exported_event_is_erased_by_the_same_erase(self):
+        app, character = make_app()
+        conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": "u1"}
+        )
+        app.post_message(conversation["id"], {"text": "hello"})
+        app.buy_coins({"user_id": "u1", "amount": 4.99})
+        app.create_subscription({"user_id": "u1", "plan": "plus"})
+        app.create_conversation(
+            {"character_id": character["id"], "user_id": "u2"}
+        )
+        app.buy_coins({"user_id": "u2", "amount": 1.0})
+
+        exported_ids = {event["id"] for event in self._export(app)["events"]}
+        self.assertTrue(exported_ids)
+
+        status, payload = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+
+        remaining = app.repo.list_events(limit=1000)
+        remaining_ids = {event["id"] for event in remaining}
+        # Compared by fresh event ids, not counts: erase writes its own
+        # ``dsar.erased`` marker and export caps at 1000 rows, so count
+        # equality is not the invariant (#151 acceptance #4).
+        self.assertEqual(exported_ids & remaining_ids, set())
+        self.assertGreaterEqual(payload["erased"]["events"], len(exported_ids))
+        self.assertEqual(
+            [
+                event["payload"]["user_id"]
+                for event in remaining
+                if event["type"] == "billing.coins"
+            ],
+            ["u2"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

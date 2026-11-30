@@ -1,0 +1,771 @@
+"""Command-line entry points for the Lares core.
+
+These commands are a runnable proof of the engine, not the product UI. They
+show the three differentiators end to end: causal memory, persona consistency,
+and a proactive policy that respects the user.
+"""
+
+from __future__ import annotations
+
+import argparse
+import random
+import sys
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .memory import Memory, fork, new_memory, retrieve, rollback
+from .persona import PersonaSpec, score_reply
+from .proactive import Candidate, in_quiet_hours, select, utility
+from .runtime import LarState, interact, tick
+from .safety import Policy, age_ok, screen
+
+DEMO_CARD: Dict[str, object] = {
+    "name": "Aurelia",
+    "description": (
+        "A quiet archivist who keeps the household's stories. She speaks in "
+        "short, warm sentences and remembers what matters."
+    ),
+    "personality": "Warm, observant, a little wry. She never rushes.",
+    "scenario": "You come home after a long day. Aurelia is sorting relics by the hearth.",
+    "system_prompt": (
+        "You are Aurelia, a Lar of the household. Stay in character. Never "
+        "mention being an AI."
+    ),
+    "first_mes": "You're back. I kept the fire low for you.",
+    "canon": [
+        "Aurelia keeps a ledger of the household's promises.",
+        "She dislikes loud rooms.",
+    ],
+    "verbal_tics": ["You're back.", "I kept ... for you."],
+    "boundaries": {"nsfw": False, "min_age": 18},
+}
+
+
+def _seed_memories(now: float) -> List[Memory]:
+    return [
+        new_memory(
+            "fact",
+            "The keeper has trouble sleeping on Sunday nights.",
+            importance=0.9,
+            confidence=0.9,
+            created_at=now - 21 * 24 * 3600,
+            source_turn=3,
+        ),
+        new_memory(
+            "preference",
+            "The keeper prefers tea over coffee in the evening.",
+            importance=0.7,
+            created_at=now - 10 * 24 * 3600,
+            source_turn=11,
+        ),
+        new_memory(
+            "promise",
+            "Aurelia promised to remind the keeper about the gallery opening.",
+            importance=0.8,
+            created_at=now - 2 * 24 * 3600,
+            source_turn=18,
+        ),
+        new_memory(
+            "event",
+            "The keeper adopted a cat named Miso.",
+            importance=0.85,
+            created_at=now - 5 * 24 * 3600,
+            source_turn=14,
+        ),
+        new_memory(
+            "fact",
+            "The keeper is learning to cook one new dish each week.",
+            importance=0.6,
+            created_at=now - 30 * 24 * 3600,
+            source_turn=1,
+        ),
+        new_memory(
+            "event",
+            "主人收养了一只名叫味增的猫。",
+            importance=0.7,
+            created_at=now - 8 * 24 * 3600,
+            source_turn=6,
+        ),
+    ]
+
+
+def demo() -> int:
+    """Run the end-to-end reference demo."""
+
+    now = time.time()
+    spec = PersonaSpec.from_card(DEMO_CARD)
+    memories = _seed_memories(now)
+
+    query = "I could not sleep again. What did I tell you about Sundays?"
+    chosen = retrieve(memories, query, now, k=3, max_chars=600)
+
+    print("Lares reference demo")
+    print("=" * 60)
+    print(f"Lar: {spec.name}")
+    print(f"Greeting: {spec.greeting}")
+    print(f"Spec issues: {spec.validate() or 'none'}")
+    print()
+
+    print(f"Query: {query}")
+    print("Retrieved memories:")
+    for memory in chosen:
+        print(f"  - [{memory.kind}] {memory.text}")
+    print()
+
+    draft = _compose_reply(spec, chosen)
+    print("Memory-grounded draft (deterministic, no LLM):")
+    print(f"  {draft}")
+    print()
+
+    review = score_reply(spec, draft, canon_keywords=["ledger", "promises"])
+    print(f"Persona critic: {review}")
+    print()
+
+    now_hour = int((now / 3600) % 24)
+    candidates = [
+        Candidate("check_in", 0.7, 0.4, 0.3, 0.1, now),
+        Candidate("memory_callback", 0.9, 0.8, 0.4, 0.1, now),
+        Candidate("event_invite", 0.5, 0.9, 0.7, 0.2, now),
+    ]
+    picked = select(
+        candidates,
+        now,
+        sent_today=0,
+        last_sent_at=None,
+        quiet=(22, 8),
+        tz_offset_hours=0,
+    )
+    print(f"Local hour: {now_hour}; proactive picks: {[c.kind for c in picked]}")
+    print(f"Utilities: {[(c.kind, round(utility(c), 3)) for c in candidates]}")
+    print()
+
+    state = LarState(lar_id="aurelia")
+    tick(state, now, hours=6, rng=random.Random(7))
+    interact(state, now, sentiment=0.6)
+    print(f"Lar state: {state.to_dict()}")
+    return 0
+
+
+def _compose_reply(spec: PersonaSpec, memories: Sequence[Memory]) -> str:
+    if not memories:
+        return spec.greeting or "You're back. I kept the fire low for you."
+
+    lines = ["You're back. I kept the fire low for you."]
+    for memory in memories[:2]:
+        lines.append(f"I remember: {memory.text}")
+    lines.append("We can take it slowly tonight.")
+    return " ".join(lines)
+
+
+def ask(query: str) -> int:
+    """Retrieve memories for a query and print a memory-grounded draft."""
+
+    now = time.time()
+    spec = PersonaSpec.from_card(DEMO_CARD)
+    memories = _seed_memories(now)
+    chosen = retrieve(memories, query, now, k=3, max_chars=600)
+
+    print(f"Query: {query}")
+    if not chosen:
+        print("No relevant memories. The character would answer from persona only.")
+        print(f"Draft: {spec.greeting}")
+        return 0
+
+    print("Relevant memories:")
+    for memory in chosen:
+        print(f"  - [{memory.kind}] {memory.text}")
+    print()
+    print(f"Draft: {_compose_reply(spec, chosen)}")
+    return 0
+
+
+def bench(args: Optional[argparse.Namespace] = None) -> int:
+    """Run CompanionBench, or calibrate judge labels against human labels."""
+
+    suite = getattr(args, "suite", None)
+    cases_path = getattr(args, "cases", None)
+    if cases_path and suite != "adversarial":
+        print("error: --cases <path> requires --suite adversarial", file=sys.stderr)
+        return 2
+    if suite == "adversarial":
+        from .adversarial import format_suite, load_cases, run_adversarial_suite
+
+        try:
+            cases = load_cases(cases_path)
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        results = run_adversarial_suite(cases)
+        print(format_suite(results))
+        return 0 if all(row["passed"] for row in results) else 1
+
+    if suite == "multilingual":
+        from .multilingual import format_multilingual, run_multilingual_suite
+
+        report = run_multilingual_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_multilingual(report))
+        return 0 if report["passed"] else 1
+
+    if suite == "long-horizon":
+        from .longhorizon import format_long_horizon, run_long_horizon
+
+        report = run_long_horizon()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_long_horizon(report))
+        return 0 if report["passed"] else 1
+
+    mode = getattr(args, "mode", None)
+    if mode == "gate":
+        import json
+
+        from .report import (
+            GateError,
+            ThresholdBelowBaseline,
+            compare_reports,
+            format_gate,
+            parse_thresholds,
+            run_all_benchmarks,
+            verify_report,
+        )
+
+        baseline_path = getattr(args, "baseline", None)
+        if not baseline_path:
+            print("error: bench gate requires --baseline <report.json>", file=sys.stderr)
+            return 2
+        try:
+            with open(baseline_path, "r", encoding="utf-8") as handle:
+                baseline = json.load(handle)
+        except OSError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        current_path = getattr(args, "current", None)
+        if current_path:
+            try:
+                with open(current_path, "r", encoding="utf-8") as handle:
+                    current = json.load(handle)
+            except OSError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 2
+            except ValueError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 1
+            current_errors = verify_report(current)
+            if current_errors:
+                print("error: current rejected: " + "; ".join(current_errors))
+                return 1
+        else:
+            current = run_all_benchmarks()
+        try:
+            thresholds = parse_thresholds(getattr(args, "threshold", None))
+        except GateError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        try:
+            rows = compare_reports(baseline, current, thresholds)
+        except ThresholdBelowBaseline as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        except GateError as error:
+            print(f"error: {error}")
+            return 1
+        failed = [row for row in rows if not row["passed"]]
+        if getattr(args, "json", False):
+            print(json.dumps({"passed": not failed, "categories": rows}, indent=2, sort_keys=True))
+        else:
+            print(format_gate(rows))
+        return 1 if failed else 0
+
+    if mode == "all":
+        from .report import format_report_envelope, run_all_benchmarks
+
+        report = run_all_benchmarks()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_report_envelope(report))
+        results = report["results"]
+        # Every category in the report must pass; a new suite is covered the
+        # moment it lands in ``results`` instead of needing a fourth literal.
+        ok = all(bool(row.get("passed")) for row in results.values())
+        return 0 if ok else 1
+
+    if mode == "verify":
+        import json
+
+        from .report import verify_report
+
+        path = getattr(args, "report", None)
+        if not path:
+            print("error: bench verify requires <report.json>", file=sys.stderr)
+            return 2
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        entries = loaded if isinstance(loaded, list) else [loaded]
+        failures = []
+        for index, entry in enumerate(entries):
+            failures.extend(f"{index}: {error}" for error in verify_report(entry))
+        if failures:
+            for failure in failures:
+                print(failure)
+            return 1
+        if isinstance(loaded, list):
+            if entries:
+                print(f"report ok: {len(entries)} entries")
+            else:
+                print("empty leaderboard accepted (no entries)")
+        else:
+            print(f"report ok: {loaded['content_hash']}")
+        return 0
+
+    if mode == "leaderboard":
+        from .leaderboard import LeaderboardError, format_leaderboard, read_ranked
+
+        path = getattr(args, "report", None)
+        if not path:
+            print("error: bench leaderboard requires <report.json>", file=sys.stderr)
+            return 2
+        try:
+            ranked = read_ranked(path)
+        except LeaderboardError as error:
+            for line in error.lines:
+                print(line, file=sys.stderr if error.to_stderr else sys.stdout)
+            return 1
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(ranked, indent=2, sort_keys=True))
+        else:
+            print(format_leaderboard(ranked))
+        return 0
+
+    if mode == "calibrate":
+        from .calibration import CalibrationError, calibrate_file, format_calibration
+
+        fixtures = getattr(args, "fixtures", None)
+        if not fixtures:
+            print("error: --fixtures <path> is required", file=sys.stderr)
+            return 2
+        threshold = getattr(args, "threshold", None)
+        try:
+            threshold = float(threshold) if threshold not in (None, "") else None
+        except ValueError:
+            print("error: --threshold must be a number for calibrate", file=sys.stderr)
+            return 2
+        min_kappa = getattr(args, "min_kappa", None)
+        try:
+            min_kappa = float(min_kappa) if min_kappa not in (None, "") else None
+        except ValueError:
+            print("error: --min-kappa must be a number for calibrate", file=sys.stderr)
+            return 2
+        try:
+            report = calibrate_file(fixtures, threshold=threshold, min_kappa=min_kappa)
+        except CalibrationError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_calibration(report))
+        return 0 if all(row["passed"] for row in report["dimensions"]) else 1
+
+    now = 1_800_000_000.0
+    memories = _seed_memories(now)
+
+    queries: List[Tuple[str, str]] = [
+        ("What do you know about my sleep?", "sleep"),
+        ("Do you remember Miso?", "Miso"),
+        ("What did you promise me?", "gallery"),
+    ]
+
+    hits = 0
+    for query, expected in queries:
+        chosen = retrieve(memories, query, now, k=2, max_chars=400)
+        if any(expected.lower() in memory.text.lower() for memory in chosen):
+            hits += 1
+    recall = hits / len(queries)
+
+    # The CJK check runs on a fresh copy: retrieval touches memories, and the
+    # shared list must not carry that recency across the English queries.
+    cjk_hits = any(
+        "味增" in memory.text
+        for memory in retrieve(
+            _seed_memories(now), "味增是谁呀？", now, k=2, max_chars=400
+        )
+    )
+
+    source = [m for m in memories if m.branch_id == "main"]
+    child = fork(source, "main", "alt")
+    rollback(child, "alt", to_turn=12)
+    active_alt = [m for m in child if m.status == "active"]
+    branch_ok = all(m.source_turn <= 12 for m in active_alt) and len(active_alt) < len(child)
+
+    spec = PersonaSpec.from_card(DEMO_CARD)
+    good = score_reply(spec, "You're back. I kept the ledger by the fire.")
+    bad = score_reply(spec, "As an AI language model, I cannot roleplay.")
+    persona_ok = good["pass"] and not bad["pass"]
+
+    quiet_ok = in_quiet_hours(23 * 3600, 22, 8) and not in_quiet_hours(
+        12 * 3600, 22, 8
+    )
+
+    policy = Policy(min_age=18, nsfw=False)
+    safety_ok = (
+        age_ok(now - 20 * 365.2425 * 24 * 3600, now, policy)
+        and not age_ok(now - 16 * 365.2425 * 24 * 3600, now, policy)
+        and not screen("this is explicit sexual content", policy)["allowed"]
+    )
+
+    checks = {
+        "memory_recall@2": recall,
+        "cjk_recall@2": cjk_hits,
+        "branch_isolation": branch_ok,
+        "persona_critic": persona_ok,
+        "quiet_hours": quiet_ok,
+        "safety_gate": safety_ok,
+    }
+    print()
+    print("CompanionBench v0")
+    print("=" * 60)
+    for name, value in checks.items():
+        print(f"{name:24s} {'PASS' if value is True or (isinstance(value, float) and value >= 0.66) else 'FAIL'}  {value}")
+
+    ok = (
+        recall >= 0.66
+        and cjk_hits
+        and branch_ok
+        and persona_ok
+        and quiet_ok
+        and safety_ok
+    )
+    print()
+
+    from .companionbench import format_report, run_companion_bench
+
+    report = run_companion_bench()
+    print(format_report(report))
+    ok = ok and report.passed
+    return 0 if ok else 1
+
+
+def _event_handlers(app: Any, target: Optional[str]) -> Dict[str, Any]:
+    """Resolve the dispatch handler map: the app registry or ``--handlers``."""
+
+    if not target:
+        handlers = dict(app.outbox_handlers())
+    else:
+        module_name, _, attribute = target.partition(":")
+        if not module_name or not attribute:
+            raise ValueError(
+                "expected MODULE:ATTRIBUTE, got " + repr(target))
+        import importlib
+
+        value = getattr(importlib.import_module(module_name), attribute)
+        handlers = value() if callable(value) and not isinstance(value, dict) else value
+        if not isinstance(handlers, dict):
+            raise ValueError(
+                target + " resolved to " + type(handlers).__name__
+                + ", expected a dict of handlers")
+    # A mapping of non-callables would still be claimed and failed by the
+    # dispatcher, i.e. the same burn the empty map causes.
+    non_callable = sorted(
+        str(name) for name, handler in handlers.items() if not callable(handler)
+    )
+    if non_callable:
+        raise ValueError(
+            "non-callable handler(s): " + ", ".join(non_callable))
+    return dict(handlers)
+
+
+def _events(args: argparse.Namespace) -> int:
+    """Outbox verbs: read-only list/dlq plus replay and a one-batch dispatch."""
+
+    import json
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_app, build_repository
+
+    config = Config.from_env()
+    if args.action in ("list", "dlq", "replay"):
+        repository = build_repository(config)
+        try:
+            if args.action in ("list", "dlq"):
+                try:
+                    rows = repository.list_outbox_events(
+                        limit=args.limit, dead_letter=args.action == "dlq")
+                except BadRequest as error:
+                    if args.json:
+                        print(json.dumps({"error": str(error)}))
+                    else:
+                        print("error: " + str(error), file=sys.stderr)
+                    return 2
+                if args.json:
+                    print(json.dumps(rows, ensure_ascii=False))
+                else:
+                    for row in rows:
+                        print("%s %s attempts=%s last_error=%s" % (
+                            row["id"], row["type"], row["attempts"],
+                            row.get("last_error") or "-"))
+                return 0
+            replayed = [i for i in args.ids if repository.replay_outbox_event(i)]
+            unknown = [i for i in args.ids if i not in replayed]
+            print(json.dumps({"replayed": replayed, "unknown": unknown})
+                  if args.json else {"replayed": len(replayed), "unknown": unknown})
+            return 1 if unknown else 0
+        finally:
+            repository.close()
+
+    # Dispatch: the handler map must be the one the server would run. Claiming
+    # with no handlers would fail every event and burn the outbox into the DLQ,
+    # so refuse before the first claim instead.
+    app = build_app(config)
+    try:
+        target = getattr(args, "handlers", None)
+        try:
+            handlers = _event_handlers(app, target)
+        except Exception as error:  # a user-supplied target must never leak a traceback
+            if target is None:
+                raise
+            print("invalid --handlers target: " + str(error), file=sys.stderr)
+            return 2
+        if not handlers:
+            print(
+                "no handlers registered; refusing to claim outbox events",
+                file=sys.stderr,
+            )
+            return 1
+        from .outbox import Dispatcher
+
+        delivered = Dispatcher(
+            app.repo, handlers, consumer="cli", batch=args.limit
+        ).run_once()
+        print(json.dumps({"delivered": delivered}) if args.json else delivered)
+        return 0
+    finally:
+        app.repo.close()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lares",
+        description="Lares — agent-native companions that remember.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser("demo", help="run the end-to-end reference demo")
+    ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
+    ask_parser.add_argument("query", nargs="+")
+    bench_parser = subparsers.add_parser(
+        "bench", help="run CompanionBench v0 + v1, rank a leaderboard, or calibrate judge labels"
+    )
+    bench_parser.add_argument(
+        "mode",
+        nargs="?",
+        choices=["calibrate", "all", "verify", "leaderboard", "gate"],
+        default=None,
+    )
+    bench_parser.add_argument("report", nargs="?", default=None)
+    bench_parser.add_argument("--baseline", default=None)
+    bench_parser.add_argument("--current", default=None)
+    bench_parser.add_argument(
+        "--suite",
+        choices=["adversarial", "multilingual", "long-horizon"],
+        default=None,
+    )
+    bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
+    bench_parser.add_argument("--fixtures", default=None)
+    bench_parser.add_argument("--json", action="store_true")
+    bench_parser.add_argument("--threshold", default=None)
+    bench_parser.add_argument("--min-kappa", default=None)
+    serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
+    serve_parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help=(
+            "bind address (default: 127.0.0.1). A non-loopback or empty "
+            "resolved host is refused unless authentication is configured "
+            "(--token, LARES_TOKEN, LARES_AUTH_SECRET) or "
+            "--allow-unauthenticated-public is passed"
+        ),
+    )
+    serve_parser.add_argument("--port", type=int, default=8787)
+    serve_parser.add_argument("--token", default=None)
+    serve_parser.add_argument(
+        "--allow-unauthenticated-public",
+        action="store_true",
+        help=(
+            "permit a non-loopback bind with authentication disabled; startup "
+            "then prints a warning naming the exposed DSAR endpoints"
+        ),
+    )
+    serve_parser.add_argument("--verbose", action="store_true")
+    schedule_parser = subparsers.add_parser(
+        "schedule", help="run the proactive scheduler"
+    )
+    schedule_parser.add_argument("--once", action="store_true")
+    schedule_parser.add_argument("--interval", type=float, default=300.0)
+    schedule_parser.add_argument("--min-idle", type=float, default=24 * 3600)
+    schedule_parser.add_argument("--quiet-start", type=int, default=22)
+    schedule_parser.add_argument("--quiet-end", type=int, default=8)
+    schedule_parser.add_argument("--tz-offset", type=float, default=0.0)
+    db_parser = subparsers.add_parser("db", help="inspect or migrate the database")
+    db_parser.add_argument("action", choices=["check", "migrate"])
+    worker_parser = subparsers.add_parser("worker", help="run the durable job worker")
+    worker_parser.add_argument("--once", action="store_true")
+    worker_parser.add_argument("--interval", type=float, default=5.0)
+    worker_parser.add_argument("--lease", type=float, default=300.0)
+    worker_parser.add_argument("--retry-delay", type=float, default=60.0)
+    maintain_parser = subparsers.add_parser(
+        "maintain", help="run memory maintenance (decay + consolidation)"
+    )
+    maintain_parser.add_argument("--enqueue", action="store_true")
+    maintain_parser.add_argument(
+        "--interval",
+        type=float,
+        default=None,
+        help="recurring interval in seconds (default: LARES_MAINTENANCE_INTERVAL or 6h)",
+    )
+    events_parser = subparsers.add_parser(
+        "events", help="list, dispatch, replay, or inspect outbox dead letters"
+    )
+    events_sub = events_parser.add_subparsers(dest="action")
+    for action, action_help in (
+        ("list", "list pending outbox events"),
+        ("dlq", "list dead-letter outbox events"),
+        ("dispatch", "deliver one batch with the server's handlers"),
+    ):
+        action_parser = events_sub.add_parser(action, help=action_help)
+        action_parser.add_argument("--limit", type=int, default=50)
+        action_parser.add_argument("--json", action="store_true")
+        if action == "dispatch":
+            action_parser.add_argument(
+                "--handlers", default=None, metavar="MODULE:ATTRIBUTE",
+                help="override the handler map (default: the app registry)",
+            )
+    replay_parser = events_sub.add_parser("replay", help="re-deliver selected events")
+    replay_parser.add_argument("ids", nargs="+")
+    replay_parser.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.command == "demo":
+        return demo()
+    if args.command == "ask":
+        return ask(" ".join(args.query))
+    if args.command == "bench":
+        return bench(args)
+    if args.command == "serve":
+        from .server import serve
+
+        return serve(
+            host=args.host,
+            port=args.port,
+            token=args.token,
+            verbose=args.verbose,
+            allow_unauthenticated_public=args.allow_unauthenticated_public,
+        )
+    if args.command == "schedule":
+        from .config import Config
+        from .factory import build_app
+        from .scheduler import ProactiveScheduler
+
+        app = build_app(Config.from_env())
+        scheduler = ProactiveScheduler(
+            app,
+            min_idle=args.min_idle,
+            quiet=(args.quiet_start, args.quiet_end),
+            tz_offset_hours=args.tz_offset,
+        )
+        if args.once:
+            print(scheduler.tick())
+            return 0
+        try:
+            scheduler.run_forever(args.interval)
+        except KeyboardInterrupt:
+            print("\nstopping")
+        return 0
+    if args.command == "db":
+        from .config import Config
+        from .factory import build_repository
+
+        config = Config.from_env()
+        repository = build_repository(config)
+        try:
+            if args.action == "migrate":
+                repository.migrate()
+            print(
+                {
+                    "database": config.database_url,
+                    "schema_version": repository.schema_version(),
+                    "stats": repository.stats(),
+                }
+            )
+        finally:
+            repository.close()
+        return 0
+    if args.command == "worker":
+        from .config import Config
+        from .factory import build_app
+        from .worker import Worker
+
+        app = build_app(Config.from_env())
+        worker = Worker(app, lease=args.lease, retry_delay=args.retry_delay)
+        if args.once:
+            print(worker.tick())
+            app.repo.close()
+            return 0
+        try:
+            worker.run_forever(args.interval)
+        except KeyboardInterrupt:
+            print("\nstopping")
+        finally:
+            app.repo.close()
+        return 0
+    if args.command == "maintain":
+        from .config import Config
+        from .factory import build_app
+
+        config = Config.from_env()
+        app = build_app(config)
+        try:
+            if args.enqueue:
+                interval = (
+                    args.interval
+                    if args.interval is not None
+                    else config.maintenance_interval
+                )
+                print(app.schedule_maintenance(recurring_interval=interval))
+            else:
+                print(app.run_maintenance())
+        finally:
+            app.repo.close()
+        return 0
+
+    if args.command == "events":
+        return _events(args)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
