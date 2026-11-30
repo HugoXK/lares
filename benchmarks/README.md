@@ -18,5 +18,8 @@ and record the new source commit and `content_hash` here. A baseline that omits 
 category is rejected by `bench gate` (`baseline lacks category '<name>'; regenerate
 the pinned baseline`, exit 1) instead of silently skipping that suite.
 
-`thresholds.json` holds the per-category pass floor consumed by `make bench-gate`.
-Raising a value is a data change; it never requires touching gate code.
+`thresholds.json` holds the per-category thresholds consumed by `make bench-gate`;
+a threshold below the pinned baseline score is refused (exit `2`,
+`ThresholdBelowBaseline`) instead of quietly hiding a regression — see the
+release regression gate section of `docs/COMPANIONBENCH.md`. Raising a value is
+a data change; it never requires touching gate code.
