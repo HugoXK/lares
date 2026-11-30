@@ -252,7 +252,16 @@ Per-category scores are the fraction of passing items (`adversarial` cases,
 live in `CATEGORY_THRESHOLDS` (`1.0` each). Every row prints **measured /
 baseline / threshold / delta**, so a failure shows how far it fell, not only
 that it failed. Exit codes: `0` no regression, `1` regression or unusable data,
-`2` usage / file errors.
+`2` usage / file errors. Two refusals happen before any row is compared, both
+exit `2`. A `--threshold` below the pinned baseline score raises
+`ThresholdBelowBaseline` and prints `error: threshold for '<category>'
+(<value>) is below the pinned baseline score (<baseline>); regenerate the
+baseline in the same commit if the reference really regressed`; the remedy is
+to regenerate the pinned baseline in the same commit as the threshold change,
+not to lower the number quietly. An unknown category in `--threshold` is
+refused the same way (`error: unknown gate category '<name>'`), never ignored.
+The boundary is exact: a threshold equal to the baseline is accepted; a
+threshold below it by any amount is refused.
 
 A baseline is refused before any comparison when `verify_report()` is non-empty:
 missing `content_hash`, `content_hash mismatch`, or a non-finite number exit `1`

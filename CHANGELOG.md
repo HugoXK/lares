@@ -143,6 +143,11 @@ record.
 - **Packaging**: Dockerfile, docker-compose, non-root image, healthcheck,
   graceful SIGTERM shutdown, dependency-free load smoke, coverage gate, CI smoke
   and Docker jobs.
+- **Gate threshold docs (#191)**: the release-gate exit-code block names the
+  `ThresholdBelowBaseline` refusal (exit `2`, its exact message, the
+  regenerate-in-the-same-commit remedy) and its unknown-category sibling, and
+  pins the boundary (equal to the baseline is accepted); `benchmarks/README.md`
+  no longer calls `thresholds.json` a bare pass floor.
 - **Tests**: 230+ tests, coverage gate at 80%.
 - **Docs**: bilingual README, design, architecture, API, operations, memory,
   persona, proactivity, safety, and roadmap.
