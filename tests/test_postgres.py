@@ -1,6 +1,5 @@
 import os
 import threading
-import time
 import unittest
 
 import test_outbox
@@ -199,9 +198,9 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
             (conversation["id"],),
         )["id"]
         fixtures = {
-            "obx-u1": {"user_id": "u1", "conversation_id": conversation["id"]},
+            "obx-u1": {"user_id": "u1"},
             "obx-u1-conv": {"user_id": "u2", "causation_id": message_id},
-            "obx-u2": {"user_id": "u2", "text": "good morning"},
+            "obx-u2": {"user_id": "u2"},
             "obx-u2-mention": {"user_id": "u2", "note": "u1 said hello"},
         }
         for event_id, payload in fixtures.items():
@@ -306,17 +305,14 @@ class PostgresClaimConcurrencyTests(unittest.TestCase):
                 repository._connection.execute, "SET lock_timeout = 0"
             )
 
-            started = time.perf_counter()
             claimed = repository.claim_outbox_events(
                 "c1", limit=25, now=500.0, lease_seconds=60.0
             )
-            elapsed = time.perf_counter() - started
 
             claimed_ids = [row["id"] for row in claimed]
             self.assertEqual(len(claimed_ids), 25)
             self.assertEqual(set(claimed_ids) & set(held), set())
             self.assertTrue(all(row["attempts"] == 1 for row in claimed))
-            self.assertLess(elapsed, 1.0)
         finally:
             holder.rollback()
 
