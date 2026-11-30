@@ -810,3 +810,82 @@ class InMemoryHardDeleteSnapshotTests(unittest.TestCase):
         self.assertEqual(
             [event["id"] for event in repo.events], ["evt_u2", "evt_late"]
         )
+
+
+class _PruneOnSecondStep(list):
+    """Starts a prune on the second ``next()`` of an erase scan (#170).
+
+    The prune runs in its own thread, which is what makes the interleaving real:
+    with ``prune_events`` unlocked it rebinds ``self.events`` while the erase is
+    still consuming the index list it computed from the old object, so the
+    erase's ``del self.events[index]`` lands on the wrong row. Real caller:
+    ``maintenance.py:131`` prunes events on a timer.
+    """
+
+    def __init__(self, seed, prune):
+        super().__init__(seed)
+        self._prune = prune
+        self.fired = False
+        self.thread = None
+        self.result = {}
+        self.finished = threading.Event()
+
+    def __iter__(self):
+        for index, item in enumerate(list.__iter__(self)):
+            if index == 1 and not self.fired:
+                self.fired = True
+
+                def work():
+                    self.result["removed"] = self._prune()
+                    self.finished.set()
+
+                self.thread = threading.Thread(target=work, daemon=True)
+                self.thread.start()
+                # The unlocked prune only needs a scheduling window; the lock,
+                # when present, makes this wait time out and hands the prune
+                # to run after the erase releases it.
+                self.finished.wait(timeout=0.5)
+            yield item
+
+
+class InMemoryErasePruneInterleavingTests(unittest.TestCase):
+    """#170: ``prune_events`` must rebind ``self.events`` under ``_list_lock``."""
+
+    def test_prune_during_the_erase_scan_cannot_shift_the_delete_index(self):
+        repo = InMemoryRepository()
+        user = "u1"
+        pruned = {
+            "id": "evt_pruned",
+            "session_id": None,
+            "type": "heartbeat",
+            "payload": {"user_id": "u2"},
+            "created_at": 100.0,
+        }
+        doomed = {
+            "id": "evt_doomed",
+            "session_id": None,
+            "type": "turn",
+            "payload": {"user_id": user},
+            "created_at": 300.0,
+        }
+        survivor = {
+            "id": "evt_survivor",
+            "session_id": None,
+            "type": "turn",
+            "payload": {"user_id": "u2"},
+            "created_at": 300.0,
+        }
+        events = _PruneOnSecondStep(
+            [pruned, doomed, survivor], lambda: repo.prune_events(200.0)
+        )
+        repo.events = events
+
+        erased = repo.hard_delete_user_data(user)
+        events.thread.join(timeout=5)
+
+        self.assertFalse(events.thread.is_alive(), "the prune never returned")
+        self.assertEqual(events.result.get("removed"), 1)
+        self.assertEqual(erased["events"], 1)
+        # Exactly the untouched row survives: the pruned row is not resurrected
+        # and the stale index did not delete a row the erase did not select.
+        self.assertEqual([event["id"] for event in repo.events], ["evt_survivor"])
