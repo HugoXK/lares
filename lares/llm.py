@@ -24,7 +24,7 @@ from .config import Config
 from .errors import UpstreamError
 from .memory import Memory
 from .persona import PersonaSpec
-from .usage import ObservedGateway, attempt_context
+from .usage import ObservedGateway, attempt_context, publish_leaf_usage
 
 DEFAULT_MAX_HISTORY_CHARS = 2400
 _CHUNK_RE = re.compile(r"\S+\s*|\s+")
@@ -126,17 +126,31 @@ def _normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
     completion = raw.get("completion_tokens")
     if prompt is None and completion is None:
         return None
-    prompt_details = raw.get("prompt_tokens_details") or {}
-    completion_details = raw.get("completion_tokens_details") or {}
+    prompt_details = raw.get("prompt_tokens_details")
+    completion_details = raw.get("completion_tokens_details")
+    # Two documented provider shapes for cached prompt tokens: OpenAI-compatible
+    # endpoints nest ``prompt_tokens_details.cached_tokens``, while DeepSeek
+    # (README's example provider) reports ``prompt_cache_hit_tokens`` with
+    # ``prompt_cache_hit_tokens + prompt_cache_miss_tokens == prompt_tokens``.
+    # Read either and never cache-price more tokens than the prompt contained.
+    cached = prompt_details.get("cached_tokens") if isinstance(
+        prompt_details, dict
+    ) else None
+    if cached is None:
+        cached = raw.get("prompt_cache_hit_tokens")
     try:
+        prompt_tokens = max(0, int(prompt or 0))
         return {
-            "prompt_tokens": max(0, int(prompt or 0)),
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": max(0, int(completion or 0)),
-            "cached_tokens": max(
-                0, int((prompt_details or {}).get("cached_tokens") or 0)
-            ),
+            "cached_tokens": min(prompt_tokens, max(0, int(cached or 0))),
             "reasoning_tokens": max(
-                0, int((completion_details or {}).get("reasoning_tokens") or 0)
+                0,
+                int(
+                    (completion_details or {}).get("reasoning_tokens") or 0
+                    if isinstance(completion_details, dict)
+                    else 0
+                ),
             ),
         }
     except (TypeError, ValueError):
@@ -273,12 +287,14 @@ class OpenAICompatibleGateway:
         except (KeyError, IndexError, TypeError):
             raise UpstreamError("invalid model response")
 
-        self.last_model = str(payload.get("model") or self.model)
-        self.last_usage = _normalize_usage(payload.get("usage"))
-
         text = str(content or "").strip()
         if not text:
             raise UpstreamError("model returned an empty reply")
+        publish_leaf_usage(
+            self,
+            str(payload.get("model") or self.model),
+            _normalize_usage(payload.get("usage")),
+        )
         return text
 
     def stream_reply(
@@ -331,6 +347,9 @@ class OpenAICompatibleGateway:
 
         if not produced:
             raise UpstreamError("model returned an empty stream")
+        # The streaming request asks for no usage block, so there is nothing to
+        # publish but the model that answered; the row is marked estimated.
+        publish_leaf_usage(self, self.model, None)
 
 
 def build_gateway(

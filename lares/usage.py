@@ -66,6 +66,23 @@ class PriceBook:
         self.version = str(version)
         self._prices = dict(DEFAULT_PRICE_BOOK if prices is None else prices)
 
+    def label(self, model: str) -> str:
+        """Bound a provider-reported model name to this book's own keys.
+
+        The served model in a provider response is remote-controlled input, so
+        it must never become an unbounded label value. Anything the book does
+        not price collapses to ``*``; the full name still reaches the ledger
+        row, where it is data rather than a label.
+        """
+        name = str(model or "").strip()
+        if name in self._prices:
+            return name
+        if "/" in name:
+            tail = name.rsplit("/", 1)[-1]
+            if tail in self._prices:
+                return tail
+        return "*"
+
     def price(self, model: str) -> Tuple[str, ModelPrice]:
         name = str(model or "").strip()
         if name in self._prices:
@@ -161,6 +178,58 @@ def attempt_context(attempt: int) -> Iterator[int]:
         _attempt_var.reset(token)
 
 
+_leaf_usage_var: contextvars.ContextVar[Optional[Dict[str, Any]]] = (
+    contextvars.ContextVar("lares_leaf_usage", default=None)
+)
+
+
+@contextlib.contextmanager
+def leaf_usage() -> Iterator[Dict[str, Any]]:
+    """Collect the provider usage of exactly one leaf call in this context.
+
+    A ``ModelGateway`` instance is shared by concurrent requests, so its
+    ``last_usage``/``last_model`` fields are convenience values for single-call
+    probes and must never be read back for billing. A caller that needs the
+    usage of *its own* call installs this sink; the leaf publishes there.
+
+    The sink is a ``contextvars`` value: it follows a task, not an instance.
+    A dispatcher that starts a bare thread (``run_in_executor`` does not copy
+    the context; ``asyncio.to_thread`` does) therefore sees no sink and gets an
+    estimated row instead of another request's tokens.
+    """
+    sink: Dict[str, Any] = {}
+    token = _leaf_usage_var.set(sink)
+    try:
+        yield sink
+    finally:
+        _leaf_usage_var.reset(token)
+
+
+def publish_leaf_usage(
+    gateway: Any,
+    model: str,
+    usage: Optional[Mapping[str, Any]],
+) -> None:
+    """Publish one finished leaf call to its context sink and instance fields.
+
+    Leaf gateways call this once per call with the served model and the
+    normalized usage (``None`` when the provider reported none). The instance
+    fields are still written so existing single-call code keeps working; the
+    sink is the only source used for billing.
+    """
+
+    normalized = dict(usage) if isinstance(usage, Mapping) else None
+    gateway.last_model = str(model)
+    gateway.last_usage = normalized
+    sink = _leaf_usage_var.get()
+    if sink is None:
+        return
+    sink.clear()
+    sink["model"] = str(model)
+    if normalized:
+        sink.update(normalized)
+
+
 def _optional_str(value: Any) -> Optional[str]:
     text = str(value).strip() if value is not None else ""
     return text or None
@@ -243,7 +312,12 @@ class UsageRecorder:
             return None
 
         if self.metrics is not None:
-            labels = {"model": record["model"]}
+            # The served model is provider-controlled: label it only through
+            # the price book's own keys so a hostile upstream cannot mint
+            # unbounded label values. Tenant identity stays in the ledger row;
+            # putting it on /metrics would expose one tenant's spend to another.
+            label = self.price_book.label(record["model"])
+            labels = {"model": label}
             self.metrics.inc(
                 "lares_tokens_total",
                 record["prompt_tokens"],
@@ -257,7 +331,7 @@ class UsageRecorder:
             self.metrics.inc(
                 "lares_cost_micros_total",
                 record["cost_micros"],
-                labels={"tenant": record["tenant_id"], "model": record["model"]},
+                labels={"model": label},
             )
             if record["estimated"]:
                 self.metrics.inc("lares_usage_estimated_total")
@@ -281,11 +355,6 @@ def _provider_name(gateway: Any) -> str:
     if explicit:
         return str(explicit)
     return str(getattr(gateway, "name", type(gateway).__name__))
-
-
-def _usage_of(gateway: Any) -> Dict[str, Any]:
-    usage = getattr(gateway, "last_usage", None)
-    return usage if isinstance(usage, dict) else {}
 
 
 class ObservedGateway:
@@ -317,7 +386,7 @@ class ObservedGateway:
         usage: Optional[Dict[str, Any]] = None,
         attempt: Optional[int] = None,
     ) -> None:
-        captured = usage if isinstance(usage, dict) else _usage_of(self.inner)
+        captured = dict(usage) if isinstance(usage, dict) else {}
         has_provider_usage = bool(captured)
         prompt_tokens = int(
             captured.get("prompt_tokens") or estimate_tokens(prompt_text)
@@ -329,7 +398,6 @@ class ObservedGateway:
             provider=_provider_name(self.inner),
             model=str(
                 captured.get("model")
-                or getattr(self.inner, "last_model", None)
                 or getattr(self.inner, "model", None)
                 or self.name
             ),
@@ -354,25 +422,28 @@ class ObservedGateway:
         prompt = _prompt_text(memories, user_text, history)
         started = time.perf_counter()
         attempt = _attempt_var.get()
-        try:
-            text = self.inner.reply(spec, memories, user_text, history)
-        except Exception as error:
+        with leaf_usage() as observed:
+            try:
+                text = self.inner.reply(spec, memories, user_text, history)
+            except Exception as error:
+                self._record(
+                    prompt_text=prompt,
+                    reply_text="",
+                    started=started,
+                    status="error",
+                    error_class=type(error).__name__,
+                    usage=dict(observed),
+                    attempt=attempt,
+                )
+                raise
             self._record(
                 prompt_text=prompt,
-                reply_text="",
+                reply_text=str(text),
                 started=started,
-                status="error",
-                error_class=type(error).__name__,
+                status="ok",
+                usage=dict(observed),
                 attempt=attempt,
             )
-            raise
-        self._record(
-            prompt_text=prompt,
-            reply_text=str(text),
-            started=started,
-            status="ok",
-            attempt=attempt,
-        )
         return text
 
     def stream_reply(
@@ -385,28 +456,33 @@ class ObservedGateway:
         prompt = _prompt_text(memories, user_text, history)
         started = time.perf_counter()
         attempt = _attempt_var.get()
-        parts = []
-        try:
-            for delta in self.inner.stream_reply(spec, memories, user_text, history):
-                parts.append(str(delta))
-                yield str(delta)
-        except Exception as error:
+        parts: list = []
+        with leaf_usage() as observed:
+            try:
+                for delta in self.inner.stream_reply(
+                    spec, memories, user_text, history
+                ):
+                    parts.append(str(delta))
+                    yield str(delta)
+            except Exception as error:
+                self._record(
+                    prompt_text=prompt,
+                    reply_text="".join(parts),
+                    started=started,
+                    status="error",
+                    error_class=type(error).__name__,
+                    usage=dict(observed),
+                    attempt=attempt,
+                )
+                raise
             self._record(
                 prompt_text=prompt,
                 reply_text="".join(parts),
                 started=started,
-                status="error",
-                error_class=type(error).__name__,
+                status="ok",
+                usage=dict(observed),
                 attempt=attempt,
             )
-            raise
-        self._record(
-            prompt_text=prompt,
-            reply_text="".join(parts),
-            started=started,
-            status="ok",
-            attempt=attempt,
-        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)

@@ -22,6 +22,7 @@ from lares.usage import (
     attempt_context,
     cost_micros,
     estimate_tokens,
+    publish_leaf_usage,
     usage_context,
 )
 
@@ -77,13 +78,16 @@ class RecordingGateway:
         self.calls += 1
         if self.calls <= self.failures:
             raise UpstreamError("transient failure")
-        self.last_usage = {
+        usage = {
             "prompt_tokens": 100,
             "completion_tokens": 20,
             "cached_tokens": 40,
             "reasoning_tokens": 0,
             "model": self.model,
         }
+        # A leaf publishes the usage of this call to the caller's context sink;
+        # the instance fields are only a convenience mirror.
+        publish_leaf_usage(self, self.model, usage)
         return "answer"
 
 

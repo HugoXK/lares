@@ -217,8 +217,13 @@ docker compose --profile postgres --profile worker up
     consecutive failures open a 60s circuit and retrieval falls back to
     keywords.
 - Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
-  - `lares_tokens_total` — prompt/completion tokens, labelled `model` and `kind`;
-  - `lares_cost_micros_total` — integer micro-cost, labelled `tenant` and `model`;
+  - `lares_tokens_total` — prompt/completion tokens, labelled `kind` and
+    `model`; `model` is bounded to the price book's keys and any unpriced
+    provider name collapses to `*`, so an upstream cannot mint label values;
+  - `lares_cost_micros_total` — integer micro-cost, labelled `model` on the same
+    bounded values. Tenant identity is **not** a metric label: `/metrics` is
+    unauthenticated, so per-tenant spend is read from the ledger rows (`tenant_id`
+    there), never scraped from this series;
   - `lares_usage_estimated_total` — rows priced from a local estimate because
     the provider omitted usage;
   - `lares_usage_ledger_failures_total` — best-effort writes that did not land;
