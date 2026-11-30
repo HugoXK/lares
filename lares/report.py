@@ -9,8 +9,10 @@ so identical runs compare equal; latency is still a required field.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
+import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCHEMA = "lares.bench.report/1"
@@ -31,7 +33,9 @@ FIELDS: Tuple[Tuple[str, ...], ...] = (
     ("results",),
     ("content_hash",),
 )
-HASH_EXCLUDED = ("content_hash", "latency")
+SIGNATURE_FIELD = "signature"
+SIGNATURE_PREFIX = "hmac-sha256:"
+HASH_EXCLUDED = ("content_hash", "latency", SIGNATURE_FIELD)
 
 
 def _get(report: Dict[str, Any], path: Sequence[str]) -> Tuple[bool, Any]:
@@ -97,20 +101,81 @@ def validate_report(report: Any) -> List[str]:
     return errors
 
 
-def content_hash(report: Dict[str, Any]) -> str:
-    """sha256 over canonical JSON of the reproducible fields."""
+def canonical_payload(report: Dict[str, Any]) -> bytes:
+    """Canonical JSON bytes shared by the content hash and the signature.
+
+    Both digests are computed over this one function, so the hashed and the
+    signed bytes cannot drift apart (a reordered dict, a different separator or
+    ``ensure_ascii`` difference would otherwise make a signed report fail its
+    own verification).
+    """
 
     payload = {key: value for key, value in report.items() if key not in HASH_EXCLUDED}
     blob = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
-    return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    return blob.encode("utf-8")
+
+
+def content_hash(report: Dict[str, Any]) -> str:
+    """sha256 over canonical JSON of the reproducible fields."""
+
+    return "sha256:" + hashlib.sha256(canonical_payload(report)).hexdigest()
+
+
+def _signing_key(key: Any) -> bytes:
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    if not isinstance(key, bytes) or not key:
+        raise ValueError("signing key must be non-empty bytes or a non-empty string")
+    return key
+
+
+def sign_report(report: Dict[str, Any], key: Any) -> Dict[str, Any]:
+    """Return a copy of ``report`` with an HMAC over its canonical payload."""
+
+    signed = dict(report)
+    digest = hmac.new(_signing_key(key), canonical_payload(report), hashlib.sha256).hexdigest()
+    signed[SIGNATURE_FIELD] = SIGNATURE_PREFIX + digest
+    return signed
+
+
+def verify_signature(report: Any, key: Any) -> List[str]:
+    """Return [] for a matching signature, else the failure reason.
+
+    ``missing signature`` is separate from ``signature mismatch``: a key set on
+    the verifier must never silently accept an unsigned report, and a value
+    that is not a ``hmac-sha256:<hex>`` string is rejected by name.
+    """
+
+    if not isinstance(report, dict):
+        return ["report must be a JSON object"]
+    signature = report.get(SIGNATURE_FIELD)
+    if signature is None:
+        return ["missing signature"]
+    if not isinstance(signature, str) or not signature.startswith(SIGNATURE_PREFIX):
+        return ["field 'signature' must be a 'hmac-sha256:<hex>' string"]
+    hexdigest = signature[len(SIGNATURE_PREFIX):]
+    if len(hexdigest) != 64:
+        return ["field 'signature' must be a 'hmac-sha256:<hex>' string"]
+    try:
+        int(hexdigest, 16)
+    except ValueError:
+        return ["field 'signature' must be a 'hmac-sha256:<hex>' string"]
+    expected = SIGNATURE_PREFIX + hmac.new(
+        _signing_key(key), canonical_payload(report), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        return ["signature mismatch"]
+    return []
 
 
 def build_report(
-    results: Dict[str, Any], latency: Optional[Dict[str, Any]] = None
+    results: Dict[str, Any],
+    latency: Optional[Dict[str, Any]] = None,
+    key: Any = None,
 ) -> Dict[str, Any]:
-    """Build a complete envelope with its content hash."""
+    """Build a complete envelope with its content hash, signed when keyed."""
 
     report: Dict[str, Any] = {
         "schema": SCHEMA,
@@ -123,11 +188,18 @@ def build_report(
         "results": results,
     }
     report["content_hash"] = content_hash(report)
+    if key is not None:
+        report = sign_report(report, key)
     return report
 
 
-def verify_report(report: Any) -> List[str]:
-    """Return [] for a complete, untampered report, else the failure reasons."""
+def verify_report(report: Any, key: Any = None) -> List[str]:
+    """Return [] for a complete, untampered report, else the failure reasons.
+
+    The content hash is checked first and always. The signature is checked only
+    when ``key`` is given, so a report verifies byte-identically to before when
+    no key is configured.
+    """
 
     errors = validate_report(report)
     if errors:
@@ -138,6 +210,8 @@ def verify_report(report: Any) -> List[str]:
         return ["report contains a non-finite number"]
     if report["content_hash"] != expected:
         return ["content_hash mismatch"]
+    if key is not None:
+        return verify_signature(report, key)
     return []
 
 
@@ -269,6 +343,7 @@ def compare_reports(
     baseline: Dict[str, Any],
     current: Dict[str, Any],
     thresholds: Optional[Dict[str, float]] = None,
+    key: Any = None,
 ) -> List[Dict[str, Any]]:
     """Compare category scores; reject a baseline that does not verify first.
 
@@ -277,7 +352,7 @@ def compare_reports(
     Categories without an entry there are held to ``1.0``.
     """
 
-    errors = verify_report(baseline)
+    errors = verify_report(baseline, key)
     if errors:
         raise GateError("baseline rejected: " + "; ".join(errors))
     limits = dict(CATEGORY_THRESHOLDS)
@@ -349,7 +424,7 @@ def run_all_benchmarks() -> Dict[str, Any]:
         "multilingual": run_multilingual_suite(),
         "long-horizon": run_long_horizon(),
     }
-    return build_report(results)
+    return build_report(results, key=os.environ.get("LARES_BENCH_SIGNING_KEY") or None)
 
 
 def format_report_envelope(report: Dict[str, Any]) -> str:

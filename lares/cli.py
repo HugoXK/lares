@@ -8,6 +8,7 @@ and a proactive policy that respects the user.
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import sys
 import time
@@ -179,6 +180,12 @@ def ask(query: str) -> int:
     return 0
 
 
+def _bench_signing_key() -> Optional[str]:
+    """The bench signing key from the environment, or None when unset."""
+
+    return os.environ.get("LARES_BENCH_SIGNING_KEY") or None
+
+
 def bench(args: Optional[argparse.Namespace] = None) -> int:
     """Run CompanionBench, or calibrate judge labels against human labels."""
 
@@ -261,7 +268,7 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             except ValueError as error:
                 print(f"error: {error}", file=sys.stderr)
                 return 1
-            current_errors = verify_report(current)
+            current_errors = verify_report(current, _bench_signing_key())
             if current_errors:
                 print("error: current rejected: " + "; ".join(current_errors))
                 return 1
@@ -273,7 +280,7 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print(f"error: {error}", file=sys.stderr)
             return 2
         try:
-            rows = compare_reports(baseline, current, thresholds)
+            rows = compare_reports(baseline, current, thresholds, _bench_signing_key())
         except ThresholdBelowBaseline as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -321,7 +328,9 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         entries = loaded if isinstance(loaded, list) else [loaded]
         failures = []
         for index, entry in enumerate(entries):
-            failures.extend(f"{index}: {error}" for error in verify_report(entry))
+            failures.extend(
+                f"{index}: {error}" for error in verify_report(entry, _bench_signing_key())
+            )
         if failures:
             for failure in failures:
                 print(failure)
