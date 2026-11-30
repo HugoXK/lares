@@ -124,12 +124,47 @@ class GateTests(unittest.TestCase):
             self.assertIn("measured", row)
             self.assertIn("delta", row)
 
-    def test_threshold_override_is_data_driven(self):
-        baseline = _write(_report())
-        current = _write(_report(lambda results: results["adversarial"]["cases"][0].update(passed=False)))
+    def test_threshold_override_is_data_driven_against_the_baseline_score(self):
+        # The floor is the baseline artifact's own score, not a literal 1.0: a
+        # baseline that itself scores 0.5 in adversarial may be gated at 0.5.
+        def weaken(results):
+            results["adversarial"]["cases"][0]["passed"] = False
+
+        baseline = _write(_report(weaken))
+        current = _write(_report(weaken))
         code, out, _ = _gate(baseline, current, extra=["--threshold", "adversarial=0.5"])
         self.assertEqual(code, 0)
+        self.assertIn("measured=0.500", out)
         self.assertIn("threshold=0.500", out)
+
+    def test_threshold_below_the_baseline_score_is_refused_before_comparison(self):
+        path = _write(_report())
+        code, out, err = _gate(path, extra=["--threshold", "adversarial=0.5"])
+        self.assertEqual(code, 2)
+        self.assertIn(
+            "threshold for 'adversarial' (0.500) is below the pinned baseline score (1.000)",
+            err,
+        )
+        self.assertIn("regenerate the baseline in the same commit", err)
+        self.assertNotIn("measured=", out)
+        self.assertNotIn("regression:", out)
+
+    def test_threshold_at_the_baseline_score_stays_green(self):
+        path = _write(_report())
+        code, out, err = _gate(path, extra=["--threshold", "adversarial=1.0"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("adversarial    PASS measured=1.000 baseline=1.000 threshold=1.000", out)
+        self.assertIn("regression: none", out)
+
+    def test_threshold_above_the_baseline_score_takes_the_regression_path(self):
+        baseline = _write(_report())
+        current = _write(_report(lambda results: results["adversarial"]["cases"][0].update(passed=False)))
+        code, out, err = _gate(baseline, current, extra=["--threshold", "adversarial=1.5"])
+        self.assertEqual(code, 1)
+        self.assertIn("adversarial    FAIL measured=0.500 baseline=1.000 threshold=1.500", out)
+        self.assertIn("regression: adversarial", out)
+        self.assertNotIn("is below the pinned baseline score", out + err)
 
     def test_unknown_threshold_category_is_a_usage_error(self):
         path = _write(_report())
