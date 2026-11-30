@@ -116,6 +116,38 @@ class _LateWriter:
         return "answer"
 
 
+class _StreamingLeaf:
+    """Streams chunks, then publishes its own usage (or nothing at all)."""
+
+    provider = "openai-compatible"
+    model = "deepseek-chat"
+
+    def __init__(
+        self,
+        chunks,
+        *,
+        fail_after=None,
+        usage=None,
+        served="served-for-outer",
+        publish=True,
+    ):
+        self.chunks = list(chunks)
+        self.fail_after = fail_after
+        self.usage = usage
+        self.served = served
+        self.publish = publish
+        self.last_usage = None
+        self.last_model = None
+
+    def stream_reply(self, spec, memories, user_text, history=()):
+        for index, chunk in enumerate(self.chunks):
+            if self.fail_after is not None and index == self.fail_after:
+                raise RuntimeError("provider stream failed")
+            yield chunk
+        if self.publish:
+            publish_leaf_usage(self, self.served, self.usage)
+
+
 class LeafUsageIsolationTests(unittest.TestCase):
     """B1: usage belongs to the call, not to the gateway instance."""
 
@@ -154,7 +186,11 @@ class LeafUsageIsolationTests(unittest.TestCase):
         leaf.reply(SPEC, (), TEXT)
 
         row = self.repo.list_usage_records()[0]
-        self.assertEqual(row["estimated"], 1)
+        self.assertEqual(
+            row["estimated"],
+            1,
+            "a silent leaf must be estimated, never billed from another call's mirror",
+        )
         self.assertEqual(row["prompt_tokens"], estimate_tokens(TEXT))
         self.assertEqual(row["completion_tokens"], estimate_tokens("answer"))
         self.assertEqual(row["model"], "deepseek-chat")  # configured model, not last_model
@@ -192,6 +228,99 @@ class LeafUsageIsolationTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(dict(outer), {"model": "parent-model"})
         self.assertEqual(leaf.last_usage, {"prompt_tokens": 100, "completion_tokens": 50})
+
+
+class StreamSinkDetachTests(unittest.TestCase):
+    """F2: consumer code between chunks never publishes into this call's row."""
+
+    def setUp(self):
+        self.repo = InMemoryRepository()
+        self.recorder = UsageRecorder(self.repo, clock=lambda: 100.0)
+
+    def test_consumer_publish_then_inner_error_bills_own_estimate(self):
+        outer = ObservedGateway(
+            _StreamingLeaf(["first ", "second "], fail_after=1), self.recorder
+        )
+        intruder = _SilentLeaf()
+        stream = outer.stream_reply(SPEC, (), TEXT)
+        self.assertEqual(next(stream), "first ")
+        publish_leaf_usage(
+            intruder,
+            "served-for-someone-else",
+            {"prompt_tokens": 999_999, "completion_tokens": 999_999},
+        )
+        with self.assertRaises(RuntimeError):
+            next(stream)
+
+        rows = self.repo.list_usage_records()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["estimated"], 1)
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["prompt_tokens"], estimate_tokens(TEXT))
+        self.assertEqual(row["completion_tokens"], estimate_tokens("first "))
+        self.assertNotIn(999_999, (row["prompt_tokens"], row["completion_tokens"]))
+        self.assertEqual(row["model"], "deepseek-chat")
+        self.assertNotEqual(row["model"], "served-for-someone-else")
+        # The mirror is still written for single-call probes.
+        self.assertEqual(intruder.last_model, "served-for-someone-else")
+
+    def test_consumer_publish_does_not_displace_successful_outer_usage(self):
+        outer = ObservedGateway(
+            _StreamingLeaf(
+                ["hello ", "world"],
+                usage={"prompt_tokens": 10, "completion_tokens": 5},
+            ),
+            self.recorder,
+        )
+        intruder = _SilentLeaf()
+        stream = outer.stream_reply(SPEC, (), TEXT)
+        self.assertEqual(next(stream), "hello ")
+        publish_leaf_usage(
+            intruder,
+            "served-for-someone-else",
+            {"prompt_tokens": 999_999, "completion_tokens": 999_999},
+        )
+        self.assertEqual(list(stream), ["world"])
+
+        row = self.repo.list_usage_records()[0]
+        self.assertEqual(row["estimated"], 0)
+        self.assertEqual(row["prompt_tokens"], 10)
+        self.assertEqual(row["completion_tokens"], 5)
+        self.assertEqual(row["model"], "served-for-outer")
+        self.assertNotEqual(row["prompt_tokens"], 999_999)
+
+    def test_stream_without_publish_uses_text_estimates(self):
+        outer = ObservedGateway(
+            _StreamingLeaf(["hello ", "world"], publish=False), self.recorder
+        )
+        self.assertEqual("".join(outer.stream_reply(SPEC, (), TEXT)), "hello world")
+
+        row = self.repo.list_usage_records()[0]
+        self.assertEqual(row["estimated"], 1)
+        self.assertEqual(row["prompt_tokens"], estimate_tokens(TEXT))
+        self.assertEqual(row["completion_tokens"], estimate_tokens("hello world"))
+        # A no-publish row carries this call's text estimate, not zero counts.
+        self.assertGreater(row["prompt_tokens"], 0)
+        self.assertGreater(row["completion_tokens"], 0)
+
+    def test_empty_prompt_and_reply_estimate_to_zero(self):
+        outer = ObservedGateway(
+            _StreamingLeaf([""], publish=False), self.recorder
+        )
+        self.assertEqual("".join(outer.stream_reply(SPEC, (), "")), "")
+
+        row = self.repo.list_usage_records()[0]
+        self.assertEqual(row["estimated"], 1)
+        self.assertEqual((row["prompt_tokens"], row["completion_tokens"]), (0, 0))
+
+    def test_abandoned_stream_writes_no_row(self):
+        outer = ObservedGateway(_StreamingLeaf(["one ", "two"]), self.recorder)
+        stream = outer.stream_reply(SPEC, (), TEXT)
+        self.assertEqual(next(stream), "one ")
+        stream.close()
+
+        self.assertEqual(self.repo.list_usage_records(), [])
 
 
 class MetricsLabelTests(unittest.TestCase):

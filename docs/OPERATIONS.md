@@ -278,7 +278,9 @@ attempt. A retry is a second row; a fallback is priced against the secondary
 model that answered. Rows carry integer `cost_micros`, `price_version`,
 `estimated`, tenant/user/conversation/turn join keys, and `status`. Unknown
 models are still recorded at zero cost so an unpriced model is visible rather
-than silently dropped.
+than silently dropped. When a provider reports both cached-token shapes,
+`prompt_tokens_details.cached_tokens` wins over `prompt_cache_hit_tokens`; the
+two are never summed, so a cache hit is priced once.
 
 Ledger writes are best-effort: a database error increments
 `lares_usage_ledger_failures_total` and never fails the user's turn. Inspect the
