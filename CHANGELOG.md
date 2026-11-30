@@ -42,6 +42,13 @@ record.
   with spend, unbilled attempts, and the estimated spend still exposed to
   provider reconciliation. SQLite and Postgres aggregate in SQL; `--json`
   exposes the same structure for dashboards.
+- **Stripe metered export (P02 slice 5, #4)**: `lares usage export` writes one
+  deterministic meter event per `(tenant, UTC month)` with a stable identifier,
+  the stored USD micro-cost as Stripe's decimal `value`, a timestamp capped at
+  export time, and a checksummed manifest; `--format csv` emits the same rows
+  for finance. The command is a file export, not a network call. Tenants with
+  spend and no customer id fail unless `--allow-missing-customers` is passed;
+  zero-cost periods remain reconciliation rows without events.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must

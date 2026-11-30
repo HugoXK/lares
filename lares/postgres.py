@@ -1114,6 +1114,8 @@ class PostgresRepository(SqliteRepository):
             "character": "COALESCE(character_id, 'unknown')",
             "day": "to_char(to_timestamp(created_at) AT TIME ZONE 'UTC', "
             "'YYYY-MM-DD')",
+            "month": "to_char(to_timestamp(created_at) AT TIME ZONE 'UTC', "
+            "'YYYY-MM')",
         }[key_name]
         clauses = ["tenant_id = %s"]
         params: List[Any] = [tenant_id]

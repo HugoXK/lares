@@ -1,0 +1,252 @@
+"""Deterministic Stripe metered-usage export over the ledger.
+
+The export is a file, not a network call: an operator (or a billing worker)
+posts each ``events`` entry to Stripe's ``/v1/billing/meter_events`` endpoint.
+One event is keyed by ``(tenant, UTC month)`` and carries the stored micro-cost,
+so retries are deduplicated by ``identifier`` and a report never re-prices
+history.
+
+Costs are USD micros because that is the unit of the published price book. The
+effective-dated currency holder arrives with the price-book slice; labelling an
+export in another currency before then would be a lie, so the currency is fixed
+at ``usd``.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from .errors import BadRequest
+
+EXPORT_PROVIDER = "stripe"
+EXPORT_VERSION = 1
+EXPORT_CURRENCY = "usd"
+DEFAULT_EVENT_NAME = "lares_usage"
+
+
+def load_customer_map(path: str) -> Dict[str, str]:
+    """Read ``{"tenant": "cus_..."}`` from a JSON file."""
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise BadRequest(f"cannot read customer map {path!r}: {error}") from error
+    if not isinstance(value, dict):
+        raise BadRequest("customer map must be a JSON object of tenant -> customer id")
+    mapping: Dict[str, str] = {}
+    for tenant, customer in value.items():
+        text = str(customer or "").strip()
+        if not text:
+            raise BadRequest(f"customer map entry {tenant!r} is empty")
+        mapping[str(tenant)] = text
+    return mapping
+
+
+def meter_identifier(tenant: str, period: str, event_name: str) -> str:
+    """Stable idempotency key for one (tenant, period) meter event."""
+
+    digest = hashlib.sha256(
+        ("\x1f".join((event_name, tenant, period))).encode("utf-8")
+    ).hexdigest()[:40]
+    return "lares-usage-" + digest
+
+
+def _period_end(period: str) -> int:
+    try:
+        year_text, month_text = period.split("-", 1)
+        year, month = int(year_text), int(month_text)
+        if not 1 <= month <= 12:
+            raise ValueError("month out of range")
+    except (TypeError, ValueError) as error:
+        raise BadRequest(f"invalid usage period {period!r}") from error
+    if month == 12:
+        end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        end = datetime(year, month + 1, 1, tzinfo=timezone.utc)
+    return int(end.timestamp())
+
+
+def _canonical(value: Any) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _checksum(document: Dict[str, Any]) -> str:
+    payload = {
+        "currency": document["currency"],
+        "event_name": document["event_name"],
+        "rows": document["rows"],
+        "since": document["since"],
+        "totals": document["totals"],
+        "until": document["until"],
+        "version": document["version"],
+    }
+    return "sha256:" + hashlib.sha256(_canonical(payload)).hexdigest()
+
+
+def verify_stripe_export(document: Dict[str, Any]) -> bool:
+    """Recompute the manifest checksum; false means the file was edited."""
+
+    expected = str(document.get("checksum") or "")
+    return bool(expected) and expected == _checksum(document)
+
+
+def _usd(micros: int) -> float:
+    return round(int(micros) / 1_000_000.0, 6)
+
+
+def build_stripe_export(
+    repository: Any,
+    *,
+    since: Optional[float] = None,
+    until: Optional[float] = None,
+    customer_map: Optional[Dict[str, str]] = None,
+    event_name: str = DEFAULT_EVENT_NAME,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Aggregate the window into one billable event per tenant and month."""
+
+    name = str(event_name or DEFAULT_EVENT_NAME).strip() or DEFAULT_EVENT_NAME
+    customers = dict(customer_map or {})
+    current = int(now if now is not None else datetime.now(timezone.utc).timestamp())
+    rows: List[Dict[str, Any]] = []
+    events: List[Dict[str, Any]] = []
+    missing: List[str] = []
+    zero_cost = 0
+    totals = {
+        "records": 0,
+        "cost_micros": 0,
+        "estimated_records": 0,
+        "estimated_cost_micros": 0,
+        "unbilled_records": 0,
+    }
+
+    for tenant in repository.list_usage_tenants(since=since, until=until):
+        tenant_id = str(tenant)
+        buckets = repository.usage_totals(
+            tenant_id, since=since, until=until, group_by="month"
+        )
+        for bucket in buckets:
+            period = str(bucket.get("group") or "")
+            cost_micros = int(bucket.get("cost_micros") or 0)
+            row: Dict[str, Any] = {
+                "tenant": tenant_id,
+                "period": period,
+                "currency": EXPORT_CURRENCY,
+                "cost_micros": cost_micros,
+                "cost_usd": _usd(cost_micros),
+                "records": int(bucket.get("records") or 0),
+                "estimated_records": int(bucket.get("estimated_records") or 0),
+                "unbilled_records": int(bucket.get("unbilled_records") or 0),
+                "customer_id": None,
+                "identifier": None,
+            }
+            totals["records"] += row["records"]
+            totals["cost_micros"] += cost_micros
+            totals["estimated_records"] += row["estimated_records"]
+            totals["estimated_cost_micros"] += int(
+                bucket.get("estimated_cost_micros") or 0
+            )
+            totals["unbilled_records"] += row["unbilled_records"]
+
+            customer = customers.get(tenant_id)
+            if cost_micros <= 0:
+                # Nothing to bill; keep the reconciliation row but emit no event.
+                zero_cost += 1
+                rows.append(row)
+                continue
+            if not customer:
+                if tenant_id not in missing:
+                    missing.append(tenant_id)
+                rows.append(row)
+                continue
+            identifier = meter_identifier(tenant_id, period, name)
+            timestamp = min(_period_end(period), current)
+            row["customer_id"] = customer
+            row["identifier"] = identifier
+            rows.append(row)
+            events.append(
+                {
+                    "identifier": identifier,
+                    "event_name": name,
+                    "payload": {
+                        "stripe_customer_id": customer,
+                        "value": f"{cost_micros / 1_000_000:.6f}",
+                        "timestamp": timestamp,
+                    },
+                }
+            )
+
+    totals["cost_usd"] = _usd(totals["cost_micros"])
+    totals["estimated_cost_usd"] = _usd(totals["estimated_cost_micros"])
+    document: Dict[str, Any] = {
+        "provider": EXPORT_PROVIDER,
+        "version": EXPORT_VERSION,
+        "currency": EXPORT_CURRENCY,
+        "event_name": name,
+        "since": since,
+        "until": until,
+        "rows": rows,
+        "events": events,
+        "totals": totals,
+        "missing_customers": missing,
+        "zero_cost_periods": zero_cost,
+    }
+    document["checksum"] = _checksum(document)
+    return document
+
+
+def export_csv(document: Dict[str, Any]) -> str:
+    """Finance-friendly rows; totals are the sum of ``cost_usd``."""
+
+    buffer = io.StringIO()
+    fields = [
+        "tenant",
+        "period",
+        "currency",
+        "cost_micros",
+        "cost_usd",
+        "records",
+        "estimated_records",
+        "unbilled_records",
+        "customer_id",
+        "identifier",
+    ]
+    writer = csv.DictWriter(buffer, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for row in document["rows"]:
+        value = dict(row)
+        for field in ("tenant", "customer_id", "identifier"):
+            # Spreadsheet formula injection: tenant/customer ids are external
+            # input and a leading "=" must not execute when finance opens the CSV.
+            text = "" if value.get(field) is None else str(value[field])
+            if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+                text = "'" + text
+            value[field] = text
+        writer.writerow(value)
+    return buffer.getvalue()
+
+
+def render_export(document: Dict[str, Any], *, as_csv: bool = False) -> str:
+    if as_csv:
+        return export_csv(document)
+    return json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)
+
+
+__all__ = [
+    "DEFAULT_EVENT_NAME",
+    "EXPORT_CURRENCY",
+    "build_stripe_export",
+    "export_csv",
+    "load_customer_map",
+    "meter_identifier",
+    "render_export",
+    "verify_stripe_export",
+]

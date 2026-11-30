@@ -321,7 +321,24 @@ lares usage report --tenant acme --from 2026-11-01 --to 2026-11-30 \
 # still rests on local estimates. Until a provider invoice is reconciled,
 # unreconciled_estimated_usd is the amount that can still move.
 lares audit usage --from 2026-11-01 --to 2026-11-30
+
+# Stripe metered export: one event per tenant and UTC month. The identifier is
+# stable, so posting the same file twice is deduplicated by Stripe.
+lares usage export --from 2026-11-01 --to 2026-11-30 \
+  --customers stripe-customers.json --out usage-stripe.json
+
+# Finance CSV with the same rows (and the same totals).
+lares usage export --from 2026-11-01 --to 2026-11-30 \
+  --customers stripe-customers.json --format csv --out usage.csv
 ```
+
+The export is a file, not a network call: post each `events` entry to Stripe's
+`/v1/billing/meter_events`. `stripe-customers.json` maps tenant id to
+`cus_...`; a tenant with spend and no mapping is an error unless
+`--allow-missing-customers` is passed, in which case its reconciliation row is
+still written without an event. Zero-cost periods are rows without events. The
+document checksum covers the rows, totals, window, and currency, so an edited
+file fails `verify_stripe_export`.
 
 `--from`/`--to` accept `YYYY-MM-DD` (UTC), ISO-8601 timestamps, or epoch
 seconds. A date-only `--to` includes that whole UTC day. Aggregation runs in

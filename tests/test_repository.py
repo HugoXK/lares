@@ -296,6 +296,10 @@ class RepositoryContract:
         self.assertEqual(
             self.repo.usage_totals("a", group_by="day")[0]["records"], 2
         )
+        self.assertEqual(
+            [row["group"] for row in self.repo.usage_totals("a", group_by="month")],
+            ["1970-01"],
+        )
         characters = self.repo.usage_totals("a", group_by="character")
         self.assertEqual([row["group"] for row in characters], ["char-1"])
         self.assertEqual(characters[0]["records"], 2)
