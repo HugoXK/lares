@@ -217,6 +217,26 @@ field **except `latency` and `content_hash`**: same inputs give the same hash
 even when wall time differs, while a changed `seed` or result changes it;
 `latency` stays required — completeness and hash coverage are separate rules.
 
+### Signed reports (P64j)
+
+`LARES_BENCH_SIGNING_KEY` signs the envelope: `bench all` adds
+`signature = "hmac-sha256:<64 hex>"`, an HMAC over the same canonical JSON the
+content hash covers. `signature` is excluded from the hash, so `content_hash` is
+identical before and after signing, and `bench verify` checks the hash first and
+the signature second.
+
+With a key set, an entry that carries no signature fails as `missing signature`,
+one signed with another key fails as `signature mismatch`, and a malformed value
+fails as `field 'signature' must be a 'hmac-sha256:<hex>' string` — all exit
+`1`. `bench gate` applies the same rule to its baseline and `--current` report.
+With no key configured the output is byte-identical to before, so the pinned
+baseline and `tests/fixtures/bench_report.json` keep verifying.
+
+A signature proves origin — the report came from someone holding the key — not
+reproducibility: re-run the suites and compare `content_hash` for that. The key
+is never printed, echoed or written into the report; only the hex digest is
+stored.
+
 Rejections name the failure: `missing field 'model.id'`, `content_hash
 mismatch`, `report contains a non-finite number`, and — since P64f admission —
 `field 'seed' must be an integer`, `field 'model.id' must be a non-empty string`,

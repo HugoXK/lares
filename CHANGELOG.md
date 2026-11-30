@@ -151,6 +151,11 @@ record.
   nested `languages` block with its own kappa/CI/counts, so a pooled number
   cannot hide a weak language; `--min-kappa` failures name
   `dimension/language`. Single-language output is unchanged.
+- **Signed bench reports (P64j, #181)**: `LARES_BENCH_SIGNING_KEY` makes
+  `bench all` sign the envelope with `hmac-sha256:<64 hex>` over the same
+  canonical JSON the content hash covers; `bench verify` and `bench gate` reject
+  `missing signature` / `signature mismatch` when a key is set, and stay
+  byte-identical to before when it is not. stdlib `hmac`/`hashlib` only.
 - **Scheduler**: reference proactive scheduler with idle detection.
 - **Packaging**: Dockerfile, docker-compose, non-root image, healthcheck,
   graceful SIGTERM shutdown, dependency-free load smoke, coverage gate, CI smoke
