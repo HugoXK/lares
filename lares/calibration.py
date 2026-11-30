@@ -129,7 +129,23 @@ def cohen_kappa(
     return point, max(-1.0, min(point, percentile(0.025))), min(1.0, max(point, percentile(0.975)))
 
 
-def _dimension_report(dimension: str, cases: Sequence[Case], threshold: float) -> Dict[str, Any]:
+def _kappa_floor(min_kappa: Optional[float]) -> Optional[float]:
+    if min_kappa is None:
+        return None
+    if isinstance(min_kappa, bool) or not isinstance(min_kappa, (int, float)):
+        raise CalibrationError("min_kappa must be a number within [-1, 1]")
+    value = float(min_kappa)
+    if not -1.0 <= value <= 1.0:
+        raise CalibrationError("min_kappa must be within [-1, 1]")
+    return value
+
+
+def _dimension_report(
+    dimension: str,
+    cases: Sequence[Case],
+    threshold: float,
+    min_kappa: Optional[float] = None,
+) -> Dict[str, Any]:
     answered = [c for c in cases if c.judge_label is not None and c.confidence >= threshold]
     human = [c.human_label for c in answered]
     judge = [c.judge_label or ABSTAIN for c in answered]
@@ -141,6 +157,7 @@ def _dimension_report(dimension: str, cases: Sequence[Case], threshold: float) -
         agreement = 0
     return {
         "dimension": dimension, "kappa": kappa, "ci_low": low, "ci_high": high,
+        "passed": min_kappa is None or kappa >= min_kappa,
         "total": len(cases), "answered": len(answered),
         "abstained": len(cases) - len(answered), "agreement": int(agreement),
         "human_counts": dict(sorted(Counter(human).items())),
@@ -148,26 +165,42 @@ def _dimension_report(dimension: str, cases: Sequence[Case], threshold: float) -
     }
 
 
-def calibrate(cases: Sequence[Case], *, threshold: Optional[float] = None) -> Dict[str, Any]:
-    """Per-dimension kappa/CI/counts plus a totals block."""
+def calibrate(
+    cases: Sequence[Case],
+    *,
+    threshold: Optional[float] = None,
+    min_kappa: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Per-dimension kappa/CI/counts plus a totals block.
+
+    ``min_kappa`` is opt-in: when given, each row carries ``passed`` against
+    that floor. Without it no floor exists, so every row is vacuously ``passed``
+    and the caller's exit code stays 0 (the default behaviour).
+    """
 
     limit = DEFAULT_ABSTAIN_THRESHOLD if threshold is None else threshold
     if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not 0.0 <= float(limit) <= 1.0:
         raise CalibrationError("threshold must be a number within [0, 1]")
     limit = float(limit)
+    floor = _kappa_floor(min_kappa)
     grouped: Dict[str, List[Case]] = {}
     for case in cases:
         grouped.setdefault(case.dimension, []).append(case)
-    dimensions = [_dimension_report(name, grouped[name], limit) for name in sorted(grouped)]
+    dimensions = [_dimension_report(name, grouped[name], limit, floor) for name in sorted(grouped)]
     totals = {
         key: sum(row[key] for row in dimensions)
         for key in ("total", "answered", "abstained", "agreement")
     }
-    return {"threshold": limit, "dimensions": dimensions, "totals": totals}
+    return {"threshold": limit, "min_kappa": floor, "dimensions": dimensions, "totals": totals}
 
 
-def calibrate_file(path: str, *, threshold: Optional[float] = None) -> Dict[str, Any]:
-    return calibrate(load_cases(path), threshold=threshold)
+def calibrate_file(
+    path: str,
+    *,
+    threshold: Optional[float] = None,
+    min_kappa: Optional[float] = None,
+) -> Dict[str, Any]:
+    return calibrate(load_cases(path), threshold=threshold, min_kappa=min_kappa)
 
 
 def format_calibration(report: Dict[str, Any]) -> str:
@@ -182,4 +215,9 @@ def format_calibration(report: Dict[str, Any]) -> str:
     totals = report["totals"]
     lines.append("total %d  answered %d  abstained %d  agreement %d" % (
         totals["total"], totals["answered"], totals["abstained"], totals["agreement"]))
+    floor = report.get("min_kappa")
+    if floor is not None:
+        for row in report["dimensions"]:
+            if not row["passed"]:
+                lines.append("%s kappa %+.3f < %.3f" % (row["dimension"], row["kappa"], floor))
     return "\n".join(lines)
