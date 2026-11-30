@@ -1263,14 +1263,19 @@ class InMemoryRepository:
         keep = set(keep_types)
         kept: List[Dict[str, Any]] = []
         removed = 0
-        for event in self.events:
-            if float(event.get("created_at") or 0.0) < before and event.get(
-                "type"
-            ) not in keep:
-                removed += 1
-                continue
-            kept.append(event)
-        self.events = kept
+        # Rebuild and rebind under the same lock as ``hard_delete_user_data``'s
+        # index scan/delete (#170): without it a prune landing mid-erase
+        # replaces the list the erase's indexes were computed against, so the
+        # erase deletes a row it did not select and leaves the doomed one live.
+        with self._list_lock:
+            for event in self.events:
+                if float(event.get("created_at") or 0.0) < before and event.get(
+                    "type"
+                ) not in keep:
+                    removed += 1
+                    continue
+                kept.append(event)
+            self.events = kept
         return removed
 
     def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int:
