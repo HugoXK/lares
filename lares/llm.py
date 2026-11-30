@@ -14,6 +14,7 @@ No third-party HTTP dependency: only ``urllib`` from the standard library.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import urllib.error
@@ -28,6 +29,7 @@ from .usage import ObservedGateway, attempt_context, publish_leaf_usage
 
 DEFAULT_MAX_HISTORY_CHARS = 2400
 _CHUNK_RE = re.compile(r"\S+\s*|\s+")
+LOGGER = logging.getLogger("lares.llm")
 
 
 def _memory_block(memories: Sequence[Memory]) -> str:
@@ -157,14 +159,20 @@ def _normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
         return None
 
 
-def _consume_sse_frames(buffer: bytes) -> "tuple[List[str], bytes, bool]":
+def _consume_sse_frames(
+    buffer: bytes,
+) -> "tuple[List[str], bytes, bool, Optional[Dict[str, Any]], Optional[str]]":
     """Parse complete SSE frames from ``buffer``.
 
-    Returns ``(deltas, remaining, done)``: the content deltas found, the
-    unconsumed tail, and whether the stream terminator was seen.
+    Returns ``(deltas, remaining, done, usage, model)``: the content deltas
+    found, the unconsumed tail, whether the stream terminator was seen, the
+    latest provider ``usage`` object (the include-usage final chunk), and the
+    served model when the provider reports one.
     """
 
     deltas: List[str] = []
+    usage: Optional[Dict[str, Any]] = None
+    served_model: Optional[str] = None
     while b"\n" in buffer:
         raw, _, buffer = buffer.partition(b"\n")
         line = raw.strip(b"\r").strip()
@@ -172,15 +180,26 @@ def _consume_sse_frames(buffer: bytes) -> "tuple[List[str], bytes, bool]":
             continue
         data = line[5:].strip()
         if data == b"[DONE]":
-            return deltas, buffer, True
+            return deltas, buffer, True, usage, served_model
         try:
             payload = json.loads(data.decode("utf-8"))
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        candidate = payload.get("usage")
+        if isinstance(candidate, dict):
+            usage = candidate
+        reported_model = payload.get("model")
+        if reported_model:
+            served_model = str(reported_model)
+        try:
             delta = payload["choices"][0]["delta"].get("content")
-        except (ValueError, KeyError, IndexError, TypeError):
+        except (KeyError, IndexError, TypeError):
             continue
         if delta:
             deltas.append(str(delta))
-    return deltas, buffer, False
+    return deltas, buffer, False, usage, served_model
 
 
 class OpenAICompatibleGateway:
@@ -199,6 +218,7 @@ class OpenAICompatibleGateway:
         temperature: float = 0.85,
         max_tokens: int = 512,
         max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        stream_include_usage: bool = True,
     ) -> None:
         if not base_url:
             raise ValueError("base_url is required")
@@ -211,6 +231,7 @@ class OpenAICompatibleGateway:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.max_history_chars = max_history_chars
+        self.stream_include_usage = bool(stream_include_usage)
         # Probe mirror only: billing reads the per-call context sink, never
         # these fields, because one gateway is shared by concurrent calls.
         self.last_usage: Optional[Dict[str, int]] = None
@@ -244,16 +265,65 @@ class OpenAICompatibleGateway:
         )
 
     @staticmethod
-    def _http_error(error: urllib.error.HTTPError) -> UpstreamError:
-        detail = ""
+    def _read_error_detail(error: urllib.error.HTTPError) -> str:
         try:
-            detail = error.read().decode("utf-8")[:500]
+            return error.read().decode("utf-8")[:500]
         except Exception:
-            detail = ""
+            return ""
+
+    @classmethod
+    def _http_error(
+        cls,
+        error: urllib.error.HTTPError,
+        *,
+        detail: Optional[str] = None,
+    ) -> UpstreamError:
+        if detail is None:
+            detail = cls._read_error_detail(error)
         return UpstreamError(
             f"model provider returned HTTP {error.code}",
             extra={"provider_status": error.code, "detail": detail},
         )
+
+    def _open_stream(self, body: Dict[str, Any]) -> Any:
+        """Open a stream, falling back once if the provider rejects usage.
+
+        Some OpenAI-compatible servers treat an unknown ``stream_options``
+        field as a hard 400. The request has not produced any token at that
+        point, so retrying without the field is safe and avoids an outage for
+        an otherwise compatible provider. The capability is cached on the
+        instance: subsequent streams go straight to the working shape.
+        """
+
+        try:
+            return urllib.request.urlopen(
+                self._request(body), timeout=self.timeout
+            )
+        except urllib.error.HTTPError as error:
+            if not (self.stream_include_usage and error.code in (400, 422)):
+                raise self._http_error(error)
+            detail = self._read_error_detail(error)
+            lowered = detail.lower()
+            if "stream_options" not in lowered and "include_usage" not in lowered:
+                raise self._http_error(error, detail=detail)
+            LOGGER.warning(
+                "provider rejected stream_options.include_usage; "
+                "retrying without the usage request"
+            )
+            self.stream_include_usage = False
+            body.pop("stream_options", None)
+            try:
+                return urllib.request.urlopen(
+                    self._request(body), timeout=self.timeout
+                )
+            except urllib.error.HTTPError as retry_error:
+                raise self._http_error(retry_error)
+            except UpstreamError:
+                raise
+            except Exception as retry_error:
+                raise UpstreamError(
+                    f"model stream call failed: {retry_error}"
+                )
 
     def reply(
         self,
@@ -314,22 +384,26 @@ class OpenAICompatibleGateway:
             "max_tokens": self.max_tokens,
             "stream": True,
         }
+        if self.stream_include_usage:
+            # OpenAI-compatible providers report final token usage in a last
+            # chunk with an empty ``choices`` list. Without it every streamed
+            # row is an estimate; see LARES_STREAM_INCLUDE_USAGE for providers
+            # that reject the field.
+            body["stream_options"] = {"include_usage": True}
         # Reset the probe mirror; billing never reads it (see publish_leaf_usage).
         self.last_usage = None
         self.last_model = None
 
         try:
-            response = urllib.request.urlopen(
-                self._request(body), timeout=self.timeout
-            )
-        except urllib.error.HTTPError as error:
-            raise self._http_error(error)
+            response = self._open_stream(body)
         except UpstreamError:
             raise
         except Exception as error:
             raise UpstreamError(f"model stream call failed: {error}")
 
         produced = False
+        observed_usage: Optional[Dict[str, Any]] = None
+        served_model: Optional[str] = None
         try:
             with response:
                 buffer = b""
@@ -338,7 +412,11 @@ class OpenAICompatibleGateway:
                     if not chunk:
                         break
                     buffer += chunk
-                    deltas, buffer, done = _consume_sse_frames(buffer)
+                    deltas, buffer, done, usage, model = _consume_sse_frames(buffer)
+                    if usage is not None:
+                        observed_usage = usage
+                    if model:
+                        served_model = model
                     for delta in deltas:
                         produced = True
                         yield str(delta)
@@ -351,9 +429,13 @@ class OpenAICompatibleGateway:
 
         if not produced:
             raise UpstreamError("model returned an empty stream")
-        # The streaming request asks for no usage block, so there is nothing to
-        # publish but the model that answered; the row is marked estimated.
-        publish_leaf_usage(self, self.model, None)
+        # The include-usage chunk carries exact tokens when the provider
+        # supports it; otherwise ``None`` leaves the ledger row estimated.
+        publish_leaf_usage(
+            self,
+            served_model or self.model,
+            _normalize_usage(observed_usage),
+        )
 
 
 def build_gateway(
@@ -380,6 +462,9 @@ def build_gateway(
     resolved_key = api_key or (config.model_api_key if config else None)
     resolved_model = model or (config.model_name if config else "deepseek-chat")
     resolved_timeout = timeout or (config.model_timeout if config else 30.0)
+    resolved_include_usage = (
+        config.stream_include_usage if config is not None else True
+    )
 
     def observed(leaf: ModelGateway) -> ModelGateway:
         if usage_recorder is None:
@@ -390,7 +475,11 @@ def build_gateway(
     if resolved_base and resolved_key:
         primary = observed(
             OpenAICompatibleGateway(
-                resolved_base, resolved_key, resolved_model, timeout=resolved_timeout
+                resolved_base,
+                resolved_key,
+                resolved_model,
+                timeout=resolved_timeout,
+                stream_include_usage=resolved_include_usage,
             )
         )
     else:
@@ -411,6 +500,7 @@ def build_gateway(
                 fallback_key,
                 fallback_model or resolved_model,
                 timeout=resolved_timeout,
+                stream_include_usage=resolved_include_usage,
             )
         )
         if retries > 0:

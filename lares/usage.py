@@ -406,7 +406,13 @@ class ObservedGateway:
         attempt: Optional[int] = None,
     ) -> None:
         captured = dict(usage) if isinstance(usage, dict) else {}
-        has_provider_usage = bool(captured)
+        # A leaf publishes the served model even when the provider reported no
+        # usage. Model-only means the token counts below are estimates, so the
+        # row must not be labelled as provider-reported.
+        has_provider_usage = (
+            captured.get("prompt_tokens") is not None
+            or captured.get("completion_tokens") is not None
+        )
         prompt_tokens = int(
             captured.get("prompt_tokens") or estimate_tokens(prompt_text)
         )
@@ -476,6 +482,7 @@ class ObservedGateway:
         started = time.perf_counter()
         attempt = _attempt_var.get()
         parts: list = []
+        recorded = False
         with leaf_usage() as observed:
             try:
                 for delta in self.inner.stream_reply(
@@ -487,6 +494,21 @@ class ObservedGateway:
                     # restore it when the next delta is requested.
                     with _suspended_leaf_usage():
                         yield str(delta)
+            except GeneratorExit:
+                # The consumer disconnected. The leaf never reached its final
+                # usage chunk, so bill the delivered text as a documented lower
+                # bound rather than dropping the attempt.
+                self._record(
+                    prompt_text=prompt,
+                    reply_text="".join(parts),
+                    started=started,
+                    status="ok",
+                    error_class="client_disconnect",
+                    usage=dict(observed),
+                    attempt=attempt,
+                )
+                recorded = True
+                raise
             except Exception as error:
                 self._record(
                     prompt_text=prompt,
@@ -497,15 +519,18 @@ class ObservedGateway:
                     usage=dict(observed),
                     attempt=attempt,
                 )
+                recorded = True
                 raise
-            self._record(
-                prompt_text=prompt,
-                reply_text="".join(parts),
-                started=started,
-                status="ok",
-                usage=dict(observed),
-                attempt=attempt,
-            )
+            finally:
+                if not recorded:
+                    self._record(
+                        prompt_text=prompt,
+                        reply_text="".join(parts),
+                        started=started,
+                        status="ok",
+                        usage=dict(observed),
+                        attempt=attempt,
+                    )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)

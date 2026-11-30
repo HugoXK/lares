@@ -91,6 +91,17 @@ class ConfigTests(unittest.TestCase):
         ):
             self.assertEqual(Config.from_env().idempotency_ttl, 3600)
 
+    def test_stream_include_usage_defaults_on_and_can_be_disabled(self):
+        self.assertTrue(Config().stream_include_usage)
+        with patch.dict(
+            os.environ, {"LARES_STREAM_INCLUDE_USAGE": "false"}, clear=False
+        ):
+            self.assertFalse(Config.from_env().stream_include_usage)
+        with patch.dict(
+            os.environ, {"LARES_STREAM_INCLUDE_USAGE": "1"}, clear=False
+        ):
+            self.assertTrue(Config.from_env().stream_include_usage)
+
 
 if __name__ == "__main__":
     unittest.main()

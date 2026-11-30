@@ -473,6 +473,12 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     self._sse(str(event), frame.get("payload") or {})
         finally:
+            # A client that vanishes mid-stream leaves the generator suspended
+            # at a yield. Close it here so the partial attempt is billed instead
+            # of waiting for GC to finalize the frame.
+            close = getattr(handle.events, "close", None)
+            if close is not None:
+                close()
             self.server.app.clear_principal()
 
     def _sse(self, event: str, data: Dict[str, Any]) -> None:

@@ -415,6 +415,7 @@ python3 -m lares serve --port 8787
 | `LARES_MODEL_FALLBACK_BASE_URL` | 未设置 | 备用供应商 base URL |
 | `LARES_MODEL_FALLBACK_API_KEY` | 未设置 | 备用供应商 key |
 | `LARES_MODEL_FALLBACK_NAME` | 未设置 | 备用模型 id |
+| `LARES_STREAM_INCLUDE_USAGE` | `true` | 流式请求返回最终 usage 块 |
 | `LARES_EMBEDDING_BASE_URL` | 未设置 | OpenAI 兼容 embeddings 端点 |
 | `LARES_EMBEDDING_API_KEY` | 未设置 | embeddings API key |
 | `LARES_EMBEDDING_MODEL` | 未设置 | embeddings 模型 id |

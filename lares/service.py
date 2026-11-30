@@ -1107,13 +1107,15 @@ class App:
             conversation_id=context["conversation"]["id"],
             turn_id=str(context["turn"]),
         ):
+            stream = None
             try:
-                for delta in streamer(
+                stream = streamer(
                     context["spec"],
                     used,
                     context["text"],
                     history=context["history"],
-                ):
+                )
+                for delta in stream:
                     if first_delta:
                         first_delta = False
                         self.metrics.observe(
@@ -1133,6 +1135,12 @@ class App:
                     "payload": {"code": error.code, "message": error.message},
                 }
             finally:
+                # Close the leaf while the usage context is still installed:
+                # a disconnect must bill the partial attempt with this turn's
+                # tenant/conversation join keys, not defaults.
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
                 reply = "".join(parts)
                 if not reply.strip():
                     reply = STREAM_ERROR_REPLY

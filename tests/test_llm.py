@@ -19,6 +19,7 @@ from lares.llm import (
 from lares.memory import new_memory
 from lares.observability import Metrics
 from lares.persona import PersonaSpec
+from lares.usage import leaf_usage
 
 SPEC = PersonaSpec.from_card(
     {
@@ -181,6 +182,127 @@ class LLMTests(unittest.TestCase):
             deltas = list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
 
         self.assertEqual("".join(deltas), "You are back.")
+
+    def test_openai_stream_requests_and_publishes_include_usage(self):
+        captured = {}
+        lines = [
+            'data: {"model":"deepseek-chat","choices":[{"delta":{"content":"You"}}]}\n',
+            "\n",
+            'data: {"model":"deepseek-chat","choices":[],"usage":'
+            '{"prompt_tokens":7,"completion_tokens":2,'
+            '"prompt_tokens_details":{"cached_tokens":1}}}\n',
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        ]
+
+        class CapturingStreamResponse(FakeStreamResponse):
+            def __init__(self, request):
+                captured.update(json.loads(request.data.decode("utf-8")))
+                super().__init__(lines)
+
+        with patch(
+            "lares.llm.urllib.request.urlopen",
+            side_effect=lambda request, timeout=None: CapturingStreamResponse(request),
+        ):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1", "key", "model"
+            )
+            with leaf_usage() as observed:
+                deltas = list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+
+        self.assertEqual(captured["stream_options"], {"include_usage": True})
+        self.assertEqual("".join(deltas), "You")
+        self.assertEqual(observed["model"], "deepseek-chat")
+        self.assertEqual(observed["prompt_tokens"], 7)
+        self.assertEqual(observed["completion_tokens"], 2)
+        self.assertEqual(observed["cached_tokens"], 1)
+
+    def test_openai_stream_can_disable_include_usage(self):
+        captured = {}
+        lines = [
+            'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+            "data: [DONE]\n\n",
+        ]
+
+        class CapturingStreamResponse(FakeStreamResponse):
+            def __init__(self, request):
+                captured.update(json.loads(request.data.decode("utf-8")))
+                super().__init__(lines)
+
+        with patch(
+            "lares.llm.urllib.request.urlopen",
+            side_effect=lambda request, timeout=None: CapturingStreamResponse(request),
+        ):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1",
+                "key",
+                "model",
+                stream_include_usage=False,
+            )
+            self.assertEqual(
+                "".join(gateway.stream_reply(SPEC, [MEMORY], "hello")), "ok"
+            )
+
+        self.assertNotIn("stream_options", captured)
+
+    def test_stream_falls_back_when_provider_rejects_stream_options(self):
+        bodies = []
+        lines = [
+            'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+            "data: [DONE]\n\n",
+        ]
+        error = urllib.error.HTTPError(
+            "https://example.test",
+            400,
+            "bad request",
+            {},
+            io.BytesIO(b'unknown field "stream_options"'),
+        )
+        responses = [error, FakeStreamResponse(lines)]
+
+        def open_url(request, timeout=None):
+            bodies.append(json.loads(request.data.decode("utf-8")))
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with patch("lares.llm.urllib.request.urlopen", side_effect=open_url):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1", "key", "model"
+            )
+            with self.assertLogs("lares.llm", level="WARNING") as captured:
+                deltas = list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+
+        self.assertIn("rejected stream_options.include_usage", captured.output[0])
+
+        self.assertEqual("".join(deltas), "ok")
+        self.assertEqual(bodies[0]["stream_options"], {"include_usage": True})
+        self.assertNotIn("stream_options", bodies[1])
+        self.assertFalse(gateway.stream_include_usage)
+
+    def test_stream_does_not_retry_unrelated_http_errors(self):
+        calls = []
+
+        def open_url(request, timeout=None):
+            calls.append(1)
+            raise urllib.error.HTTPError(
+                "https://example.test",
+                400,
+                "bad request",
+                {},
+                io.BytesIO(b"invalid model"),
+            )
+
+        with patch("lares.llm.urllib.request.urlopen", side_effect=open_url):
+            gateway = OpenAICompatibleGateway(
+                "https://example.test/v1", "key", "model"
+            )
+            with self.assertRaises(UpstreamError):
+                list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+
+        self.assertEqual(len(calls), 1)
 
     def test_openai_stream_requires_content(self):
         lines = ['data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n', "data: [DONE]\n\n"]
