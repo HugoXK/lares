@@ -59,6 +59,11 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "proactive_events": "proactive",
 }
 
+# Every capped export section asks its adapter for at most this many rows;
+# ``App.dsar_export`` reports the section in ``truncated`` once the adapter
+# returned the full cap, because more rows may exist behind the window (#149).
+EXPORT_SECTION_CAP = 1000
+
 # table -> one-line reason it is not in the export envelope.
 EXPORT_EXEMPTIONS: Dict[str, str] = {
     "messages": "nested under conversations: each conversation carries its own messages",
@@ -87,6 +92,17 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "jobs": "durable job payload can embed user text; swept by the G1 slice in #120",
     "webhook_events": (
         "webhook envelope payload can embed user text; swept by the G2 slice in #120"
+    ),
+}
+
+# Row-level export exemptions: a deliberate omission of *some rows* of a table
+# that is otherwise exported. Keys are ``<table>.<subset>`` so they can never
+# collide with a table name, and they stay out of ``EXPORT_EXEMPTIONS`` so the
+# table-inventory guard keeps checking exactly one entry per real table.
+EXPORT_ROW_EXEMPTIONS: Dict[str, str] = {
+    "outbox.published": (
+        "delivered outbox rows are not returned: list_outbox_events only lists "
+        "unpublished rows (published_at IS NULL), and erase still sweeps both (#149)"
     ),
 }
 
@@ -130,9 +146,14 @@ def unnamed_erase_keys() -> List[str]:
 
 
 def export_exemptions() -> Dict[str, str]:
-    """The reason map the export envelope publishes."""
+    """The reason map the export envelope publishes.
 
-    return dict(EXPORT_EXEMPTIONS)
+    Table-level exemptions come first, then the row-level ones: the envelope
+    names every omission, whether it withholds a whole table or a subset of a
+    table's rows (#149).
+    """
+
+    return {**EXPORT_EXEMPTIONS, **EXPORT_ROW_EXEMPTIONS}
 
 
 def export_section(table: str) -> Optional[str]:

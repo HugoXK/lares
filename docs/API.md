@@ -328,6 +328,18 @@ Use them for request rate, error rate, latency, and saturation alerts.
   over. Sections and exemptions come from the same inventory the erase guard
   checks (`lares/dsar.py`), so a new table without an export decision fails
   `tests/test_dsar_coverage.py`.
+  Envelope `truncated` is always present and carries one boolean per capped
+  section: `transactions`, `moderation`, `events`, `outbox`, `proactive`. It is
+  `false` for a section that returned fewer rows than the cap; a section is
+  `true` once the adapter returned the full cap (1000 rows), because more rows
+  may exist behind the window. The rule is deliberately conservative — a
+  section holding exactly the cap is reported even when nothing was withheld.
+  `moderation` and `outbox` are measured **before** the ownership filter, so a
+  subject whose own rows fall outside the window sees `truncated: true` with a
+  short (or empty) section instead of a silent under-export. Delivered outbox
+  rows (`published_at` set) are not returned by `list_outbox_events`; that
+  row-level omission is named as `outbox.published` in `exemptions` rather than
+  left implicit.
 - Scheduler: run `lares schedule --interval 300` as a separate worker; it uses
   the same repository and policy.
 - Multi-tenancy: characters and conversations are tenant-scoped today; extend
