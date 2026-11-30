@@ -56,6 +56,19 @@ def _is_loopback_address(address: str) -> bool:
     return parsed.is_loopback
 
 
+def _bindable_ipv4_address(address: str) -> Optional[str]:
+    """Return the IPv4 address ``address`` binds as, or ``None`` for IPv6."""
+
+    try:
+        parsed = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return None
+    mapped = getattr(parsed, "ipv4_mapped", None)
+    if mapped is not None:
+        return str(mapped)
+    return str(parsed) if parsed.version == 4 else None
+
+
 def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple]:
     """Return the numeric sockaddr to bind, or ``None`` when ``host`` is unsafe.
 
@@ -71,7 +84,12 @@ def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple
     what closes the hole: ``bind()`` resolves a name again on its own, so a name
     that answered loopback for the guard could still answer ``0.0.0.0`` a
     moment later.  An IPv4 entry is preferred because the server socket is
-    ``AF_INET``.
+    ``AF_INET``, and IPv4-mapped entries are returned as their IPv4 form.
+
+    Raises ``UnsupportedBindFamily`` when nothing in the resolved set is
+    bindable on that ``AF_INET`` socket even after ``ipv4_mapped`` normalisation
+    (``::1``, ``::``, an IPv6-only name): that is a family this server cannot
+    bind, not an unsafe bind, and it is decided before any authentication gate.
     """
 
     if host is None or host == "":
@@ -84,26 +102,48 @@ def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple
         return None
     if not infos:
         return None
+    bindable = []
     for info in infos:
         sockaddr = info[4]
-        if not sockaddr or not _is_loopback_address(str(sockaddr[0])):
+        if not sockaddr:
             return None
-    chosen = infos[0]
-    for info in infos:
-        if info[0] == socket.AF_INET:
-            chosen = info
+        address = _bindable_ipv4_address(str(sockaddr[0]))
+        if address is None:
+            continue
+        if not _is_loopback_address(address):
+            return None
+        bindable.append((address, int(sockaddr[1]), info[0]))
+    if not bindable:
+        raise UnsupportedBindFamily(_unsupported_bind_family_message(host))
+    chosen = bindable[0]
+    for entry in bindable:
+        if entry[2] == socket.AF_INET:
+            chosen = entry
             break
-    return (str(chosen[4][0]), int(chosen[4][1]))
+    return (chosen[0], chosen[1])
 
 
 def is_loopback_bind_host(host: Optional[str], port: int = 0) -> bool:
-    """Return True only when every address ``host`` resolves to is loopback."""
+    """Return True when ``host`` may be bound to the loopback interface.
 
-    return loopback_bind_sockaddr(host, port) is not None
+    That means every address it resolves to is loopback *and* at least one of
+    them is bindable on this server's ``AF_INET`` socket (IPv4-mapped addresses
+    are normalised to their IPv4 form).  An IPv6-only host is ``False``: this
+    listener cannot bind it at all, even though the address itself is loopback.
+    """
+
+    try:
+        return loopback_bind_sockaddr(host, port) is not None
+    except UnsupportedBindFamily:
+        return False
 
 
 class UnsafeBindError(ValueError):
     """The requested bind would expose the service without authentication."""
+
+
+class UnsupportedBindFamily(UnsafeBindError):
+    """The host resolves to no address the ``AF_INET`` listener can bind."""
 
 
 def _unsafe_bind_message(host: str) -> str:
@@ -113,6 +153,15 @@ def _unsafe_bind_message(host: str) -> str:
         f"{DSAR_ENDPOINTS} would be reachable without credentials from the "
         "network. Pass --token (or set LARES_TOKEN / LARES_AUTH_SECRET), or "
         f"pass {PUBLIC_BIND_FLAG} to accept the exposure."
+    )
+
+
+def _unsupported_bind_family_message(host: str) -> str:
+    return (
+        f"lares serve: refusing to bind host {host!r}: this server's listener "
+        "is AF_INET (IPv4) only, so it cannot bind an IPv6 address. Pass an "
+        "IPv4 loopback address such as 127.0.0.1, or a name that resolves to "
+        "one."
     )
 
 
@@ -566,6 +615,8 @@ def serve(
         )
     except UnsafeBindError as error:
         print(error, file=sys.stderr)
+        app.stop_extraction_worker()  # close what we built, though we never served
+        app.repo.close()
         return 2
     actual_host, actual_port = server.server_address[:2]
     print(f"Lares listening on http://{actual_host}:{actual_port}")

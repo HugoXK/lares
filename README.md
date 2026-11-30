@@ -531,10 +531,12 @@ uses SQLite by default, and binds loopback by default. Optional auth, rate
 limiting, idempotency, SSE, and Prometheus metrics are built in.
 
 The bind host is judged by its resolved addresses, not by its spelling: only
-hosts whose every address is `127.0.0.0/8` or `::1` count as loopback, so
-`localhost` is loopback while a name resolving off-box is not. An empty resolved
-host is refused before resolution and failures fail closed. IPv6 binds are not
-supported yet (`address_family` stays `AF_INET`).
+hosts whose every address is `127.0.0.0/8` count as loopback (`::ffff:127.0.0.1`
+is normalised to `127.0.0.1`), so `localhost` is loopback while a name resolving
+off-box is not. An empty resolved host is refused before resolution and failures
+fail closed. IPv6 binds are not supported yet (`address_family` stays `AF_INET`):
+an IPv6-only host is refused explicitly with rc 2 and a message naming it,
+instead of a socket traceback.
 
 ```bash
 curl -s http://127.0.0.1:8787/health
