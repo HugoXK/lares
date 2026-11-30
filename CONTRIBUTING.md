@@ -19,7 +19,13 @@ make ci
 ```
 
 `make ci` runs lint (when available), all tests, CompanionBench v0 + v1, and the
-coverage gate. Docker:
+coverage gate. The `make-ci (py3.12)` GitHub Actions check runs this exact command
+as a single job on Python 3.12, while the per-tool jobs (`test`, `lint`,
+`coverage`, …) remain the authoritative per-check gates. Before running it, that
+job fails if the `lint` or `coverage` recipe contains a `||` fallback
+(`scripts/check_make_swallow.py`). The guard is deliberately narrow: it does not
+scan targets other than those two, and it does not catch `; true`, `cmd ; true`,
+or a `-`-prefixed recipe line (make's ignore-error prefix). Docker:
 
 ```bash
 make docker
