@@ -69,9 +69,11 @@ def validate_report(report: Any) -> List[str]:
             if isinstance(value, bool) or not isinstance(value, int):
                 errors.append("field 'seed' must be an integer")
         elif path == ("cost", "usd"):
+            # JSON integers have no width limit: 10**400 is a legal, finite
+            # cost, and math.isfinite(10**400) raises OverflowError itself.
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 errors.append("field 'cost.usd' must be a number")
-            elif not math.isfinite(float(value)):
+            elif isinstance(value, float) and not math.isfinite(value):
                 errors.append("field 'cost.usd' must be finite")
     return errors
 

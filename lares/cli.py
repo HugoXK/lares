@@ -313,7 +313,10 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
                 print(failure)
             return 1
         if isinstance(loaded, list):
-            print(f"report ok: {len(entries)} entries")
+            if entries:
+                print(f"report ok: {len(entries)} entries")
+            else:
+                print("empty leaderboard accepted (no entries)")
         else:
             print(f"report ok: {loaded['content_hash']}")
         return 0

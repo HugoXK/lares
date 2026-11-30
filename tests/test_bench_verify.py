@@ -150,5 +150,78 @@ class VerifyCliTests(unittest.TestCase):
         self.assertIn("error:", err)
 
 
+class AdmissionBoundaryTests(unittest.TestCase):
+    def test_huge_integer_cost_is_a_valid_number(self):
+        # JSON integers have no width limit; 10**400 must not raise.
+        entry = copy.deepcopy(_load())
+        entry["cost"]["usd"] = 10 ** 400
+        entry["content_hash"] = bench_report.content_hash(entry)
+        self.assertEqual(bench_report.verify_report(entry), [])
+
+    def test_huge_integer_cost_with_a_stale_hash_is_named_not_a_traceback(self):
+        entry = copy.deepcopy(_load())
+        entry["cost"]["usd"] = 10 ** 400
+        code, out, err = _run(["bench", "verify", _write(entry)])
+        self.assertEqual(code, 1)
+        self.assertIn("0: content_hash mismatch", out)
+        self.assertNotIn("Traceback", out + err)
+
+    def test_compare_reports_accepts_a_huge_integer_cost_baseline(self):
+        results = {
+            "companionbench": {"passed": True},
+            "adversarial": {"passed": True, "cases": []},
+            "multilingual": {"passed": True, "languages": {}},
+        }
+        baseline = bench_report.build_report(copy.deepcopy(results))
+        baseline["cost"]["usd"] = 10 ** 400
+        baseline["content_hash"] = bench_report.content_hash(baseline)
+        current = bench_report.build_report(copy.deepcopy(results))
+        self.assertTrue(bench_report.compare_reports(baseline, current))
+
+    def test_two_bad_entries_report_two_lines(self):
+        null_seed = copy.deepcopy(_load())
+        null_seed["seed"] = None
+        nan_cost = copy.deepcopy(_load())
+        nan_cost["cost"]["usd"] = float("nan")
+        code, out, _ = _run(["bench", "verify", _write([null_seed, nan_cost])])
+        self.assertEqual(code, 1)
+        lines = [line for line in out.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2, out)
+        self.assertTrue(lines[0].startswith("0: field 'seed'"), out)
+        self.assertTrue(
+            lines[1].startswith("1: field 'cost.usd' must be finite"), out
+        )
+
+    def test_cost_as_string_is_named(self):
+        entry = copy.deepcopy(_load())
+        entry["cost"]["usd"] = "1.5"
+        self.assertIn(
+            "field 'cost.usd' must be a number",
+            bench_report.verify_report(entry),
+        )
+
+    def test_blank_schema_is_rejected(self):
+        entry = copy.deepcopy(_load())
+        entry["schema"] = "   "
+        self.assertIn(
+            "field 'schema' must be a non-empty string",
+            bench_report.verify_report(entry),
+        )
+
+    def test_another_integer_seed_with_a_recomputed_hash_is_admitted(self):
+        entry = copy.deepcopy(_load())
+        entry["seed"] = 7
+        entry["content_hash"] = bench_report.content_hash(entry)
+        self.assertEqual(bench_report.verify_report(entry), [])
+        code, out, _ = _run(["bench", "verify", _write(entry)])
+        self.assertEqual(code, 0)
+        self.assertIn("report ok: sha256:", out)
+
+    def test_empty_array_is_accepted_with_an_explicit_message(self):
+        code, out, _ = _run(["bench", "verify", _write([])])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "empty leaderboard accepted (no entries)")
+
+
 if __name__ == "__main__":
     unittest.main()

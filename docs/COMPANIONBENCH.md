@@ -196,8 +196,9 @@ even when wall time differs, while a changed `seed` or result changes it;
 
 Rejections name the failure: `missing field 'model.id'`, `content_hash
 mismatch`, `report contains a non-finite number`, and — since P64f admission —
-`field 'seed' must be an integer`, `field 'model.id' must be a non-empty string`
-and `field 'cost.usd' must be finite`.
+`field 'seed' must be an integer`, `field 'model.id' must be a non-empty string`,
+`field 'cost.usd' must be a number` and `field 'cost.usd' must be finite`. JSON
+integers are unbounded, so `10**400` is a legal finite cost.
 
 Admission is stricter than "has every field": the required strings (`schema`,
 `model.id`, `prompt.version`) must be non-empty, `seed` must be an integer (a
@@ -205,7 +206,9 @@ Admission is stricter than "has every field": the required strings (`schema`,
 one envelope or an array of them; every failure is printed as `index: reason`
 (a single object is index `0`), a mixed array reports only the bad indices and is
 never truncated, and the exit code stays `1`. A missing path is a usage error
-(`2`); a valid file exits `0`.
+(`2`); a valid file exits `0`, and an empty array is accepted as an empty
+leaderboard (`empty leaderboard accepted (no entries)`) because admission judges
+each entry and there is none to reject.
 
 ## Release regression gate (P64e)
 
