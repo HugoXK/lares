@@ -293,15 +293,29 @@ machinery, not usage accounting: the attempt is still recorded, as an
 rather than being silently dropped or billed to another call.
 
 Ledger writes are best-effort: a database error increments
-`lares_usage_ledger_failures_total` and never fails the user's turn. Inspect the
-ledger directly until the `lares usage report` slice lands:
+`lares_usage_ledger_failures_total` and never fails the user's turn. Reports
+read the stored `cost_micros`; a later price-book change never re-prices
+history.
 
 ```bash
-sqlite3 lares.db \
-  "SELECT model, COUNT(*) AS attempts, SUM(cost_micros) AS cost_micros,
-          SUM(estimated) AS estimated_rows
-   FROM usage_records GROUP BY model ORDER BY cost_micros DESC;"
+# One tenant, grouped by model (default), day, provider, status, or character.
+lares usage report --tenant acme --from 2026-11-01 --to 2026-11-30 \
+  --group-by model
+
+# Machine-readable output for dashboards and invoice checks.
+lares usage report --tenant acme --from 2026-11-01 --to 2026-11-30 \
+  --group-by character --json
+
+# Every tenant: spend, unbilled (error/rejected) attempts, and the spend that
+# still rests on local estimates. Until a provider invoice is reconciled,
+# unreconciled_estimated_usd is the amount that can still move.
+lares audit usage --from 2026-11-01 --to 2026-11-30
 ```
+
+`--from`/`--to` accept `YYYY-MM-DD` (UTC), ISO-8601 timestamps, or epoch
+seconds. A date-only `--to` includes that whole UTC day. Aggregation runs in
+SQL for SQLite and Postgres, so a report never loads the ledger into the
+process.
 
 DSAR erase deletes the subject's ledger rows and export includes them, so the
 ledger is part of the data subject contract, not an operator-only side table.

@@ -565,6 +565,62 @@ def _events(args: argparse.Namespace) -> int:
         app.repo.close()
 
 
+def _usage(args: argparse.Namespace) -> int:
+    """Read-only ledger report for one tenant."""
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_report import build_usage_report, parse_window, render
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+        until = parse_window(getattr(args, "until", None), end_of_day=True)
+        if since is not None and until is not None and since > until:
+            raise BadRequest("--from must not be after --to")
+        repository = build_repository(Config.from_env())
+        try:
+            report = build_usage_report(
+                repository,
+                tenant=args.tenant,
+                since=since,
+                until=until,
+                group_by=args.group_by,
+            )
+        finally:
+            repository.close()
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    print(render(report, as_json=args.json))
+    return 0
+
+
+def _audit(args: argparse.Namespace) -> int:
+    """Operator audit of spend, unbilled attempts, and estimate exposure."""
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_report import build_usage_audit, parse_window, render
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+        until = parse_window(getattr(args, "until", None), end_of_day=True)
+        if since is not None and until is not None and since > until:
+            raise BadRequest("--from must not be after --to")
+        repository = build_repository(Config.from_env())
+        try:
+            audit = build_usage_audit(repository, since=since, until=until)
+        finally:
+            repository.close()
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    print(render(audit, as_json=args.json))
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -666,6 +722,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     replay_parser.add_argument("ids", nargs="+")
     replay_parser.add_argument("--json", action="store_true")
 
+    usage_parser = subparsers.add_parser(
+        "usage", help="report token and cost totals from the usage ledger"
+    )
+    usage_sub = usage_parser.add_subparsers(dest="action")
+    usage_report_parser = usage_sub.add_parser(
+        "report", help="aggregate one tenant's ledger by model, day, or character"
+    )
+    usage_report_parser.add_argument("--tenant", default="default")
+    usage_report_parser.add_argument(
+        "--from", dest="since", default=None,
+        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+    )
+    usage_report_parser.add_argument(
+        "--to", dest="until", default=None,
+        help="inclusive UTC end; a date-only value covers that whole day",
+    )
+    usage_report_parser.add_argument(
+        "--group-by",
+        dest="group_by",
+        default="model",
+        choices=["model", "provider", "day", "status", "character"],
+    )
+    usage_report_parser.add_argument("--json", action="store_true")
+
+    audit_parser = subparsers.add_parser(
+        "audit", help="operator audit over the usage ledger"
+    )
+    audit_sub = audit_parser.add_subparsers(dest="action")
+    audit_usage_parser = audit_sub.add_parser(
+        "usage",
+        help="per-tenant spend, unbilled attempts, and estimate exposure",
+    )
+    audit_usage_parser.add_argument(
+        "--from", dest="since", default=None,
+        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+    )
+    audit_usage_parser.add_argument(
+        "--to", dest="until", default=None,
+        help="inclusive UTC end; a date-only value covers that whole day",
+    )
+    audit_usage_parser.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.command == "demo":
         return demo()
@@ -759,6 +857,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         finally:
             app.repo.close()
         return 0
+
+    if args.command == "usage":
+        if args.action != "report":
+            usage_parser.print_help()
+            return 2
+        return _usage(args)
+
+    if args.command == "audit":
+        if args.action != "usage":
+            audit_parser.print_help()
+            return 2
+        return _audit(args)
 
     if args.command == "events":
         return _events(args)
