@@ -1,0 +1,120 @@
+# Changelog
+
+## 0.1.0 — in development
+
+The first public release will be `0.1.0`. Until then this section is the working
+record.
+
+- **Core**: dependency-free persona compiler, causal memory, branch
+  fork/rollback, proactive utility, safety gates, and persistent Lar state.
+- **Persistence**: `Repository` port with `InMemoryRepository`,
+  `SqliteRepository`, and optional `PostgresRepository` (schema v7, migrations,
+  idempotency table, tenant-scoped characters/conversations/billing/moderation,
+  jobs table). The Postgres contract runs in CI against `postgres:16`.
+- **Service**: repository-backed `App` with injected clock, model, and policy.
+- **Model**: `DeterministicGateway` and `OpenAICompatibleGateway` (DeepSeek,
+  vLLM, Ollama, any chat-completions endpoint) with `RetryingGateway`
+  (attempts + exponential backoff; streams retry only before the first token
+  reaches the client) and `FallbackGateway` (secondary provider), composed in
+  `build_gateway` from `LARES_MODEL_RETRIES` / `LARES_MODEL_FALLBACK_*`.
+- **Usage ledger (P02 slice 1, #4)**: opt-in `LARES_USAGE_LEDGER=1` writes one
+  `usage_records` row per **provider attempt** — retries and a fallback create
+  separate rows, priced by the model that actually answered. Integer
+  `cost_micros`, a versioned price book (`price_version` on every row),
+  cached-token rates, `estimated` when the provider omitted usage, and error
+  attempts at zero cost. Implemented on InMemory, SQLite, and Postgres, covered
+  by the shared repository contract; DSAR erase and export include the ledger.
+  Writes are best-effort and emit `lares_usage_ledger_failures_total` rather
+  than failing a chat turn. Budget enforcement, streamed-usage reconciliation,
+  and `lares usage report` remain in P02.
+- **Auth**: static bearer token and HMAC-signed session tokens.
+- **Security (#19)**: session issuance is principal-bound — anonymous sessions
+  are fixed to the `default` tenant/`anonymous` subject, member sessions must
+  match `current_tenant()` and `principal.sub`, admin/static cross-tenant
+  issuance emits an operator-only `auth.session.issued` event; members renewing
+  without `tenant_id` on a non-default tenant now get `403`. Deployments
+  upgrading across this change **must rotate `LARES_AUTH_SECRET`** in the
+  release window (release blocker; Owner/deployment operator).
+- **Edge**: rate limiting, body limits, CORS, request IDs, structured errors,
+  and access logs.
+- **Idempotency**: body hash, TTL expiry, and `409 idempotency_conflict` on
+  reuse with a different request.
+- **Validation**: bounded names, prompts, messages, amounts, cards, and
+  candidate lists; violations return `400`.
+- **Observability**: Prometheus `GET /metrics`, `GET /ready`, JSON access logs,
+  and request correlation. `lares_request_duration_seconds` labels the route
+  template (`/v1/dsar/{user_id}/export`), never the raw request path; a path
+  that matches no route collapses to `unmatched`, so the label cardinality and
+  the user/tenant identifiers stay bounded (#152).
+- **API**: auth sessions, character/conversation lists, regenerate, branch,
+  rollback, memory correction/tombstone, proactive decisions/history, life-log
+  events, billing, and moderation.
+- **Pagination**: opaque cursor pagination on list endpoints with `limit` and
+  `next_cursor`.
+- **OpenAPI**: versioned document served at `GET /openapi.json`.
+- **Migrations**: `lares db check` and `lares db migrate`; schema v7.
+- **Durable jobs**: `JobQueue` + `Worker` with pending/running/done/failed
+  states, attempts, leases, retries, stale-job recovery, and CLI `lares worker`.
+- **Outbox (#74, #107, #118)**: `outbox` + `outbox_consumers` tables on SQLite
+  and Postgres; `append_outbox_event` validates the envelope and joins the
+  caller's transaction (SQLite `BEGIN IMMEDIATE`, InMemory lock + snapshot
+  rollback, Postgres reuses the caller's transaction); `claim_outbox_events`
+  leases with expiry and a recorded `(consumer, event_id)` offset stops
+  redelivery, and the Postgres claim takes rows with `FOR UPDATE SKIP LOCKED`
+  so concurrent dispatchers skip each other instead of blocking. `Dispatcher`
+  (opt-in) delivers in batches with exponential backoff and dead-letters at
+  `attempts >= 5`; `lares events list|dispatch|replay|dlq` is the operator
+  entry point. Webhook delivery moves onto the outbox in P01b-2b, which is not
+  in this release.
+- **Tenancy and RBAC**: tenant-scoped characters/conversations, tenant/role
+  claims in session tokens, admin-only stats and moderation logs, and a
+  bootstrap rule that prevents unauthenticated admin minting.
+- **Chat pipeline**: input/output screening, token streaming, an async
+  extraction worker, and write reconciliation (dedupe/supersede).
+- **CJK retrieval**: deterministic character-bigram matching with a substring
+  boost.
+- **Semantic retrieval**: per-relic embeddings in `memory_embeddings` (schema
+  v7) blended into the relevance score; deterministic signed-hash embedder by
+  default, OpenAI-compatible `POST /embeddings` when
+  `LARES_EMBEDDING_BASE_URL/_API_KEY/_MODEL` are set; provider errors degrade to
+  keyword retrieval instead of failing the turn, and three consecutive failures
+  open a 60s circuit so a slow provider cannot stall every chat turn.
+- **Maintenance**: decay + deterministic consolidation (`lares maintain`,
+  `POST /v1/maintenance/run|schedule`, recurring `maintenance.tick` job);
+  clusters never cross branches; pinned relics skip decay at the kernel level;
+  `POST /v1/memories/:id/pin|unpin`; embedding backfill for missing vectors;
+  retention pruning of events and finished jobs (`LARES_RETENTION_DAYS`,
+  default 90, `0` disables) that always keeps the `dsar.erased` audit event.
+- **DSAR**: `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase`
+  (GDPR art. 15/17): owner/admin-gated hard delete across memories, embeddings,
+  conversations, messages, relationships, billing, moderation, proactive, and
+  events — implemented for in-memory, SQLite, and Postgres adapters; the
+  `dsar.erased` audit event survives by design. Blocks and cached idempotency
+  responses are erased too, in the same transaction; session endpoints are
+  never idempotency-cached.
+- **DSAR on Postgres (#118)**: erase now also deletes the subject's `outbox`
+  rows and their `outbox_consumers` offsets inside the erase transaction, so the
+  `erased` payload gains an `outbox` count — additive, no key is renamed.
+  Matching is structural (`user_id`, the subject's conversation ids, message
+  ids); another user's event is kept even when its free text mentions the
+  subject. `schema_version()` remains 7: the outbox tables arrive through
+  idempotent DDL at connect time, not a versioned migration (#105 tracks that
+  gap and there is no downgrade path).
+- **Model observability**: `lares_model_failures_total`,
+  `lares_model_retries_total`, `lares_model_fallback_total`,
+  `lares_stream_ttft_seconds`, and `lares_stream_errors_total`.
+- **CompanionBench v1**: conversation-scale checks on the real service —
+  contradiction rate after preference flips (EN + CJK), future-leak replay
+  through fork/rollback, correction acceptance, a simulated week of proactive
+  decisions, and a model-judge port; `lares bench` runs v0 and v1 together.
+- **CompanionBench long-horizon standalone**: `bench --suite long-horizon`
+  (and `make bench-longhorizon`, inside `make ci`) runs the 200-turn arc on its
+  own with `0/1/2` exit codes, so a red checkpoint is visible without
+  `bench all`.
+- **Scheduler**: reference proactive scheduler with idle detection.
+- **Packaging**: Dockerfile, docker-compose, non-root image, healthcheck,
+  graceful SIGTERM shutdown, dependency-free load smoke, coverage gate, CI smoke
+  and Docker jobs.
+- **Tests**: 230+ tests, coverage gate at 80%.
+- **Docs**: bilingual README, design, architecture, API, operations, memory,
+  persona, proactivity, safety, and roadmap.

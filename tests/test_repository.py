@@ -1,0 +1,1049 @@
+import sys
+import threading
+import time
+import unittest
+
+from lares.memory import new_memory
+from lares.repository import InMemoryRepository, SqliteRepository
+from lares.runtime import LarState
+
+
+class RepositoryContract:
+    def make_repo(self):
+        raise NotImplementedError
+
+    def setUp(self):
+        self.repo = self.make_repo()
+
+    def tearDown(self):
+        self.repo.close()
+
+    def test_embedding_roundtrip(self):
+        self.repo.save_embedding("mem_1", "test-model", [0.5, 0.25])
+        self.assertEqual(
+            self.repo.get_embeddings(["mem_1", "missing"]),
+            {"mem_1": [0.5, 0.25]},
+        )
+        self.repo.delete_embeddings(["mem_1"])
+        self.assertEqual(self.repo.get_embeddings(["mem_1"]), {})
+
+    def test_character_roundtrip(self):
+        character = {
+            "id": "lar_1",
+            "name": "Aurelia",
+            "card": {"name": "Aurelia"},
+            "created_at": 1.0,
+        }
+        self.repo.save_character(character)
+        self.assertEqual(self.repo.get_character("lar_1")["name"], "Aurelia")
+        self.assertEqual(len(self.repo.list_characters()), 1)
+        self.assertIsNone(self.repo.get_character("missing"))
+
+    def test_conversation_and_messages(self):
+        self.repo.save_conversation(
+            {
+                "id": "conv_1",
+                "character_id": "lar_1",
+                "user_id": "keeper",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 0,
+                "created_at": 1.0,
+            }
+        )
+        message = {
+            "id": "msg_1",
+            "conversation_id": "conv_1",
+            "role": "user",
+            "text": "hello",
+            "turn": 1,
+            "engine": None,
+            "created_at": 2.0,
+            "meta": {},
+        }
+        self.repo.append_message(message)
+        self.assertEqual(self.repo.list_messages("conv_1")[0]["text"], "hello")
+
+        self.repo.replace_messages("conv_1", [])
+        self.assertEqual(self.repo.list_messages("conv_1"), [])
+
+    def test_memory_filters(self):
+        main = new_memory(
+            "fact",
+            "tea",
+            meta={"character_id": "lar_1", "user_id": "u"},
+        )
+        alt = new_memory(
+            "fact",
+            "coffee",
+            branch_id="alt",
+            meta={"character_id": "lar_1", "user_id": "u"},
+        )
+        other = new_memory(
+            "fact",
+            "rain",
+            meta={"character_id": "lar_2", "user_id": "u"},
+        )
+        self.repo.save_memory(main)
+        self.repo.save_memory(alt)
+        self.repo.save_memory(other)
+
+        self.assertEqual(len(self.repo.list_memories("lar_1")), 2)
+        self.assertEqual(len(self.repo.list_memories("lar_1", "main")), 1)
+        self.assertEqual(self.repo.list_memories("lar_1", "main")[0].text, "tea")
+        self.assertEqual(len(self.repo.list_memories()), 3)
+        self.assertIsNotNone(self.repo.get_memory(main.id))
+
+    def test_relationship_and_state(self):
+        relationship = {
+            "character_id": "lar_1",
+            "user_id": "u",
+            "affinity": 0.5,
+            "level": 2,
+            "interactions": 3,
+            "last_interaction_at": 4.0,
+        }
+        self.repo.save_relationship(relationship)
+        loaded = self.repo.get_relationship("lar_1", "u")
+        self.assertEqual(loaded["affinity"], 0.5)
+
+        state = LarState(lar_id="lar_1", affinity=0.4, pending=["event"])
+        self.repo.save_state(state)
+        restored = self.repo.get_state("lar_1")
+        self.assertAlmostEqual(restored.affinity, 0.4)
+        self.assertEqual(restored.pending, ["event"])
+
+    def test_events_proactive_and_billing(self):
+        self.repo.append_event({"type": "message.user", "session_id": "conv_1", "payload": {}})
+        self.repo.append_event({"type": "message.assistant", "session_id": "conv_1", "payload": {}})
+        self.assertEqual(len(self.repo.list_events("conv_1", 1)), 1)
+
+        self.repo.append_proactive(
+            {
+                "character_id": "lar_1",
+                "user_id": "u",
+                "kind": "decision",
+                "payload": {},
+                "decision": {},
+            }
+        )
+        self.assertEqual(len(self.repo.list_proactive("lar_1")), 1)
+
+        self.repo.save_subscription(
+            {"user_id": "u", "plan": "plus", "status": "active", "expires_at": 9.0}
+        )
+        self.assertEqual(self.repo.get_subscription("u")["plan"], "plus")
+        self.repo.append_transaction(
+            {
+                "user_id": "u",
+                "sku": "plan.plus",
+                "amount": 9.99,
+                "currency": "USD",
+                "provider": "internal",
+                "status": "succeeded",
+            }
+        )
+        self.assertEqual(len(self.repo.list_transactions("u")), 1)
+
+    def test_list_events_owner_predicate(self):
+        """#151: one ownership predicate, and a dual match is selected once.
+
+        Erase attributes an event by ``session_id OR payload.user_id``; the
+        export selection asks for the same union in one query, so a row that
+        matches both sides still comes back exactly once.
+        """
+
+        for conversation_id, user_id in (("conv_1", "u"), ("conv_2", "other")):
+            self.repo.save_conversation(
+                {
+                    "id": conversation_id,
+                    "character_id": "lar_1",
+                    "user_id": user_id,
+                    "branch_id": "main",
+                    "parent_id": None,
+                    "turn": 0,
+                    "created_at": 1.0,
+                }
+            )
+        # In by session only.
+        self.repo.append_event(
+            {"type": "message.user", "session_id": "conv_1", "payload": {}}
+        )
+        # In by payload only (session-less, like ``billing.*``).
+        self.repo.append_event(
+            {
+                "type": "billing.coins",
+                "session_id": None,
+                "payload": {"user_id": "u", "amount": 4.99},
+            }
+        )
+        # Out: another user's billing row.
+        self.repo.append_event(
+            {
+                "type": "billing.coins",
+                "session_id": None,
+                "payload": {"user_id": "other", "amount": 1.0},
+            }
+        )
+        # In by both sides.
+        self.repo.append_event(
+            {
+                "type": "message.assistant",
+                "session_id": "conv_1",
+                "payload": {"user_id": "u"},
+            }
+        )
+        # In by payload while sitting in another user's session.
+        self.repo.append_event(
+            {
+                "type": "billing.subscribed",
+                "session_id": "conv_2",
+                "payload": {"user_id": "u", "plan": "plus"},
+            }
+        )
+
+        rows = self.repo.list_events(owner_id="u")
+        ids = [row["id"] for row in rows]
+        self.assertEqual(len(ids), len(set(ids)), "owner selection returned a row twice")
+        self.assertEqual(
+            sorted(row["type"] for row in rows),
+            ["billing.coins", "billing.subscribed", "message.assistant", "message.user"],
+        )
+        self.assertEqual(
+            len(self.repo.list_events(owner_id="u", limit=2)),
+            2,
+        )
+        self.assertEqual(self.repo.list_events(owner_id="nobody"), [])
+
+    def test_usage_ledger_contract(self):
+        self.repo.append_usage_record(
+            {
+                "tenant_id": "a",
+                "user_id": "u1",
+                "conversation_id": "conv-1",
+                "turn_id": "1",
+                "attempt": 1,
+                "provider": "openai-compatible",
+                "model": "deepseek-chat",
+                "prompt_tokens": 1000,
+                "completion_tokens": 500,
+                "cached_tokens": 200,
+                "cost_micros": 850,
+                "price_version": "test-v1",
+                "estimated": 0,
+                "status": "ok",
+                "created_at": 10.0,
+            }
+        )
+        self.repo.append_usage_record(
+            {
+                "tenant_id": "a",
+                "user_id": "u1",
+                "conversation_id": "conv-1",
+                "turn_id": "1",
+                "attempt": 1,
+                "provider": "openai-compatible",
+                "model": "deepseek-reasoner",
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cost_micros": 0,
+                "price_version": "test-v1",
+                "estimated": 1,
+                "status": "error",
+                "error_class": "UpstreamError",
+                "created_at": 11.0,
+            }
+        )
+        self.repo.append_usage_record(
+            {
+                "tenant_id": "b",
+                "user_id": "u2",
+                "provider": "reference",
+                "model": "reference",
+                "prompt_tokens": 4,
+                "completion_tokens": 4,
+                "cost_micros": 0,
+                "price_version": "test-v1",
+                "created_at": 12.0,
+            }
+        )
+
+        tenant_a = self.repo.list_usage_records(tenant_id="a")
+        self.assertEqual(len(tenant_a), 2)
+        self.assertEqual(
+            [row["model"] for row in tenant_a],
+            ["deepseek-reasoner", "deepseek-chat"],
+        )
+        self.assertEqual(
+            len(self.repo.list_usage_records(user_id="u1", since=10.5)), 1
+        )
+        self.assertEqual(
+            len(self.repo.list_usage_records(conversation_id="conv-1")), 2
+        )
+        totals = {
+            row["group"]: row
+            for row in self.repo.usage_totals("a", group_by="model")
+        }
+        self.assertEqual(totals["deepseek-chat"]["cost_micros"], 850)
+        self.assertEqual(totals["deepseek-chat"]["prompt_tokens"], 1000)
+        self.assertEqual(totals["deepseek-reasoner"]["error_records"], 1)
+        self.assertEqual(
+            self.repo.usage_totals("a", group_by="day")[0]["records"], 2
+        )
+
+        erased = self.repo.hard_delete_user_data("u1")
+        self.assertEqual(erased["usage"], 2)
+        self.assertEqual(self.repo.list_usage_records(user_id="u1"), [])
+        self.assertEqual(len(self.repo.list_usage_records(tenant_id="b")), 1)
+
+    def test_moderation_and_blocks(self):
+        self.repo.append_moderation(
+            {
+                "content_type": "message",
+                "content_id": "msg_1",
+                "action": "report",
+                "labels": ["spam"],
+                "reporter_id": "u",
+                "reason": "spam",
+            }
+        )
+        self.assertEqual(len(self.repo.list_moderation()), 1)
+        self.repo.add_block("u", "target")
+        self.assertTrue(self.repo.is_blocked("u", "target"))
+        self.assertFalse(self.repo.is_blocked("target", "u"))
+
+    def test_billing_tenant_scope(self):
+        self.repo.save_subscription(
+            {
+                "tenant_id": "a",
+                "user_id": "u",
+                "plan": "plus",
+                "status": "active",
+                "expires_at": 1.0,
+                "updated_at": 1.0,
+            }
+        )
+        self.repo.save_subscription(
+            {
+                "tenant_id": "b",
+                "user_id": "u",
+                "plan": "pro",
+                "status": "active",
+                "expires_at": 2.0,
+                "updated_at": 2.0,
+            }
+        )
+        self.assertEqual(self.repo.get_subscription("u", "a")["plan"], "plus")
+        self.assertEqual(self.repo.get_subscription("u", "b")["plan"], "pro")
+
+        self.repo.append_transaction(
+            {
+                "tenant_id": "a",
+                "user_id": "u",
+                "sku": "coins.a",
+                "amount": 1.0,
+                "currency": "USD",
+                "provider": "internal",
+                "status": "succeeded",
+            }
+        )
+        self.repo.append_transaction(
+            {
+                "tenant_id": "b",
+                "user_id": "u",
+                "sku": "coins.b",
+                "amount": 2.0,
+                "currency": "USD",
+                "provider": "internal",
+                "status": "succeeded",
+            }
+        )
+        self.assertEqual(len(self.repo.list_transactions("u", "a")), 1)
+        self.assertEqual(len(self.repo.list_transactions("u", "b")), 1)
+
+    def test_moderation_and_block_tenant_scope(self):
+        self.repo.append_moderation(
+            {
+                "tenant_id": "a",
+                "content_type": "message",
+                "action": "report",
+                "labels": [],
+            }
+        )
+        self.repo.append_moderation(
+            {
+                "tenant_id": "b",
+                "content_type": "message",
+                "action": "report",
+                "labels": [],
+            }
+        )
+        self.assertEqual(len(self.repo.list_moderation(tenant_id="a")), 1)
+        self.assertEqual(len(self.repo.list_moderation(tenant_id="b")), 1)
+        self.repo.add_block("u", "t", tenant_id="a")
+        self.assertTrue(self.repo.is_blocked("u", "t", "a"))
+        self.assertFalse(self.repo.is_blocked("u", "t", "b"))
+
+    def test_hard_delete_erases_blocks_and_cached_responses(self):
+        self.repo.add_block("u1", "enemy")
+        self.repo.add_block("u2", "friend")
+        for user_id in ("u1", "u2"):
+            self.repo.save_subscription(
+                {"user_id": user_id, "plan": "plus", "status": "active",
+                 "expires_at": 9.0}
+            )
+        # u1's cached response carries its own id; u2's only mentions u1 in prose.
+        self.repo.save_idempotency(
+            "k-u1", "POST", "/v1/messages", 200,
+            {"reply": "hello", "relationship": {"user_id": "u1"},
+             "memory_written": [{"text": "My card is 4111 1111 1111 1111."}]},
+        )
+        self.repo.save_idempotency(
+            "k-u2", "POST", "/v1/messages", 200,
+            {"reply": "u1 mentioned a card", "relationship": {"user_id": "u2"}},
+        )
+
+        erased = self.repo.hard_delete_user_data("u1")
+
+        self.assertEqual(
+            (erased["blocks"], erased["idempotency"], erased["subscriptions"]),
+            (1, 1, 1),
+        )
+        self.assertFalse(self.repo.is_blocked("u1", "enemy"))
+        self.assertTrue(self.repo.is_blocked("u2", "friend"))
+        self.assertIsNone(self.repo.get_idempotency("k-u1"))
+        self.assertIsNotNone(self.repo.get_idempotency("k-u2"))
+        self.assertIsNone(self.repo.get_subscription("u1"))
+        self.assertIsNotNone(self.repo.get_subscription("u2"))
+
+    def test_erase_removes_cached_response_by_subject_message_id(self):
+        self.repo.save_conversation(
+            {"id": "conv_u1", "character_id": "lar_1", "user_id": "u1",
+             "branch_id": "main", "parent_id": None, "turn": 1,
+             "created_at": 1.0}
+        )
+        self.repo.append_message(
+            {"id": "msg_u1", "conversation_id": "conv_u1", "role": "user",
+             "text": "hello", "turn": 1, "engine": None, "created_at": 2.0,
+             "meta": {}}
+        )
+        self.repo.save_idempotency(
+            "k-msg", "POST", "/v1/messages", 200,
+            {"reply": "cached", "source_ids": ["msg_u1"]},
+        )
+        self.repo.save_idempotency(
+            "k-other", "POST", "/v1/messages", 200,
+            {"reply": "conv_u1 is just text, msg_u1 too",
+             "source_id": "msg_other"},
+        )
+
+        erased = self.repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["idempotency"], 1)
+        self.assertIsNone(self.repo.get_idempotency("k-msg"))
+        self.assertIsNotNone(self.repo.get_idempotency("k-other"))
+
+    def test_webhook_event_idempotency(self):
+        self.assertTrue(
+            self.repo.record_webhook_event(
+                "stripe", "evt_1", "tenant-a", "checkout.session.completed", {"id": "evt_1"}
+            )
+        )
+        self.assertFalse(
+            self.repo.record_webhook_event(
+                "stripe", "evt_1", "tenant-a", "checkout.session.completed", {"id": "evt_1"}
+            )
+        )
+        events = self.repo.list_webhook_events(tenant_id="tenant-a")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event_id"], "evt_1")
+
+    def test_job_lifecycle(self):
+        job = self.repo.enqueue_job(
+            {"type": "x", "payload": {}, "available_at": 0.0, "created_at": 0.0}
+        )
+        claimed = self.repo.claim_job(0.0)
+        self.assertEqual(claimed["id"], job["id"])
+        self.repo.complete_job(job["id"])
+        self.assertEqual(self.repo.job_stats().get("done"), 1)
+
+    def test_idempotency_and_stats(self):
+        self.repo.save_idempotency(
+            "key", "POST", "/v1/x", 201, {"ok": True}, body_hash="hash"
+        )
+        cached = self.repo.get_idempotency("key")
+        self.assertEqual(cached["status"], 201)
+        self.assertTrue(cached["response"]["ok"])
+        self.assertEqual(cached["body_hash"], "hash")
+        self.assertGreater(cached["expires_at"], 0)
+        self.assertIn("characters", self.repo.stats())
+
+    def test_idempotency_expires(self):
+        self.repo.save_idempotency(
+            "old", "POST", "/v1/x", 200, {"ok": True}, ttl=-1
+        )
+        self.assertIsNone(self.repo.get_idempotency("old"))
+
+
+    # Fault-injection hooks: adapters with a real connection override these.
+    def faulty_connection(self, real, fail_on):
+        return None
+
+    def count_rows(self, table):
+        raise NotImplementedError
+
+    def _erase_marker(self, user_id):
+        return {"type": "dsar.erased", "payload": {"user_id": user_id},
+                "session_id": None, "created_at": 1.0}
+
+    def test_erase_rolls_back_when_blocks_or_sweep_fails(self):
+        """A failure at blocks or the cache sweep must undo the whole erase."""
+
+        if self.faulty_connection(None, "x") is None:
+            self.skipTest("adapter cannot inject connection failures")
+        tables = ("blocks", "idempotency_keys", "conversations", "messages",
+                  "memories", "events")
+        for user_id in ("u1", "u2"):
+            self.repo.add_block(user_id, "enemy-" + user_id)
+            self.repo.save_idempotency("k-" + user_id, "POST", "/v1/messages",
+                                       200, {"relationship": {"user_id": user_id}})
+        before = {table: self.count_rows(table) for table in tables}
+
+        real = self.repo._connection
+        try:
+            for fail_on in ("DELETE FROM blocks", "DELETE FROM idempotency_keys"):
+                self.repo._connection = self.faulty_connection(real, fail_on)
+                with self.assertRaises(RuntimeError):
+                    self.repo.hard_delete_user_data(
+                        "u2", marker=self._erase_marker("u2"))
+                self.repo._connection = real
+                self.assertEqual({t: self.count_rows(t) for t in tables}, before,
+                                 "partial erase after " + fail_on)
+                self.assertFalse([e for e in self.repo.list_events(limit=100)
+                                  if e["type"] == "dsar.erased"])
+                self.assertTrue(self.repo.is_blocked("u2", "enemy-u2"))
+                self.assertIsNotNone(self.repo.get_idempotency("k-u2"))
+        finally:
+            self.repo._connection = real
+
+        erased = self.repo.hard_delete_user_data(
+            "u2", marker=self._erase_marker("u2"))
+        self.assertGreaterEqual(erased["blocks"], 1)
+        self.assertGreaterEqual(erased["idempotency"], 1)
+        self.assertFalse(self.repo.is_blocked("u2", "enemy-u2"))
+        self.assertTrue(self.repo.is_blocked("u1", "enemy-u1"))
+        self.assertIsNone(self.repo.get_idempotency("k-u2"))
+        self.assertIsNotNone(self.repo.get_idempotency("k-u1"))
+
+
+class InMemoryRepositoryTests(RepositoryContract, unittest.TestCase):
+    def make_repo(self):
+        return InMemoryRepository()
+
+
+class InMemoryListMemoriesRaceTests(unittest.TestCase):
+    """#150: ``list_memories`` must not iterate the live ``memories`` dict."""
+
+    def test_list_memories_survives_a_concurrent_writer(self):
+        repo = InMemoryRepository()
+        for index in range(200):
+            repo.save_memory(
+                new_memory("fact", f"seed {index}", meta={"character_id": "lar_1"})
+            )
+
+        stop = threading.Event()
+
+        def writer():
+            index = 0
+            while not stop.is_set():
+                repo.save_memory(
+                    new_memory("fact", f"live {index}", meta={"character_id": "lar_1"})
+                )
+                index += 1
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 2.0
+        calls = 0
+        try:
+            while calls < 2000 and time.monotonic() < deadline:
+                memories = repo.list_memories("lar_1", "main")
+                calls += 1
+                # A swallowed exception must not pass: the rows must still be there.
+                self.assertGreaterEqual(len(memories), 200)
+                self.assertTrue(
+                    all(item.meta.get("character_id") == "lar_1" for item in memories)
+                )
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertGreater(calls, 0)
+
+        texts = {memory.text for memory in repo.list_memories("lar_1", "main")}
+        self.assertIn("seed 0", texts)
+        self.assertTrue(any(text.startswith("live ") for text in texts))
+
+
+class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
+    def make_repo(self):
+        return SqliteRepository(":memory:")
+
+    def faulty_connection(self, real, fail_on):
+        class Faulty:
+            def __init__(self, connection, failing_sql):
+                self._real, self._fail_on = connection, failing_sql
+
+            def execute(self, sql, *args, **kwargs):
+                if isinstance(sql, str) and sql.startswith(self._fail_on):
+                    raise RuntimeError("injected failure at " + self._fail_on)
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        return Faulty(real, fail_on)
+
+    def count_rows(self, table):
+        row = self.repo._connection.execute(
+            f"SELECT COUNT(*) AS n FROM {table}").fetchone()
+        return int(row[0])
+
+    def test_schema_version(self):
+        self.assertEqual(self.repo.schema_version(), 7)
+
+    def test_erase_succeeds_without_outbox_tables(self):
+        # A database upgraded from before the outbox slice has schema v7 but
+        # no outbox tables. Erase must not fail just because it cannot sweep
+        # a journal that does not exist.
+        self.repo._execute("DROP TABLE outbox_consumers")
+        self.repo._execute("DROP TABLE outbox")
+        self.repo.save_idempotency(
+            "cached",
+            "POST",
+            "/v1/messages",
+            200,
+            {"relationship": {"user_id": "u1"}},
+        )
+
+        erased = self.repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["outbox"], 0)
+        self.assertEqual(erased["idempotency"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class _InjectOnItems(dict):
+    """A dict whose ``items()`` inserts one row on the second ``next()``.
+
+    Models a writer landing mid-iteration: CPython raises
+    ``RuntimeError: dictionary changed size during iteration`` on the next step.
+    """
+
+    def __init__(self, seed, inject):
+        super().__init__(seed)
+        self._inject = inject
+        self.fired = False
+
+    def items(self):
+        def generate():
+            for index, key in enumerate(dict.keys(self)):
+                if index == 1 and not self.fired:
+                    self.fired = True
+                    self._inject()
+                yield key, dict.__getitem__(self, key)
+
+        return generate()
+
+
+class _InjectOnIter(dict):
+    """Same injection, on ``__iter__`` (the ``set(self.memories)`` site)."""
+
+    def __init__(self, seed, inject):
+        super().__init__(seed)
+        self._inject = inject
+        self.fired = False
+
+    def __iter__(self):
+        def generate():
+            for index, key in enumerate(dict.keys(self)):
+                if index == 1 and not self.fired:
+                    self.fired = True
+                    self._inject()
+                yield key
+
+        return generate()
+
+
+class _AppendOnStop(list):
+    """Appends one row when iteration stops: a writer landing in the rebuild."""
+
+    def __init__(self, seed, extra):
+        super().__init__(seed)
+        self._extra = extra
+        self.fired = False
+
+    def __iter__(self):
+        for item in list.__iter__(self):
+            yield item
+        if not self.fired:
+            self.fired = True
+            self.append(self._extra)
+
+
+class InMemoryHardDeleteSnapshotTests(unittest.TestCase):
+    """#160: ``hard_delete_user_data`` must snapshot each collection first."""
+
+    @staticmethod
+    def _conversation(conversation_id, user_id):
+        return {
+            "id": conversation_id,
+            "character_id": "lar_1",
+            "user_id": user_id,
+            "branch_id": "main",
+            "parent_id": None,
+            "turn": 1,
+            "created_at": 1.0,
+        }
+
+    @staticmethod
+    def _memory(text, user_id="u1"):
+        return new_memory("fact", text, meta={"user_id": user_id})
+
+    def test_conversations_items_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_conversation(self._conversation("conv_u1", "u1"))
+        repo.save_conversation(self._conversation("conv_u2", "u2"))
+        repo.conversations = _InjectOnItems(
+            dict(repo.conversations),
+            lambda: repo.save_conversation(self._conversation("conv_live", "u2")),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["conversations"], 1)
+        self.assertNotIn("conv_u1", repo.conversations)
+        self.assertIn("conv_u2", repo.conversations)
+
+    def test_memories_items_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_memory(self._memory("one"))
+        repo.save_memory(self._memory("two"))
+        repo.save_memory(self._memory("other", user_id="u2"))
+        repo.memories = _InjectOnItems(
+            dict(repo.memories),
+            lambda: repo.save_memory(self._memory("live", user_id="u2")),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["memories"], 2)
+        self.assertTrue(
+            all(
+                memory.meta.get("user_id") != "u1"
+                for memory in repo.memories.values()
+            )
+        )
+
+    def test_idempotency_items_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_idempotency(
+            "k-u1", "POST", "/v1/messages", 200,
+            {"reply": "hi", "relationship": {"user_id": "u1"}},
+        )
+        repo.save_idempotency(
+            "k-u2", "POST", "/v1/messages", 200,
+            {"reply": "hi", "relationship": {"user_id": "u2"}},
+        )
+        repo.idempotency = _InjectOnItems(
+            dict(repo.idempotency),
+            lambda: repo.save_idempotency(
+                "k-live", "POST", "/v1/messages", 200, {"reply": "live"}
+            ),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["idempotency"], 1)
+        self.assertIsNone(repo.get_idempotency("k-u1"))
+        self.assertIsNotNone(repo.get_idempotency("k-u2"))
+
+    def test_embeddings_items_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_embedding("mem_a", "model", [0.1])
+        repo.save_embedding("mem_b", "model", [0.2])
+        repo.embeddings = _InjectOnItems(
+            dict(repo.embeddings),
+            lambda: repo.save_embedding("mem_live", "model", [0.3]),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["embeddings"], 2)
+
+    def test_set_of_memories_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_memory(self._memory("subject"))
+        repo.save_memory(self._memory("other one", user_id="u2"))
+        repo.save_memory(self._memory("other two", user_id="u2"))
+        repo.memories = _InjectOnIter(
+            dict(repo.memories),
+            lambda: repo.save_memory(self._memory("live", user_id="u2")),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["memories"], 1)
+
+    def test_memory_saved_after_the_snapshot_survives(self):
+        repo = InMemoryRepository()
+        for text in ("one", "two"):
+            repo.save_memory(self._memory(text))
+        saved = {}
+
+        class _DeleteHookDict(dict):
+            def __delitem__(inner, key):
+                if not saved:
+                    saved["memory"] = new_memory(
+                        "fact", "saved during erase", meta={"user_id": "u1"}
+                    )
+                    repo.save_memory(saved["memory"])
+                dict.__delitem__(inner, key)
+
+        repo.memories = _DeleteHookDict(dict(repo.memories))
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["memories"], 2)
+        self.assertIn(saved["memory"].id, repo.memories)
+
+    def test_transactions_keep_a_row_appended_when_iteration_stops(self):
+        repo = InMemoryRepository()
+        repo.transactions = _AppendOnStop(
+            [
+                {"id": "txn_1", "user_id": "u1", "amount": 1},
+                {"id": "txn_2", "user_id": "u1", "amount": 2},
+                {"id": "txn_3", "user_id": "u2", "amount": 3},
+            ],
+            {"id": "txn_late", "user_id": "u2", "amount": 4},
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["transactions"], 2)
+        self.assertEqual(
+            [row["id"] for row in repo.transactions], ["txn_3", "txn_late"]
+        )
+
+    def test_moderation_keeps_a_row_appended_when_iteration_stops(self):
+        repo = InMemoryRepository()
+        repo.moderation = _AppendOnStop(
+            [
+                {"id": "mod_1", "reporter_id": "u1"},
+                {"id": "mod_2", "reporter_id": "u2"},
+            ],
+            {"id": "mod_late", "reporter_id": "u2"},
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["moderation"], 1)
+        self.assertEqual(
+            [row["id"] for row in repo.moderation], ["mod_2", "mod_late"]
+        )
+
+    def test_proactive_keeps_a_row_appended_when_iteration_stops(self):
+        repo = InMemoryRepository()
+        repo.proactive = _AppendOnStop(
+            [
+                {"id": "pro_1", "user_id": "u1"},
+                {"id": "pro_2", "user_id": "u2"},
+            ],
+            {"id": "pro_late", "user_id": "u2"},
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["proactive"], 1)
+        self.assertEqual(
+            [row["id"] for row in repo.proactive], ["pro_2", "pro_late"]
+        )
+
+    def test_events_keep_a_row_appended_when_iteration_stops(self):
+        repo = InMemoryRepository()
+        repo.save_conversation(self._conversation("conv_u1", "u1"))
+        repo.events = _AppendOnStop(
+            [
+                {"id": "evt_u1", "session_id": "conv_u1", "type": "billing.coins",
+                 "payload": {}, "created_at": 1.0},
+                {"id": "evt_u2", "session_id": "conv_u2", "type": "billing.coins",
+                 "payload": {}, "created_at": 2.0},
+            ],
+            {"id": "evt_late", "session_id": "conv_u2", "type": "billing.coins",
+             "payload": {}, "created_at": 3.0},
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["events"], 1)
+        self.assertEqual(
+            [event["id"] for event in repo.events], ["evt_u2", "evt_late"]
+        )
+
+
+class _PruneOnSecondStep(list):
+    """Starts a prune on the second ``next()`` of an erase scan (#170).
+
+    The prune runs in its own thread, which is what makes the interleaving real:
+    with ``prune_events`` unlocked it rebinds ``self.events`` while the erase is
+    still consuming the index list it computed from the old object, so the
+    erase's ``del self.events[index]`` lands on the wrong row. Real caller:
+    ``maintenance.py:131`` prunes events on a timer.
+    """
+
+    def __init__(self, seed, prune):
+        super().__init__(seed)
+        self._prune = prune
+        self.fired = False
+        self.thread = None
+        self.result = {}
+        self.finished = threading.Event()
+
+    def __iter__(self):
+        for index, item in enumerate(list.__iter__(self)):
+            if index == 1 and not self.fired:
+                self.fired = True
+
+                def work():
+                    self.result["removed"] = self._prune()
+                    self.finished.set()
+
+                self.thread = threading.Thread(target=work, daemon=True)
+                self.thread.start()
+                # The unlocked prune only needs a scheduling window; the lock,
+                # when present, makes this wait time out and hands the prune
+                # to run after the erase releases it.
+                self.finished.wait(timeout=0.5)
+            yield item
+
+
+class InMemoryErasePruneInterleavingTests(unittest.TestCase):
+    """#170: ``prune_events`` must rebind ``self.events`` under ``_list_lock``."""
+
+    def test_prune_during_the_erase_scan_cannot_shift_the_delete_index(self):
+        repo = InMemoryRepository()
+        user = "u1"
+        pruned = {
+            "id": "evt_pruned",
+            "session_id": None,
+            "type": "heartbeat",
+            "payload": {"user_id": "u2"},
+            "created_at": 100.0,
+        }
+        doomed = {
+            "id": "evt_doomed",
+            "session_id": None,
+            "type": "turn",
+            "payload": {"user_id": user},
+            "created_at": 300.0,
+        }
+        survivor = {
+            "id": "evt_survivor",
+            "session_id": None,
+            "type": "turn",
+            "payload": {"user_id": "u2"},
+            "created_at": 300.0,
+        }
+        events = _PruneOnSecondStep(
+            [pruned, doomed, survivor], lambda: repo.prune_events(200.0)
+        )
+        repo.events = events
+
+        erased = repo.hard_delete_user_data(user)
+        events.thread.join(timeout=5)
+
+        self.assertFalse(events.thread.is_alive(), "the prune never returned")
+        self.assertEqual(events.result.get("removed"), 1)
+        self.assertEqual(erased["events"], 1)
+        # Exactly the untouched row survives: the pruned row is not resurrected
+        # and the stale index did not delete a row the erase did not select.
+        self.assertEqual([event["id"] for event in repo.events], ["evt_survivor"])
+
+
+class InMemoryReaderConcurrencyTests(unittest.TestCase):
+    """#169: two readers must not iterate a container a writer can grow.
+
+    Each witness pairs one public writer with one public reader, runs the
+    writer on a background thread and the reader on this thread (so a
+    ``RuntimeError`` raised by the reader is the test's error, not a swallowed
+    thread exception), and asserts both sides actually raced: the writer made
+    at least ``MIN_WRITES`` inserts and the reader at least ``MIN_READS``
+    successful calls. ``sys.setswitchinterval(1e-6)`` makes the interleaving
+    land inside the read loop instead of only between whole calls.
+    """
+
+    MIN_READS = 100_000
+    MIN_WRITES = 10_000
+    DEADLINE = 10.0
+
+    def setUp(self):
+        self._switch_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        self.addCleanup(sys.setswitchinterval, self._switch_interval)
+
+    def _race(self, write, read):
+        stop = threading.Event()
+        writes = [0]
+
+        def writer():
+            index = 0
+            while not stop.is_set():
+                write(index)
+                writes[0] += 1
+                index += 1
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        reads = 0
+        deadline = time.monotonic() + self.DEADLINE
+        try:
+            while reads < self.MIN_READS and time.monotonic() < deadline:
+                read()
+                reads += 1
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive(), "writer thread did not stop")
+        self.assertGreaterEqual(reads, self.MIN_READS, "reader never completed its calls")
+        self.assertGreaterEqual(writes[0], self.MIN_WRITES, "writer never performed inserts")
+
+    def test_is_blocked_reads_a_snapshot_while_blocks_grow(self):
+        repo = InMemoryRepository()
+        for index in range(4):
+            repo.add_block("u-1", "lar_%d" % index)
+
+        def write(index):
+            # ``add_block`` is the public writer; the discard only keeps the
+            # container small so 100,000 reads fit in the deadline.
+            repo.add_block("u-2", "lar_live_%d" % index)
+            repo.blocks.discard(("default", "u-2", "lar_live_%d" % (index - 4)))
+
+        self._race(write, lambda: repo.is_blocked("nobody", "nothing"))
+
+        self.assertTrue(repo.is_blocked("u-1", "lar_0"))
+        self.assertTrue(repo.is_blocked("u-1", "lar_3"))
+
+    def test_get_subscription_reads_a_snapshot_while_subscriptions_grow(self):
+        repo = InMemoryRepository()
+        repo.save_subscription({"user_id": "u-1", "tenant_id": "t1"})
+
+        def write(index):
+            repo.save_subscription({"user_id": "live_%d" % index, "tenant_id": "t2"})
+            repo.subscriptions.pop(("t2", "live_%d" % (index - 4)), None)
+
+        self._race(write, lambda: repo.get_subscription("nobody"))
+
+        self.assertEqual(repo.get_subscription("u-1")["user_id"], "u-1")

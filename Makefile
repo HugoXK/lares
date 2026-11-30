@@ -1,0 +1,112 @@
+.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon serve bench-gate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
+
+help:
+	@echo "Lares — agent-native companions that remember."
+	@echo ""
+	@echo "  make test      run the unit test suite"
+	@echo "  make test-warnings  run it strictly (tracemalloc + -W error::ResourceWarning)"
+	@echo "  make bench-gate  compare a live bench run against the pinned baseline"
+	@echo "  make demo      run the end-to-end reference demo"
+	@echo "  make ask       retrieve memories for a sample query"
+	@echo "  make bench     run CompanionBench v0 + v1"
+	@echo "  make serve     run the HTTP API on :8787"
+	@echo "  make coverage  run tests with a coverage gate"
+	@echo "  make load      run the dependency-free load smoke"
+	@echo "  make db-check  print schema version and counts"
+	@echo "  make db-migrate  apply migrations"
+	@echo "  make worker    run the durable job worker"
+	@echo "  make maintain  run memory maintenance (decay + consolidation)"
+	@echo "  make lint      run ruff if installed"
+	@echo "  make fmt       format with ruff if installed"
+	@echo "  make docker    build the container image"
+	@echo "  make docker-run  run via docker compose"
+	@echo "  make ci        lint + tests + strict-warning tests + bench + bench-gate + coverage"
+
+test:
+	python3 -m unittest discover -s tests -v
+
+# Warning gate (#114): an unclosed file or database must fail the build instead
+# of scrolling past. `-W error::ResourceWarning` promotes each one to an error and
+# the runner prints the ResourceWarning / unclosed counts, so "clean" is reported,
+# not assumed. Tests that must tolerate a foreign warning assert that themselves.
+test-warnings:
+	python3 scripts/check_resource_warnings.py
+
+demo:
+	python3 -m lares demo
+
+ask:
+	python3 -m lares ask "Do you remember Miso?"
+
+bench:
+	python3 -m lares bench
+
+bench-adversarial:
+	python3 -m lares bench --suite adversarial
+
+bench-multilingual:
+	python3 -m lares bench --suite multilingual
+
+bench-longhorizon:
+	python3 -m lares bench --suite long-horizon
+
+serve:
+	python3 -m lares serve --port 8787
+
+# Coverage exit codes are load-bearing: a threshold failure must fail `make coverage`
+# / `make ci`. A missing coverage binary is the only skip (visible message, exit 0);
+# CI's `coverage` job installs it and stays the authoritative gate.
+coverage:
+	@if ! command -v coverage >/dev/null 2>&1; then \
+		echo "coverage not installed; skipping (local advisory only; CI coverage job is authoritative)"; \
+	else \
+		coverage run -m unittest discover -s tests && \
+		coverage report --fail-under=80; \
+	fi
+
+load:
+	python3 scripts/load_test.py --requests 500 --concurrency 20
+
+db-check:
+	LARES_DATABASE_URL=memory python3 -m lares db check
+
+db-migrate:
+	python3 -m lares db migrate
+
+worker:
+	python3 -m lares worker --interval 5
+
+maintain:
+	python3 -m lares maintain
+
+# Lint exit codes are load-bearing: a ruff failure must fail `make lint` / `make ci`.
+# A missing ruff is the only skip (local advisory); CI's lint job installs ruff and is
+# the authoritative gate, so an absent local ruff prints why and exits 0.
+RUFF ?= ruff
+
+lint:
+	@if command -v "$(firstword $(RUFF))" >/dev/null 2>&1; then \
+		"$(RUFF)" check .; \
+	else \
+		echo "ruff not installed; skipping lint (local advisory only; CI lint job is authoritative)"; \
+	fi
+
+fmt:
+	@command -v ruff >/dev/null 2>&1 && ruff format . || echo "ruff not installed; skipping"
+
+docker:
+	docker build -t lares:local .
+
+docker-run:
+	docker compose up --build
+
+ci: lint test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-gate coverage
+
+clean:
+	rm -rf build dist *.egg-info .coverage htmlcov __pycache__ .ruff_cache lares.db lares.db-wal lares.db-shm
+
+# `bench gate` reads thresholds from the CLI, so the data file is the source of
+# truth and the string is derived, never hand-written twice.
+bench-gate:
+	python3 -m lares bench gate --baseline benchmarks/pinned-baseline.json \
+		--threshold "$$(python3 -c 'import json;d=json.load(open("benchmarks/thresholds.json"));print(",".join("%s=%s"%(k,v) for k,v in sorted(d.items())))')"

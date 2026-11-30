@@ -1,0 +1,605 @@
+"""Dependency-free HTTP server for the Lares service.
+
+The server is a local reference gateway, not a production edge: it has no TLS,
+relies on the service layer for tenant isolation, and uses an in-process rate
+limiter. It does include the
+production-shaped concerns that matter for the API contract: request IDs,
+structured errors, CORS, body limits, idempotency keys, metrics, and SSE.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import logging
+import math
+import signal
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, Optional
+from urllib.parse import parse_qs, urlparse
+
+from .app import App
+from .auth import bearer_token
+from .config import Config
+from .errors import LaresError
+from .factory import build_app
+from .observability import (
+    Metrics,
+    Timer,
+    configure_logging,
+    new_request_id,
+    request_id_var,
+)
+from .ratelimit import RateLimiter
+from .service import route_template
+
+JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
+access_logger = logging.getLogger("lares.access")
+
+DSAR_ENDPOINTS = "/v1/dsar/{user_id}/export and /v1/dsar/{user_id}/erase"
+PUBLIC_BIND_FLAG = "--allow-unauthenticated-public"
+
+
+def _is_loopback_address(address: str) -> bool:
+    try:
+        parsed = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(parsed, "ipv4_mapped", None)
+    if mapped is not None:
+        parsed = mapped
+    return parsed.is_loopback
+
+
+def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple]:
+    """Return the numeric sockaddr to bind, or ``None`` when ``host`` is unsafe.
+
+    Judged as the socket would bind it (``getaddrinfo`` with ``AI_PASSIVE``),
+    so empty/``None`` never count.  Both are refused before resolution because
+    ``getaddrinfo("")`` raises and would lose the message naming the host, the
+    flag and the exposed endpoints.  ``::ffff:127.0.0.1`` is normalised through
+    ``ipv4_mapped``, ``localhost`` is judged by its resolved set, and a
+    resolution failure fails closed.
+
+    When every address in the resolved set is loopback, the returned sockaddr is
+    the one to hand to ``bind()``.  Returning it, instead of the host string, is
+    what closes the hole: ``bind()`` resolves a name again on its own, so a name
+    that answered loopback for the guard could still answer ``0.0.0.0`` a
+    moment later.  An IPv4 entry is preferred because the server socket is
+    ``AF_INET``.
+    """
+
+    if host is None or host == "":
+        return None
+    try:
+        infos = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
+    except OSError:
+        return None
+    if not infos:
+        return None
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr or not _is_loopback_address(str(sockaddr[0])):
+            return None
+    chosen = infos[0]
+    for info in infos:
+        if info[0] == socket.AF_INET:
+            chosen = info
+            break
+    return (str(chosen[4][0]), int(chosen[4][1]))
+
+
+def is_loopback_bind_host(host: Optional[str], port: int = 0) -> bool:
+    """Return True only when every address ``host`` resolves to is loopback."""
+
+    return loopback_bind_sockaddr(host, port) is not None
+
+
+class UnsafeBindError(ValueError):
+    """The requested bind would expose the service without authentication."""
+
+
+def _unsafe_bind_message(host: str) -> str:
+    return (
+        f"lares serve: refusing to bind host {host!r}: it is not loopback and "
+        "authentication is disabled, so "
+        f"{DSAR_ENDPOINTS} would be reachable without credentials from the "
+        "network. Pass --token (or set LARES_TOKEN / LARES_AUTH_SECRET), or "
+        f"pass {PUBLIC_BIND_FLAG} to accept the exposure."
+    )
+
+
+def _public_bind_warning(host: str) -> str:
+    return (
+        f"WARNING: {PUBLIC_BIND_FLAG}: authentication is disabled on "
+        f"non-loopback host {host!r}; {DSAR_ENDPOINTS} are reachable without "
+        "credentials from the network."
+    )
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "Lares/0.1"
+    protocol_version = "HTTP/1.1"
+
+    # ------------------------------------------------------------------ request
+    def _handle(self) -> None:
+        request_id = self.headers.get("X-Request-Id") or new_request_id()
+        request_id_var.set(request_id)
+        parsed = urlparse(self.path)
+        origin = self._cors_origin()
+        wants_stream = parse_qs(parsed.query).get("stream", ["0"])[0].lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
+        if parsed.path == "/metrics":
+            self._send_text(200, self.server.metrics.render(), origin=origin)
+            return
+
+        if self.command == "OPTIONS":
+            self._send_text(204, "", origin=origin)
+            return
+
+        timer = Timer(
+            self.server.metrics,
+            "lares_request_duration_seconds",
+            {"method": self.command, "path": route_template(parsed.path)},
+        )
+        status = 500
+        started = time.perf_counter()
+        with timer:
+            try:
+                status = self._dispatch(parsed, origin, wants_stream, request_id)
+            finally:
+                self.server.metrics.inc(
+                    "lares_requests_total",
+                    labels={"method": self.command, "status": str(status)},
+                )
+                access_logger.info(
+                    "request",
+                    extra={
+                        "fields": {
+                            "method": self.command,
+                            "path": parsed.path,
+                            "status": status,
+                            "duration_ms": round(
+                                (time.perf_counter() - started) * 1000, 3
+                            ),
+                            "remote": self.client_address[0]
+                            if self.client_address
+                            else "-",
+                        }
+                    },
+                )
+
+    def _dispatch(
+        self,
+        parsed: Any,
+        origin: Optional[str],
+        wants_stream: bool,
+        request_id: str,
+    ) -> int:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > self.server.config.max_body_bytes:
+            self._send_json(
+                413,
+                {"error": {"code": "payload_too_large", "message": "request body too large"}},
+                request_id=request_id,
+                origin=origin,
+            )
+            return 413
+
+        key = bearer_token(dict(self.headers)) or (self.client_address[0] if self.client_address else "-")
+        allowed, retry_after = self.server.limiter.allow(key)
+        if not allowed:
+            self._send_json(
+                429,
+                {"error": {"code": "rate_limited", "message": "too many requests"}},
+                request_id=request_id,
+                origin=origin,
+                extra_headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            )
+            return 429
+
+        raw = self.rfile.read(length) if length else b""
+        if parsed.path.startswith("/v1/webhooks/"):
+            parts = [part for part in parsed.path.split("/") if part]
+            provider = parts[2] if len(parts) >= 3 else ""
+            try:
+                status, payload = self.server.app.handle_payment_webhook(
+                    provider, raw, dict(self.headers)
+                )
+            except LaresError as error:
+                status, payload = error.status, error.to_payload()
+            self._send_json(
+                status, payload, request_id=request_id, origin=origin
+            )
+            return status
+
+        body_hash = hashlib.sha256(raw).hexdigest()
+        body: Optional[Dict[str, Any]] = None
+        if raw:
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(
+                    400,
+                    {"error": {"code": "bad_request", "message": "invalid JSON body"}},
+                    request_id=request_id,
+                    origin=origin,
+                )
+                return 400
+
+        idempotency_key = self.headers.get("Idempotency-Key")
+        # Session responses carry a bearer token; a replay would outlive a DSAR
+        # erase, so never cache this route. Compare parsed segments, not the raw
+        # path: "/v1/auth/session/" and "/v1//auth/session" hit the same handler.
+        segments = [part for part in parsed.path.split("/") if part]
+        cacheable = segments != ["v1", "auth", "session"]
+        if (
+            cacheable
+            and idempotency_key
+            and self.command in ("POST", "PATCH", "DELETE")
+            and not wants_stream
+        ):
+            cached = self.server.app.repo.get_idempotency(idempotency_key)
+            if cached:
+                if (
+                    cached["method"] != self.command
+                    or cached["path"] != parsed.path
+                ):
+                    self._send_json(
+                        409,
+                        {
+                            "error": {
+                                "code": "idempotency_conflict",
+                                "message": "Idempotency-Key was reused for a different request",
+                            }
+                        },
+                        request_id=request_id,
+                        origin=origin,
+                    )
+                    return 409
+                cached_hash = cached.get("body_hash") or ""
+                if cached_hash and cached_hash != body_hash:
+                    self._send_json(
+                        409,
+                        {
+                            "error": {
+                                "code": "idempotency_conflict",
+                                "message": "Idempotency-Key was reused with a different body",
+                            }
+                        },
+                        request_id=request_id,
+                        origin=origin,
+                    )
+                    return 409
+                self._send_json(
+                    cached["status"],
+                    cached["response"],
+                    request_id=request_id,
+                    origin=origin,
+                    extra_headers={"Idempotent-Replayed": "true"},
+                )
+                return int(cached["status"])
+
+        if (
+            wants_stream
+            and self.command == "POST"
+            and parsed.path.endswith("/messages")
+        ):
+            return self._dispatch_stream(parsed, body, request_id, origin)
+
+        status, payload = self.server.app.dispatch(
+            self.command, self.path, body, dict(self.headers)
+        )
+
+        if (
+            cacheable
+            and idempotency_key
+            and self.command in ("POST", "PATCH", "DELETE")
+            and status < 500
+            and not wants_stream
+        ):
+            self.server.app.repo.save_idempotency(
+                idempotency_key,
+                self.command,
+                parsed.path,
+                status,
+                payload,
+                body_hash=body_hash,
+                ttl=self.server.config.idempotency_ttl,
+            )
+
+        self._send_json(status, payload, request_id=request_id, origin=origin)
+        return status
+
+    def _dispatch_stream(
+        self,
+        parsed: Any,
+        body: Optional[Dict[str, Any]],
+        request_id: str,
+        origin: Optional[str],
+    ) -> int:
+        from .errors import LaresError
+
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) != 4 or parts[:2] != ["v1", "conversations"]:
+            status, payload = self.server.app.dispatch(
+                "POST", parsed.path, body or {}, dict(self.headers)
+            )
+            self._send_json(status, payload, request_id=request_id, origin=origin)
+            return status
+        conversation_id = parts[2]
+
+        try:
+            handle = self.server.app.open_stream(
+                conversation_id, body or {}, dict(self.headers)
+            )
+        except LaresError as error:
+            self._send_json(
+                error.status,
+                error.to_payload(),
+                request_id=request_id,
+                origin=origin,
+            )
+            return error.status
+        except Exception as error:  # pragma: no cover - defensive boundary
+            self._send_json(
+                500,
+                {"error": {"code": "internal_error", "message": str(error)}},
+                request_id=request_id,
+                origin=origin,
+            )
+            return 500
+
+        self._send_stream(handle, request_id=request_id, origin=origin)
+        return 200
+
+    # ----------------------------------------------------------------- response
+    def _send_json(
+        self,
+        status: int,
+        payload: Dict[str, Any],
+        *,
+        request_id: Optional[str] = None,
+        origin: Optional[str] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        for header, value in JSON_HEADERS.items():
+            self.send_header(header, value)
+        self.send_header("Content-Length", str(len(data)))
+        self._common_headers(request_id, origin, extra_headers)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_text(
+        self,
+        status: int,
+        text: str,
+        *,
+        origin: Optional[str] = None,
+        content_type: str = "text/plain; charset=utf-8",
+    ) -> None:
+        data = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self._common_headers(None, origin, None)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_stream(
+        self,
+        handle: Any,
+        *,
+        request_id: Optional[str] = None,
+        origin: Optional[str] = None,
+    ) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self._common_headers(request_id, origin, None)
+        self.end_headers()
+        self.close_connection = True
+
+        try:
+            self._sse("meta", handle.meta)
+            for frame in handle.events:
+                event = frame.get("event")
+                if event == "chunk":
+                    self._sse("chunk", {"text": frame.get("text")})
+                else:
+                    self._sse(str(event), frame.get("payload") or {})
+        finally:
+            self.server.app.clear_principal()
+
+    def _sse(self, event: str, data: Dict[str, Any]) -> None:
+        frame = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        self.wfile.write(frame.encode("utf-8"))
+        self.wfile.flush()
+
+    def _common_headers(
+        self,
+        request_id: Optional[str],
+        origin: Optional[str],
+        extra_headers: Optional[Dict[str, str]],
+    ) -> None:
+        if request_id:
+            self.send_header("X-Request-Id", request_id)
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, Idempotency-Key, X-Request-Id",
+            )
+            self.send_header(
+                "Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS"
+            )
+        if extra_headers:
+            for header, value in extra_headers.items():
+                self.send_header(header, value)
+
+    def _cors_origin(self) -> Optional[str]:
+        origin = self.headers.get("Origin")
+        allowed = self.server.config.allowed_origins
+        if not origin or not allowed:
+            return None
+        if "*" in allowed:
+            return "*"
+        return origin if origin in allowed else None
+
+    def do_GET(self) -> None:
+        self._handle()
+
+    def do_POST(self) -> None:
+        self._handle()
+
+    def do_PATCH(self) -> None:
+        self._handle()
+
+    def do_DELETE(self) -> None:
+        self._handle()
+
+    def do_OPTIONS(self) -> None:
+        self._handle()
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        if getattr(self.server, "verbose", False):
+            super().log_message(fmt, *args)
+
+
+class LaresServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        app: App,
+        config: Optional[Config] = None,
+        host: str = "127.0.0.1",
+        port: int = 8787,
+        verbose: bool = False,
+        allow_unauthenticated_public: bool = False,
+    ) -> None:
+        self.app = app
+        self.config = config or Config()
+        self.verbose = verbose
+        self.metrics = getattr(app, "metrics", None) or Metrics()
+        self.limiter = RateLimiter(
+            self.config.rate_limit_per_minute, self.config.rate_limit_burst
+        )
+        # The guard lives at the bind decision, so a library caller
+        # (``LaresServer(host="")``) and the container path hit the same check
+        # as the CLI.  Credentials: ``--token`` (``app.token``), ``LARES_TOKEN``
+        # (``config.token``), ``LARES_AUTH_SECRET`` (either object).
+        authenticated = bool(
+            getattr(app, "token", None)
+            or getattr(app, "auth_secret", None)
+            or self.config.token
+            or self.config.auth_secret
+        )
+        sockaddr = loopback_bind_sockaddr(host, port)
+        if not authenticated and sockaddr is None:
+            if not allow_unauthenticated_public:
+                raise UnsafeBindError(_unsafe_bind_message(host))
+            print(_public_bind_warning(host), file=sys.stderr)
+        super().__init__(sockaddr if sockaddr is not None else (host, port), _Handler)
+        if sockaddr is not None:
+            # ``bind()`` would have resolved the name again; the accepted
+            # listener must be on the very address the guard approved.
+            bound = str(self.server_address[0])
+            if not _is_loopback_address(bound) or bound != sockaddr[0]:
+                self.server_close()
+                raise UnsafeBindError(_unsafe_bind_message(host))
+
+
+def serve(
+    app: Optional[App] = None,
+    *,
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    token: Optional[str] = None,
+    verbose: bool = False,
+    config: Optional[Config] = None,
+    allow_unauthenticated_public: bool = False,
+) -> int:
+    config = config or Config.from_env()
+    configure_logging(config.log_level, config.log_json)
+
+    resolved_host = host or config.host
+    resolved_port = config.port if port is None else port
+    resolved_token = config.token if token is None else token
+
+    if app is None:
+        app = build_app(config, token=resolved_token)
+
+    authenticated = bool(
+        getattr(app, "token", None)
+        or getattr(app, "auth_secret", None)
+        or resolved_token
+        or config.token
+        or config.auth_secret
+    )
+
+    try:
+        server = LaresServer(
+            app,
+            config,
+            host=resolved_host,
+            port=resolved_port,
+            verbose=verbose,
+            allow_unauthenticated_public=allow_unauthenticated_public,
+        )
+    except UnsafeBindError as error:
+        print(error, file=sys.stderr)
+        return 2
+    actual_host, actual_port = server.server_address[:2]
+    print(f"Lares listening on http://{actual_host}:{actual_port}")
+    if authenticated:
+        print("Bearer token required.")
+
+    def request_shutdown(signum: int, _frame: Any) -> None:
+        print(f"\nreceived signal {signum}, shutting down")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    previous = {}
+    try:
+        previous[signal.SIGTERM] = signal.signal(signal.SIGTERM, request_shutdown)
+        previous[signal.SIGINT] = signal.signal(signal.SIGINT, request_shutdown)
+    except ValueError:  # pragma: no cover - not the main thread
+        previous = {}
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:  # pragma: no cover - handler normally wins
+        print("\nshutting down")
+    finally:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):  # pragma: no cover - defensive
+                pass
+        server.server_close()
+        try:
+            app.stop_extraction_worker()
+        except Exception:
+            pass
+        try:
+            app.repo.close()
+        except Exception:
+            pass
+    return 0

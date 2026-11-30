@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lares"
+version = "0.1.0"
+description = "Agent-native AI companions that remember, live, and stay themselves."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Hugo Xu" }]
+keywords = [
+    "ai-companion",
+    "character-agent",
+    "memory",
+    "persona",
+    "deepseek-harness",
+    "dsh",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["ruff>=0.17.6", "coverage>=7.17.5"]
+postgres = ["psycopg[binary]>=3.3.9"]
+oidc = ["PyJWT[crypto]>=2.15.1"]
+
+[project.scripts]
+lares = "lares.cli:main"
+
+[project.urls]
+Homepage = "https://hugoxk.online/lares/"
+Documentation = "docs/DESIGN.md"
+
+[tool.setuptools.packages.find]
+include = ["lares*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.setuptools.package-data]
+lares = ["py.typed", "openapi.json", "adversarial_cases.json"]
+
+[tool.coverage.run]
+source = ["lares"]
+branch = true
+# Exercised by the CI Postgres contract job; needs a live database.
+omit = ["lares/postgres.py"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = true
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "raise NotImplementedError",
+]
