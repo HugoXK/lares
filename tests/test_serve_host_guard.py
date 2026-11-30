@@ -467,6 +467,7 @@ class MappedBindCliTests(unittest.TestCase):
             with urllib.request.urlopen(request, timeout=10) as response:
                 return response.status
         except urllib.error.HTTPError as error:
+            error.close()
             return error.code
 
     def test_mapped_host_starts_and_serves_without_auth(self):
