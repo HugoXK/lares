@@ -1,0 +1,84 @@
+"""Admission must refuse an envelope that measured nothing (#155)."""
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+
+from lares.cli import main
+from lares.report import build_report, category_scores, content_hash, verify_report
+
+
+def _run(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+def _write(report):
+    handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    with handle:
+        json.dump(report, handle)
+    return handle.name
+
+
+class AdmissionShapeTests(unittest.TestCase):
+    def test_entry_with_zero_measurements_is_rejected(self):
+        errors = verify_report(build_report({}))
+        self.assertTrue(
+            any("results" in error for error in errors),
+            "a report entry with results={} has no measurements, got %r" % (errors,))
+
+    def test_results_must_be_a_mapping(self):
+        report = build_report({})
+        report["results"] = []
+        report["content_hash"] = content_hash(report)
+        self.assertTrue(verify_report(report), "results as a list must be rejected")
+
+    def test_malformed_cases_must_not_score_full_marks(self):
+        report = build_report({"adversarial": {"passed": True, "cases": "notalist"}})
+        self.assertLess(
+            category_scores(report).get("adversarial", 1.0), 1.0,
+            "a non-list cases field cannot be read as a perfect score")
+
+
+class CliAdmissionTests(unittest.TestCase):
+    def test_verify_names_the_missing_measurements_and_exits_one(self):
+        path = _write(build_report({}))
+        try:
+            code, out, err = _run(["bench", "verify", path])
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 1)
+        self.assertIn("results", out + err)
+        self.assertNotIn("Traceback", out + err)
+        self.assertNotIn("report ok", out)
+
+    def test_verify_rejects_a_non_mapping_results_without_traceback(self):
+        report = build_report({})
+        report["results"] = []
+        report["content_hash"] = content_hash(report)
+        path = _write(report)
+        try:
+            code, out, err = _run(["bench", "verify", path])
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 1)
+        self.assertIn("results", out + err)
+        self.assertNotIn("Traceback", out + err)
+
+    def test_gate_between_two_measurement_free_entries_is_not_green(self):
+        path = _write(build_report({}))
+        try:
+            code, out, _ = _run(["bench", "gate", "--baseline", path, "--current", path])
+        finally:
+            os.unlink(path)
+        self.assertNotEqual(code, 0, out)
+        self.assertNotIn("regression: none", out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -68,6 +68,13 @@ def validate_report(report: Any) -> List[str]:
         elif path == ("seed",):
             if isinstance(value, bool) or not isinstance(value, int):
                 errors.append("field 'seed' must be an integer")
+        elif path == ("results",):
+            # Existence is not evidence: an envelope with nothing measured is
+            # a well-formed report that proves nothing (#144/#155).
+            if not isinstance(value, dict):
+                errors.append("field 'results' must be an object")
+            elif not value:
+                errors.append("field 'results' must record at least one category")
         elif path == ("cost", "usd"):
             # JSON integers have no width limit: 10**400 is a legal, finite
             # cost, and math.isfinite(10**400) raises OverflowError itself.
@@ -145,9 +152,14 @@ def category_scores(report: Dict[str, Any]) -> Dict[str, float]:
     scores: Dict[str, float] = {}
     adversarial = results.get("adversarial")
     if isinstance(adversarial, dict):
-        scores["adversarial"] = ratio(
-            [case.get("passed") for case in adversarial.get("cases", [])
-             if isinstance(case, dict)], adversarial.get("passed"))
+        cases = adversarial.get("cases", [])
+        if not isinstance(cases, list):
+            # A malformed cases field cannot be read as a perfect score.
+            scores["adversarial"] = 0.0
+        else:
+            scores["adversarial"] = ratio(
+                [case.get("passed") for case in cases if isinstance(case, dict)],
+                adversarial.get("passed"))
     multilingual = results.get("multilingual")
     if isinstance(multilingual, dict):
         scores["multilingual"] = ratio(
