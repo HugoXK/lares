@@ -123,12 +123,13 @@ in CI against `postgres:16`.
 ## Binding
 
 The bind host is decided on the **resolved** addresses, never on the string.
-Loopback requires every address to be inside `127.0.0.0/8` or to be `::1`
-(`::ffff:127.0.0.1` is normalised first; `localhost` is judged by its resolved
-set). `0.0.0.0`, `::`, and any name that resolves off-box are not loopback, and
-a resolution failure fails closed. `""` and `None` are refused **before**
-resolution: they reach `bind()` as the wildcard, and `getaddrinfo("")` fails on
-its own. `--host ""` alone never gets there (`host or config.host` keeps the
+Loopback requires every address to be inside `127.0.0.0/8`; `::ffff:127.0.0.1`
+is normalised to `127.0.0.1` and allowed (`localhost` is judged by its resolved
+set). A host whose resolved set has no IPv4 address — `::1`, `::`, or a name
+that resolves only to IPv6 — is refused as an unsupported address family.
+`0.0.0.0` and any name that resolves off-box are not loopback, and a resolution
+failure fails closed. `""` and `None` are refused **before** resolution: they
+reach `bind()` as the wildcard, and `getaddrinfo("")` fails on its own. `--host ""` alone never gets there (`host or config.host` keeps the
 loopback default); the wildcard paths are `LaresServer(host="")` and
 `LARES_HOST=""` with `--host ""`.
 
@@ -138,8 +139,9 @@ authentication exits nonzero with the exposure on stderr (`--token`,
 `--allow-unauthenticated-public` opts in and prints one warning line naming the
 flag, the host and the open endpoints. The guard runs where the bind is decided,
 so library callers and the CLI hit the same check. IPv6 binds are out of scope:
-`address_family` stays `AF_INET`, so `::1` is loopback by the test but an IPv6
-bind fails before it becomes a listener.
+`address_family` stays `AF_INET`, so an IPv6-only host (`::1`, `::`) is refused
+explicitly with rc 2 and a message naming the host and the family, and IPv4-mapped
+addresses are normalised to their IPv4 form before the bind.
 
 ## Authentication
 
@@ -281,6 +283,14 @@ models are still recorded at zero cost so an unpriced model is visible rather
 than silently dropped. When a provider reports both cached-token shapes,
 `prompt_tokens_details.cached_tokens` wins over `prompt_cache_hit_tokens`; the
 two are never summed, so a cache hit is priced once.
+
+A streaming generator belongs to the context that created it. Resuming a
+`stream_reply()` generator from another thread -- the next `next()`, or a
+`close()` once it has started -- raises `ValueError: ... was created in a
+different Context`. That is a `contextvars` limitation of the suspend/resume
+machinery, not usage accounting: the attempt is still recorded, as an
+`estimated` row with `status = error`, so its spend shows up as an estimate
+rather than being silently dropped or billed to another call.
 
 Ledger writes are best-effort: a database error increments
 `lares_usage_ledger_failures_total` and never fails the user's turn. Inspect the

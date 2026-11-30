@@ -4,13 +4,29 @@ import contextlib
 import io
 import os
 import socket
+import subprocess
+import sys
+import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 from lares import cli
 from lares import server as server_module
 from lares.config import Config
 from lares.service import App
+
+# Not one of these is true of an address family this server cannot bind.
+FAMILY_REFUSAL_FORBIDDEN = (
+    "not loopback",
+    "would be reachable",
+    "authentication is disabled",
+    "--token",
+    "--allow-unauthenticated-public",
+    "Traceback",
+    "gaierror",
+)
 
 
 def _free_port():
@@ -59,9 +75,11 @@ class _BindSpy:
 
 class ClassificationTests(unittest.TestCase):
     def test_literal_matrix(self):
-        for host in ("127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1"):
+        for host in ("127.0.0.1", "127.0.0.2", "::ffff:127.0.0.1"):
             self.assertTrue(server_module.is_loopback_bind_host(host), host)
-        for host in ("", None, "0.0.0.0", "::", "10.0.0.5", "2001:db8::1"):
+        # `::1` and `::` are IPv6: this AF_INET listener cannot bind them, so
+        # they are not loopback here even though `::1` is loopback in the stack.
+        for host in ("", None, "0.0.0.0", "::", "::1", "10.0.0.5", "2001:db8::1"):
             self.assertFalse(server_module.is_loopback_bind_host(host), repr(host))
 
     def test_names_and_resolution_failures(self):
@@ -81,6 +99,60 @@ class ClassificationTests(unittest.TestCase):
                 self.assertEqual(
                     server_module.is_loopback_bind_host(host), expected, host
                 )
+
+
+class UnsupportedBindFamilyTests(unittest.TestCase):
+    """An IPv6-only host is refused as a family problem, not as exposure."""
+
+    def setUp(self):
+        env = mock.patch.dict(
+            os.environ, {"LARES_DATABASE_URL": "memory"}, clear=False
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+    def assert_family_message(self, error, host):
+        message = str(error)
+        self.assertIsInstance(error, server_module.UnsafeBindError)
+        self.assertIn(host, message)
+        self.assertIn("IPv6", message)
+        for word in FAMILY_REFUSAL_FORBIDDEN:
+            self.assertNotIn(word, message)
+
+    def test_ipv6_literals_raise_the_family_refusal(self):
+        for host in ("::1", "::", "2001:db8::1"):
+            with self.assertRaises(server_module.UnsupportedBindFamily) as raised:
+                server_module.loopback_bind_sockaddr(host, 0)
+            self.assert_family_message(raised.exception, host)
+
+    def test_mapped_literal_normalises_to_ipv4(self):
+        self.assertEqual(
+            server_module.loopback_bind_sockaddr("::ffff:127.0.0.1", 0),
+            ("127.0.0.1", 0),
+        )
+
+    def test_library_refuses_ipv6_without_attempting_a_bind(self):
+        spy = _BindSpy()
+        with spy, self.assertRaises(server_module.UnsafeBindError) as raised:
+            server_module.LaresServer(App(), host="::1", port=0)
+        self.assert_family_message(raised.exception, "::1")
+        self.assertEqual(spy.addresses, [])
+
+    def test_ipv6_only_name_is_resolved_once(self):
+        resolver = mock.Mock(side_effect=_resolve("::1"))
+        with mock.patch("socket.getaddrinfo", resolver):
+            with self.assertRaises(server_module.UnsupportedBindFamily) as raised:
+                server_module.LaresServer(App(), host="ip6-localhost", port=0)
+        self.assertEqual(resolver.call_count, 1)
+        self.assert_family_message(raised.exception, "ip6-localhost")
+
+    def test_mapped_only_name_is_accepted(self):
+        spy = _BindSpy()
+        with mock.patch("socket.getaddrinfo", _resolve("::ffff:127.0.0.1")), spy:
+            server = server_module.LaresServer(App(), host="mapped.example", port=0)
+        self.addCleanup(server.server_close)
+        self.assertEqual(spy.addresses, [("127.0.0.1", 0)])
+        self.assertEqual(server.server_address[0], "127.0.0.1")
 
 
 class ServeGuardTests(unittest.TestCase):
@@ -144,11 +216,45 @@ class ServeGuardTests(unittest.TestCase):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", port))
 
+    def assert_family_refused(self, code, out, err, host):
+        self.assertEqual(code, 2)
+        self.assertNotIn("Lares listening", out)
+        self.assertIn(host, err)
+        self.assertIn("IPv6", err)
+        for word in FAMILY_REFUSAL_FORBIDDEN:
+            self.assertNotIn(word, err)
+
+    def test_cli_ipv6_refusals_name_the_family(self):
+        cases = (
+            (["serve", "--host", "::1"], "::1"),
+            (["serve", "--host", "::1", "--token", "t"], "::1"),
+            (["serve", "--host", "::1", "--allow-unauthenticated-public"], "::1"),
+        )
+        for argv, host in cases:
+            port = _free_port()
+            spy = _BindSpy()
+            with spy:
+                code, out, err = self._cli(argv + ["--port", str(port)])
+            self.assert_family_refused(code, out, err, host)
+            self.assertEqual(spy.addresses, [], argv)
+            with self.assertRaises(ConnectionRefusedError):
+                with socket.create_connection(("127.0.0.1", port), timeout=2):
+                    pass
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", port))
+
     def test_public_ipv4_host_refuses(self):
         self._refusal("0.0.0.0")
 
     def test_ipv6_wildcard_refuses(self):
-        self._refusal("::")
+        port = _free_port()
+        spy = _BindSpy()
+        with spy:
+            code, out, err = self._serve(host="::", port=port)
+        self.assert_family_refused(code, out, err, "::")
+        self.assertEqual(spy.addresses, [])
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", port))
 
     def test_empty_server_host_refuses(self):
         spy = _BindSpy()
@@ -260,14 +366,23 @@ class BindAddressPinningTests(unittest.TestCase):
                 server_module.loopback_bind_sockaddr("localhost", 0),
                 ("127.0.0.1", 0),
             )
-        # IPv6-only loopback still classifies as loopback, it just is not the
-        # address the AF_INET server socket can take.
+        # IPv6-only resolution is now a family refusal, not a sockaddr the
+        # AF_INET server socket would later fail to bind.
         with mock.patch("socket.getaddrinfo", _resolve("::1")):
-            self.assertEqual(
-                server_module.loopback_bind_sockaddr("localhost", 0), ("::1", 0)
-            )
-        for host in ("", None, "0.0.0.0", "::"):
+            with self.assertRaises(server_module.UnsupportedBindFamily):
+                server_module.loopback_bind_sockaddr("localhost", 0)
+        for host in ("", None, "0.0.0.0"):
             self.assertIsNone(server_module.loopback_bind_sockaddr(host), repr(host))
+        with self.assertRaises(server_module.UnsupportedBindFamily):
+            server_module.loopback_bind_sockaddr("::", 0)
+
+    def test_accept_path_resolves_exactly_once(self):
+        resolver = mock.Mock(side_effect=_resolve("127.0.0.1", "::1"))
+        with mock.patch("socket.getaddrinfo", resolver):
+            server = server_module.LaresServer(App(), host="localhost", port=0)
+        self.addCleanup(server.server_close)
+        self.assertEqual(resolver.call_count, 1)
+        self.assertEqual(server.server_address[0], "127.0.0.1")
 
     def test_accept_path_binds_the_approved_numeric_address(self):
         spy = _BindSpy()
@@ -291,3 +406,73 @@ class BindAddressPinningTests(unittest.TestCase):
             with self.assertRaises(server_module.UnsafeBindError) as raised:
                 server_module.LaresServer(App(), host="127.0.0.1", port=0)
         self.assertIn("--allow-unauthenticated-public", str(raised.exception))
+
+
+class MappedBindCliTests(unittest.TestCase):
+    """`::ffff:127.0.0.1` is loopback; the listener must come up on IPv4."""
+
+    def setUp(self):
+        env = mock.patch.dict(
+            os.environ, {"LARES_DATABASE_URL": "memory"}, clear=False
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _start(self, *args):
+        port = _free_port()
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        process = subprocess.Popen(
+            [
+                sys.executable, "-m", "lares", "serve",
+                "--host", "::ffff:127.0.0.1", "--port", str(port), *args,
+            ],
+            cwd=root,
+            env=dict(os.environ, LARES_DATABASE_URL="memory"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self._stop, process)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    return port
+            except OSError:
+                if process.poll() is not None:
+                    out, err = process.communicate()
+                    self.fail(f"exit {process.returncode}\n{out}\n{err}")
+                time.sleep(0.05)
+        self.fail("the mapped host never started listening on 127.0.0.1")
+
+    def _stop(self, process):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+
+    def _status(self, port, token=None):
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/dsar/u1/export")
+        if token is not None:
+            request.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status
+        except urllib.error.HTTPError as error:
+            error.close()
+            return error.code
+
+    def test_mapped_host_starts_and_serves_without_auth(self):
+        port = self._start()
+        self.assertEqual(self._status(port), 200)
+
+    def test_mapped_host_with_token_still_enforces_auth(self):
+        port = self._start("--token", "t")
+        self.assertEqual(self._status(port), 401)
+        self.assertEqual(self._status(port, token="t"), 200)
