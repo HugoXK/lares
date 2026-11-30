@@ -23,7 +23,9 @@ COMMAND = [
     "-m", "unittest", "discover", "-s", "tests", "-v",
 ]
 
-WARNING_RE = re.compile(r"ResourceWarning")
+# Tightened to "ResourceWarning:" so the gate's own summary line
+# ("ResourceWarning count: N") is never counted as a leak.
+WARNING_RE = re.compile(r"ResourceWarning:")
 UNCLOSED_RE = re.compile(r"unclosed (?:file|database)")
 FAILURE_PREFIXES = ("FAILED", "ERROR:")
 
