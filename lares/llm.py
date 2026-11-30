@@ -211,6 +211,8 @@ class OpenAICompatibleGateway:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.max_history_chars = max_history_chars
+        # Probe mirror only: billing reads the per-call context sink, never
+        # these fields, because one gateway is shared by concurrent calls.
         self.last_usage: Optional[Dict[str, int]] = None
         self.last_model: Optional[str] = None
 
@@ -267,6 +269,7 @@ class OpenAICompatibleGateway:
             "max_tokens": self.max_tokens,
             "stream": False,
         }
+        # Reset the probe mirror; billing never reads it (see publish_leaf_usage).
         self.last_usage = None
         self.last_model = None
 
@@ -311,6 +314,7 @@ class OpenAICompatibleGateway:
             "max_tokens": self.max_tokens,
             "stream": True,
         }
+        # Reset the probe mirror; billing never reads it (see publish_leaf_usage).
         self.last_usage = None
         self.last_model = None
 

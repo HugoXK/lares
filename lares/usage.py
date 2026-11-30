@@ -205,6 +205,23 @@ def leaf_usage() -> Iterator[Dict[str, Any]]:
         _leaf_usage_var.reset(token)
 
 
+@contextlib.contextmanager
+def _suspended_leaf_usage() -> Iterator[None]:
+    """Run consumer code with no ambient sink installed.
+
+    ``stream_reply`` holds a sink for the duration of its own provider call.
+    The consumer runs between chunks in the same context, so leaving that sink
+    installed would let an unrelated leaf publish into this call's row. Save
+    the ambient value, clear it across the ``yield``, and restore it on resume.
+    """
+
+    token = _leaf_usage_var.set(None)
+    try:
+        yield
+    finally:
+        _leaf_usage_var.reset(token)
+
+
 def publish_leaf_usage(
     gateway: Any,
     model: str,
@@ -219,6 +236,8 @@ def publish_leaf_usage(
     """
 
     normalized = dict(usage) if isinstance(usage, Mapping) else None
+    # Probe mirror only: a shared gateway is written by concurrent calls, so
+    # billing reads the context sink below and never these instance fields.
     gateway.last_model = str(model)
     gateway.last_usage = normalized
     sink = _leaf_usage_var.get()
@@ -463,7 +482,11 @@ class ObservedGateway:
                     spec, memories, user_text, history
                 ):
                     parts.append(str(delta))
-                    yield str(delta)
+                    # The sink belongs to this call, not to consumer code that
+                    # runs between chunks: clear it across the yield and
+                    # restore it when the next delta is requested.
+                    with _suspended_leaf_usage():
+                        yield str(delta)
             except Exception as error:
                 self._record(
                     prompt_text=prompt,
