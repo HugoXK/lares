@@ -250,6 +250,40 @@ OUTBOX_FIELDS = (
     "published_at", "last_error",
 )
 
+# P02 ledger. Additive bootstrap for the same reason as the outbox: the
+# checksummed migration engine is #8, and #105 owns the schema-version bump.
+USAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS usage_records (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    character_id TEXT,
+    conversation_id TEXT,
+    turn_id TEXT,
+    trace_id TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_micros INTEGER NOT NULL DEFAULT 0,
+    price_version TEXT NOT NULL,
+    estimated INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'ok',
+    error_class TEXT,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_tenant_created
+    ON usage_records(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_user_created
+    ON usage_records(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_conversation
+    ON usage_records(conversation_id, turn_id);
+"""
+
 
 def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
     if isinstance(value, dict):
@@ -308,6 +342,103 @@ def _identified(record: Dict[str, Any], prefix: str) -> Dict[str, Any]:
     return value
 
 
+def _normalize_usage_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and stamp one ledger row.
+
+    Token and cost counters are clamped at zero rather than trusted: a provider
+    that reports a negative usage field must not turn into a credit.
+    """
+
+    provider = str(record.get("provider") or "").strip()
+    model = str(record.get("model") or "").strip()
+    price_version = str(record.get("price_version") or "").strip()
+    if not provider or not model or not price_version:
+        raise BadRequest("usage record requires provider, model, and price_version")
+    status = str(record.get("status") or "ok")
+    if status not in ("ok", "error"):
+        raise BadRequest("usage record status must be ok or error")
+    value = copy.deepcopy(record)
+    value.setdefault("id", "use_" + uuid.uuid4().hex[:16])
+    value.setdefault("created_at", time.time())
+    value.setdefault("tenant_id", "default")
+    for field in (
+        "attempt",
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+        "cost_micros",
+        "latency_ms",
+    ):
+        try:
+            value[field] = max(0, int(value.get(field) or 0))
+        except (TypeError, ValueError):
+            raise BadRequest(f"usage record {field} must be an integer")
+    value["attempt"] = max(1, value["attempt"])
+    value["estimated"] = 1 if value.get("estimated") else 0
+    if status == "error":
+        value["cost_micros"] = 0
+    for field in (
+        "user_id",
+        "character_id",
+        "conversation_id",
+        "turn_id",
+        "trace_id",
+        "error_class",
+    ):
+        raw = value.get(field)
+        value[field] = str(raw) if raw not in (None, "") else None
+    value["status"] = status
+    return value
+
+
+_USAGE_GROUP_BY = frozenset({"model", "provider", "day", "status"})
+
+
+def _usage_totals(
+    records: Sequence[Dict[str, Any]], group_by: str
+) -> List[Dict[str, Any]]:
+    key_name = str(group_by or "model")
+    if key_name not in _USAGE_GROUP_BY:
+        raise BadRequest("usage group_by must be model, provider, day, or status")
+    totals: Dict[str, Dict[str, Any]] = {}
+    for record in records:
+        if key_name == "day":
+            key = time.strftime(
+                "%Y-%m-%d", time.gmtime(float(record.get("created_at", 0.0)))
+            )
+        else:
+            key = str(record.get(key_name) or "unknown")
+        bucket = totals.setdefault(
+            key,
+            {
+                "group": key,
+                "records": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "reasoning_tokens": 0,
+                "cost_micros": 0,
+                "estimated_records": 0,
+                "error_records": 0,
+            },
+        )
+        bucket["records"] += 1
+        for field in (
+            "prompt_tokens",
+            "completion_tokens",
+            "cached_tokens",
+            "reasoning_tokens",
+            "cost_micros",
+        ):
+            bucket[field] += int(record.get(field) or 0)
+        if record.get("estimated"):
+            bucket["estimated_records"] += 1
+        if record.get("status") == "error":
+            bucket["error_records"] += 1
+    return [totals[key] for key in sorted(totals)]
+
+
 class Repository(Protocol):
     def save_character(self, character: Dict[str, Any]) -> None: ...
     def get_character(
@@ -364,6 +495,24 @@ class Repository(Protocol):
         user_id: str,
         tenant_id: Optional[str] = None,
         limit: int = 50,
+    ) -> List[Dict[str, Any]]: ...
+
+    def append_usage_record(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_usage_records(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def usage_totals(
+        self,
+        tenant_id: str,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        group_by: str = "model",
     ) -> List[Dict[str, Any]]: ...
 
     def append_moderation(self, log: Dict[str, Any]) -> None: ...
@@ -451,6 +600,7 @@ class InMemoryRepository:
         self.webhook_events: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.outbox: List[Dict[str, Any]] = []
         self.outbox_consumers: Dict[Tuple[str, str], float] = {}
+        self.usage_records: List[Dict[str, Any]] = []
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
 
@@ -658,6 +808,51 @@ class InMemoryRepository:
             and (tenant_id is None or item.get("tenant_id", "default") == tenant_id)
         ]
         return [copy.deepcopy(item) for item in values[-limit:]][::-1]
+
+    def append_usage_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_usage_record(record)
+        self.usage_records.append(value)
+        return copy.deepcopy(value)
+
+    def list_usage_records(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            item
+            for item in self.usage_records
+            if (tenant_id is None or item.get("tenant_id", "default") == tenant_id)
+            and (user_id is None or item.get("user_id") == user_id)
+            and (
+                conversation_id is None
+                or item.get("conversation_id") == conversation_id
+            )
+            and (since is None or float(item["created_at"]) >= float(since))
+            and (until is None or float(item["created_at"]) <= float(until))
+        ]
+        values.sort(key=lambda item: (float(item["created_at"]), str(item["id"])), reverse=True)
+        return [copy.deepcopy(item) for item in values[: int(limit)]]
+
+    def usage_totals(
+        self,
+        tenant_id: str,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        group_by: str = "model",
+    ) -> List[Dict[str, Any]]:
+        return _usage_totals(
+            self.list_usage_records(
+                tenant_id=tenant_id, since=since, until=until, limit=1_000_000
+            ),
+            group_by,
+        )
 
     def append_moderation(self, log: Dict[str, Any]) -> None:
         value = copy.deepcopy(log)
@@ -951,6 +1146,15 @@ class InMemoryRepository:
                 }
         erased["outbox"] = len(outbox_ids)
 
+        before_usage = len(self.usage_records)
+        self.usage_records = [
+            record
+            for record in self.usage_records
+            if record.get("user_id") != user_id
+            and record.get("conversation_id") not in conversation_ids
+        ]
+        erased["usage"] = before_usage - len(self.usage_records)
+
         job_ids = [
             job_id
             for job_id, job in self.jobs.copy().items()
@@ -1242,6 +1446,7 @@ class SqliteRepository:
             self._migrate()
             # Additive bootstrap: no versioned migration yet (#8 owns that).
             self._connection.executescript(OUTBOX_SCHEMA)
+            self._connection.executescript(USAGE_SCHEMA)
             self._connection.commit()
         self._transaction_depth = 0
 
@@ -1944,6 +2149,117 @@ class SqliteRepository:
             for row in rows
         ]
 
+    # ------------------------------------------------------------------ usage
+    def append_usage_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_usage_record(record)
+        self._execute(
+            "INSERT OR REPLACE INTO usage_records "
+            "(id, tenant_id, user_id, character_id, conversation_id, turn_id, "
+            "trace_id, attempt, provider, model, prompt_tokens, completion_tokens, "
+            "cached_tokens, reasoning_tokens, cost_micros, price_version, estimated, "
+            "status, error_class, latency_ms, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                value["id"],
+                value["tenant_id"],
+                value["user_id"],
+                value["character_id"],
+                value["conversation_id"],
+                value["turn_id"],
+                value["trace_id"],
+                value["attempt"],
+                value["provider"],
+                value["model"],
+                value["prompt_tokens"],
+                value["completion_tokens"],
+                value["cached_tokens"],
+                value["reasoning_tokens"],
+                value["cost_micros"],
+                value["price_version"],
+                value["estimated"],
+                value["status"],
+                value["error_class"],
+                value["latency_ms"],
+                value["created_at"],
+            ),
+        )
+        return value
+
+    def list_usage_records(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses = []
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM usage_records" + where +
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [
+            {
+                "id": row["id"],
+                "tenant_id": row["tenant_id"],
+                "user_id": row["user_id"],
+                "character_id": row["character_id"],
+                "conversation_id": row["conversation_id"],
+                "turn_id": row["turn_id"],
+                "trace_id": row["trace_id"],
+                "attempt": row["attempt"],
+                "provider": row["provider"],
+                "model": row["model"],
+                "prompt_tokens": row["prompt_tokens"],
+                "completion_tokens": row["completion_tokens"],
+                "cached_tokens": row["cached_tokens"],
+                "reasoning_tokens": row["reasoning_tokens"],
+                "cost_micros": row["cost_micros"],
+                "price_version": row["price_version"],
+                "estimated": row["estimated"],
+                "status": row["status"],
+                "error_class": row["error_class"],
+                "latency_ms": row["latency_ms"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def usage_totals(
+        self,
+        tenant_id: str,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        group_by: str = "model",
+    ) -> List[Dict[str, Any]]:
+        return _usage_totals(
+            self.list_usage_records(
+                tenant_id=tenant_id, since=since, until=until, limit=1_000_000
+            ),
+            group_by,
+        )
+
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
         self._execute(
@@ -2299,6 +2615,12 @@ class SqliteRepository:
         """
 
         statements = (
+            (
+                "usage",
+                "DELETE FROM usage_records WHERE user_id = ? OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id, user_id),
+            ),
             (
                 "embeddings",
                 "DELETE FROM memory_embeddings WHERE memory_id IN "

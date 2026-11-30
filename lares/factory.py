@@ -13,6 +13,7 @@ from .embeddings import build_provider
 from .llm import build_gateway
 from .repository import Repository, SqliteRepository
 from .service import App
+from .usage import UsageRecorder
 
 
 def build_oidc_verifier(config: Config):
@@ -47,14 +48,16 @@ def build_repository(config: Optional[Config] = None) -> Repository:
 
 def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -> App:
     config = config or Config.from_env()
+    repository = build_repository(config)
+    usage_recorder = UsageRecorder(repository) if config.usage_ledger else None
     return App(
         token=config.token if token is None else token,
         auth_secret=config.auth_secret,
         stripe_webhook_secret=config.stripe_webhook_secret,
         webhook_tolerance=config.webhook_tolerance,
         oidc_verifier=build_oidc_verifier(config),
-        repository=build_repository(config),
-        gateway=build_gateway(config),
+        repository=repository,
+        gateway=build_gateway(config, usage_recorder=usage_recorder),
         async_extraction=config.async_extraction,
         history_max_chars=config.history_max_chars,
         consolidation_min_age_days=config.consolidation_min_age_days,

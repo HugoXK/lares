@@ -28,6 +28,7 @@ ERASE_COVERED: Dict[str, str] = {
     "idempotency_keys": "idempotency",
     "outbox": "outbox",
     "outbox_consumers": "outbox",
+    "usage_records": "usage",
     "jobs": "jobs",
 }
 
@@ -57,6 +58,7 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "outbox": "outbox",
     "subscriptions": "subscriptions",
     "proactive_events": "proactive",
+    "usage_records": "usage",
 }
 
 # Every capped export section asks its adapter for at most this many rows;

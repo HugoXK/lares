@@ -17,6 +17,16 @@ record.
   (attempts + exponential backoff; streams retry only before the first token
   reaches the client) and `FallbackGateway` (secondary provider), composed in
   `build_gateway` from `LARES_MODEL_RETRIES` / `LARES_MODEL_FALLBACK_*`.
+- **Usage ledger (P02 slice 1, #4)**: opt-in `LARES_USAGE_LEDGER=1` writes one
+  `usage_records` row per **provider attempt** — retries and a fallback create
+  separate rows, priced by the model that actually answered. Integer
+  `cost_micros`, a versioned price book (`price_version` on every row),
+  cached-token rates, `estimated` when the provider omitted usage, and error
+  attempts at zero cost. Implemented on InMemory, SQLite, and Postgres, covered
+  by the shared repository contract; DSAR erase and export include the ledger.
+  Writes are best-effort and emit `lares_usage_ledger_failures_total` rather
+  than failing a chat turn. Budget enforcement, streamed-usage reconciliation,
+  and `lares usage report` remain in P02.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must
