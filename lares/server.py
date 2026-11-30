@@ -10,10 +10,13 @@ structured errors, CORS, body limits, idempotency keys, metrics, and SSE.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import math
 import signal
+import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +40,70 @@ from .service import route_template
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 access_logger = logging.getLogger("lares.access")
+
+DSAR_ENDPOINTS = "/v1/dsar/{user_id}/export and /v1/dsar/{user_id}/erase"
+PUBLIC_BIND_FLAG = "--allow-unauthenticated-public"
+
+
+def _is_loopback_address(address: str) -> bool:
+    try:
+        parsed = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(parsed, "ipv4_mapped", None)
+    if mapped is not None:
+        parsed = mapped
+    return parsed.is_loopback
+
+
+def is_loopback_bind_host(host: Optional[str], port: int = 0) -> bool:
+    """Return True only when every address ``host`` resolves to is loopback.
+
+    Judged as the socket would bind it (``getaddrinfo`` with ``AI_PASSIVE``),
+    so empty/``None`` never count.  Both are refused before resolution because
+    ``getaddrinfo("")`` raises and would lose the message naming the host, the
+    flag and the exposed endpoints.  ``::ffff:127.0.0.1`` is normalised through
+    ``ipv4_mapped``, ``localhost`` is judged by its resolved set, and a
+    resolution failure fails closed.
+    """
+
+    if host is None or host == "":
+        return False
+    try:
+        infos = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr or not _is_loopback_address(str(sockaddr[0])):
+            return False
+    return True
+
+
+class UnsafeBindError(ValueError):
+    """The requested bind would expose the service without authentication."""
+
+
+def _unsafe_bind_message(host: str) -> str:
+    return (
+        f"lares serve: refusing to bind host {host!r}: it is not loopback and "
+        "authentication is disabled, so "
+        f"{DSAR_ENDPOINTS} would be reachable without credentials from the "
+        "network. Pass --token (or set LARES_TOKEN / LARES_AUTH_SECRET), or "
+        f"pass {PUBLIC_BIND_FLAG} to accept the exposure."
+    )
+
+
+def _public_bind_warning(host: str) -> str:
+    return (
+        f"WARNING: {PUBLIC_BIND_FLAG}: authentication is disabled on "
+        f"non-loopback host {host!r}; {DSAR_ENDPOINTS} are reachable without "
+        "credentials from the network."
+    )
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -408,6 +475,7 @@ class LaresServer(ThreadingHTTPServer):
         host: str = "127.0.0.1",
         port: int = 8787,
         verbose: bool = False,
+        allow_unauthenticated_public: bool = False,
     ) -> None:
         self.app = app
         self.config = config or Config()
@@ -416,6 +484,20 @@ class LaresServer(ThreadingHTTPServer):
         self.limiter = RateLimiter(
             self.config.rate_limit_per_minute, self.config.rate_limit_burst
         )
+        # The guard lives at the bind decision, so a library caller
+        # (``LaresServer(host="")``) and the container path hit the same check
+        # as the CLI.  Credentials: ``--token`` (``app.token``), ``LARES_TOKEN``
+        # (``config.token``), ``LARES_AUTH_SECRET`` (either object).
+        authenticated = bool(
+            getattr(app, "token", None)
+            or getattr(app, "auth_secret", None)
+            or self.config.token
+            or self.config.auth_secret
+        )
+        if not authenticated and not is_loopback_bind_host(host, port):
+            if not allow_unauthenticated_public:
+                raise UnsafeBindError(_unsafe_bind_message(host))
+            print(_public_bind_warning(host), file=sys.stderr)
         super().__init__((host, port), _Handler)
 
 
@@ -427,6 +509,7 @@ def serve(
     token: Optional[str] = None,
     verbose: bool = False,
     config: Optional[Config] = None,
+    allow_unauthenticated_public: bool = False,
 ) -> int:
     config = config or Config.from_env()
     configure_logging(config.log_level, config.log_json)
@@ -438,12 +521,29 @@ def serve(
     if app is None:
         app = build_app(config, token=resolved_token)
 
-    server = LaresServer(
-        app, config, host=resolved_host, port=resolved_port, verbose=verbose
+    authenticated = bool(
+        getattr(app, "token", None)
+        or getattr(app, "auth_secret", None)
+        or resolved_token
+        or config.token
+        or config.auth_secret
     )
+
+    try:
+        server = LaresServer(
+            app,
+            config,
+            host=resolved_host,
+            port=resolved_port,
+            verbose=verbose,
+            allow_unauthenticated_public=allow_unauthenticated_public,
+        )
+    except UnsafeBindError as error:
+        print(error, file=sys.stderr)
+        return 2
     actual_host, actual_port = server.server_address[:2]
     print(f"Lares listening on http://{actual_host}:{actual_port}")
-    if resolved_token or config.auth_secret:
+    if authenticated:
         print("Bearer token required.")
 
     def request_shutdown(signum: int, _frame: Any) -> None:

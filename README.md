@@ -460,7 +460,7 @@ set. A complete commented template lives in [`.env.example`](.env.example).
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LARES_HOST` | `127.0.0.1` | bind address |
+| `LARES_HOST` | `127.0.0.1` | bind address; a non-loopback host requires auth or `--allow-unauthenticated-public` |
 | `LARES_PORT` | `8787` | bind port |
 | `LARES_DATABASE_URL` | `sqlite:///lares.db` | `memory`, a path, `sqlite:///path`, or `postgresql://...` |
 | `LARES_LOG_LEVEL` | `INFO` | log level |
@@ -517,14 +517,24 @@ set. A complete commented template lives in [`.env.example`](.env.example).
 | `LARES_RETENTION_DAYS` | `90` | prune old events/jobs; `0` disables |
 
 > **Auth is disabled** when neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is set.
-> That is safe for loopback development only; never expose it to a network you do
-> not control.
+> `lares serve` therefore refuses to bind a non-loopback host (including
+> `0.0.0.0`, `::`, or an empty resolved host) in that mode: it would expose
+> `/v1/dsar/{user_id}/export|erase` for any `user_id` with no credentials.
+> Pass `--token`/`LARES_TOKEN`/`LARES_AUTH_SECRET`, or accept the exposure
+> explicitly with `--allow-unauthenticated-public` (startup then prints one
+> warning line naming the host and the open endpoints).
 
 ## HTTP API
 
 `lares serve` exposes the engine as one HTTP contract. It is dependency-free,
 uses SQLite by default, and binds loopback by default. Optional auth, rate
 limiting, idempotency, SSE, and Prometheus metrics are built in.
+
+The bind host is judged by its resolved addresses, not by its spelling: only
+hosts whose every address is `127.0.0.0/8` or `::1` count as loopback, so
+`localhost` is loopback while a name resolving off-box is not. An empty resolved
+host is refused before resolution and failures fail closed. IPv6 binds are not
+supported yet (`address_family` stays `AF_INET`).
 
 ```bash
 curl -s http://127.0.0.1:8787/health

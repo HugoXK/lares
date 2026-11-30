@@ -574,9 +574,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("--threshold", default=None)
     bench_parser.add_argument("--min-kappa", default=None)
     serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
-    serve_parser.add_argument("--host", default="127.0.0.1")
+    serve_parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help=(
+            "bind address (default: 127.0.0.1). A non-loopback or empty "
+            "resolved host is refused unless authentication is configured "
+            "(--token, LARES_TOKEN, LARES_AUTH_SECRET) or "
+            "--allow-unauthenticated-public is passed"
+        ),
+    )
     serve_parser.add_argument("--port", type=int, default=8787)
     serve_parser.add_argument("--token", default=None)
+    serve_parser.add_argument(
+        "--allow-unauthenticated-public",
+        action="store_true",
+        help=(
+            "permit a non-loopback bind with authentication disabled; startup "
+            "then prints a warning naming the exposed DSAR endpoints"
+        ),
+    )
     serve_parser.add_argument("--verbose", action="store_true")
     schedule_parser = subparsers.add_parser(
         "schedule", help="run the proactive scheduler"
@@ -640,6 +657,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             port=args.port,
             token=args.token,
             verbose=args.verbose,
+            allow_unauthenticated_public=args.allow_unauthenticated_public,
         )
     if args.command == "schedule":
         from .config import Config
