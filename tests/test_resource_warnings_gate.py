@@ -12,6 +12,7 @@ import contextlib
 import importlib.util
 import io
 import re
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -109,6 +110,81 @@ class ExitCodeTests(unittest.TestCase):
                 contextlib.redirect_stdout(buffer):
             self.assertEqual(gate.counts(LEAK), (0, 0))
             self.assertEqual(gate.main([]), 0)
+
+
+class GapHonestyTests(unittest.TestCase):
+    """#171: the gate must say what this interpreter cannot observe.
+
+    On 3.11/3.12 an unclosed ``sqlite3.Connection`` produces no warning at all, so
+    "no warning lines" is not evidence of no leak. The gate states that gap, and
+    the statement is produced by measuring the interpreter, not by a version table.
+    """
+
+    def test_the_gate_own_summary_lines_are_not_leaks(self):
+        # Acceptance 3: the numbers the gate prints must never re-enter the count.
+        self.assertEqual(gate.counts("ResourceWarning count: 3\n"), (0, 0))
+        self.assertEqual(gate.counts("unclosed count: 2\n"), (0, 0))
+
+    def test_a_fabricated_socket_leak_still_fails_the_gate(self):
+        # Acceptance 4: #157's tightening (warning text alone) is not weakened.
+        socket_leak = "ResourceWarning: unclosed <socket.socket fd=3, family=2>\n"
+        buffer = io.StringIO()
+        with mock.patch.object(gate, "run_suite", return_value=(0, socket_leak)), \
+                contextlib.redirect_stdout(buffer):
+            self.assertEqual(gate.main([]), 1)
+        self.assertIn("ResourceWarning count: 1", buffer.getvalue())
+
+    def test_the_normal_run_states_the_gap_too(self):
+        # Acceptance 1 + 6: the line is always present, not only under --self-test.
+        buffer = io.StringIO()
+        with mock.patch.object(gate, "run_suite", return_value=(0, "Ran 3 tests\n\nOK\n")), \
+                contextlib.redirect_stdout(buffer):
+            self.assertEqual(gate.main([]), 0)
+        printed = buffer.getvalue()
+        self.assertIn("ResourceWarning count: 0", printed)
+        self.assertTrue(
+            any(line.startswith("GAPS: ") for line in printed.splitlines()),
+            "the normal run must state the gap: %r" % printed,
+        )
+
+    def test_the_gap_is_measured_not_hardcoded(self):
+        # Acceptance 2: feed the probe a leaking interpreter's output; the same
+        # code must flip to GAPS: none and report the probe as a leak.
+        warning = "ResourceWarning: unclosed database in <sqlite3.Connection>\n"
+        with mock.patch.object(gate, "run_probe", return_value=(0, warning)):
+            line, leaked = gate.gap_report()
+        self.assertEqual((line, leaked), ("GAPS: none", True))
+        with mock.patch.object(gate, "run_probe", return_value=(0, "probe: left open\n")):
+            line, leaked = gate.gap_report()
+        self.assertFalse(leaked)
+        self.assertIn("not observable on", line)
+
+    @unittest.skipUnless(sys.version_info < (3, 13), "3.11/3.12 cannot observe the probe")
+    def test_self_test_prints_the_gap_and_exits_zero_on_312(self):
+        # Acceptance 1, measured on this interpreter rather than mocked.
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = gate.main(["--self-test"])
+        printed = buffer.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "GAPS: sqlite3.Connection unclosed not observable on %d.%d"
+            % (sys.version_info.major, sys.version_info.minor),
+            printed,
+        )
+        self.assertNotIn("GAPS: none", printed)
+
+    @unittest.skipUnless(sys.version_info >= (3, 13), "3.13+ only")
+    def test_self_test_on_313_counts_the_probe_as_a_leak(self):
+        # Acceptance 2: where the probe does warn, the gap is closed and the
+        # self-test reports the probe leak instead of a clean bill of health.
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = gate.main(["--self-test"])
+        printed = buffer.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("GAPS: none", printed)
+        self.assertIn("GATE_RC=1", printed)
 
 
 if __name__ == "__main__":
