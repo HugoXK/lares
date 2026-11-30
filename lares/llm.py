@@ -24,6 +24,7 @@ from .config import Config
 from .errors import UpstreamError
 from .memory import Memory
 from .persona import PersonaSpec
+from .usage import ObservedGateway, attempt_context
 
 DEFAULT_MAX_HISTORY_CHARS = 2400
 _CHUNK_RE = re.compile(r"\S+\s*|\s+")
@@ -94,6 +95,7 @@ class ModelGateway(Protocol):
 
 class DeterministicGateway:
     name = "reference"
+    provider = "reference"
 
     def reply(
         self,
@@ -113,6 +115,32 @@ class DeterministicGateway:
     ) -> Iterator[str]:
         for chunk in _CHUNK_RE.findall(self.reply(spec, memories, user_text, history)):
             yield chunk
+
+
+def _normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
+    """Flatten the provider usage object into the ledger's token fields."""
+
+    if not isinstance(raw, dict):
+        return None
+    prompt = raw.get("prompt_tokens")
+    completion = raw.get("completion_tokens")
+    if prompt is None and completion is None:
+        return None
+    prompt_details = raw.get("prompt_tokens_details") or {}
+    completion_details = raw.get("completion_tokens_details") or {}
+    try:
+        return {
+            "prompt_tokens": max(0, int(prompt or 0)),
+            "completion_tokens": max(0, int(completion or 0)),
+            "cached_tokens": max(
+                0, int((prompt_details or {}).get("cached_tokens") or 0)
+            ),
+            "reasoning_tokens": max(
+                0, int((completion_details or {}).get("reasoning_tokens") or 0)
+            ),
+        }
+    except (TypeError, ValueError):
+        return None
 
 
 def _consume_sse_frames(buffer: bytes) -> "tuple[List[str], bytes, bool]":
@@ -145,6 +173,7 @@ class OpenAICompatibleGateway:
     """Chat-completions gateway for OpenAI-compatible providers."""
 
     name = "openai-compatible"
+    provider = "openai-compatible"
 
     def __init__(
         self,
@@ -168,6 +197,8 @@ class OpenAICompatibleGateway:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.max_history_chars = max_history_chars
+        self.last_usage: Optional[Dict[str, int]] = None
+        self.last_model: Optional[str] = None
 
     def _messages(
         self,
@@ -222,6 +253,8 @@ class OpenAICompatibleGateway:
             "max_tokens": self.max_tokens,
             "stream": False,
         }
+        self.last_usage = None
+        self.last_model = None
 
         try:
             with urllib.request.urlopen(
@@ -239,6 +272,9 @@ class OpenAICompatibleGateway:
             content = payload["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
             raise UpstreamError("invalid model response")
+
+        self.last_model = str(payload.get("model") or self.model)
+        self.last_usage = _normalize_usage(payload.get("usage"))
 
         text = str(content or "").strip()
         if not text:
@@ -259,6 +295,8 @@ class OpenAICompatibleGateway:
             "max_tokens": self.max_tokens,
             "stream": True,
         }
+        self.last_usage = None
+        self.last_model = None
 
         try:
             response = urllib.request.urlopen(
@@ -302,12 +340,17 @@ def build_gateway(
     api_key: Optional[str] = None,
     model: Optional[str] = None,
     timeout: Optional[float] = None,
+    usage_recorder: Optional[Any] = None,
 ) -> ModelGateway:
     """Build a gateway from explicit values or a ``Config``.
 
     Composition: primary provider (OpenAI-compatible or deterministic),
     optionally wrapped in ``RetryingGateway`` (attempts, backoff) and paired
     with a fallback provider via ``FallbackGateway``.
+
+    ``usage_recorder`` observes each **leaf** provider call. Wrapping the leaf
+    rather than the composite is what makes a retry and a fallback produce
+    separate ledger rows with the model that actually answered.
     """
 
     resolved_base = base_url or (config.model_base_url if config else None)
@@ -315,13 +358,20 @@ def build_gateway(
     resolved_model = model or (config.model_name if config else "deepseek-chat")
     resolved_timeout = timeout or (config.model_timeout if config else 30.0)
 
+    def observed(leaf: ModelGateway) -> ModelGateway:
+        if usage_recorder is None:
+            return leaf
+        return ObservedGateway(leaf, usage_recorder)
+
     primary: ModelGateway
     if resolved_base and resolved_key:
-        primary = OpenAICompatibleGateway(
-            resolved_base, resolved_key, resolved_model, timeout=resolved_timeout
+        primary = observed(
+            OpenAICompatibleGateway(
+                resolved_base, resolved_key, resolved_model, timeout=resolved_timeout
+            )
         )
     else:
-        primary = DeterministicGateway()
+        primary = observed(DeterministicGateway())
 
     retries = config.model_retries if config else 0
     backoff = config.model_retry_backoff if config else 0.2
@@ -332,11 +382,13 @@ def build_gateway(
     fallback_key = config.model_fallback_api_key if config else None
     fallback_model = config.model_fallback_name if config else None
     if fallback_base and fallback_key:
-        secondary = OpenAICompatibleGateway(
-            fallback_base,
-            fallback_key,
-            fallback_model or resolved_model,
-            timeout=resolved_timeout,
+        secondary = observed(
+            OpenAICompatibleGateway(
+                fallback_base,
+                fallback_key,
+                fallback_model or resolved_model,
+                timeout=resolved_timeout,
+            )
         )
         if retries > 0:
             secondary = RetryingGateway(
@@ -403,7 +455,8 @@ class RetryingGateway:
         last_error: Optional[UpstreamError] = None
         for attempt in range(self.attempts):
             try:
-                return self.inner.reply(spec, memories, user_text, history)
+                with attempt_context(attempt + 1):
+                    return self.inner.reply(spec, memories, user_text, history)
             except UpstreamError as error:
                 last_error = error
                 self._count("lares_model_failures_total")
@@ -421,25 +474,26 @@ class RetryingGateway:
     ) -> Iterator[str]:
         last_error: Optional[UpstreamError] = None
         for attempt in range(self.attempts):
-            iterator = self.inner.stream_reply(spec, memories, user_text, history)
-            try:
-                first = next(iterator, None)
-            except UpstreamError as error:
-                last_error = error
-                self._count("lares_model_failures_total")
-                if attempt + 1 < self.attempts:
-                    self._count("lares_model_retries_total")
-                    self._pause(attempt)
-                    continue
-                raise
-            if first is None:
-                last_error = UpstreamError("model returned an empty stream")
-                self._count("lares_model_failures_total")
-                if attempt + 1 < self.attempts:
-                    self._count("lares_model_retries_total")
-                    self._pause(attempt)
-                    continue
-                raise last_error
+            with attempt_context(attempt + 1):
+                iterator = self.inner.stream_reply(spec, memories, user_text, history)
+                try:
+                    first = next(iterator, None)
+                except UpstreamError as error:
+                    last_error = error
+                    self._count("lares_model_failures_total")
+                    if attempt + 1 < self.attempts:
+                        self._count("lares_model_retries_total")
+                        self._pause(attempt)
+                        continue
+                    raise
+                if first is None:
+                    last_error = UpstreamError("model returned an empty stream")
+                    self._count("lares_model_failures_total")
+                    if attempt + 1 < self.attempts:
+                        self._count("lares_model_retries_total")
+                        self._pause(attempt)
+                        continue
+                    raise last_error
             yield first
             yield from iterator
             return
@@ -486,7 +540,9 @@ class FallbackGateway:
             return self.primary.reply(spec, memories, user_text, history)
         except UpstreamError:
             self._count("lares_model_fallback_total")
-            return self.secondary.reply(spec, memories, user_text, history)
+            attempt = int(getattr(self.primary, "attempts", 1)) + 1
+            with attempt_context(attempt):
+                return self.secondary.reply(spec, memories, user_text, history)
 
     def stream_reply(
         self,
@@ -500,21 +556,26 @@ class FallbackGateway:
             first = next(iterator, None)
         except UpstreamError:
             self._count("lares_model_fallback_total")
-            iterator = self.secondary.stream_reply(
-                spec, memories, user_text, history
-            )
-            first = None
+            attempt = int(getattr(self.primary, "attempts", 1)) + 1
+            with attempt_context(attempt):
+                iterator = self.secondary.stream_reply(
+                    spec, memories, user_text, history
+                )
+                first = None
         else:
             if first is None:
                 # A clean but empty primary stream hands off to the secondary.
                 self._count("lares_model_fallback_total")
-                iterator = self.secondary.stream_reply(
-                    spec, memories, user_text, history
-                )
+                attempt = int(getattr(self.primary, "attempts", 1)) + 1
+                with attempt_context(attempt):
+                    iterator = self.secondary.stream_reply(
+                        spec, memories, user_text, history
+                    )
 
         if first is None:
-            for delta in iterator:
-                yield delta
+            attempt = int(getattr(self.primary, "attempts", 1)) + 1
+            with attempt_context(attempt):
+                yield from iterator
             return
 
         yield first

@@ -235,6 +235,20 @@ def _seed(repo, tag: str):
         }
     )
     repo.record_outbox_offset("probe", "obx-" + tag)
+    repo.append_usage_record(
+        {
+            "tenant_id": "default",
+            "user_id": user,
+            "character_id": character,
+            "conversation_id": conversation,
+            "turn_id": "1",
+            "provider": "test",
+            "model": "reference",
+            "prompt_tokens": 1,
+            "completion_tokens": 1,
+            "price_version": "coverage",
+        }
+    )
     return user, character, conversation, memory
 
 
@@ -501,6 +515,7 @@ TRUNCATED_SECTIONS = {
     "events": False,
     "outbox": False,
     "proactive": False,
+    "usage": False,
 }
 
 
@@ -598,6 +613,21 @@ class ExportTruncationTests(unittest.TestCase):
             }
         )
 
+    def _usage(self, index, created_at=1.0):
+        self.repo.append_usage_record(
+            {
+                "id": f"usg-cap-{index}",
+                "tenant_id": "default",
+                "user_id": "other",
+                "provider": "test",
+                "model": "reference",
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "price_version": "coverage",
+                "created_at": created_at,
+            }
+        )
+
     def test_under_cap_sections_are_all_false(self):
         payload = self._payload()
 
@@ -673,6 +703,18 @@ class ExportTruncationTests(unittest.TestCase):
         self.assertEqual(
             payload["truncated"], {**TRUNCATED_SECTIONS, "proactive": True}
         )
+
+    def test_usage_at_the_cap_is_reported(self):
+        # The ledger lists newest-first; the subject's seed row is the newest,
+        # so an older window of CAP rows must still report itself truncated,
+        # and the subject's own row must survive the owner filter (#149).
+        for index in range(CAP):
+            self._usage(index, created_at=100.0 + index)
+
+        payload = self._payload()
+
+        self.assertEqual(payload["truncated"], {**TRUNCATED_SECTIONS, "usage": True})
+        self.assertEqual([row["user_id"] for row in payload["usage"]], ["u-1"])
 
     def test_delivered_outbox_row_is_named_in_exemptions(self):
         self.repo.append_outbox_event(

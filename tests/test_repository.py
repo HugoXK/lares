@@ -215,6 +215,87 @@ class RepositoryContract:
         )
         self.assertEqual(self.repo.list_events(owner_id="nobody"), [])
 
+    def test_usage_ledger_contract(self):
+        self.repo.append_usage_record(
+            {
+                "tenant_id": "a",
+                "user_id": "u1",
+                "conversation_id": "conv-1",
+                "turn_id": "1",
+                "attempt": 1,
+                "provider": "openai-compatible",
+                "model": "deepseek-chat",
+                "prompt_tokens": 1000,
+                "completion_tokens": 500,
+                "cached_tokens": 200,
+                "cost_micros": 850,
+                "price_version": "test-v1",
+                "estimated": 0,
+                "status": "ok",
+                "created_at": 10.0,
+            }
+        )
+        self.repo.append_usage_record(
+            {
+                "tenant_id": "a",
+                "user_id": "u1",
+                "conversation_id": "conv-1",
+                "turn_id": "1",
+                "attempt": 1,
+                "provider": "openai-compatible",
+                "model": "deepseek-reasoner",
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cost_micros": 0,
+                "price_version": "test-v1",
+                "estimated": 1,
+                "status": "error",
+                "error_class": "UpstreamError",
+                "created_at": 11.0,
+            }
+        )
+        self.repo.append_usage_record(
+            {
+                "tenant_id": "b",
+                "user_id": "u2",
+                "provider": "reference",
+                "model": "reference",
+                "prompt_tokens": 4,
+                "completion_tokens": 4,
+                "cost_micros": 0,
+                "price_version": "test-v1",
+                "created_at": 12.0,
+            }
+        )
+
+        tenant_a = self.repo.list_usage_records(tenant_id="a")
+        self.assertEqual(len(tenant_a), 2)
+        self.assertEqual(
+            [row["model"] for row in tenant_a],
+            ["deepseek-reasoner", "deepseek-chat"],
+        )
+        self.assertEqual(
+            len(self.repo.list_usage_records(user_id="u1", since=10.5)), 1
+        )
+        self.assertEqual(
+            len(self.repo.list_usage_records(conversation_id="conv-1")), 2
+        )
+        totals = {
+            row["group"]: row
+            for row in self.repo.usage_totals("a", group_by="model")
+        }
+        self.assertEqual(totals["deepseek-chat"]["cost_micros"], 850)
+        self.assertEqual(totals["deepseek-chat"]["prompt_tokens"], 1000)
+        self.assertEqual(totals["deepseek-reasoner"]["error_records"], 1)
+        self.assertEqual(
+            self.repo.usage_totals("a", group_by="day")[0]["records"], 2
+        )
+
+        erased = self.repo.hard_delete_user_data("u1")
+        self.assertEqual(erased["usage"], 2)
+        self.assertEqual(self.repo.list_usage_records(user_id="u1"), [])
+        self.assertEqual(len(self.repo.list_usage_records(tenant_id="b")), 1)
+
     def test_moderation_and_blocks(self):
         self.repo.append_moderation(
             {

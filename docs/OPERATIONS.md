@@ -47,6 +47,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
 | `LARES_MODEL_FALLBACK_API_KEY` | unset | secondary provider API key |
 | `LARES_MODEL_FALLBACK_NAME` | unset | secondary model id (defaults to primary) |
+| `LARES_USAGE_LEDGER` | `false` | record one usage/cost row per provider attempt |
 | `LARES_ASYNC_EXTRACTION` | `false` | extraction runs on a background worker |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
@@ -215,8 +216,16 @@ docker compose --profile postgres --profile worker up
   - `lares_embedding_failures_total` — embedding provider errors; three
     consecutive failures open a 60s circuit and retrieval falls back to
     keywords.
+- Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
+  - `lares_tokens_total` — prompt/completion tokens, labelled `model` and `kind`;
+  - `lares_cost_micros_total` — integer micro-cost, labelled `tenant` and `model`;
+  - `lares_usage_estimated_total` — rows priced from a local estimate because
+    the provider omitted usage;
+  - `lares_usage_ledger_failures_total` — best-effort writes that did not land;
+    alert on any sustained increase, since the turn itself still succeeds.
 - Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
-  `lares_model_fallback_total`, TTFT p95, disk usage.
+  `lares_model_fallback_total`, TTFT p95, disk usage, and a rising
+  `lares_usage_ledger_failures_total`.
 
 ## Model provider
 
@@ -232,6 +241,29 @@ for relics written before the provider was configured.
 
 The chat path is synchronous in the reference. Production should stream tokens
 from the provider and keep memory extraction asynchronous.
+
+### Usage ledger
+
+Set `LARES_USAGE_LEDGER=1` to record one `usage_records` row per provider
+attempt. A retry is a second row; a fallback is priced against the secondary
+model that answered. Rows carry integer `cost_micros`, `price_version`,
+`estimated`, tenant/user/conversation/turn join keys, and `status`. Unknown
+models are still recorded at zero cost so an unpriced model is visible rather
+than silently dropped.
+
+Ledger writes are best-effort: a database error increments
+`lares_usage_ledger_failures_total` and never fails the user's turn. Inspect the
+ledger directly until the `lares usage report` slice lands:
+
+```bash
+sqlite3 lares.db \
+  "SELECT model, COUNT(*) AS attempts, SUM(cost_micros) AS cost_micros,
+          SUM(estimated) AS estimated_rows
+   FROM usage_records GROUP BY model ORDER BY cost_micros DESC;"
+```
+
+DSAR erase deletes the subject's ledger rows and export includes them, so the
+ledger is part of the data subject contract, not an operator-only side table.
 
 ## Data and backups
 
