@@ -32,7 +32,10 @@ record.
 - **Validation**: bounded names, prompts, messages, amounts, cards, and
   candidate lists; violations return `400`.
 - **Observability**: Prometheus `GET /metrics`, `GET /ready`, JSON access logs,
-  and request correlation.
+  and request correlation. `lares_request_duration_seconds` labels the route
+  template (`/v1/dsar/{user_id}/export`), never the raw request path; a path
+  that matches no route collapses to `unmatched`, so the label cardinality and
+  the user/tenant identifiers stay bounded (#152).
 - **API**: auth sessions, character/conversation lists, regenerate, branch,
   rollback, memory correction/tombstone, proactive decisions/history, life-log
   events, billing, and moderation.

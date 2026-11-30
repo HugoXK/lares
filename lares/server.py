@@ -33,6 +33,7 @@ from .observability import (
     request_id_var,
 )
 from .ratelimit import RateLimiter
+from .service import route_template
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 access_logger = logging.getLogger("lares.access")
@@ -65,7 +66,7 @@ class _Handler(BaseHTTPRequestHandler):
         timer = Timer(
             self.server.metrics,
             "lares_request_duration_seconds",
-            {"method": self.command, "path": parsed.path},
+            {"method": self.command, "path": route_template(parsed.path)},
         )
         status = 500
         started = time.perf_counter()
