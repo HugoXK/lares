@@ -111,6 +111,8 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(verify_stripe_export(document))
         document["rows"][0]["cost_micros"] += 1
         self.assertFalse(verify_stripe_export(document))
+        self.assertFalse(verify_stripe_export({}))
+        self.assertFalse(verify_stripe_export("not-a-document"))
 
     def test_zero_cost_periods_emit_no_event(self):
         document = self._export()

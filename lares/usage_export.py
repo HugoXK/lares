@@ -63,12 +63,12 @@ def _period_end(period: str) -> int:
         year, month = int(year_text), int(month_text)
         if not 1 <= month <= 12:
             raise ValueError("month out of range")
+        if month == 12:
+            end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+        else:
+            end = datetime(year, month + 1, 1, tzinfo=timezone.utc)
     except (TypeError, ValueError) as error:
         raise BadRequest(f"invalid usage period {period!r}") from error
-    if month == 12:
-        end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
-    else:
-        end = datetime(year, month + 1, 1, tzinfo=timezone.utc)
     return int(end.timestamp())
 
 
@@ -94,8 +94,14 @@ def _checksum(document: Dict[str, Any]) -> str:
 def verify_stripe_export(document: Dict[str, Any]) -> bool:
     """Recompute the manifest checksum; false means the file was edited."""
 
-    expected = str(document.get("checksum") or "")
-    return bool(expected) and expected == _checksum(document)
+    if not isinstance(document, dict):
+        return False
+    try:
+        expected = str(document.get("checksum") or "")
+        computed = _checksum(document)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return bool(expected) and expected == computed
 
 
 def _usd(micros: int) -> float:
