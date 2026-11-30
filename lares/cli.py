@@ -217,6 +217,7 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
 
         from .report import (
             GateError,
+            ThresholdBelowBaseline,
             compare_reports,
             format_gate,
             parse_thresholds,
@@ -261,6 +262,9 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             return 2
         try:
             rows = compare_reports(baseline, current, thresholds)
+        except ThresholdBelowBaseline as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
         except GateError as error:
             print(f"error: {error}")
             return 1

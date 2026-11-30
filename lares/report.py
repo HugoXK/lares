@@ -153,6 +153,18 @@ class GateError(ValueError):
     """A baseline that must not be compared, or an unusable threshold value."""
 
 
+class ThresholdBelowBaseline(GateError):
+    """A threshold below the baseline's own score would hide a regression."""
+
+
+def _threshold_floor_error(name: str, threshold: float, baseline: float) -> str:
+    return (
+        "threshold for %r (%.3f) is below the pinned baseline score (%.3f);\n"
+        "       regenerate the baseline in the same commit if the reference "
+        "really regressed" % (name, threshold, baseline)
+    )
+
+
 _MISSING = object()
 
 
@@ -271,6 +283,14 @@ def compare_reports(
     limits = dict(CATEGORY_THRESHOLDS)
     limits.update(thresholds or {})
     base = category_scores(baseline)
+    # A threshold under the baseline's own score turns the gate into decoration:
+    # nothing would fail until the measured score dropped below a number the
+    # baseline already cleared. Refuse before any row is built. At the baseline
+    # score stays green; above it is legitimate strictness and fails on the run.
+    for name in sorted(limits):
+        floor = base.get(name)
+        if floor is not None and limits[name] < floor:
+            raise ThresholdBelowBaseline(_threshold_floor_error(name, limits[name], floor))
     now = category_scores(current)
     # The comparison set is the union of the thresholded categories and every
     # suite either report carries: a suite that lands in ``results`` without a
