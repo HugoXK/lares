@@ -40,7 +40,11 @@ class _BindSpy:
     def __enter__(self):
         self.addresses = []
         self._real = socket.socket.bind
-        self._patch = mock.patch.object(socket.socket, "bind", self._bind)
+        # A bound method is not a descriptor, so it must be wrapped: patching
+        # with ``self._bind`` itself would be called as ``_bind(address)``.
+        self._patch = mock.patch.object(
+            socket.socket, "bind", lambda sock, address: self._bind(sock, address)
+        )
         self._patch.start()
         return self
 
@@ -238,3 +242,52 @@ class ServeGuardTests(unittest.TestCase):
         # Not weakened: local mode still serves DSAR for the local operator.
         status, _ = App().dispatch("GET", "/v1/dsar/u1/export", {})
         self.assertEqual(status, 200)
+
+
+class BindAddressPinningTests(unittest.TestCase):
+    """The listener must sit on the very address the guard approved."""
+
+    def setUp(self):
+        env = mock.patch.dict(
+            os.environ, {"LARES_DATABASE_URL": "memory"}, clear=False
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_guard_returns_the_sockaddr_it_approved(self):
+        with mock.patch("socket.getaddrinfo", _resolve("127.0.0.1", "::1")):
+            self.assertEqual(
+                server_module.loopback_bind_sockaddr("localhost", 0),
+                ("127.0.0.1", 0),
+            )
+        # IPv6-only loopback still classifies as loopback, it just is not the
+        # address the AF_INET server socket can take.
+        with mock.patch("socket.getaddrinfo", _resolve("::1")):
+            self.assertEqual(
+                server_module.loopback_bind_sockaddr("localhost", 0), ("::1", 0)
+            )
+        for host in ("", None, "0.0.0.0", "::"):
+            self.assertIsNone(server_module.loopback_bind_sockaddr(host), repr(host))
+
+    def test_accept_path_binds_the_approved_numeric_address(self):
+        spy = _BindSpy()
+        with mock.patch("socket.getaddrinfo", _resolve("127.0.0.1")), spy:
+            server = server_module.LaresServer(App(), host="localhost", port=0)
+        self.addCleanup(server.server_close)
+        # A host string is resolved again inside bind(); only a numeric
+        # sockaddr guarantees that what was judged is what was bound.
+        self.assertEqual(spy.addresses, [("127.0.0.1", 0)])
+        bound = server.server_address
+        self.assertEqual(bound[0], "127.0.0.1")
+        self.assertTrue(server_module._is_loopback_address(str(bound[0])))
+
+    def test_a_listener_that_lands_off_the_approved_address_is_closed(self):
+        real_bind = socket.socket.bind
+
+        def bind_elsewhere(sock, address):
+            return real_bind(sock, ("0.0.0.0", address[1]))
+
+        with mock.patch.object(socket.socket, "bind", bind_elsewhere):
+            with self.assertRaises(server_module.UnsafeBindError) as raised:
+                server_module.LaresServer(App(), host="127.0.0.1", port=0)
+        self.assertIn("--allow-unauthenticated-public", str(raised.exception))

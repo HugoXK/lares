@@ -56,8 +56,8 @@ def _is_loopback_address(address: str) -> bool:
     return parsed.is_loopback
 
 
-def is_loopback_bind_host(host: Optional[str], port: int = 0) -> bool:
-    """Return True only when every address ``host`` resolves to is loopback.
+def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple]:
+    """Return the numeric sockaddr to bind, or ``None`` when ``host`` is unsafe.
 
     Judged as the socket would bind it (``getaddrinfo`` with ``AI_PASSIVE``),
     so empty/``None`` never count.  Both are refused before resolution because
@@ -65,23 +65,41 @@ def is_loopback_bind_host(host: Optional[str], port: int = 0) -> bool:
     flag and the exposed endpoints.  ``::ffff:127.0.0.1`` is normalised through
     ``ipv4_mapped``, ``localhost`` is judged by its resolved set, and a
     resolution failure fails closed.
+
+    When every address in the resolved set is loopback, the returned sockaddr is
+    the one to hand to ``bind()``.  Returning it, instead of the host string, is
+    what closes the hole: ``bind()`` resolves a name again on its own, so a name
+    that answered loopback for the guard could still answer ``0.0.0.0`` a
+    moment later.  An IPv4 entry is preferred because the server socket is
+    ``AF_INET``.
     """
 
     if host is None or host == "":
-        return False
+        return None
     try:
         infos = socket.getaddrinfo(
             host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
         )
     except OSError:
-        return False
+        return None
     if not infos:
-        return False
+        return None
     for info in infos:
         sockaddr = info[4]
         if not sockaddr or not _is_loopback_address(str(sockaddr[0])):
-            return False
-    return True
+            return None
+    chosen = infos[0]
+    for info in infos:
+        if info[0] == socket.AF_INET:
+            chosen = info
+            break
+    return (str(chosen[4][0]), int(chosen[4][1]))
+
+
+def is_loopback_bind_host(host: Optional[str], port: int = 0) -> bool:
+    """Return True only when every address ``host`` resolves to is loopback."""
+
+    return loopback_bind_sockaddr(host, port) is not None
 
 
 class UnsafeBindError(ValueError):
@@ -494,11 +512,19 @@ class LaresServer(ThreadingHTTPServer):
             or self.config.token
             or self.config.auth_secret
         )
-        if not authenticated and not is_loopback_bind_host(host, port):
+        sockaddr = loopback_bind_sockaddr(host, port)
+        if not authenticated and sockaddr is None:
             if not allow_unauthenticated_public:
                 raise UnsafeBindError(_unsafe_bind_message(host))
             print(_public_bind_warning(host), file=sys.stderr)
-        super().__init__((host, port), _Handler)
+        super().__init__(sockaddr if sockaddr is not None else (host, port), _Handler)
+        if sockaddr is not None:
+            # ``bind()`` would have resolved the name again; the accepted
+            # listener must be on the very address the guard approved.
+            bound = str(self.server_address[0])
+            if not _is_loopback_address(bound) or bound != sockaddr[0]:
+                self.server_close()
+                raise UnsafeBindError(_unsafe_bind_message(host))
 
 
 def serve(
