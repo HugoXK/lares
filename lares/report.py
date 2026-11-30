@@ -96,7 +96,12 @@ def verify_report(report: Any) -> List[str]:
     return []
 
 
-CATEGORY_THRESHOLDS = {"adversarial": 1.0, "companionbench": 1.0, "multilingual": 1.0}
+CATEGORY_THRESHOLDS = {
+    "adversarial": 1.0,
+    "companionbench": 1.0,
+    "long-horizon": 1.0,
+    "multilingual": 1.0,
+}
 
 
 class GateError(ValueError):
@@ -111,18 +116,24 @@ def category_scores(report: Dict[str, Any]) -> Dict[str, float]:
     def ratio(items: List[Any], flag: Any) -> float:
         return sum(1 for item in items if item) / len(items) if items else (1.0 if flag else 0.0)
 
-    adversarial = results.get("adversarial", {})
-    multilingual = results.get("multilingual", {})
-    companionbench = results.get("companionbench", {})
-    return {
-        "adversarial": ratio(
+    scores: Dict[str, float] = {}
+    adversarial = results.get("adversarial")
+    if isinstance(adversarial, dict):
+        scores["adversarial"] = ratio(
             [case.get("passed") for case in adversarial.get("cases", [])
-             if isinstance(case, dict)], adversarial.get("passed")),
-        "multilingual": ratio(
+             if isinstance(case, dict)], adversarial.get("passed"))
+    multilingual = results.get("multilingual")
+    if isinstance(multilingual, dict):
+        scores["multilingual"] = ratio(
             [lang.get("passed") for lang in multilingual.get("languages", {}).values()
-             if isinstance(lang, dict)], multilingual.get("passed")),
-        "companionbench": 1.0 if companionbench.get("passed") else 0.0,
-    }
+             if isinstance(lang, dict)], multilingual.get("passed"))
+    companionbench = results.get("companionbench")
+    if isinstance(companionbench, dict):
+        scores["companionbench"] = 1.0 if companionbench.get("passed") else 0.0
+    long_horizon = results.get("long-horizon")
+    if isinstance(long_horizon, dict):
+        scores["long-horizon"] = 1.0 if long_horizon.get("passed") else 0.0
+    return scores
 
 
 def parse_thresholds(text: Optional[str]) -> Dict[str, float]:
@@ -159,6 +170,11 @@ def compare_reports(
     now = category_scores(current)
     rows = []
     for name in sorted(limits):
+        if name not in base and name not in now:
+            continue
+        if name not in base:
+            raise GateError(
+                "baseline lacks category %r; regenerate the pinned baseline" % name)
         measured = now.get(name, 0.0)
         rows.append({
             "category": name,
@@ -192,6 +208,7 @@ def run_all_benchmarks() -> Dict[str, Any]:
 
     from .adversarial import run_adversarial_suite
     from .companionbench import run_companion_bench
+    from .longhorizon import run_long_horizon
     from .multilingual import run_multilingual_suite
 
     adversarial = run_adversarial_suite()
@@ -202,6 +219,7 @@ def run_all_benchmarks() -> Dict[str, Any]:
             "cases": adversarial,
         },
         "multilingual": run_multilingual_suite(),
+        "long-horizon": run_long_horizon(),
     }
     return build_report(results)
 
@@ -226,5 +244,6 @@ def format_report_envelope(report: Dict[str, Any]) -> str:
             "PASS" if adversarial.get("passed") else "FAIL", len(adversarial.get("cases", []))
         ),
         "multilingual: %s" % ("PASS" if results["multilingual"].get("passed") else "FAIL"),
+        "long-horizon: %s" % ("PASS" if results["long-horizon"].get("passed") else "FAIL"),
     ]
     return "\n".join(lines)
