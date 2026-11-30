@@ -1359,26 +1359,46 @@ class App:
             if relationship is not None:
                 relationships.append(relationship)
 
-        transactions = self.repo.list_transactions(
-            user_id, tenant_id=None, limit=1000
-        )
+        # Every capped section reports itself in ``truncated``: the section is
+        # marked once the adapter returned the full cap, so a reader can never
+        # mistake a cut window for "the subject has nothing more". The window is
+        # measured **before** the ownership filter for ``moderation`` and
+        # ``outbox``: filtering first would silently hide a subject whose rows
+        # fell outside it (#149).
+        cap = dsar.EXPORT_SECTION_CAP
+        truncated = {
+            "transactions": False,
+            "moderation": False,
+            "events": False,
+            "outbox": False,
+            "proactive": False,
+        }
+
+        transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
+        truncated["transactions"] = len(transactions) >= cap
+
+        moderation_rows = self.repo.list_moderation(cap, tenant_id=None)
+        truncated["moderation"] = len(moderation_rows) >= cap
         moderation = [
-            log
-            for log in self.repo.list_moderation(1000, tenant_id=None)
-            if log.get("reporter_id") == user_id
+            log for log in moderation_rows if log.get("reporter_id") == user_id
         ]
 
         # Events carry no user_id column: attribution is the same predicate
         # erase uses, ``session_id`` in the subject's conversation ids.
         events = []
         for conversation_id in conversation_ids:
-            events.extend(self.repo.list_events(session_id=conversation_id, limit=1000))
+            rows = self.repo.list_events(session_id=conversation_id, limit=cap)
+            truncated["events"] = truncated["events"] or len(rows) >= cap
+            events.extend(rows)
 
         # Ownership, not reference: only rows whose payload names the subject
-        # as its user. Referential rows stay out (see ``exemptions``).
+        # as its user. Referential rows stay out (see ``exemptions``), and
+        # delivered rows are named there too (#149).
+        outbox_rows = self.repo.list_outbox_events(limit=cap)
+        truncated["outbox"] = len(outbox_rows) >= cap
         outbox = [
             row
-            for row in self.repo.list_outbox_events(limit=1000)
+            for row in outbox_rows
             if (row.get("payload") or {}).get("user_id") == user_id
         ]
 
@@ -1387,11 +1407,9 @@ class App:
 
         proactive = []
         for character in self.repo.list_characters():
-            proactive.extend(
-                row
-                for row in self.repo.list_proactive(character["id"], limit=1000)
-                if row.get("user_id") == user_id
-            )
+            rows = self.repo.list_proactive(character["id"], limit=cap)
+            truncated["proactive"] = truncated["proactive"] or len(rows) >= cap
+            proactive.extend(row for row in rows if row.get("user_id") == user_id)
 
         return {
             "generated_at": now,
@@ -1406,6 +1424,7 @@ class App:
             "outbox": outbox,
             "subscriptions": subscriptions,
             "proactive": proactive,
+            "truncated": truncated,
             "exemptions": dsar.export_exemptions(),
         }
 

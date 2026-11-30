@@ -493,5 +493,201 @@ class ExportSymmetryTests(unittest.TestCase):
         self.assertEqual(payload["exemptions"], dsar.export_exemptions())
 
 
+CAP = 1000  # mirrors the export cap in ``App.dsar_export`` (#149)
+
+TRUNCATED_SECTIONS = {
+    "transactions": False,
+    "moderation": False,
+    "events": False,
+    "outbox": False,
+    "proactive": False,
+}
+
+
+class ExportRowExemptionTests(unittest.TestCase):
+    """Row-level exemptions are named, not silently dropped (#149)."""
+
+    def test_row_exemptions_are_one_line_and_cited(self):
+        self.assertIn("outbox.published", dsar.EXPORT_ROW_EXEMPTIONS)
+        for key, reason in dsar.EXPORT_ROW_EXEMPTIONS.items():
+            self.assertIn(".", key, "row-level keys must not shadow a table")
+            self.assertNotIn("*", key)
+            self.assertNotIn("\n", reason)
+            self.assertTrue(reason.strip(), key)
+            self.assertIsNone(TEMPORARY_WORDING.search(reason), key)
+            self.assertRegex(reason, r"#\d+", key)
+
+    def test_row_exemptions_never_collide_with_table_names(self):
+        tables = set(_sqlite_tables())
+        self.assertEqual(sorted(set(dsar.EXPORT_ROW_EXEMPTIONS) & tables), [])
+
+
+class ExportTruncationTests(unittest.TestCase):
+    """A section cut at its cap must say so; a section under it must not (#149)."""
+
+    def setUp(self):
+        self.repo = SqliteRepository(":memory:")
+        self.addCleanup(self.repo.close)
+        self.app = App(repository=self.repo)
+        _seed(self.repo, "1")
+
+    def _payload(self):
+        return self.app.dsar_export("u-1")
+
+    def _transaction(self, index, user="other"):
+        self.repo.append_transaction(
+            {
+                "id": f"txn-{user}-{index}",
+                "tenant_id": "default",
+                "user_id": user,
+                "sku": "coins.small",
+                "amount": 1.0,
+                "currency": "usd",
+                "provider": "test",
+                "status": "paid",
+                "created_at": 1.0,
+            }
+        )
+
+    def _moderation(self, index, reporter="other"):
+        self.repo.append_moderation(
+            {
+                "id": f"mod-{reporter}-{index}",
+                "tenant_id": "default",
+                "content_type": "message",
+                "content_id": f"msg-{index}",
+                "action": "report",
+                "labels": [],
+                "reporter_id": reporter,
+                "reason": "spam",
+                "created_at": 1.0,
+            }
+        )
+
+    def _event(self, index, session_id="conv-1"):
+        self.repo.append_event(
+            {
+                "id": f"evt-cap-{index}",
+                "session_id": session_id,
+                "type": "message.user",
+                "payload": {"text": f"cap-{index}"},
+                "created_at": 1.0,
+            }
+        )
+
+    def _outbox(self, index, user="other", occurred_at=1.0):
+        self.repo.append_outbox_event(
+            {
+                "id": f"obx-cap-{index}",
+                "type": "coverage.event",
+                "occurred_at": occurred_at,
+                "payload": {"user_id": user},
+            }
+        )
+
+    def _proactive(self, index, user="other"):
+        self.repo.append_proactive(
+            {
+                "id": f"pro-cap-{index}",
+                "character_id": "chr-1",
+                "user_id": user,
+                "kind": "decision",
+                "payload": {},
+                "decision": {},
+                "created_at": 1.0,
+            }
+        )
+
+    def test_under_cap_sections_are_all_false(self):
+        payload = self._payload()
+
+        self.assertEqual(payload["truncated"], TRUNCATED_SECTIONS)
+        self.assertEqual(len(payload["transactions"]), 1)
+        self.assertEqual(len(payload["moderation"]), 1)
+        self.assertEqual(payload["events"], [])
+        self.assertEqual(len(payload["outbox"]), 1)
+        self.assertEqual(len(payload["proactive"]), 1)
+
+    def test_transactions_at_the_cap_are_reported(self):
+        for index in range(CAP):
+            self._transaction(index, user="u-1")
+
+        payload = self._payload()
+
+        self.assertEqual(
+            payload["truncated"], {**TRUNCATED_SECTIONS, "transactions": True}
+        )
+        self.assertEqual(len(payload["transactions"]), CAP)
+
+    def test_moderation_is_measured_before_the_reporter_filter(self):
+        # The subject's row is oldest; CAP rows from other reporters fill the
+        # window, so a filter-after-cut adapter returns [] and stays silent.
+        self._moderation(0, reporter="u-1")
+        for index in range(CAP):
+            self._moderation(index + 1)
+
+        payload = self._payload()
+
+        self.assertEqual(payload["moderation"], [])
+        self.assertEqual(
+            payload["truncated"], {**TRUNCATED_SECTIONS, "moderation": True}
+        )
+
+    def test_outbox_is_measured_before_the_owner_filter(self):
+        # The bus lists oldest-first; the subject's row sorts last, outside the
+        # first CAP rows, so an owner filter applied after the cut returns [].
+        for index in range(CAP):
+            self._outbox(index)
+        self._outbox("subject", user="u-1", occurred_at=5000.0)
+
+        payload = self._payload()
+
+        # Only the seed row stays inside the refreshed window; the subject's
+        # later row is cut, and the flag is the only evidence of that.
+        self.assertEqual([row["id"] for row in payload["outbox"]], ["obx-1"])
+        self.assertEqual(payload["truncated"], {**TRUNCATED_SECTIONS, "outbox": True})
+
+    def test_events_at_the_cap_are_reported(self):
+        for index in range(CAP):
+            self._event(index)
+
+        payload = self._payload()
+
+        self.assertEqual(payload["truncated"], {**TRUNCATED_SECTIONS, "events": True})
+        self.assertEqual(len(payload["events"]), CAP)
+
+    def test_proactive_is_measured_before_the_owner_filter(self):
+        self._proactive("subject", user="u-1")
+        for index in range(CAP):
+            self._proactive(index)
+
+        payload = self._payload()
+
+        self.assertEqual(payload["proactive"], [])
+        self.assertEqual(
+            payload["truncated"], {**TRUNCATED_SECTIONS, "proactive": True}
+        )
+
+    def test_delivered_outbox_row_is_named_in_exemptions(self):
+        self.repo.append_outbox_event(
+            {
+                "id": "obx-delivered-1",
+                "type": "coverage.event",
+                "occurred_at": 1.0,
+                "payload": {"user_id": "u-1"},
+            }
+        )
+        claimed = [row["id"] for row in self.repo.claim_outbox_events("probe", limit=10)]
+        self.assertIn("obx-delivered-1", claimed)
+        self.assertTrue(self.repo.complete_outbox_event("probe", "obx-delivered-1"))
+
+        payload = self._payload()
+
+        self.assertNotIn("obx-delivered-1", [row["id"] for row in payload["outbox"]])
+        reason = payload["exemptions"]["outbox.published"]
+        self.assertIn("#149", reason)
+        self.assertIn("list_outbox_events", reason)
+
+
 if __name__ == "__main__":
     unittest.main()
