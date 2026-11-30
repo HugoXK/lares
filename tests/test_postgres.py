@@ -102,7 +102,7 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
         return repository
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 7)
+        self.assertEqual(self.repo.schema_version(), 8)
 
     def faulty_connection(self, real, fail_on):
         return _FaultyConnection(real, fail_on)

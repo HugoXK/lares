@@ -623,7 +623,7 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
         return int(row[0])
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 7)
+        self.assertEqual(self.repo.schema_version(), 8)
 
     def test_erase_succeeds_without_outbox_tables(self):
         # A database upgraded from before the outbox slice has schema v7 but
