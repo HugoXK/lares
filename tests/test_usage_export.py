@@ -60,10 +60,11 @@ class ExportTests(unittest.TestCase):
             self.repo, customer_map=customers, now=NOW
         )
 
-    def test_one_event_per_tenant_and_month(self):
+    def test_one_event_per_finished_tenant_and_month(self):
         document = self._export()
         self.assertEqual(len(document["rows"]), 4)
-        self.assertEqual(len(document["events"]), 3)
+        # NOW is 2026-02-10: February has not ended, so only January is billed.
+        self.assertEqual(len(document["events"]), 2)
         pairs = [(row["tenant"], row["period"]) for row in document["rows"]]
         self.assertIn(("a", "2026-01"), pairs)
         self.assertIn(("a", "2026-02"), pairs)
@@ -76,12 +77,51 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(
             january["payload"]["timestamp"], int(_stamp(2026, 2, 1))
         )
+
+    def test_unfinished_month_is_reconciled_but_not_billed(self):
+        document = self._export()
+        february = next(
+            row for row in document["rows"]
+            if (row["tenant"], row["period"]) == ("a", "2026-02")
+        )
+        # The partial total is visible to finance, but it must not reach Stripe
+        # under the whole-month identifier.
+        self.assertEqual(february["cost_micros"], 100)
+        self.assertIsNone(february["identifier"])
+        self.assertIsNone(february["customer_id"])
+        self.assertEqual(
+            document["unfinished_periods"],
+            [{"tenant": "a", "period": "2026-02"}],
+        )
+        self.assertFalse(
+            any(
+                event["payload"]["value"] == "0.000100"
+                for event in document["events"]
+            )
+        )
+        # Two runs of the same window therefore agree event-for-event.
+        self.assertEqual(document["events"], self._export()["events"])
+
+    def test_finished_month_is_billed_once_the_month_ends(self):
+        # Same ledger, a clock one month later: February is now complete and
+        # carries the full-month identifier.
+        document = build_stripe_export(
+            self.repo,
+            customer_map=CUSTOMERS,
+            now=_stamp(2026, 3, 10),
+        )
+        self.assertEqual(document["unfinished_periods"], [])
+        self.assertEqual(len(document["events"]), 3)
         february = next(
             event for event in document["events"]
             if event["payload"]["value"] == "0.000100"
         )
-        # A still-open month cannot carry a future timestamp.
-        self.assertEqual(february["payload"]["timestamp"], int(NOW))
+        self.assertEqual(
+            february["identifier"], meter_identifier("a", "2026-02", "lares_usage")
+        )
+        self.assertEqual(
+            february["payload"]["timestamp"], int(_stamp(2026, 3, 1))
+        )
 
     def test_totals_match_the_usage_report(self):
         document = self._export()
@@ -180,8 +220,8 @@ class ExportTests(unittest.TestCase):
     def test_missing_customers_are_reported(self):
         document = self._export(customers={"a": "cus_a"})
         self.assertEqual(document["missing_customers"], ["b"])
-        # b has spend and no customer, so only the two "a" months emit events.
-        self.assertEqual(len(document["events"]), 2)
+        # b has spend and no customer; of a's months only the finished one bills.
+        self.assertEqual(len(document["events"]), 1)
 
     def test_csv_rows_sum_to_the_totals(self):
         document = self._export()

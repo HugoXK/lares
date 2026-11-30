@@ -627,6 +627,16 @@ def _usage_export(args: argparse.Namespace) -> int:
         print("error: " + str(error), file=sys.stderr)
         return 2
 
+    unfinished = document.get("unfinished_periods") or []
+    if unfinished:
+        print(
+            "warning: %d unfinished month(s) not billed (partial totals): %s"
+            % (
+                len(unfinished),
+                ", ".join("%s %s" % (u["tenant"], u["period"]) for u in unfinished),
+            ),
+            file=sys.stderr,
+        )
     missing = document["missing_customers"]
     if missing and not args.allow_missing_customers:
         print(

@@ -98,7 +98,10 @@ def _require_whole_months(
     A meter event is keyed on ``(tenant, month)`` and its value is that month's
     stored cost, so a partial window emits the same ``identifier`` with a
     different amount: Stripe deduplicates the retry and the difference is
-    silently lost.
+    silently lost. A month that has not finished yet is handled separately, in
+    ``build_stripe_export``: its total is still growing, so it is reported as a
+    reconciliation row with no meter event rather than billed under the
+    whole-month identifier.
     """
 
     if since is not None:
@@ -162,7 +165,13 @@ def build_stripe_export(
     event_name: str = DEFAULT_EVENT_NAME,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Aggregate the window into one billable event per tenant and month."""
+    """Aggregate the window into one billable event per finished tenant-month.
+
+    A month that has not ended yet (``period`` of ``now``) has a partial total,
+    so it becomes a reconciliation row with ``identifier``/``customer_id`` left
+    unset, is listed in ``unfinished_periods`` and emits no meter event: the
+    whole-month identifier must only ever carry the finished total.
+    """
 
     _require_whole_months(since, until)
     name = str(event_name or DEFAULT_EVENT_NAME).strip() or DEFAULT_EVENT_NAME
@@ -171,6 +180,7 @@ def build_stripe_export(
     rows: List[Dict[str, Any]] = []
     events: List[Dict[str, Any]] = []
     missing: List[str] = []
+    unfinished: List[Dict[str, str]] = []
     zero_cost = 0
     totals = {
         "records": 0,
@@ -207,6 +217,13 @@ def build_stripe_export(
                 bucket.get("estimated_cost_micros") or 0
             )
             totals["unbilled_records"] += row["unbilled_records"]
+
+            if period == _month_of(current) and current < _period_end(period):
+                # The month is still running: this total is partial and would
+                # collide with the finished month's identifier.
+                unfinished.append({"tenant": tenant_id, "period": period})
+                rows.append(row)
+                continue
 
             customer = customers.get(tenant_id)
             if cost_micros <= 0:
@@ -250,6 +267,7 @@ def build_stripe_export(
         "totals": totals,
         "missing_customers": missing,
         "zero_cost_periods": zero_cost,
+        "unfinished_periods": unfinished,
     }
     document["checksum"] = _checksum(document)
     return document

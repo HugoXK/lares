@@ -347,8 +347,13 @@ seconds. A date-only `--to` includes that whole UTC day. The export window must
 cover whole UTC months: a partial-month `--from`/`--to` is refused (exit 2),
 because a meter identifier is keyed on `(tenant, UTC month)` and a partial total
 would share that key with the full month, so Stripe would deduplicate the
-correct amount away. Aggregation runs in SQL for SQLite and Postgres, so a
-report never loads the ledger into the process.
+correct amount away. A month that has not ended yet is never billed: the running
+total appears as a reconciliation row with no customer and no identifier, is
+listed in the document's `unfinished_periods`, and the CLI prints one warning
+line on stderr (exit 0). The whole-month identifier only ever carries a finished
+total, so re-running an export for the same window sends the same events.
+Aggregation runs in SQL for SQLite and Postgres, so a report never loads the
+ledger into the process.
 
 DSAR erase deletes the subject's ledger rows and export includes them, so the
 ledger is part of the data subject contract, not an operator-only side table.
