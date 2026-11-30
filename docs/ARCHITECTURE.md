@@ -85,7 +85,10 @@ harness changes, the contracts survive.
 
 ## 4. Storage
 
-Reference: SQLite via `SqliteRepository`, schema version 7.
+Reference: SQLite via `SqliteRepository`, schema version 8 (the outbox tables
+`outbox`/`outbox_consumers` became a versioned step in #105). The Postgres
+adapter keeps its own migration list at version 7 and creates the same outbox
+tables through idempotent DDL at connect time.
 
 Tables: `characters`, `conversations`, `messages`, `memories`, `relationships`,
 `lar_state`, `events`, `proactive_events`, `subscriptions`, `transactions`,

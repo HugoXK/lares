@@ -19,6 +19,7 @@ import os
 import re
 import time
 import unittest
+from unittest import mock
 
 from lares import dsar
 from lares.memory import Memory
@@ -853,3 +854,58 @@ class ExportTruncationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+class PostgresOutboxEraseTests(unittest.TestCase):
+    """#105: PG DSAR erase sweeps the subject's outbox rows in one transaction."""
+
+    def setUp(self):
+        from lares.postgres import PostgresRepository
+
+        self.repository = PostgresRepository(DSN)
+
+    def tearDown(self):
+        self.repository.close()
+
+    def _event(self, user_id, text):
+        return self.repository.append_outbox_event(
+            {
+                "type": "message.user",
+                "tenant_id": "default",
+                "occurred_at": 1.0,
+                "payload": {
+                    "user_id": user_id,
+                    "conversation_id": "conv_" + user_id,
+                    "text": text,
+                },
+            }
+        )
+
+    def test_erase_removes_outbox_rows_naming_the_subject(self):
+        kept = self._event("u-keep", "not the subject")
+        removed = self._event("u-erase", "the subject's own line")
+
+        erased = self.repository.hard_delete_user_data("u-erase")
+
+        self.assertEqual(erased["outbox"], 1)
+        remaining = {
+            row["id"] for row in self.repository.list_outbox_events(limit=100)
+        }
+        self.assertIn(kept["id"], remaining)
+        self.assertNotIn(removed["id"], remaining)
+
+    def test_failed_erase_rolls_back_the_outbox_sweep(self):
+        removed = self._event("u-erase", "still there if the transaction rolls back")
+
+        with mock.patch(
+            "lares.postgres._json_references_user",
+            side_effect=RuntimeError("injected mid-erase failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.repository.hard_delete_user_data("u-erase")
+
+        remaining = {
+            row["id"] for row in self.repository.list_outbox_events(limit=100)
+        }
+        self.assertIn(removed["id"], remaining)

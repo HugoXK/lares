@@ -191,8 +191,19 @@ lares db check
 lares db migrate
 ```
 
-`db check` prints the schema version and table counts. `db migrate` is
-idempotent and also runs at startup. Back up before a migration in production.
+`db check` prints a report: `schema_version` (the version recorded in the
+database), `latest_version` (the newest version the running code knows), and
+`pending_steps` (`latest_version - schema_version`, never negative), plus
+`outbox_tables` — the outbox tables that exist — and the table counts in
+`stats`. `db migrate` is idempotent and also runs at startup. Back up before a
+migration in production.
+
+SQLite is at version 8 (#105 moved the outbox tables into a versioned step).
+Postgres keeps its own forward-only migration list at version 7: its outbox
+tables arrive through idempotent `CREATE TABLE IF NOT EXISTS` DDL replayed on
+connect, not through a versioned step, so `db check` on Postgres reports
+`latest_version` 7 and `pending_steps` 0. Both adapters are forward-only; there
+is no downgrade path.
 
 ## Scheduler
 
@@ -368,11 +379,12 @@ text mentions the subject — a row like `{"user_id":"u2","note":"u1 said hello"
 survives, and `tests/test_postgres.py` asserts exactly that. SQLite and
 in-memory erase already behaved this way (#97).
 
-`outbox` / `outbox_consumers` come from idempotent `CREATE TABLE IF NOT EXISTS`
-DDL replayed on connect, so an existing Postgres database gains them without a
-migration step. `schema_version()` stays 7 on both adapters: this is not a
-versioned migration and there is no downgrade path (#105 tracks closing that
-gap).
+On SQLite the outbox tables are part of schema v8 (#105): a v7 file upgrades
+through `migrate()` at startup, the DDL is idempotent, and queued rows survive
+the upgrade. On Postgres the same tables still come from idempotent
+`CREATE TABLE IF NOT EXISTS` DDL replayed on connect — that adapter keeps its
+own migration list and reports version 7. Both paths are forward-only; there is
+no downgrade path.
 
 The outbox is an API surface in this release: nothing in the running service
 appends events to it yet, and webhook delivery moves onto it in P01b-2b, which

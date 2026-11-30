@@ -219,7 +219,7 @@ The name also gives the product a vocabulary instead of a feature list:
 | Runtime dependencies | 0 (stdlib only) |
 | Test suite | 289 tests, 14 optional integration tests skipped locally |
 | Coverage | 87% (gate: 80%) |
-| Schema | v7 (`memory_embeddings`, tenancy, jobs, idempotency) |
+| Schema | v8 on SQLite (`outbox`, `outbox_consumers`, `memory_embeddings`, tenancy, jobs, idempotency); Postgres keeps its own list at v7 |
 | CompanionBench | v0 + v1 PASS |
 | Lint | `ruff check .` clean |
 

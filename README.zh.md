@@ -155,7 +155,7 @@ Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住�
 | 运行时依赖 | 0（仅标准库） |
 | 测试套件 | 289 个测试，本地跳过 14 个可选集成测试 |
 | 覆盖率 | 87%（门槛 80%） |
-| Schema | v7（`memory_embeddings`、租户、任务、幂等） |
+| Schema | SQLite v8（`outbox`、`outbox_consumers`、`memory_embeddings`、租户、任务、幂等）；Postgres 保留自己的列表，停在 v7 |
 | CompanionBench | v0 + v1 通过 |
 | Lint | `ruff check .` 干净 |
 

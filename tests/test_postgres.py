@@ -106,6 +106,31 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
         # migration list; #105 only moved the SQLite outbox into v8.
         self.assertEqual(self.repo.schema_version(), 7)
 
+    def test_db_check_reports_postgres_without_sqlite_vocabulary(self):
+        # #213 B1: the CLI probe `getattr(repository, "schema_status")` found
+        # the SQLite method through inheritance and crashed on sqlite_master.
+        # No test built a Postgres repository through the CLI before this one.
+        import contextlib
+        import io
+        from unittest import mock
+
+        from lares import cli
+
+        buffer = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"LARES_DATABASE_URL": DSN}, clear=False
+        ), contextlib.redirect_stdout(buffer):
+            code = cli.main(["db", "check"])
+
+        output = buffer.getvalue()
+        self.assertEqual(code, 0, output)
+        self.assertIn("'schema_version': 7", output)
+        self.assertIn("'latest_version': 7", output)
+        self.assertIn("'pending_steps': 0", output)
+        self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
+        self.assertIn("'stats':", output)
+        self.assertNotIn("sqlite_master", output)
+
     def faulty_connection(self, real, fail_on):
         return _FaultyConnection(real, fail_on)
 
