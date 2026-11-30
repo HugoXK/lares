@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -23,7 +23,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Optional OIDC deps
         run: python -m pip install "PyJWT[crypto]>=2.8"
+      - name: Packaging smoke deps
+        run: python -m pip install "setuptools>=84.2.1"
       - name: Unit tests
+        env:
+          LARES_REQUIRE_PACKAGING_SMOKE: "1"
         run: python -m unittest discover -s tests -v
       - name: CompanionBench v0 + v1
         run: python -m lares bench
