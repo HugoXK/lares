@@ -183,5 +183,71 @@ class GateTests(unittest.TestCase):
         self.assertEqual(len(ci_line), 1)
         self.assertIn("bench-gate", ci_line[0].split())
 
+class CategoryUnionTests(unittest.TestCase):
+    """#162: the gate compares every suite in the report, not only the four."""
+
+    @staticmethod
+    def _with_extra(value):
+        return lambda results: results.update({"synthetic-suite": value})
+
+    def test_failing_extra_category_fails_the_gate_by_name(self):
+        baseline = _write(_report(self._with_extra({"passed": True})))
+        current = _write(_report(self._with_extra({"passed": False})))
+        code, out, _ = _gate(baseline, current)
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "synthetic-suite FAIL measured=0.000 baseline=1.000 "
+            "threshold=1.000 delta=-1.000", out)
+        self.assertIn("regression: synthetic-suite", out)
+
+    def test_extra_category_only_in_current_names_the_baseline_guard(self):
+        baseline = _write(_report())
+        current = _write(_report(self._with_extra({"passed": False})))
+        code, out, _ = _gate(baseline, current)
+        self.assertEqual(code, 1)
+        self.assertIn("baseline lacks category 'synthetic-suite'", out)
+        self.assertNotIn("synthetic-suite FAIL", out)
+
+    def test_extra_category_passing_on_both_sides_is_green(self):
+        baseline = _write(_report(self._with_extra({"passed": True})))
+        current = _write(_report(self._with_extra({"passed": True})))
+        code, out, _ = _gate(baseline, current)
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "synthetic-suite PASS measured=1.000 baseline=1.000 "
+            "threshold=1.000 delta=+0.000", out)
+        self.assertIn("regression: none", out)
+
+    def test_extra_category_without_a_verdict_scores_zero(self):
+        # Neither ``passed`` nor item counts: the row must still print, at 0.0.
+        baseline = _write(_report(self._with_extra({"note": "no verdict"})))
+        current = _write(_report(self._with_extra({"note": "no verdict"})))
+        code, out, _ = _gate(baseline, current)
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "synthetic-suite FAIL measured=0.000 baseline=0.000 "
+            "threshold=1.000", out)
+
+    def test_extra_category_with_item_counts_uses_the_passing_fraction(self):
+        baseline = _write(_report(self._with_extra({"passed": True})))
+        current = _write(_report(self._with_extra(
+            {"cases": [{"passed": True}, {"passed": False}]})))
+        code, out, _ = _gate(baseline, current)
+        self.assertEqual(code, 1)
+        self.assertIn("synthetic-suite FAIL measured=0.500 baseline=1.000", out)
+
+    def test_json_output_carries_the_extra_category_with_its_default_threshold(self):
+        baseline = _write(_report(self._with_extra({"passed": True})))
+        current = _write(_report(self._with_extra({"passed": False})))
+        code, out, _ = _gate(baseline, current, extra=["--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertFalse(payload["passed"])
+        row = [item for item in payload["categories"]
+               if item["category"] == "synthetic-suite"][0]
+        self.assertEqual(row["threshold"], 1.0)
+        self.assertEqual(row["measured"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
