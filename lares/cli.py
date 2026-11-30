@@ -212,6 +212,65 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         return 0 if report["passed"] else 1
 
     mode = getattr(args, "mode", None)
+    if mode == "gate":
+        import json
+
+        from .report import (
+            GateError,
+            compare_reports,
+            format_gate,
+            parse_thresholds,
+            run_all_benchmarks,
+            verify_report,
+        )
+
+        baseline_path = getattr(args, "baseline", None)
+        if not baseline_path:
+            print("error: bench gate requires --baseline <report.json>", file=sys.stderr)
+            return 2
+        try:
+            with open(baseline_path, "r", encoding="utf-8") as handle:
+                baseline = json.load(handle)
+        except OSError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        current_path = getattr(args, "current", None)
+        if current_path:
+            try:
+                with open(current_path, "r", encoding="utf-8") as handle:
+                    current = json.load(handle)
+            except OSError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 2
+            except ValueError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 1
+            current_errors = verify_report(current)
+            if current_errors:
+                print("error: current rejected: " + "; ".join(current_errors))
+                return 1
+        else:
+            current = run_all_benchmarks()
+        try:
+            thresholds = parse_thresholds(getattr(args, "threshold", None))
+        except GateError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        try:
+            rows = compare_reports(baseline, current, thresholds)
+        except GateError as error:
+            print(f"error: {error}")
+            return 1
+        failed = [row for row in rows if not row["passed"]]
+        if getattr(args, "json", False):
+            print(json.dumps({"passed": not failed, "categories": rows}, indent=2, sort_keys=True))
+        else:
+            print(format_gate(rows))
+        return 1 if failed else 0
+
     if mode == "all":
         from .report import format_report_envelope, run_all_benchmarks
 
@@ -260,8 +319,14 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         if not fixtures:
             print("error: --fixtures <path> is required", file=sys.stderr)
             return 2
+        threshold = getattr(args, "threshold", None)
         try:
-            report = calibrate_file(fixtures, threshold=getattr(args, "threshold", None))
+            threshold = float(threshold) if threshold not in (None, "") else None
+        except ValueError:
+            print("error: --threshold must be a number for calibrate", file=sys.stderr)
+            return 2
+        try:
+            report = calibrate_file(fixtures, threshold=threshold)
         except CalibrationError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -412,14 +477,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "bench", help="run CompanionBench v0 + v1, or calibrate judge labels"
     )
     bench_parser.add_argument(
-        "mode", nargs="?", choices=["calibrate", "all", "verify"], default=None
+        "mode", nargs="?", choices=["calibrate", "all", "verify", "gate"], default=None
     )
     bench_parser.add_argument("report", nargs="?", default=None)
+    bench_parser.add_argument("--baseline", default=None)
+    bench_parser.add_argument("--current", default=None)
     bench_parser.add_argument("--suite", choices=["adversarial", "multilingual"], default=None)
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
     bench_parser.add_argument("--fixtures", default=None)
     bench_parser.add_argument("--json", action="store_true")
-    bench_parser.add_argument("--threshold", type=float, default=None)
+    bench_parser.add_argument("--threshold", default=None)
     serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8787)

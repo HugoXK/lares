@@ -1,0 +1,141 @@
+"""P64e: release regression gate — baseline comparison, thresholds, rejects."""
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+
+from lares import report as bench_report
+from lares.cli import main
+
+RESULTS = {
+    "companionbench": {"passed": True},
+    "adversarial": {
+        "passed": True,
+        "cases": [{"id": "a", "passed": True}, {"id": "b", "passed": True}],
+    },
+    "multilingual": {
+        "passed": True,
+        "languages": {"en": {"passed": True}, "zh": {"passed": True}},
+    },
+}
+
+
+def _run(argv):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        code = main(argv)
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def _write(payload):
+    handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
+    with handle:
+        json.dump(payload, handle)
+    return handle.name
+
+
+def _report(mutate=None):
+    results = json.loads(json.dumps(RESULTS))
+    if mutate is not None:
+        mutate(results)
+    return bench_report.build_report(results)
+
+
+def _gate(baseline, current=None, extra=()):
+    paths = [baseline] if current is None else [baseline, current]
+    try:
+        return _run(["bench", "gate", "--baseline", paths[0]]
+                    + ([] if current is None else ["--current", paths[1]]) + list(extra))
+    finally:
+        for path in paths:
+            os.unlink(path)
+
+
+class GateTests(unittest.TestCase):
+    def test_clean_current_passes_with_all_four_values(self):
+        path = _write(_report())
+        code, out, _ = _gate(path)
+        self.assertEqual(code, 0)
+        for token in ("measured=", "baseline=", "threshold=", "delta="):
+            self.assertIn(token, out)
+        self.assertIn("regression: none", out)
+
+    def test_seeded_regression_names_the_category_and_delta(self):
+        baseline = _write(_report())
+        current = _write(_report(lambda results: results["adversarial"]["cases"][0].update(passed=False)))
+        code, out, _ = _gate(baseline, current)
+        self.assertEqual(code, 1)
+        self.assertIn("adversarial", out)
+        self.assertIn("measured=0.500", out)
+        self.assertIn("baseline=1.000", out)
+        self.assertIn("threshold=1.000", out)
+        self.assertIn("delta=-0.500", out)
+
+    def test_baseline_without_hash_is_rejected_without_comparison(self):
+        broken = _report()
+        del broken["content_hash"]
+        path = _write(broken)
+        code, out, _ = _gate(path, _write(_report()))
+        self.assertEqual(code, 1)
+        self.assertIn("missing field 'content_hash'", out)
+        self.assertNotIn("measured=", out)
+        self.assertNotIn("delta=", out)
+
+    def test_tampered_baseline_is_rejected_without_comparison(self):
+        broken = _report()
+        broken["content_hash"] = "sha256:" + "0" * 64
+        path = _write(broken)
+        code, out, _ = _gate(path, _write(_report()))
+        self.assertEqual(code, 1)
+        self.assertIn("content_hash mismatch", out)
+        self.assertNotIn("measured=", out)
+
+    def test_missing_baseline_file_is_a_usage_error(self):
+        code, _, err = _run(["bench", "gate", "--baseline", "/nonexistent/report.json"])
+        self.assertEqual(code, 2)
+        self.assertIn("No such file", err)
+
+    def test_malformed_baseline_is_a_data_error(self):
+        path = _write({})
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        code, _, err = _gate(path)
+        self.assertEqual(code, 1)
+        self.assertIn("error:", err)
+
+    def test_missing_baseline_argument_is_a_usage_error(self):
+        code, _, err = _run(["bench", "gate"])
+        self.assertEqual(code, 2)
+        self.assertIn("requires --baseline", err)
+
+    def test_json_output_has_per_category_entries(self):
+        path = _write(_report())
+        code, out, _ = _gate(path, extra=["--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["passed"])
+        names = {row["category"] for row in payload["categories"]}
+        self.assertEqual(names, set(bench_report.CATEGORY_THRESHOLDS))
+        for row in payload["categories"]:
+            self.assertIn("measured", row)
+            self.assertIn("delta", row)
+
+    def test_threshold_override_is_data_driven(self):
+        baseline = _write(_report())
+        current = _write(_report(lambda results: results["adversarial"]["cases"][0].update(passed=False)))
+        code, out, _ = _gate(baseline, current, extra=["--threshold", "adversarial=0.5"])
+        self.assertEqual(code, 0)
+        self.assertIn("threshold=0.500", out)
+
+    def test_unknown_threshold_category_is_a_usage_error(self):
+        path = _write(_report())
+        code, _, err = _gate(path, extra=["--threshold", "nope=0.5"])
+        self.assertEqual(code, 2)
+        self.assertIn("unknown gate category", err)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

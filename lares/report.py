@@ -96,6 +96,97 @@ def verify_report(report: Any) -> List[str]:
     return []
 
 
+CATEGORY_THRESHOLDS = {"adversarial": 1.0, "companionbench": 1.0, "multilingual": 1.0}
+
+
+class GateError(ValueError):
+    """A baseline that must not be compared, or an unusable threshold value."""
+
+
+def category_scores(report: Dict[str, Any]) -> Dict[str, float]:
+    """Fraction of passing items per category, falling back to the suite flag."""
+
+    results = report.get("results", {})
+
+    def ratio(items: List[Any], flag: Any) -> float:
+        return sum(1 for item in items if item) / len(items) if items else (1.0 if flag else 0.0)
+
+    adversarial = results.get("adversarial", {})
+    multilingual = results.get("multilingual", {})
+    companionbench = results.get("companionbench", {})
+    return {
+        "adversarial": ratio(
+            [case.get("passed") for case in adversarial.get("cases", [])
+             if isinstance(case, dict)], adversarial.get("passed")),
+        "multilingual": ratio(
+            [lang.get("passed") for lang in multilingual.get("languages", {}).values()
+             if isinstance(lang, dict)], multilingual.get("passed")),
+        "companionbench": 1.0 if companionbench.get("passed") else 0.0,
+    }
+
+
+def parse_thresholds(text: Optional[str]) -> Dict[str, float]:
+    """Parse ``category=value[,category=value]`` overrides for the gate."""
+
+    limits: Dict[str, float] = {}
+    for part in (text or "").split(","):
+        if not part.strip():
+            continue
+        name, _, value = part.partition("=")
+        name = name.strip()
+        if name not in CATEGORY_THRESHOLDS:
+            raise GateError("unknown gate category %r" % name)
+        try:
+            limits[name] = float(value)
+        except ValueError:
+            raise GateError("threshold for %r must be a number" % name)
+    return limits
+
+
+def compare_reports(
+    baseline: Dict[str, Any],
+    current: Dict[str, Any],
+    thresholds: Optional[Dict[str, float]] = None,
+) -> List[Dict[str, Any]]:
+    """Compare category scores; reject a baseline that does not verify first."""
+
+    errors = verify_report(baseline)
+    if errors:
+        raise GateError("baseline rejected: " + "; ".join(errors))
+    limits = dict(CATEGORY_THRESHOLDS)
+    limits.update(thresholds or {})
+    base = category_scores(baseline)
+    now = category_scores(current)
+    rows = []
+    for name in sorted(limits):
+        measured = now.get(name, 0.0)
+        rows.append({
+            "category": name,
+            "baseline": base.get(name, 0.0),
+            "measured": measured,
+            "threshold": limits[name],
+            "delta": measured - base.get(name, 0.0),
+            "passed": measured >= limits[name],
+        })
+    return rows
+
+
+def format_gate(rows: List[Dict[str, Any]]) -> str:
+    """Human gate output; each row carries measured/baseline/threshold/delta."""
+
+    lines = []
+    for row in rows:
+        lines.append(
+            "%-14s %s measured=%.3f baseline=%.3f threshold=%.3f delta=%+.3f" % (
+                row["category"], "PASS" if row["passed"] else "FAIL",
+                row["measured"], row["baseline"], row["threshold"], row["delta"],
+            )
+        )
+    failed = [row["category"] for row in rows if not row["passed"]]
+    lines.append("regression: " + (", ".join(failed) if failed else "none"))
+    return "\n".join(lines)
+
+
 def run_all_benchmarks() -> Dict[str, Any]:
     """Run the offline suites and wrap their results in the report envelope."""
 

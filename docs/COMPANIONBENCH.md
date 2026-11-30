@@ -199,6 +199,26 @@ mismatch`, or `report contains a non-finite number`. Entries missing a
 reproducibility field, edited after hashing, or carrying `NaN`/`Infinity` do not
 verify.
 
+## Release regression gate (P64e)
+
+`bench gate --baseline <report.json>` compares the current run against a pinned,
+**verified** baseline. `--current <report.json>` compares two stored reports
+instead of running the suites (useful in CI); `--json` emits one object per
+category; `--threshold category=value[,category=value]` overrides the default
+limits for one run.
+
+Per-category scores are the fraction of passing items (`adversarial` cases,
+`multilingual` languages, `companionbench` suite flag) and default thresholds
+live in `CATEGORY_THRESHOLDS` (`1.0` each). Every row prints **measured /
+baseline / threshold / delta**, so a failure shows how far it fell, not only
+that it failed. Exit codes: `0` no regression, `1` regression or unusable data,
+`2` usage / file errors.
+
+A baseline is refused before any comparison when `verify_report()` is non-empty:
+missing `content_hash`, `content_hash mismatch`, or a non-finite number exit `1`
+with the named reason and no measured/delta output, so a tampered or unverified
+baseline can never be used. Report hash semantics are unchanged.
+
 ## Principles
 
 - Deterministic checks stay model-free and run in CI.
