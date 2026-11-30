@@ -73,8 +73,8 @@ maintain:
 RUFF ?= ruff
 
 lint:
-	@if command -v $(RUFF) >/dev/null 2>&1; then \
-		$(RUFF) check .; \
+	@if command -v "$(firstword $(RUFF))" >/dev/null 2>&1; then \
+		"$(RUFF)" check .; \
 	else \
 		echo "ruff not installed; skipping lint (local advisory only; CI lint job is authoritative)"; \
 	fi
