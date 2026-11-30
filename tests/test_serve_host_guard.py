@@ -458,9 +458,7 @@ class MappedBindCliTests(unittest.TestCase):
                 stream.close()
 
     def _status(self, port, token=None):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/dsar/u1/export"
-        )
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/dsar/u1/export")
         if token is not None:
             request.add_header("Authorization", f"Bearer {token}")
         try:

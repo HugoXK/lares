@@ -615,6 +615,8 @@ def serve(
         )
     except UnsafeBindError as error:
         print(error, file=sys.stderr)
+        app.stop_extraction_worker()  # close what we built, though we never served
+        app.repo.close()
         return 2
     actual_host, actual_port = server.server_address[:2]
     print(f"Lares listening on http://{actual_host}:{actual_port}")
