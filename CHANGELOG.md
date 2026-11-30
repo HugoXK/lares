@@ -42,11 +42,17 @@ record.
 - **Migrations**: `lares db check` and `lares db migrate`; schema v7.
 - **Durable jobs**: `JobQueue` + `Worker` with pending/running/done/failed
   states, attempts, leases, retries, stale-job recovery, and CLI `lares worker`.
-- **Outbox (#74)**: `outbox` + `outbox_consumers` tables; `append_outbox_event`
-  validates the envelope and joins the caller's transaction (SQLite
-  `BEGIN IMMEDIATE`, InMemory lock + snapshot rollback); `claim_outbox_events`
+- **Outbox (#74, #107, #118)**: `outbox` + `outbox_consumers` tables on SQLite
+  and Postgres; `append_outbox_event` validates the envelope and joins the
+  caller's transaction (SQLite `BEGIN IMMEDIATE`, InMemory lock + snapshot
+  rollback, Postgres reuses the caller's transaction); `claim_outbox_events`
   leases with expiry and a recorded `(consumer, event_id)` offset stops
-  redelivery. Dispatcher loop, Postgres, CLI, backoff/DLQ land with #3.
+  redelivery, and the Postgres claim takes rows with `FOR UPDATE SKIP LOCKED`
+  so concurrent dispatchers skip each other instead of blocking. `Dispatcher`
+  (opt-in) delivers in batches with exponential backoff and dead-letters at
+  `attempts >= 5`; `lares events list|dispatch|replay|dlq` is the operator
+  entry point. Webhook delivery moves onto the outbox in P01b-2b, which is not
+  in this release.
 - **Tenancy and RBAC**: tenant-scoped characters/conversations, tenant/role
   claims in session tokens, admin-only stats and moderation logs, and a
   bootstrap rule that prevents unauthenticated admin minting.
@@ -73,6 +79,14 @@ record.
   `dsar.erased` audit event survives by design. Blocks and cached idempotency
   responses are erased too, in the same transaction; session endpoints are
   never idempotency-cached.
+- **DSAR on Postgres (#118)**: erase now also deletes the subject's `outbox`
+  rows and their `outbox_consumers` offsets inside the erase transaction, so the
+  `erased` payload gains an `outbox` count — additive, no key is renamed.
+  Matching is structural (`user_id`, the subject's conversation ids, message
+  ids); another user's event is kept even when its free text mentions the
+  subject. `schema_version()` remains 7: the outbox tables arrive through
+  idempotent DDL at connect time, not a versioned migration (#105 tracks that
+  gap and there is no downgrade path).
 - **Model observability**: `lares_model_failures_total`,
   `lares_model_retries_total`, `lares_model_fallback_total`,
   `lares_stream_ttft_seconds`, and `lares_stream_errors_total`.

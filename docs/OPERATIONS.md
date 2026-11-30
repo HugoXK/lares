@@ -244,6 +244,50 @@ sqlite3 lares.db ".backup 'lares-backup.db'"
 
 For Postgres, use your managed backup/PITR. Test restore regularly.
 
+## Data subject requests (DSAR)
+
+`GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase` are
+owner/admin-gated. Erase is a hard delete inside a single transaction; the
+`dsar.erased` marker (subject id plus counts) is the only record the erase itself
+writes. Operator-only `auth.session.issued` rows also survive erasure — they
+carry `subject_user_id`, which the structural matcher deliberately does not
+treat as `user_id` — and neither record carries message text.
+
+Export returns memories, conversations with their messages, relationships,
+transactions, and moderation logs, while erase also clears embeddings, events,
+proactive records, blocks, subscriptions, idempotency keys, and outbox rows;
+#120 (slice G4) converges export and erase onto one inventory.
+
+On Postgres (#118) the `erased` payload has an `outbox` key (an
+integer) alongside the keys it already returned. Erase deletes the subject's
+`outbox` rows and the matching `outbox_consumers` offsets in the same
+transaction. Matching is structural: a `user_id` equal to the subject, or an
+`id` / `*_id` / `ids` / `*_ids` value equal to one of the subject's conversation
+or message ids — those keys are compared to the conversation and message ids,
+never to the user id, which is why an event carrying only `subject_user_id`
+survives. An event that belongs to another user is kept even when its free
+text mentions the subject — a row like `{"user_id":"u2","note":"u1 said hello"}`
+survives, and `tests/test_postgres.py` asserts exactly that. SQLite and
+in-memory erase already behaved this way (#97).
+
+`outbox` / `outbox_consumers` come from idempotent `CREATE TABLE IF NOT EXISTS`
+DDL replayed on connect, so an existing Postgres database gains them without a
+migration step. `schema_version()` stays 7 on both adapters: this is not a
+versioned migration and there is no downgrade path (#105 tracks closing that
+gap).
+
+The outbox is an API surface in this release: nothing in the running service
+appends events to it yet, and webhook delivery moves onto it in P01b-2b, which
+is not released. Rows appear only from code that calls `append_outbox_event`.
+If you do produce events, a `Dispatcher` with registered handlers must be
+running to deliver them — nothing consumes the table otherwise, so undelivered
+rows accumulate (and DSAR erase still removes the subject's rows and offsets).
+`lares events list|dlq|replay` inspect and requeue. Do **not** use `lares events
+dispatch` to drain a real queue: it registers no handlers today, so every
+claimed event is failed rather than delivered and is dead-lettered after five
+attempts. It is a smoke test only (#133 tracks making the empty handler set an
+error and letting the CLI take the real handler map).
+
 ## Runbook
 
 | Symptom | Check | Action |
