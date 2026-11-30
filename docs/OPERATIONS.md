@@ -60,7 +60,10 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
 
 When neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is set, authentication is
-disabled. Do not expose that mode to the public internet.
+disabled. `lares serve` then refuses to bind any non-loopback host: the DSAR
+endpoints (`/v1/dsar/{user_id}/export|erase`) accept an arbitrary `user_id` with
+no credentials, so a wildcard bind would be an unauthenticated export and erase
+of every user's data over the network. See [Binding](#binding).
 
 ## Local run
 
@@ -116,6 +119,27 @@ docker compose --profile postgres up
 Set `LARES_DATABASE_URL=postgresql://lares:lares@postgres:5432/lares` on the
 Lares service when using the compose network. The repository contract tests run
 in CI against `postgres:16`.
+
+## Binding
+
+The bind host is decided on the **resolved** addresses, never on the string.
+Loopback requires every address to be inside `127.0.0.0/8` or to be `::1`
+(`::ffff:127.0.0.1` is normalised first; `localhost` is judged by its resolved
+set). `0.0.0.0`, `::`, and any name that resolves off-box are not loopback, and
+a resolution failure fails closed. `""` and `None` are refused **before**
+resolution: they reach `bind()` as the wildcard, and `getaddrinfo("")` fails on
+its own. `--host ""` alone never gets there (`host or config.host` keeps the
+loopback default); the wildcard paths are `LaresServer(host="")` and
+`LARES_HOST=""` with `--host ""`.
+
+Loopback without auth starts silently. A non-loopback host with no
+authentication exits nonzero with the exposure on stderr (`--token`,
+`LARES_TOKEN` or `LARES_AUTH_SECRET` configure auth);
+`--allow-unauthenticated-public` opts in and prints one warning line naming the
+flag, the host and the open endpoints. The guard runs where the bind is decided,
+so library callers and the CLI hit the same check. IPv6 binds are out of scope:
+`address_family` stays `AF_INET`, so `::1` is loopback by the test but an IPv6
+bind fails before it becomes a listener.
 
 ## Authentication
 
