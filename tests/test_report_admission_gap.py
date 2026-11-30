@@ -100,14 +100,45 @@ class CliAdmissionTests(unittest.TestCase):
         self.assertIn("results", out + err)
         self.assertNotIn("Traceback", out + err)
 
+    def test_results_values_must_be_objects(self):
+        for name, value in (
+            ("adversarial", 4),
+            ("adversarial", None),
+            ("adversarial", "yes"),
+            ("adversarial", []),
+            ("multilingual", None),
+        ):
+            report = build_report({name: value})
+            errors = verify_report(report)
+            self.assertTrue(
+                any(
+                    "results.%s" % name in error and "must be an object" in error
+                    for error in errors
+                ),
+                "results.%s=%r must be refused by name, got %r" % (name, value, errors),
+            )
+            path = _write(report)
+            try:
+                code, out, err = _run(["bench", "verify", path])
+            finally:
+                os.unlink(path)
+            self.assertEqual(code, 1, "results.%s=%r must not verify" % (name, value))
+            self.assertNotIn("report ok", out + err)
+
+    def test_languages_entry_that_is_not_an_object_scores_zero(self):
+        report = build_report(
+            {"multilingual": {"passed": True, "languages": {"en": 4}}})
+        self.assertEqual(category_scores(report).get("multilingual"), 0.0)
+
     def test_gate_between_two_measurement_free_entries_is_not_green(self):
-        path = _write(build_report({}))
-        try:
-            code, out, _ = _run(["bench", "gate", "--baseline", path, "--current", path])
-        finally:
-            os.unlink(path)
-        self.assertNotEqual(code, 0, out)
-        self.assertNotIn("regression: none", out)
+        for report in (build_report({}), build_report({"adversarial": 4})):
+            path = _write(report)
+            try:
+                code, out, _ = _run(["bench", "gate", "--baseline", path, "--current", path])
+            finally:
+                os.unlink(path)
+            self.assertNotEqual(code, 0, out)
+            self.assertNotIn("regression: none", out)
 
 
 if __name__ == "__main__":

@@ -84,11 +84,14 @@ def validate_report(report: Any) -> List[str]:
                 errors.append("field 'cost.usd' must be finite")
     present, results = _get(report, ("results",))
     if present and isinstance(results, dict):
+        for name, value in results.items():
+            # Existence is not evidence: a category that is not an object
+            # measured nothing and cannot verify as one (#155).
+            if not isinstance(value, dict):
+                errors.append("field 'results.%s' must be an object" % name)
         multilingual = results.get("multilingual")
-        if multilingual is not None:
-            languages = (
-                multilingual.get("languages") if isinstance(multilingual, dict) else None
-            )
+        if isinstance(multilingual, dict):
+            languages = multilingual.get("languages")
             if not isinstance(languages, dict):
                 errors.append("field 'results.multilingual.languages' must be an object")
     return errors

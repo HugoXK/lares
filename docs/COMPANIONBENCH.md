@@ -200,6 +200,12 @@ mismatch`, `report contains a non-finite number`, and â€” since P64f admission â
 `field 'cost.usd' must be a number` and `field 'cost.usd' must be finite`. JSON
 integers are unbounded, so `10**400` is a legal finite cost.
 
+`results` must map every category to an object, and
+`results.multilingual.languages` must itself be an object; the failures
+`field 'results.adversarial' must be an object` and
+`field 'results.multilingual.languages' must be an object` name the
+offending entry, so a junk value cannot verify as a measured category.
+
 Admission is stricter than "has every field": the required strings (`schema`,
 `model.id`, `prompt.version`) must be non-empty, `seed` must be an integer (a
 `bool` is not a seed), and `cost.usd` must be finite. A leaderboard file may hold
