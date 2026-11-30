@@ -216,6 +216,29 @@ never truncated, and the exit code stays `1`. A missing path is a usage error
 leaderboard (`empty leaderboard accepted (no entries)`) because admission judges
 each entry and there is none to reject.
 
+## Leaderboard read side (#187)
+
+`bench leaderboard <report.json>` ranks an array `bench verify` already admits
+(same single object or array) and never re-scores it: `overall` is the mean of
+`lares.report.category_scores(entry)`, so a ratio suite keeps its items.
+
+```bash
+python3 -m lares bench leaderboard tests/fixtures/leaderboard_entries.json
+# CompanionBench leaderboard: 3 entries
+# 1. reference-deterministic  overall=1.000  worst=1.000  ...
+```
+
+`--json` adds `rank`, `model`, `overall`, `worst`, `categories`, `content_hash`,
+`cost_usd`, `latency_ms`. Order is total: `overall` descending, then the higher
+**worst category** (union across entries, a missing one counting `0.0`, never
+entering `overall`), then `model.id` ascending, then `content_hash` ascending;
+two runs on one file are byte-identical. Identity is `content_hash`: a repeated
+run exits `1` with `error: duplicate report content_hash <16 hex>` on stderr.
+Admission runs first and prints the `bench verify` `index: reason` line, exit
+`1`. A missing path is a usage error (`2`); an empty array prints
+`CompanionBench leaderboard: 0 entries` and exits `0`. Nothing leaves the
+machine.
+
 ## Release regression gate (P64e)
 
 `bench gate --baseline <report.json>` compares the current run against a pinned,
