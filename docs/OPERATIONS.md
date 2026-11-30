@@ -248,7 +248,10 @@ For Postgres, use your managed backup/PITR. Test restore regularly.
 
 `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase` are
 owner/admin-gated. Erase is a hard delete inside a single transaction; the
-`dsar.erased` audit event is the only record kept.
+`dsar.erased` marker (subject id plus counts) is the only record the erase itself
+writes. Operator-only `auth.session.issued` rows also survive erasure — they
+carry `subject_user_id`, which the structural matcher deliberately does not
+treat as `user_id` — and neither record carries message text.
 
 On Postgres (#118, `ae12f62e`) the `erased` payload has an `outbox` key (an
 integer) alongside the keys it already returned. Erase deletes the subject's
