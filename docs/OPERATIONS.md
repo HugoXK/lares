@@ -253,12 +253,19 @@ writes. Operator-only `auth.session.issued` rows also survive erasure — they
 carry `subject_user_id`, which the structural matcher deliberately does not
 treat as `user_id` — and neither record carries message text.
 
-On Postgres (#118, `ae12f62e`) the `erased` payload has an `outbox` key (an
+Export returns memories, conversations with their messages, relationships,
+transactions, and moderation logs, while erase also clears embeddings, events,
+proactive records, blocks, subscriptions, idempotency keys, and outbox rows;
+#120 (slice G4) converges export and erase onto one inventory.
+
+On Postgres (#118) the `erased` payload has an `outbox` key (an
 integer) alongside the keys it already returned. Erase deletes the subject's
 `outbox` rows and the matching `outbox_consumers` offsets in the same
 transaction. Matching is structural: a `user_id` equal to the subject, or an
 `id` / `*_id` / `ids` / `*_ids` value equal to one of the subject's conversation
-or message ids. An event that belongs to another user is kept even when its free
+or message ids — those keys are compared to the conversation and message ids,
+never to the user id, which is why an event carrying only `subject_user_id`
+survives. An event that belongs to another user is kept even when its free
 text mentions the subject — a row like `{"user_id":"u2","note":"u1 said hello"}`
 survives, and `tests/test_postgres.py` asserts exactly that. SQLite and
 in-memory erase already behaved this way (#97).
