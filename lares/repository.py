@@ -934,7 +934,8 @@ class InMemoryRepository:
         value.setdefault("locked_at", None)
         value.setdefault("error", None)
         value["updated_at"] = now
-        self.jobs[value["id"]] = value
+        with self._list_lock:
+            self.jobs[value["id"]] = value
         return copy.deepcopy(value)
 
     def claim_job(
@@ -943,7 +944,7 @@ class InMemoryRepository:
         candidates = sorted(
             (
                 job
-                for job in self.jobs.values()
+                for job in list(self.jobs.values())
                 if job["status"] == "pending" and float(job["available_at"]) <= now
             ),
             key=lambda job: (float(job["available_at"]), float(job["created_at"])),
@@ -981,7 +982,7 @@ class InMemoryRepository:
     def recover_stale_jobs(self, now: float, lease: float = 300) -> int:
         cutoff = now - lease
         recovered = 0
-        for job in self.jobs.values():
+        for job in list(self.jobs.values()):
             if job["status"] != "running":
                 continue
             locked_at = job.get("locked_at")
@@ -994,7 +995,7 @@ class InMemoryRepository:
 
     def job_stats(self) -> Dict[str, int]:
         stats: Dict[str, int] = {}
-        for job in self.jobs.values():
+        for job in list(self.jobs.values()):
             status = str(job["status"])
             stats[status] = stats.get(status, 0) + 1
         return stats
@@ -1006,7 +1007,7 @@ class InMemoryRepository:
             return []
         values = [
             job
-            for job in self.jobs.values()
+            for job in list(self.jobs.values())
             if status is None or job["status"] == status
         ]
         values.sort(key=lambda job: float(job["created_at"]), reverse=True)
@@ -1155,18 +1156,19 @@ class InMemoryRepository:
         ]
         erased["usage"] = before_usage - len(self.usage_records)
 
-        job_ids = [
-            job_id
-            for job_id, job in self.jobs.copy().items()
-            if _json_references_user(
-                job.get("payload"),
-                user_id,
-                conversation_ids + message_ids,
-            )
-        ]
-        for job_id in job_ids:
-            del self.jobs[job_id]
-        erased["jobs"] = len(job_ids)
+        with self._list_lock:
+            job_ids = [
+                job_id
+                for job_id, job in self.jobs.copy().items()
+                if _json_references_user(
+                    job.get("payload"),
+                    user_id,
+                    conversation_ids + message_ids,
+                )
+            ]
+            for job_id in job_ids:
+                del self.jobs[job_id]
+            erased["jobs"] = len(job_ids)
 
         relationship_keys = [
             key for key in list(self.relationships) if key[1] == user_id
@@ -1295,14 +1297,18 @@ class InMemoryRepository:
         wanted = set(statuses) or {"done", "failed"}
         kept: Dict[str, Dict[str, Any]] = {}
         removed = 0
-        for job_id, job in self.jobs.items():
-            if float(job.get("updated_at") or 0.0) < before and job.get(
-                "status"
-            ) in wanted:
-                removed += 1
-                continue
-            kept[job_id] = job
-        self.jobs = kept
+        # scan and rebind under the same lock ``enqueue_job`` inserts under
+        # (#173): otherwise an insert inside the scan raises and an insert
+        # between the scan and the rebind is discarded by ``self.jobs = kept``.
+        with self._list_lock:
+            for job_id, job in self.jobs.items():
+                if float(job.get("updated_at") or 0.0) < before and job.get(
+                    "status"
+                ) in wanted:
+                    removed += 1
+                    continue
+                kept[job_id] = job
+            self.jobs = kept
         return removed
 
     def close(self) -> None:

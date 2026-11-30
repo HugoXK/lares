@@ -1047,3 +1047,126 @@ class InMemoryReaderConcurrencyTests(unittest.TestCase):
         self._race(write, lambda: repo.get_subscription("nobody"))
 
         self.assertEqual(repo.get_subscription("u-1")["user_id"], "u-1")
+
+
+class _EnqueueBeforeRebindRepository(InMemoryRepository):
+    """Fires ``enqueue`` once, between prune's scan and its rebind (#173)."""
+
+    def __init__(self, enqueue):
+        super().__init__()
+        self._hook, self._rebinds = enqueue, 0
+
+    def __setattr__(self, name, value):
+        if name == "jobs" and "jobs" in self.__dict__:
+            self._rebinds += 1
+            if self._rebinds == 1:
+                self._hook()
+        object.__setattr__(self, name, value)
+
+
+class InMemoryPruneJobsInterleavingTests(unittest.TestCase):
+    """#173: no **unlocked** iteration of the live ``jobs`` dict."""
+
+    def setUp(self):
+        self._switch_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        self.addCleanup(sys.setswitchinterval, self._switch_interval)
+
+    def test_a_job_enqueued_between_the_scan_and_the_rebind_survives(self):
+        enqueued, landed = {}, threading.Event()
+
+        def enqueue_once():
+            enqueued["job"] = repo.enqueue_job({"status": "pending"})
+            landed.set()
+
+        def fire():
+            thread = threading.Thread(target=enqueue_once, daemon=True)
+            thread.start()
+            # Unlocked: returns at once, rebind drops the insert. Locked: waits.
+            landed.wait(timeout=0.5)
+            enqueued["thread"] = thread
+
+        repo = _EnqueueBeforeRebindRepository(fire)
+        seeded = repo.enqueue_job({"status": "done"})
+        repo.jobs[seeded["id"]]["updated_at"] = 10.0
+
+        self.assertEqual(repo.prune_jobs(100.0), 1)
+        enqueued["thread"].join(timeout=10.0)
+        self.assertFalse(enqueued["thread"].is_alive(), "the enqueue never returned")
+        job = repo.jobs.get(enqueued["job"]["id"])
+        self.assertIsNotNone(
+            job,
+            "a job enqueued between prune_jobs' scan and its rebind was silently"
+            " dropped",
+        )
+        self.assertEqual(job["status"], "pending", "the surviving job lost its status")
+
+    def test_jobs_operations_racing_an_enqueue_are_neither_fatal_nor_lossy(self):
+        repo = InMemoryRepository()
+        seeded = repo.enqueue_job({"status": "done"})
+        repo.jobs[seeded["id"]]["updated_at"] = 10.0
+        stop, ids = threading.Event(), []
+
+        def writer():
+            try:
+                while len(ids) < 3000:
+                    ids.append(repo.enqueue_job({"status": "pending"})["id"])
+            finally:
+                stop.set()
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        try:
+            while not stop.wait(0.001):
+                try:
+                    repo.prune_jobs(100.0)
+                    repo.claim_job(0.0)
+                    repo.job_stats()
+                    repo.list_jobs(limit=3)
+                    repo.recover_stale_jobs(0.0, lease=0.0)
+                except RuntimeError as exc:
+                    self.fail("a jobs operation iterated the live dict: %r" % (exc,))
+        finally:
+            thread.join(timeout=10.0)
+        self.assertFalse(thread.is_alive(), "the enqueue writer never stopped")
+        self.assertGreaterEqual(len(ids), 3000, "the writer never enqueued its target")
+        missing = [job_id for job_id in ids if job_id not in repo.jobs]
+        self.assertEqual(
+            missing,
+            [],
+            "jobs enqueued during a prune were silently dropped: %d" % len(missing),
+        )
+
+    def test_a_hard_delete_in_the_scan_rebind_seam_is_not_undone(self):
+        landed, box, fatal = threading.Event(), {}, []
+
+        def erase():
+            try:
+                box["erased"] = repo.hard_delete_user_data("victim")
+            except Exception as exc:  # noqa: BLE001 - asserted, not swallowed
+                fatal.append(exc)
+            finally:
+                landed.set()
+
+        def fire():
+            box["thread"] = threading.Thread(target=erase, daemon=True)
+            box["thread"].start()
+            # Locked erase waits for the rebind and deletes the live dict after
+            # it; an unlocked erase runs in the seam and the rebind undoes it.
+            landed.wait(timeout=0.5)
+
+        repo = _EnqueueBeforeRebindRepository(fire)
+        victim = repo.enqueue_job({"status": "pending", "payload": {"user_id": "victim"}})
+        stale = repo.enqueue_job({"status": "done"})
+        repo.jobs[stale["id"]]["updated_at"] = 10.0
+
+        self.assertEqual(repo.prune_jobs(100.0), 1)
+        box["thread"].join(timeout=10.0)
+        self.assertFalse(box["thread"].is_alive(), "the erase never returned")
+        self.assertEqual(fatal, [], "the erase raised during a prune: %r" % (fatal,))
+        self.assertEqual(box["erased"]["jobs"], 1)
+        self.assertNotIn(
+            victim["id"],
+            repo.jobs,
+            "prune_jobs' rebind resurrected a job hard_delete_user_data erased",
+        )
