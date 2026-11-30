@@ -51,6 +51,9 @@ def _explode():
     raise RuntimeError("factory exploded")
 
 
+_not_a_mapping = 5
+
+
 class OutboxDispatchCliTests(unittest.TestCase):
     """``lares events dispatch`` must never burn the outbox to find handlers."""
 
@@ -120,6 +123,17 @@ class OutboxDispatchCliTests(unittest.TestCase):
 
         self.assertEqual(code, 2, out + err)
         self.assertIn("--handlers", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self._rows()[0]["attempts"], 0)
+
+    def test_handlers_target_that_is_not_a_mapping_exits_2(self):
+        self._seed()
+
+        code, out, err = self._dispatch("--handlers", __name__ + ":_not_a_mapping")
+
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("invalid --handlers target", err)
+        self.assertIn("expected a dict of handlers", err)
         self.assertNotIn("Traceback", err)
         self.assertEqual(self._rows()[0]["attempts"], 0)
 
