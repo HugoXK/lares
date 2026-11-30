@@ -100,6 +100,69 @@ EMBEDDING_COOLDOWN = 60.0
 
 PLANS: Dict[str, float] = {"free": 0.0, "plus": 9.99, "pro": 19.99}
 
+# Prometheus label values must not carry user or tenant ids: the raw request
+# path yields one series per id (unbounded cardinality) and hands the id to any
+# scraper. This table mirrors the routes `App.dispatch` matches on path parts;
+# keep the two lists in sync. A braced segment is a parameter, everything else
+# is literal. Unknown paths collapse to a single bounded ``unmatched`` value.
+ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
+    ("health",),
+    ("ready",),
+    ("metrics",),
+    ("openapi.json",),
+    ("v1", "auth", "session"),
+    ("v1", "auth", "me"),
+    ("v1", "admin", "stats"),
+    ("v1", "characters"),
+    ("v1", "characters", "{character_id}"),
+    ("v1", "characters", "{character_id}", "memories"),
+    ("v1", "conversations"),
+    ("v1", "conversations", "{conversation_id}"),
+    ("v1", "conversations", "{conversation_id}", "messages"),
+    ("v1", "conversations", "{conversation_id}", "regenerate"),
+    ("v1", "conversations", "{conversation_id}", "branch"),
+    ("v1", "conversations", "{conversation_id}", "rollback"),
+    ("v1", "memories", "{memory_id}"),
+    ("v1", "memories", "{memory_id}", "pin"),
+    ("v1", "memories", "{memory_id}", "unpin"),
+    ("v1", "dsar", "{user_id}", "export"),
+    ("v1", "dsar", "{user_id}", "erase"),
+    ("v1", "maintenance", "run"),
+    ("v1", "maintenance", "schedule"),
+    ("v1", "relationships", "{user_id}"),
+    ("v1", "proactive"),
+    ("v1", "proactive", "decide"),
+    ("v1", "events"),
+    ("v1", "billing", "subscribe"),
+    ("v1", "billing", "coins"),
+    ("v1", "billing", "subscription", "{user_id}"),
+    ("v1", "moderation", "report"),
+    ("v1", "moderation", "block"),
+    ("v1", "moderation", "logs"),
+    ("v1", "webhooks", "{provider}"),
+)
+
+
+def route_template(path: str) -> str:
+    """Return the bounded metrics label for ``path``.
+
+    The result is the matching route template (``/v1/dsar/{user_id}/export``)
+    or the fixed ``unmatched`` when no route takes that shape. Empty segments
+    are dropped, matching how ``App.dispatch`` splits a path.
+    """
+    parts = tuple(part for part in urlparse(path).path.split("/") if part)
+    for template in ROUTE_TEMPLATES:
+        if len(parts) != len(template):
+            continue
+        if all(
+            (expected.startswith("{") and expected.endswith("}"))
+            or expected == actual
+            for expected, actual in zip(template, parts)
+        ):
+            return "/" + "/".join(template)
+    return "unmatched"
+
+
 
 @dataclass
 class ExtractionRecord:

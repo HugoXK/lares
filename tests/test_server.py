@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import re
 import threading
 import time
 import unittest
@@ -339,6 +340,135 @@ class HardenedServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 204)
         self.assertEqual(headers.get("Access-Control-Allow-Origin"), "*")
+
+
+class MetricsLabelTests(unittest.TestCase):
+    """`/metrics` labels are route templates, never raw ids (#152)."""
+
+    def setUp(self):
+        self.server = LaresServer(App(), port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request(self, method, path, body=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps(body)
+        else:
+            payload = None
+        connection.request(method, path, body=payload, headers=headers)
+        response = connection.getresponse()
+        raw = response.read()
+        status = response.status
+        connection.close()
+        try:
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+        except json.JSONDecodeError:
+            parsed = raw.decode("utf-8")
+        return status, parsed
+
+    def _metrics(self):
+        status, body = self._request("GET", "/metrics")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body, str)
+        return body
+
+    def _duration_path_labels(self, body):
+        values = []
+        for line in body.splitlines():
+            if not line.startswith("lares_request_duration_seconds{"):
+                continue
+            match = re.search(r'path="([^"]*)"', line)
+            self.assertIsNotNone(match, line)
+            values.append(match.group(1))
+        return values
+
+    def test_route_series_uses_template_and_body_has_no_ids(self):
+        character = self._request(
+            "POST",
+            "/v1/characters",
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "personality": "Warm.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+            },
+        )[1]
+        status, _ = self._request("GET", "/v1/dsar/u1/export")
+        self.assertEqual(status, 200)
+        # 404 is fine: the timer still records the attempted route.
+        self._request("GET", "/v1/relationships/t1")
+        status, _ = self._request("GET", f"/v1/characters/{character['id']}")
+        self.assertEqual(status, 200)
+        conversation = self._request(
+            "POST", "/v1/conversations", {"character_id": character["id"]}
+        )[1]
+        status, _ = self._request(
+            "GET", f"/v1/conversations/{conversation['id']}"
+        )
+        self.assertEqual(status, 200)
+
+        body = self._metrics()
+        labels = self._duration_path_labels(body)
+        # Positive control: the series must still exist, under a template label.
+        self.assertIn("/v1/dsar/{user_id}/export", labels)
+        self.assertRegex(
+            body,
+            r'lares_request_duration_seconds\{[^}]*'
+            r'path="/v1/dsar/\{user_id\}/export"[^}]*\}_count 1\b',
+        )
+        self.assertIn("/v1/relationships/{user_id}", labels)
+        self.assertIn("/v1/characters/{character_id}", labels)
+        self.assertIn("/v1/conversations/{conversation_id}", labels)
+        # ...and no seeded identifier may appear anywhere in the exposition.
+        self.assertNotIn("u1", body)
+        self.assertNotIn("t1", body)
+        self.assertNotIn(character["id"], body)
+        self.assertNotIn(conversation["id"], body)
+
+    def test_path_label_cardinality_does_not_grow_with_ids(self):
+        for user_id in ("u1", "u2", "u3"):
+            status, _ = self._request("GET", f"/v1/dsar/{user_id}/export")
+            self.assertEqual(status, 200)
+
+        body = self._metrics()
+        labels = self._duration_path_labels(body)
+        dsar = {label for label in labels if label.startswith("/v1/dsar/")}
+        self.assertEqual({"/v1/dsar/{user_id}/export"}, dsar)
+        for user_id in ("u1", "u2", "u3"):
+            self.assertNotIn(user_id, body)
+
+    def test_unknown_path_renders_as_bounded_unmatched(self):
+        self.assertEqual(self._request("GET", "/nope/u9")[0], 404)
+        self.assertEqual(self._request("GET", "/v1/dsar/u9/export/extra")[0], 404)
+
+        body = self._metrics()
+        labels = self._duration_path_labels(body)
+        # Two structurally different unknown paths collapse to one label value.
+        self.assertEqual({"unmatched"}, set(labels))
+        self.assertNotIn("/nope/u9", body)
+        self.assertNotIn("u9", body)
+
+    def test_anonymous_probes_and_metrics_stay_available(self):
+        for path in ("/health", "/ready"):
+            self.assertEqual(self._request("GET", path)[0], 200, path)
+        # There is no /healthz; it must not become a probe by accident.
+        self.assertEqual(self._request("GET", "/healthz")[0], 404)
+
+        body = self._metrics()
+        labels = self._duration_path_labels(body)
+        self.assertIn("/health", labels)
+        self.assertIn("/ready", labels)
+        self.assertIn("unmatched", labels)
 
 
 if __name__ == "__main__":
