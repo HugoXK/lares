@@ -2,6 +2,8 @@
 
 Fixtures are JSONL, one judged case per line; a missing/``null``/``"abstain"``
 judge output or confidence below the threshold is an abstention, excluded from kappa.
+Each case also carries a ``language`` (default ``"en"``), so a pooled kappa that
+hides a weak language is visible in the per-dimension ``languages`` block.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ class Case:
     human_label: str
     judge_label: Optional[str]
     confidence: float
+    language: str = "en"
 
 
 def parse_case(raw: Any, *, line_no: int = 0) -> Case:
@@ -54,7 +57,11 @@ def parse_case(raw: Any, *, line_no: int = 0) -> Case:
         raise CalibrationError("line %d: confidence must be a number" % line_no)
     if not 0.0 <= float(confidence) <= 1.0:
         raise CalibrationError("line %d: confidence must be within [0, 1]" % line_no)
-    return Case(text("id"), text("dimension"), text("human_label"), judge_label, float(confidence))
+    language = text("language") if "language" in raw else "en"
+    return Case(
+        text("id"), text("dimension"), text("human_label"), judge_label, float(confidence),
+        language,
+    )
 
 
 def load_cases(path: str) -> List[Case]:
@@ -140,12 +147,9 @@ def _kappa_floor(min_kappa: Optional[float]) -> Optional[float]:
     return value
 
 
-def _dimension_report(
-    dimension: str,
-    cases: Sequence[Case],
-    threshold: float,
-    min_kappa: Optional[float] = None,
-) -> Dict[str, Any]:
+def _score(cases: Sequence[Case], threshold: float) -> Dict[str, Any]:
+    """Kappa/CI/counts for one bucket, plus the label lists the row keeps."""
+
     answered = [c for c in cases if c.judge_label is not None and c.confidence >= threshold]
     human = [c.human_label for c in answered]
     judge = [c.judge_label or ABSTAIN for c in answered]
@@ -156,13 +160,67 @@ def _dimension_report(
         kappa = low = high = 0.0
         agreement = 0
     return {
-        "dimension": dimension, "kappa": kappa, "ci_low": low, "ci_high": high,
-        "passed": min_kappa is None or kappa >= min_kappa,
-        "total": len(cases), "answered": len(answered),
-        "abstained": len(cases) - len(answered), "agreement": int(agreement),
-        "human_counts": dict(sorted(Counter(human).items())),
-        "judge_counts": dict(sorted(Counter(judge).items())),
+        "kappa": kappa, "ci_low": low, "ci_high": high, "total": len(cases),
+        "answered": len(answered), "abstained": len(cases) - len(answered),
+        "agreement": int(agreement), "human": human, "judge": judge,
     }
+
+
+LANGUAGE_FIELDS = ("kappa", "ci_low", "ci_high", "total", "answered", "abstained", "agreement")
+
+
+def _dimension_report(
+    dimension: str,
+    cases: Sequence[Case],
+    threshold: float,
+    min_kappa: Optional[float] = None,
+) -> Dict[str, Any]:
+    scored = _score(cases, threshold)
+    by_language: Dict[str, List[Case]] = {}
+    for case in cases:
+        by_language.setdefault(case.language, []).append(case)
+    languages: Dict[str, Dict[str, Any]] = {}
+    if len(by_language) > 1:
+        # Single-language dimensions have nothing to disambiguate, so the key is
+        # omitted and their JSON stays byte-identical to the pre-language shape.
+        for language in sorted(by_language):
+            block = _score(by_language[language], threshold)
+            # A language with no answered case reports kappa 0.0 and never
+            # borrows the pooled value (see docs/COMPANIONBENCH.md).
+            languages[language] = {key: block[key] for key in LANGUAGE_FIELDS}
+    # The dimension verdict is the conjunction: a pooled kappa above the floor
+    # does not excuse a language below it.
+    passed = min_kappa is None or (
+        scored["kappa"] >= min_kappa
+        and all(block["kappa"] >= min_kappa for block in languages.values())
+    )
+    row = {
+        "dimension": dimension, "kappa": scored["kappa"], "ci_low": scored["ci_low"],
+        "ci_high": scored["ci_high"], "passed": passed,
+        "total": scored["total"], "answered": scored["answered"],
+        "abstained": scored["abstained"], "agreement": scored["agreement"],
+        "human_counts": dict(sorted(Counter(scored["human"]).items())),
+        "judge_counts": dict(sorted(Counter(scored["judge"]).items())),
+    }
+    if languages:
+        row["languages"] = languages
+    return row
+
+
+def failing_rows(report: Dict[str, Any]) -> List[Tuple[str, float]]:
+    """Rows below the opt-in floor, named ``dimension`` or ``dimension/language``."""
+
+    floor = report.get("min_kappa")
+    if floor is None:
+        return []
+    failures: List[Tuple[str, float]] = []
+    for row in report["dimensions"]:
+        if row["kappa"] < floor:
+            failures.append((row["dimension"], row["kappa"]))
+        for language, block in row.get("languages", {}).items():
+            if block["kappa"] < floor:
+                failures.append(("%s/%s" % (row["dimension"], language), block["kappa"]))
+    return failures
 
 
 def calibrate(
@@ -173,9 +231,14 @@ def calibrate(
 ) -> Dict[str, Any]:
     """Per-dimension kappa/CI/counts plus a totals block.
 
+    Every dimension row also carries ``languages``: the same fields, recomputed
+    inside each language, so a pooled number cannot hide a weak language.
+
     ``min_kappa`` is opt-in: when given, each row carries ``passed`` against
-    that floor. Without it no floor exists, so every row is vacuously ``passed``
-    and the caller's exit code stays 0 (the default behaviour).
+    that floor (pooled **and** every language), and :func:`failing_rows` names
+    every dimension/language below it.
+    Without it no floor exists, so every row is vacuously ``passed`` and the
+    caller's exit code stays 0 (the default behaviour).
     """
 
     limit = DEFAULT_ABSTAIN_THRESHOLD if threshold is None else threshold
@@ -217,7 +280,6 @@ def format_calibration(report: Dict[str, Any]) -> str:
         totals["total"], totals["answered"], totals["abstained"], totals["agreement"]))
     floor = report.get("min_kappa")
     if floor is not None:
-        for row in report["dimensions"]:
-            if not row["passed"]:
-                lines.append("%s kappa %+.3f < %.3f" % (row["dimension"], row["kappa"], floor))
+        for name, kappa in failing_rows(report):
+            lines.append("%s kappa %+.3f < %.3f" % (name, kappa, floor))
     return "\n".join(lines)

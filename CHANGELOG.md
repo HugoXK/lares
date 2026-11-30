@@ -146,6 +146,11 @@ record.
   (and `make bench-longhorizon`, inside `make ci`) runs the 200-turn arc on its
   own with `0/1/2` exit codes, so a red checkpoint is visible without
   `bench all`.
+- **Judge calibration per language (#179)**: calibration cases carry a
+  `language` (default `en`), and every multi-language dimension row reports a
+  nested `languages` block with its own kappa/CI/counts, so a pooled number
+  cannot hide a weak language; `--min-kappa` failures name
+  `dimension/language`. Single-language output is unchanged.
 - **Scheduler**: reference proactive scheduler with idle detection.
 - **Packaging**: Dockerfile, docker-compose, non-root image, healthcheck,
   graceful SIGTERM shutdown, dependency-free load smoke, coverage gate, CI smoke

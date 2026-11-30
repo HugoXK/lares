@@ -91,7 +91,7 @@ report = run_companion_bench(judge=judge)
 
 ```json
 {"id": "warmth-1", "dimension": "warmth", "human_label": "warm",
- "judge_label": "warm", "confidence": 0.9}
+ "judge_label": "warm", "confidence": 0.9, "language": "en"}
 ```
 
 | field | required | meaning |
@@ -101,6 +101,7 @@ report = run_companion_bench(judge=judge)
 | `human_label` | yes | the human judgement |
 | `judge_label` | no | judge answer; omitted/`null`/`"abstain"` counts as an abstention |
 | `confidence` | no | judge confidence in `[0, 1]`, default `1.0` |
+| `language` | no | language tag of the case (`en`, `zh`, `ja`, `ko`, ...), default `en` |
 
 **Abstain rule.** A case is abstained when `judge_label` is missing/`null`/
 `"abstain"`, or when `confidence` is below the threshold (default **0.5**,
@@ -117,7 +118,29 @@ python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels.jsonl --
 
 `--json` prints `{"threshold", "dimensions": [{"dimension", "kappa", "ci_low",
 "ci_high", "total", "answered", "abstained", "agreement", "human_counts",
-"judge_counts"}], "totals"}`. Malformed fixtures (bad JSON, missing/empty `id`/`dimension`/`human_label`, non-string `judge_label`, `confidence` outside `[0, 1]`, empty file) exit `2` with a stderr message.
+"judge_counts", "languages"?}], "totals"}`. Malformed fixtures (bad JSON,
+missing/empty `id`/`dimension`/`human_label`, non-string `judge_label`,
+`confidence` outside `[0, 1]`, non-string/empty `language`, empty file) exit `2`
+with a stderr message.
+
+**Per language (P64h).** When one dimension carries cases in more than one
+language, its row also carries `languages: {"<lang>": {"kappa", "ci_low",
+"ci_high", "total", "answered", "abstained", "agreement"}}`, computed inside
+that language with the same abstain threshold. A pooled `memory_recall` kappa of
+`0.71` over EN+JA says nothing about the `0.0` in JA, so read the language rows
+before trusting the pooled number. A language with `answered == 0` reports
+`kappa = 0.0, answered = 0` and never borrows the pooled value. Dimensions with
+a single language omit the key, so a fixture that predates the field renders
+byte-identically. `--min-kappa` failure lines name `dimension/language`, e.g.
+`memory_recall/ja kappa +0.000 < 0.600`, and the dimension row's `passed` is
+the conjunction of the pooled kappa and every language row — a pooled pass does
+not excuse a language below the floor. Four to ten answered cases per
+language is enough to surface a bias, not enough for a tight interval: the
+bootstrap CI stays wide at that size, and that width is the honest reading.
+
+```sh
+python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels_lang.jsonl --json
+```
 
 ## Adversarial suite (P64b)
 
