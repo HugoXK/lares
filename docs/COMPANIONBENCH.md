@@ -259,6 +259,31 @@ never truncated, and the exit code stays `1`. A missing path is a usage error
 leaderboard (`empty leaderboard accepted (no entries)`) because admission judges
 each entry and there is none to reject.
 
+## Holdout partition (P64l)
+
+`bench all --holdout <fraction> --seed <int>` withholds a reproducible slice of
+the id-bearing suites (`adversarial`, `multilingual`) before they run, so a case
+you tuned against is never one you report. The bucket is a pure function of the
+seed and the id — held out when `bucket < fraction`, under any `PYTHONHASHSEED`:
+
+```
+bucket = int(sha256(f"{seed}:{case_id}".encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
+```
+
+`--holdout` requires `--seed` (`error: --holdout requires --seed`, exit `2`);
+a fraction outside `(0, 1)` exits `2` with
+`error: --holdout must be a number between 0 and 1`. Held-out cases are not run,
+so their ids appear neither in `results` nor in any per-category count.
+
+```json
+"holdout": {"seed": 7, "fraction": 0.2, "algorithm": "sha256(seed:case_id)[:8]/0xFFFFFFFF", "suites": ["adversarial", "multilingual"], "scored": 15, "held_out": 7, "total": 22}
+```
+
+`scored + held_out == total`; `companionbench` and `long-horizon` have no ids and
+are excluded, so a block claiming they took part fails verification. Holding out
+every memory or persona case of a language leaves it unscored, which its `passed`
+reports as a failure.
+
 ## Leaderboard read side (#187)
 
 `bench leaderboard <report.json>` ranks an array `bench verify` already admits
