@@ -40,9 +40,39 @@ class AdmissionShapeTests(unittest.TestCase):
 
     def test_malformed_cases_must_not_score_full_marks(self):
         report = build_report({"adversarial": {"passed": True, "cases": "notalist"}})
-        self.assertLess(
-            category_scores(report).get("adversarial", 1.0), 1.0,
+        self.assertEqual(
+            category_scores(report).get("adversarial"), 0.0,
             "a non-list cases field cannot be read as a perfect score")
+
+    def test_present_but_empty_cases_score_zero(self):
+        report = build_report({"adversarial": {"passed": True, "cases": []}})
+        self.assertEqual(category_scores(report).get("adversarial"), 0.0)
+
+    def test_present_cases_of_junk_entries_score_zero(self):
+        report = build_report({"adversarial": {"passed": True, "cases": ["x", "y"]}})
+        self.assertEqual(category_scores(report).get("adversarial"), 0.0)
+
+    def test_absent_cases_falls_back_to_the_passed_flag(self):
+        report = build_report({"adversarial": {"passed": True}})
+        self.assertEqual(category_scores(report).get("adversarial"), 1.0)
+
+    def test_malformed_languages_must_not_score_full_marks(self):
+        report = build_report({"multilingual": {"passed": True, "languages": 4}})
+        self.assertEqual(category_scores(report).get("multilingual"), 0.0)
+
+    def test_present_but_empty_languages_score_zero(self):
+        report = build_report({"multilingual": {"passed": True, "languages": {}}})
+        self.assertEqual(category_scores(report).get("multilingual"), 0.0)
+
+    def test_absent_languages_falls_back_to_the_passed_flag(self):
+        report = build_report({"multilingual": {"passed": True}})
+        self.assertEqual(category_scores(report).get("multilingual"), 1.0)
+
+    def test_verify_names_a_non_mapping_languages_field(self):
+        report = build_report({"multilingual": {"passed": True, "languages": 4}})
+        self.assertIn(
+            "field 'results.multilingual.languages' must be an object",
+            verify_report(report))
 
 
 class CliAdmissionTests(unittest.TestCase):
