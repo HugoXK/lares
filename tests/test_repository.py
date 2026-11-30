@@ -1,3 +1,4 @@
+import sys
 import threading
 import time
 import unittest
@@ -810,3 +811,79 @@ class InMemoryHardDeleteSnapshotTests(unittest.TestCase):
         self.assertEqual(
             [event["id"] for event in repo.events], ["evt_u2", "evt_late"]
         )
+
+
+class InMemoryReaderConcurrencyTests(unittest.TestCase):
+    """#169: two readers must not iterate a container a writer can grow.
+
+    Each witness pairs one public writer with one public reader, runs the
+    writer on a background thread and the reader on this thread (so a
+    ``RuntimeError`` raised by the reader is the test's error, not a swallowed
+    thread exception), and asserts both sides actually raced: the writer made
+    at least ``MIN_WRITES`` inserts and the reader at least ``MIN_READS``
+    successful calls. ``sys.setswitchinterval(1e-6)`` makes the interleaving
+    land inside the read loop instead of only between whole calls.
+    """
+
+    MIN_READS = 100_000
+    MIN_WRITES = 10_000
+    DEADLINE = 10.0
+
+    def setUp(self):
+        self._switch_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        self.addCleanup(sys.setswitchinterval, self._switch_interval)
+
+    def _race(self, write, read):
+        stop = threading.Event()
+        writes = [0]
+
+        def writer():
+            index = 0
+            while not stop.is_set():
+                write(index)
+                writes[0] += 1
+                index += 1
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        reads = 0
+        deadline = time.monotonic() + self.DEADLINE
+        try:
+            while reads < self.MIN_READS and time.monotonic() < deadline:
+                read()
+                reads += 1
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive(), "writer thread did not stop")
+        self.assertGreaterEqual(reads, self.MIN_READS, "reader never completed its calls")
+        self.assertGreaterEqual(writes[0], self.MIN_WRITES, "writer never performed inserts")
+
+    def test_is_blocked_reads_a_snapshot_while_blocks_grow(self):
+        repo = InMemoryRepository()
+        for index in range(4):
+            repo.add_block("u-1", "lar_%d" % index)
+
+        def write(index):
+            # ``add_block`` is the public writer; the discard only keeps the
+            # container small so 100,000 reads fit in the deadline.
+            repo.add_block("u-2", "lar_live_%d" % index)
+            repo.blocks.discard(("default", "u-2", "lar_live_%d" % (index - 4)))
+
+        self._race(write, lambda: repo.is_blocked("nobody", "nothing"))
+
+        self.assertTrue(repo.is_blocked("u-1", "lar_0"))
+        self.assertTrue(repo.is_blocked("u-1", "lar_3"))
+
+    def test_get_subscription_reads_a_snapshot_while_subscriptions_grow(self):
+        repo = InMemoryRepository()
+        repo.save_subscription({"user_id": "u-1", "tenant_id": "t1"})
+
+        def write(index):
+            repo.save_subscription({"user_id": "live_%d" % index, "tenant_id": "t2"})
+            repo.subscriptions.pop(("t2", "live_%d" % (index - 4)), None)
+
+        self._race(write, lambda: repo.get_subscription("nobody"))
+
+        self.assertEqual(repo.get_subscription("u-1")["user_id"], "u-1")
