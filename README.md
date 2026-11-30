@@ -446,6 +446,8 @@ Retries, a secondary provider, and embeddings are configured separately; see
 | `lares maintain` | decay, consolidate, backfill embeddings, prune retention |
 | `lares db check` | print schema version and row counts |
 | `lares db migrate` | apply pending migrations (idempotent) |
+| `lares usage report --tenant ...` | aggregate ledger spend by model, day, or character |
+| `lares audit usage` | per-tenant spend, unbilled attempts, and estimate exposure |
 
 `make help` lists every target. `make ci` runs lint, tests, CompanionBench, and
 the coverage gate.

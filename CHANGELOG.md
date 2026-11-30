@@ -26,7 +26,14 @@ record.
   by the shared repository contract; DSAR erase and export include the ledger.
   Writes are best-effort and emit `lares_usage_ledger_failures_total` rather
   than failing a chat turn. Budget enforcement, streamed-usage reconciliation,
-  and `lares usage report` remain in P02.
+  and the Stripe export remain in P02.
+- **Usage reports (P02 slice 4, #4)**: `lares usage report --tenant ... --from
+  ... --to ... --group-by model|provider|day|status|character` aggregates the
+  stored ledger (never re-pricing history) and prints token totals, USD,
+  estimated rows, and unbilled attempts. `lares audit usage` lists every tenant
+  with spend, unbilled attempts, and the estimated spend still exposed to
+  provider reconciliation. SQLite and Postgres aggregate in SQL; `--json`
+  exposes the same structure for dashboards.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must
