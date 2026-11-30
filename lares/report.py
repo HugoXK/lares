@@ -202,7 +202,37 @@ def category_scores(report: Dict[str, Any]) -> Dict[str, float]:
     long_horizon = results.get("long-horizon")
     if isinstance(long_horizon, dict):
         scores["long-horizon"] = 1.0 if long_horizon.get("passed") else 0.0
+    for name, value in results.items():
+        if name not in scores:
+            scores[name] = _suite_score(value)
     return scores
+
+
+def _suite_score(value: Any) -> float:
+    """Score a suite that has no dedicated rule above, without inventing data.
+
+    A suite's own ``passed`` flag is the verdict; when the report only carries
+    item counts, the fraction of passing items is the best available measure. A
+    suite that states neither scores ``0.0`` so that a malformed row cannot buy
+    a pass by omission.
+    """
+
+    if not isinstance(value, dict):
+        return 0.0
+    passed = value.get("passed")
+    if isinstance(passed, bool):
+        return 1.0 if passed else 0.0
+    items = value.get("cases")
+    if not isinstance(items, list):
+        languages = value.get("languages")
+        items = list(languages.values()) if isinstance(languages, dict) else None
+    if isinstance(items, list) and items:
+        flags = [
+            item.get("passed") if isinstance(item, dict) else bool(item)
+            for item in items
+        ]
+        return sum(1 for flag in flags if flag) / len(flags)
+    return 0.0
 
 
 def parse_thresholds(text: Optional[str]) -> Dict[str, float]:
@@ -228,7 +258,12 @@ def compare_reports(
     current: Dict[str, Any],
     thresholds: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, Any]]:
-    """Compare category scores; reject a baseline that does not verify first."""
+    """Compare category scores; reject a baseline that does not verify first.
+
+    Every category present in either report is compared, not only the four in
+    ``CATEGORY_THRESHOLDS``: a suite added to ``results`` cannot pass unseen.
+    Categories without an entry there are held to ``1.0``.
+    """
 
     errors = verify_report(baseline)
     if errors:
@@ -237,21 +272,25 @@ def compare_reports(
     limits.update(thresholds or {})
     base = category_scores(baseline)
     now = category_scores(current)
+    # The comparison set is the union of the thresholded categories and every
+    # suite either report carries: a suite that lands in ``results`` without a
+    # threshold here is still gated, at the strict default.
     rows = []
-    for name in sorted(limits):
+    for name in sorted(set(limits) | set(base) | set(now)):
         if name not in base and name not in now:
             continue
         if name not in base:
             raise GateError(
                 "baseline lacks category %r; regenerate the pinned baseline" % name)
         measured = now.get(name, 0.0)
+        threshold = limits.get(name, 1.0)
         rows.append({
             "category": name,
             "baseline": base.get(name, 0.0),
             "measured": measured,
-            "threshold": limits[name],
+            "threshold": threshold,
             "delta": measured - base.get(name, 0.0),
-            "passed": measured >= limits[name],
+            "passed": measured >= threshold,
         })
     return rows
 
