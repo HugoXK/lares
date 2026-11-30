@@ -144,6 +144,76 @@ class RepositoryContract:
         )
         self.assertEqual(len(self.repo.list_transactions("u")), 1)
 
+    def test_list_events_owner_predicate(self):
+        """#151: one ownership predicate, and a dual match is selected once.
+
+        Erase attributes an event by ``session_id OR payload.user_id``; the
+        export selection asks for the same union in one query, so a row that
+        matches both sides still comes back exactly once.
+        """
+
+        for conversation_id, user_id in (("conv_1", "u"), ("conv_2", "other")):
+            self.repo.save_conversation(
+                {
+                    "id": conversation_id,
+                    "character_id": "lar_1",
+                    "user_id": user_id,
+                    "branch_id": "main",
+                    "parent_id": None,
+                    "turn": 0,
+                    "created_at": 1.0,
+                }
+            )
+        # In by session only.
+        self.repo.append_event(
+            {"type": "message.user", "session_id": "conv_1", "payload": {}}
+        )
+        # In by payload only (session-less, like ``billing.*``).
+        self.repo.append_event(
+            {
+                "type": "billing.coins",
+                "session_id": None,
+                "payload": {"user_id": "u", "amount": 4.99},
+            }
+        )
+        # Out: another user's billing row.
+        self.repo.append_event(
+            {
+                "type": "billing.coins",
+                "session_id": None,
+                "payload": {"user_id": "other", "amount": 1.0},
+            }
+        )
+        # In by both sides.
+        self.repo.append_event(
+            {
+                "type": "message.assistant",
+                "session_id": "conv_1",
+                "payload": {"user_id": "u"},
+            }
+        )
+        # In by payload while sitting in another user's session.
+        self.repo.append_event(
+            {
+                "type": "billing.subscribed",
+                "session_id": "conv_2",
+                "payload": {"user_id": "u", "plan": "plus"},
+            }
+        )
+
+        rows = self.repo.list_events(owner_id="u")
+        ids = [row["id"] for row in rows]
+        self.assertEqual(len(ids), len(set(ids)), "owner selection returned a row twice")
+        self.assertEqual(
+            sorted(row["type"] for row in rows),
+            ["billing.coins", "billing.subscribed", "message.assistant", "message.user"],
+        )
+        self.assertEqual(
+            len(self.repo.list_events(owner_id="u", limit=2)),
+            2,
+        )
+        self.assertEqual(self.repo.list_events(owner_id="nobody"), [])
+
     def test_moderation_and_blocks(self):
         self.repo.append_moderation(
             {

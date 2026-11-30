@@ -604,7 +604,13 @@ class ExportTruncationTests(unittest.TestCase):
         self.assertEqual(payload["truncated"], TRUNCATED_SECTIONS)
         self.assertEqual(len(payload["transactions"]), 1)
         self.assertEqual(len(payload["moderation"]), 1)
-        self.assertEqual(payload["events"], [])
+        # ``_seed`` writes a session-less event whose payload names the
+        # subject. Erase sweeps it by the same ownership predicate, so the
+        # export must carry it too (#151); before that fix it was silently
+        # absent here.
+        self.assertEqual(
+            [event["id"] for event in payload["events"]], ["evt-1"]
+        )
         self.assertEqual(len(payload["outbox"]), 1)
         self.assertEqual(len(payload["proactive"]), 1)
 

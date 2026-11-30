@@ -1404,11 +1404,9 @@ class App:
         ]
 
         conversations = []
-        conversation_ids = []
         for conversation in self.repo.list_conversations():
             if conversation.get("user_id") != user_id:
                 continue
-            conversation_ids.append(conversation["id"])
             conversations.append(
                 {
                     **conversation,
@@ -1447,12 +1445,12 @@ class App:
         ]
 
         # Events carry no user_id column: attribution is the same predicate
-        # erase uses, ``session_id`` in the subject's conversation ids.
-        events = []
-        for conversation_id in conversation_ids:
-            rows = self.repo.list_events(session_id=conversation_id, limit=cap)
-            truncated["events"] = truncated["events"] or len(rows) >= cap
-            events.extend(rows)
+        # erase uses — a row is the subject's when it sits in one of the
+        # subject's conversations **or** its payload names them as ``user_id``.
+        # Asking once selects session-less ``billing.*`` rows too, and a row
+        # that matches both sides still comes back exactly once (#151).
+        events = self.repo.list_events(owner_id=user_id, limit=cap)
+        truncated["events"] = len(events) >= cap
 
         # Ownership, not reference: only rows whose payload names the subject
         # as its user. Referential rows stay out (see ``exemptions``), and

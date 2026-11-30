@@ -19,6 +19,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
 
+from .dsar import event_owner_predicate
 from .errors import BadRequest
 from .memory import Memory
 from .repository import (
@@ -674,10 +675,24 @@ class PostgresRepository(SqliteRepository):
             ),
         )
 
-    def list_events(self, session_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_events(
+        self,
+        session_id: Optional[str] = None,
+        limit: int = 100,
+        owner_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
-        if session_id is None:
+        if owner_id is not None:
+            predicate = event_owner_predicate(
+                "?", "(payload::jsonb ->> 'user_id')"
+            )
+            rows = self._fetchall(
+                f"SELECT * FROM events WHERE {predicate} "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (owner_id, owner_id, int(limit)),
+            )
+        elif session_id is None:
             rows = self._fetchall(
                 "SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT ?",
                 (int(limit),),
@@ -1107,10 +1122,8 @@ class PostgresRepository(SqliteRepository):
             ),
             (
                 "events",
-                "DELETE FROM events WHERE type != 'dsar.erased' "
-                "AND (session_id IN "
-                "(SELECT id FROM conversations WHERE user_id = %s) "
-                "OR (payload::jsonb ->> 'user_id') = %s)",
+                "DELETE FROM events WHERE type != 'dsar.erased' AND "
+                + event_owner_predicate("%s", "(payload::jsonb ->> 'user_id')"),
                 (user_id, user_id),
             ),
             (
