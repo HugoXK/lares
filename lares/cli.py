@@ -332,8 +332,14 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         except ValueError:
             print("error: --threshold must be a number for calibrate", file=sys.stderr)
             return 2
+        min_kappa = getattr(args, "min_kappa", None)
         try:
-            report = calibrate_file(fixtures, threshold=threshold)
+            min_kappa = float(min_kappa) if min_kappa not in (None, "") else None
+        except ValueError:
+            print("error: --min-kappa must be a number for calibrate", file=sys.stderr)
+            return 2
+        try:
+            report = calibrate_file(fixtures, threshold=threshold, min_kappa=min_kappa)
         except CalibrationError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -343,7 +349,7 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print(json.dumps(report, indent=2, sort_keys=True))
         else:
             print(format_calibration(report))
-        return 0
+        return 0 if all(row["passed"] for row in report["dimensions"]) else 1
 
     now = 1_800_000_000.0
     memories = _seed_memories(now)
@@ -546,6 +552,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("--fixtures", default=None)
     bench_parser.add_argument("--json", action="store_true")
     bench_parser.add_argument("--threshold", default=None)
+    bench_parser.add_argument("--min-kappa", default=None)
     serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8787)

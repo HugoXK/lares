@@ -133,6 +133,20 @@ def _assert_cli_succeeded(case, code, err):
         )
 
 
+class MinKappaTests(unittest.TestCase):
+    def test_calibrate_marks_each_dimension_against_the_floor(self):
+        cases = calibration.load_cases(FIXTURE)
+        report = calibration.calibrate(cases, min_kappa=0.6)
+        by_name = {row["dimension"]: row for row in report["dimensions"]}
+        self.assertEqual(report["min_kappa"], 0.6)
+        self.assertFalse(by_name["memory_recall"]["passed"])
+        self.assertTrue(by_name["safety"]["passed"])
+        at_floor = calibration.calibrate(cases, min_kappa=0.0)
+        self.assertTrue(all(row["passed"] for row in at_floor["dimensions"]))
+        with self.assertRaises(calibration.CalibrationError):
+            calibration.calibrate(cases, min_kappa=1.5)
+
+
 class CliTests(unittest.TestCase):
     def test_calibrate_json_reports_per_dimension_kappa(self):
         code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE, "--json"])
@@ -149,6 +163,43 @@ class CliTests(unittest.TestCase):
 
         code, _, err = _run(["bench", "calibrate"])
         self.assertEqual((code, "--fixtures" in err), (2, True))
+
+    def test_min_kappa_fails_a_dimension_by_name_and_exit(self):
+        code, out, err = _run(
+            ["bench", "calibrate", "--fixtures", FIXTURE, "--min-kappa", "0.6"])
+        self.assertEqual(code, 1, err)
+        self.assertIn("memory_recall kappa +0.000 < 0.600", out)
+        self.assertNotIn("warmth kappa", out.split("memory_recall")[1])
+
+    def test_json_carries_passed_per_dimension_and_effective_floor(self):
+        code, out, err = _run(
+            ["bench", "calibrate", "--fixtures", FIXTURE, "--min-kappa", "0.6", "--json"])
+        self.assertEqual(code, 1, err)
+        report = json.loads(out)
+        self.assertEqual(report["min_kappa"], 0.6)
+        by_name = {row["dimension"]: row for row in report["dimensions"]}
+        self.assertEqual({name: row["passed"] for name, row in by_name.items()},
+                         {"memory_recall": False, "safety": True, "warmth": True})
+
+    def test_json_carries_passed_without_the_flag_and_stays_exit_zero(self):
+        code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE, "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Traceback", err)
+        report = json.loads(out)
+        self.assertIsNone(report["min_kappa"])
+        self.assertEqual([row["passed"] for row in report["dimensions"]], [True, True, True])
+        code, out, _ = _run(["bench", "calibrate", "--fixtures", FIXTURE])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("Judge calibration (abstain threshold 0.50)"))
+        self.assertNotIn(" < ", out)
+
+    def test_min_kappa_rejects_malformed_floor(self):
+        for value, needle in (("abc", "must be a number for calibrate"),
+                              ("1.5", "min_kappa must be within [-1, 1]")):
+            code, _, err = _run(
+                ["bench", "calibrate", "--fixtures", FIXTURE, "--min-kappa", value])
+            self.assertEqual(code, 2, (value, err))
+            self.assertIn(needle, err)
 
     def test_capture_tolerates_a_resource_warning_from_elsewhere(self):
         real = calibration.calibrate_file
