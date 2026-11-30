@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import itertools
 import os
 import socket
 import subprocess
@@ -113,6 +114,72 @@ class ClassificationTests(unittest.TestCase):
                 self.assertEqual(
                     server_module.is_loopback_bind_host(host), expected, host
                 )
+
+
+# One representative of every entry type the classifier can see.  The zone-id
+# form is non-loopback IPv6; the mapped forms normalise through ``ipv4_mapped``.
+ENTRY_TYPES = {
+    "v4-loopback": "127.0.0.1",
+    "v4-public": "8.8.8.8",
+    "v6-loopback": "::1",
+    "v6-public": "2001:db8::1",
+    "mapped-loopback": "::ffff:127.0.0.1",
+    "mapped-public": "::ffff:8.8.8.8",
+    "zone-id": "fe80::1%eth0",
+}
+PUBLIC_V4_TYPES = {"v4-public", "mapped-public"}
+NON_LOOPBACK_V6_TYPES = {"v6-public", "zone-id"}
+LOOPBACK_TYPES = {"v4-loopback", "v6-loopback", "mapped-loopback"}
+
+
+def _classify(order):
+    """(class, value) for the resolved set in the given order."""
+
+    resolved = [ENTRY_TYPES[name] for name in order]
+    with mock.patch("socket.getaddrinfo", _resolve(*resolved)):
+        try:
+            return "return", server_module.loopback_bind_sockaddr("pair.example", 0)
+        except server_module.UnsupportedBindFamily:
+            return "raise", None
+
+
+class ResolvedSetOrderTests(unittest.TestCase):
+    """The refusal class is decided over the whole set, not the first entry."""
+
+    def test_every_mixed_pair_agrees_in_both_orders(self):
+        for first, second in itertools.permutations(sorted(ENTRY_TYPES), 2):
+            names = {first, second}
+            forward = _classify((first, second))
+            reverse = _classify((second, first))
+            expected = "raise" if names & NON_LOOPBACK_V6_TYPES and not names & PUBLIC_V4_TYPES else "return"
+            with self.subTest(pair=(first, second)):
+                self.assertEqual(forward, reverse)
+                self.assertEqual(forward[0], expected)
+                candidates = [ENTRY_TYPES[first], ENTRY_TYPES[second]]
+                for order in (candidates, list(reversed(candidates))):
+                    with mock.patch("socket.getaddrinfo", _resolve(*order)):
+                        loop = server_module.is_loopback_bind_host("pair.example")
+                    self.assertEqual(loop, names <= LOOPBACK_TYPES)
+
+    def test_public_ipv4_beat_public_ipv6_in_both_orders(self):
+        for order in (("v6-public", "v4-public"), ("v4-public", "v6-public")):
+            with self.subTest(order=order):
+                self.assertEqual(_classify(order), ("return", None))
+                with mock.patch("socket.getaddrinfo", _resolve(*[ENTRY_TYPES[n] for n in order])):
+                    self.assertFalse(server_module.is_loopback_bind_host("pair.example"))
+
+    def test_mapped_public_forms_still_refuse_as_exposure(self):
+        for address in ("::ffff:8.8.8.8", "::ffff:0.0.0.0"):
+            with self.subTest(address=address), mock.patch(
+                "socket.getaddrinfo", _resolve(address)
+            ):
+                self.assertIsNone(server_module.loopback_bind_sockaddr("mapped.example", 0))
+                self.assertFalse(server_module.is_loopback_bind_host("mapped.example"))
+
+    def test_all_loopback_orders_return_the_ipv4(self):
+        for order in (("v6-loopback", "v4-loopback"), ("v4-loopback", "v6-loopback")):
+            with self.subTest(order=order):
+                self.assertEqual(_classify(order), ("return", ("127.0.0.1", 0)))
 
 
 class UnsupportedBindFamilyTests(unittest.TestCase):
@@ -362,6 +429,27 @@ class ServeGuardTests(unittest.TestCase):
         # Not weakened: local mode still serves DSAR for the local operator.
         status, _ = App().dispatch("GET", "/v1/dsar/u1/export", {})
         self.assertEqual(status, 200)
+
+
+    def test_mixed_public_resolution_refuses_as_exposure_once(self):
+        port = _free_port()
+        spy = _BindSpy()
+        app = App()
+        with mock.patch("socket.getaddrinfo", _resolve("2001:db8::1", "8.8.8.8")), spy, \
+                mock.patch.object(app, "stop_extraction_worker") as stop, \
+                mock.patch.object(app.repo, "close") as close:
+            code, out, err = self._capture(
+                server_module.serve, app=app, host="mixed.example", port=port,
+                config=Config(database_url="memory"),
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertIn("mixed.example", err)
+        self.assertIn("--allow-unauthenticated-public", err)
+        self.assertNotIn("IPv6", err)
+        self.assertEqual(spy.addresses, [])
+        self.assertEqual(stop.call_count, 1)
+        self.assertEqual(close.call_count, 1)
 
 
 class BindAddressPinningTests(unittest.TestCase):

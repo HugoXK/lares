@@ -92,6 +92,9 @@ def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple
     address that is not loopback: skipping it would accept a set that mixes a
     public address with a loopback one. That is a family this server cannot
     bind, not an unsafe bind, and it is decided before any authentication gate.
+    The class is chosen only after the whole set is judged: a public IPv4 entry
+    refuses as exposure (``None``) even when a public IPv6 entry comes first, so
+    the refusal does not depend on resolver order (#214).
     """
 
     if host is None or host == "":
@@ -105,6 +108,8 @@ def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple
     if not infos:
         return None
     bindable = []
+    exposure = False
+    unbindable = False
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
@@ -112,12 +117,19 @@ def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple
         address = _bindable_ipv4_address(str(sockaddr[0]))
         if address is None:
             if not _is_loopback_address(str(sockaddr[0])):
-                raise UnsupportedBindFamily(_unsupported_bind_family_message(host))
+                unbindable = True
             continue
         if not _is_loopback_address(address):
-            return None
+            exposure = True
+            continue
         bindable.append((address, int(sockaddr[1]), info[0]))
-    if not bindable:
+    # Judge the whole set before naming a class: the resolver's order is not
+    # operator-controlled, so a set holding a public IPv4 must refuse as
+    # exposure even when a public IPv6 entry comes first (#214). Exposure wins
+    # because it is the stronger refusal; family refusal is the fallback.
+    if exposure:
+        return None
+    if unbindable or not bindable:
         raise UnsupportedBindFamily(_unsupported_bind_family_message(host))
     chosen = bindable[0]
     for entry in bindable:
