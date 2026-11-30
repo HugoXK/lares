@@ -121,6 +121,16 @@ def main(argv):
     for line in lines:
         if WARNING_RE.search(line) or UNCLOSED_RE.search(line) or line.startswith(FAILURE_PREFIXES):
             print(line)
+    reasons = []
+    if code != 0:
+        reasons.append("suite exited %d" % code)
+    if warnings:
+        reasons.append("%d ResourceWarning line(s)" % warnings)
+    if unclosed:
+        reasons.append(
+            "%d unclosed handle%s" % (unclosed, "" if unclosed == 1 else "s")
+        )
+    print("FAIL: " + "; ".join(reasons))
     return 1
 
 
