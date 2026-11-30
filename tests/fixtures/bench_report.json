@@ -1,0 +1,36 @@
+{
+  "content_hash": "sha256:9861d0ef6095627a19ba0488e3870b99969aaac288fe94fb80983af904e49163",
+  "cost": {
+    "model_calls": 0,
+    "usd": 0.0
+  },
+  "latency": {
+    "note": "offline; not hashed",
+    "wall_ms": 0.0
+  },
+  "model": {
+    "id": "reference-deterministic"
+  },
+  "prompt": {
+    "version": "persona-rubric@1"
+  },
+  "results": {
+    "adversarial": {
+      "cases": 10,
+      "passed": true
+    },
+    "companionbench": {
+      "passed": true
+    },
+    "multilingual": {
+      "languages": 4,
+      "passed": true
+    }
+  },
+  "retrieval": {
+    "k": 4,
+    "max_chars": 800
+  },
+  "schema": "lares.bench.report/1",
+  "seed": 20261129
+}

@@ -182,6 +182,23 @@ yet and are tracked by a separate T2 card.
 
 `make ci` runs both `bench --suite adversarial` and `bench --suite multilingual` at a zero-failure threshold.
 
+## Content-hashed bench report (P64d)
+
+`bench all --json` prints a content-hashed envelope: `schema`, `model.id`,
+`prompt.version`, `retrieval` (`k`, `max_chars`), `seed`, `cost` (`model_calls`,
+`usd`), `latency`, `results` (per category), `content_hash`. `bench verify
+<report.json>` exits `0` valid, `1` otherwise, `2` without a path.
+
+The hash is `sha256` over canonical JSON (sorted keys, no whitespace) of every
+field **except `latency` and `content_hash`**: same inputs give the same hash
+even when wall time differs, while a changed `seed` or result changes it;
+`latency` stays required — completeness and hash coverage are separate rules.
+
+Rejections name the failure: `missing field 'model.id'`, `content_hash
+mismatch`, or `report contains a non-finite number`. Entries missing a
+reproducibility field, edited after hashing, or carrying `NaN`/`Infinity` do not
+verify.
+
 ## Principles
 
 - Deterministic checks stay model-free and run in CI.
