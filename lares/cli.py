@@ -282,11 +282,9 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         else:
             print(format_report_envelope(report))
         results = report["results"]
-        ok = (
-            results["companionbench"]["passed"]
-            and results["adversarial"]["passed"]
-            and results["multilingual"]["passed"]
-        )
+        # Every category in the report must pass; a new suite is covered the
+        # moment it lands in ``results`` instead of needing a fourth literal.
+        ok = all(bool(row.get("passed")) for row in results.values())
         return 0 if ok else 1
 
     if mode == "verify":

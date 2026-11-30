@@ -2,8 +2,9 @@
 
 import json
 import unittest
+from unittest import mock
 
-from lares import report
+from lares import longhorizon, report
 from lares.cli import main
 from lares.companionbench import NOW
 from lares.llm import DeterministicGateway
@@ -113,6 +114,28 @@ class IntegrationTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertIn("long-horizon", payload["results"])
         self.assertTrue(payload["results"]["long-horizon"]["passed"])
+
+    def test_bench_all_fails_when_long_horizon_fails(self):
+        real = longhorizon.run_long_horizon
+        with mock.patch.object(
+            longhorizon,
+            "run_long_horizon",
+            lambda *args, **kwargs: {**real(*args, **kwargs), "passed": False},
+        ):
+            for argv in (["bench", "all"], ["bench", "all", "--json"]):
+                with self.subTest(argv=argv):
+                    code, out, _ = _run(argv)
+                    self.assertEqual(code, 1, out[-400:])
+
+    def test_bench_all_fails_for_any_failing_category(self):
+        real = report.run_all_benchmarks()
+        results = dict(real["results"])
+        results["synthetic-category"] = {"passed": False, "reason": "seed"}
+        with mock.patch.object(
+            report, "run_all_benchmarks", return_value={**real, "results": results}
+        ):
+            code, _, _ = _run(["bench", "all"])
+        self.assertEqual(code, 1)
 
     def test_gate_knows_the_long_horizon_category(self):
         self.assertIn("long-horizon", report.CATEGORY_THRESHOLDS)
