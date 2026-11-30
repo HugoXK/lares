@@ -730,12 +730,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
     serve_parser.add_argument(
         "--host",
-        default="127.0.0.1",
+        default=None,
         help=(
-            "bind address (default: 127.0.0.1). A non-loopback or empty "
-            "resolved host is refused unless authentication is configured "
-            "(--token, LARES_TOKEN, LARES_AUTH_SECRET) or "
-            "--allow-unauthenticated-public is passed"
+            "bind address (default: LARES_HOST, else 127.0.0.1). A "
+            "non-loopback or empty resolved host is refused unless "
+            "authentication is configured (--token, LARES_TOKEN, "
+            "LARES_AUTH_SECRET) or --allow-unauthenticated-public is passed"
         ),
     )
     serve_parser.add_argument("--port", type=int, default=8787)
@@ -878,13 +878,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "bench":
         return bench(args)
     if args.command == "serve":
+        from .config import Config
         from .server import serve
 
+        config = Config.from_env()
+        # ``--host`` has no default so an absent flag falls through to
+        # ``LARES_HOST``. An explicit empty flag still falls back to the
+        # environment inside ``serve`` (``host or config.host``).
+        host = args.host if args.host is not None else config.host
         return serve(
-            host=args.host,
+            host=host,
             port=args.port,
             token=args.token,
             verbose=args.verbose,
+            config=config,
             allow_unauthenticated_public=args.allow_unauthenticated_public,
         )
     if args.command == "schedule":

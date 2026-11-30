@@ -99,6 +99,13 @@ Or:
 docker compose up --build
 ```
 
+The image sets `LARES_HOST=0.0.0.0` in the `Dockerfile` so a published port is
+reachable from the host. That variable is now effective, so an unauthenticated
+container refuses to start (rc 2): pass `LARES_TOKEN`/`LARES_AUTH_SECRET`, or
+opt in with `--allow-unauthenticated-public` on a trusted network. The compose
+service sets the same host, so uncomment its `LARES_TOKEN` line before
+`docker compose up --build`.
+
 The image runs as a non-root user, stores data in `/data`, and has a healthcheck
 against `/health`.
 
@@ -123,6 +130,12 @@ in CI against `postgres:16`.
 
 ## Binding
 
+The bind host resolves as **`--host` > `LARES_HOST` > `127.0.0.1`**. `--host`
+has no default, so an absent flag defers to the environment; when neither is set
+the loopback default applies. An explicit `--host ""` still falls back to
+`LARES_HOST` (then `127.0.0.1`), but `LARES_HOST=""` on its own is not replaced
+by the default: it resolves to the empty host and is refused by the guard.
+
 The bind host is decided on the **resolved** addresses, never on the string.
 Loopback requires every address to be inside `127.0.0.0/8`; `::ffff:127.0.0.1`
 is normalised to `127.0.0.1` and allowed (`localhost` is judged by its resolved
@@ -130,9 +143,7 @@ set). A host whose resolved set has no IPv4 address — `::1`, `::`, or a name
 that resolves only to IPv6 — is refused as an unsupported address family.
 `0.0.0.0` and any name that resolves off-box are not loopback, and a resolution
 failure fails closed. `""` and `None` are refused **before** resolution: they
-reach `bind()` as the wildcard, and `getaddrinfo("")` fails on its own. `--host ""` alone never gets there (`host or config.host` keeps the
-loopback default); the wildcard paths are `LaresServer(host="")` and
-`LARES_HOST=""` with `--host ""`.
+reach `bind()` as the wildcard, and `getaddrinfo("")` fails on its own.
 
 Loopback without auth starts silently. A non-loopback host with no
 authentication exits nonzero with the exposure on stderr (`--token`,
