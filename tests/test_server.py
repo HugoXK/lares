@@ -457,10 +457,10 @@ class MetricsLabelTests(unittest.TestCase):
         body = self._metrics()
         labels = self._duration_path_labels(body)
         # Two structurally different unknown paths must collapse to the same
-        # bounded label value. Do not assume these are the only requests the
-        # app instance has seen, so check the specific values rather than the
-        # whole label set.
-        self.assertIn("unmatched", labels)
+        # bounded label value: a path shape chosen by the attacker cannot add
+        # series to /metrics. The exact-set form is the invariant; the no-leak
+        # filter keeps the failure message explicit.
+        self.assertEqual({"unmatched"}, set(labels))
         leaked = [label for label in labels if "nope" in label or "u9" in label]
         self.assertFalse(leaked, leaked)
 
