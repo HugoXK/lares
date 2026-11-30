@@ -73,6 +73,7 @@ class Config:
     model_fallback_base_url: Optional[str] = None
     model_fallback_api_key: Optional[str] = None
     model_fallback_name: Optional[str] = None
+    stream_include_usage: bool = True
     usage_ledger: bool = False
     embedding_base_url: Optional[str] = None
     embedding_api_key: Optional[str] = None
@@ -134,6 +135,7 @@ class Config:
             model_fallback_base_url=os.getenv("LARES_MODEL_FALLBACK_BASE_URL") or None,
             model_fallback_api_key=os.getenv("LARES_MODEL_FALLBACK_API_KEY") or None,
             model_fallback_name=os.getenv("LARES_MODEL_FALLBACK_NAME") or None,
+            stream_include_usage=_env_bool("LARES_STREAM_INCLUDE_USAGE", True),
             usage_ledger=_env_bool("LARES_USAGE_LEDGER", False),
             async_extraction=_env_bool("LARES_ASYNC_EXTRACTION", False),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),

@@ -304,6 +304,18 @@ class StreamSinkDetachTests(unittest.TestCase):
         self.assertGreater(row["prompt_tokens"], 0)
         self.assertGreater(row["completion_tokens"], 0)
 
+    def test_stream_with_model_only_publish_is_still_estimated(self):
+        outer = ObservedGateway(
+            _StreamingLeaf(["hello ", "world"], usage=None), self.recorder
+        )
+        self.assertEqual("".join(outer.stream_reply(SPEC, (), TEXT)), "hello world")
+
+        row = self.repo.list_usage_records()[0]
+        self.assertEqual(row["estimated"], 1)
+        self.assertEqual(row["model"], "served-for-outer")
+        self.assertEqual(row["prompt_tokens"], estimate_tokens(TEXT))
+        self.assertEqual(row["completion_tokens"], estimate_tokens("hello world"))
+
     def test_empty_prompt_and_reply_estimate_to_zero(self):
         outer = ObservedGateway(
             _StreamingLeaf([""], publish=False), self.recorder
@@ -314,13 +326,20 @@ class StreamSinkDetachTests(unittest.TestCase):
         self.assertEqual(row["estimated"], 1)
         self.assertEqual((row["prompt_tokens"], row["completion_tokens"]), (0, 0))
 
-    def test_abandoned_stream_writes_no_row(self):
+    def test_abandoned_stream_bills_the_delivered_lower_bound(self):
         outer = ObservedGateway(_StreamingLeaf(["one ", "two"]), self.recorder)
         stream = outer.stream_reply(SPEC, (), TEXT)
         self.assertEqual(next(stream), "one ")
         stream.close()
 
-        self.assertEqual(self.repo.list_usage_records(), [])
+        rows = self.repo.list_usage_records()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["estimated"], 1)
+        self.assertEqual(row["error_class"], "client_disconnect")
+        self.assertEqual(row["completion_tokens"], estimate_tokens("one "))
+        self.assertLess(row["completion_tokens"], estimate_tokens("one two"))
 
 
 class InterleavedStreamTests(unittest.TestCase):

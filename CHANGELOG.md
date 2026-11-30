@@ -25,8 +25,16 @@ record.
   attempts at zero cost. Implemented on InMemory, SQLite, and Postgres, covered
   by the shared repository contract; DSAR erase and export include the ledger.
   Writes are best-effort and emit `lares_usage_ledger_failures_total` rather
-  than failing a chat turn. Budget enforcement, streamed-usage reconciliation,
-  and the Stripe export remain in P02.
+  than failing a chat turn. Budget enforcement and the Stripe export
+  remain in P02.
+- **Streamed usage (P02 slice 3, #4)**: streaming requests send
+  `stream_options.include_usage` by default and price the final usage chunk, so
+  a streamed turn matches the non-streaming cost for the same fixture. Providers
+  that reject or omit the field keep `estimated=1`; set
+  `LARES_STREAM_INCLUDE_USAGE=false` for a provider that rejects it, and the
+  gateway retries once without the field when the 400/422 names it. A client
+  disconnect bills the text actually delivered as a lower-bound estimate with
+  `error_class="client_disconnect"` instead of dropping the attempt.
 - **Usage reports (P02 slice 4, #4)**: `lares usage report --tenant ... --from
   ... --to ... --group-by model|provider|day|status|character` aggregates the
   stored ledger (never re-pricing history) and prints token totals, USD,

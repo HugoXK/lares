@@ -501,6 +501,7 @@ set. A complete commented template lives in [`.env.example`](.env.example).
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
 | `LARES_MODEL_FALLBACK_API_KEY` | unset | secondary provider key |
 | `LARES_MODEL_FALLBACK_NAME` | unset | secondary model id |
+| `LARES_STREAM_INCLUDE_USAGE` | `true` | ask streaming providers for the final usage chunk |
 | `LARES_USAGE_LEDGER` | `false` | record one usage/cost row per provider attempt |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings endpoint |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
