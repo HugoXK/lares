@@ -219,6 +219,22 @@ missing `content_hash`, `content_hash mismatch`, or a non-finite number exit `1`
 with the named reason and no measured/delta output, so a tampered or unverified
 baseline can never be used. Report hash semantics are unchanged.
 
+## Long-horizon suite (P64g)
+
+`bench all` runs a deterministic 200-turn arc through the real engine (offline,
+no model calls): facts planted at turns 1 / 50 / 100, a preference planted at
+turn 120 and superseded at turn 150, and persona checkpoints at 40 / 80 / 120 /
+160 / 200.
+
+At turn 200 it checks that each planted fact is still recallable **with its
+planting `source_turn`**, that the superseded fact is neither active nor
+retrievable (no contradiction revival), and that every persona checkpoint passes
+the v1 critic threshold. Failures name the turn and the fact/category. The
+report is part of `bench all`'s envelope under `results["long-horizon"]`, the
+gate knows the `long-horizon` category (default threshold `1.0`), and its
+content is covered by the report hash like every other result (hash semantics
+unchanged).
+
 ## Principles
 
 - Deterministic checks stay model-free and run in CI.

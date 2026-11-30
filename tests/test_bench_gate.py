@@ -20,6 +20,7 @@ RESULTS = {
         "passed": True,
         "languages": {"en": {"passed": True}, "zh": {"passed": True}},
     },
+    "long-horizon": {"passed": True, "turns": 200},
 }
 
 
