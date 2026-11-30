@@ -43,7 +43,9 @@ G_RESEARCH = ("webhook_events", "lar_state")
 # follow-up slice. Every other exemption must cite ``#<issue>`` so the entry
 # cannot outlive the card that removes it. Permanent entries still may not use
 # temporary language: "exempt for now" is never a reason.
-PERMANENT_EXEMPTIONS = frozenset({"schema_migrations", "characters"})
+PERMANENT_EXEMPTIONS = frozenset(
+    {"schema_migrations", "characters", "model_prices"}
+)
 
 # Export exemptions whose reason is structural (a row that is derived, nested,
 # or a cache), rather than a slice that will start exporting it.
@@ -51,7 +53,6 @@ PERMANENT_EXPORT_EXEMPTIONS = frozenset(
     {"messages", "memory_embeddings", "outbox_consumers", "idempotency_keys"}
     | PERMANENT_EXEMPTIONS
 )
-
 TEMPORARY_WORDING = re.compile(
     r"\b(todo|fixme|tbd|temporary|temporarily|for now|revisit|later)\b",
     re.IGNORECASE,

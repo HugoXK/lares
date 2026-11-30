@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -31,6 +32,7 @@ from .dsar import event_owner_predicate
 from .errors import BadRequest
 from .memory import Memory
 from .runtime import LarState
+from .usage import model_price_changed, normalize_model_price
 
 # Bumped for #105: the outbox tables moved out of the unversioned bootstrap so
 # a restored or partially migrated database reaches them through ``_migrate()``
@@ -272,6 +274,7 @@ CREATE TABLE IF NOT EXISTS usage_records (
     cached_tokens INTEGER NOT NULL DEFAULT 0,
     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
     cost_micros INTEGER NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'usd',
     price_version TEXT NOT NULL,
     estimated INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'ok',
@@ -285,6 +288,18 @@ CREATE INDEX IF NOT EXISTS idx_usage_user_created
     ON usage_records(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_usage_conversation
     ON usage_records(conversation_id, turn_id);
+CREATE TABLE IF NOT EXISTS model_prices (
+    model TEXT NOT NULL,
+    version TEXT NOT NULL,
+    input_per_mtok INTEGER NOT NULL DEFAULT 0,
+    output_per_mtok INTEGER NOT NULL DEFAULT 0,
+    cached_per_mtok INTEGER NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'usd',
+    effective_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (model, version)
+);
+CREATE INDEX IF NOT EXISTS idx_model_prices_effective
+    ON model_prices(model, effective_at);
 """
 
 
@@ -379,6 +394,10 @@ def _normalize_usage_record(record: Dict[str, Any]) -> Dict[str, Any]:
             raise BadRequest(f"usage record {field} must be an integer")
     value["attempt"] = max(1, value["attempt"])
     value["estimated"] = 1 if value.get("estimated") else 0
+    currency = str(value.get("currency") or "usd").strip().lower()
+    if not re.match(r"^[a-z]{3}$", currency):
+        raise BadRequest("usage record currency must be a three-letter ISO code")
+    value["currency"] = currency
     if status == "error":
         value["cost_micros"] = 0
     for field in (
@@ -435,9 +454,11 @@ def _usage_totals(
                 "estimated_cost_micros": 0,
                 "error_records": 0,
                 "unbilled_records": 0,
+                "_currencies": set(),
             },
         )
         bucket["records"] += 1
+        bucket["_currencies"].add(str(record.get("currency") or "usd"))
         for field in (
             "prompt_tokens",
             "completion_tokens",
@@ -453,12 +474,23 @@ def _usage_totals(
             bucket["error_records"] += 1
         if record.get("status") != "ok":
             bucket["unbilled_records"] += 1
+    for bucket in totals.values():
+        currencies = bucket.pop("_currencies")
+        bucket["currency"] = currencies.pop() if len(currencies) == 1 else "mixed"
     return [totals[key] for key in sorted(totals)]
 
 
 def _usage_bucket(row: Any) -> Dict[str, Any]:
     """Normalize one SQL aggregate row shared by SQLite and Postgres."""
 
+    low = row["min_currency"]
+    high = row["max_currency"]
+    if low is None:
+        currency = "usd"
+    elif str(low) == str(high):
+        currency = str(low)
+    else:
+        currency = "mixed"
     return {
         "group": str(row["group_key"]),
         "records": int(row["records"]),
@@ -471,6 +503,7 @@ def _usage_bucket(row: Any) -> Dict[str, Any]:
         "estimated_cost_micros": int(row["estimated_cost_micros"]),
         "error_records": int(row["error_records"]),
         "unbilled_records": int(row["unbilled_records"]),
+        "currency": currency,
     }
 
 
@@ -554,6 +587,9 @@ class Repository(Protocol):
         since: Optional[float] = None,
         until: Optional[float] = None,
     ) -> List[str]: ...
+
+    def list_model_prices(self) -> List[Dict[str, Any]]: ...
+    def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
 
     def append_moderation(self, log: Dict[str, Any]) -> None: ...
     def list_moderation(
@@ -641,6 +677,7 @@ class InMemoryRepository:
         self.outbox: List[Dict[str, Any]] = []
         self.outbox_consumers: Dict[Tuple[str, str], float] = {}
         self.usage_records: List[Dict[str, Any]] = []
+        self.model_prices: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
 
@@ -906,6 +943,31 @@ class InMemoryRepository:
             and (until is None or float(item["created_at"]) <= float(until))
         }
         return sorted(tenants)
+
+    def list_model_prices(self) -> List[Dict[str, Any]]:
+        rows = sorted(
+            self.model_prices.values(),
+            key=lambda row: (
+                str(row["model"]),
+                float(row["effective_at"]),
+                str(row["version"]),
+            ),
+        )
+        return [copy.deepcopy(row) for row in rows]
+
+    def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = normalize_model_price(record)
+        key = (value["model"], value["version"])
+        existing = self.model_prices.get(key)
+        if existing is not None:
+            if model_price_changed(existing, value):
+                raise BadRequest(
+                    f"model price {key[0]} version {key[1]} already exists with "
+                    "different values; publish a new version"
+                )
+            return copy.deepcopy(existing)
+        self.model_prices[key] = value
+        return copy.deepcopy(value)
 
     def append_moderation(self, log: Dict[str, Any]) -> None:
         value = copy.deepcopy(log)
@@ -1506,8 +1568,27 @@ class SqliteRepository:
             # Additive bootstrap: no versioned migration yet (#8 owns that).
             self._connection.executescript(OUTBOX_SCHEMA)
             self._connection.executescript(USAGE_SCHEMA)
+            self._ensure_column(
+                "usage_records", "currency", "TEXT NOT NULL DEFAULT 'usd'"
+            )
             self._connection.commit()
         self._transaction_depth = 0
+
+    def _ensure_column(self, table: str, column: str, ddl: str) -> None:
+        """Add a column to a database created before the column existed.
+
+        SQLite has no ``ADD COLUMN IF NOT EXISTS``, so the presence check is
+        explicit. ``table``/``column``/``ddl`` are adapter constants, never
+        caller input.
+        """
+
+        rows = self._connection.execute(
+            "PRAGMA table_info(" + table + ")"
+        ).fetchall()
+        if column not in {str(row["name"]) for row in rows}:
+            self._connection.execute(
+                "ALTER TABLE " + table + " ADD COLUMN " + column + " " + ddl
+            )
 
     # ------------------------------------------------------------------ schema
     def _migrate(self) -> None:
@@ -2242,9 +2323,10 @@ class SqliteRepository:
             "INSERT OR REPLACE INTO usage_records "
             "(id, tenant_id, user_id, character_id, conversation_id, turn_id, "
             "trace_id, attempt, provider, model, prompt_tokens, completion_tokens, "
-            "cached_tokens, reasoning_tokens, cost_micros, price_version, estimated, "
+            "cached_tokens, reasoning_tokens, cost_micros, currency, price_version, "
+            "estimated, "
             "status, error_class, latency_ms, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 value["id"],
                 value["tenant_id"],
@@ -2261,6 +2343,7 @@ class SqliteRepository:
                 value["cached_tokens"],
                 value["reasoning_tokens"],
                 value["cost_micros"],
+                value["currency"],
                 value["price_version"],
                 value["estimated"],
                 value["status"],
@@ -2322,6 +2405,7 @@ class SqliteRepository:
                 "cached_tokens": row["cached_tokens"],
                 "reasoning_tokens": row["reasoning_tokens"],
                 "cost_micros": row["cost_micros"],
+                "currency": row["currency"],
                 "price_version": row["price_version"],
                 "estimated": row["estimated"],
                 "status": row["status"],
@@ -2374,7 +2458,8 @@ class SqliteRepository:
             "COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) "
             "AS error_records, "
             "COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0) "
-            "AS unbilled_records "
+            "AS unbilled_records, "
+            "MIN(currency) AS min_currency, MAX(currency) AS max_currency "
             "FROM usage_records WHERE " + " AND ".join(clauses) + " "
             "GROUP BY group_key ORDER BY group_key",
             tuple(params),
@@ -2401,6 +2486,63 @@ class SqliteRepository:
             tuple(params),
         )
         return [str(row["tenant_id"]) for row in rows]
+
+    def list_model_prices(self) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT * FROM model_prices "
+            "ORDER BY model, effective_at, version",
+            (),
+        )
+        return [
+            {
+                "model": row["model"],
+                "version": row["version"],
+                "input_per_mtok": int(row["input_per_mtok"]),
+                "output_per_mtok": int(row["output_per_mtok"]),
+                "cached_per_mtok": int(row["cached_per_mtok"]),
+                "currency": row["currency"],
+                "effective_at": float(row["effective_at"]),
+            }
+            for row in rows
+        ]
+
+    def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = normalize_model_price(record)
+        row = self._connection.execute(
+            "SELECT * FROM model_prices WHERE model = ? AND version = ?",
+            (value["model"], value["version"]),
+        ).fetchone()
+        if row is not None:
+            existing = {
+                "model": row["model"],
+                "version": row["version"],
+                "input_per_mtok": int(row["input_per_mtok"]),
+                "output_per_mtok": int(row["output_per_mtok"]),
+                "cached_per_mtok": int(row["cached_per_mtok"]),
+                "currency": row["currency"],
+                "effective_at": float(row["effective_at"]),
+            }
+            if model_price_changed(existing, value):
+                raise BadRequest(
+                    f"model price {value['model']} version {value['version']} "
+                    "already exists with different values; publish a new version"
+                )
+            return existing
+        self._execute(
+            "INSERT INTO model_prices "
+            "(model, version, input_per_mtok, output_per_mtok, cached_per_mtok, "
+            "currency, effective_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                value["model"],
+                value["version"],
+                value["input_per_mtok"],
+                value["output_per_mtok"],
+                value["cached_per_mtok"],
+                value["currency"],
+                value["effective_at"],
+            ),
+        )
+        return value
 
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:

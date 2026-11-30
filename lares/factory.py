@@ -13,7 +13,7 @@ from .embeddings import build_provider
 from .llm import build_gateway
 from .repository import Repository, SqliteRepository
 from .service import App
-from .usage import UsageRecorder
+from .usage import PriceBook, UsageRecorder
 
 
 def build_oidc_verifier(config: Config):
@@ -49,7 +49,13 @@ def build_repository(config: Optional[Config] = None) -> Repository:
 def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -> App:
     config = config or Config.from_env()
     repository = build_repository(config)
-    usage_recorder = UsageRecorder(repository) if config.usage_ledger else None
+    usage_recorder = None
+    if config.usage_ledger:
+        # Load the effective-dated book once at startup. Future-dated cards
+        # activate by billing instant without a deploy; editing a card that is
+        # already in force takes effect on the next process start.
+        price_book = PriceBook(entries=repository.list_model_prices())
+        usage_recorder = UsageRecorder(repository, price_book=price_book)
     return App(
         token=config.token if token is None else token,
         auth_secret=config.auth_secret,

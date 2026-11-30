@@ -240,6 +240,48 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(decoded["provider"], "stripe")
         self.assertTrue(verify_stripe_export(decoded))
 
+    def test_ledger_currency_is_carried_into_the_export(self):
+        repo = InMemoryRepository()
+        repo.append_usage_record(
+            {
+                "tenant_id": "a",
+                "provider": "p",
+                "model": "deepseek-chat",
+                "prompt_tokens": 10,
+                "cost_micros": 250,
+                "price_version": "eur-v1",
+                "currency": "eur",
+                "estimated": 0,
+                "created_at": _stamp(2026, 1, 15),
+            }
+        )
+        document = build_stripe_export(
+            repo, customer_map={"a": "cus_a"}, now=NOW
+        )
+        self.assertEqual(document["currency"], "eur")
+        self.assertEqual(document["rows"][0]["currency"], "eur")
+        self.assertEqual(document["rows"][0]["cost"], 0.00025)
+        self.assertEqual(document["events"][0]["payload"]["value"], "0.000250")
+
+    def test_mixed_currency_windows_are_refused(self):
+        repo = InMemoryRepository()
+        for currency in ("usd", "eur"):
+            repo.append_usage_record(
+                {
+                    "tenant_id": "a",
+                    "provider": "p",
+                    "model": "deepseek-chat",
+                    "prompt_tokens": 10,
+                    "cost_micros": 100,
+                    "price_version": currency + "-v1",
+                    "currency": currency,
+                    "estimated": 0,
+                    "created_at": _stamp(2026, 1, 15),
+                }
+            )
+        with self.assertRaises(BadRequest):
+            build_stripe_export(repo, customer_map={"a": "cus_a"}, now=NOW)
+
     def test_csv_neutralizes_formula_injection(self):
         repo = InMemoryRepository()
         _record(repo, tenant="=SUM(A1)", cost=100)
