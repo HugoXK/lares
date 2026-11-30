@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings demo ask bench serve bench-gate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
+.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon serve bench-gate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -46,6 +46,9 @@ bench-adversarial:
 
 bench-multilingual:
 	python3 -m lares bench --suite multilingual
+
+bench-longhorizon:
+	python3 -m lares bench --suite long-horizon
 
 serve:
 	python3 -m lares serve --port 8787
@@ -97,7 +100,7 @@ docker:
 docker-run:
 	docker compose up --build
 
-ci: lint test test-warnings bench bench-adversarial bench-multilingual bench-gate coverage
+ci: lint test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-gate coverage
 
 clean:
 	rm -rf build dist *.egg-info .coverage htmlcov __pycache__ .ruff_cache lares.db lares.db-wal lares.db-shm

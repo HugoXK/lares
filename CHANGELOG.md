@@ -107,6 +107,10 @@ record.
   contradiction rate after preference flips (EN + CJK), future-leak replay
   through fork/rollback, correction acceptance, a simulated week of proactive
   decisions, and a model-judge port; `lares bench` runs v0 and v1 together.
+- **CompanionBench long-horizon standalone**: `bench --suite long-horizon`
+  (and `make bench-longhorizon`, inside `make ci`) runs the 200-turn arc on its
+  own with `0/1/2` exit codes, so a red checkpoint is visible without
+  `bench all`.
 - **Scheduler**: reference proactive scheduler with idle detection.
 - **Packaging**: Dockerfile, docker-compose, non-root image, healthcheck,
   graceful SIGTERM shutdown, dependency-free load smoke, coverage gate, CI smoke

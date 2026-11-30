@@ -79,10 +79,12 @@ def _contradiction_row(app: App, character_id: str) -> Dict[str, Any]:
     }
 
 
-def _persona_rows(replies: Dict[int, str]) -> List[Dict[str, Any]]:
+def _persona_rows(
+    replies: Dict[int, str], checkpoints: tuple = CHECKPOINTS
+) -> List[Dict[str, Any]]:
     spec = PersonaSpec.from_card(dict(DEMO_CARD))
     rows = []
-    for turn in CHECKPOINTS:
+    for turn in checkpoints:
         if turn not in replies:
             rows.append({"turn": turn, "score": None, "passed": False,
                          "reason": "persona checkpoint at turn %d was not run" % turn})
@@ -114,7 +116,10 @@ def run_long_horizon(
             replies[turn] = result["reply"]
     facts = [_fact_row(app, character["id"], turn) for turn in sorted(PLANTS)]
     contradiction = _contradiction_row(app, character["id"])
-    persona = _persona_rows(replies)
+    # A requested checkpoint outside ``CHECKPOINTS`` can never run, so it must
+    # surface as a failed row naming that turn instead of silently vanishing.
+    wanted = sorted(set(CHECKPOINTS) | set(checkpoints))
+    persona = _persona_rows(replies, wanted)
     passed = (
         all(row["recalled"] for row in facts)
         and not contradiction["revived"]

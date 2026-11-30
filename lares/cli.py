@@ -211,6 +211,18 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print(format_multilingual(report))
         return 0 if report["passed"] else 1
 
+    if suite == "long-horizon":
+        from .longhorizon import format_long_horizon, run_long_horizon
+
+        report = run_long_horizon()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_long_horizon(report))
+        return 0 if report["passed"] else 1
+
     mode = getattr(args, "mode", None)
     if mode == "gate":
         import json
@@ -551,7 +563,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("report", nargs="?", default=None)
     bench_parser.add_argument("--baseline", default=None)
     bench_parser.add_argument("--current", default=None)
-    bench_parser.add_argument("--suite", choices=["adversarial", "multilingual"], default=None)
+    bench_parser.add_argument(
+        "--suite",
+        choices=["adversarial", "multilingual", "long-horizon"],
+        default=None,
+    )
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
     bench_parser.add_argument("--fixtures", default=None)
     bench_parser.add_argument("--json", action="store_true")
