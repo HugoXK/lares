@@ -62,6 +62,7 @@ from .proactive import utility as candidate_utility
 from .repository import InMemoryRepository, Repository
 from .runtime import LarState, interact
 from .safety import Policy, screen
+from .usage import usage_context
 from .validation import (
     MAX_DESCRIPTION,
     MAX_NAME,
@@ -919,12 +920,19 @@ class App:
             context["text"],
             now,
         )
-        reply = self.gateway.reply(
-            context["spec"],
-            used,
-            context["text"],
-            history=context["history"],
-        )
+        with usage_context(
+            tenant_id=current_tenant(),
+            user_id=context["user_id"],
+            character_id=context["character"]["id"],
+            conversation_id=conversation_id,
+            turn_id=str(context["turn"]),
+        ):
+            reply = self.gateway.reply(
+                context["spec"],
+                used,
+                context["text"],
+                history=context["history"],
+            )
 
         result = self._finalize_reply(
             context, reply, context["turn"], extraction=extraction
@@ -1092,52 +1100,61 @@ class App:
         stream_error: Optional[LaresError] = None
         started = time.monotonic()
         first_delta = True
-        try:
-            for delta in streamer(
-                context["spec"],
-                used,
-                context["text"],
-                history=context["history"],
-            ):
-                if first_delta:
-                    first_delta = False
-                    self.metrics.observe(
-                        "lares_stream_ttft_seconds",
-                        time.monotonic() - started,
-                        labels={"engine": engine},
-                    )
-                parts.append(delta)
-                yield {"event": "chunk", "text": delta}
-        except LaresError as error:
-            stream_error = error
-            self.metrics.inc("lares_stream_errors_total", labels={"engine": engine})
-            yield {
-                "event": "error",
-                "payload": {"code": error.code, "message": error.message},
-            }
-        finally:
-            reply = "".join(parts)
-            if not reply.strip():
-                reply = STREAM_ERROR_REPLY
-            payload = self._finalize_reply(
-                context,
-                reply,
-                context["turn"],
-                engine=engine,
-                extraction=extraction,
-            )
-            payload["memories_used"] = [memory.to_dict() for memory in used]
-            if payload["extraction"].get("status") == "applied":
-                payload["memory_written"] = [
-                    memory.to_dict()
-                    for memory in self.repo.list_memories(
-                        context["character"]["id"], context["branch"]
-                    )
-                    if memory.source_turn == context["turn"]
-                    and memory.source_id == context["user_message"]["id"]
-                ]
-            else:
-                payload["memory_written"] = []
+        with usage_context(
+            tenant_id=current_tenant(),
+            user_id=context["user_id"],
+            character_id=context["character"]["id"],
+            conversation_id=context["conversation"]["id"],
+            turn_id=str(context["turn"]),
+        ):
+            try:
+                for delta in streamer(
+                    context["spec"],
+                    used,
+                    context["text"],
+                    history=context["history"],
+                ):
+                    if first_delta:
+                        first_delta = False
+                        self.metrics.observe(
+                            "lares_stream_ttft_seconds",
+                            time.monotonic() - started,
+                            labels={"engine": engine},
+                        )
+                    parts.append(delta)
+                    yield {"event": "chunk", "text": delta}
+            except LaresError as error:
+                stream_error = error
+                self.metrics.inc(
+                    "lares_stream_errors_total", labels={"engine": engine}
+                )
+                yield {
+                    "event": "error",
+                    "payload": {"code": error.code, "message": error.message},
+                }
+            finally:
+                reply = "".join(parts)
+                if not reply.strip():
+                    reply = STREAM_ERROR_REPLY
+                payload = self._finalize_reply(
+                    context,
+                    reply,
+                    context["turn"],
+                    engine=engine,
+                    extraction=extraction,
+                )
+                payload["memories_used"] = [memory.to_dict() for memory in used]
+                if payload["extraction"].get("status") == "applied":
+                    payload["memory_written"] = [
+                        memory.to_dict()
+                        for memory in self.repo.list_memories(
+                            context["character"]["id"], context["branch"]
+                        )
+                        if memory.source_turn == context["turn"]
+                        and memory.source_id == context["user_message"]["id"]
+                    ]
+                else:
+                    payload["memory_written"] = []
 
         if stream_error is None:
             yield {"event": "done", "payload": payload}
@@ -1174,7 +1191,14 @@ class App:
             user_text,
             self.now(),
         )
-        reply = self.gateway.reply(spec, used, user_text, history=history)
+        with usage_context(
+            tenant_id=current_tenant(),
+            user_id=conversation["user_id"],
+            character_id=character["id"],
+            conversation_id=conversation_id,
+            turn_id=str(messages[assistant_index].get("turn") or ""),
+        ):
+            reply = self.gateway.reply(spec, used, user_text, history=history)
         delivered, screen_verdict = self._screen_reply(reply)
         critic = score_reply(spec, delivered)
 
@@ -1435,6 +1459,7 @@ class App:
             "events": False,
             "outbox": False,
             "proactive": False,
+            "usage": False,
         }
 
         transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
@@ -1474,6 +1499,13 @@ class App:
             truncated["proactive"] = truncated["proactive"] or len(rows) >= cap
             proactive.extend(row for row in rows if row.get("user_id") == user_id)
 
+        # Like moderation and outbox, the usage window is taken before the
+        # owner filter so a cut window reports itself in ``truncated`` rather
+        # than masquerading as an empty ledger (#149).
+        usage_rows = self.repo.list_usage_records(limit=cap)
+        truncated["usage"] = len(usage_rows) >= cap
+        usage = [row for row in usage_rows if row.get("user_id") == user_id]
+
         return {
             "generated_at": now,
             "user_id": user_id,
@@ -1487,6 +1519,7 @@ class App:
             "outbox": outbox,
             "subscriptions": subscriptions,
             "proactive": proactive,
+            "usage": usage,
             "truncated": truncated,
             "exemptions": dsar.export_exemptions(),
         }

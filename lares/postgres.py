@@ -23,11 +23,13 @@ from .dsar import event_owner_predicate
 from .errors import BadRequest
 from .memory import Memory
 from .repository import (
+    _USAGE_GROUP_BY,
     OUTBOX_FIELDS,
     SqliteRepository,
     _idempotency_keys_for_user,
     _json_references_user,
     _normalize_outbox_event,
+    _normalize_usage_record,
 )
 
 POSTGRES_SCHEMA = [
@@ -260,13 +262,44 @@ POSTGRES_SCHEMA = [
     "CREATE TABLE IF NOT EXISTS outbox_consumers (consumer TEXT NOT NULL, "
     "event_id TEXT NOT NULL, consumed_at DOUBLE PRECISION NOT NULL, "
     "PRIMARY KEY (consumer, event_id))",
+    """
+    CREATE TABLE IF NOT EXISTS usage_records (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        user_id TEXT,
+        character_id TEXT,
+        conversation_id TEXT,
+        turn_id TEXT,
+        trace_id TEXT,
+        attempt INTEGER NOT NULL DEFAULT 1,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_micros INTEGER NOT NULL DEFAULT 0,
+        price_version TEXT NOT NULL,
+        estimated INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'ok',
+        error_class TEXT,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_usage_tenant_created "
+    "ON usage_records(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_user_created "
+    "ON usage_records(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_conversation "
+    "ON usage_records(conversation_id, turn_id)",
 ]
 
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
     "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings, "
-    "outbox, outbox_consumers"
+    "outbox, outbox_consumers, usage_records"
 )
 
 
@@ -944,6 +977,179 @@ class PostgresRepository(SqliteRepository):
             for row in rows
         ]
 
+    # ------------------------------------------------------------------ usage
+    def append_usage_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_usage_record(record)
+        self._upsert(
+            "usage_records",
+            (
+                "id",
+                "tenant_id",
+                "user_id",
+                "character_id",
+                "conversation_id",
+                "turn_id",
+                "trace_id",
+                "attempt",
+                "provider",
+                "model",
+                "prompt_tokens",
+                "completion_tokens",
+                "cached_tokens",
+                "reasoning_tokens",
+                "cost_micros",
+                "price_version",
+                "estimated",
+                "status",
+                "error_class",
+                "latency_ms",
+                "created_at",
+            ),
+            "id",
+            (
+                value["id"],
+                value["tenant_id"],
+                value["user_id"],
+                value["character_id"],
+                value["conversation_id"],
+                value["turn_id"],
+                value["trace_id"],
+                value["attempt"],
+                value["provider"],
+                value["model"],
+                value["prompt_tokens"],
+                value["completion_tokens"],
+                value["cached_tokens"],
+                value["reasoning_tokens"],
+                value["cost_micros"],
+                value["price_version"],
+                value["estimated"],
+                value["status"],
+                value["error_class"],
+                value["latency_ms"],
+                value["created_at"],
+            ),
+        )
+        return value
+
+    def list_usage_records(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses = []
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM usage_records" + where +
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [
+            {
+                "id": row["id"],
+                "tenant_id": row["tenant_id"],
+                "user_id": row["user_id"],
+                "character_id": row["character_id"],
+                "conversation_id": row["conversation_id"],
+                "turn_id": row["turn_id"],
+                "trace_id": row["trace_id"],
+                "attempt": row["attempt"],
+                "provider": row["provider"],
+                "model": row["model"],
+                "prompt_tokens": row["prompt_tokens"],
+                "completion_tokens": row["completion_tokens"],
+                "cached_tokens": row["cached_tokens"],
+                "reasoning_tokens": row["reasoning_tokens"],
+                "cost_micros": row["cost_micros"],
+                "price_version": row["price_version"],
+                "estimated": row["estimated"],
+                "status": row["status"],
+                "error_class": row["error_class"],
+                "latency_ms": row["latency_ms"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def usage_totals(
+        self,
+        tenant_id: str,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        group_by: str = "model",
+    ) -> List[Dict[str, Any]]:
+        """Aggregate in SQL: a ledger report must never load the whole table."""
+
+        key_name = str(group_by or "model")
+        if key_name not in _USAGE_GROUP_BY:
+            raise BadRequest("usage group_by must be model, provider, day, or status")
+        column = {
+            "model": "model",
+            "provider": "provider",
+            "status": "status",
+            "day": "to_char(to_timestamp(created_at) AT TIME ZONE 'UTC', "
+            "'YYYY-MM-DD')",
+        }[key_name]
+        clauses = ["tenant_id = %s"]
+        params: List[Any] = [tenant_id]
+        if since is not None:
+            clauses.append("created_at >= %s")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= %s")
+            params.append(float(until))
+        rows = self._fetchall(
+            f"SELECT {column} AS group_key, COUNT(*) AS records, "
+            "COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, "
+            "COALESCE(SUM(completion_tokens), 0) AS completion_tokens, "
+            "COALESCE(SUM(cached_tokens), 0) AS cached_tokens, "
+            "COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens, "
+            "COALESCE(SUM(cost_micros), 0) AS cost_micros, "
+            "COALESCE(SUM(CASE WHEN estimated != 0 THEN 1 ELSE 0 END), 0) "
+            "AS estimated_records, "
+            "COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) "
+            "AS error_records "
+            "FROM usage_records WHERE " + " AND ".join(clauses) + " "
+            "GROUP BY group_key ORDER BY group_key",
+            tuple(params),
+        )
+        return [
+            {
+                "group": row["group_key"],
+                "records": int(row["records"]),
+                "prompt_tokens": int(row["prompt_tokens"]),
+                "completion_tokens": int(row["completion_tokens"]),
+                "cached_tokens": int(row["cached_tokens"]),
+                "reasoning_tokens": int(row["reasoning_tokens"]),
+                "cost_micros": int(row["cost_micros"]),
+                "estimated_records": int(row["estimated_records"]),
+                "error_records": int(row["error_records"]),
+            }
+            for row in rows
+        ]
+
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
         self._upsert(
@@ -1114,6 +1320,12 @@ class PostgresRepository(SqliteRepository):
         """
 
         statements = (
+            (
+                "usage",
+                "DELETE FROM usage_records WHERE user_id = %s OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id, user_id),
+            ),
             (
                 "embeddings",
                 "DELETE FROM memory_embeddings WHERE memory_id IN "
