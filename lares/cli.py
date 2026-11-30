@@ -421,19 +421,28 @@ def _event_handlers(app: Any, target: Optional[str]) -> Dict[str, Any]:
     """Resolve the dispatch handler map: the app registry or ``--handlers``."""
 
     if not target:
-        return dict(app.outbox_handlers())
-    module_name, _, attribute = target.partition(":")
-    if not module_name or not attribute:
-        raise ValueError(
-            "expected MODULE:ATTRIBUTE, got " + repr(target))
-    import importlib
+        handlers = dict(app.outbox_handlers())
+    else:
+        module_name, _, attribute = target.partition(":")
+        if not module_name or not attribute:
+            raise ValueError(
+                "expected MODULE:ATTRIBUTE, got " + repr(target))
+        import importlib
 
-    value = getattr(importlib.import_module(module_name), attribute)
-    handlers = value() if callable(value) and not isinstance(value, dict) else value
-    if not isinstance(handlers, dict):
+        value = getattr(importlib.import_module(module_name), attribute)
+        handlers = value() if callable(value) and not isinstance(value, dict) else value
+        if not isinstance(handlers, dict):
+            raise ValueError(
+                target + " resolved to " + type(handlers).__name__
+                + ", expected a dict of handlers")
+    # A mapping of non-callables would still be claimed and failed by the
+    # dispatcher, i.e. the same burn the empty map causes.
+    non_callable = sorted(
+        str(name) for name, handler in handlers.items() if not callable(handler)
+    )
+    if non_callable:
         raise ValueError(
-            target + " resolved to " + type(handlers).__name__
-            + ", expected a dict of handlers")
+            "non-callable handler(s): " + ", ".join(non_callable))
     return dict(handlers)
 
 

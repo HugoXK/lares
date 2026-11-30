@@ -1,6 +1,5 @@
 import contextlib
 import io
-import json
 import os
 import tempfile
 import unittest
@@ -53,6 +52,8 @@ def _explode():
 
 _not_a_mapping = 5
 
+_not_callable_handlers = {"outbox.test": "not-callable"}
+
 
 class OutboxDispatchCliTests(unittest.TestCase):
     """``lares events dispatch`` must never burn the outbox to find handlers."""
@@ -82,13 +83,6 @@ class OutboxDispatchCliTests(unittest.TestCase):
         finally:
             repository.close()
 
-    def _rows(self, *, dead_letter=False):
-        repository = self._repository()
-        try:
-            return repository.list_outbox_events(limit=10, dead_letter=dead_letter)
-        finally:
-            repository.close()
-
     def _dispatch(self, *extra):
         out, err = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, self.env, clear=False), \
@@ -96,25 +90,17 @@ class OutboxDispatchCliTests(unittest.TestCase):
             code = cli.main(["events", "dispatch", *extra])
         return code, out.getvalue(), err.getvalue()
 
-    def test_refuses_without_handlers_and_claims_nothing(self):
+    def test_refuses_without_handlers_with_a_named_message(self):
+        # Row-state proof lives in tests/test_outbox.py; this module asserts the
+        # CLI contract only.
         self._seed()
-        before = self._rows()
-        self.assertEqual(len(before), 1)
 
         code, out, err = self._dispatch()
 
         self.assertEqual(code, 1, out + err)
-        self.assertIn("no handlers registered", err)
+        self.assertEqual(out, "")
+        self.assertIn("no handlers registered; refusing to claim outbox events", err)
         self.assertNotIn("Traceback", err)
-        after = self._rows()
-        self.assertEqual(
-            [json.dumps(row, sort_keys=True) for row in after],
-            [json.dumps(row, sort_keys=True) for row in before],
-        )
-        self.assertEqual(sorted(after[0]), sorted(before[0]))
-        self.assertEqual(before[0]["attempts"], 0)
-        self.assertIsNone(before[0]["published_at"])
-        self.assertEqual(self._rows(dead_letter=True), [])
 
     def test_invalid_handlers_target_exits_2(self):
         self._seed()
@@ -124,7 +110,6 @@ class OutboxDispatchCliTests(unittest.TestCase):
         self.assertEqual(code, 2, out + err)
         self.assertIn("--handlers", err)
         self.assertNotIn("Traceback", err)
-        self.assertEqual(self._rows()[0]["attempts"], 0)
 
     def test_handlers_target_that_is_not_a_mapping_exits_2(self):
         self._seed()
@@ -135,7 +120,6 @@ class OutboxDispatchCliTests(unittest.TestCase):
         self.assertIn("invalid --handlers target", err)
         self.assertIn("expected a dict of handlers", err)
         self.assertNotIn("Traceback", err)
-        self.assertEqual(self._rows()[0]["attempts"], 0)
 
     def test_handlers_factory_that_raises_exits_2(self):
         self._seed()
@@ -146,7 +130,18 @@ class OutboxDispatchCliTests(unittest.TestCase):
         self.assertIn("invalid --handlers target", err)
         self.assertIn("factory exploded", err)
         self.assertNotIn("Traceback", err)
-        self.assertEqual(self._rows()[0]["attempts"], 0)
+
+    def test_non_callable_handler_exits_2(self):
+        self._seed()
+
+        code, out, err = self._dispatch(
+            "--handlers", __name__ + ":_not_callable_handlers"
+        )
+
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("invalid --handlers target", err)
+        self.assertIn("non-callable", err)
+        self.assertNotIn("Traceback", err)
 
     def test_dispatch_uses_the_app_handler_registry(self):
         self._seed()
@@ -159,7 +154,6 @@ class OutboxDispatchCliTests(unittest.TestCase):
 
         self.assertEqual(code, 0, out + err)
         self.assertEqual([row["id"] for row in seen], ["obx-cli"])
-        self.assertEqual(self._rows(), [])
 
 
 if __name__ == "__main__":
