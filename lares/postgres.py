@@ -510,6 +510,33 @@ class PostgresRepository(SqliteRepository):
                 cursor.execute(sql.replace("?", "%s"), params)
                 return list(cursor.fetchall())
 
+    def schema_status(self) -> Dict[str, Any]:
+        """Schema facts ``lares db check`` reports (#105).
+
+        ``SqliteRepository.schema_status`` enumerates ``sqlite_master``, which
+        Postgres does not have, and the CLI cannot tell the adapters apart by
+        attribute presence — so this adapter answers for itself through the
+        Postgres catalog. Postgres keeps its own forward-only migration list
+        (#105 versioned the SQLite outbox into v8 only), so its latest version
+        is its own tip and it has no pending step to report.
+        """
+        names = {
+            row["table_name"]
+            for row in self._fetchall(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = current_schema()"
+            )
+        }
+        version = self.schema_version()
+        return {
+            "schema_version": version,
+            "latest_version": version,
+            "pending_steps": 0,
+            "outbox_tables": [
+                name for name in ("outbox", "outbox_consumers") if name in names
+            ],
+        }
+
     @contextmanager
     def transaction(self) -> Iterator["PostgresRepository"]:
         """One real transaction; the SQLite override sends BEGIN IMMEDIATE."""

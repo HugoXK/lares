@@ -623,7 +623,7 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
         return int(row[0])
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 7)
+        self.assertEqual(self.repo.schema_version(), 8)
 
     def test_erase_succeeds_without_outbox_tables(self):
         # A database upgraded from before the outbox slice has schema v7 but
@@ -1183,3 +1183,58 @@ class InMemoryPruneJobsInterleavingTests(unittest.TestCase):
             repo.jobs,
             "prune_jobs' rebind resurrected a job hard_delete_user_data erased",
         )
+class OutboxSchemaMigrationTests(unittest.TestCase):
+    """#105: the outbox tables need a versioned step, not only a bootstrap."""
+
+    # Undo both the ``__init__`` bootstrap and the v8 row: the state a restored
+    # or partially migrated database is really in.
+    V7 = (
+        "DROP TABLE IF EXISTS outbox_consumers;"
+        "DROP TABLE IF EXISTS outbox;"
+        "DELETE FROM schema_migrations WHERE version >= 8;"
+    )
+
+    def _tables(self, repo):
+        return {
+            row["name"]
+            for row in repo._fetchall(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+
+    def test_v7_database_reaches_v8_through_migrate_alone(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        repo._connection.executescript(self.V7)
+        self.assertEqual(repo.schema_version(), 7)
+        self.assertEqual(repo.schema_status()["outbox_tables"], [])
+
+        repo.migrate()
+
+        self.assertEqual(repo.schema_version(), 8)
+        status = repo.schema_status()
+        self.assertEqual(status["pending_steps"], 0)
+        self.assertEqual(status["outbox_tables"], ["outbox", "outbox_consumers"])
+
+    def test_fresh_and_upgraded_installs_agree(self):
+        fresh = SqliteRepository(":memory:")
+        self.addCleanup(fresh.close)
+        upgraded = SqliteRepository(":memory:")
+        self.addCleanup(upgraded.close)
+        upgraded._connection.executescript(self.V7)
+        upgraded.migrate()
+
+        self.assertEqual(fresh.schema_version(), upgraded.schema_version())
+        self.assertEqual(self._tables(fresh), self._tables(upgraded))
+
+    def test_schema_status_counts_pending_steps_on_a_v7_database(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        repo._connection.executescript(self.V7)
+
+        status = repo.schema_status()
+
+        self.assertEqual(status["schema_version"], 7)
+        self.assertEqual(status["latest_version"], 8)
+        self.assertEqual(status["pending_steps"], 1)
+        self.assertEqual(status["outbox_tables"], [])

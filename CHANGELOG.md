@@ -8,7 +8,7 @@ record.
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
 - **Persistence**: `Repository` port with `InMemoryRepository`,
-  `SqliteRepository`, and optional `PostgresRepository` (schema v7, migrations,
+  `SqliteRepository`, and optional `PostgresRepository` (SQLite schema v8,
   idempotency table, tenant-scoped characters/conversations/billing/moderation,
   jobs table). The Postgres contract runs in CI against `postgres:16`.
 - **Service**: repository-backed `App` with injected clock, model, and policy.
@@ -17,6 +17,18 @@ record.
   (attempts + exponential backoff; streams retry only before the first token
   reaches the client) and `FallbackGateway` (secondary provider), composed in
   `build_gateway` from `LARES_MODEL_RETRIES` / `LARES_MODEL_FALLBACK_*`.
+- **Outbox schema v8 (#105)**: SQLite schema moves 7 → 8 with a forward-only
+  step that creates the `outbox` / `outbox_consumers` tables from the same
+  `OUTBOX_SCHEMA` DDL the bootstrap uses (`CREATE TABLE/INDEX IF NOT EXISTS`).
+  A v7 database that already has those tables upgrades as a no-op DDL replay
+  plus a version row, and queued rows and payloads survive. `lares db check`
+  now reports `schema_version`, `latest_version`, `pending_steps` and
+  `outbox_tables`; `PostgresRepository` answers that report from
+  `information_schema` instead of inheriting the SQLite `sqlite_master` query,
+  so `lares db check` / `lares db migrate` work again against Postgres (which
+  keeps its own migration list at v7 and creates the outbox tables through
+  idempotent DDL at connect time). No downgrade path; the two adapters report
+  their own version.
 - **Usage ledger (P02 slice 1, #4)**: opt-in `LARES_USAGE_LEDGER=1` writes one
   `usage_records` row per **provider attempt** — retries and a fallback create
   separate rows, priced by the model that actually answered. Integer
@@ -67,7 +79,8 @@ record.
 - **Pagination**: opaque cursor pagination on list endpoints with `limit` and
   `next_cursor`.
 - **OpenAPI**: versioned document served at `GET /openapi.json`.
-- **Migrations**: `lares db check` and `lares db migrate`; schema v7.
+- **Migrations**: `lares db check` and `lares db migrate`; SQLite schema v8
+  (Postgres keeps its own migration list at v7).
 - **Durable jobs**: `JobQueue` + `Worker` with pending/running/done/failed
   states, attempts, leases, retries, stale-job recovery, and CLI `lares worker`.
 - **Outbox (#74, #107, #118)**: `outbox` + `outbox_consumers` tables on SQLite
@@ -112,9 +125,9 @@ record.
   `erased` payload gains an `outbox` count — additive, no key is renamed.
   Matching is structural (`user_id`, the subject's conversation ids, message
   ids); another user's event is kept even when its free text mentions the
-  subject. `schema_version()` remains 7: the outbox tables arrive through
-  idempotent DDL at connect time, not a versioned migration (#105 tracks that
-  gap and there is no downgrade path).
+  subject. Postgres keeps `schema_version()` at 7: its outbox tables arrive
+  through idempotent DDL at connect time, while SQLite now versioned the same
+  tables into v8 (#105). Both are forward-only; there is no downgrade path.
 - **Model observability**: `lares_model_failures_total`,
   `lares_model_retries_total`, `lares_model_fallback_total`,
   `lares_stream_ttft_seconds`, and `lares_stream_errors_total`.

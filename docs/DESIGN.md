@@ -69,7 +69,7 @@ moderation, or proactive scheduling.
 - `users`, `characters`, `character_versions`, `conversations`, `messages`
 - `memories` (kind, text, provenance, branch, status)
 - `memory_embeddings` (relic id, model, vector) — separate in the reference
-  (`memory_embeddings`, schema v7), a pgvector column in production
+  (`memory_embeddings`, SQLite schema v8), a pgvector column in production
 - `memory_edges` (temporal, causal, contradicts, belongs_to_branch, sourced_from)
 - `relationships` (affinity, level, milestones)
 - `proactive_events` (candidate, utility, decision, delivery)

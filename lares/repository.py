@@ -32,7 +32,10 @@ from .errors import BadRequest
 from .memory import Memory
 from .runtime import LarState
 
-SCHEMA_VERSION = 7
+# Bumped for #105: the outbox tables moved out of the unversioned bootstrap so
+# a restored or partially migrated database reaches them through ``_migrate()``
+# alone, not only through ``__init__``'s additive ``executescript``.
+SCHEMA_VERSION = 8
 
 
 def _json_references_user(
@@ -1698,6 +1701,15 @@ class SqliteRepository:
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?)",
                 (time.time(),),
             )
+        if current < 8:
+            # #105: one forward-only step, reusing OUTBOX_SCHEMA so the DDL is
+            # not duplicated as a second literal. The __init__ bootstrap below
+            # stays as defence, but it is no longer the only creator.
+            self._connection.executescript(OUTBOX_SCHEMA)
+            self._connection.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?)",
+                (time.time(),),
+            )
         self._connection.commit()
 
     def migrate(self) -> None:
@@ -1709,6 +1721,24 @@ class SqliteRepository:
             "SELECT MAX(version) AS version FROM schema_migrations"
         )
         return int(row["version"] or 0) if row else 0
+
+    def schema_status(self) -> Dict[str, Any]:
+        """Schema facts ``lares db check`` reports (#105)."""
+        names = {
+            row["name"]
+            for row in self._fetchall(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        version = self.schema_version()
+        return {
+            "schema_version": version,
+            "latest_version": SCHEMA_VERSION,
+            "pending_steps": max(0, SCHEMA_VERSION - version),
+            "outbox_tables": [
+                name for name in ("outbox", "outbox_consumers") if name in names
+            ],
+        }
 
     def _execute(self, sql: str, params: Sequence[Any] = ()) -> None:
         with self._lock:

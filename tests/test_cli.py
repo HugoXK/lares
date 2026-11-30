@@ -42,8 +42,10 @@ class CliTests(unittest.TestCase):
         ), contextlib.redirect_stdout(buffer):
             code = cli.main(["db", "check"])
         self.assertEqual(code, 0)
-        self.assertIn("schema_version", buffer.getvalue())
-        self.assertIn("'schema_version': 7", buffer.getvalue())
+        output = buffer.getvalue()
+        self.assertIn("'schema_version': 8", output)
+        self.assertIn("'pending_steps': 0", output)
+        self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
 
 
 def _explode():

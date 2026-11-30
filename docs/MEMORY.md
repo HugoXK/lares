@@ -42,7 +42,8 @@ becomes a hybrid:
 relevance = 0.5 * jaccard + 0.5 * cosine(query_embedding, relic_embedding)
 ```
 
-Vectors live in the `memory_embeddings` table (schema v7) and never appear in
+Vectors live in the `memory_embeddings` table (schema v8 on SQLite; the Postgres
+adapter keeps its own migration list at v7) and never appear in
 API payloads. The default provider is a deterministic signed-hash projection of
 the token stream (offline, zero dependencies); setting
 `LARES_EMBEDDING_BASE_URL/_API_KEY/_MODEL` switches to any OpenAI-compatible

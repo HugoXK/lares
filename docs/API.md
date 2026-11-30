@@ -137,9 +137,12 @@ lares db check      # schema version + counts
 lares db migrate    # apply pending migrations (idempotent)
 ```
 
-The schema is at version 7 (tenancy, idempotency body hash/TTL, the durable jobs
-table, webhook events, and per-relic embeddings in `memory_embeddings`).
-Migrations are applied at startup and can be run explicitly in deployment jobs.
+Schema version 8 on SQLite (#105 moved the outbox tables
+`outbox`/`outbox_consumers` into a versioned step); Postgres keeps its own
+migration list at version 7 and creates the same outbox tables through
+idempotent DDL at connect time. `db check` also reports `latest_version`,
+`pending_steps` and `outbox_tables`. Migrations are applied at startup and can
+be run explicitly in deployment jobs.
 
 ## Streaming
 
