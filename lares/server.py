@@ -88,7 +88,9 @@ def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple
 
     Raises ``UnsupportedBindFamily`` when nothing in the resolved set is
     bindable on that ``AF_INET`` socket even after ``ipv4_mapped`` normalisation
-    (``::1``, ``::``, an IPv6-only name): that is a family this server cannot
+    (``::1``, ``::``, an IPv6-only name), and when a resolved entry is an IPv6
+    address that is not loopback: skipping it would accept a set that mixes a
+    public address with a loopback one. That is a family this server cannot
     bind, not an unsafe bind, and it is decided before any authentication gate.
     """
 
@@ -109,6 +111,8 @@ def loopback_bind_sockaddr(host: Optional[str], port: int = 0) -> Optional[tuple
             return None
         address = _bindable_ipv4_address(str(sockaddr[0]))
         if address is None:
+            if not _is_loopback_address(str(sockaddr[0])):
+                raise UnsupportedBindFamily(_unsupported_bind_family_message(host))
             continue
         if not _is_loopback_address(address):
             return None

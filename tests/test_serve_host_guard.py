@@ -82,6 +82,20 @@ class ClassificationTests(unittest.TestCase):
         for host in ("", None, "0.0.0.0", "::", "::1", "10.0.0.5", "2001:db8::1"):
             self.assertFalse(server_module.is_loopback_bind_host(host), repr(host))
 
+    def test_public_ipv6_in_a_mixed_set_rejects_the_whole_set(self):
+        # `#196` documents "every address it resolves to must be loopback"; a
+        # public IPv6 entry next to a loopback IPv4 one used to be skipped, so
+        # the set was accepted and the contract silently narrowed.
+        resolver = _resolve("2001:db8::1", "127.0.0.1")
+        with mock.patch("socket.getaddrinfo", resolver):
+            self.assertFalse(server_module.is_loopback_bind_host("mixed.example"))
+            with self.assertRaises(server_module.UnsupportedBindFamily) as raised:
+                server_module.loopback_bind_sockaddr("mixed.example", 0)
+        message = str(raised.exception)
+        self.assertIn("mixed.example", message)
+        self.assertNotIn("not loopback", message)
+        self.assertNotIn("would be reachable", message)
+
     def test_names_and_resolution_failures(self):
         cases = [
             (_resolve("127.0.0.1", "::1"), "localhost", True),
