@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -7,12 +8,14 @@ from lares.errors import UpstreamError
 from lares.llm import (
     DeterministicGateway,
     FallbackGateway,
+    OpenAICompatibleGateway,
     RetryingGateway,
     build_gateway,
 )
 from lares.memory import new_memory
 from lares.persona import PersonaSpec
 from lares.repository import InMemoryRepository
+from lares.service import App
 from lares.usage import (
     PRICE_BOOK_VERSION,
     ModelPrice,
@@ -208,6 +211,30 @@ class AttemptObservationTests(unittest.TestCase):
         self.assertEqual(rows[0]["estimated"], 1)
         self.assertGreater(rows[0]["completion_tokens"], 0)
 
+    def test_stream_disconnect_bills_only_the_delivered_lower_bound(self):
+        class TrickleGateway(RecordingGateway):
+            def stream_reply(self, spec, memories, user_text, history=()):
+                yield "one "
+                yield "two "
+                yield "three"
+
+        gateway = ObservedGateway(TrickleGateway(), self.recorder)
+        with usage_context(tenant_id="t", conversation_id="c"):
+            stream = gateway.stream_reply(SPEC, [], "hello")
+            self.assertEqual(next(stream), "one ")
+            stream.close()
+
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["estimated"], 1)
+        self.assertEqual(row["error_class"], "client_disconnect")
+        self.assertEqual(row["completion_tokens"], estimate_tokens("one "))
+        self.assertLess(
+            row["completion_tokens"], estimate_tokens("one two three")
+        )
+
     def test_build_gateway_observes_the_leaf(self):
         recorder = UsageRecorder(self.repo)
         gateway = build_gateway(
@@ -226,6 +253,134 @@ class AttemptObservationTests(unittest.TestCase):
         gateway = build_gateway(Config(model_retries=0))
         self.assertIsInstance(gateway, DeterministicGateway)
         self.assertEqual(self._rows(), [])
+
+
+class StreamCostParityTests(unittest.TestCase):
+    def test_include_usage_stream_and_non_stream_cost_match(self):
+        usage = {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 40},
+        }
+
+        class JsonResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                return json.dumps(
+                    {
+                        "model": "deepseek-chat",
+                        "choices": [{"message": {"content": "answer"}}],
+                        "usage": usage,
+                    }
+                ).encode("utf-8")
+
+        stream_lines = [
+            'data: {"model":"deepseek-chat","choices":'
+            '[{"delta":{"content":"answer"}}]}\n\n',
+            'data: {"model":"deepseek-chat","choices":[],"usage":'
+            + json.dumps(usage)
+            + "}\n\n",
+            "data: [DONE]\n\n",
+        ]
+
+        class StreamResponse:
+            def __init__(self):
+                self.data = "".join(stream_lines).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size=-1):
+                chunk, self.data = self.data[:size], self.data[size:]
+                return chunk
+
+        rows = []
+        for response, streamed in (
+            (JsonResponse(), False),
+            (StreamResponse(), True),
+        ):
+            repo = InMemoryRepository()
+            recorder = UsageRecorder(repo, clock=lambda: 100.0)
+            gateway = ObservedGateway(
+                OpenAICompatibleGateway(
+                    "https://example.test/v1", "key", "deepseek-chat"
+                ),
+                recorder,
+            )
+            with patch(
+                "lares.llm.urllib.request.urlopen", return_value=response
+            ):
+                with usage_context(tenant_id="t", conversation_id="c"):
+                    if streamed:
+                        "".join(gateway.stream_reply(SPEC, [], "hello"))
+                    else:
+                        gateway.reply(SPEC, [], "hello")
+            ledger = repo.list_usage_records(tenant_id="t")
+            self.assertEqual(len(ledger), 1)
+            rows.append(ledger[0])
+
+        non_stream, stream = rows
+        self.assertEqual(stream["cost_micros"], non_stream["cost_micros"])
+        self.assertEqual(stream["prompt_tokens"], non_stream["prompt_tokens"])
+        self.assertEqual(
+            stream["completion_tokens"], non_stream["completion_tokens"]
+        )
+        self.assertEqual(stream["cached_tokens"], non_stream["cached_tokens"])
+        self.assertEqual(stream["estimated"], 0)
+        self.assertEqual(stream["model"], "deepseek-chat")
+
+
+class StreamDisconnectServiceTests(unittest.TestCase):
+    def test_closing_the_handle_bills_the_partial_turn(self):
+        class Streamer:
+            name = "streamer"
+
+            def stream_reply(self, spec, memories, user_text, history=()):
+                yield "one "
+                yield "two "
+                yield "three"
+
+        repo = InMemoryRepository()
+        recorder = UsageRecorder(repo, clock=lambda: 100.0)
+        app = App(
+            repository=repo,
+            gateway=ObservedGateway(Streamer(), recorder),
+            clock=lambda: 100.0,
+        )
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": "keeper"}
+        )
+
+        handle = app.stream_message(conversation["id"], {"text": "hello"})
+        self.assertEqual(next(handle.events)["text"], "one ")
+        handle.events.close()
+
+        rows = repo.list_usage_records(tenant_id="default")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual(rows[0]["estimated"], 1)
+        self.assertEqual(rows[0]["error_class"], "client_disconnect")
+        self.assertEqual(rows[0]["completion_tokens"], estimate_tokens("one "))
+        self.assertEqual(rows[0]["conversation_id"], conversation["id"])
+        self.assertEqual(rows[0]["turn_id"], "1")
+        self.assertEqual(rows[0]["user_id"], "keeper")
+        self.assertEqual(rows[0]["character_id"], character["id"])
 
 
 class UsageConfigTests(unittest.TestCase):

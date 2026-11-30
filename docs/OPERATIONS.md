@@ -47,6 +47,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
 | `LARES_MODEL_FALLBACK_API_KEY` | unset | secondary provider API key |
 | `LARES_MODEL_FALLBACK_NAME` | unset | secondary model id (defaults to primary) |
+| `LARES_STREAM_INCLUDE_USAGE` | `true` | ask streaming providers for the final usage chunk |
 | `LARES_USAGE_LEDGER` | `false` | record one usage/cost row per provider attempt |
 | `LARES_ASYNC_EXTRACTION` | `false` | extraction runs on a background worker |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
@@ -251,7 +252,8 @@ docker compose --profile postgres --profile worker up
     unauthenticated, so per-tenant spend is read from the ledger rows (`tenant_id`
     there), never scraped from this series;
   - `lares_usage_estimated_total` — rows priced from a local estimate because
-    the provider omitted usage;
+    the provider omitted usage or the client disconnected before the final
+    usage chunk;
   - `lares_usage_ledger_failures_total` — best-effort writes that did not land;
     alert on any sustained increase, since the turn itself still succeeds.
 - Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
@@ -284,6 +286,15 @@ than silently dropped. When a provider reports both cached-token shapes,
 `prompt_tokens_details.cached_tokens` wins over `prompt_cache_hit_tokens`; the
 two are never summed, so a cache hit is priced once.
 
+Streaming requests ask for `stream_options.include_usage` by default and price
+the final usage chunk, so a streamed turn costs the same as the non-streaming
+call over the same fixture. Set `LARES_STREAM_INCLUDE_USAGE=false` only for a
+provider that rejects the field; those rows stay `estimated=1`. When a provider
+hard-rejects only that field with a 400/422, the gateway retries the stream once
+without it and remembers the capability for that process. When the client
+disconnects mid-stream the provider's final chunk never arrives, so the row
+bills the text actually delivered as a documented lower bound (`status="ok"`,
+`error_class="client_disconnect"`) instead of dropping the attempt.
 A streaming generator belongs to the context that created it. Resuming a
 `stream_reply()` generator from another thread -- the next `next()`, or a
 `close()` once it has started -- raises `ValueError: ... was created in a
