@@ -1,3 +1,5 @@
+import threading
+import time
 import unittest
 
 from lares.memory import new_memory
@@ -385,6 +387,50 @@ class RepositoryContract:
 class InMemoryRepositoryTests(RepositoryContract, unittest.TestCase):
     def make_repo(self):
         return InMemoryRepository()
+
+
+class InMemoryListMemoriesRaceTests(unittest.TestCase):
+    """#150: ``list_memories`` must not iterate the live ``memories`` dict."""
+
+    def test_list_memories_survives_a_concurrent_writer(self):
+        repo = InMemoryRepository()
+        for index in range(200):
+            repo.save_memory(
+                new_memory("fact", f"seed {index}", meta={"character_id": "lar_1"})
+            )
+
+        stop = threading.Event()
+
+        def writer():
+            index = 0
+            while not stop.is_set():
+                repo.save_memory(
+                    new_memory("fact", f"live {index}", meta={"character_id": "lar_1"})
+                )
+                index += 1
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 2.0
+        calls = 0
+        try:
+            while calls < 2000 and time.monotonic() < deadline:
+                memories = repo.list_memories("lar_1", "main")
+                calls += 1
+                # A swallowed exception must not pass: the rows must still be there.
+                self.assertGreaterEqual(len(memories), 200)
+                self.assertTrue(
+                    all(item.meta.get("character_id") == "lar_1" for item in memories)
+                )
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertGreater(calls, 0)
+
+        texts = {memory.text for memory in repo.list_memories("lar_1", "main")}
+        self.assertIn("seed 0", texts)
+        self.assertTrue(any(text.startswith("live ") for text in texts))
 
 
 class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):

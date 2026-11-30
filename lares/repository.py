@@ -542,7 +542,10 @@ class InMemoryRepository:
         include_all: bool = False,
     ) -> List[Memory]:
         result = []
-        for memory in self.memories.values():
+        # Snapshot the values view first: ``save_memory`` can run on another
+        # thread (async extraction) and mutating a dict mid-iteration raises
+        # ``RuntimeError: dictionary changed size during iteration`` (#150).
+        for memory in list(self.memories.values()):
             if character_id is not None and memory.meta.get("character_id") != character_id:
                 continue
             if branch is not None and memory.branch_id != branch:
