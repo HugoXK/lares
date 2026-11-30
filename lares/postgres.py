@@ -1436,6 +1436,27 @@ class PostgresRepository(SqliteRepository):
                             "DELETE FROM outbox WHERE id = ANY(%s)", (outbox_ids,)
                         )
                     erased["outbox"] = len(outbox_ids)
+                    cursor.execute("SELECT id, payload FROM jobs")
+                    job_ids = []
+                    for row in cursor.fetchall():
+                        payload = row["payload"]
+                        if isinstance(payload, str):
+                            try:
+                                payload = json.loads(payload)
+                            except (TypeError, ValueError):
+                                # Keep rows that cannot be inspected: erase
+                                # must never delete a job on unreadable JSON,
+                                # exactly like the outbox sweep above.
+                                continue
+                        if _json_references_user(
+                            payload, user_id, conversation_ids + message_ids
+                        ):
+                            job_ids.append(row["id"])
+                    if job_ids:
+                        cursor.execute(
+                            "DELETE FROM jobs WHERE id = ANY(%s)", (job_ids,)
+                        )
+                    erased["jobs"] = len(job_ids)
                     if marker is not None:
                         payload = dict(marker.get("payload") or {})
                         payload["erased"] = erased

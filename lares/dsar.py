@@ -29,6 +29,7 @@ ERASE_COVERED: Dict[str, str] = {
     "outbox": "outbox",
     "outbox_consumers": "outbox",
     "usage_records": "usage",
+    "jobs": "jobs",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -39,7 +40,6 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "lives in conversations/memories)"
     ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
-    "jobs": "durable job payload can embed user text; swept by the G1 slice in #120",
     "webhook_events": (
         "webhook envelope payload can embed user text; swept by the G2 slice in #120"
     ),
@@ -91,7 +91,10 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "to return for one subject"
     ),
     "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
-    "jobs": "durable job payload can embed user text; swept by the G1 slice in #120",
+    "jobs": (
+        "internal durable work record: erase clears it (#174), but export does "
+        "not carry a subject's queued work"
+    ),
     "webhook_events": (
         "webhook envelope payload can embed user text; swept by the G2 slice in #120"
     ),
@@ -116,6 +119,7 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "messages": "carried by conversations: every conversation embeds its messages",
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
     "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",
+    "jobs": "jobs: erase clears them; a queued job is internal work, not part of the subject record",
 }
 
 # Tables that are never the subject's own record on either side.

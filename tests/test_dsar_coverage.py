@@ -17,6 +17,7 @@ inventory is compared against it when ``LARES_TEST_POSTGRES_DSN`` is set.
 import json
 import os
 import re
+import time
 import unittest
 
 from lares import dsar
@@ -33,7 +34,9 @@ EXEMPTIONS = dsar.ERASE_EXEMPTIONS
 EXPORT_SECTIONS = dsar.EXPORT_SECTIONS
 EXPORT_EXEMPTIONS = dsar.EXPORT_EXEMPTIONS
 
-G_RESEARCH = ("jobs", "webhook_events", "lar_state")
+# Research slices that still sit in ERASE_EXEMPTIONS and must name their
+# slice. ``jobs`` left this list when #174 made it a covered erase class.
+G_RESEARCH = ("webhook_events", "lar_state")
 
 # Exemptions whose reason is a permanent property of the table rather than a
 # follow-up slice. Every other exemption must cite ``#<issue>`` so the entry
@@ -249,6 +252,13 @@ def _seed(repo, tag: str):
             "price_version": "coverage",
         }
     )
+    repo.enqueue_job(
+        {
+            "id": "job-" + tag,
+            "type": "coverage.event",
+            "payload": {"user_id": user},
+        }
+    )
     return user, character, conversation, memory
 
 
@@ -422,6 +432,110 @@ class PostgresEraseCoverageTests(unittest.TestCase):
             _assert_erased(self, repository, _seed(repository, "postgres"))
         finally:
             repository.close()
+
+
+JOBS_SUBJECT = "job-subject"
+JOBS_DECOY = "job-decoy"
+JOBS_ANON = "job-anon"
+
+
+class JobsEraseTests(unittest.TestCase):
+    """G1 of #120: a job payload is subject data and is swept structurally (#174).
+
+    The job table carries no ``user_id`` column, so the sweep can only match the
+    payload the way the outbox sweep does: by ``user_id``/identifier fields, not
+    by substring. A decoy whose prose mentions another user, and a job with no
+    linkage at all, must both survive and stay runnable.
+    """
+
+    def _seed_jobs(self, repository):
+        repository.enqueue_job(
+            {
+                "id": JOBS_SUBJECT,
+                "type": "care",
+                "payload": {"user_id": "u-1", "text": "u-1-private"},
+            }
+        )
+        repository.enqueue_job(
+            {
+                "id": JOBS_DECOY,
+                "type": "care",
+                "payload": {"user_id": "u-2", "text": "u-2-private"},
+            }
+        )
+        repository.enqueue_job(
+            {"id": JOBS_ANON, "type": "care", "payload": {"note": "no linkage"}}
+        )
+
+    def _assert_swept(self, repository):
+        erased = repository.hard_delete_user_data("u-1")
+
+        remaining = {job["id"] for job in repository.list_jobs(limit=100)}
+        self.assertNotIn(
+            JOBS_SUBJECT, remaining, "the subject's job survived the erase"
+        )
+        self.assertEqual(remaining, {JOBS_DECOY, JOBS_ANON})
+        self.assertIn("jobs", erased, "erased result must count the jobs sweep")
+        self.assertEqual(erased["jobs"], 1)
+
+        claimed = repository.claim_job(now=time.time() + 1.0, lease=60.0)
+        self.assertIsNotNone(claimed, "the surviving jobs must still be claimable")
+        self.assertIn(claimed["id"], {JOBS_DECOY, JOBS_ANON})
+
+    def test_inmemory_sweeps_the_subject_job(self):
+        repository = InMemoryRepository()
+        self._seed_jobs(repository)
+        self._assert_swept(repository)
+
+    def test_sqlite_sweeps_the_subject_job(self):
+        repository = SqliteRepository(":memory:")
+        try:
+            self._seed_jobs(repository)
+            self._assert_swept(repository)
+        finally:
+            repository.close()
+
+    def test_sqlite_keeps_a_job_whose_payload_is_not_json(self):
+        repository = SqliteRepository(":memory:")
+        try:
+            repository._connection.execute(
+                "INSERT INTO jobs (id, tenant_id, type, payload, status, attempts, "
+                "max_attempts, available_at, locked_at, error, created_at, updated_at) "
+                "VALUES (?, 'default', 'care', ?, 'pending', 0, 3, 1.0, NULL, NULL, "
+                "1.0, 1.0)",
+                ("job-unreadable", "not json {u-1"),
+            )
+            repository._connection.commit()
+
+            erased = repository.hard_delete_user_data("u-1")
+
+            self.assertEqual(erased["jobs"], 0)
+            rows = repository._connection.execute("SELECT id FROM jobs").fetchall()
+            self.assertIn(
+                "job-unreadable",
+                {row["id"] for row in rows},
+                "erase must never delete a job on unreadable JSON",
+            )
+        finally:
+            repository.close()
+
+    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    def test_postgres_sweeps_the_subject_job(self):
+        from lares.postgres import PostgresRepository
+
+        repository = PostgresRepository(DSN)
+        try:
+            self._seed_jobs(repository)
+            self._assert_swept(repository)
+        finally:
+            repository.close()
+
+
+class JobsInventoryTests(unittest.TestCase):
+    def test_jobs_is_covered_and_no_longer_exempt(self):
+        self.assertIn("jobs", dsar.ERASE_COVERED)
+        self.assertNotIn("jobs", dsar.ERASE_EXEMPTIONS)
+        self.assertEqual(dsar.ERASE_COVERED["jobs"], "jobs")
 
 
 class ExportSymmetryTests(unittest.TestCase):

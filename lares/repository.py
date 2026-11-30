@@ -1155,6 +1155,19 @@ class InMemoryRepository:
         ]
         erased["usage"] = before_usage - len(self.usage_records)
 
+        job_ids = [
+            job_id
+            for job_id, job in self.jobs.copy().items()
+            if _json_references_user(
+                job.get("payload"),
+                user_id,
+                conversation_ids + message_ids,
+            )
+        ]
+        for job_id in job_ids:
+            del self.jobs[job_id]
+        erased["jobs"] = len(job_ids)
+
         relationship_keys = [
             key for key in list(self.relationships) if key[1] == user_id
         ]
@@ -2741,6 +2754,31 @@ class SqliteRepository:
                                 (event_id,),
                             )
                 erased["outbox"] = len(outbox_ids)
+                job_ids = []
+                has_jobs = self._connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'jobs'"
+                ).fetchone() is not None
+                if has_jobs:
+                    for row in self._connection.execute(
+                        "SELECT id, payload FROM jobs"
+                    ):
+                        try:
+                            payload = json.loads(row["payload"] or "{}")
+                        except (TypeError, ValueError):
+                            # Keep rows that cannot be inspected: erase must
+                            # never delete a job on unreadable JSON, exactly
+                            # like the outbox sweep above.
+                            continue
+                        if _json_references_user(
+                            payload, user_id, conversation_ids + message_ids
+                        ):
+                            job_ids.append(row["id"])
+                    for job_id in job_ids:
+                        self._connection.execute(
+                            "DELETE FROM jobs WHERE id = ?", (job_id,)
+                        )
+                erased["jobs"] = len(job_ids)
                 if marker is not None:
                     self._insert_event(marker, erased)
                 self._connection.commit()
