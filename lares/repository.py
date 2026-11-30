@@ -452,6 +452,7 @@ class InMemoryRepository:
         self.outbox: List[Dict[str, Any]] = []
         self.outbox_consumers: Dict[Tuple[str, str], float] = {}
         self._outbox_lock = threading.RLock()
+        self._list_lock = threading.RLock()
 
     def save_character(self, character: Dict[str, Any]) -> None:
         value = copy.deepcopy(character)
@@ -578,7 +579,8 @@ class InMemoryRepository:
         return LarState.from_dict(state.to_dict()) if state else None
 
     def append_event(self, event: Dict[str, Any]) -> None:
-        self.events.append(_identified(event, "evt_"))
+        with self._list_lock:
+            self.events.append(_identified(event, "evt_"))
 
     def list_events(
         self,
@@ -606,7 +608,8 @@ class InMemoryRepository:
         return [copy.deepcopy(event) for event in values[-limit:]][::-1]
 
     def append_proactive(self, event: Dict[str, Any]) -> None:
-        self.proactive.append(_identified(event, "pro_"))
+        with self._list_lock:
+            self.proactive.append(_identified(event, "pro_"))
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         if limit <= 0:
@@ -635,7 +638,8 @@ class InMemoryRepository:
     def append_transaction(self, transaction: Dict[str, Any]) -> None:
         value = copy.deepcopy(transaction)
         value.setdefault("tenant_id", "default")
-        self.transactions.append(_identified(value, "txn_"))
+        with self._list_lock:
+            self.transactions.append(_identified(value, "txn_"))
 
     def list_transactions(
         self,
@@ -656,7 +660,8 @@ class InMemoryRepository:
     def append_moderation(self, log: Dict[str, Any]) -> None:
         value = copy.deepcopy(log)
         value.setdefault("tenant_id", "default")
-        self.moderation.append(_identified(value, "mod_"))
+        with self._list_lock:
+            self.moderation.append(_identified(value, "mod_"))
 
     def list_moderation(
         self, limit: int = 100, tenant_id: Optional[str] = None
@@ -862,19 +867,26 @@ class InMemoryRepository:
         caller-supplied repository implementations that can do so atomically.
         The in-memory store has no transaction, so it appends the marker after
         the deletions, exactly like the previous service-level behaviour.
+
+        Concurrency: mapping collections are read through an atomic ``.copy()``
+        snapshot and the four list collections are rebuilt in place under
+        ``_list_lock`` (also taken by their writers), so a row present at the
+        snapshot is erased with the subject and a row written after the snapshot
+        is still present when the erase returns. The erase never raises on a
+        concurrent insert and never drops a row it did not select.
         """
 
         erased: Dict[str, int] = {}
 
         conversation_ids = [
             conversation_id
-            for conversation_id, conversation in self.conversations.items()
+            for conversation_id, conversation in self.conversations.copy().items()
             if conversation.get("user_id") == user_id
         ]
 
         memory_ids = [
             memory_id
-            for memory_id, memory in self.memories.items()
+            for memory_id, memory in self.memories.copy().items()
             if memory.meta.get("user_id") == user_id
         ]
         for memory_id in memory_ids:
@@ -903,7 +915,7 @@ class InMemoryRepository:
         idempotency_keys = _idempotency_keys_for_user(
             (
                 (key, value.get("response"))
-                for key, value in self.idempotency.items()
+                for key, value in self.idempotency.copy().items()
             ),
             user_id,
             conversation_ids,
@@ -942,19 +954,25 @@ class InMemoryRepository:
             del self.relationships[key]
         erased["relationships"] = len(relationship_keys)
 
-        before = len(self.transactions)
-        self.transactions = [
-            transaction
-            for transaction in self.transactions
-            if transaction.get("user_id") != user_id
-        ]
-        erased["transactions"] = before - len(self.transactions)
+        with self._list_lock:
+            removed = [
+                index
+                for index, transaction in enumerate(self.transactions)
+                if transaction.get("user_id") == user_id
+            ]
+            for index in reversed(removed):
+                del self.transactions[index]
+            erased["transactions"] = len(removed)
 
-        before = len(self.moderation)
-        self.moderation = [
-            log for log in self.moderation if log.get("reporter_id") != user_id
-        ]
-        erased["moderation"] = before - len(self.moderation)
+        with self._list_lock:
+            removed = [
+                index
+                for index, log in enumerate(self.moderation)
+                if log.get("reporter_id") == user_id
+            ]
+            for index in reversed(removed):
+                del self.moderation[index]
+            erased["moderation"] = len(removed)
 
         subscription_keys = [
             key for key in list(self.subscriptions) if key[1] == user_id
@@ -963,51 +981,53 @@ class InMemoryRepository:
             del self.subscriptions[key]
         erased["subscriptions"] = len(subscription_keys)
 
-        before = len(self.proactive)
-        self.proactive = [
-            event for event in self.proactive if event.get("user_id") != user_id
-        ]
-        erased["proactive"] = before - len(self.proactive)
+        with self._list_lock:
+            removed = [
+                index
+                for index, event in enumerate(self.proactive)
+                if event.get("user_id") == user_id
+            ]
+            for index in reversed(removed):
+                del self.proactive[index]
+            erased["proactive"] = len(removed)
 
-        before_embeddings = len(self.embeddings)
-        surviving_ids = set(self.memories)
-        self.embeddings = {
-            memory_id: value
-            for memory_id, value in self.embeddings.items()
-            if memory_id in surviving_ids
-        }
-        erased["embeddings"] = before_embeddings - len(self.embeddings)
+        surviving_ids = set(self.memories.copy())
+        embedding_ids = [
+            memory_id
+            for memory_id in self.embeddings.copy()
+            if memory_id not in surviving_ids
+        ]
+        for memory_id in embedding_ids:
+            del self.embeddings[memory_id]
+        erased["embeddings"] = len(embedding_ids)
 
         session_ids = set(conversation_ids)
-        kept_events: List[Dict[str, Any]] = []
-        removed_events = 0
-        for event in self.events:
-            payload = event.get("payload") or {}
-            if event.get("type") == "dsar.erased":
-                # The audit trail of an erasure survives the erasure.
-                kept_events.append(event)
-                continue
-            if (
-                event.get("session_id") in session_ids
-                or payload.get("user_id") == user_id
-            ):
-                removed_events += 1
-                continue
-            kept_events.append(event)
-        self.events = kept_events
-        erased["events"] = removed_events
+        with self._list_lock:
+            removed = [
+                index
+                for index, event in enumerate(self.events)
+                if event.get("type") != "dsar.erased"
+                and (
+                    event.get("session_id") in session_ids
+                    or (event.get("payload") or {}).get("user_id") == user_id
+                )
+            ]
+            for index in reversed(removed):
+                del self.events[index]
+            erased["events"] = len(removed)
         if marker is not None:
             payload = dict(marker.get("payload") or {})
             payload["erased"] = erased
-            self.events.append(
-                {
-                    "id": marker.get("id") or ("evt_" + uuid.uuid4().hex[:16]),
-                    "session_id": marker.get("session_id"),
-                    "type": marker["type"],
-                    "payload": payload,
-                    "created_at": float(marker.get("created_at", time.time())),
-                }
-            )
+            with self._list_lock:
+                self.events.append(
+                    {
+                        "id": marker.get("id") or ("evt_" + uuid.uuid4().hex[:16]),
+                        "session_id": marker.get("session_id"),
+                        "type": marker["type"],
+                        "payload": payload,
+                        "created_at": float(marker.get("created_at", time.time())),
+                    }
+                )
         return erased
 
     # -------------------------------------------------------------- embeddings
