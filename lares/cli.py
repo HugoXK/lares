@@ -810,13 +810,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             if args.action == "migrate":
                 repository.migrate()
-            print(
-                {
-                    "database": config.database_url,
-                    "schema_version": repository.schema_version(),
-                    "stats": repository.stats(),
-                }
-            )
+            report: Dict[str, Any] = {"database": config.database_url}
+            describe = getattr(repository, "schema_status", None)
+            if describe is None:
+                # Postgres and the in-memory store keep the plain field.
+                report["schema_version"] = repository.schema_version()
+            else:
+                report.update(describe())
+            report["stats"] = repository.stats()
+            print(report)
         finally:
             repository.close()
         return 0

@@ -102,6 +102,8 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
         return repository
 
     def test_schema_version(self):
+        # PostgresRepository inherits schema_version() but keeps its own
+        # migration list; #105 only moved the SQLite outbox into v8.
         self.assertEqual(self.repo.schema_version(), 7)
 
     def faulty_connection(self, real, fail_on):
