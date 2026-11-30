@@ -220,6 +220,7 @@ class RepositoryContract:
             {
                 "tenant_id": "a",
                 "user_id": "u1",
+                "character_id": "char-1",
                 "conversation_id": "conv-1",
                 "turn_id": "1",
                 "attempt": 1,
@@ -230,7 +231,7 @@ class RepositoryContract:
                 "cached_tokens": 200,
                 "cost_micros": 850,
                 "price_version": "test-v1",
-                "estimated": 0,
+                "estimated": 1,
                 "status": "ok",
                 "created_at": 10.0,
             }
@@ -239,6 +240,7 @@ class RepositoryContract:
             {
                 "tenant_id": "a",
                 "user_id": "u1",
+                "character_id": "char-1",
                 "conversation_id": "conv-1",
                 "turn_id": "1",
                 "attempt": 1,
@@ -286,10 +288,21 @@ class RepositoryContract:
         }
         self.assertEqual(totals["deepseek-chat"]["cost_micros"], 850)
         self.assertEqual(totals["deepseek-chat"]["prompt_tokens"], 1000)
+        self.assertEqual(totals["deepseek-chat"]["estimated_records"], 1)
+        self.assertEqual(totals["deepseek-chat"]["estimated_cost_micros"], 850)
+        self.assertEqual(totals["deepseek-chat"]["unbilled_records"], 0)
         self.assertEqual(totals["deepseek-reasoner"]["error_records"], 1)
+        self.assertEqual(totals["deepseek-reasoner"]["unbilled_records"], 1)
         self.assertEqual(
             self.repo.usage_totals("a", group_by="day")[0]["records"], 2
         )
+        characters = self.repo.usage_totals("a", group_by="character")
+        self.assertEqual([row["group"] for row in characters], ["char-1"])
+        self.assertEqual(characters[0]["records"], 2)
+        self.assertEqual(self.repo.list_usage_tenants(), ["a", "b"])
+        self.assertEqual(self.repo.list_usage_tenants(since=10.5), ["a", "b"])
+        self.assertEqual(self.repo.list_usage_tenants(since=11.5), ["b"])
+        self.assertEqual(self.repo.list_usage_tenants(since=13.0), [])
 
         erased = self.repo.hard_delete_user_data("u1")
         self.assertEqual(erased["usage"], 2)
