@@ -284,6 +284,14 @@ than silently dropped. When a provider reports both cached-token shapes,
 `prompt_tokens_details.cached_tokens` wins over `prompt_cache_hit_tokens`; the
 two are never summed, so a cache hit is priced once.
 
+A streaming generator belongs to the context that created it. Resuming a
+`stream_reply()` generator from another thread -- the next `next()`, or a
+`close()` once it has started -- raises `ValueError: ... was created in a
+different Context`. That is a `contextvars` limitation of the suspend/resume
+machinery, not usage accounting: the attempt is still recorded, as an
+`estimated` row with `status = error`, so its spend shows up as an estimate
+rather than being silently dropped or billed to another call.
+
 Ledger writes are best-effort: a database error increments
 `lares_usage_ledger_failures_total` and never fails the user's turn. Inspect the
 ledger directly until the `lares usage report` slice lands:
