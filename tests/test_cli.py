@@ -47,6 +47,10 @@ class CliTests(unittest.TestCase):
         self.assertIn("'schema_version': 7", buffer.getvalue())
 
 
+def _explode():
+    raise RuntimeError("factory exploded")
+
+
 class OutboxDispatchCliTests(unittest.TestCase):
     """``lares events dispatch`` must never burn the outbox to find handlers."""
 
@@ -116,6 +120,17 @@ class OutboxDispatchCliTests(unittest.TestCase):
 
         self.assertEqual(code, 2, out + err)
         self.assertIn("--handlers", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self._rows()[0]["attempts"], 0)
+
+    def test_handlers_factory_that_raises_exits_2(self):
+        self._seed()
+
+        code, out, err = self._dispatch("--handlers", __name__ + ":_explode")
+
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("invalid --handlers target", err)
+        self.assertIn("factory exploded", err)
         self.assertNotIn("Traceback", err)
         self.assertEqual(self._rows()[0]["attempts"], 0)
 

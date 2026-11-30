@@ -481,9 +481,12 @@ def _events(args: argparse.Namespace) -> int:
     # so refuse before the first claim instead.
     app = build_app(config)
     try:
+        target = getattr(args, "handlers", None)
         try:
-            handlers = _event_handlers(app, getattr(args, "handlers", None))
-        except (ImportError, AttributeError, ValueError) as error:
+            handlers = _event_handlers(app, target)
+        except Exception as error:  # a user-supplied target must never leak a traceback
+            if target is None:
+                raise
             print("invalid --handlers target: " + str(error), file=sys.stderr)
             return 2
         if not handlers:
