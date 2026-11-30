@@ -41,8 +41,16 @@ bench-multilingual:
 serve:
 	python3 -m lares serve --port 8787
 
+# Coverage exit codes are load-bearing: a threshold failure must fail `make coverage`
+# / `make ci`. A missing coverage binary is the only skip (visible message, exit 0);
+# CI's `coverage` job installs it and stays the authoritative gate.
 coverage:
-	@command -v coverage >/dev/null 2>&1 && coverage run -m unittest discover -s tests && coverage report --fail-under=80 || echo "coverage not installed; skipping"
+	@if ! command -v coverage >/dev/null 2>&1; then \
+		echo "coverage not installed; skipping (local advisory only; CI coverage job is authoritative)"; \
+	else \
+		coverage run -m unittest discover -s tests && \
+		coverage report --fail-under=80; \
+	fi
 
 load:
 	python3 scripts/load_test.py --requests 500 --concurrency 20
