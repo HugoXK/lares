@@ -552,3 +552,261 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _InjectOnItems(dict):
+    """A dict whose ``items()`` inserts one row on the second ``next()``.
+
+    Models a writer landing mid-iteration: CPython raises
+    ``RuntimeError: dictionary changed size during iteration`` on the next step.
+    """
+
+    def __init__(self, seed, inject):
+        super().__init__(seed)
+        self._inject = inject
+        self.fired = False
+
+    def items(self):
+        def generate():
+            for index, key in enumerate(dict.keys(self)):
+                if index == 1 and not self.fired:
+                    self.fired = True
+                    self._inject()
+                yield key, dict.__getitem__(self, key)
+
+        return generate()
+
+
+class _InjectOnIter(dict):
+    """Same injection, on ``__iter__`` (the ``set(self.memories)`` site)."""
+
+    def __init__(self, seed, inject):
+        super().__init__(seed)
+        self._inject = inject
+        self.fired = False
+
+    def __iter__(self):
+        def generate():
+            for index, key in enumerate(dict.keys(self)):
+                if index == 1 and not self.fired:
+                    self.fired = True
+                    self._inject()
+                yield key
+
+        return generate()
+
+
+class _AppendOnStop(list):
+    """Appends one row when iteration stops: a writer landing in the rebuild."""
+
+    def __init__(self, seed, extra):
+        super().__init__(seed)
+        self._extra = extra
+        self.fired = False
+
+    def __iter__(self):
+        for item in list.__iter__(self):
+            yield item
+        if not self.fired:
+            self.fired = True
+            self.append(self._extra)
+
+
+class InMemoryHardDeleteSnapshotTests(unittest.TestCase):
+    """#160: ``hard_delete_user_data`` must snapshot each collection first."""
+
+    @staticmethod
+    def _conversation(conversation_id, user_id):
+        return {
+            "id": conversation_id,
+            "character_id": "lar_1",
+            "user_id": user_id,
+            "branch_id": "main",
+            "parent_id": None,
+            "turn": 1,
+            "created_at": 1.0,
+        }
+
+    @staticmethod
+    def _memory(text, user_id="u1"):
+        return new_memory("fact", text, meta={"user_id": user_id})
+
+    def test_conversations_items_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_conversation(self._conversation("conv_u1", "u1"))
+        repo.save_conversation(self._conversation("conv_u2", "u2"))
+        repo.conversations = _InjectOnItems(
+            dict(repo.conversations),
+            lambda: repo.save_conversation(self._conversation("conv_live", "u2")),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["conversations"], 1)
+        self.assertNotIn("conv_u1", repo.conversations)
+        self.assertIn("conv_u2", repo.conversations)
+
+    def test_memories_items_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_memory(self._memory("one"))
+        repo.save_memory(self._memory("two"))
+        repo.save_memory(self._memory("other", user_id="u2"))
+        repo.memories = _InjectOnItems(
+            dict(repo.memories),
+            lambda: repo.save_memory(self._memory("live", user_id="u2")),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["memories"], 2)
+        self.assertTrue(
+            all(
+                memory.meta.get("user_id") != "u1"
+                for memory in repo.memories.values()
+            )
+        )
+
+    def test_idempotency_items_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_idempotency(
+            "k-u1", "POST", "/v1/messages", 200,
+            {"reply": "hi", "relationship": {"user_id": "u1"}},
+        )
+        repo.save_idempotency(
+            "k-u2", "POST", "/v1/messages", 200,
+            {"reply": "hi", "relationship": {"user_id": "u2"}},
+        )
+        repo.idempotency = _InjectOnItems(
+            dict(repo.idempotency),
+            lambda: repo.save_idempotency(
+                "k-live", "POST", "/v1/messages", 200, {"reply": "live"}
+            ),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["idempotency"], 1)
+        self.assertIsNone(repo.get_idempotency("k-u1"))
+        self.assertIsNotNone(repo.get_idempotency("k-u2"))
+
+    def test_embeddings_items_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_embedding("mem_a", "model", [0.1])
+        repo.save_embedding("mem_b", "model", [0.2])
+        repo.embeddings = _InjectOnItems(
+            dict(repo.embeddings),
+            lambda: repo.save_embedding("mem_live", "model", [0.3]),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["embeddings"], 2)
+
+    def test_set_of_memories_is_snapshotted(self):
+        repo = InMemoryRepository()
+        repo.save_memory(self._memory("subject"))
+        repo.save_memory(self._memory("other one", user_id="u2"))
+        repo.save_memory(self._memory("other two", user_id="u2"))
+        repo.memories = _InjectOnIter(
+            dict(repo.memories),
+            lambda: repo.save_memory(self._memory("live", user_id="u2")),
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["memories"], 1)
+
+    def test_memory_saved_after_the_snapshot_survives(self):
+        repo = InMemoryRepository()
+        for text in ("one", "two"):
+            repo.save_memory(self._memory(text))
+        saved = {}
+
+        class _DeleteHookDict(dict):
+            def __delitem__(inner, key):
+                if not saved:
+                    saved["memory"] = new_memory(
+                        "fact", "saved during erase", meta={"user_id": "u1"}
+                    )
+                    repo.save_memory(saved["memory"])
+                dict.__delitem__(inner, key)
+
+        repo.memories = _DeleteHookDict(dict(repo.memories))
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["memories"], 2)
+        self.assertIn(saved["memory"].id, repo.memories)
+
+    def test_transactions_keep_a_row_appended_when_iteration_stops(self):
+        repo = InMemoryRepository()
+        repo.transactions = _AppendOnStop(
+            [
+                {"id": "txn_1", "user_id": "u1", "amount": 1},
+                {"id": "txn_2", "user_id": "u1", "amount": 2},
+                {"id": "txn_3", "user_id": "u2", "amount": 3},
+            ],
+            {"id": "txn_late", "user_id": "u2", "amount": 4},
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["transactions"], 2)
+        self.assertEqual(
+            [row["id"] for row in repo.transactions], ["txn_3", "txn_late"]
+        )
+
+    def test_moderation_keeps_a_row_appended_when_iteration_stops(self):
+        repo = InMemoryRepository()
+        repo.moderation = _AppendOnStop(
+            [
+                {"id": "mod_1", "reporter_id": "u1"},
+                {"id": "mod_2", "reporter_id": "u2"},
+            ],
+            {"id": "mod_late", "reporter_id": "u2"},
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["moderation"], 1)
+        self.assertEqual(
+            [row["id"] for row in repo.moderation], ["mod_2", "mod_late"]
+        )
+
+    def test_proactive_keeps_a_row_appended_when_iteration_stops(self):
+        repo = InMemoryRepository()
+        repo.proactive = _AppendOnStop(
+            [
+                {"id": "pro_1", "user_id": "u1"},
+                {"id": "pro_2", "user_id": "u2"},
+            ],
+            {"id": "pro_late", "user_id": "u2"},
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["proactive"], 1)
+        self.assertEqual(
+            [row["id"] for row in repo.proactive], ["pro_2", "pro_late"]
+        )
+
+    def test_events_keep_a_row_appended_when_iteration_stops(self):
+        repo = InMemoryRepository()
+        repo.save_conversation(self._conversation("conv_u1", "u1"))
+        repo.events = _AppendOnStop(
+            [
+                {"id": "evt_u1", "session_id": "conv_u1", "type": "billing.coins",
+                 "payload": {}, "created_at": 1.0},
+                {"id": "evt_u2", "session_id": "conv_u2", "type": "billing.coins",
+                 "payload": {}, "created_at": 2.0},
+            ],
+            {"id": "evt_late", "session_id": "conv_u2", "type": "billing.coins",
+             "payload": {}, "created_at": 3.0},
+        )
+
+        erased = repo.hard_delete_user_data("u1")
+
+        self.assertEqual(erased["events"], 1)
+        self.assertEqual(
+            [event["id"] for event in repo.events], ["evt_u2", "evt_late"]
+        )
