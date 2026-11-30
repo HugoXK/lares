@@ -1,6 +1,9 @@
-"""Table-driven DSAR coverage guard (slice G5 of #120).
+"""Table-driven DSAR coverage guard (slice G5 + G4 of #120).
 
-The inventory below is the reviewable data structure: every table that the
+The inventory lives in :mod:`lares.dsar`, and both sides are checked here: every
+table that the runtime schema can create must be erased **and** either exported
+or carry a named exemption, and the erase-only counters must be named too.
+Every table that the
 runtime schema can create (``lares.repository.SCHEMA_V1`` / ``OUTBOX_SCHEMA``
 plus the migrations applied by ``SqliteRepository``) must either be covered by
 an erase assertion or carry an explicit, reasoned exemption. Adding a table is
@@ -11,43 +14,24 @@ truth (``sqlite_master`` after the adapter applies the DDL), and the Postgres
 inventory is compared against it when ``LARES_TEST_POSTGRES_DSN`` is set.
 """
 
+import json
 import os
 import re
 import unittest
 
+from lares import dsar
 from lares.memory import Memory
 from lares.repository import InMemoryRepository, SqliteRepository
+from lares.service import App
 
 DSN = os.environ.get("LARES_TEST_POSTGRES_DSN")
 
-# table -> key in ``hard_delete_user_data``'s ``erased`` result. The outbox
-# offsets ride on the envelope ids, so they share the outbox counter.
-COVERED = {
-    "memory_embeddings": "embeddings",
-    "events": "events",
-    "messages": "messages",
-    "conversations": "conversations",
-    "memories": "memories",
-    "relationships": "relationships",
-    "transactions": "transactions",
-    "moderation_logs": "moderation",
-    "blocks": "blocks",
-    "subscriptions": "subscriptions",
-    "proactive_events": "proactive",
-    "idempotency_keys": "idempotency",
-    "outbox": "outbox",
-    "outbox_consumers": "outbox",
-}
-
-# Explicit, one-line reasons. No wildcards. Remove an exemption in the slice
-# that fixes the class it names.
-EXEMPTIONS = {
-    "schema_migrations": "global migration ledger; no user linkage",
-    "characters": "tenant-owned persona definition; no user_id column (subject content lives in conversations/memories)",
-    "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
-    "jobs": "durable job payload can embed user text; swept by the G1 slice in #120",
-    "webhook_events": "webhook envelope payload can embed user text; swept by the G2 slice in #120",
-}
+# table -> key in ``hard_delete_user_data``'s ``erased`` result. The data
+# lives in :mod:`lares.dsar` so the export side reads the same inventory.
+COVERED = dsar.ERASE_COVERED
+EXEMPTIONS = dsar.ERASE_EXEMPTIONS
+EXPORT_SECTIONS = dsar.EXPORT_SECTIONS
+EXPORT_EXEMPTIONS = dsar.EXPORT_EXEMPTIONS
 
 G_RESEARCH = ("jobs", "webhook_events", "lar_state")
 
@@ -56,6 +40,13 @@ G_RESEARCH = ("jobs", "webhook_events", "lar_state")
 # cannot outlive the card that removes it. Permanent entries still may not use
 # temporary language: "exempt for now" is never a reason.
 PERMANENT_EXEMPTIONS = frozenset({"schema_migrations", "characters"})
+
+# Export exemptions whose reason is structural (a row that is derived, nested,
+# or a cache), rather than a slice that will start exporting it.
+PERMANENT_EXPORT_EXEMPTIONS = frozenset(
+    {"messages", "memory_embeddings", "outbox_consumers", "idempotency_keys"}
+    | PERMANENT_EXEMPTIONS
+)
 
 TEMPORARY_WORDING = re.compile(
     r"\b(todo|fixme|tbd|temporary|temporarily|for now|revisit|later)\b",
@@ -347,6 +338,34 @@ class InventoryGuardTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _assert_exemptions(exemptions, _sqlite_tables())
 
+    def test_export_inventory_covers_every_table(self):
+        self.assertEqual(dsar.missing_export(_sqlite_tables()), [])
+
+    def test_new_table_without_export_entry_turns_the_guard_red(self):
+        missing = dsar.missing_export(_sqlite_tables() + ["dsar_probe"])
+        self.assertEqual(missing, ["dsar_probe"])
+
+    def test_export_exemptions_are_one_line_reasons(self):
+        tables = set(_sqlite_tables())
+        self.assertEqual(sorted(set(EXPORT_EXEMPTIONS) - tables), [])
+        for table, reason in EXPORT_EXEMPTIONS.items():
+            self.assertNotIn("*", table)
+            self.assertNotIn("\n", reason)
+            self.assertTrue(reason.strip(), table)
+            self.assertIsNone(TEMPORARY_WORDING.search(reason), table)
+            if table not in PERMANENT_EXPORT_EXEMPTIONS:
+                self.assertRegex(reason, r"#\d+", table)
+
+    def test_erase_keys_without_an_export_section_are_named(self):
+        erase_keys = set(COVERED.values())
+        exported = set(EXPORT_SECTIONS.values())
+        self.assertEqual(
+            sorted(erase_keys - exported), sorted(dsar.ERASE_WITHOUT_EXPORT)
+        )
+        for key, reason in dsar.ERASE_WITHOUT_EXPORT.items():
+            self.assertTrue(reason.strip(), key)
+            self.assertIsNone(TEMPORARY_WORDING.search(reason), key)
+
     @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
     def test_postgres_schema_matches_sqlite_inventory(self):
         from lares.postgres import PostgresRepository
@@ -389,6 +408,89 @@ class PostgresEraseCoverageTests(unittest.TestCase):
             _assert_erased(self, repository, _seed(repository, "postgres"))
         finally:
             repository.close()
+
+
+class ExportSymmetryTests(unittest.TestCase):
+    """The export envelope must carry the subject's bytes and nobody else's."""
+
+    def setUp(self):
+        self.repo = SqliteRepository(":memory:")
+        self.addCleanup(self.repo.close)
+        self.app = App(repository=self.repo)
+
+    def _seed_both_users(self):
+        _seed(self.repo, "1")
+        _seed(self.repo, "2")
+        self.repo.save_subscription(
+            {"tenant_id": "default", "user_id": "u-1", "plan": "u1-own-plan",
+             "status": "active", "expires_at": 10.0, "updated_at": 1.0}
+        )
+        self.repo.save_subscription(
+            {"tenant_id": "default", "user_id": "u-2", "plan": "u2-secret-plan",
+             "status": "active", "expires_at": 10.0, "updated_at": 1.0}
+        )
+        self.repo.append_event(
+            {"id": "evt-own-1", "session_id": "conv-1", "type": "message.user",
+             "payload": {"text": "u1-own-event"}, "created_at": 1.0}
+        )
+        self.repo.append_event(
+            {"id": "evt-own-2", "session_id": "conv-2", "type": "message.user",
+             "payload": {"text": "u2-secret-event"}, "created_at": 1.0}
+        )
+        self.repo.append_proactive(
+            {"id": "pro-own-1", "character_id": "chr-1", "user_id": "u-1",
+             "kind": "decision", "payload": {"note": "u1-own-proactive"},
+             "decision": {}, "created_at": 1.0}
+        )
+        self.repo.append_proactive(
+            {"id": "pro-own-2", "character_id": "chr-2", "user_id": "u-2",
+             "kind": "decision", "payload": {"note": "u2-secret-proactive"},
+             "decision": {}, "created_at": 1.0}
+        )
+        self.repo.append_outbox_event(
+            {"id": "obx-own-1", "type": "message.user", "occurred_at": 1.0,
+             "payload": {"user_id": "u-1", "note": "u1-own-outbox"}}
+        )
+        self.repo.append_outbox_event(
+            {"id": "obx-own-2", "type": "message.user", "occurred_at": 1.0,
+             "payload": {"user_id": "u-2", "note": "u2-secret-outbox"}}
+        )
+        # Referential but not owned: erase deletes it, export must not carry it.
+        self.repo.append_outbox_event(
+            {"id": "obx-u1-conv", "type": "message.user", "occurred_at": 1.0,
+             "payload": {"user_id": "u-2", "causation_id": "msg-1"}}
+        )
+        # Substring trap: erase keeps it, export omits it (not owned either).
+        self.repo.append_outbox_event(
+            {"id": "obx-u2-mention", "type": "message.user", "occurred_at": 1.0,
+             "payload": {"user_id": "u-2", "note": "u1 said hello"}}
+        )
+
+    def test_bytes_contain_subject_values_and_none_of_the_other_user(self):
+        self._seed_both_users()
+
+        blob = json.dumps(self.app.dsar_export("u-1"), ensure_ascii=False, sort_keys=True)
+
+        for own in (
+            "u1-own-plan", "u1-own-event", "u1-own-proactive", "u1-own-outbox"
+        ):
+            self.assertIn(own, blob)
+        for other in (
+            "u2-secret-plan", "u2-secret-event", "u2-secret-proactive",
+            "u2-secret-outbox", "obx-u1-conv", "obx-u2-mention", "u1 said hello"
+        ):
+            self.assertNotIn(other, blob)
+        self.assertIn("exemptions", blob)
+        self.assertIn("outbox_consumers", blob)
+
+    def test_export_sections_match_the_inventory(self):
+        self._seed_both_users()
+
+        payload = self.app.dsar_export("u-1")
+
+        for section in set(EXPORT_SECTIONS.values()):
+            self.assertIn(section, payload, section)
+        self.assertEqual(payload["exemptions"], dsar.export_exemptions())
 
 
 if __name__ == "__main__":

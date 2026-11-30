@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__
+from . import __version__, dsar
 from .auth import (
     ROLES,
     authenticate,
@@ -1310,7 +1310,14 @@ class App:
         raise Forbidden("dsar access is limited to the account owner or an admin")
 
     def dsar_export(self, user_id: str) -> Dict[str, Any]:
-        """Export every piece of stored data about one user (GDPR art. 15)."""
+        """Export the stored data one user owns (GDPR art. 15).
+
+        Sections and exemptions come from :mod:`lares.dsar`, the same inventory
+        the erase guard checks. Only rows the subject **owns** are exported:
+        erase also sweeps outbox rows that merely *reference* the subject, and
+        handing those to the subject would leak another user's content, so they
+        are named in ``exemptions`` instead of returned.
+        """
 
         self._require_dsar_access(user_id)
         now = self.now()
@@ -1322,9 +1329,11 @@ class App:
         ]
 
         conversations = []
+        conversation_ids = []
         for conversation in self.repo.list_conversations():
             if conversation.get("user_id") != user_id:
                 continue
+            conversation_ids.append(conversation["id"])
             conversations.append(
                 {
                     **conversation,
@@ -1347,6 +1356,31 @@ class App:
             if log.get("reporter_id") == user_id
         ]
 
+        # Events carry no user_id column: attribution is the same predicate
+        # erase uses, ``session_id`` in the subject's conversation ids.
+        events = []
+        for conversation_id in conversation_ids:
+            events.extend(self.repo.list_events(session_id=conversation_id, limit=1000))
+
+        # Ownership, not reference: only rows whose payload names the subject
+        # as its user. Referential rows stay out (see ``exemptions``).
+        outbox = [
+            row
+            for row in self.repo.list_outbox_events(limit=1000)
+            if (row.get("payload") or {}).get("user_id") == user_id
+        ]
+
+        subscription = self.repo.get_subscription(user_id, tenant_id=None)
+        subscriptions = [subscription] if subscription else []
+
+        proactive = []
+        for character in self.repo.list_characters():
+            proactive.extend(
+                row
+                for row in self.repo.list_proactive(character["id"], limit=1000)
+                if row.get("user_id") == user_id
+            )
+
         return {
             "generated_at": now,
             "user_id": user_id,
@@ -1356,6 +1390,11 @@ class App:
             "relationships": relationships,
             "transactions": transactions,
             "moderation": moderation,
+            "events": events,
+            "outbox": outbox,
+            "subscriptions": subscriptions,
+            "proactive": proactive,
+            "exemptions": dsar.export_exemptions(),
         }
 
     def dsar_erase(self, user_id: str) -> Dict[str, Any]:

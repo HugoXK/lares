@@ -316,8 +316,18 @@ Use them for request rate, error rate, latency, and saturation alerts.
 - DSAR: `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase`
   implement GDPR art. 15/17. Erasure is a hard delete across memories,
   stored embeddings, conversations, messages, relationships, transactions,
-  moderation reports, blocks, cached idempotency responses, and events, in one
-  transaction; the `dsar.erased` audit event survives by design.
+  moderation reports, blocks, cached idempotency responses, subscriptions,
+  proactive decisions, outbox events, and events, in one transaction; the
+  `dsar.erased` audit event survives by design.
+- DSAR export shape: the envelope carries `memories`, `conversations` (each with
+  its `messages`), `relationships`, `transactions`, `moderation`, `events`,
+  `outbox`, `subscriptions`, and `proactive`, plus an `exemptions` map naming
+  every table the export does not return and why. Only rows the subject owns are
+  exported: erase also sweeps outbox rows that merely *reference* the subject,
+  and those stay out of the export so another user's content is never handed
+  over. Sections and exemptions come from the same inventory the erase guard
+  checks (`lares/dsar.py`), so a new table without an export decision fails
+  `tests/test_dsar_coverage.py`.
 - Scheduler: run `lares schedule --interval 300` as a separate worker; it uses
   the same repository and policy.
 - Multi-tenancy: characters and conversations are tenant-scoped today; extend
