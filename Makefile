@@ -1,4 +1,4 @@
-.PHONY: help test demo ask bench serve coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
+.PHONY: help test demo ask bench serve bench-gate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -88,7 +88,13 @@ docker:
 docker-run:
 	docker compose up --build
 
-ci: lint test bench bench-adversarial bench-multilingual coverage
+ci: lint test bench bench-adversarial bench-multilingual bench-gate coverage
 
 clean:
 	rm -rf build dist *.egg-info .coverage htmlcov __pycache__ .ruff_cache lares.db lares.db-wal lares.db-shm
+
+# `bench gate` reads thresholds from the CLI, so the data file is the source of
+# truth and the string is derived, never hand-written twice.
+bench-gate:
+	python3 -m lares bench gate --baseline benchmarks/pinned-baseline.json \
+		--threshold "$$(python3 -c 'import json;d=json.load(open("benchmarks/thresholds.json"));print(",".join("%s=%s"%(k,v) for k,v in sorted(d.items())))')"

@@ -138,5 +138,50 @@ class GateTests(unittest.TestCase):
         self.assertIn("unknown gate category", err)
 
 
+    # ------------------------------------------------------------------ pinned
+    # P64e-2: the gate only matters if the pinned artifacts exist, verify, cover
+    # every category, and are actually invoked from `make ci`. These tests bind
+    # the artifacts to the invocation so "the gate exists but nobody runs it"
+    # cannot come back as a green tree. Whether the pinned pair actually passes
+    # is proven by the `make-ci` job running `make bench-gate`, not by a unit
+    # test: a deliberate threshold edit must not red the unit suite.
+
+    def _repo_file(self, *parts):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return os.path.join(root, *parts)
+
+    def _pinned_threshold_string(self):
+        with open(self._repo_file("benchmarks", "thresholds.json"), encoding="utf-8") as handle:
+            limits = json.load(handle)
+        return ",".join("%s=%s" % (name, value) for name, value in sorted(limits.items()))
+
+    def test_pinned_baseline_verifies_and_covers_all_four_categories(self):
+        with open(self._repo_file("benchmarks", "pinned-baseline.json"), encoding="utf-8") as handle:
+            baseline = json.load(handle)
+        self.assertEqual(bench_report.verify_report(baseline), [])
+        scores = bench_report.category_scores(baseline)
+        self.assertEqual(
+            sorted(scores), ["adversarial", "companionbench", "long-horizon", "multilingual"]
+        )
+        for name, value in scores.items():
+            self.assertEqual(value, 1.0, name)
+
+    def test_pinned_thresholds_name_only_gate_categories(self):
+        limits = bench_report.parse_thresholds(self._pinned_threshold_string())
+        self.assertEqual(
+            sorted(limits), ["adversarial", "companionbench", "long-horizon", "multilingual"]
+        )
+        for name in limits:
+            self.assertIn(name, bench_report.CATEGORY_THRESHOLDS)
+
+    def test_make_ci_invokes_the_gate_with_the_pinned_artifacts(self):
+        with open(self._repo_file("Makefile"), encoding="utf-8") as handle:
+            makefile = handle.read()
+        self.assertIn("benchmarks/pinned-baseline.json", makefile)
+        self.assertIn("benchmarks/thresholds.json", makefile)
+        ci_line = [line for line in makefile.splitlines() if line.startswith("ci:")]
+        self.assertEqual(len(ci_line), 1)
+        self.assertIn("bench-gate", ci_line[0].split())
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
