@@ -2349,8 +2349,11 @@ class SqliteRepository:
             "provider": "provider",
             "status": "status",
             "character": "COALESCE(character_id, 'unknown')",
-            "day": "strftime('%Y-%m-%d', created_at, 'unixepoch')",
-            "month": "strftime('%Y-%m', created_at, 'unixepoch')",
+            # Truncate to whole seconds first: strftime() rounds a REAL
+            # timestamp to milliseconds, so a row written at 23:59:59.9996
+            # would otherwise be bucketed into the next day (#210).
+            "day": "strftime('%Y-%m-%d', CAST(created_at AS INTEGER), 'unixepoch')",
+            "month": "strftime('%Y-%m', CAST(created_at AS INTEGER), 'unixepoch')",
         }[key_name]
         clauses = ["tenant_id = ?"]
         params: List[Any] = [tenant_id]
