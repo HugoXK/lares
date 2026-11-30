@@ -282,11 +282,14 @@ is not released. Rows appear only from code that calls `append_outbox_event`.
 If you do produce events, a `Dispatcher` with registered handlers must be
 running to deliver them — nothing consumes the table otherwise, so undelivered
 rows accumulate (and DSAR erase still removes the subject's rows and offsets).
-`lares events list|dlq|replay` inspect and requeue. Do **not** use `lares events
-dispatch` to drain a real queue: it registers no handlers today, so every
-claimed event is failed rather than delivered and is dead-lettered after five
-attempts. It is a smoke test only (#133 tracks making the empty handler set an
-error and letting the CLI take the real handler map).
+`lares events list|dlq|replay` inspect and requeue. `lares events dispatch`
+delivers one batch with the handler map the server registers
+(`App.outbox_handlers()`); pass `--handlers module:attribute` to supply a
+different map. When no handlers are registered it refuses before claiming
+anything — exit 1, `no handlers registered; refusing to claim outbox events`,
+no row touched and no dead-letter movement — so it can never burn the queue
+into failures. The default registry is empty in this release for the reason
+above; P01b-2b registers webhook delivery there.
 
 ## Runbook
 

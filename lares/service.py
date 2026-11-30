@@ -1309,6 +1309,18 @@ class App:
             return
         raise Forbidden("dsar access is limited to the account owner or an admin")
 
+    def outbox_handlers(self) -> Dict[str, Any]:
+        """Handlers the outbox dispatcher runs, keyed by event ``type``.
+
+        The CLI resolves this same method, so ``lares events dispatch`` can
+        never drift from what the server registers. It is empty until a
+        producer exists: P01b-2b registers webhook delivery here. An empty map
+        means dispatch refuses to claim anything rather than failing events
+        into the dead-letter queue (#133).
+        """
+
+        return {}
+
     def dsar_export(self, user_id: str) -> Dict[str, Any]:
         """Export the stored data one user owns (GDPR art. 15).
 

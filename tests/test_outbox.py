@@ -15,6 +15,12 @@ from lares.repository import InMemoryRepository, SqliteRepository
 FORK_SUPPORTED = hasattr(os, "fork")
 
 
+def cli_handlers():
+    """Handler map for the ``--handlers MODULE:ATTRIBUTE`` CLI test."""
+
+    return {event()["type"]: lambda _stored: None}
+
+
 def event(**overrides):
     value = {
         "type": "webhook.deliver",
@@ -328,10 +334,80 @@ class EventsCliTests(unittest.TestCase):
         self.assertEqual((code, json.loads(out)["replayed"]), (0, [stored["id"]]))
         code, out, _ = self._run(["events", "replay", "missing", "--json"])
         self.assertEqual((code, json.loads(out)["unknown"]), (1, ["missing"]))
-        code, out, _ = self._run(["events", "dispatch", "--json"])
+        code, out, errors = self._run(["events", "dispatch", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.strip(), "")
+        self.assertIn("no handlers registered", errors)
+        code, out, _ = self._run([
+            "events", "dispatch", "--json",
+            "--handlers", __name__ + ":cli_handlers",
+        ])
         self.assertEqual((code, "delivered" in json.loads(out)), (0, True))
         code, _, errors = self._run(["events", "dlq"])
         self.assertEqual((code, errors), (0, ""))
+
+    def _raw_row(self, event_id):
+        repository = SqliteRepository(self.path)
+        try:
+            return dict(repository._fetchone(
+                "SELECT * FROM outbox WHERE id = ?", (event_id,)
+            ))
+        finally:
+            repository.close()
+
+    def _dead_letters(self):
+        repository = SqliteRepository(self.path)
+        try:
+            return repository.list_outbox_events(limit=5, dead_letter=True)
+        finally:
+            repository.close()
+
+    def test_refusal_leaves_the_row_byte_identical_and_no_dead_letter(self):
+        repository = SqliteRepository(self.path)
+        try:
+            stored = repository.append_outbox_event(event())
+        finally:
+            repository.close()
+        before = json.dumps(self._raw_row(stored["id"]), sort_keys=True)
+
+        code, out, errors = self._run(["events", "dispatch", "--json"])
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("no handlers registered", errors)
+        self.assertNotIn("Traceback", errors)
+        after = self._raw_row(stored["id"])
+        self.assertEqual(json.dumps(after, sort_keys=True), before)
+        self.assertEqual(int(after["attempts"]), 0)
+        self.assertIsNone(after["last_error"])
+        self.assertIsNone(after["published_at"])
+        self.assertIsNone(after["locked_by"])
+        self.assertEqual(self._dead_letters(), [])
+
+    def test_dispatch_with_handlers_delivers_without_burning(self):
+        repository = SqliteRepository(self.path)
+        try:
+            stored = repository.append_outbox_event(event())
+        finally:
+            repository.close()
+
+        code, out, errors = self._run([
+            "events", "dispatch", "--json",
+            "--handlers", __name__ + ":cli_handlers",
+        ])
+
+        self.assertEqual(code, 0, out + errors)
+        self.assertEqual(json.loads(out), {"delivered": 1})
+        row = self._raw_row(stored["id"])
+        self.assertEqual(int(row["attempts"]), 1)
+        self.assertIsNone(row["last_error"])
+        self.assertIsNotNone(row["published_at"])
+        repository = SqliteRepository(self.path)
+        try:
+            self.assertEqual(repository.list_outbox_events(limit=5), [])
+        finally:
+            repository.close()
+        self.assertEqual(self._dead_letters(), [])
 
     def test_corrupt_payload_is_reported_without_a_traceback(self):
         repo = SqliteRepository(self.path)
