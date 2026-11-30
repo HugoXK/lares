@@ -335,6 +335,27 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print(f"report ok: {loaded['content_hash']}")
         return 0
 
+    if mode == "leaderboard":
+        from .leaderboard import LeaderboardError, format_leaderboard, read_ranked
+
+        path = getattr(args, "report", None)
+        if not path:
+            print("error: bench leaderboard requires <report.json>", file=sys.stderr)
+            return 2
+        try:
+            ranked = read_ranked(path)
+        except LeaderboardError as error:
+            for line in error.lines:
+                print(line, file=sys.stderr if error.to_stderr else sys.stdout)
+            return 1
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(ranked, indent=2, sort_keys=True))
+        else:
+            print(format_leaderboard(ranked))
+        return 0
+
     if mode == "calibrate":
         from .calibration import CalibrationError, calibrate_file, format_calibration
 
@@ -555,10 +576,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
     ask_parser.add_argument("query", nargs="+")
     bench_parser = subparsers.add_parser(
-        "bench", help="run CompanionBench v0 + v1, or calibrate judge labels"
+        "bench", help="run CompanionBench v0 + v1, rank a leaderboard, or calibrate judge labels"
     )
     bench_parser.add_argument(
-        "mode", nargs="?", choices=["calibrate", "all", "verify", "gate"], default=None
+        "mode",
+        nargs="?",
+        choices=["calibrate", "all", "verify", "leaderboard", "gate"],
+        default=None,
     )
     bench_parser.add_argument("report", nargs="?", default=None)
     bench_parser.add_argument("--baseline", default=None)
