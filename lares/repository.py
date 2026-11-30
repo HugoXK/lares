@@ -628,7 +628,9 @@ class InMemoryRepository:
         self, user_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
         if tenant_id is None:
-            for (_, candidate_user), value in self.subscriptions.items():
+            # Snapshot before iterating: ``save_subscription`` is unlocked, and a
+            # writer growing the dict mid-loop raises "dictionary changed size".
+            for (_, candidate_user), value in list(self.subscriptions.items()):
                 if candidate_user == user_id:
                     return copy.deepcopy(value)
             return None
@@ -684,9 +686,11 @@ class InMemoryRepository:
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> bool:
         if tenant_id is None:
+            # Snapshot before iterating: ``add_block`` is unlocked, and a writer
+            # growing the set mid-loop raises "Set changed size during iteration".
             return any(
                 candidate_user == user_id and candidate_target == target_id
-                for (_, candidate_user, candidate_target) in self.blocks
+                for (_, candidate_user, candidate_target) in tuple(self.blocks)
             )
         return (tenant_id, user_id, target_id) in self.blocks
 
