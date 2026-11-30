@@ -252,6 +252,15 @@ gate knows the `long-horizon` category (default threshold `1.0`), and its
 content is covered by the report hash like every other result (hash semantics
 unchanged).
 
+The suite also runs on its own. `lares bench --suite long-horizon` plays the 200
+turns and prints the per-row human report; `--json` prints the report dict
+instead. `make bench-longhorizon` is the same command and sits inside `make ci`
+after `bench-multilingual`, before `bench-gate`. Exit codes follow the other v2
+suites: `0` when every fact, contradiction and persona row passed, `1` when at
+least one row is red (the row names the turn and the fact, so a failure is
+readable without the full envelope), `2` on a usage or file error — `--cases`
+stays adversarial-only and is refused here.
+
 ## Principles
 
 - Deterministic checks stay model-free and run in CI.
