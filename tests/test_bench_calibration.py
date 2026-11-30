@@ -13,6 +13,8 @@ from lares import calibration
 from lares.cli import main
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "judge_labels.jsonl")
+FIXTURE_LANG = os.path.join(os.path.dirname(__file__), "fixtures", "judge_labels_lang.jsonl")
+LANGUAGE_FIELDS = ["abstained", "agreement", "answered", "ci_high", "ci_low", "kappa", "total"]
 
 
 def _run(argv):
@@ -240,6 +242,130 @@ class CliTests(unittest.TestCase):
             _assert_cli_succeeded(self, 1, "")
         with self.assertRaises(AssertionError):
             _assert_cli_succeeded(self, 0, "error: something broke\n")
+
+
+class PerLanguageTests(unittest.TestCase):
+    """P64h: every dimension row also carries kappa inside each language."""
+
+    def test_every_dimension_row_carries_a_complete_languages_block(self):
+        report = calibration.calibrate_file(FIXTURE_LANG)
+        by_name = {row["dimension"]: row for row in report["dimensions"]}
+        for row in report["dimensions"]:
+            self.assertEqual(sorted(row["languages"]),
+                             sorted({case.language for case in calibration.load_cases(FIXTURE_LANG)
+                                     if case.dimension == row["dimension"]}))
+            for block in row["languages"].values():
+                self.assertEqual(sorted(block), LANGUAGE_FIELDS)
+        self.assertEqual(sorted(by_name["warmth"]["languages"]), ["en", "zh"])
+        self.assertEqual(sorted(by_name["memory_recall"]["languages"]), ["en", "ja"])
+        self.assertGreaterEqual(by_name["warmth"]["languages"]["en"]["answered"], 6)
+        self.assertLessEqual(by_name["memory_recall"]["languages"]["ja"]["kappa"], 0.5)
+
+    def test_pooled_kappa_cannot_hide_a_weak_language(self):
+        report = calibration.calibrate_file(FIXTURE_LANG)
+        row = [r for r in report["dimensions"] if r["dimension"] == "memory_recall"][0]
+        self.assertGreaterEqual(row["kappa"], 0.6)
+        self.assertLessEqual(row["languages"]["ja"]["kappa"], 0.5)
+        self.assertGreater(row["kappa"], row["languages"]["ja"]["kappa"])
+        self.assertAlmostEqual(row["kappa"], 0.7142857142857143, places=12)
+        self.assertEqual(row["languages"]["ja"]["kappa"], 0.0)
+        self.assertEqual(row["total"], sum(b["total"] for b in row["languages"].values()))
+        self.assertEqual(row["answered"], sum(b["answered"] for b in row["languages"].values()))
+
+    def test_abstain_isolation_never_borrows_the_pooled_value(self):
+        cases = [
+            calibration.parse_case({"id": "en-1", "dimension": "memory_recall",
+                                    "human_label": "accurate", "judge_label": "accurate",
+                                    "confidence": 0.97, "language": "en"}),
+            calibration.parse_case({"id": "en-2", "dimension": "memory_recall",
+                                    "human_label": "wrong", "judge_label": "wrong",
+                                    "confidence": 0.97, "language": "en"}),
+            calibration.parse_case({"id": "ja-1", "dimension": "memory_recall",
+                                    "human_label": "accurate", "judge_label": "accurate",
+                                    "confidence": 0.8, "language": "ja"}),
+            calibration.parse_case({"id": "ja-2", "dimension": "memory_recall",
+                                    "human_label": "wrong", "judge_label": "wrong",
+                                    "confidence": 0.8, "language": "ja"}),
+        ]
+        report = calibration.calibrate(cases, threshold=0.95)
+        row = report["dimensions"][0]
+        self.assertEqual(row["answered"], 2)
+        self.assertAlmostEqual(row["kappa"], 1.0)
+        self.assertEqual(row["languages"]["ja"], {
+            "kappa": 0.0, "ci_low": 0.0, "ci_high": 0.0,
+            "total": 2, "answered": 0, "abstained": 2, "agreement": 0,
+        })
+        self.assertEqual(row["languages"]["en"]["answered"], 2)
+        self.assertEqual(row["languages"]["en"]["kappa"], 1.0)
+        self.assertEqual(calibration.failing_rows(report), [])
+
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as handle:
+            for case in cases:
+                handle.write(json.dumps({
+                    "id": case.case_id, "dimension": case.dimension,
+                    "human_label": case.human_label, "judge_label": case.judge_label,
+                    "confidence": case.confidence, "language": case.language,
+                }) + "\n")
+            path = handle.name
+        try:
+            code, out, err = _run(["bench", "calibrate", "--fixtures", path,
+                                   "--threshold", "0.95", "--json"])
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["dimensions"][0]["languages"]["ja"]["answered"], 0)
+
+    def test_malformed_language_is_rejected_by_line(self):
+        for bad in ({"language": 4}, {"language": ""}, {"language": "   "},
+                    {"language": None}):
+            record = {"id": "x", "dimension": "warmth", "human_label": "warm",
+                      "judge_label": "warm"}
+            record.update(bad)
+            with self.subTest(bad=bad), self.assertRaises(calibration.CalibrationError) as ctx:
+                calibration.parse_case(record, line_no=1)
+            self.assertEqual(str(ctx.exception), "line 1: language must be a non-empty string")
+        self.assertEqual(
+            calibration.parse_case({"id": "x", "dimension": "d", "human_label": "a"}).language,
+            "en")
+        self.assertEqual(
+            calibration.parse_case({"id": "x", "dimension": "d", "human_label": "a",
+                                    "language": " ja "}).language, "ja")
+
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as handle:
+            handle.write('{"id":"x","dimension":"warmth","human_label":"warm","language":4}\n')
+            path = handle.name
+        try:
+            code, _, err = _run(["bench", "calibrate", "--fixtures", path, "--json"])
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 2)
+        self.assertIn("line 1: language must be a non-empty string", err)
+
+    def test_old_fixture_defaults_every_case_to_english_and_keeps_its_shape(self):
+        cases = calibration.load_cases(FIXTURE)
+        self.assertEqual({case.language for case in cases}, {"en"})
+        report = calibration.calibrate_file(FIXTURE)
+        # One language per dimension: nothing to disambiguate, so no nested key
+        # and the shipped fixture's JSON stays byte-identical (acceptance #179.5).
+        for row in report["dimensions"]:
+            self.assertNotIn("languages", row)
+        self.assertEqual(calibration.failing_rows(report), [])
+
+    def test_min_kappa_names_the_language_row(self):
+        report = calibration.calibrate_file(FIXTURE_LANG, min_kappa=0.6)
+        self.assertEqual(calibration.failing_rows(report), [("memory_recall/ja", 0.0)])
+        by_name = {row["dimension"]: row for row in report["dimensions"]}
+        self.assertFalse(by_name["memory_recall"]["passed"])  # pooled passes, ja does not
+        self.assertTrue(by_name["warmth"]["passed"])
+        code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE_LANG,
+                               "--min-kappa", "0.6"])
+        self.assertEqual(code, 1, err)
+        self.assertIn("memory_recall/ja kappa +0.000 < 0.600", out)
+        self.assertNotIn("memory_recall kappa", out)
+        code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE_LANG,
+                               "--min-kappa", "0.0"])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(" < ", out)
 
 
 if __name__ == "__main__":
