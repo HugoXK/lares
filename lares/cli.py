@@ -304,12 +304,18 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         except (OSError, ValueError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
-        errors = verify_report(loaded)
-        if errors:
-            for error in errors:
-                print(error)
+        entries = loaded if isinstance(loaded, list) else [loaded]
+        failures = []
+        for index, entry in enumerate(entries):
+            failures.extend(f"{index}: {error}" for error in verify_report(entry))
+        if failures:
+            for failure in failures:
+                print(failure)
             return 1
-        print(f"report ok: {loaded['content_hash']}")
+        if isinstance(loaded, list):
+            print(f"report ok: {len(entries)} entries")
+        else:
+            print(f"report ok: {loaded['content_hash']}")
         return 0
 
     if mode == "calibrate":

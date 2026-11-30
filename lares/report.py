@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCHEMA = "lares.bench.report/1"
@@ -42,14 +43,37 @@ def _get(report: Dict[str, Any], path: Sequence[str]) -> Tuple[bool, Any]:
     return True, node
 
 
+REQUIRED_STRINGS = (("schema",), ("model", "id"), ("prompt", "version"))
+
+
 def validate_report(report: Any) -> List[str]:
-    """Return one error per missing reproducibility field, naming the path."""
+    """Return one error per admission failure, naming the path.
+
+    Existence is not enough: a report whose ``seed`` is null, whose ``model.id``
+    is empty, or whose ``cost.usd`` is ``NaN`` is "well-formed" but cannot be
+    reproduced, so those values are checked here as well.
+    """
 
     if not isinstance(report, dict):
         return ["report must be a JSON object"]
-    return [
-        "missing field %r" % ".".join(path) for path in FIELDS if not _get(report, path)[0]
-    ]
+    errors: List[str] = []
+    for path in FIELDS:
+        present, value = _get(report, path)
+        name = ".".join(path)
+        if not present:
+            errors.append("missing field %r" % name)
+        elif path in REQUIRED_STRINGS:
+            if not isinstance(value, str) or not value.strip():
+                errors.append("field %r must be a non-empty string" % name)
+        elif path == ("seed",):
+            if isinstance(value, bool) or not isinstance(value, int):
+                errors.append("field 'seed' must be an integer")
+        elif path == ("cost", "usd"):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                errors.append("field 'cost.usd' must be a number")
+            elif not math.isfinite(float(value)):
+                errors.append("field 'cost.usd' must be finite")
+    return errors
 
 
 def content_hash(report: Dict[str, Any]) -> str:

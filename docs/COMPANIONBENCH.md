@@ -195,9 +195,17 @@ even when wall time differs, while a changed `seed` or result changes it;
 `latency` stays required — completeness and hash coverage are separate rules.
 
 Rejections name the failure: `missing field 'model.id'`, `content_hash
-mismatch`, or `report contains a non-finite number`. Entries missing a
-reproducibility field, edited after hashing, or carrying `NaN`/`Infinity` do not
-verify.
+mismatch`, `report contains a non-finite number`, and — since P64f admission —
+`field 'seed' must be an integer`, `field 'model.id' must be a non-empty string`
+and `field 'cost.usd' must be finite`.
+
+Admission is stricter than "has every field": the required strings (`schema`,
+`model.id`, `prompt.version`) must be non-empty, `seed` must be an integer (a
+`bool` is not a seed), and `cost.usd` must be finite. A leaderboard file may hold
+one envelope or an array of them; every failure is printed as `index: reason`
+(a single object is index `0`), a mixed array reports only the bad indices and is
+never truncated, and the exit code stays `1`. A missing path is a usage error
+(`2`); a valid file exits `0`.
 
 ## Release regression gate (P64e)
 
