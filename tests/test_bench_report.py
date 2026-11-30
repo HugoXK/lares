@@ -15,7 +15,7 @@ FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "bench_report.json
 RESULTS = {
     "companionbench": {"passed": True},
     "adversarial": {"passed": True, "cases": 10},
-    "multilingual": {"passed": True, "languages": 4},
+    "multilingual": {"passed": True, "languages": {"en": {"passed": True}}},
 }
 
 

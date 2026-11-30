@@ -68,6 +68,13 @@ def validate_report(report: Any) -> List[str]:
         elif path == ("seed",):
             if isinstance(value, bool) or not isinstance(value, int):
                 errors.append("field 'seed' must be an integer")
+        elif path == ("results",):
+            # Existence is not evidence: an envelope with nothing measured is
+            # a well-formed report that proves nothing (#144/#155).
+            if not isinstance(value, dict):
+                errors.append("field 'results' must be an object")
+            elif not value:
+                errors.append("field 'results' must record at least one category")
         elif path == ("cost", "usd"):
             # JSON integers have no width limit: 10**400 is a legal, finite
             # cost, and math.isfinite(10**400) raises OverflowError itself.
@@ -75,6 +82,18 @@ def validate_report(report: Any) -> List[str]:
                 errors.append("field 'cost.usd' must be a number")
             elif isinstance(value, float) and not math.isfinite(value):
                 errors.append("field 'cost.usd' must be finite")
+    present, results = _get(report, ("results",))
+    if present and isinstance(results, dict):
+        for name, value in results.items():
+            # Existence is not evidence: a category that is not an object
+            # measured nothing and cannot verify as one (#155).
+            if not isinstance(value, dict):
+                errors.append("field 'results.%s' must be an object" % name)
+        multilingual = results.get("multilingual")
+        if isinstance(multilingual, dict):
+            languages = multilingual.get("languages")
+            if not isinstance(languages, dict):
+                errors.append("field 'results.multilingual.languages' must be an object")
     return errors
 
 
@@ -134,25 +153,49 @@ class GateError(ValueError):
     """A baseline that must not be compared, or an unusable threshold value."""
 
 
+_MISSING = object()
+
+
+def _ratio(items: List[Any]) -> float:
+    """Share of passing items; a present field with no measured item scores 0."""
+
+    return sum(1 for item in items if item) / len(items) if items else 0.0
+
+
 def category_scores(report: Dict[str, Any]) -> Dict[str, float]:
-    """Fraction of passing items per category, falling back to the suite flag."""
+    """Fraction of passing items per category.
+
+    Scoring rule (#155): a field present with the wrong type, or present and
+    yielding zero measured items, is ``0.0`` — an empty sample cannot inherit
+    the category's ``passed`` flag. Only a *missing* field falls back to the
+    legacy flag, which is the shape older reports were written with.
+    """
 
     results = report.get("results", {})
-
-    def ratio(items: List[Any], flag: Any) -> float:
-        return sum(1 for item in items if item) / len(items) if items else (1.0 if flag else 0.0)
+    if not isinstance(results, dict):
+        results = {}
 
     scores: Dict[str, float] = {}
     adversarial = results.get("adversarial")
     if isinstance(adversarial, dict):
-        scores["adversarial"] = ratio(
-            [case.get("passed") for case in adversarial.get("cases", [])
-             if isinstance(case, dict)], adversarial.get("passed"))
+        cases = adversarial.get("cases", _MISSING)
+        if cases is _MISSING:
+            scores["adversarial"] = 1.0 if adversarial.get("passed") else 0.0
+        elif not isinstance(cases, list):
+            scores["adversarial"] = 0.0
+        else:
+            scores["adversarial"] = _ratio(
+                [case.get("passed") for case in cases if isinstance(case, dict)])
     multilingual = results.get("multilingual")
     if isinstance(multilingual, dict):
-        scores["multilingual"] = ratio(
-            [lang.get("passed") for lang in multilingual.get("languages", {}).values()
-             if isinstance(lang, dict)], multilingual.get("passed"))
+        languages = multilingual.get("languages", _MISSING)
+        if languages is _MISSING:
+            scores["multilingual"] = 1.0 if multilingual.get("passed") else 0.0
+        elif not isinstance(languages, dict):
+            scores["multilingual"] = 0.0
+        else:
+            scores["multilingual"] = _ratio(
+                [lang.get("passed") for lang in languages.values() if isinstance(lang, dict)])
     companionbench = results.get("companionbench")
     if isinstance(companionbench, dict):
         scores["companionbench"] = 1.0 if companionbench.get("passed") else 0.0

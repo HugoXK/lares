@@ -1,5 +1,5 @@
 {
-  "content_hash": "sha256:9861d0ef6095627a19ba0488e3870b99969aaac288fe94fb80983af904e49163",
+  "content_hash": "sha256:9f803c2ececf107885e19edaae87c43187f6eb26bb8e4a92e5f49639df9cb096",
   "cost": {
     "model_calls": 0,
     "usd": 0.0
@@ -23,7 +23,11 @@
       "passed": true
     },
     "multilingual": {
-      "languages": 4,
+      "languages": {
+        "en": {
+          "passed": true
+        }
+      },
       "passed": true
     }
   },
