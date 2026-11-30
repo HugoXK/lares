@@ -114,6 +114,56 @@ class ExportTests(unittest.TestCase):
         self.assertFalse(verify_stripe_export({}))
         self.assertFalse(verify_stripe_export("not-a-document"))
 
+    def test_checksum_covers_the_billable_events(self):
+        document = self._export()
+        document["events"][0]["payload"]["value"] = "9.999999"
+        self.assertFalse(verify_stripe_export(document))
+        document = self._export()
+        document["events"][0]["payload"]["stripe_customer_id"] = "cus_other"
+        self.assertFalse(verify_stripe_export(document))
+        document = self._export()
+        document["events"] = []
+        self.assertFalse(verify_stripe_export(document))
+
+    def test_checksum_covers_every_field_but_itself(self):
+        document = self._export()
+        document["provider"] = "someone-else"
+        self.assertFalse(verify_stripe_export(document))
+        document = self._export()
+        document["missing_customers"] = ["a"]
+        self.assertFalse(verify_stripe_export(document))
+        document = self._export()
+        document["events"][0]["payload"]["timestamp"] += 1
+        self.assertFalse(verify_stripe_export(document))
+
+    def test_partial_month_window_is_rejected(self):
+        windows = (
+            (_stamp(2026, 1, 10), _stamp(2026, 1, 25)),
+            (_stamp(2026, 1, 1), _stamp(2026, 1, 15)),
+            (_stamp(2026, 1, 10), _stamp(2026, 2, 1) - 1e-6),
+        )
+        for since, until in windows:
+            with self.assertRaises(BadRequest) as caught:
+                build_stripe_export(
+                    self.repo,
+                    since=since,
+                    until=until,
+                    customer_map=CUSTOMERS,
+                    now=NOW,
+                )
+            self.assertIn("whole UTC months", str(caught.exception))
+
+    def test_month_aligned_window_is_accepted(self):
+        document = build_stripe_export(
+            self.repo,
+            since=_stamp(2026, 1, 1),
+            until=_stamp(2026, 2, 1) - 1e-6,
+            customer_map=CUSTOMERS,
+            now=NOW,
+        )
+        self.assertEqual(len(document["rows"]), 3)
+        self.assertEqual({row["period"] for row in document["rows"]}, {"2026-01"})
+
     def test_zero_cost_periods_emit_no_event(self):
         document = self._export()
         row = next(row for row in document["rows"] if row["tenant"] == "c")
@@ -248,6 +298,38 @@ class CliExportTests(unittest.TestCase):
         )
         self.assertEqual(code, 2)
         self.assertIn("invalid timestamp", err)
+
+    def test_partial_month_window_is_a_clean_error(self):
+        out_path = os.path.join(self.tempdir.name, "stripe.json")
+        code, _, err = self._run(
+            [
+                "usage", "export",
+                "--from", "2026-01-10",
+                "--to", "2026-01-25",
+                "--customers", self._customers_file(),
+                "--out", out_path,
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("whole UTC months", err)
+        self.assertFalse(os.path.exists(out_path))
+
+    def test_month_aligned_window_writes_the_file(self):
+        out_path = os.path.join(self.tempdir.name, "stripe.json")
+        code, out, _ = self._run(
+            [
+                "usage", "export",
+                "--from", "2026-01-01",
+                "--to", "2026-01-31",
+                "--customers", self._customers_file(),
+                "--out", out_path,
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("wrote 1 rows / 1 events", out)
+        with open(out_path, "r", encoding="utf-8") as handle:
+            document = json.load(handle)
+        self.assertTrue(verify_stripe_export(document))
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ import hashlib
 import io
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .errors import BadRequest
 
@@ -57,19 +57,67 @@ def meter_identifier(tenant: str, period: str, event_name: str) -> str:
     return "lares-usage-" + digest
 
 
-def _period_end(period: str) -> int:
+def _period_bounds(period: str) -> Tuple[int, int]:
+    """First second of ``period`` and of the month after it (UTC)."""
+
     try:
         year_text, month_text = period.split("-", 1)
         year, month = int(year_text), int(month_text)
         if not 1 <= month <= 12:
             raise ValueError("month out of range")
+        start = datetime(year, month, 1, tzinfo=timezone.utc)
         if month == 12:
             end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
         else:
             end = datetime(year, month + 1, 1, tzinfo=timezone.utc)
     except (TypeError, ValueError) as error:
         raise BadRequest(f"invalid usage period {period!r}") from error
-    return int(end.timestamp())
+    return int(start.timestamp()), int(end.timestamp())
+
+
+def _period_end(period: str) -> int:
+    return _period_bounds(period)[1]
+
+
+def _month_of(moment: float) -> str:
+    stamp = datetime.fromtimestamp(float(moment), tz=timezone.utc)
+    return f"{stamp.year:04d}-{stamp.month:02d}"
+
+
+def _describe(moment: float) -> str:
+    return datetime.fromtimestamp(float(moment), tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def _require_whole_months(
+    since: Optional[float], until: Optional[float]
+) -> None:
+    """Refuse a window that does not cover whole UTC months.
+
+    A meter event is keyed on ``(tenant, month)`` and its value is that month's
+    stored cost, so a partial window emits the same ``identifier`` with a
+    different amount: Stripe deduplicates the retry and the difference is
+    silently lost.
+    """
+
+    if since is not None:
+        month = _month_of(since)
+        start = _period_bounds(month)[0]
+        if float(since) != float(start):
+            raise BadRequest(
+                "usage export window must cover whole UTC months: "
+                f"--from {_describe(since)} is not the first second of "
+                f"{month} ({month}-01T00:00:00Z)"
+            )
+    if until is not None:
+        month = _month_of(until)
+        end = _period_bounds(month)[1]
+        if not end - 1 <= float(until) < end:
+            raise BadRequest(
+                "usage export window must cover whole UTC months: "
+                f"--to {_describe(until)} is not the last second of {month}"
+            )
 
 
 def _canonical(value: Any) -> bytes:
@@ -79,14 +127,11 @@ def _canonical(value: Any) -> bytes:
 
 
 def _checksum(document: Dict[str, Any]) -> str:
+    # Every field but the checksum itself: ``events`` is the part that is
+    # actually posted to Stripe, so a manifest that skipped it would let an
+    # edited amount pass this check.
     payload = {
-        "currency": document["currency"],
-        "event_name": document["event_name"],
-        "rows": document["rows"],
-        "since": document["since"],
-        "totals": document["totals"],
-        "until": document["until"],
-        "version": document["version"],
+        key: value for key, value in document.items() if key != "checksum"
     }
     return "sha256:" + hashlib.sha256(_canonical(payload)).hexdigest()
 
@@ -119,6 +164,7 @@ def build_stripe_export(
 ) -> Dict[str, Any]:
     """Aggregate the window into one billable event per tenant and month."""
 
+    _require_whole_months(since, until)
     name = str(event_name or DEFAULT_EVENT_NAME).strip() or DEFAULT_EVENT_NAME
     customers = dict(customer_map or {})
     current = int(now if now is not None else datetime.now(timezone.utc).timestamp())

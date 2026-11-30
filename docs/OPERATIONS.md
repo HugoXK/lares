@@ -337,13 +337,18 @@ The export is a file, not a network call: post each `events` entry to Stripe's
 `cus_...`; a tenant with spend and no mapping is an error unless
 `--allow-missing-customers` is passed, in which case its reconciliation row is
 still written without an event. Zero-cost periods are rows without events. The
-document checksum covers the rows, totals, window, and currency, so an edited
-file fails `verify_stripe_export`.
+document checksum covers every field except the checksum itself — `rows`,
+`events`, `totals`, the window, `currency`, and `provider` — so an edited file
+fails `verify_stripe_export`, including an edited `events[].payload.value` or a
+dropped event.
 
 `--from`/`--to` accept `YYYY-MM-DD` (UTC), ISO-8601 timestamps, or epoch
-seconds. A date-only `--to` includes that whole UTC day. Aggregation runs in
-SQL for SQLite and Postgres, so a report never loads the ledger into the
-process.
+seconds. A date-only `--to` includes that whole UTC day. The export window must
+cover whole UTC months: a partial-month `--from`/`--to` is refused (exit 2),
+because a meter identifier is keyed on `(tenant, UTC month)` and a partial total
+would share that key with the full month, so Stripe would deduplicate the
+correct amount away. Aggregation runs in SQL for SQLite and Postgres, so a
+report never loads the ledger into the process.
 
 DSAR erase deletes the subject's ledger rows and export includes them, so the
 ledger is part of the data subject contract, not an operator-only side table.
