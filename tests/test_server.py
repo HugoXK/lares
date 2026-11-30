@@ -6,9 +6,11 @@ import re
 import threading
 import time
 import unittest
+from unittest import mock
 
 from lares.app import App
 from lares.config import Config
+from lares.observability import Metrics
 from lares.server import LaresServer
 
 
@@ -381,6 +383,19 @@ class MetricsLabelTests(unittest.TestCase):
         self.assertIsInstance(body, str)
         return body
 
+    def _metrics_with_unmatched(self, timeout=2.0):
+        """Poll ``/metrics`` until ``unmatched`` lands; a scrape is eventually
+        consistent with the request that just returned, so a single read is a
+        race, not an invariant (#172)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            body = self._metrics()
+            if "unmatched" in self._duration_path_labels(body):
+                return body
+            if time.monotonic() >= deadline:
+                return body
+            time.sleep(0.02)
+
     def _duration_path_labels(self, body):
         values = []
         for line in body.splitlines():
@@ -464,13 +479,44 @@ class MetricsLabelTests(unittest.TestCase):
         leaked = [label for label in labels if "nope" in label or "u9" in label]
         self.assertFalse(leaked, leaked)
 
+    def test_metrics_scrape_sees_the_last_duration_row_on_a_retry(self):
+        # Deterministic witness for the duration-row race (#172): hold the
+        # `unmatched` observation, prove one scrape cannot see it, then release
+        # on a timer *after* the first attempt and let the bounded retry
+        # collect it.  The order is load-bearing: releasing first lets a
+        # single-scrape body pass ~98/100 times.
+        release = threading.Event()
+        entered = threading.Event()
+        original_observe = Metrics.observe
+
+        def held_observe(metrics, name, value, labels=None):
+            if labels is not None and labels.get("path") == "unmatched":
+                entered.set()
+                release.wait(timeout=5)
+            original_observe(metrics, name, value, labels)
+
+        try:
+            with mock.patch.object(Metrics, "observe", held_observe):
+                for path in ("/health", "/ready"):
+                    self.assertEqual(self._request("GET", path)[0], 200, path)
+                self.assertEqual(self._request("GET", "/healthz")[0], 404)
+                self.assertTrue(entered.wait(timeout=2))
+                body = self._metrics()
+                self.assertNotIn("unmatched", self._duration_path_labels(body))
+
+                threading.Timer(0.2, release.set).start()
+                body = self._metrics_with_unmatched()
+                self.assertIn("unmatched", self._duration_path_labels(body))
+        finally:
+            release.set()
+
     def test_anonymous_probes_and_metrics_stay_available(self):
         for path in ("/health", "/ready"):
             self.assertEqual(self._request("GET", path)[0], 200, path)
         # There is no /healthz; it must not become a probe by accident.
         self.assertEqual(self._request("GET", "/healthz")[0], 404)
 
-        body = self._metrics()
+        body = self._metrics_with_unmatched()
         labels = self._duration_path_labels(body)
         self.assertIn("/health", labels)
         self.assertIn("/ready", labels)
