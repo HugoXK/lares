@@ -104,6 +104,10 @@ jobs:
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
         run: python -m unittest discover -s tests -p "test_postgres.py" -v
+      - name: DSAR coverage guard (Postgres half)
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: python -m unittest discover -s tests -p "test_dsar_coverage.py" -v
 
   docker:
     name: docker build

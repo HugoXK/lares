@@ -12,6 +12,7 @@ inventory is compared against it when ``LARES_TEST_POSTGRES_DSN`` is set.
 """
 
 import os
+import re
 import unittest
 
 from lares.memory import Memory
@@ -50,6 +51,17 @@ EXEMPTIONS = {
 
 G_RESEARCH = ("jobs", "webhook_events", "lar_state")
 
+# Exemptions whose reason is a permanent property of the table rather than a
+# follow-up slice. Every other exemption must cite ``#<issue>`` so the entry
+# cannot outlive the card that removes it. Permanent entries still may not use
+# temporary language: "exempt for now" is never a reason.
+PERMANENT_EXEMPTIONS = frozenset({"schema_migrations", "characters"})
+
+TEMPORARY_WORDING = re.compile(
+    r"\b(todo|fixme|tbd|temporary|temporarily|for now|revisit|later)\b",
+    re.IGNORECASE,
+)
+
 
 def _sqlite_tables() -> list:
     repository = SqliteRepository(":memory:")
@@ -76,6 +88,34 @@ def _assert_classified(tables) -> None:
             "unclassified DSAR tables (add coverage or a reasoned exemption): "
             + ", ".join(missing)
         )
+
+
+def _assert_exemptions(exemptions, tables) -> None:
+    """Every exemption is one reasoned line, and none may be stale."""
+
+    stale = sorted(set(exemptions) - set(tables))
+    if stale:
+        raise AssertionError(
+            "stale DSAR exemptions (the table no longer exists; drop the entry "
+            "or re-classify it): " + ", ".join(stale)
+        )
+    for table, reason in exemptions.items():
+        if "*" in table:
+            raise AssertionError("wildcard exemptions are not allowed: " + table)
+        if "\n" in reason or not reason.strip():
+            raise AssertionError(table + ": exemption needs one non-empty reason line")
+        if TEMPORARY_WORDING.search(reason):
+            raise AssertionError(
+                table + ": temporary wording is not a reason; name the issue "
+                "that removes the exemption"
+            )
+        if table in PERMANENT_EXEMPTIONS:
+            continue
+        if not re.search(r"#\d+", reason):
+            raise AssertionError(
+                table + ": a temporary exemption must cite the issue that "
+                "removes it (for example #120)"
+            )
 
 
 def _seed(repo, tag: str):
@@ -225,6 +265,10 @@ def _assert_erased(test, repo, ids) -> None:
             test.assertGreater(
                 erased[key], 0, f"{table}: seeded row was not counted as erased"
             )
+            # ``outbox_consumers`` deliberately shares the ``"outbox"`` counter:
+            # an offset belongs to the envelope it consumes, so one erase count
+            # covers both. Its deletion is asserted functionally below through
+            # ``outbox_offset_recorded`` rather than through a second counter.
 
     test.assertEqual(repo.get_embeddings([memory]), {})
     test.assertEqual(repo.list_messages(conversation), [])
@@ -278,12 +322,30 @@ class InventoryGuardTests(unittest.TestCase):
             _assert_classified(tables + ["dsar_probe"])
 
     def test_exemptions_are_explicit_one_line_reasons(self):
-        for table, reason in EXEMPTIONS.items():
-            self.assertNotIn("*", table)
-            self.assertNotIn("\n", reason)
-            self.assertTrue(reason.strip(), table)
+        _assert_exemptions(EXEMPTIONS, _sqlite_tables())
         for table in G_RESEARCH:
             self.assertRegex(EXEMPTIONS[table], r"G[123]")
+
+    def test_permanent_exemptions_are_declared_exemptions(self):
+        self.assertLessEqual(set(PERMANENT_EXEMPTIONS), set(EXEMPTIONS))
+
+    def test_temporary_wording_turns_the_guard_red(self):
+        exemptions = dict(EXEMPTIONS)
+        exemptions["schema_migrations"] = "temporarily exempt for now, revisit later"
+        with self.assertRaises(AssertionError):
+            _assert_exemptions(exemptions, _sqlite_tables())
+
+    def test_uncited_exemption_turns_the_guard_red(self):
+        exemptions = dict(EXEMPTIONS)
+        exemptions["jobs"] = "durable job payload can embed user text; swept later"
+        with self.assertRaises(AssertionError):
+            _assert_exemptions(exemptions, _sqlite_tables())
+
+    def test_stale_exemption_key_turns_the_guard_red(self):
+        exemptions = dict(EXEMPTIONS)
+        exemptions["nonexistent_table_xyz"] = "stale exemption (#999)"
+        with self.assertRaises(AssertionError):
+            _assert_exemptions(exemptions, _sqlite_tables())
 
     @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
     def test_postgres_schema_matches_sqlite_inventory(self):
