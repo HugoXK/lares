@@ -352,7 +352,7 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print("error: bench leaderboard requires <report.json>", file=sys.stderr)
             return 2
         try:
-            ranked = read_ranked(path)
+            ranked = read_ranked(path, _bench_signing_key())
         except LeaderboardError as error:
             for line in error.lines:
                 print(line, file=sys.stderr if error.to_stderr else sys.stdout)

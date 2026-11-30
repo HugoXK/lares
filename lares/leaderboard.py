@@ -1,7 +1,8 @@
 """Ranked read side of CompanionBench leaderboards (#187).
 
 ``bench verify`` decides admission; this module only ranks entries that already
-pass it. An entry's identity is its ``content_hash``. The order is total and
+pass it, and it passes the same optional signing key that ``bench verify`` uses,
+so a keyed run cannot rank an unsigned or foreign-key entry. An entry's identity is its ``content_hash``. The order is total and
 deterministic: ``overall`` descending, then the cross-entry worst category
 descending (union of categories, a missing one scoring ``0.0``), then
 ``model.id`` ascending, then ``content_hash`` ascending. ``overall`` is the
@@ -40,12 +41,20 @@ def read_entries(path: str) -> List[Any]:
     return loaded if isinstance(loaded, list) else [loaded]
 
 
-def admission_failures(entries: Sequence[Any]) -> List[str]:
-    """The same ``index: reason`` lines ``bench verify`` prints for a file."""
+def admission_failures(entries: Sequence[Any], key: Any = None) -> List[str]:
+    """The same ``index: reason`` lines ``bench verify`` prints for a file.
+
+    ``key`` is the admission key, exactly as the ``verify`` and ``gate`` paths
+    take it: when it is set, an unsigned or foreign-key entry is a failure here
+    too, so ``bench leaderboard`` cannot silently rank what ``bench verify``
+    would reject.
+    """
 
     failures: List[str] = []
     for index, entry in enumerate(entries):
-        failures.extend("%d: %s" % (index, error) for error in verify_report(entry))
+        failures.extend(
+            "%d: %s" % (index, error) for error in verify_report(entry, key)
+        )
     return failures
 
 
@@ -96,11 +105,11 @@ def rank_entries(entries: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return ranked
 
 
-def read_ranked(path: str) -> List[Dict[str, Any]]:
+def read_ranked(path: str, key: Any = None) -> List[Dict[str, Any]]:
     """Admission first, then identity: ranking never sees an unadmitted entry."""
 
     entries = read_entries(path)
-    failures = admission_failures(entries)
+    failures = admission_failures(entries, key)
     if failures:
         raise LeaderboardError(failures, to_stderr=False)
     duplicate = duplicate_content_hash(entries)

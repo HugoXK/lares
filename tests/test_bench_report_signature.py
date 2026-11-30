@@ -155,3 +155,48 @@ class CliSigningTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("missing signature", out + err)
 
+
+
+LEADERBOARD_FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "leaderboard_entries.json"
+)
+
+
+def _load_leaderboard():
+    with open(LEADERBOARD_FIXTURE, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+class LeaderboardSigningTests(unittest.TestCase):
+    """Security review of #219: the leaderboard path must honour the same key."""
+
+    def test_key_set_rejects_an_unsigned_leaderboard(self):
+        code, out, err = _run(["bench", "leaderboard", LEADERBOARD_FIXTURE])
+        self.assertEqual(code, 0, out + err)
+        with _env(KEY):
+            code, out, err = _run(["bench", "leaderboard", LEADERBOARD_FIXTURE])
+        self.assertEqual(code, 1)
+        self.assertIn("missing signature", out + err)
+        self.assertNotIn("CompanionBench leaderboard", out)
+
+    def test_signed_leaderboard_ranks_exactly_as_without_a_key(self):
+        entries = _load_leaderboard()
+        signed = [bench_report.sign_report(entry, KEY) for entry in entries]
+        path = _write(signed)
+        self.addCleanup(os.unlink, path)
+        code, keyless_out, keyless_err = _run(["bench", "leaderboard", LEADERBOARD_FIXTURE])
+        self.assertEqual(code, 0, keyless_err)
+        with _env(KEY):
+            code, out, err = _run(["bench", "leaderboard", path])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out, keyless_out)
+
+    def test_foreign_key_leaderboard_is_rejected_by_name(self):
+        entries = _load_leaderboard()
+        signed = [bench_report.sign_report(entry, "another-key") for entry in entries]
+        path = _write(signed)
+        self.addCleanup(os.unlink, path)
+        with _env(KEY):
+            code, out, err = _run(["bench", "leaderboard", path])
+        self.assertEqual(code, 1)
+        self.assertIn("signature mismatch", out + err)
