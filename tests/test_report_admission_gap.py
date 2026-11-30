@@ -74,6 +74,19 @@ class AdmissionShapeTests(unittest.TestCase):
             "field 'results.multilingual.languages' must be an object",
             verify_report(report))
 
+    def test_absent_languages_is_rejected_at_admission_but_still_scores_passed(self):
+        report = build_report({"multilingual": {"passed": True}})
+        self.assertNotIn("languages", report["results"]["multilingual"])
+        self.assertEqual(
+            verify_report(report),
+            ["field 'results.multilingual.languages' must be an object"],
+            "a multilingual block without `languages` must be refused by name, "
+            "not fall through to the `passed` flag",
+        )
+        # The halves disagree on purpose: admission refuses the shape while the
+        # scoring fallback below still reads it as a full score.
+        self.assertEqual(category_scores(report).get("multilingual"), 1.0)
+
 
 class CliAdmissionTests(unittest.TestCase):
     def test_verify_names_the_missing_measurements_and_exits_one(self):
@@ -124,6 +137,16 @@ class CliAdmissionTests(unittest.TestCase):
                 os.unlink(path)
             self.assertEqual(code, 1, "results.%s=%r must not verify" % (name, value))
             self.assertNotIn("report ok", out + err)
+
+    def test_verify_rejects_multilingual_without_languages(self):
+        path = _write(build_report({"multilingual": {"passed": True}}))
+        try:
+            code, out, err = _run(["bench", "verify", path])
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 1)
+        self.assertIn("results.multilingual.languages", out + err)
+        self.assertNotIn("report ok", out + err)
 
     def test_languages_entry_that_is_not_an_object_scores_zero(self):
         report = build_report(
