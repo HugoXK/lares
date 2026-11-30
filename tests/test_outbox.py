@@ -15,6 +15,12 @@ from lares.repository import InMemoryRepository, SqliteRepository
 FORK_SUPPORTED = hasattr(os, "fork")
 
 
+def cli_handlers():
+    """Handler map for the ``--handlers MODULE:ATTRIBUTE`` CLI test."""
+
+    return {event()["type"]: lambda _stored: None}
+
+
 def event(**overrides):
     value = {
         "type": "webhook.deliver",
@@ -328,7 +334,14 @@ class EventsCliTests(unittest.TestCase):
         self.assertEqual((code, json.loads(out)["replayed"]), (0, [stored["id"]]))
         code, out, _ = self._run(["events", "replay", "missing", "--json"])
         self.assertEqual((code, json.loads(out)["unknown"]), (1, ["missing"]))
-        code, out, _ = self._run(["events", "dispatch", "--json"])
+        code, out, errors = self._run(["events", "dispatch", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.strip(), "")
+        self.assertIn("no handlers registered", errors)
+        code, out, _ = self._run([
+            "events", "dispatch", "--json",
+            "--handlers", __name__ + ":cli_handlers",
+        ])
         self.assertEqual((code, "delivered" in json.loads(out)), (0, True))
         code, _, errors = self._run(["events", "dlq"])
         self.assertEqual((code, errors), (0, ""))

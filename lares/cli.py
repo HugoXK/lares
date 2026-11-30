@@ -11,7 +11,7 @@ import argparse
 import random
 import sys
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .memory import Memory, fork, new_memory, retrieve, rollback
 from .persona import PersonaSpec, score_reply
@@ -417,6 +417,26 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     return 0 if ok else 1
 
 
+def _event_handlers(app: Any, target: Optional[str]) -> Dict[str, Any]:
+    """Resolve the dispatch handler map: the app registry or ``--handlers``."""
+
+    if not target:
+        return dict(app.outbox_handlers())
+    module_name, _, attribute = target.partition(":")
+    if not module_name or not attribute:
+        raise ValueError(
+            "expected MODULE:ATTRIBUTE, got " + repr(target))
+    import importlib
+
+    value = getattr(importlib.import_module(module_name), attribute)
+    handlers = value() if callable(value) and not isinstance(value, dict) else value
+    if not isinstance(handlers, dict):
+        raise ValueError(
+            target + " resolved to " + type(handlers).__name__
+            + ", expected a dict of handlers")
+    return dict(handlers)
+
+
 def _events(args: argparse.Namespace) -> int:
     """Outbox verbs: read-only list/dlq plus replay and a one-batch dispatch."""
 
@@ -424,43 +444,63 @@ def _events(args: argparse.Namespace) -> int:
 
     from .config import Config
     from .errors import BadRequest
-    from .factory import build_repository
+    from .factory import build_app, build_repository
 
-    repository = build_repository(Config.from_env())
-    try:
-        if args.action in ("list", "dlq"):
-            try:
-                rows = repository.list_outbox_events(
-                    limit=args.limit, dead_letter=args.action == "dlq")
-            except BadRequest as error:
+    config = Config.from_env()
+    if args.action in ("list", "dlq", "replay"):
+        repository = build_repository(config)
+        try:
+            if args.action in ("list", "dlq"):
+                try:
+                    rows = repository.list_outbox_events(
+                        limit=args.limit, dead_letter=args.action == "dlq")
+                except BadRequest as error:
+                    if args.json:
+                        print(json.dumps({"error": str(error)}))
+                    else:
+                        print("error: " + str(error), file=sys.stderr)
+                    return 2
                 if args.json:
-                    print(json.dumps({"error": str(error)}))
+                    print(json.dumps(rows, ensure_ascii=False))
                 else:
-                    print("error: " + str(error), file=sys.stderr)
-                return 2
-            if args.json:
-                print(json.dumps(rows, ensure_ascii=False))
-            else:
-                for row in rows:
-                    print("%s %s attempts=%s last_error=%s" % (
-                        row["id"], row["type"], row["attempts"],
-                        row.get("last_error") or "-"))
-            return 0
-        if args.action == "replay":
+                    for row in rows:
+                        print("%s %s attempts=%s last_error=%s" % (
+                            row["id"], row["type"], row["attempts"],
+                            row.get("last_error") or "-"))
+                return 0
             replayed = [i for i in args.ids if repository.replay_outbox_event(i)]
             unknown = [i for i in args.ids if i not in replayed]
             print(json.dumps({"replayed": replayed, "unknown": unknown})
                   if args.json else {"replayed": len(replayed), "unknown": unknown})
             return 1 if unknown else 0
+        finally:
+            repository.close()
+
+    # Dispatch: the handler map must be the one the server would run. Claiming
+    # with no handlers would fail every event and burn the outbox into the DLQ,
+    # so refuse before the first claim instead.
+    app = build_app(config)
+    try:
+        try:
+            handlers = _event_handlers(app, getattr(args, "handlers", None))
+        except (ImportError, AttributeError, ValueError) as error:
+            print("invalid --handlers target: " + str(error), file=sys.stderr)
+            return 2
+        if not handlers:
+            print(
+                "no handlers registered; refusing to claim outbox events",
+                file=sys.stderr,
+            )
+            return 1
         from .outbox import Dispatcher
 
         delivered = Dispatcher(
-            repository, {}, consumer="cli", batch=args.limit
+            app.repo, handlers, consumer="cli", batch=args.limit
         ).run_once()
         print(json.dumps({"delivered": delivered}) if args.json else delivered)
         return 0
     finally:
-        repository.close()
+        app.repo.close()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -525,11 +565,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for action, action_help in (
         ("list", "list pending outbox events"),
         ("dlq", "list dead-letter outbox events"),
-        ("dispatch", "deliver one batch with no registered handlers"),
+        ("dispatch", "deliver one batch with the server's handlers"),
     ):
         action_parser = events_sub.add_parser(action, help=action_help)
         action_parser.add_argument("--limit", type=int, default=50)
         action_parser.add_argument("--json", action="store_true")
+        if action == "dispatch":
+            action_parser.add_argument(
+                "--handlers", default=None, metavar="MODULE:ATTRIBUTE",
+                help="override the handler map (default: the app registry)",
+            )
     replay_parser = events_sub.add_parser("replay", help="re-deliver selected events")
     replay_parser.add_argument("ids", nargs="+")
     replay_parser.add_argument("--json", action="store_true")
