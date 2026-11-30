@@ -54,6 +54,10 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
     "webhook_events": (
         "webhook envelope payload can embed user text; swept by the G2 slice in #120"
     ),
+    "model_prices": (
+        "global effective-dated rate card keyed by model and version; no "
+        "tenant, user, or subject content"
+    ),
 }
 
 # table -> export section that carries the subject's rows. ``conversations``
@@ -117,6 +121,10 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     ),
     "webhook_events": (
         "webhook envelope payload can embed user text; swept by the G2 slice in #120"
+    ),
+    "model_prices": (
+        "global rate card; not the subject's record, so there is nothing to "
+        "return for one subject"
     ),
 }
 

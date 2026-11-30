@@ -470,6 +470,7 @@ keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 | `lares db check` | print schema version and row counts |
 | `lares db migrate` | apply pending migrations (idempotent) |
 | `lares usage report --tenant ...` | aggregate ledger spend by model, day, or character |
+| `lares usage price list\|set` | inspect or publish effective-dated model price cards |
 | `lares usage export --customers ...` | write Stripe meter events or a finance CSV |
 | `lares audit usage` | per-tenant spend, unbilled attempts, and estimate exposure |
 

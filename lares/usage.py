@@ -446,7 +446,11 @@ class UsageRecorder:
         # becomes effective mid-flight cannot price and date one row differently.
         created_at = float(self._clock())
         card = self.price_book.lookup(model, at=created_at)
-        price_version, price = card.version, card.price
+        price_version, price, currency = (
+            card.version,
+            card.price,
+            card.currency,
+        )
         prompt = max(0, int(prompt_tokens))
         completion = max(0, int(completion_tokens))
         cached = min(prompt, max(0, int(cached_tokens)))
@@ -466,6 +470,7 @@ class UsageRecorder:
             "cached_tokens": cached,
             "reasoning_tokens": max(0, int(reasoning_tokens)),
             "cost_micros": charge if status == "ok" else 0,
+            "currency": currency,
             "price_version": price_version,
             "estimated": 1 if estimated else 0,
             "status": status,

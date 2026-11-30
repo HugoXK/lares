@@ -43,8 +43,7 @@ record.
   attempts at zero cost. Implemented on InMemory, SQLite, and Postgres, covered
   by the shared repository contract; DSAR erase and export include the ledger.
   Writes are best-effort and emit `lares_usage_ledger_failures_total` rather
-  than failing a chat turn. Budget enforcement and the Stripe export
-  remain in P02.
+  than failing a chat turn. Budget enforcement remains in P02.
 - **Streamed usage (P02 slice 3, #4)**: streaming requests send
   `stream_options.include_usage` by default and price the final usage chunk, so
   a streamed turn matches the non-streaming cost for the same fixture. Providers
@@ -55,18 +54,29 @@ record.
   `error_class="client_disconnect"` instead of dropping the attempt.
 - **Usage reports (P02 slice 4, #4)**: `lares usage report --tenant ... --from
   ... --to ... --group-by model|provider|day|status|character` aggregates the
-  stored ledger (never re-pricing history) and prints token totals, USD,
-  estimated rows, and unbilled attempts. `lares audit usage` lists every tenant
-  with spend, unbilled attempts, and the estimated spend still exposed to
-  provider reconciliation. SQLite and Postgres aggregate in SQL; `--json`
-  exposes the same structure for dashboards.
+  stored ledger (never re-pricing history) and prints token totals, the row
+  currency, estimated rows, and unbilled attempts. `lares audit usage` lists
+  every tenant with spend, unbilled attempts, and the estimated spend still
+  exposed to provider reconciliation. SQLite and Postgres aggregate in SQL;
+  `--json` exposes the same structure for dashboards.
 - **Stripe metered export (P02 slice 5, #4)**: `lares usage export` writes one
   deterministic meter event per `(tenant, UTC month)` with a stable identifier,
-  the stored USD micro-cost as Stripe's decimal `value`, a timestamp capped at
+  the stored micro-cost as Stripe's decimal `value`, a timestamp capped at
   export time, and a checksummed manifest; `--format csv` emits the same rows
   for finance. The command is a file export, not a network call. Tenants with
   spend and no customer id fail unless `--allow-missing-customers` is passed;
   zero-cost periods remain reconciliation rows without events.
+- **Effective-dated price book (P02 slice 6, #4)**: `model_prices` stores
+  `(model, version)` cards with prompt/completion/cached micros per million
+  tokens, a lowercase ISO-4217 currency, and an `effective_at` instant.
+  `lares usage price list|set` inspects and publishes cards. `UsageRecorder`
+  prices each attempt at its own timestamp with the newest card in force and
+  stamps `price_version` plus `currency` on the row; a future-only card is not
+  applied early. A published `(model, version)` is immutable, so one version
+  cannot mean different rates on different replicas. Existing schema-v7
+  databases gain the `usage_records.currency`
+  column through an additive, idempotent upgrade. `model_prices` is global
+  configuration, so it is exempt from DSAR erase/export (no subject linkage).
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must

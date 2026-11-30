@@ -3,6 +3,7 @@ import threading
 import time
 import unittest
 
+from lares.errors import BadRequest
 from lares.memory import new_memory
 from lares.repository import InMemoryRepository, SqliteRepository
 from lares.runtime import LarState
@@ -312,6 +313,77 @@ class RepositoryContract:
         self.assertEqual(erased["usage"], 2)
         self.assertEqual(self.repo.list_usage_records(user_id="u1"), [])
         self.assertEqual(len(self.repo.list_usage_records(tenant_id="b")), 1)
+
+    def test_model_price_cards_roundtrip_and_upsert(self):
+        base = {
+            "model": "deepseek-chat",
+            "version": "test-v1",
+            "input_per_mtok": 100,
+            "output_per_mtok": 200,
+            "cached_per_mtok": 10,
+            "currency": "usd",
+            "effective_at": 0.0,
+        }
+        saved = self.repo.upsert_model_price(base)
+        self.assertEqual(saved["currency"], "usd")
+        self.repo.upsert_model_price(
+            {
+                "model": "deepseek-chat",
+                "version": "test-v2",
+                "input_per_mtok": 300,
+                "output_per_mtok": 400,
+                "cached_per_mtok": 30,
+                "currency": "eur",
+                "effective_at": 100.0,
+            }
+        )
+        # The same card is idempotent; changing it under the same version is
+        # refused because a version label must keep one meaning.
+        self.assertEqual(self.repo.upsert_model_price(base), saved)
+        with self.assertRaises(BadRequest):
+            self.repo.upsert_model_price({**base, "input_per_mtok": 150})
+        rows = self.repo.list_model_prices()
+        self.assertEqual(
+            [(row["version"], row["input_per_mtok"]) for row in rows],
+            [("test-v1", 100), ("test-v2", 300)],
+        )
+        self.assertEqual(rows[0]["effective_at"], 0.0)
+        self.assertEqual(rows[1]["currency"], "eur")
+
+        with self.assertRaises(BadRequest):
+            self.repo.upsert_model_price({**base, "currency": "US"})
+        with self.assertRaises(BadRequest):
+            self.repo.upsert_model_price({**base, "input_per_mtok": -1})
+        with self.assertRaises(BadRequest):
+            self.repo.upsert_model_price({**base, "version": ""})
+        with self.assertRaises(BadRequest):
+            self.repo.upsert_model_price({**base, "effective_at": float("inf")})
+
+    def test_usage_rows_carry_currency(self):
+        row = self.repo.append_usage_record(
+            {
+                "tenant_id": "a",
+                "provider": "p",
+                "model": "m",
+                "price_version": "v1",
+                "currency": "EUR",
+                "created_at": 1.0,
+            }
+        )
+        self.assertEqual(row["currency"], "eur")
+        self.assertEqual(
+            self.repo.usage_totals("a", group_by="model")[0]["currency"], "eur"
+        )
+        with self.assertRaises(BadRequest):
+            self.repo.append_usage_record(
+                {
+                    "tenant_id": "a",
+                    "provider": "p",
+                    "model": "m",
+                    "price_version": "v1",
+                    "currency": "euros",
+                }
+            )
 
     def test_moderation_and_blocks(self):
         self.repo.append_moderation(
