@@ -323,6 +323,63 @@ class StreamSinkDetachTests(unittest.TestCase):
         self.assertEqual(self.repo.list_usage_records(), [])
 
 
+class InterleavedStreamTests(unittest.TestCase):
+    """N1: two streams interleaved in one context keep their own rows.
+
+    Each generator is suspended at its ``yield`` while the other one runs, so
+    the only thing that keeps the rows apart is the per-yield sink detach in
+    ``stream_reply`` -- not the instance mirror, which both leaves share.
+    """
+
+    def setUp(self):
+        self.repo = InMemoryRepository()
+        self.recorder = UsageRecorder(self.repo, clock=lambda: 100.0)
+
+    def test_interleaved_streams_bill_their_own_usage(self):
+        first = ObservedGateway(
+            _StreamingLeaf(
+                ["a1 ", "a2"],
+                usage={"prompt_tokens": 11, "completion_tokens": 7},
+                served="served-A",
+            ),
+            self.recorder,
+        )
+        second = ObservedGateway(
+            _StreamingLeaf(
+                ["b1 ", "b2"],
+                usage={"prompt_tokens": 21, "completion_tokens": 13},
+                served="served-B",
+            ),
+            self.recorder,
+        )
+        stream_a = first.stream_reply(SPEC, (), "alpha")
+        stream_b = second.stream_reply(SPEC, (), "bravo")
+
+        # advance A, advance B, finish A, finish B.
+        self.assertEqual(next(stream_a), "a1 ")
+        self.assertEqual(next(stream_b), "b1 ")
+        self.assertEqual(list(stream_a), ["a2"])
+        self.assertEqual(list(stream_b), ["b2"])
+
+        rows = self.repo.list_usage_records()
+        self.assertEqual(len(rows), 2)
+        # Row order is the ledger's business (same clock tick, id tie-break),
+        # so index by the served model this call published.
+        by_model = {row["model"]: row for row in rows}
+        self.assertEqual(sorted(by_model), ["served-A", "served-B"])
+        a_row = by_model["served-A"]
+        b_row = by_model["served-B"]
+        self.assertEqual(
+            (a_row["prompt_tokens"], a_row["completion_tokens"]), (11, 7)
+        )
+        self.assertEqual(
+            (b_row["prompt_tokens"], b_row["completion_tokens"]), (21, 13)
+        )
+        # Both calls completed normally, so neither row is an estimate.
+        self.assertEqual(a_row["estimated"], 0)
+        self.assertEqual(b_row["estimated"], 0)
+
+
 class MetricsLabelTests(unittest.TestCase):
     """B2: no tenant label, and no unbounded provider-controlled model label."""
 
