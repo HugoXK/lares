@@ -1,9 +1,11 @@
-.PHONY: help test demo ask bench serve bench-gate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
+.PHONY: help test test-warnings demo ask bench serve bench-gate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
 
 help:
 	@echo "Lares — agent-native companions that remember."
 	@echo ""
 	@echo "  make test      run the unit test suite"
+	@echo "  make test-warnings  run it strictly (tracemalloc + -W error::ResourceWarning)"
+	@echo "  make bench-gate  compare a live bench run against the pinned baseline"
 	@echo "  make demo      run the end-to-end reference demo"
 	@echo "  make ask       retrieve memories for a sample query"
 	@echo "  make bench     run CompanionBench v0 + v1"
@@ -18,10 +20,17 @@ help:
 	@echo "  make fmt       format with ruff if installed"
 	@echo "  make docker    build the container image"
 	@echo "  make docker-run  run via docker compose"
-	@echo "  make ci        lint + tests + bench + coverage"
+	@echo "  make ci        lint + tests + strict-warning tests + bench + bench-gate + coverage"
 
 test:
 	python3 -m unittest discover -s tests -v
+
+# Warning gate (#114): an unclosed file or database must fail the build instead
+# of scrolling past. `-W error::ResourceWarning` promotes each one to an error and
+# the runner prints the ResourceWarning / unclosed counts, so "clean" is reported,
+# not assumed. Tests that must tolerate a foreign warning assert that themselves.
+test-warnings:
+	python3 scripts/check_resource_warnings.py
 
 demo:
 	python3 -m lares demo
@@ -88,7 +97,7 @@ docker:
 docker-run:
 	docker compose up --build
 
-ci: lint test bench bench-adversarial bench-multilingual bench-gate coverage
+ci: lint test test-warnings bench bench-adversarial bench-multilingual bench-gate coverage
 
 clean:
 	rm -rf build dist *.egg-info .coverage htmlcov __pycache__ .ruff_cache lares.db lares.db-wal lares.db-shm
