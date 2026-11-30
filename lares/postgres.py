@@ -24,12 +24,14 @@ from .errors import BadRequest
 from .memory import Memory
 from .repository import (
     _USAGE_GROUP_BY,
+    _USAGE_GROUP_BY_HELP,
     OUTBOX_FIELDS,
     SqliteRepository,
     _idempotency_keys_for_user,
     _json_references_user,
     _normalize_outbox_event,
     _normalize_usage_record,
+    _usage_bucket,
 )
 
 POSTGRES_SCHEMA = [
@@ -1104,11 +1106,12 @@ class PostgresRepository(SqliteRepository):
 
         key_name = str(group_by or "model")
         if key_name not in _USAGE_GROUP_BY:
-            raise BadRequest("usage group_by must be model, provider, day, or status")
+            raise BadRequest("usage group_by must be " + _USAGE_GROUP_BY_HELP)
         column = {
             "model": "model",
             "provider": "provider",
             "status": "status",
+            "character": "COALESCE(character_id, 'unknown')",
             "day": "to_char(to_timestamp(created_at) AT TIME ZONE 'UTC', "
             "'YYYY-MM-DD')",
         }[key_name]
@@ -1129,26 +1132,38 @@ class PostgresRepository(SqliteRepository):
             "COALESCE(SUM(cost_micros), 0) AS cost_micros, "
             "COALESCE(SUM(CASE WHEN estimated != 0 THEN 1 ELSE 0 END), 0) "
             "AS estimated_records, "
+            "COALESCE(SUM(CASE WHEN estimated != 0 THEN cost_micros ELSE 0 END), 0) "
+            "AS estimated_cost_micros, "
             "COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) "
-            "AS error_records "
+            "AS error_records, "
+            "COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0) "
+            "AS unbilled_records "
             "FROM usage_records WHERE " + " AND ".join(clauses) + " "
             "GROUP BY group_key ORDER BY group_key",
             tuple(params),
         )
-        return [
-            {
-                "group": row["group_key"],
-                "records": int(row["records"]),
-                "prompt_tokens": int(row["prompt_tokens"]),
-                "completion_tokens": int(row["completion_tokens"]),
-                "cached_tokens": int(row["cached_tokens"]),
-                "reasoning_tokens": int(row["reasoning_tokens"]),
-                "cost_micros": int(row["cost_micros"]),
-                "estimated_records": int(row["estimated_records"]),
-                "error_records": int(row["error_records"]),
-            }
-            for row in rows
-        ]
+        return [_usage_bucket(row) for row in rows]
+
+    def list_usage_tenants(
+        self,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> List[str]:
+        clauses = []
+        params: List[Any] = []
+        if since is not None:
+            clauses.append("created_at >= %s")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= %s")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT DISTINCT tenant_id FROM usage_records" + where +
+            " ORDER BY tenant_id",
+            tuple(params),
+        )
+        return [str(row["tenant_id"]) for row in rows]
 
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:

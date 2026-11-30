@@ -392,7 +392,8 @@ def _normalize_usage_record(record: Dict[str, Any]) -> Dict[str, Any]:
     return value
 
 
-_USAGE_GROUP_BY = frozenset({"model", "provider", "day", "status"})
+_USAGE_GROUP_BY = frozenset({"model", "provider", "day", "status", "character"})
+_USAGE_GROUP_BY_HELP = "model, provider, day, status, or character"
 
 
 def _usage_totals(
@@ -400,13 +401,15 @@ def _usage_totals(
 ) -> List[Dict[str, Any]]:
     key_name = str(group_by or "model")
     if key_name not in _USAGE_GROUP_BY:
-        raise BadRequest("usage group_by must be model, provider, day, or status")
+        raise BadRequest("usage group_by must be " + _USAGE_GROUP_BY_HELP)
     totals: Dict[str, Dict[str, Any]] = {}
     for record in records:
         if key_name == "day":
             key = time.strftime(
                 "%Y-%m-%d", time.gmtime(float(record.get("created_at", 0.0)))
             )
+        elif key_name == "character":
+            key = str(record.get("character_id") or "unknown")
         else:
             key = str(record.get(key_name) or "unknown")
         bucket = totals.setdefault(
@@ -420,7 +423,9 @@ def _usage_totals(
                 "reasoning_tokens": 0,
                 "cost_micros": 0,
                 "estimated_records": 0,
+                "estimated_cost_micros": 0,
                 "error_records": 0,
+                "unbilled_records": 0,
             },
         )
         bucket["records"] += 1
@@ -434,9 +439,30 @@ def _usage_totals(
             bucket[field] += int(record.get(field) or 0)
         if record.get("estimated"):
             bucket["estimated_records"] += 1
+            bucket["estimated_cost_micros"] += int(record.get("cost_micros") or 0)
         if record.get("status") == "error":
             bucket["error_records"] += 1
+        if record.get("status") != "ok":
+            bucket["unbilled_records"] += 1
     return [totals[key] for key in sorted(totals)]
+
+
+def _usage_bucket(row: Any) -> Dict[str, Any]:
+    """Normalize one SQL aggregate row shared by SQLite and Postgres."""
+
+    return {
+        "group": str(row["group_key"]),
+        "records": int(row["records"]),
+        "prompt_tokens": int(row["prompt_tokens"]),
+        "completion_tokens": int(row["completion_tokens"]),
+        "cached_tokens": int(row["cached_tokens"]),
+        "reasoning_tokens": int(row["reasoning_tokens"]),
+        "cost_micros": int(row["cost_micros"]),
+        "estimated_records": int(row["estimated_records"]),
+        "estimated_cost_micros": int(row["estimated_cost_micros"]),
+        "error_records": int(row["error_records"]),
+        "unbilled_records": int(row["unbilled_records"]),
+    }
 
 
 class Repository(Protocol):
@@ -514,6 +540,11 @@ class Repository(Protocol):
         until: Optional[float] = None,
         group_by: str = "model",
     ) -> List[Dict[str, Any]]: ...
+    def list_usage_tenants(
+        self,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> List[str]: ...
 
     def append_moderation(self, log: Dict[str, Any]) -> None: ...
     def list_moderation(
@@ -853,6 +884,19 @@ class InMemoryRepository:
             ),
             group_by,
         )
+
+    def list_usage_tenants(
+        self,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> List[str]:
+        tenants = {
+            str(item.get("tenant_id") or "default")
+            for item in self.usage_records
+            if (since is None or float(item["created_at"]) >= float(since))
+            and (until is None or float(item["created_at"]) <= float(until))
+        }
+        return sorted(tenants)
 
     def append_moderation(self, log: Dict[str, Any]) -> None:
         value = copy.deepcopy(log)
@@ -2253,12 +2297,67 @@ class SqliteRepository:
         until: Optional[float] = None,
         group_by: str = "model",
     ) -> List[Dict[str, Any]]:
-        return _usage_totals(
-            self.list_usage_records(
-                tenant_id=tenant_id, since=since, until=until, limit=1_000_000
-            ),
-            group_by,
+        """Aggregate in SQL so a report never loads the whole ledger."""
+
+        key_name = str(group_by or "model")
+        if key_name not in _USAGE_GROUP_BY:
+            raise BadRequest("usage group_by must be " + _USAGE_GROUP_BY_HELP)
+        column = {
+            "model": "model",
+            "provider": "provider",
+            "status": "status",
+            "character": "COALESCE(character_id, 'unknown')",
+            "day": "strftime('%Y-%m-%d', created_at, 'unixepoch')",
+        }[key_name]
+        clauses = ["tenant_id = ?"]
+        params: List[Any] = [tenant_id]
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        rows = self._fetchall(
+            "SELECT " + column + " AS group_key, COUNT(*) AS records, "
+            "COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, "
+            "COALESCE(SUM(completion_tokens), 0) AS completion_tokens, "
+            "COALESCE(SUM(cached_tokens), 0) AS cached_tokens, "
+            "COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens, "
+            "COALESCE(SUM(cost_micros), 0) AS cost_micros, "
+            "COALESCE(SUM(CASE WHEN estimated != 0 THEN 1 ELSE 0 END), 0) "
+            "AS estimated_records, "
+            "COALESCE(SUM(CASE WHEN estimated != 0 THEN cost_micros ELSE 0 END), 0) "
+            "AS estimated_cost_micros, "
+            "COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) "
+            "AS error_records, "
+            "COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0) "
+            "AS unbilled_records "
+            "FROM usage_records WHERE " + " AND ".join(clauses) + " "
+            "GROUP BY group_key ORDER BY group_key",
+            tuple(params),
         )
+        return [_usage_bucket(row) for row in rows]
+
+    def list_usage_tenants(
+        self,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> List[str]:
+        clauses = []
+        params: List[Any] = []
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT DISTINCT tenant_id FROM usage_records" + where +
+            " ORDER BY tenant_id",
+            tuple(params),
+        )
+        return [str(row["tenant_id"]) for row in rows]
 
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
