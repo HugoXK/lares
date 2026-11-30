@@ -111,12 +111,32 @@ class AbstainTests(unittest.TestCase):
         self.assertEqual((row["answered"], row["abstained"], row["kappa"]), (0, 1, 0.0))
 
 
+CLI_ERROR_PREFIXES = ("error:", "usage:")
+
+
+def _assert_cli_succeeded(case, code, err):
+    """A successful run: exit 0 and no CLI error line, warnings tolerated.
+
+    ``-W error::ResourceWarning`` runs -- and the test that simulates a warning
+    from elsewhere -- legitimately put ``ResourceWarning`` on stderr, so the old
+    "stderr must be byte-empty" shape was wrong. Only output the CLI itself
+    labels as an error proves it failed while still exiting 0 (#114).
+    """
+
+    case.assertEqual(code, 0)
+    case.assertNotIn("Traceback", err)
+    case.assertNotIn("cannot read fixture", err)
+    for line in err.splitlines():
+        case.assertFalse(
+            line.startswith(CLI_ERROR_PREFIXES),
+            "CLI printed %r but exited 0" % line,
+        )
+
+
 class CliTests(unittest.TestCase):
     def test_calibrate_json_reports_per_dimension_kappa(self):
         code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE, "--json"])
-        self.assertEqual(code, 0)
-        self.assertNotIn("Traceback", err)
-        self.assertNotIn("cannot read fixture", err)
+        _assert_cli_succeeded(self, code, err)
         report = json.loads(out)
         by_name = {row["dimension"]: row for row in report["dimensions"]}
         self.assertEqual(report["threshold"], 0.5)
@@ -149,6 +169,26 @@ class CliTests(unittest.TestCase):
         self.assertEqual((code, "cannot read fixture" in err), (2, True))
         code, out, _ = _run(["bench"])
         self.assertEqual((code, "CompanionBench v0" in out), (0, True))
+
+    def test_cli_error_output_with_exit_zero_is_rejected(self):
+        def lying(argv):
+            print("error: synthetic failure", file=sys.stderr)
+            return 0
+
+        with mock.patch.object(sys.modules[__name__], "main", lying):
+            code, _, err = _run(["bench", "calibrate", "--fixtures", FIXTURE, "--json"])
+        self.assertEqual(code, 0)
+        self.assertIn("error: synthetic failure", err)
+        with self.assertRaises(AssertionError):
+            _assert_cli_succeeded(self, code, err)
+
+    def test_success_assertion_tolerates_a_foreign_resource_warning(self):
+        _assert_cli_succeeded(
+            self, 0, "ResourceWarning: unclosed database in <sqlite3.Connection>\n")
+        with self.assertRaises(AssertionError):
+            _assert_cli_succeeded(self, 1, "")
+        with self.assertRaises(AssertionError):
+            _assert_cli_succeeded(self, 0, "error: something broke\n")
 
 
 if __name__ == "__main__":
