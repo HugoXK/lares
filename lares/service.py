@@ -102,9 +102,11 @@ PLANS: Dict[str, float] = {"free": 0.0, "plus": 9.99, "pro": 19.99}
 
 # Prometheus label values must not carry user or tenant ids: the raw request
 # path yields one series per id (unbounded cardinality) and hands the id to any
-# scraper. This table mirrors the routes `App.dispatch` matches on path parts;
-# keep the two lists in sync. A braced segment is a parameter, everything else
-# is literal. Unknown paths collapse to a single bounded ``unmatched`` value.
+# scraper. This table mirrors the paths the HTTP handler serves on path parts:
+# the `App.dispatch` routes plus `/metrics` and `/v1/webhooks/{provider}`, which
+# `server.py` answers before dispatch. Keep it in sync with both. A braced
+# segment is a parameter, everything else is literal; unknown paths collapse to
+# a single bounded ``unmatched`` value.
 ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("health",),
     ("ready",),
