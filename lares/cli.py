@@ -596,6 +596,80 @@ def _usage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usage_export(args: argparse.Namespace) -> int:
+    """Write the deterministic Stripe metered-usage export."""
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_export import build_stripe_export, load_customer_map, render_export
+    from .usage_report import parse_window
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+        until = parse_window(getattr(args, "until", None), end_of_day=True)
+        if since is not None and until is not None and since > until:
+            raise BadRequest("--from must not be after --to")
+        customers = (
+            load_customer_map(args.customers) if args.customers else {}
+        )
+        repository = build_repository(Config.from_env())
+        try:
+            document = build_stripe_export(
+                repository,
+                since=since,
+                until=until,
+                customer_map=customers,
+            )
+        finally:
+            repository.close()
+    except (BadRequest, ValueError, OSError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+
+    unfinished = document.get("unfinished_periods") or []
+    if unfinished:
+        print(
+            "warning: %d unfinished month(s) not billed (partial totals): %s"
+            % (
+                len(unfinished),
+                ", ".join("%s %s" % (u["tenant"], u["period"]) for u in unfinished),
+            ),
+            file=sys.stderr,
+        )
+    missing = document["missing_customers"]
+    if missing and not args.allow_missing_customers:
+        print(
+            "error: no Stripe customer id for tenant(s): "
+            + ", ".join(missing)
+            + "; pass --customers or --allow-missing-customers",
+            file=sys.stderr,
+        )
+        return 2
+    text = render_export(document, as_csv=args.format == "csv")
+    if args.out:
+        try:
+            with open(args.out, "w", encoding="utf-8") as handle:
+                handle.write(text.rstrip("\n") + "\n")
+        except OSError as error:
+            print("error: cannot write " + args.out + ": " + str(error), file=sys.stderr)
+            return 2
+        print(
+            "wrote %d rows / %d events to %s"
+            % (len(document["rows"]), len(document["events"]), args.out)
+        )
+    else:
+        print(text)
+    if missing:
+        print(
+            "warning: no customer id for "
+            + ", ".join(missing)
+            + "; those rows were exported without meter events",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def _audit(args: argparse.Namespace) -> int:
     """Operator audit of spend, unbilled attempts, and estimate exposure."""
 
@@ -742,9 +816,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--group-by",
         dest="group_by",
         default="model",
-        choices=["model", "provider", "day", "status", "character"],
+        choices=["model", "provider", "day", "month", "status", "character"],
     )
     usage_report_parser.add_argument("--json", action="store_true")
+
+    usage_export_parser = usage_sub.add_parser(
+        "export",
+        help="export one Stripe meter event per tenant and UTC month",
+    )
+    usage_export_parser.add_argument(
+        "--from", dest="since", default=None,
+        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+    )
+    usage_export_parser.add_argument(
+        "--to", dest="until", default=None,
+        help="inclusive UTC end; a date-only value covers that whole day",
+    )
+    usage_export_parser.add_argument(
+        "--out", default=None,
+        help="write the export to a file instead of stdout",
+    )
+    usage_export_parser.add_argument(
+        "--customers", default=None,
+        help="JSON file mapping tenant id to Stripe customer id",
+    )
+    usage_export_parser.add_argument(
+        "--allow-missing-customers",
+        action="store_true",
+        help="export rows without a meter event when a tenant has no customer id",
+    )
+    usage_export_parser.add_argument(
+        "--format",
+        default="json",
+        choices=["json", "csv"],
+        help="JSON meter-event document (default) or a finance CSV of rows",
+    )
 
     audit_parser = subparsers.add_parser(
         "audit", help="operator audit over the usage ledger"
@@ -861,10 +967,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "usage":
-        if args.action != "report":
-            usage_parser.print_help()
-            return 2
-        return _usage(args)
+        if args.action == "report":
+            return _usage(args)
+        if args.action == "export":
+            return _usage_export(args)
+        usage_parser.print_help()
+        return 2
 
     if args.command == "audit":
         if args.action != "usage":

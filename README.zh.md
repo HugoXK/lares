@@ -364,6 +364,7 @@ python3 -m lares serve --port 8787
 | `lares db check` | 打印 schema 版本与行数 |
 | `lares db migrate` | 应用迁移（幂等） |
 | `lares usage report --tenant ...` | 按模型、日期或角色汇总账本花费 |
+| `lares usage export --customers ...` | 导出 Stripe 计量事件或财务 CSV |
 | `lares audit usage` | 每个租户的花费、未计费尝试与估算敞口 |
 
 `make help` 列出全部目标。`make ci` 运行 lint、测试、CompanionBench 和覆盖率门槛。

@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 from .errors import BadRequest
 from .repository import _USAGE_GROUP_BY, _USAGE_GROUP_BY_HELP
 
-GROUP_BY_CHOICES = ("model", "provider", "day", "status", "character")
+GROUP_BY_CHOICES = ("model", "provider", "day", "month", "status", "character")
 
 def parse_window(value: Optional[str], *, end_of_day: bool = False) -> Optional[float]:
     """Parse ``YYYY-MM-DD``, an ISO timestamp, or epoch seconds as UTC.

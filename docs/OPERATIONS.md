@@ -332,12 +332,39 @@ lares usage report --tenant acme --from 2026-11-01 --to 2026-11-30 \
 # still rests on local estimates. Until a provider invoice is reconciled,
 # unreconciled_estimated_usd is the amount that can still move.
 lares audit usage --from 2026-11-01 --to 2026-11-30
+
+# Stripe metered export: one event per tenant and UTC month. The identifier is
+# stable, so posting the same file twice is deduplicated by Stripe.
+lares usage export --from 2026-11-01 --to 2026-11-30 \
+  --customers stripe-customers.json --out usage-stripe.json
+
+# Finance CSV with the same rows (and the same totals).
+lares usage export --from 2026-11-01 --to 2026-11-30 \
+  --customers stripe-customers.json --format csv --out usage.csv
 ```
 
+The export is a file, not a network call: post each `events` entry to Stripe's
+`/v1/billing/meter_events`. `stripe-customers.json` maps tenant id to
+`cus_...`; a tenant with spend and no mapping is an error unless
+`--allow-missing-customers` is passed, in which case its reconciliation row is
+still written without an event. Zero-cost periods are rows without events. The
+document checksum covers every field except the checksum itself — `rows`,
+`events`, `totals`, the window, `currency`, and `provider` — so an edited file
+fails `verify_stripe_export`, including an edited `events[].payload.value` or a
+dropped event.
+
 `--from`/`--to` accept `YYYY-MM-DD` (UTC), ISO-8601 timestamps, or epoch
-seconds. A date-only `--to` includes that whole UTC day. Aggregation runs in
-SQL for SQLite and Postgres, so a report never loads the ledger into the
-process.
+seconds. A date-only `--to` includes that whole UTC day. The export window must
+cover whole UTC months: a partial-month `--from`/`--to` is refused (exit 2),
+because a meter identifier is keyed on `(tenant, UTC month)` and a partial total
+would share that key with the full month, so Stripe would deduplicate the
+correct amount away. A month that has not ended yet is never billed: the running
+total appears as a reconciliation row with no customer and no identifier, is
+listed in the document's `unfinished_periods`, and the CLI prints one warning
+line on stderr (exit 0). The whole-month identifier only ever carries a finished
+total, so re-running an export for the same window sends the same events.
+Aggregation runs in SQL for SQLite and Postgres, so a report never loads the
+ledger into the process.
 
 DSAR erase deletes the subject's ledger rows and export includes them, so the
 ledger is part of the data subject contract, not an operator-only side table.

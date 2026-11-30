@@ -395,8 +395,10 @@ def _normalize_usage_record(record: Dict[str, Any]) -> Dict[str, Any]:
     return value
 
 
-_USAGE_GROUP_BY = frozenset({"model", "provider", "day", "status", "character"})
-_USAGE_GROUP_BY_HELP = "model, provider, day, status, or character"
+_USAGE_GROUP_BY = frozenset(
+    {"model", "provider", "day", "month", "status", "character"}
+)
+_USAGE_GROUP_BY_HELP = "model, provider, day, month, status, or character"
 
 
 def _usage_totals(
@@ -410,6 +412,10 @@ def _usage_totals(
         if key_name == "day":
             key = time.strftime(
                 "%Y-%m-%d", time.gmtime(float(record.get("created_at", 0.0)))
+            )
+        elif key_name == "month":
+            key = time.strftime(
+                "%Y-%m", time.gmtime(float(record.get("created_at", 0.0)))
             )
         elif key_name == "character":
             key = str(record.get("character_id") or "unknown")
@@ -2344,6 +2350,7 @@ class SqliteRepository:
             "status": "status",
             "character": "COALESCE(character_id, 'unknown')",
             "day": "strftime('%Y-%m-%d', created_at, 'unixepoch')",
+            "month": "strftime('%Y-%m', created_at, 'unixepoch')",
         }[key_name]
         clauses = ["tenant_id = ?"]
         params: List[Any] = [tenant_id]
