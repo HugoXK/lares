@@ -244,6 +244,43 @@ class FailLineContractTests(unittest.TestCase):
             ),
         )
 
+    def test_a_failing_test_is_named_without_breaking_the_single_verdict(self):
+        """#216 kept one verdict line; it must not cost the test's name.
+
+        A strict-suite failure printed only ``FAIL: suite exited 1``, so the
+        next flake (observed once on main 2a54674d) could not be identified
+        from the gate's output. The failing block is echoed indented, so the
+        machine-readable verdict stays exactly one ``FAIL: `` line.
+        """
+        failed = (
+            "test_a (test_mod.Cls.test_a) ... ok\n"
+            "test_b (test_mod.Cls.test_b) ... FAIL\n"
+            "\n"
+            "======================================================================\n"
+            "FAIL: test_b (test_mod.Cls.test_b)\n"
+            "----------------------------------------------------------------------\n"
+            "Traceback (most recent call last):\n"
+            '  File "tests/test_mod.py", line 7, in test_b\n'
+            "    self.assertEqual(1, 2)\n"
+            "AssertionError: 1 != 2\n"
+            "\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 2 tests in 0.100s\n"
+            "\n"
+            "FAILED (failures=1)\n"
+        )
+        buffer = io.StringIO()
+        with mock.patch.object(gate, "run_suite", return_value=(1, failed)), \
+                mock.patch.object(gate, "gap_report", return_value=("GAPS: none", True)), \
+                contextlib.redirect_stdout(buffer):
+            code = gate.main([])
+        printed = buffer.getvalue()
+        verdicts = [line for line in printed.splitlines() if line.startswith("FAIL: ")]
+        self.assertEqual(code, 1)
+        self.assertEqual(verdicts, ["FAIL: suite exited 1"], printed)
+        self.assertIn("  FAIL: test_b (test_mod.Cls.test_b)", printed)
+        self.assertIn("    AssertionError: 1 != 2", printed)
+
     def test_plural_handles_are_counted(self):
         self.assertEqual(
             self._main((0, "unclosed file\nunclosed database\n")),
