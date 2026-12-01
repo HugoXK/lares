@@ -523,5 +523,72 @@ class MetricsLabelTests(unittest.TestCase):
         self.assertIn("unmatched", labels)
 
 
+class StaticConsoleTests(unittest.TestCase):
+    """The no-build Lararium console is served before the API gate."""
+
+    def setUp(self):
+        self.server = LaresServer(App(), port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _get(self, path, method="GET"):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(method, path)
+        response = connection.getresponse()
+        body = response.read()
+        headers = dict(response.getheaders())
+        status = response.status
+        connection.close()
+        return status, body, headers
+
+    def test_root_and_aliases_serve_the_console(self):
+        for path in ("/", "/index.html", "/ui", "/ui/"):
+            status, body, headers = self._get(path)
+            self.assertEqual(status, 200, path)
+            self.assertTrue(headers["Content-Type"].startswith("text/html"), path)
+            self.assertIn(b"Lararium", body)
+            self.assertIn(b"/assets/app.js", body)
+            self.assertIn("Content-Security-Policy", headers)
+            self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
+            self.assertNotIn(b"LARES_TOKEN", body)
+            self.assertNotIn(b"secret", body)
+
+    def test_assets_have_types_and_cache_is_private(self):
+        types = {
+            "/assets/app.js": "text/javascript",
+            "/assets/style.css": "text/css",
+            "/assets/favicon.svg": "image/svg+xml",
+        }
+        for path, expected in types.items():
+            status, body, headers = self._get(path)
+            self.assertEqual(status, 200, path)
+            self.assertTrue(headers["Content-Type"].startswith(expected), path)
+            self.assertTrue(body, path)
+            self.assertEqual(headers.get("Cache-Control"), "no-cache")
+
+    def test_missing_asset_is_a_real_404(self):
+        status, body, headers = self._get("/assets/nope.js")
+        self.assertEqual(status, 404)
+        self.assertTrue(headers["Content-Type"].startswith("application/json"))
+        self.assertEqual(json.loads(body)["error"]["code"], "not_found")
+
+    def test_head_serves_headers_without_a_body(self):
+        status, body, headers = self._get("/", method="HEAD")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"")
+        self.assertGreater(int(headers["Content-Length"]), 0)
+
+    def test_unknown_route_still_404s(self):
+        status, body, _ = self._get("/nope")
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)["error"]["code"], "not_found")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,12 @@ record.
 
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
+- **Web console (#243)**: a no-build lararium at `/`, served by the same
+  process: character niches around one room, the conversation and memory
+  ledger with branch/provenance, relationship state, and a relic ribbon for
+  pin, correction and rollback. Same-origin only, keyboard-navigable, 375 px,
+  `prefers-reduced-motion`; the bearer token is entered once in the tab or
+  injected by a same-origin proxy.
 - **Persistence**: `Repository` port with `InMemoryRepository`,
   `SqliteRepository`, and optional `PostgresRepository` (SQLite schema v8,
   idempotency table, tenant-scoped characters/conversations/billing/moderation,
