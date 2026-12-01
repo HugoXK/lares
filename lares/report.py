@@ -15,6 +15,8 @@ import math
 import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .holdout import validate_block as validate_holdout
+
 SCHEMA = "lares.bench.report/1"
 MODEL_ID = "reference-deterministic"
 PROMPT_VERSION = "persona-rubric@1"
@@ -98,6 +100,10 @@ def validate_report(report: Any) -> List[str]:
             languages = multilingual.get("languages")
             if not isinstance(languages, dict):
                 errors.append("field 'results.multilingual.languages' must be an object")
+    if "holdout" in report:
+        # Optional, but never ignorable: a report that says a slice was held
+        # back has to prove how many cases that was (#188).
+        errors.extend(validate_holdout(report["holdout"]))
     return errors
 
 
@@ -174,6 +180,7 @@ def build_report(
     results: Dict[str, Any],
     latency: Optional[Dict[str, Any]] = None,
     key: Any = None,
+    holdout: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build a complete envelope with its content hash, signed when keyed."""
 
@@ -187,6 +194,9 @@ def build_report(
         "latency": latency or {"wall_ms": 0.0, "note": "offline; not hashed"},
         "results": results,
     }
+    if holdout is not None:
+        # Placed before the hash so the partition is tamper-evident too.
+        report["holdout"] = holdout
     report["content_hash"] = content_hash(report)
     if key is not None:
         report = sign_report(report, key)
@@ -406,25 +416,40 @@ def format_gate(rows: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def run_all_benchmarks() -> Dict[str, Any]:
-    """Run the offline suites and wrap their results in the report envelope."""
+def run_all_benchmarks(
+    holdout: Optional[float] = None,
+    seed: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Run the offline suites and wrap their results in the report envelope.
+
+    With ``holdout`` and ``seed``, the id-bearing suites are partitioned before
+    they run: held-out cases are never scored, so their ids cannot appear in
+    ``results`` (#188). The envelope records the split.
+    """
 
     from .adversarial import run_adversarial_suite
     from .companionbench import run_companion_bench
+    from .holdout import partition_suites
     from .longhorizon import run_long_horizon
     from .multilingual import run_multilingual_suite
 
-    adversarial = run_adversarial_suite()
+    adversarial_cases = multilingual_cases = None
+    block = None
+    if holdout is not None:
+        adversarial_cases, multilingual_cases, block = partition_suites(seed, holdout)
+    adversarial = run_adversarial_suite(adversarial_cases)
     results = {
         "companionbench": run_companion_bench().to_dict(),
         "adversarial": {
             "passed": all(row["passed"] for row in adversarial),
             "cases": adversarial,
         },
-        "multilingual": run_multilingual_suite(),
+        "multilingual": run_multilingual_suite(multilingual_cases),
         "long-horizon": run_long_horizon(),
     }
-    return build_report(results, key=os.environ.get("LARES_BENCH_SIGNING_KEY") or None)
+    return build_report(
+        results, key=os.environ.get("LARES_BENCH_SIGNING_KEY") or None, holdout=block
+    )
 
 
 def format_report_envelope(report: Dict[str, Any]) -> str:

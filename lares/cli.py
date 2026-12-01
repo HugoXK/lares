@@ -297,7 +297,27 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     if mode == "all":
         from .report import format_report_envelope, run_all_benchmarks
 
-        report = run_all_benchmarks()
+        holdout = getattr(args, "holdout", None)
+        seed = getattr(args, "seed", None)
+        fraction = None
+        seed_value = None
+        if holdout is not None:
+            if seed is None:
+                print("error: --holdout requires --seed", file=sys.stderr)
+                return 2
+            try:
+                fraction = float(holdout)
+            except ValueError:
+                fraction = None
+            if fraction is None or not 0.0 < fraction < 1.0:
+                print("error: --holdout must be a number between 0 and 1", file=sys.stderr)
+                return 2
+            try:
+                seed_value = int(seed)
+            except ValueError:
+                print("error: --seed must be an integer", file=sys.stderr)
+                return 2
+        report = run_all_benchmarks(fraction, seed_value)
         if getattr(args, "json", False):
             import json
 
@@ -736,6 +756,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("--json", action="store_true")
     bench_parser.add_argument("--threshold", default=None)
     bench_parser.add_argument("--min-kappa", default=None)
+    bench_parser.add_argument(
+        "--holdout", default=None, help="withhold this fraction of id-bearing bench cases"
+    )
+    bench_parser.add_argument("--seed", default=None, help="partition seed; required with --holdout")
     serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
     serve_parser.add_argument(
         "--host",
