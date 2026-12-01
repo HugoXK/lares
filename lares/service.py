@@ -37,6 +37,7 @@ from .auth import (
 from .embeddings import EmbeddingProvider, build_provider
 from .errors import ApiError, Forbidden, LaresError
 from .extract import extract_memories
+from .grounding import ground_reply
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
@@ -366,6 +367,23 @@ class App:
     ) -> List[Any]:
         """Retrieve with the hybrid keyword + vector score."""
 
+        used, _ = self._retrieve_memories_with_candidates(
+            character_id, branch, text, now, k=k, max_chars=max_chars
+        )
+        return used
+
+    def _retrieve_memories_with_candidates(
+        self,
+        character_id: str,
+        branch: str,
+        text: str,
+        now: float,
+        *,
+        k: int = 4,
+        max_chars: int = 800,
+    ) -> Tuple[List[Any], List[Dict[str, Any]]]:
+        """Retrieve and keep the ranked candidates for citations/audit."""
+
         collector = current_collector()
         span_context = (
             collector.span("memory.retrieve", {"k": k, "max_chars": max_chars})
@@ -421,7 +439,7 @@ class App:
                         ],
                     }
                 )
-        return used
+        return used, candidates
 
     def _record_retrieval(
         self,
@@ -810,6 +828,34 @@ class App:
         result = dict(retrieval)
         result["prompt_hash"] = (trace or {}).get("prompt_hash")
         result["trace_id"] = (trace or {}).get("trace_id")
+        result["reply"] = None
+        result["citations"] = []
+        result["grounding"] = None
+        turn_number: Optional[int] = None
+        if ":" in key:
+            try:
+                turn_number = int(key.rsplit(":", 1)[1])
+            except ValueError:
+                turn_number = None
+        if conversation_id and turn_number is not None:
+            for message in self.repo.list_messages(str(conversation_id)):
+                if (
+                    message.get("role") == "assistant"
+                    and int(message.get("turn") or -1) == turn_number
+                ):
+                    meta = message.get("meta") or {}
+                    result["reply"] = message.get("text")
+                    result["citations"] = meta.get("citations") or []
+                    result["grounding"] = meta.get("grounding")
+                    break
+            if result["grounding"] is None and result["reply"]:
+                # Slice-1 snapshots predate stored attribution; recompute the
+                # deterministic decision from the same candidates.
+                grounded = ground_reply(
+                    str(result["reply"]), retrieval.get("candidates") or []
+                )
+                result["citations"] = grounded["citations"]
+                result["grounding"] = grounded["grounding"]
         return result
 
     def _require_conversation(self, conversation_id: str) -> Dict[str, Any]:
@@ -1068,17 +1114,24 @@ class App:
         *,
         engine: Optional[str] = None,
         extraction: Optional[Dict[str, Any]] = None,
+        candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Persist the assistant turn and run the agent path."""
 
         resolved_engine = engine or self._engine_name()
         delivered, screen_verdict = self._screen_reply(reply)
         critic = score_reply(context["spec"], delivered)
+        grounded = ground_reply(delivered, list(candidates or []))
 
         meta: Dict[str, Any] = {}
         if screen_verdict["action"] != "allow":
             meta["screened"] = True
             meta["screen_action"] = screen_verdict.get("action")
+        if candidates is not None:
+            # The attribution decision is the audit record for a citation: the
+            # message and its grounding move together through DSAR/retention.
+            meta["citations"] = grounded["citations"]
+            meta["grounding"] = grounded["grounding"]
 
         assistant = self._append_message(
             context["conversation"]["id"],
@@ -1129,6 +1182,8 @@ class App:
             "memory_written": [],
             "relationship": relationship,
             "turn": turn,
+            "citations": grounded["citations"],
+            "grounding": grounded["grounding"],
         }
 
     def post_message(
@@ -1193,6 +1248,7 @@ class App:
                 {"turn": context["turn"], "engine": "safety"},
                 session_id=conversation_id,
             )
+            grounded = ground_reply(SUPPORT_REPLY, [])
             return {
                 "reply": SUPPORT_REPLY,
                 "engine": "safety",
@@ -1203,10 +1259,12 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": context["turn"],
+                "citations": grounded["citations"],
+                "grounding": grounded["grounding"],
             }
 
         extraction = self._contradiction_extraction(context, context["turn"])
-        used = self._retrieve_memories(
+        used, candidates = self._retrieve_memories_with_candidates(
             context["character"]["id"],
             context["branch"],
             context["text"],
@@ -1228,7 +1286,11 @@ class App:
             )
 
         result = self._finalize_reply(
-            context, reply, context["turn"], extraction=extraction
+            context,
+            reply,
+            context["turn"],
+            extraction=extraction,
+            candidates=candidates,
         )
         result["memories_used"] = [memory.to_dict() for memory in used]
         result["memory_written"] = [
@@ -1324,7 +1386,7 @@ class App:
 
         with capture_trace(trace):
             extraction = self._contradiction_extraction(context, context["turn"])
-            used = self._retrieve_memories(
+            used, candidates = self._retrieve_memories_with_candidates(
                 context["character"]["id"],
                 context["branch"],
                 context["text"],
@@ -1363,6 +1425,7 @@ class App:
                 engine,
                 extraction=extraction,
                 trace=trace,
+                candidates=candidates,
             ),
         )
         return handle
@@ -1393,6 +1456,7 @@ class App:
         )
         for chunk in (SUPPORT_REPLY,):
             yield {"event": "chunk", "text": chunk}
+        grounded = ground_reply(SUPPORT_REPLY, [])
         yield {
             "event": "done",
             "payload": {
@@ -1405,6 +1469,8 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": turn,
+                "citations": grounded["citations"],
+                "grounding": grounded["grounding"],
             },
         }
 
@@ -1417,16 +1483,27 @@ class App:
         *,
         extraction: Optional[Dict[str, Any]] = None,
         trace: Optional[Any] = None,
+        candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Iterator[Dict[str, Any]]:
         if trace is None:
             yield from self._stream_events_inner(
-                context, used, streamer, engine, extraction=extraction
+                context,
+                used,
+                streamer,
+                engine,
+                extraction=extraction,
+                candidates=candidates,
             )
             return
         with capture_trace(trace):
             try:
                 yield from self._stream_events_inner(
-                    context, used, streamer, engine, extraction=extraction
+                    context,
+                    used,
+                    streamer,
+                    engine,
+                    extraction=extraction,
+                    candidates=candidates,
                 )
             except BaseException:
                 trace.status = "error"
@@ -1442,6 +1519,7 @@ class App:
         engine: str,
         *,
         extraction: Optional[Dict[str, Any]] = None,
+        candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Iterator[Dict[str, Any]]:
         parts: List[str] = []
         stream_error: Optional[LaresError] = None
@@ -1498,6 +1576,7 @@ class App:
                     context["turn"],
                     engine=engine,
                     extraction=extraction,
+                    candidates=candidates,
                 )
                 payload["memories_used"] = [memory.to_dict() for memory in used]
                 if payload["extraction"].get("status") == "applied":
@@ -1564,7 +1643,7 @@ class App:
         )
         with capture_trace(trace):
             try:
-                used = self._retrieve_memories(
+                used, candidates = self._retrieve_memories_with_candidates(
                     character["id"],
                     conversation["branch_id"],
                     user_text,
@@ -1583,9 +1662,13 @@ class App:
                     )
                 delivered, screen_verdict = self._screen_reply(reply)
                 critic = score_reply(spec, delivered)
+                grounded = ground_reply(delivered, candidates)
 
                 messages[assistant_index]["text"] = delivered
                 messages[assistant_index]["engine"] = self._engine_name()
+                messages[assistant_index].setdefault("meta", {})
+                messages[assistant_index]["meta"]["citations"] = grounded["citations"]
+                messages[assistant_index]["meta"]["grounding"] = grounded["grounding"]
                 if screen_verdict["action"] != "allow":
                     messages[assistant_index]["meta"]["screened"] = True
                     messages[assistant_index]["meta"]["screen_action"] = (
@@ -1621,6 +1704,8 @@ class App:
             "memories_used": [memory.to_dict() for memory in used],
             "turn": turn,
             "message_id": messages[assistant_index]["id"],
+            "citations": grounded["citations"],
+            "grounding": grounded["grounding"],
         }
 
     def _append_message(

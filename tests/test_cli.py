@@ -77,7 +77,9 @@ class TraceCliTests(unittest.TestCase):
             {"character_id": character["id"]}
         )
         app.post_message(conversation["id"], {"text": "I prefer tea."})
+        app.post_message(conversation["id"], {"text": "Do I like tea?"})
         self.turn_id = turn_key(conversation["id"], 1)
+        self.reply_turn_id = turn_key(conversation["id"], 2)
         repository.save_turn_retrieval(
             {
                 "turn_id": self.turn_id,
@@ -160,7 +162,7 @@ class TraceCliTests(unittest.TestCase):
         code, output = self._run(["audit", "traces", "--json"])
         self.assertEqual(code, 0)
         audit = json.loads(output)
-        self.assertEqual(audit["turns"], 1)
+        self.assertEqual(audit["turns"], 2)
         self.assertEqual(audit["coverage"], 1.0)
         self.assertEqual(audit["missing_spans"], {})
 
@@ -185,6 +187,43 @@ class TraceCliTests(unittest.TestCase):
     def test_audit_retrieval_missing_turn_exits_2(self):
         code, _ = self._run(["audit", "retrieval", "--turn", "missing:1"])
         self.assertEqual(code, 2)
+
+    def test_audit_turn_renders_reply_and_support_flags(self):
+        code, output = self._run(["audit", "turn", "--turn", self.reply_turn_id])
+        self.assertEqual(code, 0)
+        self.assertIn("reply", output)
+        self.assertIn("I remember", output)
+        self.assertIn("grounding   grounded", output)
+        self.assertIn("OK", output)
+
+    def test_audit_turn_json_includes_citations(self):
+        code, output = self._run(
+            ["audit", "turn", "--turn", self.reply_turn_id, "--json"]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(output)
+        self.assertEqual(payload["turn_id"], self.reply_turn_id)
+        self.assertEqual(payload["grounding"]["status"], "grounded")
+        self.assertTrue(payload["citations"])
+        self.assertTrue(payload["prompt_hash"])
+
+    def test_audit_turn_missing_turn_exits_2(self):
+        code, _ = self._run(["audit", "turn", "--turn", "missing:1"])
+        self.assertEqual(code, 2)
+
+    def test_bench_grounding_passes_the_precision_gate(self):
+        code, output = self._run(["bench", "--suite", "grounding"])
+        self.assertEqual(code, 0)
+        self.assertIn("precision=", output)
+        self.assertIn("PASS", output)
+
+    def test_bench_grounding_json_reports_counts(self):
+        code, output = self._run(["bench", "--suite", "grounding", "--json"])
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertTrue(report["passed"])
+        self.assertGreaterEqual(report["precision"], 0.8)
+        self.assertGreater(report["cases"], 10)
 
 
 class OutboxDispatchCliTests(unittest.TestCase):

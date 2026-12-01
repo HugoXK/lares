@@ -98,6 +98,10 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
 
+        self.assertEqual(reply["grounding"]["status"], "grounded")
+        self.assertEqual(reply["citations"][0]["memory_id"],
+                         reply["memories_used"][0]["id"])
+
         key = f"{conversation['id']}:{reply['turn']}"
         status, retrieval = self._request(
             "GET", f"/v1/turns/{key}/retrieval"
@@ -106,6 +110,12 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(retrieval["turn_id"], key)
         self.assertTrue(retrieval["candidates"])
         self.assertTrue(retrieval["prompt_hash"])
+        self.assertTrue(retrieval["reply"])
+        self.assertEqual(retrieval["grounding"]["status"], "grounded")
+        self.assertEqual(
+            retrieval["citations"][0]["memory_id"],
+            retrieval["candidates"][0]["memory_id"],
+        )
         status, missing = self._request(
             "GET", "/v1/turns/conv_missing:1/retrieval"
         )

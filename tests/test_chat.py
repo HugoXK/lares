@@ -256,6 +256,17 @@ class StreamMessageTests(unittest.TestCase):
         self.assertEqual(messages[-1]["role"], "assistant")
         self.assertEqual(messages[-1]["text"], chunks)
 
+    def test_stream_done_payload_carries_grounding(self):
+        _, events = self._frames(self.conversation["id"], "I prefer tea.")
+        done = events[-1]["payload"]
+        self.assertIn("citations", done)
+        self.assertIn("grounding", done)
+        self.assertIn(
+            done["grounding"]["status"],
+            {"no_claims", "unsupported"},
+        )
+        self.assertEqual(done["citations"], [])
+
     def test_stream_history_reaches_gateway(self):
         self.app.post_message(self.conversation["id"], {"text": "Hello there."})
         self._frames(self.conversation["id"], "I prefer tea.")

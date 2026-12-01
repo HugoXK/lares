@@ -493,6 +493,45 @@ Reads are tenant-scoped and return `404` for another tenant's turn. A snapshot
 write failure emits `lares_retrieval_dropped_total{reason="write_failed"}` and
 never fails the chat turn.
 
+### Citations and grounding (P16 slice 2)
+
+The chat response now carries two additive objects. Existing clients can ignore
+them.
+
+- `citations[]` lists only relics that were in the prompt, with the same
+  `memory_id`, `text`, `score`, `components`, `matched_terms`, and `reason` as
+  the snapshot. A citation id that was not a selected candidate is never
+  returned.
+- `grounding` splits the reply into sentences and marks each as a claim or not,
+  with `supported`, `support`, `citations[{memory_id, role, support}]`, and a
+  one-line `reason`. `status` is `grounded`, `partial`, `unsupported`, or
+  `no_claims`; `support_rate` is supported claims over all claims.
+
+Attribution is deterministic token coverage by default: a claim is supported
+when at least 60% of its content tokens occur across the selected relics, so one
+sentence can cite two relics (primary + supporting). Below 30% is unsupported.
+The 30–60% band is ambiguous; a caller may inject a judge, and a judge that
+names a relic outside the candidate set is rejected as a citation hallucination.
+When no judge is configured the conservative answer wins: unsupported.
+
+The attribution decision is stored in the assistant message `meta`
+(`citations`, `grounding`) so it moves with the message through retention and
+DSAR. `GET /v1/turns/{turnId}/retrieval` includes the reply and the stored
+grounding, recomputing it from the snapshot for slice-1 turns that predate the
+field.
+
+```bash
+# Reply, citations, scores, and unsupported flags for one turn.
+lares audit turn --turn conv_abc:3
+lares audit turn --turn conv_abc:3 --json
+
+# Labelled-set gate: unsupported-claim precision must stay >= 0.8.
+lares bench --suite grounding
+```
+
+Questions, short greetings, and imperative openers ("Tell me…") are not scored
+as claims, so pleasantries do not inflate the unsupported rate.
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the

@@ -87,6 +87,55 @@ class AppTests(unittest.TestCase):
         trace = self.app.repo.get_turn_trace(key)
         self.assertEqual(snapshot["prompt_hash"], trace["prompt_hash"])
         self.assertEqual(snapshot["trace_id"], trace["trace_id"])
+        self.assertTrue(snapshot["reply"])
+        self.assertEqual(snapshot["grounding"]["status"], "grounded")
+        self.assertEqual(
+            snapshot["citations"][0]["memory_id"], candidate["memory_id"]
+        )
+
+    def test_reply_carries_citations_and_grounding(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        result = self.app.post_message(
+            self.conversation["id"], {"text": "Do I like tea?"}
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(result["grounding"]["claims"], 1)
+        self.assertEqual(result["grounding"]["supported"], 1)
+        self.assertEqual(len(result["citations"]), 1)
+        citation = result["citations"][0]
+        used_ids = {memory["id"] for memory in result["memories_used"]}
+        self.assertIn(citation["memory_id"], used_ids)
+        self.assertEqual(citation["components"]["trust"], 0.8)
+        sentence = result["grounding"]["sentences"][1]
+        self.assertTrue(sentence["supported"])
+        self.assertEqual(
+            sentence["citations"][0]["memory_id"], citation["memory_id"]
+        )
+
+        assistant = self.app.list_messages(self.conversation["id"])[-1]
+        self.assertEqual(
+            assistant["meta"]["citations"][0]["memory_id"],
+            citation["memory_id"],
+        )
+        self.assertEqual(
+            assistant["meta"]["grounding"]["status"], "grounded"
+        )
+
+    def test_unsupported_reply_is_flagged_and_cites_nothing(self):
+        result = self.app.post_message(
+            self.conversation["id"],
+            {"text": "Tell me about the weather in Reykjavik."},
+        )
+        self.assertEqual(result["citations"], [])
+        self.assertIn(
+            result["grounding"]["status"], {"no_claims", "unsupported"}
+        )
+        self.assertTrue(
+            all(item["supported"] is not True
+                for item in result["grounding"]["sentences"])
+        )
 
     def test_retrieval_snapshot_is_tenant_scoped(self):
         self.app.post_message(

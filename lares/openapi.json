@@ -1137,7 +1137,7 @@
           "conversations"
         ],
         "summary": "Read the retrieval snapshot behind one turn",
-        "description": "Every ranked candidate with the score breakdown used for the turn: jaccard, dense, importance, recency, trust, weights, and the final score. selected and dropped_reason explain the context budget. prompt_hash joins the turn trace; the raw query and prompt are never stored. Only ids that were candidates for this tenant and turn are returned.",
+        "description": "Every ranked candidate with the score breakdown used for the turn: jaccard, dense, importance, recency, trust, weights, and the final score. selected and dropped_reason explain the context budget. The same payload carries the reply, its sentence-level citations, and the grounding report (status, support rate, unsupported claims). prompt_hash joins the turn trace; the raw query and prompt are never stored. Only ids that were candidates for this tenant and turn are returned.",
         "parameters": [
           {
             "name": "turnId",
