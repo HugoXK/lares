@@ -541,6 +541,10 @@ set. A complete commented template lives in [`.env.example`](.env.example).
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `LARES_ASYNC_EXTRACTION` | `false` | extraction runs on a background worker |
+| `LARES_TRACE_ENABLED` | `true` | write bounded local turn-provenance traces |
+| `LARES_OTLP_ENDPOINT` | unset | mirror traces to an OTLP/HTTP collector |
+| `LARES_TRACE_SAMPLE_RATE` | `1.0` | export/sample rate; errors and slow spans always export |
+| `LARES_TRACE_REDACT_PATTERNS` | unset | extra PII regexes for span attributes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |

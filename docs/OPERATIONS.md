@@ -57,6 +57,14 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_BUDGET_CACHE_SECONDS` | `2` | TTL for the cached spend read used before a turn |
 | `LARES_ASYNC_EXTRACTION` | `false` | extraction runs on a background worker |
 | `LARES_TRACE_ENABLED` | `true` | write bounded local turn-provenance traces |
+| `LARES_TRACE_SAMPLE_RATE` | `1.0` | head-sampling rate for OTLP export (`0..1`) |
+| `LARES_OTLP_ENDPOINT` | unset | OTLP/HTTP collector; empty disables export |
+| `LARES_OTLP_SERVICE_NAME` | `lares` | `service.name` in exported resources |
+| `LARES_OTLP_TIMEOUT` | `5` | exporter POST timeout (seconds) |
+| `LARES_OTLP_HEADERS` | unset | JSON object of extra exporter headers |
+| `LARES_TRACE_ATTRIBUTE_ALLOWLIST` | safe set | comma-separated exported attributes |
+| `LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST` | unset | JSON tenant -> attribute list overrides |
+| `LARES_TRACE_REDACT_PATTERNS` | unset | JSON array of extra PII regexes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
@@ -525,27 +533,82 @@ from future budget totals.
 Local provenance is on by default: every chat turn writes one `turn_traces`
 row with a bounded span chain. Set `LARES_TRACE_ENABLED=0` to stop writing;
 chat never depends on tracing, so a disabled or failing collector changes only
-what operators can see.
+what operators can see. Disabled means disabled for every span, not just chat
+turns: HTTP requests are not collected or exported either, and the response
+does not carry a `Traceparent` header, because advertising a span that is
+never recorded would be misleading. An inbound `Traceparent` is ignored in
+that state.
 
 Inbound W3C `traceparent` is continued when valid and ignored when malformed;
 when absent the server generates a trace id. Responses carry a `Traceparent`
 header with the same trace id and a fresh span id, so a caller can join the
 turn to its own trace. The header is accepted on CORS preflight.
 
-Spans are `chat.turn`, `memory.retrieve` (candidate/selected counts, relic ids,
-score components), `prompt.assemble` (message count and prompt digest),
-`model.call` / `model.stream` (model, provider, token counts, cache hit,
-first-token latency), `extract.run`, `memory.write`, and `safety.bypass`.
+Spans are `http.request`, `chat.turn`, `memory.retrieve` (candidate/selected
+counts, relic ids, score components), `prompt.assemble` (message count and
+prompt digest), `model.call` / `model.stream` (model, provider, token counts,
+cache hit, first-token latency), `extract.run`, `memory.write`,
+`proactive.decide`, and `safety.bypass`. The server span is the parent of
+`chat.turn`, so a turn and the request that caused it share one trace.
 Attributes are capped (24 keys, 256-char strings, 48 spans, 128 KiB per turn);
 errors and slow spans survive the cap first. The prompt itself is never stored:
 `prompt_hash` is SHA-256 over the exact message list, and `prompt_preview` is a
 redacted, 200-character summary. Emails, bearer tokens, provider/API keys, AWS
-access keys, and phone-shaped numbers are redacted by default.
+access keys, and phone-shaped numbers are redacted by default. Add deployment
+specific expressions with `LARES_TRACE_REDACT_PATTERNS`, a JSON array of
+regular expressions, e.g. `["\\bZYX-\\d{4}\\b", "\\b\\d{2,3}\\b"]`; they are applied to
+every span attribute and preview. A JSON array (rather than a comma-separated
+string) keeps a pattern such as `\\d{2,3}` in one piece; invalid JSON or an
+invalid regex fails startup instead of redacting nothing.
 
 Async extraction runs after the HTTP span closed. It starts a linked collector
 with the recorded trace id and the same `<conversation_id>:<turn>` id, then
 merges by span id inside the adapter's lock or transaction, so the extraction
-joins the originating turn without a live context.
+joins the originating turn without a live context. A durable worker job carries
+the same `traceparent` in its payload; `apply_extraction_job` parses it when no
+live context exists.
+
+### OTLP export and sampling
+
+The local store is always the source of truth. Set `LARES_OTLP_ENDPOINT` to
+mirror traces into an OpenTelemetry collector:
+
+```bash
+LARES_OTLP_ENDPOINT=http://collector:4318   # /v1/traces is appended
+# or the full signal URL:
+LARES_OTLP_ENDPOINT=http://collector:4318/v1/traces
+
+# Optional
+LARES_OTLP_SERVICE_NAME=lares-api
+LARES_OTLP_TIMEOUT=5
+LARES_OTLP_HEADERS='{"Authorization": "Bearer collector-token"}'
+```
+
+OTLP/HTTP JSON is built with the standard library; no collector, SDK, or
+protobuf dependency is required. Export runs on a bounded background queue
+(1000 traces, oldest dropped with `lares_trace_dropped_total{reason="export_queue"}`),
+so the request thread never waits on the network. Transient failures and
+`429`/`5xx` are retried twice with exponential backoff; a permanent `4xx` is
+not retried. Every terminal failure increments
+`lares_trace_export_failures_total{reason=...}` and leaves the local trace
+intact. `App.shutdown()` drains the queue on server exit.
+
+Head sampling is controlled by `LARES_TRACE_SAMPLE_RATE` (default `1.0`, range
+`0..1`). Sampling affects export and the `Traceparent` sampled flag; it never
+affects the local store. A trace with `status="error"` or any `slow` span is
+always exported even when the head decision was "do not sample", so a 10%
+sample still keeps 100% of errors and slow turns. Inbound `Traceparent` flags
+are honoured; malformed headers are ignored.
+
+The exported attribute set is allowlisted. `LARES_TRACE_ATTRIBUTE_ALLOWLIST`
+is a comma-separated global list (default is the bounded set of identifiers,
+scores, token/cost counters, and HTTP fields documented above).
+`LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST` is a JSON object for per-tenant
+overrides, e.g. `{"acme": ["tenant_id", "model", "cost_micros"]}`. The tenant
+override replaces the global list, so one tenant cannot widen another's
+export. Unknown attributes are dropped before the payload is sent; raw prompt
+text is never in a span, and `prompt_preview` is not exported by default.
+
 
 ```bash
 # One turn; the id is the composite the service has always used.
@@ -567,10 +630,12 @@ curl -H "Authorization: Bearer $TOKEN" \
 Reads are tenant-scoped and return `404` for another tenant's turn. Retention
 uses the existing `LARES_RETENTION_DAYS` maintenance pass (`traces_pruned` in
 the maintenance report). Tracing adds `lares_trace_spans_total` (labelled by
-span name) and `lares_trace_dropped_total` (labelled by `span_cap`,
-`size_cap`, `usage_summary`, or `write_failed`); alert on sustained drops. DSAR
-erase removes the subject's traces, and DSAR export includes a `traces`
-section with the same ownership rule as usage rows.
+span name), `lares_trace_dropped_total` (labelled by `span_cap`, `size_cap`,
+`usage_summary`, `write_failed`, or `export_queue`), and
+`lares_trace_export_failures_total` (labelled by `reason`); alert on
+sustained drops or export failures. DSAR erase removes the subject's traces,
+and DSAR export includes a `traces` section with the same ownership rule as
+usage rows.
 
 ## Data and backups
 

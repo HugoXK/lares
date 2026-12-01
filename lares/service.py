@@ -57,6 +57,7 @@ from .memory import (
     score as memory_score,
 )
 from .observability import Metrics
+from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import PersonaSpec, score_reply
@@ -67,9 +68,13 @@ from .repository import InMemoryRepository, Repository
 from .runtime import LarState, interact
 from .safety import Policy, screen
 from .tracing import (
+    TraceCollector,
     capture_trace,
     current_collector,
+    current_trace,
     current_trace_id,
+    new_trace_id,
+    parse_traceparent,
     start_turn_trace,
 )
 from .usage import usage_context
@@ -191,6 +196,8 @@ class ExtractionRecord:
     source_id: str
     trace_id: Optional[str] = None
     tenant_id: Optional[str] = None
+    sampled: bool = True
+    parent_span_id: Optional[str] = None
 
 
 @dataclass
@@ -225,6 +232,8 @@ class App:
         embedding_provider: Optional[EmbeddingProvider] = None,
         metrics: Optional[Metrics] = None,
         trace_enabled: bool = True,
+        trace_exporter: Optional[Any] = None,
+        trace_sample_rate: float = 1.0,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -245,6 +254,10 @@ class App:
         )
         self.metrics: Metrics = metrics or Metrics()
         self.trace_enabled = bool(trace_enabled)
+        self.trace_exporter = trace_exporter
+        self.trace_sample_rate = min(
+            1.0, max(0.0, float(trace_sample_rate))
+        )
         self._embed_lock = threading.Lock()
         self._embed_failures = 0
         self._embed_open_until = 0.0
@@ -434,6 +447,7 @@ class App:
     def _extraction_record(
         self, context: Dict[str, Any], turn: int
     ) -> ExtractionRecord:
+        parent = current_trace()
         return ExtractionRecord(
             conversation_id=context["conversation"]["id"],
             character_id=context["character"]["id"],
@@ -444,6 +458,12 @@ class App:
             source_id=context["user_message"]["id"],
             trace_id=current_trace_id(),
             tenant_id=current_tenant(),
+            sampled=parent.sampled if parent is not None else True,
+            parent_span_id=(
+                current_collector().current_span_id()
+                if current_collector() is not None
+                else (parent.span_id if parent is not None else None)
+            ),
         )
 
     def _plan_extraction(self, record: ExtractionRecord) -> WritePlan:
@@ -545,6 +565,9 @@ class App:
             clock=self.now,
             trace_id=record.trace_id,
             root_name="extract.run",
+            exporter=self.trace_exporter,
+            sampled=record.sampled,
+            parent_span_id=record.parent_span_id,
         )
         with capture_trace(linked):
             try:
@@ -571,6 +594,7 @@ class App:
         return self._apply_plan(plan, record)
 
     def apply_extraction_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        parsed = parse_traceparent(payload.get("traceparent"))
         record = ExtractionRecord(
             conversation_id=str(payload["conversation_id"]),
             character_id=str(payload["character_id"]),
@@ -579,8 +603,11 @@ class App:
             turn=int(payload.get("turn", 0)),
             text=str(payload.get("text") or ""),
             source_id=str(payload.get("source_id") or ""),
-            trace_id=str(payload.get("trace_id") or "") or None,
+            trace_id=str(payload.get("trace_id") or "")
+            or (parsed.trace_id if parsed is not None else None),
             tenant_id=str(payload.get("tenant_id") or "") or None,
+            sampled=parsed.sampled if parsed is not None else True,
+            parent_span_id=parsed.span_id if parsed is not None else None,
         )
         return self._apply_extraction(record)
 
@@ -626,6 +653,15 @@ class App:
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
         self._extraction_thread = None
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Stop background work and flush the trace exporter, if any."""
+
+        self.stop_extraction_worker(timeout=timeout)
+        exporter = self.trace_exporter
+        close = getattr(exporter, "close", None)
+        if close is not None:
+            close(timeout=timeout)
 
     # -------------------------------------------------------------- characters
     def create_character(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -941,6 +977,8 @@ class App:
             metrics=self.metrics,
             enabled=self.trace_enabled,
             clock=self.now,
+            exporter=self.trace_exporter,
+            sample_rate=self.trace_sample_rate,
         )
 
     def _finish_trace(self, trace: Any) -> None:
@@ -1507,6 +1545,8 @@ class App:
             metrics=self.metrics,
             enabled=self.trace_enabled,
             clock=self.now,
+            exporter=self.trace_exporter,
+            sample_rate=self.trace_sample_rate,
         )
         trace.set(
             {
@@ -1938,6 +1978,52 @@ class App:
         self, payload: Dict[str, Any], *, now: Optional[float] = None
     ) -> Dict[str, Any]:
         now = self.now() if now is None else now
+        parent = current_trace()
+        active = current_collector()
+        sampled = (
+            parent.sampled
+            if parent is not None
+            else should_sample(self.trace_sample_rate)
+        )
+        trace = TraceCollector(
+            self.repo,
+            turn_id="proactive:" + uuid.uuid4().hex[:16],
+            trace_id=current_trace_id() or new_trace_id(),
+            tenant_id=current_tenant(),
+            user_id=str(payload.get("user_id") or "") or None,
+            conversation_id=None,
+            turn=0,
+            parent_span_id=(
+                active.current_span_id()
+                if active is not None
+                else (parent.span_id if parent is not None else None)
+            ),
+            metrics=self.metrics,
+            enabled=self.trace_enabled,
+            clock=self.now,
+            root_name="proactive.decide",
+            exporter=self.trace_exporter,
+            sampled=sampled,
+        )
+        trace.set(
+            {
+                "tenant_id": current_tenant(),
+                "candidates": len(payload.get("candidates") or []),
+            }
+        )
+        with capture_trace(trace):
+            try:
+                result = self._decide_proactive_body(payload, now)
+            except BaseException:
+                trace.status = "error"
+                raise
+            finally:
+                trace.finish()
+        return result
+
+    def _decide_proactive_body(
+        self, payload: Dict[str, Any], now: float
+    ) -> Dict[str, Any]:
         raw_candidates = payload.get("candidates") or []
         if not isinstance(raw_candidates, list) or len(raw_candidates) > 100:
             raise ApiError(
@@ -2006,6 +2092,19 @@ class App:
                 for candidate in candidates
             ],
         }
+        collector = current_collector()
+        if collector is not None:
+            collector.set(
+                {
+                    "selected": [candidate.kind for candidate in selected],
+                    "threshold": threshold,
+                    "max_per_day": max_per_day,
+                    "sent_today": sent_today,
+                    "min_gap": min_gap,
+                    "opt_in": bool(state.get("opt_in", True)),
+                    "quiet": [quiet_hours[0], quiet_hours[1]],
+                }
+            )
 
         character_id = payload.get("character_id")
         user_id = payload.get("user_id")

@@ -38,11 +38,14 @@ from .observability import (
     new_request_id,
     request_id_var,
 )
+from .otlp import should_sample
 from .ratelimit import build_rate_limiter
 from .service import route_template
 from .tracing import (
+    TraceCollector,
     TraceContext,
     bind_trace,
+    capture_trace,
     format_traceparent,
     new_span_id,
     new_trace_id,
@@ -233,22 +236,88 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ request
     def _handle(self) -> None:
-        incoming = parse_traceparent(
-            self.headers.get("Traceparent") or self.headers.get("traceparent")
-        )
-        context = incoming or TraceContext(
-            trace_id=new_trace_id(), span_id=new_span_id(), sampled=True
-        )
-        self._response_traceparent = format_traceparent(
-            TraceContext(
-                trace_id=context.trace_id,
-                span_id=new_span_id(),
-                sampled=context.sampled,
-                tracestate=context.tracestate,
+        # ``LARES_TRACE_ENABLED=0`` means no trace output at all: no span
+        # collection, no export, and no ``Traceparent`` on the response. An
+        # inbound ``Traceparent`` is ignored rather than continued, because
+        # advertising a span that is never recorded would be a lie.
+        trace_enabled = bool(
+            getattr(
+                self.server.app,
+                "trace_enabled",
+                getattr(self.server.config, "trace_enabled", True),
             )
         )
-        with bind_trace(context):
-            self._handle_bound()
+        incoming = (
+            parse_traceparent(
+                self.headers.get("Traceparent")
+                or self.headers.get("traceparent")
+            )
+            if trace_enabled
+            else None
+        )
+        rate = float(
+            getattr(
+                self.server.app,
+                "trace_sample_rate",
+                getattr(self.server.config, "trace_sample_rate", 1.0),
+            )
+            or 0.0
+        )
+        context = incoming or TraceContext(
+            trace_id=new_trace_id(),
+            span_id=new_span_id(),
+            sampled=should_sample(rate),
+        )
+        path = urlparse(self.path).path
+        trace_this_request = (
+            trace_enabled and path != "/metrics" and self.command != "OPTIONS"
+        )
+        http_trace = TraceCollector(
+            None,
+            turn_id="http:" + new_span_id(),
+            trace_id=context.trace_id,
+            parent_span_id=incoming.span_id if incoming is not None else None,
+            exporter=getattr(self.server, "trace_exporter", None),
+            sampled=context.sampled,
+            persist=False,
+            metrics=self.server.metrics,
+            root_name="http.request",
+            enabled=trace_this_request,
+        )
+        server_span_id = (
+            http_trace.current_span_id()
+            if trace_this_request
+            else new_span_id()
+        ) or new_span_id()
+        bound = TraceContext(
+            trace_id=context.trace_id,
+            span_id=server_span_id,
+            sampled=context.sampled,
+            tracestate=context.tracestate,
+        )
+        self._http_trace = http_trace
+        self._http_status = 500
+        self._response_traceparent = (
+            format_traceparent(bound) if trace_enabled else None
+        )
+        http_trace.set(
+            {
+                "http.method": self.command,
+                "http.path": urlparse(self.path).path,
+                "http.flavor": self.request_version,
+            }
+        )
+        with bind_trace(bound), capture_trace(http_trace):
+            try:
+                self._handle_bound()
+            except BaseException:
+                self._http_status = 500
+                raise
+            finally:
+                http_trace.set({"http.status_code": self._http_status})
+                http_trace.finish(
+                    status="error" if self._http_status >= 500 else None
+                )
 
     def _handle_bound(self) -> None:
         request_id = self.headers.get("X-Request-Id") or new_request_id()
@@ -262,10 +331,12 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
         if parsed.path == "/metrics":
+            self._http_status = 200
             self._send_text(200, self.server.metrics.render(), origin=origin)
             return
 
         if self.command == "OPTIONS":
+            self._http_status = 204
             self._send_text(204, "", origin=origin)
             return
 
@@ -280,6 +351,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 status = self._dispatch(parsed, origin, wants_stream, request_id)
             finally:
+                self._http_status = status
                 self.server.metrics.inc(
                     "lares_requests_total",
                     labels={"method": self.command, "status": str(status)},
@@ -724,6 +796,7 @@ class LaresServer(ThreadingHTTPServer):
         self.config = config or Config()
         self.verbose = verbose
         self.metrics = getattr(app, "metrics", None) or Metrics()
+        self.trace_exporter = getattr(app, "trace_exporter", None)
         # #234: with ``LARES_RATE_LIMIT_STORE`` unset this is the same
         # in-process limiter as before; ``database`` puts the buckets in the
         # configured database so N replicas share one limit.
@@ -792,7 +865,7 @@ def serve(
         )
     except UnsafeBindError as error:
         print(error, file=sys.stderr)
-        app.stop_extraction_worker()  # close what we built, though we never served
+        app.shutdown()  # close what we built, though we never served
         app.repo.close()
         return 2
     actual_host, actual_port = server.server_address[:2]
@@ -823,7 +896,7 @@ def serve(
                 pass
         server.server_close()
         try:
-            app.stop_extraction_worker()
+            app.shutdown()
         except Exception:
             pass
         try:
