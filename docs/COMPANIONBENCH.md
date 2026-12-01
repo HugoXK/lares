@@ -142,6 +142,51 @@ bootstrap CI stays wide at that size, and that width is the honest reading.
 python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels_lang.jsonl --json
 ```
 
+## Memory-recall judge and corpus generation (P68)
+
+`warmth` and `safety` already had deterministic ports (`persona.score_reply`
+through `HeuristicJudge`, and `safety.screen`); `memory_recall` did not, so its
+calibration rows were hand-written. `lares/judges.py` adds the missing port:
+
+- `MemoryRecallJudge` is the protocol: `judge(probe, expected, reply) ->
+  (label, confidence)`, with `label` in `{"accurate", "wrong", "abstain"}`.
+  A model-backed implementation fits the same port.
+- `LexicalRecallJudge` is the dependency-free baseline. It normalises both
+  sides (NFKC, casefold), matches a CJK fact as a phrase and a Latin fact by
+  all of its content tokens (word order and sentence wrappers do not matter,
+  a shared adjective does), and treats a match inside a negation window as
+  `wrong` even though the entity is mentioned. An empty reply, empty expected
+  facts, or an explicit "I don't know/remember"/question is `abstain`; a
+  partial multi-fact answer is `wrong`. Confidence is fixed per branch, so the
+  port is deterministic and has no network access.
+
+`tests/fixtures/judge_labels_v2.jsonl` is generated, not hand-written. Each
+case declares the truth first — a fact planted in a transcript, a persona reply
+class, or a safety action — and the generator then runs the real judge and
+records `judge_label` + `confidence`. `human_label` is never copied from the
+judge. The corpus has 320 cases over EN/ZH/JA/KO: 180 `memory_recall`, 80
+`warmth`, 60 `safety`; each dimension carries per-language rows. It includes
+genuine disagreements by construction (lexical aliases the judge misses, flat
+replies the persona critic over-rates, warning text the substring safety gate
+blocks), so kappa measures the port rather than restating the construction.
+`memory_recall` rows also carry the judge inputs (`probe`, `expected`,
+`reply`) so a label can be re-derived without the generator; the calibration
+parser ignores those extra fields.
+
+Regenerate the fixture (same seed ⇒ byte-identical output):
+
+```sh
+python3 scripts/gen_calibration_corpus.py
+python3 scripts/gen_calibration_corpus.py --seed 20261202 \
+  --out tests/fixtures/judge_labels_v2.jsonl
+python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels_v2.jsonl \
+  --min-kappa 0.6
+```
+
+Do not tune labels or the floor to reach a target: if a dimension reports a
+kappa below the floor, that is the finding, and the per-language rows say where
+it lives.
+
 ## Adversarial suite (P64b)
 
 `bench --suite adversarial` runs a deterministic, offline registry of hostile
