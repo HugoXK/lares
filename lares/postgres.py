@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
 
 from .dsar import event_owner_predicate
 from .errors import BadRequest
@@ -41,6 +41,7 @@ from .repository import (
     _idempotency_keys_for_user,
     _json_references_user,
     _normalize_outbox_event,
+    _normalize_turn_trace,
     _normalize_usage_record,
     _usage_bucket,
     migration_checksum,
@@ -49,6 +50,7 @@ from .repository import (
     model_price_changed,
     normalize_model_price,
 )
+from .tracing import merge_trace_records
 
 POSTGRES_SCHEMA = [
     """
@@ -300,12 +302,36 @@ POSTGRES_SCHEMA = [
     "ON model_prices(model, effective_at)",
     "CREATE INDEX IF NOT EXISTS idx_usage_tenant_character_created "
     "ON usage_records(tenant_id, character_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS turn_traces (
+        turn_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        user_id TEXT,
+        conversation_id TEXT,
+        turn INTEGER NOT NULL DEFAULT 0,
+        trace_id TEXT NOT NULL,
+        spans_json TEXT NOT NULL,
+        prompt_hash TEXT,
+        prompt_preview TEXT,
+        status TEXT NOT NULL DEFAULT 'ok',
+        created_at DOUBLE PRECISION NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_turn_traces_tenant_created "
+    "ON turn_traces(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_traces_user_created "
+    "ON turn_traces(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_traces_conversation "
+    "ON turn_traces(conversation_id, turn)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_traces_trace "
+    "ON turn_traces(trace_id)",
 ]
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
     "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings, "
-    "outbox, outbox_consumers, usage_records, model_prices, "
+    "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases"
 )
 
@@ -1362,6 +1388,140 @@ class PostgresRepository(SqliteRepository):
         )
         return int(row["total"]) if row is not None else 0
 
+    # -------------------------------------------------------------- provenance
+    def _turn_trace_row(self, row: Mapping[str, Any]) -> Dict[str, Any]:
+        return {
+            "turn_id": row["turn_id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "turn": int(row["turn"]),
+            "trace_id": row["trace_id"],
+            "spans": (
+                json.loads(row["spans_json"])
+                if isinstance(row["spans_json"], str)
+                else row["spans_json"]
+            ),
+            "prompt_hash": row["prompt_hash"],
+            "prompt_preview": row["prompt_preview"],
+            "status": row["status"],
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        self._upsert(
+            "turn_traces",
+            (
+                "turn_id",
+                "tenant_id",
+                "user_id",
+                "conversation_id",
+                "turn",
+                "trace_id",
+                "spans_json",
+                "prompt_hash",
+                "prompt_preview",
+                "status",
+                "created_at",
+                "updated_at",
+            ),
+            "turn_id",
+            (
+                value["turn_id"],
+                value["tenant_id"],
+                value["user_id"],
+                value["conversation_id"],
+                value["turn"],
+                value["trace_id"],
+                json.dumps(value["spans"], ensure_ascii=False),
+                value["prompt_hash"],
+                value["prompt_preview"],
+                value["status"],
+                value["created_at"],
+                value["updated_at"],
+            ),
+        )
+        return value
+
+    def get_turn_trace(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        clause = " WHERE turn_id = ?"
+        params: List[Any] = [str(turn_id)]
+        if tenant_id is not None:
+            clause += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone(
+            "SELECT * FROM turn_traces" + clause, tuple(params)
+        )
+        return self._turn_trace_row(row) if row is not None else None
+
+    def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        # psycopg nests ``connection.transaction()`` as a savepoint, so this is
+        # also safe when a caller already holds an outer transaction.
+        with self._lock:
+            with self._connection.transaction():
+                row = self._fetchone(
+                    "SELECT * FROM turn_traces WHERE turn_id = ? FOR UPDATE",
+                    (value["turn_id"],),
+                )
+                if row is not None:
+                    value = _normalize_turn_trace(
+                        merge_trace_records(self._turn_trace_row(row), value)
+                    )
+                self.save_turn_trace(value)
+        return value
+
+    def list_turn_traces(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM turn_traces" + where +
+            " ORDER BY created_at DESC, turn_id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._turn_trace_row(row) for row in rows]
+
+    def prune_turn_traces(self, before: float) -> int:
+        with self._lock:
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM turn_traces WHERE created_at < %s",
+                    (float(before),),
+                )
+                removed = max(0, cursor.rowcount)
+            self._connection.commit()
+        return removed
+
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
         self._upsert(
@@ -1535,6 +1695,12 @@ class PostgresRepository(SqliteRepository):
             (
                 "usage",
                 "DELETE FROM usage_records WHERE user_id = %s OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id, user_id),
+            ),
+            (
+                "traces",
+                "DELETE FROM turn_traces WHERE user_id = %s OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = %s)",
                 (user_id, user_id),
             ),

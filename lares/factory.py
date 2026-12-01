@@ -81,6 +81,7 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         gateway=build_gateway(config, usage_recorder=usage_recorder),
         budget=budget if budget.enabled else None,
         async_extraction=config.async_extraction,
+        trace_enabled=config.trace_enabled,
         history_max_chars=config.history_max_chars,
         consolidation_min_age_days=config.consolidation_min_age_days,
         retention_days=config.retention_days,

@@ -94,6 +94,19 @@ record.
   databases gain the `usage_records.currency`
   column through an additive, idempotent upgrade. `model_prices` is global
   configuration, so it is exempt from DSAR erase/export (no subject linkage).
+- **Turn provenance (P03 slice 1, #5)**: inbound W3C `traceparent` is continued
+  (invalid headers are ignored) and every response returns a `Traceparent`
+  with the same trace id. A chat turn writes one bounded `turn_traces` row:
+  `chat.turn`, `memory.retrieve` (relic ids and score components),
+  `prompt.assemble` (SHA-256 digest plus a redacted preview), `model.call` /
+  `model.stream` (tokens, cache hit, first-token latency), `extract.run`,
+  `memory.write`, and `safety.bypass`. Async extraction joins the originating
+  turn by trace id and merges atomically. `GET /v1/turns/{turnId}/trace`,
+  `lares trace show`, and `lares audit traces` read coverage, missing spans,
+  orphans, and retention lag. Tracing is always on for the local store unless
+  `LARES_TRACE_ENABLED=0`; span and byte caps, default PII redaction, DSAR
+  erase/export, and the shared repository contract cover InMemory, SQLite, and
+  Postgres. OTLP export and sampling are the next P03 slice.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must

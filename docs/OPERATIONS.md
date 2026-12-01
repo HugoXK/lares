@@ -55,6 +55,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_BUDGET_CHARACTER_MICROS` | `0` | per-character spend cap in integer micros; `0` disables |
 | `LARES_BUDGET_CACHE_SECONDS` | `2` | TTL for the cached spend read used before a turn |
 | `LARES_ASYNC_EXTRACTION` | `false` | extraction runs on a background worker |
+| `LARES_TRACE_ENABLED` | `true` | write bounded local turn-provenance traces |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
@@ -339,6 +340,13 @@ docker compose --profile postgres --profile worker up
   - `lares_budget_observe_exceeded_total` — over-limit turns that were allowed
     in `observe` mode, labelled `scope`; use this to size limits before
     switching to `reject`.
+
+- Turn-provenance series (local store):
+  - `lares_trace_spans_total` — spans recorded, labelled by the bounded span
+    name;
+  - `lares_trace_dropped_total` — spans or rows dropped by `span_cap`,
+    `size_cap`, `usage_summary`, or `write_failed`; sustained drops mean the
+    trace is losing evidence.
 - Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
   `lares_model_fallback_total`, TTFT p95, disk usage, a rising
   `lares_usage_ledger_failures_total`, and any `lares_budget_rejections_total`
@@ -510,6 +518,58 @@ A failed *read* is different: it propagates and fails the turn, because silently
 allowing unmetered traffic would defeat the cap.
 Because spend is derived from the ledger, a DSAR erase also removes those rows
 from future budget totals.
+
+## Turn provenance (P03)
+
+Local provenance is on by default: every chat turn writes one `turn_traces`
+row with a bounded span chain. Set `LARES_TRACE_ENABLED=0` to stop writing;
+chat never depends on tracing, so a disabled or failing collector changes only
+what operators can see.
+
+Inbound W3C `traceparent` is continued when valid and ignored when malformed;
+when absent the server generates a trace id. Responses carry a `Traceparent`
+header with the same trace id and a fresh span id, so a caller can join the
+turn to its own trace. The header is accepted on CORS preflight.
+
+Spans are `chat.turn`, `memory.retrieve` (candidate/selected counts, relic ids,
+score components), `prompt.assemble` (message count and prompt digest),
+`model.call` / `model.stream` (model, provider, token counts, cache hit,
+first-token latency), `extract.run`, `memory.write`, and `safety.bypass`.
+Attributes are capped (24 keys, 256-char strings, 48 spans, 128 KiB per turn);
+errors and slow spans survive the cap first. The prompt itself is never stored:
+`prompt_hash` is SHA-256 over the exact message list, and `prompt_preview` is a
+redacted, 200-character summary. Emails, bearer tokens, provider/API keys, AWS
+access keys, and phone-shaped numbers are redacted by default.
+
+Async extraction runs after the HTTP span closed. It starts a linked collector
+with the recorded trace id and the same `<conversation_id>:<turn>` id, then
+merges by span id inside the adapter's lock or transaction, so the extraction
+joins the originating turn without a live context.
+
+```bash
+# One turn; the id is the composite the service has always used.
+lares trace show conv_abc:3
+lares trace show conv_abc:3 --json
+
+# Coverage, missing spans, orphaned extraction rows, retention lag.
+lares audit traces
+lares audit traces --json
+```
+
+The HTTP API exposes the same row:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  "$BASE_URL/v1/turns/conv_abc:3/trace"
+```
+
+Reads are tenant-scoped and return `404` for another tenant's turn. Retention
+uses the existing `LARES_RETENTION_DAYS` maintenance pass (`traces_pruned` in
+the maintenance report). Tracing adds `lares_trace_spans_total` (labelled by
+span name) and `lares_trace_dropped_total` (labelled by `span_cap`,
+`size_cap`, `usage_summary`, or `write_failed`); alert on sustained drops. DSAR
+erase removes the subject's traces, and DSAR export includes a `traces`
+section with the same ownership rule as usage rows.
 
 ## Data and backups
 

@@ -11,6 +11,7 @@ from lares.config import Config
 from lares.factory import build_repository
 from lares.repository import SqliteRepository
 from lares.service import App
+from lares.tracing import turn_key
 
 
 class CliTests(unittest.TestCase):
@@ -57,6 +58,68 @@ def _explode():
 _not_a_mapping = 5
 
 _not_callable_handlers = {"outbox.test": "not-callable"}
+
+
+class TraceCliTests(unittest.TestCase):
+    """``lares trace show`` and ``lares audit traces`` read the local store."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        self.env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
+        repository = SqliteRepository(self.path)
+        app = App(repository=repository)
+        character = app.create_character(
+            {"name": "Aurelia", "system_prompt": "You are Aurelia."}
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"]}
+        )
+        app.post_message(conversation["id"], {"text": "I prefer tea."})
+        self.turn_id = turn_key(conversation["id"], 1)
+        repository.close()
+
+    def _run(self, argv):
+        buffer = io.StringIO()
+        errors = io.StringIO()
+        with patch.dict(os.environ, self.env, clear=False), contextlib.redirect_stdout(
+            buffer
+        ), contextlib.redirect_stderr(errors):
+            code = cli.main(argv)
+        self.errors = errors.getvalue()
+        return code, buffer.getvalue()
+
+    def test_trace_show_renders_the_turn(self):
+        code, output = self._run(["trace", "show", self.turn_id])
+        self.assertEqual(code, 0)
+        self.assertIn("chat.turn", output)
+        self.assertIn("prompt", output)
+
+    def test_trace_show_json_is_machine_readable(self):
+        code, output = self._run(["trace", "show", self.turn_id, "--json"])
+        self.assertEqual(code, 0)
+        trace = json.loads(output)
+        self.assertEqual(trace["turn_id"], self.turn_id)
+        self.assertIn("spans", trace)
+
+    def test_trace_show_missing_turn_exits_2(self):
+        code, _ = self._run(["trace", "show", "missing:1"])
+        self.assertEqual(code, 2)
+
+    def test_audit_traces_reports_coverage(self):
+        code, output = self._run(["audit", "traces"])
+        self.assertEqual(code, 0)
+        self.assertIn("turns", output)
+        self.assertIn("complete", output)
+
+    def test_audit_traces_json_names_missing_spans(self):
+        code, output = self._run(["audit", "traces", "--json"])
+        self.assertEqual(code, 0)
+        audit = json.loads(output)
+        self.assertEqual(audit["turns"], 1)
+        self.assertEqual(audit["coverage"], 1.0)
+        self.assertEqual(audit["missing_spans"], {})
 
 
 class OutboxDispatchCliTests(unittest.TestCase):
