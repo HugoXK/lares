@@ -150,6 +150,12 @@ class DoctorCliTests(unittest.TestCase):
         for name in ("schema", "drift", "clock"):
             self.assertEqual(statuses[name], "warn")
 
+    def test_a_multiline_error_detail_is_flattened_to_one_line(self):
+        with patch("shutil.disk_usage", side_effect=RuntimeError("a\nb")):
+            code, out, _ = self._run()
+            _, doc, _ = self._run("--json")
+        self.assertEqual((code, len(out.strip().splitlines()), "\n" in json.loads(doc)["checks"][4]["detail"]), (0, 9, False))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -928,7 +928,7 @@ def doctor_checks(now: Optional[Callable[[], float]] = None) -> List[Dict[str, s
                 status, detail = check()
             except Exception as error:  # noqa: BLE001 - isolation is the point
                 status = "warn"
-                detail = f"cannot run: {type(error).__name__}: {error}"
+                detail = f"cannot run: {type(error).__name__}: {' '.join(str(error).split())}"
             checks.append(_doctor_entry(name, status, detail))
     finally:
         opened = state.get("repository")

@@ -257,7 +257,7 @@ instead, `{"checks": [{"name", "status", "detail"}], "ok": bool}`.
 | `clock` | local clock against the database clock; `> 2 s` warns, `> 30 s` fails (token-bucket refill and lease expiry both assume the two agree) |
 | `disk` | free space under the database path; under 1 GiB warns |
 | `model` | a provider is configured — never a network call |
-| `embedding` | the dimension is positive and the provider is set |
+| `embedding` | the dimension is positive; the provider is optional, lexical fallback when unset |
 | `auth` | which mode is on: token, auth secret, OIDC, or explicitly open. Never prints a token, prefix, or hash |
 | `billing` | when a Stripe key is configured, the price book loads |
 
