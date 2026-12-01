@@ -306,6 +306,8 @@ CREATE TABLE IF NOT EXISTS model_prices (
 );
 CREATE INDEX IF NOT EXISTS idx_model_prices_effective
     ON model_prices(model, effective_at);
+CREATE INDEX IF NOT EXISTS idx_usage_tenant_character_created
+    ON usage_records(tenant_id, character_id, created_at);
 """
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -595,8 +597,8 @@ def _normalize_usage_record(record: Dict[str, Any]) -> Dict[str, Any]:
     if not provider or not model or not price_version:
         raise BadRequest("usage record requires provider, model, and price_version")
     status = str(record.get("status") or "ok")
-    if status not in ("ok", "error"):
-        raise BadRequest("usage record status must be ok or error")
+    if status not in ("ok", "error", "rejected"):
+        raise BadRequest("usage record status must be ok, error, or rejected")
     value = copy.deepcopy(record)
     value.setdefault("id", "use_" + uuid.uuid4().hex[:16])
     value.setdefault("created_at", time.time())
@@ -620,7 +622,7 @@ def _normalize_usage_record(record: Dict[str, Any]) -> Dict[str, Any]:
     if not re.match(r"^[a-z]{3}$", currency):
         raise BadRequest("usage record currency must be a three-letter ISO code")
     value["currency"] = currency
-    if status == "error":
+    if status in ("error", "rejected"):
         value["cost_micros"] = 0
     for field in (
         "user_id",
@@ -809,6 +811,13 @@ class Repository(Protocol):
         since: Optional[float] = None,
         until: Optional[float] = None,
     ) -> List[str]: ...
+    def usage_spend(
+        self,
+        tenant_id: str,
+        character_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> int: ...
 
     def list_model_prices(self) -> List[Dict[str, Any]]: ...
     def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -1115,7 +1124,8 @@ class InMemoryRepository:
 
     def append_usage_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_usage_record(record)
-        self.usage_records.append(value)
+        with self._list_lock:
+            self.usage_records.append(value)
         return copy.deepcopy(value)
 
     def list_usage_records(
@@ -1129,9 +1139,11 @@ class InMemoryRepository:
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
+        with self._list_lock:
+            snapshot = list(self.usage_records)
         values = [
             item
-            for item in self.usage_records
+            for item in snapshot
             if (tenant_id is None or item.get("tenant_id", "default") == tenant_id)
             and (user_id is None or item.get("user_id") == user_id)
             and (
@@ -1170,6 +1182,23 @@ class InMemoryRepository:
             and (until is None or float(item["created_at"]) <= float(until))
         }
         return sorted(tenants)
+    def usage_spend(
+        self,
+        tenant_id: str,
+        character_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> int:
+        return sum(
+            int(item.get("cost_micros") or 0)
+            for item in self.list_usage_records(
+                tenant_id=tenant_id,
+                since=since,
+                until=until,
+                limit=1_000_000,
+            )
+            if character_id is None or item.get("character_id") == character_id
+        )
 
     def list_model_prices(self) -> List[Dict[str, Any]]:
         rows = sorted(
@@ -2829,6 +2858,30 @@ class SqliteRepository:
             ),
         )
         return value
+    def usage_spend(
+        self,
+        tenant_id: str,
+        character_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> int:
+        clauses = ["tenant_id = ?"]
+        params: List[Any] = [tenant_id]
+        if character_id is not None:
+            clauses.append("character_id = ?")
+            params.append(character_id)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        row = self._fetchone(
+            "SELECT COALESCE(SUM(cost_micros), 0) AS total FROM usage_records "
+            "WHERE " + " AND ".join(clauses),
+            tuple(params),
+        )
+        return int(row["total"]) if row is not None else 0
 
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:

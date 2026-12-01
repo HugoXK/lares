@@ -332,6 +332,8 @@ POSTGRES_SCHEMA = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_model_prices_effective "
     "ON model_prices(model, effective_at)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_tenant_character_created "
+    "ON usage_records(tenant_id, character_id, created_at)",
 ]
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
@@ -1441,6 +1443,30 @@ class PostgresRepository(SqliteRepository):
             ),
         )
         return value
+    def usage_spend(
+        self,
+        tenant_id: str,
+        character_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> int:
+        clauses = ["tenant_id = %s"]
+        params: List[Any] = [tenant_id]
+        if character_id is not None:
+            clauses.append("character_id = %s")
+            params.append(character_id)
+        if since is not None:
+            clauses.append("created_at >= %s")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= %s")
+            params.append(float(until))
+        row = self._fetchone(
+            "SELECT COALESCE(SUM(cost_micros), 0) AS total FROM usage_records "
+            "WHERE " + " AND ".join(clauses),
+            tuple(params),
+        )
+        return int(row["total"]) if row is not None else 0
 
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:

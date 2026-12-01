@@ -49,6 +49,11 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MODEL_FALLBACK_NAME` | unset | secondary model id (defaults to primary) |
 | `LARES_STREAM_INCLUDE_USAGE` | `true` | ask streaming providers for the final usage chunk |
 | `LARES_USAGE_LEDGER` | `false` | record one usage/cost row per provider attempt |
+| `LARES_BUDGET_MODE` | `off` | `off`, `observe` (measure only), or `reject` (402 at the limit) |
+| `LARES_BUDGET_PERIOD` | `month` | window for spend: `day`, `month`, or `total` (UTC boundaries) |
+| `LARES_BUDGET_TENANT_MICROS` | `0` | per-tenant spend cap in integer micros; `0` disables |
+| `LARES_BUDGET_CHARACTER_MICROS` | `0` | per-character spend cap in integer micros; `0` disables |
+| `LARES_BUDGET_CACHE_SECONDS` | `2` | TTL for the cached spend read used before a turn |
 | `LARES_ASYNC_EXTRACTION` | `false` | extraction runs on a background worker |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
@@ -328,9 +333,16 @@ docker compose --profile postgres --profile worker up
     usage chunk;
   - `lares_usage_ledger_failures_total` — best-effort writes that did not land;
     alert on any sustained increase, since the turn itself still succeeds.
+- Budget series (only with a configured limit):
+  - `lares_budget_rejections_total` — turns refused with `402 quota_exceeded`,
+    labelled `scope` (`tenant` or `character`);
+  - `lares_budget_observe_exceeded_total` — over-limit turns that were allowed
+    in `observe` mode, labelled `scope`; use this to size limits before
+    switching to `reject`.
 - Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
-  `lares_model_fallback_total`, TTFT p95, disk usage, and a rising
-  `lares_usage_ledger_failures_total`.
+  `lares_model_fallback_total`, TTFT p95, disk usage, a rising
+  `lares_usage_ledger_failures_total`, and any `lares_budget_rejections_total`
+  that is not explained by a known tenant cap.
 
 ## Model provider
 
@@ -457,6 +469,47 @@ ledger into the process.
 
 DSAR erase deletes the subject's ledger rows and export includes them, so the
 ledger is part of the data subject contract, not an operator-only side table.
+
+### Cost budgets
+
+Budgets reuse the ledger as the source of truth, so they require metering:
+setting a limit turns metering on even when `LARES_USAGE_LEDGER` is unset.
+Rollout is explicit and two-phase:
+
+1. `LARES_BUDGET_MODE=observe` with limits set measures over-limit turns, logs
+   them, and increments `lares_budget_observe_exceeded_total` without blocking.
+2. Switch to `reject` to return `402 quota_exceeded` once the scope is at or
+   above its limit.
+
+```bash
+LARES_BUDGET_MODE=reject
+LARES_BUDGET_PERIOD=month
+LARES_BUDGET_TENANT_MICROS=50000000      # $50 per tenant per month
+LARES_BUDGET_CHARACTER_MICROS=5000000    # $5 per character per month
+```
+
+`LARES_BUDGET_PERIOD=day|month` uses UTC boundaries so replicas agree on the
+reset instant; `total` is an all-time cap. Limits are integer micros
+(1 USD = 1,000,000 micros) to match the ledger's `cost_micros`.
+
+Enforcement is a cached `SUM(cost_micros)` over the current window
+(`LARES_BUDGET_CACHE_SECONDS`, default 2s), taken *before* the user turn is
+persisted and before the provider call. A rejected turn writes no user message,
+so a `402` leaves the conversation untouched. The turn's own cost lands after it
+completes and updates the cache, which bounds overshoot to one in-flight turn
+per replica; make limits headroom-tolerant and keep the cache TTL short if that
+matters. Safety-support replies bypass the guard by design.
+
+Every rejection is auditable: a `usage_records` row with `status="rejected"`,
+`provider="budget"`, zero cost, and the same `turn_id`, plus a
+`budget.rejected` event carrying `scope`, `spent_micros`, `limit_micros`,
+`period`, `reset_at`, a `decision_id`, an `input_hash`, and
+`policy_version="budget.v1"`; the `402` envelope carries the same fields. The ledger write and event are best-effort so a metering outage cannot
+turn a quota response into a 500; failures are logged under `lares.budget`.
+A failed *read* is different: it propagates and fails the turn, because silently
+allowing unmetered traffic would defeat the cap.
+Because spend is derived from the ledger, a DSAR erase also removes those rows
+from future budget totals.
 
 ## Data and backups
 
