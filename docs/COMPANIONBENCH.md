@@ -119,9 +119,23 @@ python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels.jsonl
 python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels.jsonl --json
 ```
 
-`--json` prints `{"threshold", "dimensions": [{"dimension", "kappa", "ci_low",
-"ci_high", "total", "answered", "abstained", "agreement", "human_counts",
-"judge_counts", "languages"?}], "totals"}`. Malformed fixtures (bad JSON,
+**Floor and `insufficient-n` (#267).** `--min-kappa FLOOR` — and
+`make bench-calibrate`, which passes `0.6` — fails a dimension whose kappa, or
+any language block's kappa, is below the floor. The verdict only bites when a
+block has at least **30** answered cases (`MIN_ANSWERED_FOR_FLOOR`): below that
+the 95% CI on kappa is wider than the distance between `0.6` and chance, so a
+pass/fail there measures noise, not judge agreement. A block below 30 answered
+cases prints `insufficient-n (answered=N, kappa=X, CI [lo, hi])`, does not
+fail, and its row carries `"insufficient_n": true`. The floor stays `0.6` and
+the dimension stays in the report; the shipped 11-row fixture prints the marker
+for each dimension (and for every exempt language block), which is why
+`make bench-calibrate` is green on it without pretending four recall cases are
+a calibration.
+
+`--json` prints `{"threshold", "min_kappa", "dimensions": [{"dimension",
+"kappa", "ci_low", "ci_high", "passed", "insufficient_n", "total", "answered",
+"abstained", "agreement", "human_counts", "judge_counts", "languages"?}],
+"totals"}`. Malformed fixtures (bad JSON,
 missing/empty `id`/`dimension`/`human_label` (or `label`),
 non-string `judge_label`,
 `confidence` outside `[0, 1]`, non-string/empty `language`, empty file) exit `2`
@@ -129,7 +143,8 @@ with a stderr message.
 
 **Per language (P64h).** When one dimension carries cases in more than one
 language, its row also carries `languages: {"<lang>": {"kappa", "ci_low",
-"ci_high", "total", "answered", "abstained", "agreement"}}`, computed inside
+"ci_high", "total", "answered", "abstained", "agreement", "insufficient_n"}}`,
+computed inside
 that language with the same abstain threshold. A pooled `memory_recall` kappa of
 `0.71` over EN+JA says nothing about the `0.0` in JA, so read the language rows
 before trusting the pooled number. A language with `answered == 0` reports

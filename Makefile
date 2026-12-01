@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon serve bench-gate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
+.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -6,6 +6,7 @@ help:
 	@echo "  make test      run the unit test suite"
 	@echo "  make test-warnings  run it strictly (tracemalloc + -W error::ResourceWarning)"
 	@echo "  make bench-gate  compare a live bench run against the pinned baseline"
+	@echo "  make bench-calibrate  fail when judge agreement drops below the kappa floor"
 	@echo "  make demo      run the end-to-end reference demo"
 	@echo "  make ask       retrieve memories for a sample query"
 	@echo "  make bench     run CompanionBench v0 + v1"
@@ -20,7 +21,7 @@ help:
 	@echo "  make fmt       format with ruff if installed"
 	@echo "  make docker    build the container image"
 	@echo "  make docker-run  run via docker compose"
-	@echo "  make ci        lint + tests + strict-warning tests + bench + bench-gate + coverage"
+	@echo "  make ci        lint + tests + strict-warning tests + bench + bench-gate + bench-calibrate + coverage"
 
 test:
 	python3 -m unittest discover -s tests -v
@@ -100,7 +101,7 @@ docker:
 docker-run:
 	docker compose up --build
 
-ci: lint test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-gate coverage
+ci: lint test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-gate bench-calibrate coverage
 
 clean:
 	rm -rf build dist *.egg-info .coverage htmlcov __pycache__ .ruff_cache lares.db lares.db-wal lares.db-shm
@@ -110,3 +111,14 @@ clean:
 bench-gate:
 	python3 -m lares bench gate --baseline benchmarks/pinned-baseline.json \
 		--threshold "$$(python3 -c 'import json;d=json.load(open("benchmarks/thresholds.json"));print(",".join("%s=%s"%(k,v) for k,v in sorted(d.items())))')"
+
+# Judge-quality floor (#267): `bench calibrate` already computes per-dimension
+# kappa and its 95% CI, so wiring it is a floor, not new math. The floor lives in
+# one variable and the CI job runs this same target, so local and remote cannot
+# drift; a judge whose agreement collapses must fail `make ci`, not ship green.
+CALIBRATION_FIXTURES := tests/fixtures/judge_labels.jsonl
+CALIBRATION_MIN_KAPPA := 0.6
+
+bench-calibrate:
+	python3 -m lares bench calibrate --fixtures $(CALIBRATION_FIXTURES) \
+		--min-kappa $(CALIBRATION_MIN_KAPPA)
