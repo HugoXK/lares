@@ -139,8 +139,17 @@ by the default: it resolves to the empty host and is refused by the guard.
 The bind host is decided on the **resolved** addresses, never on the string.
 Loopback requires every address to be inside `127.0.0.0/8`; `::ffff:127.0.0.1`
 is normalised to `127.0.0.1` and allowed (`localhost` is judged by its resolved
-set). A host whose resolved set has no IPv4 address — `::1`, `::`, or a name
-that resolves only to IPv6 — is refused as an unsupported address family.
+set). Two sets are refused as `UnsupportedBindFamily` with rc 2: one whose
+resolved set has no IPv4 address at all — `::1`, `::`, or a name that resolves
+only to IPv6 — and one that holds a non-loopback IPv6 entry even when an IPv4
+loopback address is also present, because the listener is `AF_INET` and skipping
+that entry would accept a set it cannot bind. The remedy is an IPv4 loopback
+address such as `127.0.0.1`, or a name that resolves to one. A resolved set that
+also holds a public IPv4 address (`8.8.8.8`, `::ffff:8.8.8.8`) is refused as
+exposure instead — it is not loopback, so the DSAR endpoints would be reachable
+without credentials — whatever order the resolver returns those entries in, and
+that class is the only one `--allow-unauthenticated-public` can override: it
+never turns an `UnsupportedBindFamily` refusal into a start.
 `0.0.0.0` and any name that resolves off-box are not loopback, and a resolution
 failure fails closed. `""` and `None` are refused **before** resolution: they
 reach `bind()` as the wildcard, and `getaddrinfo("")` fails on its own.

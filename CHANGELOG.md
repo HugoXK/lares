@@ -166,5 +166,12 @@ record.
   pins the boundary (equal to the baseline is accepted); `benchmarks/README.md`
   no longer calls `thresholds.json` a bare pass floor.
 - **Tests**: 230+ tests, coverage gate at 80%.
+- **Mixed bind sets are refused (#214, #215)**: a host whose resolved set mixes
+  a non-loopback IPv6 entry with a loopback IPv4 address is now refused with
+  `rc 2` (`UnsupportedBindFamily`) instead of binding the loopback address, and
+  `--allow-unauthenticated-public` does not override that refusal — it only
+  accepts the exposure class (a set that holds a public IPv4), still printing
+  the one-line warning. Resolver order no longer decides which of the two
+  refusals fires.
 - **Docs**: bilingual README, design, architecture, API, operations, memory,
   persona, proactivity, safety, and roadmap.
