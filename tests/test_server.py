@@ -578,6 +578,31 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertTrue(headers["Content-Type"].startswith("application/json"))
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
 
+    def test_traversal_paths_never_escape_the_web_directory(self):
+        # Regression for the CodeQL py/path-injection report on the console
+        # asset handler: no route spelling may read a file outside lares/web.
+        # The first two point at a file that really exists (lares/web is the
+        # root, so ".." escapes to lares/server.py and "../../" to the repo
+        # copy); on a naive handler they return that file. The encoded pair
+        # documents that dot segments are never decoded on this route.
+        attempts = (
+            "/assets/../server.py",
+            "/assets/../../lares/server.py",
+            "/assets/%2e%2e/server.py",
+            "/assets/..%2fserver.py",
+        )
+        for path in attempts:
+            status, body, headers = self._get(path)
+            self.assertEqual(status, 404, path)
+            self.assertTrue(
+                headers["Content-Type"].startswith("application/json"), path
+            )
+            self.assertEqual(json.loads(body)["error"]["code"], "not_found", path)
+            # Nothing from source files may leak into the response body.
+            self.assertNotIn(b"STATIC_ROUTES", body, path)
+            self.assertNotIn(b"def _send_static", body, path)
+            self.assertNotIn(b"import socket", body, path)
+
     def test_head_serves_headers_without_a_body(self):
         status, body, headers = self._get("/", method="HEAD")
         self.assertEqual(status, 200)
