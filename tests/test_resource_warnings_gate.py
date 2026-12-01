@@ -187,5 +187,69 @@ class GapHonestyTests(unittest.TestCase):
         self.assertIn("GATE_RC=1", printed)
 
 
+class FailLineContractTests(unittest.TestCase):
+    """#216: a failing gate prints exactly one machine-readable ``FAIL:`` line."""
+
+    def _main(self, result, counts=None):
+        buffer = io.StringIO()
+        with mock.patch.object(gate, "run_suite", return_value=result), \
+                mock.patch.object(gate, "gap_report", return_value=("GAPS: none", True)), \
+                contextlib.redirect_stdout(buffer):
+            if counts is None:
+                code = gate.main([])
+            else:
+                with mock.patch.object(gate, "counts", return_value=counts):
+                    code = gate.main([])
+        fails = [
+            line
+            for line in buffer.getvalue().splitlines()
+            if line.startswith("FAIL: ")
+        ]
+        return code, fails
+
+    def test_a_clean_run_prints_no_fail_line(self):
+        self.assertEqual(self._main((0, "Ran 3 tests\n\nOK\n")), (0, []))
+
+    def test_a_count_only_failure_still_names_the_count(self):
+        # The card's defect: suite rc 0, unclosed count 1, no verdict text.
+        self.assertEqual(
+            self._main((0, "Ran 3 tests\n\nOK\n"), counts=(0, 1)),
+            (1, ["FAIL: 1 unclosed handle"]),
+        )
+
+    def test_a_crashed_suite_prints_one_fail_line(self):
+        crashed = "Traceback (most recent call last):\nRuntimeError: boom\n"
+        self.assertEqual(
+            self._main((1, crashed)), (1, ["FAIL: suite exited 1"])
+        )
+
+    def test_warnings_only_carry_their_count(self):
+        self.assertEqual(
+            self._main((0, "ResourceWarning: unclosed <socket.socket fd=3>\n")),
+            (1, ["FAIL: 1 ResourceWarning line(s)"]),
+        )
+
+    def test_unclosed_only_is_singular_for_one(self):
+        self.assertEqual(
+            self._main((0, "unclosed database in <sqlite3.Connection>\n")),
+            (1, ["FAIL: 1 unclosed handle"]),
+        )
+
+    def test_all_three_reasons_are_joined_in_order(self):
+        self.assertEqual(
+            self._main((1, LEAK)),
+            (
+                1,
+                ["FAIL: suite exited 1; 1 ResourceWarning line(s); 1 unclosed handle"],
+            ),
+        )
+
+    def test_plural_handles_are_counted(self):
+        self.assertEqual(
+            self._main((0, "unclosed file\nunclosed database\n")),
+            (1, ["FAIL: 2 unclosed handles"]),
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
