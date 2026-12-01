@@ -65,6 +65,7 @@ ecosystem; the bridge skeleton lives in
 - [How it works](#how-it-works)
 - [Architecture](#architecture)
 - [Quick start](#quick-start)
+- [The web console](#the-web-console)
 - [Command line](#command-line)
 - [Configuration](#configuration)
 - [HTTP API](#http-api)
@@ -431,6 +432,28 @@ python3 -m lares serve --port 8787
 
 Retries, a secondary provider, and embeddings are configured separately; see
 [Configuration](#configuration).
+
+## The web console
+
+`lares/web/` is a no-build console served by the service itself:
+
+```bash
+python3 -m lares serve --port 8787
+# open http://127.0.0.1:8787/
+```
+
+The design is a lararium: characters sit in wall niches around one room, and
+opening a niche turns it into the room for that character — the conversation,
+the memories with their branch and provenance, the relationship state, and a
+relic ribbon where a memory can be pinned, corrected or rolled back. It uses
+the same `/v1` routes the CLI uses, including branch, rollback, pin and
+proactive decisions.
+
+When `LARES_TOKEN` is set, a same-origin deployment can inject the bearer token
+at its proxy and the browser never sees it; otherwise the page asks once and
+keeps the token in the tab, with an opt-in to remember it on the device. The
+console sends `default-src 'self'`, loads nothing from another origin, is
+keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 
 ## Command line
 

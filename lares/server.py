@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
@@ -40,6 +41,30 @@ from .service import route_template
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 access_logger = logging.getLogger("lares.access")
+
+WEB_DIR = Path(__file__).resolve().with_name("web")
+STATIC_FILES = {
+    "index.html": "text/html; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+    "style.css": "text/css; charset=utf-8",
+    "favicon.svg": "image/svg+xml",
+}
+# The only request paths that reach a file. Keeping the mapping explicit means a
+# request path never becomes a path component: an unknown path is simply absent.
+STATIC_ROUTES = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/ui": "index.html",
+    "/ui/": "index.html",
+    "/favicon.svg": "favicon.svg",
+    "/assets/app.js": "app.js",
+    "/assets/style.css": "style.css",
+    "/assets/favicon.svg": "favicon.svg",
+}
+WEB_CSP = (
+    "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
+    "style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'"
+)
 
 DSAR_ENDPOINTS = "/v1/dsar/{user_id}/export and /v1/dsar/{user_id}/erase"
 PUBLIC_BIND_FLAG = "--allow-unauthenticated-public"
@@ -245,6 +270,36 @@ class _Handler(BaseHTTPRequestHandler):
                     },
                 )
 
+    @staticmethod
+    def _static_name(path: str) -> Optional[str]:
+        return STATIC_ROUTES.get(path)
+
+    def _send_static(self, name: str, *, head: bool = False) -> None:
+        root = WEB_DIR.resolve()
+        target = (root / name).resolve()
+        if name not in STATIC_FILES or not target.is_relative_to(root):
+            self._send_json(
+                404, {"error": {"code": "not_found", "message": "asset not found"}}
+            )
+            return
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self._send_json(
+                404, {"error": {"code": "not_found", "message": "asset not found"}}
+            )
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", STATIC_FILES[name])
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", WEB_CSP)
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
     def _dispatch(
         self,
         parsed: Any,
@@ -252,6 +307,20 @@ class _Handler(BaseHTTPRequestHandler):
         wants_stream: bool,
         request_id: str,
     ) -> int:
+        if self.command in ("GET", "HEAD"):
+            name = self._static_name(parsed.path)
+            if name is not None:
+                self._send_static(name, head=self.command == "HEAD")
+                return 200
+            if parsed.path.startswith("/assets/"):
+                self._send_json(
+                    404,
+                    {"error": {"code": "not_found", "message": "asset not found"}},
+                    request_id=request_id,
+                    origin=origin,
+                )
+                return 404
+
         length = int(self.headers.get("Content-Length") or 0)
         if length > self.server.config.max_body_bytes:
             self._send_json(
@@ -547,6 +616,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         self._handle()
+
+    def do_HEAD(self) -> None:
+        # Only the console has a meaningful HEAD: static assets can be probed
+        # for freshness without reading the API. Everything else is a 404 with
+        # no body, so a HEAD never fabricates a JSON document.
+        parsed = urlparse(self.path)
+        name = self._static_name(parsed.path)
+        if name is not None:
+            self._send_static(name, head=True)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if getattr(self.server, "verbose", False):
