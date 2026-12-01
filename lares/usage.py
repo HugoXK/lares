@@ -22,11 +22,13 @@ import contextlib
 import contextvars
 import logging
 import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from .auth import current_tenant
+from .errors import BadRequest
 from .observability import log_event
 
 LOGGER = logging.getLogger("lares.usage")
@@ -54,17 +56,158 @@ DEFAULT_PRICE_BOOK: Dict[str, ModelPrice] = {
 }
 
 
+CURRENCY_PATTERN = re.compile(r"^[a-z]{3}$")
+
+
+@dataclass(frozen=True)
+class PriceEntry:
+    """One effective-dated price card for a model."""
+
+    model: str
+    version: str
+    price: ModelPrice
+    currency: str = "usd"
+    effective_at: float = 0.0
+
+    # Convenience readers so ``lookup(...).input_per_mtok`` matches the way the
+    # rest of the ledger talks about rates. ``price`` stays the canonical field.
+    @property
+    def input_per_mtok(self) -> int:
+        return self.price.input_per_mtok
+
+    @property
+    def output_per_mtok(self) -> int:
+        return self.price.output_per_mtok
+
+    @property
+    def cached_per_mtok(self) -> int:
+        return self.price.cached_per_mtok
+
+
+RATE_FIELDS = ("input_per_mtok", "output_per_mtok", "cached_per_mtok")
+
+
+def normalize_model_price(record: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate one ``model_prices`` row.
+
+    Money is integer micros and the currency is a lowercase ISO-4217 code. A
+    card missing either is not a billable fact, so malformed input raises
+    ``BadRequest`` instead of silently pricing a model at zero.
+    """
+
+    if not isinstance(record, Mapping):
+        raise BadRequest("model price must be a mapping")
+    model = str(record.get("model") or "").strip()
+    version = str(record.get("version") or "").strip()
+    if not model:
+        raise BadRequest("model price requires a model")
+    if not version:
+        raise BadRequest("model price requires a version")
+    raw_currency = record.get("currency")
+    if raw_currency is None or not str(raw_currency).strip():
+        raise BadRequest("model price requires a currency")
+    currency = str(raw_currency).strip().lower()
+    if not CURRENCY_PATTERN.match(currency):
+        raise BadRequest("model price currency must be a three-letter ISO code")
+    value: Dict[str, Any] = {
+        "model": model,
+        "version": version,
+        "currency": currency,
+    }
+    for field in RATE_FIELDS:
+        raw = record.get(field)
+        # ``True`` is an ``int`` in Python and ``int("300000")``/``int(3.9)``
+        # would round a float or parse a string, so only a real integral rate
+        # is accepted. A missing key is a defect, not a zero price.
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise BadRequest(f"model price {field} must be an integer")
+        if raw < 0:
+            raise BadRequest(f"model price {field} must not be negative")
+        value[field] = raw
+    raw_effective = record.get("effective_at")
+    if raw_effective is None:
+        effective_at = 0.0
+    elif isinstance(raw_effective, bool) or not isinstance(
+        raw_effective, (int, float)
+    ):
+        raise BadRequest("model price effective_at must be a timestamp")
+    else:
+        effective_at = float(raw_effective)
+    if not math.isfinite(effective_at) or effective_at < 0:
+        raise BadRequest("model price effective_at must be a non-negative timestamp")
+    value["effective_at"] = effective_at
+    return value
+
+
+MODEL_PRICE_FIELDS = RATE_FIELDS + ("currency", "effective_at")
+
+
+def model_price_changed(
+    existing: Mapping[str, Any], value: Mapping[str, Any]
+) -> bool:
+    """A published ``(model, version)`` card is immutable.
+
+    Ledger rows keep only the version label, so a version that silently changed
+    meaning would make past reports unexplainable. Changing a rate, the currency
+    or the date means publishing a new version.
+    """
+
+    return any(existing.get(field) != value[field] for field in MODEL_PRICE_FIELDS)
+
+
 class PriceBook:
-    """Versioned model prices with effective lookup by exact or routed name."""
+    """Effective-dated model prices with lookup by exact or routed name.
+
+    Built-in cards are the historical baseline. Rows loaded from storage are
+    layered on top: the card with the newest ``effective_at`` at or before the
+    billed instant wins, and its ``version`` is exposed so a ledger row can be
+    stamped.
+    """
 
     def __init__(
         self,
         prices: Optional[Mapping[str, ModelPrice]] = None,
         *,
         version: str = PRICE_BOOK_VERSION,
+        entries: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> None:
         self.version = str(version)
-        self._prices = dict(DEFAULT_PRICE_BOOK if prices is None else prices)
+        cards: Dict[Tuple[str, str, float], PriceEntry] = {}
+        for name, price in (DEFAULT_PRICE_BOOK if prices is None else prices).items():
+            cards[(str(name), self.version, 0.0)] = PriceEntry(
+                model=str(name), version=self.version, price=price
+            )
+        for record in entries or ():
+            value = normalize_model_price(record)
+            card = PriceEntry(
+                model=value["model"],
+                version=value["version"],
+                price=ModelPrice(
+                    input_per_mtok=value["input_per_mtok"],
+                    output_per_mtok=value["output_per_mtok"],
+                    cached_per_mtok=value["cached_per_mtok"],
+                ),
+                currency=value["currency"],
+                effective_at=value["effective_at"],
+            )
+            cards[(card.model, card.version, card.effective_at)] = card
+        self._entries: Dict[str, list] = {}
+        for card in cards.values():
+            self._entries.setdefault(card.model, []).append(card)
+        for history in self._entries.values():
+            history.sort(key=lambda card: (card.effective_at, card.version))
+
+    def _resolve(self, model: str) -> str:
+        """Bound a provider-reported model name to this book's own keys."""
+
+        name = str(model or "").strip()
+        if name in self._entries:
+            return name
+        if "/" in name:
+            tail = name.rsplit("/", 1)[-1]
+            if tail in self._entries:
+                return tail
+        return "*"
 
     def label(self, model: str) -> str:
         """Bound a provider-reported model name to this book's own keys.
@@ -74,24 +217,34 @@ class PriceBook:
         not price collapses to ``*``; the full name still reaches the ledger
         row, where it is data rather than a label.
         """
-        name = str(model or "").strip()
-        if name in self._prices:
-            return name
-        if "/" in name:
-            tail = name.rsplit("/", 1)[-1]
-            if tail in self._prices:
-                return tail
-        return "*"
 
-    def price(self, model: str) -> Tuple[str, ModelPrice]:
-        name = str(model or "").strip()
-        if name in self._prices:
-            return self.version, self._prices[name]
-        if "/" in name:
-            tail = name.rsplit("/", 1)[-1]
-            if tail in self._prices:
-                return self.version, self._prices[tail]
-        return self.version, self._prices.get("*", ModelPrice())
+        return self._resolve(model)
+
+    def lookup(self, model: str, at: Optional[float] = None) -> PriceEntry:
+        """Return the card in force at ``at`` (epoch seconds, default now)."""
+
+        stamp = time.time() if at is None else float(at)
+        name = self._resolve(model)
+        eligible = [
+            card
+            for card in self._entries.get(name, ())
+            if card.effective_at <= stamp
+        ]
+        if not eligible:
+            # Only future-dated cards exist for this model. Applying one early
+            # would bill a price nobody made effective, so the row stays
+            # zero-priced and visible as unpriced instead.
+            return PriceEntry(model=name, version=self.version, price=ModelPrice())
+        return max(eligible, key=lambda card: (card.effective_at, card.version))
+
+    def price(
+        self, model: str, at: Optional[float] = None
+    ) -> Tuple[str, ModelPrice]:
+        card = self.lookup(model, at=at)
+        return card.version, card.price
+
+    def currency(self, model: str, at: Optional[float] = None) -> str:
+        return self.lookup(model, at=at).currency
 
 
 def estimate_tokens(text: str) -> int:
@@ -289,7 +442,11 @@ class UsageRecorder:
         attempt: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         context = current_usage_context()
-        price_version, price = self.price_book.price(model)
+        # One clock read prices the attempt and stamps it, so a card that
+        # becomes effective mid-flight cannot price and date one row differently.
+        created_at = float(self._clock())
+        card = self.price_book.lookup(model, at=created_at)
+        price_version, price = card.version, card.price
         prompt = max(0, int(prompt_tokens))
         completion = max(0, int(completion_tokens))
         cached = min(prompt, max(0, int(cached_tokens)))
@@ -314,7 +471,7 @@ class UsageRecorder:
             "status": status,
             "error_class": error_class,
             "latency_ms": max(0, int(latency_ms)),
-            "created_at": float(self._clock()),
+            "created_at": created_at,
         }
         try:
             self.repository.append_usage_record(record)
