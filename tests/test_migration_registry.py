@@ -1,0 +1,245 @@
+"""#232: one ordered registry drives both migration ladders."""
+
+import os
+import sqlite3
+import tempfile
+import unittest
+from unittest import mock
+
+from lares import migrations
+from lares.migrations import (
+    SCHEMA_VERSION,
+    STEPS,
+    SqliteMigrationConnection,
+    pending_migrations,
+    validate_steps,
+)
+from lares.postgres import POSTGRES_MIGRATION_STEPS
+from lares.repository import MIGRATION_STEPS, SqliteRepository, migration_checksum
+
+# #224 hashes the SQL each step executes into ``schema_migrations``. Moving the
+# constants into the registry must not change a single byte, so the digests are
+# pinned here by value: a reworded statement fails this test before it can show
+# up as drift on every existing database.
+PINNED_DIGESTS = {
+    1: "43252364a9baae208c51894bd76c536120d9f483b365c37e78b004e89f11b56f",
+    2: "fa0358f6fdbfd94d50b0cc4265b1c69f23e397c6e9089c9938b25a7132f827a1",
+    3: "e3ad1861c214f1384cf8332e3ac572f44c45440d98a5f50d958155ce41824fb5",
+    4: "406f0a28e2c2a80e0d44cfd31d7d17051bfadcb62fd58a9340d19ac28ade2d65",
+    5: "89b50f775b653ed1f6fd1d8d019d8c0f8b685f6e1e44e49bab82833581fa3a8a",
+    6: "bf0b0cc4beeb12f4919ecd0b554e300a33e0fea62fcdd34db59da2c27320b3ce",
+    7: "1cb01bf2fe0fcf8cd64d830849070250a6085a2932cf5890c74eb46a4deda605",
+    8: "c4ec1b9b9f148433d9188e919759b5ed94f92af7039d022d36450593a697d5e0",
+    9: "28f55ad72d513b1e70be78f2710e921ea5823792d044ba1961aa6ee2b26affe0",
+}
+
+# The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
+# a step only runs there when it carries its own text. Pinned for the same
+# reason as the SQLite digests, against the pre-#232 adapter.
+PINNED_POSTGRES_DIGESTS = {
+    2: "7d40e6cd73c2fda9ed2b5dda0c9a568cfbabf6fedeab85931ff4221d815d9e05",
+    3: "f585087c0cd6445c4ea85c3198ac5e6ad714ec45fed79fd619a802187812f81f",
+    4: "53c2e46cb7cc80138d2cba182cd1845d7a1ca480734e86abb8b07cd81fcd80f5",
+    5: "60c45caf7d5a43c1a5aa64537c57a9484a14f89ce20c644529bdefeff57f8bd3",
+    6: "9c0416375e6603bc0c1465c19509ed86caf5e5974a26ddee13edec3459087458",
+    7: "89bcb3f98caeb0c66ef41b3dc6aedd818957056b7039c18ac94d1ec64e9d32f3",
+    9: "2133797d3ae74b1fc77117f1487e47801e8e2d3c007c5923a8bbeb061b98e732",
+}
+
+
+class RegistryShapeTests(unittest.TestCase):
+    def test_versions_are_contiguous_and_named(self):
+        self.assertEqual([step.version for step in STEPS], list(range(1, 10)))
+        self.assertTrue(all(step.name.strip() for step in STEPS))
+        self.assertEqual(len({step.name for step in STEPS}), len(STEPS))
+
+    def test_steps_accessor_returns_and_revalidates_the_registry(self):
+        self.assertEqual(migrations.steps(), STEPS)
+        validate_steps(migrations.steps())
+
+    def test_maps_are_derived_from_the_registry(self):
+        self.assertEqual(
+            MIGRATION_STEPS,
+            {step.version: step.statements for step in STEPS},
+        )
+        self.assertEqual(
+            migrations.MIGRATION_NAMES,
+            {step.version: step.name for step in STEPS},
+        )
+        self.assertEqual(
+            POSTGRES_MIGRATION_STEPS,
+            {
+                step.version: step.postgres_statements
+                for step in STEPS
+                if step.postgres_statements
+            },
+        )
+
+    def test_steps_keep_the_frozen_sql_digests(self):
+        self.assertEqual(
+            {
+                step.version: migration_checksum(step.statements)
+                for step in STEPS
+            },
+            PINNED_DIGESTS,
+        )
+
+    def test_postgres_steps_keep_the_frozen_sql_digests(self):
+        self.assertEqual(
+            {
+                step.version: migration_checksum(step.postgres_statements)
+                for step in STEPS
+                if step.postgres_statements
+            },
+            PINNED_POSTGRES_DIGESTS,
+        )
+
+    def test_postgres_ladder_skips_the_sqlite_only_steps(self):
+        self.assertEqual(
+            [step.version for step in STEPS if step.postgres_statements],
+            [2, 3, 4, 5, 6, 7, 9],
+            "v1 (core schema) and v8 (outbox) have no Postgres step",
+        )
+
+    def test_pending_comes_from_the_registry(self):
+        self.assertEqual(
+            pending_migrations(range(1, 9)),
+            [{"version": 9, "name": "rate limit buckets and concurrency leases"}],
+        )
+        self.assertEqual(pending_migrations(()), [
+            {"version": step.version, "name": step.name} for step in STEPS
+        ])
+        self.assertEqual(pending_migrations(range(1, 10)), [])
+
+    def test_pending_can_be_narrowed_to_one_adapter_ladder(self):
+        self.assertEqual(
+            [item["version"] for item in pending_migrations((), [2, 7, 9])],
+            [2, 7, 9],
+        )
+        self.assertEqual(
+            [item["version"] for item in pending_migrations(range(1, 10), [2, 7, 9])],
+            [],
+        )
+
+    def test_a_short_registry_is_refused(self):
+        # Acceptance 4: patching ``STEPS`` after import must still be caught by
+        # the accessor both adapters use.
+        broken = (STEPS[0], STEPS[1], STEPS[3])  # 1, 2, 4
+        with mock.patch.object(migrations, "STEPS", broken):
+            with self.assertRaises(RuntimeError):
+                migrations.steps()
+            with self.assertRaises(RuntimeError):
+                pending_migrations(())
+            with self.assertRaises(RuntimeError):
+                validate_steps(broken)
+
+    def test_a_registry_missing_its_last_step_is_refused(self):
+        # The likeliest hand edit is deleting the last step, and ``1..len``
+        # cannot see it: the truncated list validates against its own length,
+        # migrates to 8 and never builds the v9 tables. The registry is pinned
+        # to ``SCHEMA_VERSION`` instead, so the ladder refuses before one
+        # statement runs (#232 pin 5).
+        self.assertEqual(SCHEMA_VERSION, STEPS[-1].version)
+        truncated = STEPS[:-1]
+        self.assertEqual(
+            [step.version for step in truncated], list(range(1, SCHEMA_VERSION))
+        )
+        with mock.patch.object(migrations, "STEPS", truncated):
+            with self.assertRaises(RuntimeError):
+                migrations.steps()
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "truncated.db")
+                with self.assertRaises(RuntimeError):
+                    SqliteRepository(path)
+                if os.path.exists(path):
+                    connection = sqlite3.connect(path)
+                    self.addCleanup(connection.close)
+                    self.assertEqual(
+                        connection.execute(
+                            "SELECT count(*) FROM sqlite_master"
+                        ).fetchone()[0],
+                        0,
+                    )
+
+    def test_duplicate_and_unordered_registries_are_refused(self):
+        with self.assertRaises(RuntimeError):
+            validate_steps((STEPS[0], STEPS[1], STEPS[1]))
+        with self.assertRaises(RuntimeError):
+            validate_steps((STEPS[1], STEPS[0]))
+
+
+class LadderBehaviourTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+
+    def _dump(self, repo):
+        return [
+            tuple(row)
+            for row in repo._connection.execute(
+                "SELECT type, name, sql FROM sqlite_master ORDER BY name"
+            )
+        ]
+
+    def test_fresh_database_applies_each_step_once(self):
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        versions = [
+            int(row["version"])
+            for row in repo._fetchall(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            )
+        ]
+        self.assertEqual(versions, list(range(1, 10)))
+        self.assertEqual(repo.schema_version(), 9)
+        digests = [
+            row["checksum"]
+            for row in repo._fetchall(
+                "SELECT checksum FROM schema_migrations ORDER BY version"
+            )
+        ]
+        self.assertEqual(digests, [PINNED_DIGESTS[n] for n in range(1, 10)])
+        first_dump = self._dump(repo)
+
+        reopened = SqliteRepository(self.path)
+        self.addCleanup(reopened.close)
+        second_dump = self._dump(reopened)
+        self.assertEqual(first_dump, second_dump)
+        self.assertEqual(
+            [
+                int(row["version"])
+                for row in reopened._fetchall(
+                    "SELECT version FROM schema_migrations ORDER BY version"
+                )
+            ],
+            list(range(1, 10)),
+            "no step re-runs and no row is duplicated on reopen",
+        )
+
+    def test_broken_registry_is_refused_before_any_sql_runs(self):
+        broken = (STEPS[0], STEPS[1], STEPS[3])  # 1, 2, 4
+        with mock.patch.object(migrations, "STEPS", broken):
+            with self.assertRaises(RuntimeError):
+                SqliteRepository(self.path)
+        # Not one statement ran: the file the driver opened is still empty.
+        with sqlite3.connect(self.path) as connection:
+            tables = connection.execute(
+                "SELECT name FROM sqlite_master"
+            ).fetchall()
+        self.assertEqual(tables, [], "a refused registry must run no DDL")
+
+    def test_v8_post_check_raises_when_outbox_is_missing(self):
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        connection = SqliteMigrationConnection(
+            repo._connection.execute, repo._exec_script
+        )
+        STEPS[7].post_check(connection)
+        repo._connection.execute("DROP TABLE outbox")
+        with self.assertRaises(RuntimeError):
+            STEPS[7].post_check(connection)
+
+
+if __name__ == "__main__":
+    unittest.main()

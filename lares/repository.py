@@ -9,7 +9,6 @@ pattern, so swapping adapters does not change the service.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 import re
@@ -29,12 +28,26 @@ from typing import (
     Protocol,
     Sequence,
     Tuple,
-    Union,
 )
 
 from .dsar import event_owner_predicate
 from .errors import BadRequest
 from .memory import Memory
+
+# ``MIGRATION_NAMES`` and ``SCHEMA_V1`` are re-exported for callers that still
+# import them from here: #232 moved the definitions, not the public names.
+from .migrations import MIGRATION_NAMES as MIGRATION_NAMES
+from .migrations import (
+    MIGRATION_STEPS,
+    OUTBOX_SCHEMA,
+    SCHEMA_VERSION,
+    SqliteMigrationConnection,
+    migration_checksum,
+    migration_checksum_verdict,
+    pending_migrations,
+    steps,
+)
+from .migrations import SCHEMA_V1 as SCHEMA_V1
 from .runtime import LarState
 from .usage import model_price_changed, normalize_model_price
 
@@ -43,7 +56,9 @@ from .usage import model_price_changed, normalize_model_price
 # alone, not only through ``__init__``'s additive ``executescript``.
 # Bumped for #234: the shared rate-limit buckets and concurrency leases are a
 # forward-only step too, so a replica cannot meet a table its ladder never ran.
-SCHEMA_VERSION = 9
+# The literal now lives in ``migrations`` next to the registry it must match, so
+# a truncated step list is refused instead of silently migrating one version
+# short (#232); this module re-exports it for its existing callers.
 
 
 def _json_references_user(
@@ -102,159 +117,6 @@ def _idempotency_keys_for_user(
         if _json_references_user(response, user_id, related_ids)
     ]
 
-SCHEMA_V1 = """
-CREATE TABLE IF NOT EXISTS characters (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    card TEXT NOT NULL,
-    created_at REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS conversations (
-    id TEXT PRIMARY KEY,
-    character_id TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    branch_id TEXT NOT NULL,
-    parent_id TEXT,
-    turn INTEGER NOT NULL,
-    created_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_conversations_character ON conversations(character_id);
-
-CREATE TABLE IF NOT EXISTS messages (
-    id TEXT PRIMARY KEY,
-    conversation_id TEXT NOT NULL,
-    role TEXT NOT NULL,
-    text TEXT NOT NULL,
-    turn INTEGER NOT NULL,
-    engine TEXT,
-    created_at REAL NOT NULL,
-    meta TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
-
-CREATE TABLE IF NOT EXISTS memories (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    text TEXT NOT NULL,
-    importance REAL NOT NULL,
-    confidence REAL NOT NULL,
-    created_at REAL NOT NULL,
-    last_accessed_at REAL NOT NULL,
-    last_decayed_at REAL NOT NULL,
-    branch_id TEXT NOT NULL,
-    source_turn INTEGER NOT NULL,
-    source_id TEXT,
-    status TEXT NOT NULL,
-    keywords TEXT NOT NULL,
-    parent_id TEXT,
-    meta TEXT NOT NULL,
-    character_id TEXT,
-    user_id TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_memories_character_branch
-    ON memories(character_id, branch_id, status);
-
-CREATE TABLE IF NOT EXISTS relationships (
-    character_id TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    affinity REAL NOT NULL,
-    level INTEGER NOT NULL,
-    interactions INTEGER NOT NULL,
-    last_interaction_at REAL,
-    PRIMARY KEY (character_id, user_id)
-);
-
-CREATE TABLE IF NOT EXISTS lar_state (
-    lar_id TEXT PRIMARY KEY,
-    payload TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS events (
-    id TEXT PRIMARY KEY,
-    session_id TEXT,
-    type TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
-
-CREATE TABLE IF NOT EXISTS proactive_events (
-    id TEXT PRIMARY KEY,
-    character_id TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    decision TEXT NOT NULL,
-    created_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_proactive_character ON proactive_events(character_id);
-
-CREATE TABLE IF NOT EXISTS subscriptions (
-    user_id TEXT PRIMARY KEY,
-    plan TEXT NOT NULL,
-    status TEXT NOT NULL,
-    expires_at REAL,
-    updated_at REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS transactions (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    sku TEXT NOT NULL,
-    amount REAL NOT NULL,
-    currency TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_transactions_user ON transactions(user_id);
-
-CREATE TABLE IF NOT EXISTS moderation_logs (
-    id TEXT PRIMARY KEY,
-    content_type TEXT NOT NULL,
-    content_id TEXT,
-    action TEXT NOT NULL,
-    labels TEXT NOT NULL,
-    reporter_id TEXT,
-    reason TEXT,
-    created_at REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS blocks (
-    user_id TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    created_at REAL NOT NULL,
-    PRIMARY KEY (user_id, target_id)
-);
-
-CREATE TABLE IF NOT EXISTS idempotency_keys (
-    key TEXT PRIMARY KEY,
-    method TEXT NOT NULL,
-    path TEXT NOT NULL,
-    status INTEGER NOT NULL,
-    response TEXT NOT NULL,
-    created_at REAL NOT NULL
-);
-"""
-
-OUTBOX_SCHEMA = """
-CREATE TABLE IF NOT EXISTS outbox (
-    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',
-    type TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
-    occurred_at REAL NOT NULL, trace_id TEXT NOT NULL DEFAULT '',
-    causation_id TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0, available_at REAL NOT NULL,
-    locked_by TEXT, locked_at REAL, lease_expires_at REAL,
-    published_at REAL, last_error TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(published_at, available_at);
-CREATE TABLE IF NOT EXISTS outbox_consumers (
-    consumer TEXT NOT NULL, event_id TEXT NOT NULL, consumed_at REAL NOT NULL,
-    PRIMARY KEY (consumer, event_id)
-);
-"""
-
 OUTBOX_FIELDS = (
     "id", "tenant_id", "type", "version", "occurred_at", "trace_id", "causation_id",
     "payload", "attempts", "available_at", "locked_by", "locked_at", "lease_expires_at",
@@ -310,151 +172,6 @@ CREATE INDEX IF NOT EXISTS idx_usage_tenant_character_created
     ON usage_records(tenant_id, character_id, created_at);
 """
 
-# #224: one tuple per forward-only step. The text that executes and the text
-# that is hashed are the same constant, so the digest is reproducible on the
-# next open. These constants are frozen: even whitespace edits change the
-# hash of every step that used them.
-MIGRATION_V2_SQL = (
-    "ALTER TABLE idempotency_keys "
-    "ADD COLUMN body_hash TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE idempotency_keys ADD COLUMN expires_at REAL",
-)
-MIGRATION_V3_SQL = (
-    "ALTER TABLE characters "
-    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
-    "ALTER TABLE conversations "
-    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
-    "CREATE INDEX IF NOT EXISTS idx_characters_tenant "
-    "ON characters(tenant_id, created_at)",
-    "CREATE INDEX IF NOT EXISTS idx_conversations_tenant "
-    "ON conversations(tenant_id, created_at)",
-)
-MIGRATION_V4_TABLES = """
-CREATE TABLE IF NOT EXISTS subscriptions_v4 (
-    tenant_id TEXT NOT NULL DEFAULT 'default',
-    user_id TEXT NOT NULL,
-    plan TEXT NOT NULL,
-    status TEXT NOT NULL,
-    expires_at REAL,
-    updated_at REAL NOT NULL,
-    PRIMARY KEY (tenant_id, user_id)
-);
-INSERT OR IGNORE INTO subscriptions_v4
-    (tenant_id, user_id, plan, status, expires_at, updated_at)
-    SELECT 'default', user_id, plan, status, expires_at, updated_at
-    FROM subscriptions;
-DROP TABLE subscriptions;
-ALTER TABLE subscriptions_v4 RENAME TO subscriptions;
-
-CREATE TABLE IF NOT EXISTS blocks_v4 (
-    tenant_id TEXT NOT NULL DEFAULT 'default',
-    user_id TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    created_at REAL NOT NULL,
-    PRIMARY KEY (tenant_id, user_id, target_id)
-);
-INSERT OR IGNORE INTO blocks_v4
-    (tenant_id, user_id, target_id, created_at)
-    SELECT 'default', user_id, target_id, created_at FROM blocks;
-DROP TABLE blocks;
-ALTER TABLE blocks_v4 RENAME TO blocks;
-"""
-MIGRATION_V4_ALTERS = (
-    "ALTER TABLE transactions "
-    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
-    "ALTER TABLE moderation_logs "
-    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
-    "CREATE INDEX IF NOT EXISTS idx_transactions_tenant "
-    "ON transactions(tenant_id, user_id, created_at)",
-    "CREATE INDEX IF NOT EXISTS idx_moderation_tenant "
-    "ON moderation_logs(tenant_id, created_at)",
-)
-MIGRATION_V5_TABLES = """
-CREATE TABLE IF NOT EXISTS jobs (
-    id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL DEFAULT 'default',
-    type TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    status TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    max_attempts INTEGER NOT NULL DEFAULT 3,
-    available_at REAL NOT NULL,
-    locked_at REAL,
-    error TEXT,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_jobs_claim
-    ON jobs(status, available_at);
-"""
-MIGRATION_V6_TABLES = """
-CREATE TABLE IF NOT EXISTS webhook_events (
-    id TEXT PRIMARY KEY,
-    provider TEXT NOT NULL,
-    event_id TEXT NOT NULL,
-    tenant_id TEXT NOT NULL DEFAULT 'default',
-    type TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at REAL NOT NULL,
-    UNIQUE(provider, event_id)
-);
-CREATE INDEX IF NOT EXISTS idx_webhook_tenant
-    ON webhook_events(tenant_id, created_at);
-"""
-MIGRATION_V7_TABLES = """
-CREATE TABLE IF NOT EXISTS memory_embeddings (
-    memory_id TEXT PRIMARY KEY,
-    model TEXT NOT NULL,
-    vector TEXT NOT NULL,
-    updated_at REAL NOT NULL
-);
-"""
-
-# #234: the shared bucket store and the concurrency leases P04c will enforce.
-# Leases are created here but nothing takes one yet: a reaper and a request-path
-# caller are separate slices, so an empty table is the correct state.
-MIGRATION_V9_RATE_LIMIT = """
-CREATE TABLE IF NOT EXISTS rate_limit_buckets (
-    bucket_key TEXT PRIMARY KEY,
-    tokens REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS concurrency_leases (
-    tenant_id TEXT NOT NULL,
-    slot INTEGER NOT NULL,
-    holder TEXT NOT NULL,
-    expires_at REAL NOT NULL,
-    PRIMARY KEY (tenant_id, slot)
-);
-"""
-
-MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
-    1: (SCHEMA_V1,),
-    2: MIGRATION_V2_SQL,
-    3: MIGRATION_V3_SQL,
-    4: (MIGRATION_V4_TABLES,) + MIGRATION_V4_ALTERS,
-    5: (MIGRATION_V5_TABLES,),
-    6: (MIGRATION_V6_TABLES,),
-    7: (MIGRATION_V7_TABLES,),
-    8: (OUTBOX_SCHEMA,),
-    9: (MIGRATION_V9_RATE_LIMIT,),
-}
-
-
-# Human labels ``db plan`` prints next to a pending version (#225). A step
-# without a label still prints, under its number.
-MIGRATION_NAMES: Dict[int, str] = {
-    1: "core schema",
-    2: "idempotency key expiry",
-    3: "tenant columns on characters and conversations",
-    4: "tenant keys on subscriptions and blocks",
-    5: "durable jobs",
-    6: "webhook events",
-    7: "memory embeddings",
-    8: "outbox",
-    9: "rate limit buckets and concurrency leases",
-}
 
 
 # Fixed 64-bit key for the Postgres migration advisory lock (#226). One process
@@ -485,46 +202,14 @@ def pending_migration_steps(
 ) -> List[Dict[str, Any]]:
     """Steps in ``versions`` (default: the SQLite ladder) not yet recorded.
 
-    Derived from the rows in ``schema_migrations``, never from
-    ``SCHEMA_VERSION - version``: a deleted intermediate row stays pending even
-    though a later step is applied (#225).
+    The ladder is the registry in :mod:`lares.migrations` (#232), so a new
+    step becomes pending without a second literal range to update. Derived
+    from the rows in ``schema_migrations``, never from ``SCHEMA_VERSION -
+    version``: a deleted intermediate row stays pending even though a later
+    step is applied (#225).
     """
 
-    recorded = {int(step) for step in applied}
-    ladder = sorted(MIGRATION_STEPS if versions is None else versions)
-    return [
-        {"version": step, "name": MIGRATION_NAMES.get(step, f"step {step}")}
-        for step in ladder
-        if step not in recorded
-    ]
-
-
-def migration_checksum(statements: Union[str, Sequence[str]]) -> str:
-    """Lowercase hex sha256 of the exact SQL text a migration step executes.
-
-    A step built from several statements hashes their joined text in order, so
-    the digest is reproducible from ``MIGRATION_STEPS`` alone (#224).
-    """
-
-    text = statements if isinstance(statements, str) else "\n".join(statements)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def migration_checksum_verdict(
-    version: int, stored: Optional[str], steps: Dict[int, Tuple[str, ...]]
-) -> str:
-    """``ok`` / ``drift`` / ``unverified`` for one ``schema_migrations`` row.
-
-    A ``NULL`` checksum is a row applied before #224, never an error. An empty
-    string is not ``NULL``, so it is ``drift`` instead of a silent legacy row.
-    A version this code does not know is unverified: its text cannot be
-    recomputed here.
-    """
-
-    expected = steps.get(int(version))
-    if stored is None or expected is None:
-        return "unverified"
-    return "ok" if stored == migration_checksum(expected) else "drift"
+    return pending_migrations(applied, versions)
 
 
 def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
@@ -1924,6 +1609,9 @@ class SqliteRepository:
                 self._connection.execute(statement)
 
     def _apply_migrations(self) -> None:
+        # #232: validate before the first statement of any kind, so a broken
+        # registry cannot leave even the ``schema_migrations`` table behind.
+        registry = steps()
         self._connection.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             "version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)"
@@ -1944,78 +1632,19 @@ class SqliteRepository:
             "SELECT MAX(version) AS version FROM schema_migrations"
         ).fetchone()
         current = int(row["version"] or 0) if row else 0
-        if current < 1:
-            self._exec_script(SCHEMA_V1)
-            self._record_migration(1)
-        if current < 2:
-            columns = {
-                row["name"]
-                for row in self._connection.execute(
-                    "PRAGMA table_info(idempotency_keys)"
-                )
-            }
-            if "body_hash" not in columns:
-                self._connection.execute(MIGRATION_V2_SQL[0])
-            if "expires_at" not in columns:
-                self._connection.execute(MIGRATION_V2_SQL[1])
-            self._record_migration(2)
-        if current < 3:
-            character_columns = {
-                row["name"]
-                for row in self._connection.execute("PRAGMA table_info(characters)")
-            }
-            if "tenant_id" not in character_columns:
-                self._connection.execute(MIGRATION_V3_SQL[0])
-            conversation_columns = {
-                row["name"]
-                for row in self._connection.execute(
-                    "PRAGMA table_info(conversations)"
-                )
-            }
-            if "tenant_id" not in conversation_columns:
-                self._connection.execute(MIGRATION_V3_SQL[1])
-            self._connection.execute(MIGRATION_V3_SQL[2])
-            self._connection.execute(MIGRATION_V3_SQL[3])
-            self._record_migration(3)
-        if current < 4:
-            self._exec_script(MIGRATION_V4_TABLES)
-            transaction_columns = {
-                row["name"]
-                for row in self._connection.execute(
-                    "PRAGMA table_info(transactions)"
-                )
-            }
-            if "tenant_id" not in transaction_columns:
-                self._connection.execute(MIGRATION_V4_ALTERS[0])
-            moderation_columns = {
-                row["name"]
-                for row in self._connection.execute(
-                    "PRAGMA table_info(moderation_logs)"
-                )
-            }
-            if "tenant_id" not in moderation_columns:
-                self._connection.execute(MIGRATION_V4_ALTERS[1])
-            self._connection.execute(MIGRATION_V4_ALTERS[2])
-            self._connection.execute(MIGRATION_V4_ALTERS[3])
-            self._record_migration(4)
-        if current < 5:
-            self._exec_script(MIGRATION_V5_TABLES)
-            self._record_migration(5)
-        if current < 6:
-            self._exec_script(MIGRATION_V6_TABLES)
-            self._record_migration(6)
-        if current < 7:
-            self._exec_script(MIGRATION_V7_TABLES)
-            self._record_migration(7)
-        if current < 8:
-            # #105: one forward-only step, reusing OUTBOX_SCHEMA so the DDL is
-            # not duplicated as a second literal. The __init__ bootstrap below
-            # stays as defence, but it is no longer the only creator.
-            self._exec_script(OUTBOX_SCHEMA)
-            self._record_migration(8)
-        if current < 9:
-            self._exec_script(MIGRATION_V9_RATE_LIMIT)
-            self._record_migration(9)
+        # #232: one walk over the registry. Each step carries the exact text
+        # the old ``if current < n`` block executed, so the recorded digest
+        # (``#224``) does not move. ``steps()`` re-validates before any DDL:
+        # a gap or a duplicate raises instead of skipping a version.
+        adapter = SqliteMigrationConnection(
+            self._connection.execute, self._exec_script
+        )
+        for step in registry:
+            if step.version <= current:
+                continue
+            step.up(adapter)
+            self._record_migration(step.version)
+            step.post_check(adapter)
 
     def _record_migration(self, version: int) -> None:
         """Store the step row with the digest of the SQL that just ran (#224)."""
