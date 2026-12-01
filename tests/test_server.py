@@ -713,13 +713,40 @@ class TraceParentServerTests(unittest.TestCase):
         connection.close()
         return result
 
+    def _wait_for_records(self, predicate, timeout=5.0):
+        """Return the exported records once ``predicate`` holds.
+
+        The handler submits its ``http.request`` span from the ``finally``
+        block that runs *after* the response body has been written, so a client
+        that has read the response can reach an assertion before the span
+        reaches the exporter. Waiting for the expected records keeps the
+        assertion about content, not about scheduling: the span is either
+        exported (and then it must match) or it is genuinely missing and the
+        wait times out into the same failure.
+        """
+
+        deadline = time.monotonic() + timeout
+        while True:
+            with self.recorder.lock:
+                records = list(self.recorder.records)
+            if predicate(records) or time.monotonic() >= deadline:
+                return records
+            time.sleep(0.01)
+
     def test_http_request_span_is_exported_and_continues_the_trace(self):
         status, headers, _ = self._request_full("GET", "/health")
         self.assertEqual(status, 200)
         trace_id = headers["Traceparent"].split("-")[1]
+        exported = self._wait_for_records(
+            lambda records: any(
+                span.get("name") == "http.request"
+                for record in records
+                for span in record.get("spans") or []
+            )
+        )
         records = [
             record
-            for record in self.recorder.records
+            for record in exported
             if any(
                 span.get("name") == "http.request"
                 for span in record.get("spans") or []
@@ -763,15 +790,33 @@ class TraceParentServerTests(unittest.TestCase):
         response.read()
         connection.close()
 
+        exported = self._wait_for_records(
+            lambda records: (
+                len(
+                    [
+                        span
+                        for record in records
+                        for span in record.get("spans") or []
+                        if span.get("name") == "http.request"
+                    ]
+                )
+                >= 3
+                and any(
+                    span.get("name") == "chat.turn"
+                    for record in records
+                    for span in record.get("spans") or []
+                )
+            )
+        )
         http_spans = [
             span
-            for record in self.recorder.records
+            for record in exported
             for span in record.get("spans") or []
             if span.get("name") == "http.request"
         ]
         chat_spans = [
             span
-            for record in self.recorder.records
+            for record in exported
             for span in record.get("spans") or []
             if span.get("name") == "chat.turn"
         ]
@@ -833,8 +878,9 @@ class TraceParentServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(headers["Traceparent"].startswith(f"00-{trace_id}-"))
         self.assertTrue(headers["Traceparent"].endswith("-01"))
-        self.assertEqual(len(self.recorder.records), 1)
-        span = self.recorder.records[0]["spans"][-1]
+        exported = self._wait_for_records(lambda records: len(records) >= 1)
+        self.assertEqual(len(exported), 1)
+        span = exported[0]["spans"][-1]
         self.assertEqual(span["parent_span_id"], span_id)
 
 
