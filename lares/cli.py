@@ -14,12 +14,51 @@ import sqlite3
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 from .memory import Memory, fork, new_memory, retrieve, rollback
 from .persona import PersonaSpec, score_reply
 from .proactive import Candidate, in_quiet_hours, select, utility
 from .runtime import LarState, interact, tick
 from .safety import Policy, age_ok, screen
+
+_REDACT_QUERY_KEYS = ("password",)
+
+
+def _redact_dsn(url: str) -> str:
+    """Replace a password in a DSN with ``***`` (#237).
+
+    Both shapes a libpq URL can carry a password in are covered: the userinfo
+    (``scheme://user:secret@host``) and a ``password`` query parameter
+    (``postgresql:///db?password=secret``), which ``conninfo_to_dict`` really
+    does treat as the password. Display only: ``build_repository`` still
+    receives the real URL and the config keeps the real DSN. Nothing is
+    decoded, so a percent-encoded secret is redacted exactly as written.
+    """
+
+    parsed = urlsplit(url)
+    redacted = url
+    if "@" in parsed.netloc:
+        userinfo, _, host = parsed.netloc.rpartition("@")
+        if ":" in userinfo:
+            user, _, _password = userinfo.partition(":")
+            redacted = urlunsplit(parsed._replace(netloc=f"{user}:***@{host}"))
+    head, separator, query = redacted.partition("?")
+    if not separator:
+        return redacted
+    pairs = []
+    changed = False
+    for pair in query.split("&"):
+        key, equals, value = pair.partition("=")
+        if equals and value and key.lower() in _REDACT_QUERY_KEYS:
+            pairs.append(f"{key}=***")
+            changed = True
+        else:
+            pairs.append(pair)
+    if not changed:
+        return redacted
+    return f"{head}?{'&'.join(pairs)}"
+
 
 DEMO_CARD: Dict[str, object] = {
     "name": "Aurelia",
@@ -967,7 +1006,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         from .config import Config
         from .factory import build_repository
-        from .repository import SqliteRepository
+        from .repository import MigrationLockBusy, SqliteRepository
 
         config = Config.from_env()
         if args.action == "plan":
@@ -998,24 +1037,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.action == "migrate" and args.json:
             print("db migrate does not accept --json", file=sys.stderr)
             return 2
-        repository = build_repository(config)
         try:
-            if args.action == "migrate":
-                repository.migrate()
-            report: Dict[str, Any] = {"database": config.database_url}
-            describe = getattr(repository, "schema_status", None)
-            if describe is None:
-                # Postgres and the in-memory store keep the plain field.
-                report["schema_version"] = repository.schema_version()
-            else:
-                report.update(describe())
-            report["stats"] = repository.stats()
-            if args.json:
-                print(json.dumps(report, sort_keys=True))
-            else:
-                print(report)
-        finally:
-            repository.close()
+            repository = build_repository(config)
+            try:
+                if args.action == "migrate":
+                    repository.migrate()
+                report: Dict[str, Any] = {
+                    "database": _redact_dsn(config.database_url)
+                }
+                describe = getattr(repository, "schema_status", None)
+                if describe is None:
+                    # Postgres and the in-memory store keep the plain field.
+                    report["schema_version"] = repository.schema_version()
+                else:
+                    report.update(describe())
+                report["stats"] = repository.stats()
+                if args.json:
+                    print(json.dumps(report, sort_keys=True))
+                else:
+                    print(report)
+            finally:
+                repository.close()
+        except MigrationLockBusy:
+            print(
+                "migration lock busy: another process is migrating",
+                file=sys.stderr,
+            )
+            return 75
         return 0
     if args.command == "worker":
         from .config import Config

@@ -26,7 +26,9 @@ from .memory import Memory
 from .repository import (
     _USAGE_GROUP_BY,
     _USAGE_GROUP_BY_HELP,
+    MIGRATION_LOCK_KEY,
     OUTBOX_FIELDS,
+    MigrationLockBusy,
     SqliteRepository,
     _idempotency_keys_for_user,
     _json_references_user,
@@ -35,6 +37,7 @@ from .repository import (
     _usage_bucket,
     migration_checksum,
     migration_checksum_verdict,
+    migration_lock_wait,
     pending_migration_steps,
 )
 
@@ -429,6 +432,44 @@ class PostgresRepository(SqliteRepository):
 
     # ------------------------------------------------------------- connection
     def _migrate(self) -> None:
+        """Apply the Postgres steps while holding the advisory lock (#226)."""
+
+        if not self._acquire_migration_lock(migration_lock_wait()):
+            raise MigrationLockBusy(
+                "migration lock busy: another process is migrating"
+            )
+        try:
+            self._apply_migrations()
+        finally:
+            self._release_migration_lock()
+
+    def _acquire_migration_lock(self, wait: float) -> bool:
+        """``pg_try_advisory_lock`` polled for up to ``wait`` seconds (#226).
+
+        Postgres has no deadline on a blocking ``pg_advisory_lock`` long enough
+        to be safe at startup, so the try form is polled and the caller decides
+        what a timeout means.
+        """
+
+        deadline = time.monotonic() + wait
+        while True:
+            row = self._fetchone(
+                "SELECT pg_try_advisory_lock(?) AS locked",
+                (MIGRATION_LOCK_KEY,),
+            )
+            if row and row["locked"] is True:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    def _release_migration_lock(self) -> None:
+        self._fetchall(
+            "SELECT pg_advisory_unlock(?) AS released",
+            (MIGRATION_LOCK_KEY,),
+        )
+
+    def _apply_migrations(self) -> None:
         with self._lock:
             with self._connection.cursor() as cursor:
                 for statement in POSTGRES_SCHEMA:

@@ -418,6 +418,28 @@ MIGRATION_NAMES: Dict[int, str] = {
 }
 
 
+# Fixed 64-bit key for the Postgres migration advisory lock (#226). One process
+# migrates at a time and the value never changes between releases.
+MIGRATION_LOCK_KEY = 0x6C617265732D6D69
+
+
+class MigrationLockBusy(RuntimeError):
+    """Another process holds the migration lock beyond the wait (#226)."""
+
+
+def migration_lock_wait(default: float = 30.0) -> float:
+    """Seconds a migrator waits for the lock, from ``LARES_MIGRATION_LOCK_WAIT``."""
+
+    raw = os.getenv("LARES_MIGRATION_LOCK_WAIT")
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else 0.0
+
+
 def pending_migration_steps(
     applied: Iterable[int],
     versions: Optional[Iterable[int]] = None,
@@ -1687,7 +1709,13 @@ class SqliteRepository:
         with self._lock:
             if path != ":memory:":
                 if apply_migrations:
-                    self._connection.execute("PRAGMA journal_mode=WAL")
+                    try:
+                        self._connection.execute("PRAGMA journal_mode=WAL")
+                    except sqlite3.OperationalError:
+                        # Another opener holds the write lock. The journal mode
+                        # is a persistent property of the file, so keep the one
+                        # already on disk instead of failing startup (#226).
+                        pass
                 else:
                     # ``db plan`` reads a database without touching it (#225).
                     self._connection.execute("PRAGMA query_only=ON")
@@ -1703,6 +1731,67 @@ class SqliteRepository:
 
     # ------------------------------------------------------------------ schema
     def _migrate(self) -> None:
+        """Apply every pending step under one exclusive lock (#226)."""
+
+        if not self._acquire_migration_lock(migration_lock_wait()):
+            raise MigrationLockBusy(
+                "migration lock busy: another process is migrating"
+            )
+        try:
+            self._apply_migrations()
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        finally:
+            self._release_migration_lock()
+        self._report_schema_drift()
+
+    def _acquire_migration_lock(self, wait: float) -> bool:
+        """``BEGIN IMMEDIATE`` retried for up to ``wait`` seconds (#226).
+
+        SQLite has no advisory lock: an immediate write transaction is the only
+        cross-process lock that makes a second migrator wait instead of
+        interleaving. The busy timeout is lowered so a poll is short, then
+        restored before the steps run.
+        """
+
+        deadline = time.monotonic() + wait
+        self._connection.execute("PRAGMA busy_timeout=250")
+        try:
+            while True:
+                try:
+                    self._connection.execute("BEGIN IMMEDIATE")
+                    return True
+                except sqlite3.OperationalError as error:
+                    message = str(error).lower()
+                    if "locked" not in message and "busy" not in message:
+                        raise
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(0.05)
+        finally:
+            self._connection.execute("PRAGMA busy_timeout=5000")
+
+    def _release_migration_lock(self) -> None:
+        """End the immediate transaction if the caller left one open."""
+
+        if self._connection.in_transaction:
+            self._connection.rollback()
+
+    def _exec_script(self, script: str) -> None:
+        """Run a DDL script one statement at a time inside the caller's transaction.
+
+        ``executescript`` commits any open transaction before it runs (sqlite3
+        docs), which would drop the migration lock between steps (#226), so the
+        loop cannot use it.
+        """
+
+        for statement in script.split(";"):
+            if statement.strip():
+                self._connection.execute(statement)
+
+    def _apply_migrations(self) -> None:
         self._connection.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             "version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)"
@@ -1724,7 +1813,7 @@ class SqliteRepository:
         ).fetchone()
         current = int(row["version"] or 0) if row else 0
         if current < 1:
-            self._connection.executescript(SCHEMA_V1)
+            self._exec_script(SCHEMA_V1)
             self._record_migration(1)
         if current < 2:
             columns = {
@@ -1757,7 +1846,7 @@ class SqliteRepository:
             self._connection.execute(MIGRATION_V3_SQL[3])
             self._record_migration(3)
         if current < 4:
-            self._connection.executescript(MIGRATION_V4_TABLES)
+            self._exec_script(MIGRATION_V4_TABLES)
             transaction_columns = {
                 row["name"]
                 for row in self._connection.execute(
@@ -1778,22 +1867,20 @@ class SqliteRepository:
             self._connection.execute(MIGRATION_V4_ALTERS[3])
             self._record_migration(4)
         if current < 5:
-            self._connection.executescript(MIGRATION_V5_TABLES)
+            self._exec_script(MIGRATION_V5_TABLES)
             self._record_migration(5)
         if current < 6:
-            self._connection.executescript(MIGRATION_V6_TABLES)
+            self._exec_script(MIGRATION_V6_TABLES)
             self._record_migration(6)
         if current < 7:
-            self._connection.executescript(MIGRATION_V7_TABLES)
+            self._exec_script(MIGRATION_V7_TABLES)
             self._record_migration(7)
         if current < 8:
             # #105: one forward-only step, reusing OUTBOX_SCHEMA so the DDL is
             # not duplicated as a second literal. The __init__ bootstrap below
             # stays as defence, but it is no longer the only creator.
-            self._connection.executescript(OUTBOX_SCHEMA)
+            self._exec_script(OUTBOX_SCHEMA)
             self._record_migration(8)
-        self._connection.commit()
-        self._report_schema_drift()
 
     def _record_migration(self, version: int) -> None:
         """Store the step row with the digest of the SQL that just ran (#224)."""
