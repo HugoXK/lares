@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from lares.cli import main
 from lares.errors import BadRequest
-from lares.repository import InMemoryRepository
+from lares.repository import InMemoryRepository, SqliteRepository
 from lares.usage_report import (
     build_usage_audit,
     build_usage_report,
@@ -50,6 +50,42 @@ def _record(
             "created_at": created_at,
         }
     )
+
+
+class DayBucketTests(unittest.TestCase):
+    """A row is bucketed by the second it was written, never by a rounding."""
+
+    def setUp(self):
+        self.repo = SqliteRepository(":memory:")
+        self.window = {
+            "since": parse_window("2026-11-30"),
+            "until": parse_window("2026-12-01", end_of_day=True),
+        }
+        # SQLite's strftime rounds to milliseconds: 23:59:59.9996Z rolls into
+        # the next day.  The card's 999 ms sample and 00:00:00.0001Z keep theirs.
+        for cost, moment in (
+            (10, datetime(2026, 11, 30, 23, 59, 59, 999600)),
+            (11, datetime(2026, 11, 30, 23, 59, 59, 999000)),
+            (20, datetime(2026, 12, 1, 0, 0, 0, 100)),
+        ):
+            _record(self.repo, cost=cost, created_at=moment.replace(tzinfo=timezone.utc).timestamp())
+
+    def tearDown(self):
+        self.repo.close()
+
+    def test_day_buckets_truncate_to_the_written_second_and_reconcile(self):
+        days = {row["group"]: row for row in self.repo.usage_totals("a", group_by="day")}
+        self.assertEqual(sorted(days), ["2026-11-30", "2026-12-01"])
+        self.assertEqual((days["2026-11-30"]["records"], days["2026-11-30"]["cost_micros"]), (2, 21))
+        self.assertEqual(days["2026-12-01"]["records"], 1)
+        self.assertEqual([r["group"] for r in self.repo.usage_totals("a", group_by="month")], ["2026-11", "2026-12"])
+        report = build_usage_report(self.repo, tenant="a", group_by="day", **self.window)
+        model = build_usage_report(self.repo, tenant="a", group_by="model", **self.window)
+        self.assertEqual(report["totals"], model["totals"])
+        self.assertEqual(
+            sum(row["cost_micros"] for row in report["rows"]),
+            model["totals"]["cost_micros"],
+        )
 
 
 class WindowTests(unittest.TestCase):
