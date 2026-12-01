@@ -14,11 +14,13 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import signal
 import socket
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -48,6 +50,9 @@ from .tracing import (
 )
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
+# #235 review F4: an Idempotency-Key is stored once per request; bound it so an
+# unauthenticated caller cannot fill the table with multi-kilobyte keys.
+MAX_IDEMPOTENCY_KEY_LENGTH = 255
 access_logger = logging.getLogger("lares.access")
 
 WEB_DIR = Path(__file__).resolve().with_name("web")
@@ -399,6 +404,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return 400
 
         idempotency_key = self.headers.get("Idempotency-Key")
+        reservation: Optional[Dict[str, Any]] = None
         # Session responses carry a bearer token; a replay would outlive a DSAR
         # erase, so never cache this route. Compare parsed segments, not the raw
         # path: "/v1/auth/session/" and "/v1//auth/session" hit the same handler.
@@ -410,46 +416,81 @@ class _Handler(BaseHTTPRequestHandler):
             and self.command in ("POST", "PATCH", "DELETE")
             and not wants_stream
         ):
-            cached = self.server.app.repo.get_idempotency(idempotency_key)
-            if cached:
-                if (
-                    cached["method"] != self.command
-                    or cached["path"] != parsed.path
-                ):
-                    self._send_json(
-                        409,
-                        {
-                            "error": {
-                                "code": "idempotency_conflict",
-                                "message": "Idempotency-Key was reused for a different request",
-                            }
-                        },
-                        request_id=request_id,
-                        origin=origin,
-                    )
-                    return 409
-                cached_hash = cached.get("body_hash") or ""
-                if cached_hash and cached_hash != body_hash:
-                    self._send_json(
-                        409,
-                        {
-                            "error": {
-                                "code": "idempotency_conflict",
-                                "message": "Idempotency-Key was reused with a different body",
-                            }
-                        },
-                        request_id=request_id,
-                        origin=origin,
-                    )
-                    return 409
+            if len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH:
                 self._send_json(
-                    cached["status"],
-                    cached["response"],
+                    400,
+                    {
+                        "error": {
+                            "code": "bad_request",
+                            "message": "Idempotency-Key is too long",
+                        }
+                    },
                     request_id=request_id,
                     origin=origin,
-                    extra_headers={"Idempotent-Replayed": "true"},
                 )
-                return int(cached["status"])
+                return 400
+            reservation = self.server.app.repo.begin_idempotency(
+                idempotency_key,
+                self.command,
+                parsed.path,
+                body_hash,
+                ttl=self.server.config.idempotency_ttl,
+                lease=self.server.config.idempotency_lease,
+                owner=self._idempotency_owner(),
+            )
+            outcome = reservation["outcome"]
+            if outcome in ("method_conflict", "path_conflict", "body_conflict"):
+                message = (
+                    "Idempotency-Key was reused with a different body"
+                    if outcome == "body_conflict"
+                    else "Idempotency-Key was reused for a different request"
+                )
+                self._send_json(
+                    409,
+                    {"error": {"code": "idempotency_conflict", "message": message}},
+                    request_id=request_id,
+                    origin=origin,
+                )
+                return 409
+            if outcome == "in_flight":
+                self._send_json(
+                    409,
+                    {
+                        "error": {
+                            "code": "idempotency_in_progress",
+                            "message": (
+                                "another request with this Idempotency-Key is "
+                                "still in progress"
+                            ),
+                        }
+                    },
+                    request_id=request_id,
+                    origin=origin,
+                    extra_headers={
+                        "Retry-After": str(
+                            max(1, math.ceil(reservation.get("retry_after", 0.0)))
+                        )
+                    },
+                )
+                return 409
+            if outcome == "replay":
+                row = reservation["row"]
+                stored = dict(row.get("response_headers") or {})
+                content_type = stored.pop("Content-Type", None)
+                stored["Idempotent-Replayed"] = "true"
+                status = int(row.get("status_code") or row["status"])
+                self._send_json(
+                    status,
+                    row["response"],
+                    request_id=request_id,
+                    origin=origin,
+                    extra_headers=stored,
+                    json_headers=(
+                        {"Content-Type": content_type} if content_type else None
+                    ),
+                )
+                return status
+            assert outcome == "owner"
 
         if (
             wants_stream
@@ -462,25 +503,26 @@ class _Handler(BaseHTTPRequestHandler):
             self.command, self.path, body, dict(self.headers)
         )
 
-        if (
-            cacheable
-            and idempotency_key
-            and self.command in ("POST", "PATCH", "DELETE")
-            and status < 500
-            and not wants_stream
-        ):
-            self.server.app.repo.save_idempotency(
+        if reservation is not None:
+            # Owner-guarded: a request that overran its lease must not overwrite
+            # the row its successor now owns.
+            self.server.app.repo.finish_idempotency(
                 idempotency_key,
-                self.command,
-                parsed.path,
+                reservation["owner"],
                 status,
                 payload,
-                body_hash=body_hash,
+                dict(JSON_HEADERS),
                 ttl=self.server.config.idempotency_ttl,
             )
 
         self._send_json(status, payload, request_id=request_id, origin=origin)
         return status
+
+    @staticmethod
+    def _idempotency_owner() -> str:
+        """Process-unique lease owner so a restart cannot reuse a stale lease."""
+
+        return f"{os.getpid()}:{uuid.uuid4().hex}"
 
     def _dispatch_stream(
         self,
@@ -533,10 +575,11 @@ class _Handler(BaseHTTPRequestHandler):
         request_id: Optional[str] = None,
         origin: Optional[str] = None,
         extra_headers: Optional[Dict[str, str]] = None,
+        json_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
-        for header, value in JSON_HEADERS.items():
+        for header, value in (json_headers or JSON_HEADERS).items():
             self.send_header(header, value)
         self.send_header("Content-Length", str(len(data)))
         self._common_headers(request_id, origin, extra_headers)

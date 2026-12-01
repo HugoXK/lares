@@ -47,6 +47,7 @@ class MaintenanceReport:
     events_pruned: int = 0
     jobs_pruned: int = 0
     traces_pruned: int = 0
+    idempotency_pruned: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -123,9 +124,22 @@ def _backfill_embeddings(app: Any, memories: List[Memory], report: MaintenanceRe
             report.embeddings_backfilled += 1
 
 
-def _prune(app: Any, now: float, retention_days: float, report: MaintenanceReport) -> None:
-    """Drop old events and finished jobs past the retention window."""
+def _prune(
+    app: Any,
+    now: float,
+    retention_days: float,
+    report: MaintenanceReport,
+    idempotency_ttl: float,
+) -> None:
+    """Drop old events, finished jobs and expired idempotency rows."""
 
+    # #235: the idempotency window is its own TTL, so it is pruned even when
+    # the event-retention window is switched off.
+    prune_idempotency = getattr(app.repo, "prune_idempotency", None)
+    if prune_idempotency is not None:
+        report.idempotency_pruned = int(
+            prune_idempotency(now - float(idempotency_ttl or 0.0)) or 0
+        )
     if retention_days <= 0:
         return
     cutoff = now - retention_days * 86400.0
@@ -150,6 +164,7 @@ def run_maintenance(
     min_age_days: float = 14.0,
     consolidate: bool = True,
     retention_days: Optional[float] = None,
+    idempotency_ttl: Optional[float] = None,
 ) -> MaintenanceReport:
     """Run one maintenance pass over every active relic."""
 
@@ -158,6 +173,16 @@ def run_maintenance(
     memories = app.repo.list_memories(include_all=False)
     if retention_days is None:
         retention_days = getattr(app, "retention_days", 90.0)
+    if idempotency_ttl is None:
+        # #235 review F5: honour a config the caller attached to the app
+        # before falling back to the environment.
+        attached = getattr(getattr(app, "config", None), "idempotency_ttl", None)
+        if attached is not None:
+            idempotency_ttl = attached
+        else:
+            from .config import Config
+
+            idempotency_ttl = Config.from_env().idempotency_ttl
 
     report.scanned = len(memories)
     groups: Dict[Tuple[str, str], List[Memory]] = {}
@@ -220,7 +245,9 @@ def run_maintenance(
                 )
 
     _backfill_embeddings(app, app.repo.list_memories(include_all=False), report)
-    _prune(app, now, float(retention_days or 0.0), report)
+    _prune(
+        app, now, float(retention_days or 0.0), report, float(idempotency_ttl or 0.0)
+    )
 
     if (
         report.decayed
@@ -228,6 +255,7 @@ def run_maintenance(
         or report.embeddings_backfilled
         or report.events_pruned
         or report.jobs_pruned
+        or report.idempotency_pruned
     ):
         app.repo.append_event(
             {

@@ -284,6 +284,21 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     ),
     7: (POSTGRES_V7_TABLE,),
     9: POSTGRES_V9_RATE_LIMIT,
+    # #235: the idempotency row gains its reservation lifecycle; the backfill
+    # turns rows written by the old cache-only writer into completed replays.
+    10: (
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'completed'",
+        "ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS status_code INTEGER",
+        "ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS response_headers TEXT",
+        "ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS owner TEXT",
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS lease_expires_at DOUBLE PRECISION",
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS completed_at DOUBLE PRECISION",
+        "UPDATE idempotency_keys SET status_code = status "
+        "WHERE status_code IS NULL",
+    ),
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -405,6 +420,21 @@ CREATE TABLE IF NOT EXISTS concurrency_leases (
 );
 """
 
+# #235: the idempotency cache becomes a reservation. SQLite has no
+# ``ADD COLUMN IF NOT EXISTS``, so the adder below checks ``PRAGMA
+# table_info`` first; the statements stay listed here because #224 hashes this
+# exact text into ``schema_migrations``.
+MIGRATION_V10_IDEMPOTENCY = (
+    "ALTER TABLE idempotency_keys "
+    "ADD COLUMN state TEXT NOT NULL DEFAULT 'completed'",
+    "ALTER TABLE idempotency_keys ADD COLUMN status_code INTEGER",
+    "ALTER TABLE idempotency_keys ADD COLUMN response_headers TEXT",
+    "ALTER TABLE idempotency_keys ADD COLUMN owner TEXT",
+    "ALTER TABLE idempotency_keys ADD COLUMN lease_expires_at REAL",
+    "ALTER TABLE idempotency_keys ADD COLUMN completed_at REAL",
+    "UPDATE idempotency_keys SET status_code = status WHERE status_code IS NULL",
+)
+
 
 class SqliteMigrationConnection:
     """The two calls a SQLite step body needs.
@@ -466,7 +496,10 @@ class Migration:
 
 
 def _sqlite_columns(conn: SqliteMigrationConnection, table: str) -> set:
-    return {row[0] for row in conn.execute(f"PRAGMA table_info({table})")}
+    # ``PRAGMA table_info`` yields (cid, name, type, notnull, dflt_value, pk):
+    # index 1 is the column name. Index 0 is the cid, which never matches a
+    # name and would make every partial-column guard try the ALTER again.
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
 def _sqlite_up_v2(conn: SqliteMigrationConnection) -> None:
@@ -496,6 +529,29 @@ def _sqlite_up_v4(conn: SqliteMigrationConnection) -> None:
     conn.execute(MIGRATION_V4_ALTERS[3])
 
 
+def _sqlite_up_v10(conn: SqliteMigrationConnection) -> None:
+    """Add only missing v10 columns, then always run the backfill (#235).
+
+    A test fixture (or a partially migrated database) can carry some of the
+    six columns already; replaying the step is then safe, while a database
+    that has none gets all of them.
+    """
+
+    columns = _sqlite_columns(conn, "idempotency_keys")
+    names = (
+        "state",
+        "status_code",
+        "response_headers",
+        "owner",
+        "lease_expires_at",
+        "completed_at",
+    )
+    for name, statement in zip(names, MIGRATION_V10_IDEMPOTENCY[:-1]):
+        if name not in columns:
+            conn.execute(statement)
+    conn.execute(MIGRATION_V10_IDEMPOTENCY[-1])
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -517,7 +573,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -563,6 +619,13 @@ STEPS: Tuple[Migration, ...] = (
         "rate limit buckets and concurrency leases",
         (MIGRATION_V9_RATE_LIMIT,),
         POSTGRES_MIGRATION_STEPS[9],
+    ),
+    Migration(
+        10,
+        "idempotency reservation lifecycle",
+        MIGRATION_V10_IDEMPOTENCY,
+        POSTGRES_MIGRATION_STEPS[10],
+        sqlite_up=_sqlite_up_v10,
     ),
 )
 
