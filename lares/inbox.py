@@ -211,8 +211,15 @@ def default_copy(kind: str, character_name: str) -> Tuple[str, str]:
     return title[:MAX_INBOX_TITLE], body[:MAX_INBOX_BODY]
 
 
-def _lifecycle_case(name: str, passed: bool, detail: str = "") -> Dict[str, Any]:
-    return {"name": name, "passed": bool(passed), "detail": detail}
+def _lifecycle_case(
+    name: str, passed: bool, detail: str = "", group: str = "lifecycle"
+) -> Dict[str, Any]:
+    return {
+        "name": name,
+        "passed": bool(passed),
+        "detail": detail,
+        "group": group,
+    }
 
 
 def run_inbox_suite() -> Dict[str, Any]:
@@ -243,6 +250,7 @@ def run_inbox_suite() -> Dict[str, Any]:
             redelivered["id"] == base["id"]
             and redelivered["state"] == "read"
             and redelivered["title"] == "Updated",
+            group="dedupe",
         )
     )
 
@@ -252,6 +260,7 @@ def run_inbox_suite() -> Dict[str, Any]:
             "snooze hides then restores unread",
             effective_state(snoozed, now + 1) == "snoozed"
             and effective_state(snoozed, now + 61) == "unread",
+            group="snooze",
         )
     )
 
@@ -260,6 +269,7 @@ def run_inbox_suite() -> Dict[str, Any]:
         _lifecycle_case(
             "cursor round-trips",
             decode_cursor(cursor) == (base["created_at"], base["id"]),
+            group="cursor",
         )
     )
 
@@ -269,6 +279,7 @@ def run_inbox_suite() -> Dict[str, Any]:
         _lifecycle_case(
             "stable newest-first order",
             [item["id"] for item in ordered] == ["ibx_new", base["id"]],
+            group="order",
         )
     )
 
@@ -278,6 +289,7 @@ def run_inbox_suite() -> Dict[str, Any]:
             "converted item pins exactly one conversation",
             converted["state"] == "converted"
             and bool(converted["converted_conversation_id"]),
+            group="convert",
         )
     )
 
@@ -285,6 +297,7 @@ def run_inbox_suite() -> Dict[str, Any]:
         _lifecycle_case(
             "a dismissed item is not active",
             effective_state({**base, "state": "dismissed"}, now) == "dismissed",
+            group="dismiss",
         )
     )
 
@@ -301,9 +314,20 @@ def run_inbox_suite() -> Dict[str, Any]:
 
 
 def format_inbox(report: Mapping[str, Any]) -> str:
+    groups: Dict[str, List[int]] = {}
+    for case in report.get("details") or []:
+        group = str(case.get("group") or "lifecycle")
+        bucket = groups.setdefault(group, [0, 0])
+        bucket[1] += 1
+        bucket[0] += 1 if case.get("passed") else 0
+    components = " ".join(
+        f"{group}={passed / total:.3f}"
+        for group, (passed, total) in groups.items()
+        if total
+    )
     lines = [
         "inbox      cases={cases} passed={passed} failed={failed}".format(**report),
-        "lifecycle  dedupe=1.000 snooze=1.000 convert=1.000 cursor=1.000",
+        "lifecycle  " + (components or "no cases"),
         "result     {result}".format(**report),
     ]
     for case in report.get("details") or []:

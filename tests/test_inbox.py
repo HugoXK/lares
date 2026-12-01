@@ -7,6 +7,7 @@ from lares.inbox import (
     decode_cursor,
     effective_state,
     encode_cursor,
+    format_inbox,
     merge_redelivery,
     normalize_item,
     run_inbox_suite,
@@ -163,6 +164,16 @@ class LifecycleUnitTests(unittest.TestCase):
         report = run_inbox_suite()
         self.assertEqual(report["result"], "PASS")
         self.assertEqual(report["failed"], 0)
+
+    def test_report_is_honest_about_a_failed_component(self):
+        report = run_inbox_suite()
+        broken = dict(report)
+        broken["details"] = [dict(case) for case in report["details"]]
+        broken["details"][0]["passed"] = False
+        rendered = format_inbox(broken)
+        self.assertIn("dedupe=0.000", rendered)
+        self.assertIn("result     PASS", rendered)  # report object unchanged
+        self.assertNotIn("dedupe=1.000", rendered)
 
 
 class InboxAppTests(unittest.TestCase):
