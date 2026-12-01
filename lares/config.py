@@ -6,9 +6,10 @@ only reaches a model provider when ``LARES_MODEL_BASE_URL`` is configured.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -36,6 +37,71 @@ def _env_float(name: str, default: float) -> float:
         return float(raw)
     except ValueError:
         return default
+
+
+def _env_list(name: str, default: Tuple[str, ...] = ()) -> Tuple[str, ...]:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _env_json_list(name: str) -> Tuple[str, ...]:
+    """Parse a JSON array of strings, e.g. redaction regexes.
+
+    A JSON array (not a comma-separated string) keeps regexes that contain a
+    comma intact, so ``\\d{2,3}`` is one pattern instead of ``\\d{2`` plus
+    ``3}``. Invalid JSON fails startup instead of silently compiling a
+    different expression than the operator wrote.
+    """
+
+    raw = os.getenv(name)
+    if not raw or not raw.strip():
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{name} must be valid JSON: {error}")
+    if not isinstance(parsed, list) or not all(
+        isinstance(item, str) for item in parsed
+    ):
+        raise ValueError(f"{name} must be a JSON array of strings")
+    return tuple(item for item in parsed if item.strip())
+
+
+def _env_json_object(name: str) -> Dict[str, Tuple[str, ...]]:
+    """Parse a JSON object of string -> list, e.g. tenant allowlists."""
+
+    raw = os.getenv(name)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{name} must be valid JSON: {error}")
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    result: Dict[str, Tuple[str, ...]] = {}
+    for key, value in parsed.items():
+        if not isinstance(value, list) or not all(
+            isinstance(item, str) for item in value
+        ):
+            raise ValueError(f"{name}[{key!r}] must be a list of strings")
+        result[str(key)] = tuple(item for item in value if item)
+    return result
+
+
+def _env_headers(name: str) -> Tuple[Tuple[str, str], ...]:
+    raw = os.getenv(name)
+    if not raw:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{name} must be a JSON object: {error}")
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    return tuple((str(key), str(value)) for key, value in parsed.items())
 
 
 @dataclass(frozen=True)
@@ -88,6 +154,16 @@ class Config:
     embedding_timeout: float = 5.0
     async_extraction: bool = False
     trace_enabled: bool = True
+    trace_sample_rate: float = 1.0
+    trace_attribute_allowlist: Tuple[str, ...] = ()
+    trace_tenant_attribute_allowlists: Tuple[
+        Tuple[str, Tuple[str, ...]], ...
+    ] = ()
+    trace_redact_patterns: Tuple[str, ...] = ()
+    otlp_endpoint: Optional[str] = None
+    otlp_service_name: str = "lares"
+    otlp_timeout: float = 5.0
+    otlp_headers: Tuple[Tuple[str, str], ...] = ()
     history_max_chars: int = 2400
     maintenance_interval: float = 6 * 3600
     consolidation_min_age_days: float = 14.0
@@ -168,6 +244,20 @@ class Config:
             ),
             async_extraction=_env_bool("LARES_ASYNC_EXTRACTION", False),
             trace_enabled=_env_bool("LARES_TRACE_ENABLED", True),
+            trace_sample_rate=min(
+                1.0, max(0.0, _env_float("LARES_TRACE_SAMPLE_RATE", 1.0))
+            ),
+            trace_attribute_allowlist=_env_list("LARES_TRACE_ATTRIBUTE_ALLOWLIST"),
+            trace_tenant_attribute_allowlists=tuple(
+                sorted(
+                    _env_json_object("LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST").items()
+                )
+            ),
+            trace_redact_patterns=_env_json_list("LARES_TRACE_REDACT_PATTERNS"),
+            otlp_endpoint=os.getenv("LARES_OTLP_ENDPOINT") or None,
+            otlp_service_name=os.getenv("LARES_OTLP_SERVICE_NAME", "lares"),
+            otlp_timeout=max(0.1, _env_float("LARES_OTLP_TIMEOUT", 5.0)),
+            otlp_headers=_env_headers("LARES_OTLP_HEADERS"),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),
             maintenance_interval=_env_float("LARES_MAINTENANCE_INTERVAL", 6 * 3600),
             consolidation_min_age_days=_env_float(

@@ -14,6 +14,7 @@ from lares.tracing import (
     REQUIRED_CHAT_SPANS,
     TraceCollector,
     clean_attributes,
+    configure_redaction,
     format_traceparent,
     looks_complete,
     new_span_id,
@@ -441,6 +442,25 @@ class TraceAuditTests(unittest.TestCase):
         self.assertEqual(audit["orphaned_extraction"], ["conv:2", "conv:3"])
         self.assertEqual(audit["retention_lag"], 3)
 
+    def test_proactive_rows_are_counted_separately(self):
+        self.repo.save_turn_trace(
+            {
+                "turn_id": "proactive:1",
+                "tenant_id": "default",
+                "conversation_id": None,
+                "turn": 0,
+                "trace_id": TRACE,
+                "spans": [{"name": "proactive.decide", "span_id": "c" * 16}],
+                "status": "ok",
+                "created_at": 10.0,
+                "updated_at": 10.0,
+            }
+        )
+        audit = build_trace_audit(self.repo, now=20.0)
+        self.assertEqual(audit["proactive"], 1)
+        self.assertEqual(audit["coverage"], 1.0)
+        self.assertEqual(audit["orphaned_extraction"], [])
+
     def test_collector_status_and_slow_spans_are_visible(self):
         collector = TraceCollector(
             self.repo,
@@ -453,6 +473,149 @@ class TraceAuditTests(unittest.TestCase):
         collector.finish(status="error")
         row = self.repo.get_turn_trace("conv:1")
         self.assertEqual(row["status"], "error")
+
+
+class TraceExportTests(unittest.TestCase):
+    class Recorder:
+        def __init__(self):
+            self.records = []
+
+        def submit(self, record):
+            self.records.append(json.loads(json.dumps(record)))
+            return True
+
+    def setUp(self):
+        self.repo = InMemoryRepository()
+        self.addCleanup(self.repo.close)
+        self.addCleanup(configure_redaction)
+
+    def _collector(self, exporter, *, turn_id="conv:1", **kwargs):
+        return TraceCollector(
+            self.repo,
+            turn_id=turn_id,
+            trace_id=TRACE,
+            clock=lambda: 1.0,
+            exporter=exporter,
+            **kwargs,
+        )
+
+    def test_sampled_turn_is_exported_and_persisted(self):
+        recorder = self.Recorder()
+        collector = self._collector(recorder, sampled=True)
+        with collector.span("model.call"):
+            pass
+        collector.finish()
+        self.assertEqual(len(recorder.records), 1)
+        self.assertIsNotNone(self.repo.get_turn_trace("conv:1"))
+
+    def test_unsampled_healthy_turn_is_not_exported(self):
+        recorder = self.Recorder()
+        collector = self._collector(recorder, sampled=False)
+        with collector.span("model.call"):
+            pass
+        collector.finish()
+        self.assertEqual(recorder.records, [])
+        self.assertIsNotNone(self.repo.get_turn_trace("conv:1"))
+
+    def test_unsampled_error_and_slow_turns_are_exported(self):
+        recorder = self.Recorder()
+        error = self._collector(recorder, sampled=False, turn_id="conv:1")
+        error.finish(status="error")
+        slow = TraceCollector(
+            self.repo,
+            turn_id="conv:2",
+            trace_id=TRACE,
+            clock=lambda: 1.0,
+            exporter=recorder,
+            sampled=False,
+        )
+        slow._spans.append(
+            {
+                "name": "model.call",
+                "span_id": "a" * 16,
+                "parent_span_id": None,
+                "trace_id": TRACE,
+                "started_at": 1.0,
+                "ended_at": 2.0,
+                "duration_ms": 1000.0,
+                "status": "slow",
+                "attributes": {},
+            }
+        )
+        slow.finish()
+        self.assertEqual([record["turn_id"] for record in recorder.records],
+                         ["conv:1", "conv:2"])
+
+    def test_export_only_collector_does_not_write_a_row(self):
+        recorder = self.Recorder()
+        collector = TraceCollector(
+            None,
+            turn_id="http:1",
+            trace_id=TRACE,
+            clock=lambda: 1.0,
+            exporter=recorder,
+            sampled=True,
+            persist=False,
+            root_name="http.request",
+        )
+        collector.set({"http.status_code": 200})
+        collector.finish()
+        self.assertEqual(len(recorder.records), 1)
+        self.assertIsNone(self.repo.get_turn_trace("http:1"))
+
+    def test_configured_pii_pattern_never_reaches_the_exporter(self):
+        configure_redaction([r"\bZYX-\d{4}\b"])
+        recorder = self.Recorder()
+        collector = self._collector(recorder, sampled=True)
+        with collector.span("memory.write", {"external": "id ZYX-1234"}):
+            pass
+        collector.finish()
+        rendered = json.dumps(recorder.records)
+        self.assertNotIn("ZYX-1234", rendered)
+        self.assertIn("[redacted]", rendered)
+
+    def test_nested_collector_uses_the_active_span_as_parent(self):
+        from lares.tracing import (
+            capture_trace,
+            current_collector,
+            start_turn_trace,
+        )
+
+        outer = TraceCollector(
+            None,
+            turn_id="http:1",
+            trace_id=TRACE,
+            clock=lambda: 1.0,
+            persist=False,
+            root_name="http.request",
+        )
+        with capture_trace(outer):
+            inner = start_turn_trace(
+                self.repo,
+                conversation_id="conv",
+                turn=1,
+                tenant_id="default",
+                clock=lambda: 1.0,
+            )
+            self.assertEqual(inner.parent_span_id, outer.current_span_id())
+            self.assertIs(current_collector(), outer)
+        inner.finish()
+        outer.finish()
+
+    def test_start_turn_trace_honours_the_sample_rate(self):
+        from lares.tracing import start_turn_trace
+
+        collector = start_turn_trace(
+            self.repo,
+            conversation_id="conv",
+            turn=1,
+            tenant_id="default",
+            sample_rate=0.0,
+            clock=lambda: 1.0,
+        )
+        self.assertFalse(collector.sampled)
+        collector.finish()
+        self.assertIsNotNone(self.repo.get_turn_trace("conv:1"))
 
 
 if __name__ == "__main__":

@@ -451,6 +451,10 @@ python3 -m lares serve --port 8787
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
 | `LARES_ASYNC_EXTRACTION` | `false` | 抽取走后台 worker |
+| `LARES_TRACE_ENABLED` | `true` | 写入有界的本地轮次溯源链路 |
+| `LARES_OTLP_ENDPOINT` | 未设置 | 将链路镜像到 OTLP/HTTP collector |
+| `LARES_TRACE_SAMPLE_RATE` | `1.0` | 导出采样率；错误与慢 span 始终导出 |
+| `LARES_TRACE_REDACT_PATTERNS` | 未设置 | span 属性的额外 PII 正则 |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | 对话历史预算 |
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | 周期维护间隔（秒） |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | 合并前最短 relic 年龄 |

@@ -1,8 +1,10 @@
+import json
 import os
 import unittest
 from unittest.mock import patch
 
 from lares.config import Config
+from lares.tracing import clean_attributes, configure_redaction, redact_text
 
 
 class ConfigTests(unittest.TestCase):
@@ -130,6 +132,100 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(
             os.environ,
             {"LARES_BUDGET_MODE": "reject", "LARES_BUDGET_PERIOD": "week"},
+            clear=False,
+        ):
+            with self.assertRaises(ValueError):
+                Config.from_env()
+
+
+    def test_tracing_and_otlp_config(self):
+        env = {
+            "LARES_TRACE_SAMPLE_RATE": "2.5",
+            "LARES_TRACE_ATTRIBUTE_ALLOWLIST": "tenant_id,model",
+            "LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST": '{"acme": ["tenant_id", "cost_micros"]}',
+            "LARES_TRACE_REDACT_PATTERNS": json.dumps([r"\bZYX-\d{4}\b"]),
+            "LARES_OTLP_ENDPOINT": "http://collector:4318",
+            "LARES_OTLP_SERVICE_NAME": "lares-api",
+            "LARES_OTLP_TIMEOUT": "2.5",
+            "LARES_OTLP_HEADERS": '{"Authorization": "Bearer token"}',
+        }
+        with patch.dict(os.environ, env, clear=False):
+            config = Config.from_env()
+        self.assertEqual(config.trace_sample_rate, 1.0)
+        self.assertEqual(config.trace_attribute_allowlist, ("tenant_id", "model"))
+        self.assertEqual(
+            dict(config.trace_tenant_attribute_allowlists)["acme"],
+            ("tenant_id", "cost_micros"),
+        )
+        self.assertEqual(
+            config.trace_redact_patterns, (r"\bZYX-\d{4}\b",)
+        )
+        self.assertEqual(config.otlp_endpoint, "http://collector:4318")
+        self.assertEqual(config.otlp_service_name, "lares-api")
+        self.assertEqual(config.otlp_timeout, 2.5)
+        self.assertEqual(
+            dict(config.otlp_headers)["Authorization"], "Bearer token"
+        )
+
+    def test_redact_patterns_keep_brace_quantifiers_intact(self):
+        pattern = r"\b\d{2,3}\b"
+        with patch.dict(
+            os.environ,
+            {"LARES_TRACE_REDACT_PATTERNS": json.dumps([pattern])},
+            clear=False,
+        ):
+            config = Config.from_env()
+        self.assertEqual(config.trace_redact_patterns, (pattern,))
+
+    def test_json_redact_pattern_with_quantifier_redacts_end_to_end(self):
+        pattern = r"\b\d{2,3}\b"
+        with patch.dict(
+            os.environ,
+            {"LARES_TRACE_REDACT_PATTERNS": json.dumps([pattern])},
+            clear=False,
+        ):
+            config = Config.from_env()
+        self.addCleanup(configure_redaction)
+        configure_redaction(config.trace_redact_patterns)
+        self.assertEqual(redact_text("postal 123 end"), "postal [redacted] end")
+        self.assertEqual(redact_text("year 2024 stays"), "year 2024 stays")
+
+    def test_comma_separated_redact_patterns_fail_fast(self):
+        with patch.dict(
+            os.environ,
+            {"LARES_TRACE_REDACT_PATTERNS": r"token=[a-z]{2,4}"},
+            clear=False,
+        ):
+            with self.assertRaises(ValueError):
+                Config.from_env()
+
+    def test_configured_pattern_redacts_identifier_attributes_end_to_end(self):
+        pattern = r"tenant=[a-z]+"
+        with patch.dict(
+            os.environ,
+            {"LARES_TRACE_REDACT_PATTERNS": json.dumps([pattern])},
+            clear=False,
+        ):
+            config = Config.from_env()
+        self.addCleanup(configure_redaction)
+        configure_redaction(config.trace_redact_patterns)
+        cleaned = clean_attributes(
+            {
+                "tenant_id": "tenant=acme",
+                "conversation_id": "conv_423730561100",
+                "note": "tenant=acme called 13800138000",
+            }
+        )
+        self.assertEqual(cleaned["tenant_id"], "[redacted]")
+        # The phone-rule exemption for identifier keys still holds: an opaque
+        # digit-heavy handle is not a phone number.
+        self.assertEqual(cleaned["conversation_id"], "conv_423730561100")
+        self.assertEqual(cleaned["note"], "[redacted] called [number]")
+
+    def test_bad_trace_allowlist_json_fails_fast(self):
+        with patch.dict(
+            os.environ,
+            {"LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST": "not-json"},
             clear=False,
         ):
             with self.assertRaises(ValueError):

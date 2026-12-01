@@ -674,5 +674,215 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
 
 
+class TraceParentServerTests(unittest.TestCase):
+    """HTTP server spans and OTLP export at the edge."""
+
+    class Recorder:
+        def __init__(self):
+            self.records = []
+            self.lock = threading.Lock()
+
+        def submit(self, record):
+            with self.lock:
+                self.records.append(record)
+            return True
+
+        def close(self, timeout=1.0):
+            return True
+
+    def setUp(self):
+        self.recorder = self.Recorder()
+        self.server = LaresServer(
+            App(trace_exporter=self.recorder, trace_sample_rate=1.0), port=0
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request_full(self, method, path, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(method, path, headers=dict(headers or {}))
+        response = connection.getresponse()
+        raw = response.read()
+        result = (response.status, dict(response.getheaders()), raw)
+        connection.close()
+        return result
+
+    def _wait_for_records(self, predicate, timeout=5.0):
+        """Return the exported records once ``predicate`` holds.
+
+        The handler submits its ``http.request`` span from the ``finally``
+        block that runs *after* the response body has been written, so a client
+        that has read the response can reach an assertion before the span
+        reaches the exporter. Waiting for the expected records keeps the
+        assertion about content, not about scheduling: the span is either
+        exported (and then it must match) or it is genuinely missing and the
+        wait times out into the same failure.
+        """
+
+        deadline = time.monotonic() + timeout
+        while True:
+            with self.recorder.lock:
+                records = list(self.recorder.records)
+            if predicate(records) or time.monotonic() >= deadline:
+                return records
+            time.sleep(0.01)
+
+    def test_http_request_span_is_exported_and_continues_the_trace(self):
+        status, headers, _ = self._request_full("GET", "/health")
+        self.assertEqual(status, 200)
+        trace_id = headers["Traceparent"].split("-")[1]
+        exported = self._wait_for_records(
+            lambda records: any(
+                span.get("name") == "http.request"
+                for record in records
+                for span in record.get("spans") or []
+            )
+        )
+        records = [
+            record
+            for record in exported
+            if any(
+                span.get("name") == "http.request"
+                for span in record.get("spans") or []
+            )
+        ]
+        self.assertEqual(len(records), 1)
+        span = records[0]["spans"][-1]
+        self.assertEqual(span["trace_id"], trace_id)
+        self.assertEqual(span["attributes"]["http.status_code"], 200)
+        self.assertEqual(span["attributes"]["http.path"], "/health")
+
+    def test_chat_turn_is_parented_to_the_server_span(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(
+            "POST",
+            "/v1/characters",
+            body=json.dumps({"name": "Aurelia", "system_prompt": "You are Aurelia."}),
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        character = json.loads(response.read().decode("utf-8"))
+        connection.close()
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(
+            "POST",
+            "/v1/conversations",
+            body=json.dumps({"character_id": character["id"]}),
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        conversation = json.loads(response.read().decode("utf-8"))
+        connection.close()
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            body=json.dumps({"text": "I prefer tea."}),
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+
+        exported = self._wait_for_records(
+            lambda records: (
+                len(
+                    [
+                        span
+                        for record in records
+                        for span in record.get("spans") or []
+                        if span.get("name") == "http.request"
+                    ]
+                )
+                >= 3
+                and any(
+                    span.get("name") == "chat.turn"
+                    for record in records
+                    for span in record.get("spans") or []
+                )
+            )
+        )
+        http_spans = [
+            span
+            for record in exported
+            for span in record.get("spans") or []
+            if span.get("name") == "http.request"
+        ]
+        chat_spans = [
+            span
+            for record in exported
+            for span in record.get("spans") or []
+            if span.get("name") == "chat.turn"
+        ]
+        self.assertEqual(len(http_spans), 3)
+        self.assertEqual(len(chat_spans), 1)
+        server_span_ids = {span["span_id"] for span in http_spans}
+        self.assertIn(chat_spans[0]["parent_span_id"], server_span_ids)
+
+    def test_disabled_tracing_exports_nothing_for_http_requests(self):
+        disabled = LaresServer(
+            App(trace_exporter=self.recorder, trace_enabled=False), port=0
+        )
+        thread = threading.Thread(
+            target=disabled.serve_forever, daemon=True
+        )
+        thread.start()
+        try:
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", disabled.server_address[1], timeout=5
+            )
+            connection.request(
+                "GET",
+                "/health",
+                headers={
+                    "Traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-"
+                    "00f067aa0ba902b7-01"
+                },
+            )
+            response = connection.getresponse()
+            headers = dict(response.getheaders())
+            body = response.read()
+            connection.close()
+        finally:
+            disabled.shutdown()
+            disabled.server_close()
+            thread.join(timeout=2)
+
+        self.assertEqual(response.status, 200)
+        self.assertIn(b"ok", body)
+        self.assertEqual(self.recorder.records, [])
+        self.assertNotIn("Traceparent", headers)
+
+    def test_zero_sample_rate_returns_unsampled_but_still_serves(self):
+        self.server.app.trace_sample_rate = 0.0
+        status, headers, _ = self._request_full("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Traceparent"].endswith("-00"))
+        self.assertEqual(self.recorder.records, [])
+
+    def test_inbound_sampled_flag_is_continued(self):
+        self.server.app.trace_sample_rate = 0.0
+        trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+        span_id = "00f067aa0ba902b7"
+        status, headers, _ = self._request_full(
+            "GET",
+            "/health",
+            headers={"Traceparent": f"00-{trace_id}-{span_id}-01"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Traceparent"].startswith(f"00-{trace_id}-"))
+        self.assertTrue(headers["Traceparent"].endswith("-01"))
+        exported = self._wait_for_records(lambda records: len(records) >= 1)
+        self.assertEqual(len(exported), 1)
+        span = exported[0]["spans"][-1]
+        self.assertEqual(span["parent_span_id"], span_id)
+
+
 if __name__ == "__main__":
     unittest.main()

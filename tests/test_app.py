@@ -115,6 +115,15 @@ class AppTests(unittest.TestCase):
         self.assertEqual(result["selected"][0]["kind"], "memory_callback")
         self.assertTrue(result["utilities"])
 
+        traces = self.app.repo.list_turn_traces()
+        self.assertEqual(len(traces), 1)
+        names = [span["name"] for span in traces[0]["spans"]]
+        self.assertIn("proactive.decide", names)
+        root = traces[0]["spans"][-1]
+        self.assertEqual(root["name"], "proactive.decide")
+        self.assertEqual(root["attributes"]["candidates"], 2)
+        self.assertEqual(root["attributes"]["selected"], ["memory_callback"])
+
     def test_auth_is_optional_but_enforced_when_set(self):
         app = App(token="secret")
         status, _ = app.dispatch("GET", "/v1/characters")

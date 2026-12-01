@@ -23,6 +23,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+from .otlp import should_export, should_sample
+
 TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SPAN_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 TRACEPARENT_RE = re.compile(
@@ -45,6 +47,28 @@ _API_KEY_RE = re.compile(
 )
 _AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d[\d ()-]{8,}\d)(?!\d)")
+_EXTRA_REDACTIONS: Tuple["re.Pattern[str]", ...] = ()
+
+
+def configure_redaction(patterns: Sequence[str] = ()) -> None:
+    """Install tenant/operator-supplied PII patterns.
+
+    Patterns are validated at startup so a bad expression cannot turn every
+    span write into a runtime failure.
+    """
+
+    global _EXTRA_REDACTIONS
+    compiled = []
+    for pattern in patterns:
+        text = str(pattern).strip()
+        if not text:
+            continue
+        try:
+            compiled.append(re.compile(text, re.IGNORECASE))
+        except re.error as error:
+            raise ValueError(f"invalid trace redaction pattern {text!r}: {error}")
+    _EXTRA_REDACTIONS = tuple(compiled)
+
 
 # Names that must be present for a chat turn's provenance to be "complete".
 REQUIRED_CHAT_SPANS = (
@@ -163,6 +187,8 @@ def redact_text(value: str) -> str:
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
     text = _EMAIL_RE.sub("[email]", text)
     text = _PHONE_RE.sub("[number]", text)
+    for pattern in _EXTRA_REDACTIONS:
+        text = pattern.sub("[redacted]", text)
     return text
 
 
@@ -184,10 +210,10 @@ def is_identifier_key(key: str) -> bool:
 def redact_identifier(value: str) -> str:
     """Redact an identifier without the phone rule (#246, CI red on tracing).
 
-    Secrets and e-mails are still masked; the one rule skipped is the digit-run
-    phone matcher, because an identifier like ``conv_423730561100`` is exactly a
-    run of digits that means nothing to the redactor and everything to the
-    caller.
+    Secrets, e-mails, and operator/tenant patterns are still applied; the one
+    rule skipped is the digit-run phone matcher, because an identifier like
+    ``conv_423730561100`` is exactly a run of digits that means nothing to the
+    redactor and everything to the caller.
     """
 
     text = str(value)
@@ -195,6 +221,12 @@ def redact_identifier(value: str) -> str:
     text = _API_KEY_RE.sub("[redacted-key]", text)
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
     text = _EMAIL_RE.sub("[email]", text)
+    # Operator/tenant patterns apply to identifiers too: an id can carry a
+    # national id or card fragment, and skipping the configured rules here
+    # silently exported it. The one rule still skipped is the phone matcher,
+    # because a digit-heavy opaque handle is not a phone number.
+    for pattern in _EXTRA_REDACTIONS:
+        text = pattern.sub("[redacted]", text)
     return text
 
 
@@ -297,6 +329,9 @@ class TraceCollector:
         clock: Optional[Any] = None,
         root_name: str = "chat.turn",
         preview_chars: int = PROMPT_PREVIEW_CHARS,
+        exporter: Optional[Any] = None,
+        sampled: bool = True,
+        persist: bool = True,
     ) -> None:
         self.repository = repository
         self.turn_id = str(turn_id)
@@ -308,6 +343,9 @@ class TraceCollector:
         self.parent_span_id = parent_span_id
         self.metrics = metrics
         self.enabled = bool(enabled)
+        self.exporter = exporter
+        self.sampled = bool(sampled)
+        self.persist = bool(persist)
         self._clock = clock or time.time
         self.preview_chars = max(0, int(preview_chars))
         self.prompt_hash: Optional[str] = None
@@ -349,6 +387,13 @@ class TraceCollector:
             root["attributes"] = dict(
                 list(root["attributes"].items())[:MAX_ATTRIBUTES]
             )
+
+    def current_span_id(self) -> Optional[str]:
+        """The active span id, used to parent a nested collector."""
+
+        if self._stack:
+            return str(self._stack[-1]["span_id"])
+        return self.parent_span_id
 
     @contextlib.contextmanager
     def span(
@@ -406,7 +451,12 @@ class TraceCollector:
             candidates = [
                 index
                 for index, span in enumerate(self._spans)
-                if span["name"] not in ("chat.turn", "extract.run")
+                if span["name"] not in (
+                    "chat.turn",
+                    "extract.run",
+                    "proactive.decide",
+                    "http.request",
+                )
                 and span["status"] == "ok"
                 and span["duration_ms"] < SLOW_SPAN_MS
             ]
@@ -421,7 +471,13 @@ class TraceCollector:
             candidates = [
                 (len(span.get("attributes") or {}), index)
                 for index, span in enumerate(self._spans)
-                if span["name"] not in ("chat.turn", "extract.run")
+                if span["name"]
+                not in (
+                    "chat.turn",
+                    "extract.run",
+                    "proactive.decide",
+                    "http.request",
+                )
             ]
             if not candidates:
                 break
@@ -459,16 +515,29 @@ class TraceCollector:
             "updated_at": float(self._clock()),
         }
         try:
-            merge = getattr(self.repository, "merge_turn_trace", None)
-            if merge is not None:
-                return merge(record)
-            existing = self.repository.get_turn_trace(self.turn_id)
-            if existing is not None:
-                record = merge_trace_records(existing, record)
-            return self.repository.save_turn_trace(record)
+            result: Optional[Dict[str, Any]] = None
+            if self.persist:
+                merge = getattr(self.repository, "merge_turn_trace", None)
+                if merge is not None:
+                    result = merge(record)
+                else:
+                    existing = self.repository.get_turn_trace(self.turn_id)
+                    if existing is not None:
+                        record = merge_trace_records(existing, record)
+                    result = self.repository.save_turn_trace(record)
+            else:
+                result = record
         except Exception:  # tracing never breaks the turn it observes
             self._drop("write_failed")
-            return None
+            result = record if not self.persist else None
+        if self.exporter is not None and should_export(
+            record, sampled=self.sampled
+        ):
+            try:
+                self.exporter.submit(record)
+            except Exception:
+                self._drop("export_failed")
+        return result
 
     @staticmethod
     def _merge(
@@ -499,13 +568,30 @@ def start_turn_trace(
     clock: Optional[Any] = None,
     trace_id: Optional[str] = None,
     root_name: str = "chat.turn",
+    exporter: Optional[Any] = None,
+    sampled: Optional[bool] = None,
+    sample_rate: float = 1.0,
+    persist: bool = True,
+    parent_span_id: Optional[str] = None,
 ) -> TraceCollector:
     parent = current_trace()
+    active = current_collector()
+    resolved_sampled = sampled
+    if resolved_sampled is None:
+        resolved_sampled = (
+            parent.sampled if parent is not None else should_sample(sample_rate)
+        )
     resolved_trace = (
         trace_id
         or (parent.trace_id if parent is not None else None)
         or new_trace_id()
     )
+    if active is not None:
+        resolved_parent = active.current_span_id()
+    else:
+        resolved_parent = parent.span_id if parent is not None else None
+    if parent_span_id is not None:
+        resolved_parent = parent_span_id
     return TraceCollector(
         repository,
         turn_id=turn_key(conversation_id, turn),
@@ -514,11 +600,14 @@ def start_turn_trace(
         user_id=user_id,
         conversation_id=conversation_id,
         turn=turn,
-        parent_span_id=parent.span_id if parent is not None else None,
+        parent_span_id=resolved_parent,
         metrics=metrics,
         enabled=enabled,
         clock=clock,
         root_name=root_name,
+        exporter=exporter,
+        sampled=bool(resolved_sampled),
+        persist=persist,
     )
 
 

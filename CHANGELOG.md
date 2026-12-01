@@ -106,7 +106,23 @@ record.
   orphans, and retention lag. Tracing is always on for the local store unless
   `LARES_TRACE_ENABLED=0`; span and byte caps, default PII redaction, DSAR
   erase/export, and the shared repository contract cover InMemory, SQLite, and
-  Postgres. OTLP export and sampling are the next P03 slice.
+  Postgres. OTLP export and sampling are covered by the slice below.
+- **OTLP export and sampling (P03 slice 2, #5)**: `LARES_OTLP_ENDPOINT`
+  enables a standard-library OTLP/HTTP JSON exporter; base or `/v1/traces`
+  URLs are accepted. Export runs on a bounded background queue with retries for
+  transient failures/`429`/`5xx`, no retry for permanent `4xx`, and
+  `lares_trace_export_failures_total` for terminal failures. The local trace
+  never depends on the collector. `LARES_TRACE_SAMPLE_RATE` head-samples
+  export and the outgoing `Traceparent` flag, but errors and slow spans are
+  always exported. The server records `http.request` (child of the inbound
+  context, parent of `chat.turn`), and proactive decisions write
+  `proactive.decide`. Exported attributes are filtered by a global allowlist
+  plus per-tenant JSON overrides; `LARES_TRACE_REDACT_PATTERNS` is a JSON array
+  of deployment PII regexes (so a `{m,n}` quantifier survives parsing), and a
+  redaction test proves configured patterns never reach an exported span.
+  `LARES_TRACE_ENABLED=0` also stops `http.request` collection and the response
+  `Traceparent`, not only chat turns. Durable extraction jobs carry `traceparent` so a worker joins
+  the originating trace without a live context.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must

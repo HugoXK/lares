@@ -54,6 +54,7 @@ def build_trace_audit(
     errors = 0
     complete = 0
     bypassed = 0
+    proactive = 0
     expired = 0
 
     for row in rows:
@@ -63,6 +64,8 @@ def build_trace_audit(
             errors += 1
         if _engine(spans) == "safety":
             bypassed += 1
+        elif "proactive.decide" in names and "chat.turn" not in names:
+            proactive += 1
         elif "chat.turn" not in names:
             orphaned.append(str(row.get("turn_id")))
         else:
@@ -77,12 +80,13 @@ def build_trace_audit(
             expired += 1
 
     total = len(rows)
-    measured = max(0, total - bypassed)
+    measured = max(0, total - bypassed - proactive)
     return {
         "turns": total,
         "complete": complete,
         "coverage": round(complete / measured, 4) if measured else 1.0,
         "safety_bypass": bypassed,
+        "proactive": proactive,
         "errors": errors,
         "missing_spans": missing_counts,
         "orphaned_extraction": sorted(orphaned),
@@ -102,6 +106,7 @@ def render_trace_audit(
         f"complete    {audit.get('complete', 0)} "
         f"({float(audit.get('coverage') or 0) * 100:.1f}%)",
         f"bypass      {audit.get('safety_bypass', 0)} safety turn(s)",
+        f"proactive   {audit.get('proactive', 0)} decision(s)",
         f"errors      {audit.get('errors', 0)}",
         f"retention   {audit.get('retention_lag', 0)} row(s) older than "
         f"{audit.get('retention_days')} days",

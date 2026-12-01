@@ -12,8 +12,11 @@ from .budget import BudgetGuard
 from .config import Config
 from .embeddings import build_provider
 from .llm import build_gateway
+from .observability import Metrics
+from .otlp import OtlpExporter
 from .repository import Repository, SqliteRepository
 from .service import App
+from .tracing import configure_redaction
 from .usage import PriceBook, UsageRecorder
 
 
@@ -49,7 +52,21 @@ def build_repository(config: Optional[Config] = None) -> Repository:
 
 def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -> App:
     config = config or Config.from_env()
+    configure_redaction(config.trace_redact_patterns)
     repository = build_repository(config)
+    metrics = Metrics()
+    exporter = None
+    if config.otlp_endpoint:
+        exporter = OtlpExporter(
+            config.otlp_endpoint,
+            service_name=config.otlp_service_name,
+            timeout=config.otlp_timeout,
+            headers=dict(config.otlp_headers),
+            attribute_allowlist=config.trace_attribute_allowlist
+            or (),
+            tenant_allowlists=dict(config.trace_tenant_attribute_allowlists),
+            metrics=metrics,
+        )
     # Load the effective-dated book once at startup. Future-dated cards
     # activate by billing instant without a deploy; editing a card that is
     # already in force takes effect on the next process start.
@@ -82,6 +99,9 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         budget=budget if budget.enabled else None,
         async_extraction=config.async_extraction,
         trace_enabled=config.trace_enabled,
+        trace_sample_rate=config.trace_sample_rate,
+        trace_exporter=exporter,
+        metrics=metrics,
         history_max_chars=config.history_max_chars,
         consolidation_min_age_days=config.consolidation_min_age_days,
         retention_days=config.retention_days,
