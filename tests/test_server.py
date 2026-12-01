@@ -120,6 +120,65 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("lares_requests_total", body)
 
+    def test_traceparent_is_generated_when_absent(self):
+        status, _, headers = self._request_full("GET", "/health")
+        self.assertEqual(status, 200)
+        traceparent = headers.get("Traceparent")
+        self.assertRegex(
+            traceparent,
+            r"^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$",
+        )
+
+    def test_inbound_traceparent_is_continued(self):
+        trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+        span_id = "00f067aa0ba902b7"
+        status, _, headers = self._request_full(
+            "GET",
+            "/health",
+            headers={"Traceparent": f"00-{trace_id}-{span_id}-01"},
+        )
+        self.assertEqual(status, 200)
+        returned = headers.get("Traceparent")
+        self.assertTrue(returned.startswith(f"00-{trace_id}-"))
+        self.assertTrue(returned.endswith("-01"))
+        self.assertNotEqual(returned.split("-")[2], span_id)
+
+    def test_invalid_traceparent_is_replaced_not_propagated(self):
+        status, _, headers = self._request_full(
+            "GET", "/health", headers={"Traceparent": "not-a-trace"}
+        )
+        self.assertEqual(status, 200)
+        trace_id = headers.get("Traceparent").split("-")[1]
+        self.assertRegex(trace_id, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(trace_id, "not-a-trace")
+
+    def test_turn_trace_endpoint_reads_the_local_store(self):
+        trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+        status, conversation = self._request(
+            "POST", "/v1/conversations", {"character_id": self.character["id"]}
+        )
+        self.assertEqual(status, 201)
+        status, _, _ = self._request_full(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "I prefer tea."},
+            {"Traceparent": f"00-{trace_id}-00f067aa0ba902b7-01"},
+        )
+        self.assertEqual(status, 200)
+
+        status, trace, _ = self._request_full(
+            "GET", f"/v1/turns/{conversation['id']}:1/trace"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(trace["trace_id"], trace_id)
+        self.assertEqual(trace["turn_id"], f"{conversation['id']}:1")
+        self.assertIn("chat.turn", [span["name"] for span in trace["spans"]])
+
+        status, _, _ = self._request_full(
+            "GET", f"/v1/turns/{conversation['id']}:99/trace"
+        )
+        self.assertEqual(status, 404)
+
     def test_request_id_header(self):
         status, _, headers = self._request_full("GET", "/health")
         self.assertEqual(status, 200)

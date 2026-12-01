@@ -450,6 +450,8 @@ Retries, a secondary provider, and embeddings are configured separately; see
 | `lares usage price list\|set` | inspect or publish effective-dated model price cards |
 | `lares usage export --customers ...` | write Stripe meter events or a finance CSV |
 | `lares audit usage` | per-tenant spend, unbilled attempts, and estimate exposure |
+| `lares trace show <conversation>:<turn>` | read one turn's redacted provenance trace |
+| `lares audit traces` | span coverage, missing spans, orphans, retention lag |
 
 `make help` lists every target. `make ci` runs lint, tests, CompanionBench, and
 the coverage gate.

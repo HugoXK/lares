@@ -12,6 +12,7 @@ latency never depends on them.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import queue
 import threading
@@ -19,7 +20,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, dsar
 from .auth import (
@@ -52,6 +53,9 @@ from .memory import (
     rollback,
     tombstone,
 )
+from .memory import (
+    score as memory_score,
+)
 from .observability import Metrics
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
@@ -62,6 +66,12 @@ from .proactive import utility as candidate_utility
 from .repository import InMemoryRepository, Repository
 from .runtime import LarState, interact
 from .safety import Policy, screen
+from .tracing import (
+    capture_trace,
+    current_collector,
+    current_trace_id,
+    start_turn_trace,
+)
 from .usage import usage_context
 from .validation import (
     MAX_DESCRIPTION,
@@ -142,6 +152,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "moderation", "report"),
     ("v1", "moderation", "block"),
     ("v1", "moderation", "logs"),
+    ("v1", "turns", "{turn_id}", "trace"),
     ("v1", "webhooks", "{provider}"),
 )
 
@@ -178,6 +189,8 @@ class ExtractionRecord:
     turn: int
     text: str
     source_id: str
+    trace_id: Optional[str] = None
+    tenant_id: Optional[str] = None
 
 
 @dataclass
@@ -210,6 +223,7 @@ class App:
         retention_days: float = 90.0,
         embedding_provider: Optional[EmbeddingProvider] = None,
         metrics: Optional[Metrics] = None,
+        trace_enabled: bool = True,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -228,6 +242,7 @@ class App:
             embedding_provider or build_provider()
         )
         self.metrics: Metrics = metrics or Metrics()
+        self.trace_enabled = bool(trace_enabled)
         self._embed_lock = threading.Lock()
         self._embed_failures = 0
         self._embed_open_until = 0.0
@@ -349,23 +364,55 @@ class App:
     ) -> List[Any]:
         """Retrieve with the hybrid keyword + vector score."""
 
-        pool = self.repo.list_memories(character_id, branch)
-        query_embedding = self._embed_query(text)
-        embeddings: Dict[str, List[float]] = {}
-        if query_embedding:
-            embeddings = self.repo.get_embeddings([memory.id for memory in pool])
-        used = retrieve(
-            pool,
-            text,
-            now,
-            k=k,
-            max_chars=max_chars,
-            branch=branch,
-            query_embedding=query_embedding,
-            embeddings=embeddings,
+        collector = current_collector()
+        span_context = (
+            collector.span("memory.retrieve", {"k": k, "max_chars": max_chars})
+            if collector is not None
+            else contextlib.nullcontext()
         )
-        for memory in used:
-            self.repo.save_memory(memory)
+        with span_context as span:
+            pool = self.repo.list_memories(character_id, branch)
+            query_embedding = self._embed_query(text)
+            embeddings: Dict[str, List[float]] = {}
+            if query_embedding:
+                embeddings = self.repo.get_embeddings(
+                    [memory.id for memory in pool]
+                )
+            used = retrieve(
+                pool,
+                text,
+                now,
+                k=k,
+                max_chars=max_chars,
+                branch=branch,
+                query_embedding=query_embedding,
+                embeddings=embeddings,
+            )
+            for memory in used:
+                self.repo.save_memory(memory)
+            if span is not None:
+                span["attributes"].update(
+                    {
+                        "candidate_count": len(pool),
+                        "selected_count": len(used),
+                        "selected_chars": sum(len(memory.text) for memory in used),
+                        "dense": bool(query_embedding),
+                        "relic_ids": [memory.id for memory in used],
+                        "scores": [
+                            round(
+                                memory_score(
+                                    memory,
+                                    text,
+                                    now,
+                                    query_embedding=query_embedding,
+                                    embeddings=embeddings,
+                                ),
+                                6,
+                            )
+                            for memory in used
+                        ],
+                    }
+                )
         return used
 
     def _screen_reply(self, reply: str) -> Tuple[str, Dict[str, Any]]:
@@ -390,6 +437,8 @@ class App:
             turn=turn,
             text=context["text"],
             source_id=context["user_message"]["id"],
+            trace_id=current_trace_id(),
+            tenant_id=current_tenant(),
         )
 
     def _plan_extraction(self, record: ExtractionRecord) -> WritePlan:
@@ -411,43 +460,92 @@ class App:
     def _apply_plan(
         self, plan: WritePlan, record: ExtractionRecord
     ) -> Dict[str, Any]:
-        for memory in plan.refreshed + plan.superseded + plan.writes:
-            self.repo.save_memory(memory)
-        self._embed_and_store(plan.writes)
+        collector = current_collector()
+        span_context = (
+            collector.span("memory.write", {"turn": record.turn})
+            if collector is not None
+            else contextlib.nullcontext()
+        )
+        with span_context as span:
+            for memory in plan.refreshed + plan.superseded + plan.writes:
+                self.repo.save_memory(memory)
+            self._embed_and_store(plan.writes)
 
-        if plan.writes:
-            self._append_event(
-                "memory.written",
-                {"ids": [memory.id for memory in plan.writes], "turn": record.turn},
-                session_id=record.conversation_id,
-            )
-        if plan.superseded:
-            self._append_event(
-                "memory.superseded",
-                {
-                    "ids": [memory.id for memory in plan.superseded],
-                    "reason": "contradiction",
-                },
-                session_id=record.conversation_id,
-            )
+            if plan.writes:
+                self._append_event(
+                    "memory.written",
+                    {
+                        "ids": [memory.id for memory in plan.writes],
+                        "turn": record.turn,
+                    },
+                    session_id=record.conversation_id,
+                )
+            if plan.superseded:
+                self._append_event(
+                    "memory.superseded",
+                    {
+                        "ids": [memory.id for memory in plan.superseded],
+                        "reason": "contradiction",
+                    },
+                    session_id=record.conversation_id,
+                )
 
-        summary = {
-            "written": len(plan.writes),
-            "skipped": len(plan.skipped),
-            "superseded": len(plan.superseded),
-        }
-        if plan.writes or plan.skipped or plan.superseded:
-            self._append_event(
-                "extraction.applied",
-                dict(summary, turn=record.turn),
-                session_id=record.conversation_id,
-            )
-        return summary
+            summary = {
+                "written": len(plan.writes),
+                "skipped": len(plan.skipped),
+                "superseded": len(plan.superseded),
+            }
+            if plan.writes or plan.skipped or plan.superseded:
+                self._append_event(
+                    "extraction.applied",
+                    dict(summary, turn=record.turn),
+                    session_id=record.conversation_id,
+                )
+            if span is not None:
+                span["attributes"].update(
+                    {
+                        "written": summary["written"],
+                        "skipped": summary["skipped"],
+                        "superseded": summary["superseded"],
+                        "relic_ids": [
+                            memory.id for memory in plan.writes
+                        ],
+                    }
+                )
+            return summary
 
     def _apply_extraction(self, record: ExtractionRecord) -> Dict[str, Any]:
-        """Run the agent-path write pipeline for one settled turn."""
+        """Run the agent-path write pipeline for one settled turn.
 
-        return self._apply_plan(self._plan_extraction(record), record)
+        A synchronous extraction is a child of the live ``chat.turn`` span. An
+        async one runs after the HTTP span ended, so it starts a linked
+        collector with the recorded trace id and merges its spans into the
+        turn's stored row.
+        """
+
+        collector = current_collector()
+        if collector is not None:
+            with collector.span("extract.run", {"turn": record.turn}):
+                return self._apply_plan(self._plan_extraction(record), record)
+        if not record.trace_id or not self.trace_enabled:
+            return self._apply_plan(self._plan_extraction(record), record)
+        linked = start_turn_trace(
+            self.repo,
+            conversation_id=record.conversation_id,
+            turn=record.turn,
+            tenant_id=record.tenant_id or current_tenant(),
+            user_id=record.user_id,
+            metrics=self.metrics,
+            enabled=self.trace_enabled,
+            clock=self.now,
+            trace_id=record.trace_id,
+            root_name="extract.run",
+        )
+        with capture_trace(linked):
+            try:
+                return self._apply_plan(self._plan_extraction(record), record)
+            finally:
+                self._finish_trace(linked)
 
     def _contradiction_extraction(
         self, context: Dict[str, Any], turn: int
@@ -476,6 +574,8 @@ class App:
             turn=int(payload.get("turn", 0)),
             text=str(payload.get("text") or ""),
             source_id=str(payload.get("source_id") or ""),
+            trace_id=str(payload.get("trace_id") or "") or None,
+            tenant_id=str(payload.get("tenant_id") or "") or None,
         )
         return self._apply_extraction(record)
 
@@ -614,6 +714,23 @@ class App:
 
     def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
         return self._conversation_summary(self._require_conversation(conversation_id))
+
+    def get_turn_trace(self, turn_id: str) -> Dict[str, Any]:
+        """Read one turn's local provenance, tenant-scoped.
+
+        ``turnId`` is the composite ``<conversation_id>:<turn>`` the service
+        has always used to identify a turn.
+        """
+
+        trace = self.repo.get_turn_trace(
+            unquote(str(turn_id)), tenant_id=current_tenant()
+        )
+        if trace is None:
+            raise ApiError(404, "not_found", "turn trace not found")
+        conversation_id = trace.get("conversation_id")
+        if conversation_id:
+            self._require_conversation(str(conversation_id))
+        return trace
 
     def _require_conversation(self, conversation_id: str) -> Dict[str, Any]:
         conversation = self.repo.get_conversation(
@@ -783,6 +900,72 @@ class App:
             "user_message": user_message,
         }
 
+    # --------------------------------------------------------------- provenance
+    def _start_trace(self, context: Dict[str, Any]) -> Any:
+        return start_turn_trace(
+            self.repo,
+            conversation_id=context["conversation"]["id"],
+            turn=context["turn"],
+            tenant_id=current_tenant(),
+            user_id=context.get("user_id"),
+            metrics=self.metrics,
+            enabled=self.trace_enabled,
+            clock=self.now,
+        )
+
+    def _finish_trace(self, trace: Any) -> None:
+        """Attach the ledger summary and persist the turn trace.
+
+        Tracing never breaks a turn: a collector failure is counted and the
+        request's result is returned unchanged.
+        """
+
+        if trace is None:
+            return
+        try:
+            rows = self.repo.list_usage_records(
+                conversation_id=trace.conversation_id,
+                since=max(0.0, float(trace.created_at) - 5.0),
+                limit=200,
+            )
+            rows = [
+                row for row in rows if str(row.get("turn_id")) == str(trace.turn)
+            ]
+            if rows:
+                currencies = sorted(
+                    {str(row.get("currency") or "usd") for row in rows}
+                )
+                trace.set(
+                    {
+                        "cost_micros": sum(
+                            int(row.get("cost_micros") or 0) for row in rows
+                        ),
+                        "currency": currencies[0] if len(currencies) == 1 else "mixed",
+                        "models": sorted(
+                            {str(row.get("model")) for row in rows}
+                        ),
+                        "price_versions": sorted(
+                            {str(row.get("price_version")) for row in rows}
+                        ),
+                        "attempts": len(rows),
+                        "estimated_records": sum(
+                            1 for row in rows if int(row.get("estimated") or 0)
+                        ),
+                        "prompt_tokens": sum(
+                            int(row.get("prompt_tokens") or 0) for row in rows
+                        ),
+                        "completion_tokens": sum(
+                            int(row.get("completion_tokens") or 0) for row in rows
+                        ),
+                    }
+                )
+        except Exception:  # provenance is an observer, never a chat dependency
+            self.metrics.inc(
+                "lares_trace_dropped_total", labels={"reason": "usage_summary"}
+            )
+        finally:
+            trace.finish()
+
     def _extract_and_write(
         self, context: Dict[str, Any], turn: int
     ) -> Dict[str, Any]:
@@ -878,6 +1061,35 @@ class App:
         now = self.now() if now is None else now
         context = self._chat_prelude(conversation_id, payload, now)
 
+        trace = self._start_trace(context)
+        result: Dict[str, Any] = {"engine": "error"}
+        with capture_trace(trace):
+            try:
+                if context["verdict"]["action"] == "support":
+                    with trace.span("safety.bypass", {"verdict": "support"}):
+                        result = self._post_message_body(context, now)
+                else:
+                    result = self._post_message_body(context, now)
+            except BaseException:
+                trace.status = "error"
+                raise
+            finally:
+                trace.set(
+                    {
+                        "tenant_id": current_tenant(),
+                        "character_id": context["character"]["id"],
+                        "conversation_id": context["conversation"]["id"],
+                        "turn": context["turn"],
+                        "engine": result.get("engine") or "error",
+                    }
+                )
+                self._finish_trace(trace)
+        return result
+
+    def _post_message_body(
+        self, context: Dict[str, Any], now: float
+    ) -> Dict[str, Any]:
+        conversation_id = context["conversation"]["id"]
         if context["verdict"]["action"] == "support":
             assistant = self._append_message(
                 conversation_id,
@@ -926,6 +1138,7 @@ class App:
             character_id=context["character"]["id"],
             conversation_id=conversation_id,
             turn_id=str(context["turn"]),
+            trace_id=current_trace_id(),
         ):
             reply = self.gateway.reply(
                 context["spec"],
@@ -1004,25 +1217,39 @@ class App:
 
         now = self.now() if now is None else now
         context = self._chat_prelude(conversation_id, payload, now)
+        trace = self._start_trace(context)
 
         if context["verdict"]["action"] == "support":
-            handle = StreamHandle(
-                meta={
+            trace.set(
+                {
+                    "tenant_id": current_tenant(),
+                    "character_id": context["character"]["id"],
+                    "conversation_id": conversation_id,
                     "turn": context["turn"],
                     "engine": "safety",
-                    "critic": None,
-                },
-                events=self._support_stream(context),
+                }
             )
+            with capture_trace(trace):
+                with trace.span("safety.bypass", {"verdict": "support"}):
+                    handle = StreamHandle(
+                        meta={
+                            "turn": context["turn"],
+                            "engine": "safety",
+                            "critic": None,
+                        },
+                        events=self._support_stream(context),
+                    )
+            trace.finish()
             return handle
 
-        extraction = self._contradiction_extraction(context, context["turn"])
-        used = self._retrieve_memories(
-            context["character"]["id"],
-            context["branch"],
-            context["text"],
-            now,
-        )
+        with capture_trace(trace):
+            extraction = self._contradiction_extraction(context, context["turn"])
+            used = self._retrieve_memories(
+                context["character"]["id"],
+                context["branch"],
+                context["text"],
+                now,
+            )
 
         streamer = getattr(self.gateway, "stream_reply", None)
         if streamer is None:
@@ -1033,6 +1260,15 @@ class App:
                     yield chunk + " "
 
         engine = self._engine_name()
+        trace.set(
+            {
+                "tenant_id": current_tenant(),
+                "character_id": context["character"]["id"],
+                "conversation_id": conversation_id,
+                "turn": context["turn"],
+                "engine": engine,
+            }
+        )
         meta = {
             "turn": context["turn"],
             "engine": engine,
@@ -1041,7 +1277,12 @@ class App:
         handle = StreamHandle(
             meta=meta,
             events=self._stream_events(
-                context, used, streamer, engine, extraction=extraction
+                context,
+                used,
+                streamer,
+                engine,
+                extraction=extraction,
+                trace=trace,
             ),
         )
         return handle
@@ -1095,6 +1336,32 @@ class App:
         engine: str,
         *,
         extraction: Optional[Dict[str, Any]] = None,
+        trace: Optional[Any] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        if trace is None:
+            yield from self._stream_events_inner(
+                context, used, streamer, engine, extraction=extraction
+            )
+            return
+        with capture_trace(trace):
+            try:
+                yield from self._stream_events_inner(
+                    context, used, streamer, engine, extraction=extraction
+                )
+            except BaseException:
+                trace.status = "error"
+                raise
+            finally:
+                self._finish_trace(trace)
+
+    def _stream_events_inner(
+        self,
+        context: Dict[str, Any],
+        used: List[Any],
+        streamer: Callable[..., Iterator[str]],
+        engine: str,
+        *,
+        extraction: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         parts: List[str] = []
         stream_error: Optional[LaresError] = None
@@ -1106,6 +1373,7 @@ class App:
             character_id=context["character"]["id"],
             conversation_id=context["conversation"]["id"],
             turn_id=str(context["turn"]),
+            trace_id=current_trace_id(),
         ):
             stream = None
             try:
@@ -1193,54 +1461,85 @@ class App:
 
         user_text = messages[user_index]["text"]
         history = self._history(conversation_id, before_index=user_index)
-        used = self._retrieve_memories(
-            character["id"],
-            conversation["branch_id"],
-            user_text,
-            self.now(),
-        )
-        with usage_context(
+        turn = int(messages[assistant_index].get("turn") or 0)
+        trace = start_turn_trace(
+            self.repo,
+            conversation_id=conversation_id,
+            turn=turn,
             tenant_id=current_tenant(),
             user_id=conversation["user_id"],
-            character_id=character["id"],
-            conversation_id=conversation_id,
-            turn_id=str(messages[assistant_index].get("turn") or ""),
-        ):
-            reply = self.gateway.reply(spec, used, user_text, history=history)
-        delivered, screen_verdict = self._screen_reply(reply)
-        critic = score_reply(spec, delivered)
-
-        messages[assistant_index]["text"] = delivered
-        messages[assistant_index]["engine"] = self._engine_name()
-        if screen_verdict["action"] != "allow":
-            messages[assistant_index]["meta"]["screened"] = True
-            messages[assistant_index]["meta"]["screen_action"] = screen_verdict.get(
-                "action"
-            )
-            self.repo.append_moderation(
-                {
-                    "content_type": "message",
-                    "content_id": messages[assistant_index]["id"],
-                    "action": "screened",
-                    "labels": list(screen_verdict.get("labels") or []),
-                    "reporter_id": conversation["user_id"],
-                    "reason": "output policy: "
-                    + str(screen_verdict.get("action")),
-                    "created_at": self.now(),
-                }
-            )
-        self.repo.replace_messages(conversation_id, messages)
-        self._append_event(
-            "message.regenerated",
-            {"turn": messages[assistant_index].get("turn")},
-            session_id=conversation_id,
+            metrics=self.metrics,
+            enabled=self.trace_enabled,
+            clock=self.now,
         )
+        trace.set(
+            {
+                "tenant_id": current_tenant(),
+                "character_id": character["id"],
+                "conversation_id": conversation_id,
+                "turn": turn,
+                "engine": self._engine_name(),
+                "regenerated": True,
+            }
+        )
+        with capture_trace(trace):
+            try:
+                used = self._retrieve_memories(
+                    character["id"],
+                    conversation["branch_id"],
+                    user_text,
+                    self.now(),
+                )
+                with usage_context(
+                    tenant_id=current_tenant(),
+                    user_id=conversation["user_id"],
+                    character_id=character["id"],
+                    conversation_id=conversation_id,
+                    turn_id=str(turn),
+                    trace_id=current_trace_id(),
+                ):
+                    reply = self.gateway.reply(
+                        spec, used, user_text, history=history
+                    )
+                delivered, screen_verdict = self._screen_reply(reply)
+                critic = score_reply(spec, delivered)
+
+                messages[assistant_index]["text"] = delivered
+                messages[assistant_index]["engine"] = self._engine_name()
+                if screen_verdict["action"] != "allow":
+                    messages[assistant_index]["meta"]["screened"] = True
+                    messages[assistant_index]["meta"]["screen_action"] = (
+                        screen_verdict.get("action")
+                    )
+                    self.repo.append_moderation(
+                        {
+                            "content_type": "message",
+                            "content_id": messages[assistant_index]["id"],
+                            "action": "screened",
+                            "labels": list(screen_verdict.get("labels") or []),
+                            "reporter_id": conversation["user_id"],
+                            "reason": "output policy: "
+                            + str(screen_verdict.get("action")),
+                            "created_at": self.now(),
+                        }
+                    )
+                self.repo.replace_messages(conversation_id, messages)
+                self._append_event(
+                    "message.regenerated",
+                    {"turn": turn},
+                    session_id=conversation_id,
+                )
+            except BaseException:
+                trace.status = "error"
+                raise
+            finally:
+                self._finish_trace(trace)
         return {
             "reply": delivered,
             "engine": self._engine_name(),
             "critic": critic,
             "memories_used": [memory.to_dict() for memory in used],
-            "turn": messages[assistant_index].get("turn"),
+            "turn": turn,
             "message_id": messages[assistant_index]["id"],
         }
 
@@ -1468,6 +1767,7 @@ class App:
             "outbox": False,
             "proactive": False,
             "usage": False,
+            "traces": False,
         }
 
         transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
@@ -1514,6 +1814,18 @@ class App:
         truncated["usage"] = len(usage_rows) >= cap
         usage = [row for row in usage_rows if row.get("user_id") == user_id]
 
+        # Traces are owned by the subject when they carry their user id or
+        # belong to one of their conversations; referential rows stay out.
+        conversation_ids = {row["id"] for row in conversations}
+        trace_rows = self.repo.list_turn_traces(limit=cap)
+        truncated["traces"] = len(trace_rows) >= cap
+        traces = [
+            row
+            for row in trace_rows
+            if row.get("user_id") == user_id
+            or row.get("conversation_id") in conversation_ids
+        ]
+
         return {
             "generated_at": now,
             "user_id": user_id,
@@ -1528,6 +1840,7 @@ class App:
             "subscriptions": subscriptions,
             "proactive": proactive,
             "usage": usage,
+            "traces": traces,
             "truncated": truncated,
             "exemptions": dsar.export_exemptions(),
         }
@@ -2072,6 +2385,14 @@ class App:
 
             if method == "GET" and parts == ["v1", "auth", "me"]:
                 return 200, dict(current_principal())
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "turns"]
+                and parts[3] == "trace"
+            ):
+                return 200, self.get_turn_trace(parts[2])
 
             if method == "GET" and parts == ["v1", "admin", "stats"]:
                 require_role("admin")

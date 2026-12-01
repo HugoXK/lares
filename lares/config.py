@@ -81,6 +81,7 @@ class Config:
     embedding_dim: int = 256
     embedding_timeout: float = 5.0
     async_extraction: bool = False
+    trace_enabled: bool = True
     history_max_chars: int = 2400
     maintenance_interval: float = 6 * 3600
     consolidation_min_age_days: float = 14.0
@@ -138,6 +139,7 @@ class Config:
             stream_include_usage=_env_bool("LARES_STREAM_INCLUDE_USAGE", True),
             usage_ledger=_env_bool("LARES_USAGE_LEDGER", False),
             async_extraction=_env_bool("LARES_ASYNC_EXTRACTION", False),
+            trace_enabled=_env_bool("LARES_TRACE_ENABLED", True),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),
             maintenance_interval=_env_float("LARES_MAINTENANCE_INTERVAL", 6 * 3600),
             consolidation_min_age_days=_env_float(

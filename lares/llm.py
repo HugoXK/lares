@@ -13,6 +13,7 @@ No third-party HTTP dependency: only ``urllib`` from the standard library.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -25,7 +26,8 @@ from .config import Config
 from .errors import UpstreamError
 from .memory import Memory
 from .persona import PersonaSpec
-from .usage import ObservedGateway, attempt_context, publish_leaf_usage
+from .tracing import current_collector, record_prompt
+from .usage import ObservedGateway, attempt_context, estimate_tokens, publish_leaf_usage
 
 DEFAULT_MAX_HISTORY_CHARS = 2400
 _CHUNK_RE = re.compile(r"\S+\s*|\s+")
@@ -59,6 +61,82 @@ def fit_history(
         used += len(text)
     selected.reverse()
     return selected
+
+
+def assemble_messages(
+    spec: PersonaSpec,
+    memories: Sequence[Memory],
+    user_text: str,
+    history: Sequence[Mapping[str, Any]] = (),
+    *,
+    max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+) -> List[Dict[str, str]]:
+    """Build the exact chat-completions message list for one turn."""
+
+    system = spec.render_system_prompt()
+    if memories:
+        system = f"{system}\n\n## Relevant memories\n{_memory_block(memories)}"
+    messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
+    messages.extend(fit_history(history, max_history_chars))
+    messages.append({"role": "user", "content": user_text})
+    return messages
+
+
+@contextlib.contextmanager
+def _null_span() -> Iterator[None]:
+    yield None
+
+
+def _trace_usage(
+    model: str,
+    usage: Optional[Mapping[str, Any]],
+    prompt_text: str,
+    reply_text: str,
+    provider: str,
+) -> Dict[str, Any]:
+    captured = dict(usage) if isinstance(usage, Mapping) else {}
+    return {
+        "model": model,
+        "provider": provider,
+        "prompt_tokens": int(
+            captured.get("prompt_tokens") or estimate_tokens(prompt_text)
+        ),
+        "completion_tokens": int(
+            captured.get("completion_tokens") or estimate_tokens(reply_text)
+        ),
+        "cached_tokens": int(captured.get("cached_tokens") or 0),
+        "cache_hit": int(captured.get("cached_tokens") or 0) > 0,
+        "estimated": not bool(captured),
+    }
+
+
+def _record_prompt(
+    spec: PersonaSpec,
+    memories: Sequence[Memory],
+    user_text: str,
+    history: Sequence[Mapping[str, Any]] = (),
+    *,
+    model: str,
+    max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+) -> List[Dict[str, str]]:
+    """Assemble the prompt and publish its digest to the active turn trace."""
+
+    collector = current_collector()
+    messages = assemble_messages(
+        spec, memories, user_text, history, max_history_chars=max_history_chars
+    )
+    if collector is None:
+        return messages
+    with collector.span(
+        "prompt.assemble",
+        {
+            "model": model,
+            "message_count": len(messages),
+            "history_messages": max(0, len(messages) - 2),
+        },
+    ):
+        record_prompt(messages)
+    return messages
 
 
 def compose_reference_reply(
@@ -106,7 +184,29 @@ class DeterministicGateway:
         user_text: str,
         history: Sequence[Mapping[str, Any]] = (),
     ) -> str:
-        return compose_reference_reply(spec, memories, user_text, history)
+        messages = _record_prompt(
+            spec, memories, user_text, history, model=self.name
+        )
+        collector = current_collector()
+        if collector is None:
+            return compose_reference_reply(spec, memories, user_text, history)
+        with collector.span(
+            "model.call",
+            {"model": self.name, "provider": self.provider, "estimated": True},
+        ) as span:
+            text = compose_reference_reply(spec, memories, user_text, history)
+            if span is not None:
+                span["attributes"].update(
+                    {
+                        "prompt_tokens": sum(
+                            estimate_tokens(message["content"])
+                            for message in messages
+                        ),
+                        "completion_tokens": estimate_tokens(text),
+                        "cost_micros": 0,
+                    }
+                )
+        return text
 
     def stream_reply(
         self,
@@ -115,8 +215,32 @@ class DeterministicGateway:
         user_text: str,
         history: Sequence[Mapping[str, Any]] = (),
     ) -> Iterator[str]:
-        for chunk in _CHUNK_RE.findall(self.reply(spec, memories, user_text, history)):
-            yield chunk
+        messages = _record_prompt(
+            spec, memories, user_text, history, model=self.name
+        )
+        collector = current_collector()
+        text = compose_reference_reply(spec, memories, user_text, history)
+        chunks = _CHUNK_RE.findall(text)
+        if collector is None:
+            yield from chunks
+            return
+        with collector.span(
+            "model.stream",
+            {"model": self.name, "provider": self.provider, "estimated": True},
+        ) as span:
+            for chunk in chunks:
+                yield chunk
+            if span is not None:
+                span["attributes"].update(
+                    {
+                        "prompt_tokens": sum(
+                            estimate_tokens(message["content"])
+                            for message in messages
+                        ),
+                        "completion_tokens": estimate_tokens(text),
+                        "cost_micros": 0,
+                    }
+                )
 
 
 def _normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
@@ -244,13 +368,14 @@ class OpenAICompatibleGateway:
         user_text: str,
         history: Sequence[Mapping[str, Any]] = (),
     ) -> List[Dict[str, str]]:
-        system = spec.render_system_prompt()
-        if memories:
-            system = f"{system}\n\n## Relevant memories\n{_memory_block(memories)}"
-        messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
-        messages.extend(fit_history(history, self.max_history_chars))
-        messages.append({"role": "user", "content": user_text})
-        return messages
+        return _record_prompt(
+            spec,
+            memories,
+            user_text,
+            history,
+            model=self.model,
+            max_history_chars=self.max_history_chars,
+        )
 
     def _request(self, body: Dict[str, Any]) -> urllib.request.Request:
         return urllib.request.Request(
@@ -343,32 +468,57 @@ class OpenAICompatibleGateway:
         self.last_usage = None
         self.last_model = None
 
-        try:
-            with urllib.request.urlopen(
-                self._request(body), timeout=self.timeout
-            ) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as error:
-            raise self._http_error(error)
-        except UpstreamError:
-            raise
-        except Exception as error:
-            raise UpstreamError(f"model call failed: {error}")
-
-        try:
-            content = payload["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise UpstreamError("invalid model response")
-
-        text = str(content or "").strip()
-        if not text:
-            raise UpstreamError("model returned an empty reply")
-        publish_leaf_usage(
-            self,
-            str(payload.get("model") or self.model),
-            _normalize_usage(payload.get("usage")),
+        collector = current_collector()
+        span_context = (
+            collector.span(
+                "model.call",
+                {
+                    "model": self.model,
+                    "provider": self.provider,
+                    "prompt_tokens": sum(
+                        estimate_tokens(message["content"])
+                        for message in body["messages"]
+                    ),
+                },
+            )
+            if collector is not None
+            else _null_span()
         )
-        return text
+        with span_context as span:
+            try:
+                with urllib.request.urlopen(
+                    self._request(body), timeout=self.timeout
+                ) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as error:
+                raise self._http_error(error)
+            except UpstreamError:
+                raise
+            except Exception as error:
+                raise UpstreamError(f"model call failed: {error}")
+
+            try:
+                content = payload["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
+                raise UpstreamError("invalid model response")
+
+            text = str(content or "").strip()
+            if not text:
+                raise UpstreamError("model returned an empty reply")
+            usage = _normalize_usage(payload.get("usage"))
+            served_model = str(payload.get("model") or self.model)
+            publish_leaf_usage(self, served_model, usage)
+            if span is not None:
+                span["attributes"].update(
+                    _trace_usage(
+                        served_model,
+                        usage,
+                        "".join(message["content"] for message in body["messages"]),
+                        text,
+                        self.provider,
+                    )
+                )
+            return text
 
     def stream_reply(
         self,
@@ -394,48 +544,87 @@ class OpenAICompatibleGateway:
         self.last_usage = None
         self.last_model = None
 
-        try:
-            response = self._open_stream(body)
-        except UpstreamError:
-            raise
-        except Exception as error:
-            raise UpstreamError(f"model stream call failed: {error}")
-
-        produced = False
-        observed_usage: Optional[Dict[str, Any]] = None
-        served_model: Optional[str] = None
-        try:
-            with response:
-                buffer = b""
-                while True:
-                    chunk = response.read(512)
-                    if not chunk:
-                        break
-                    buffer += chunk
-                    deltas, buffer, done, usage, model = _consume_sse_frames(buffer)
-                    if usage is not None:
-                        observed_usage = usage
-                    if model:
-                        served_model = model
-                    for delta in deltas:
-                        produced = True
-                        yield str(delta)
-                    if done:
-                        break
-        except UpstreamError:
-            raise
-        except Exception as error:
-            raise UpstreamError(f"model stream failed: {error}")
-
-        if not produced:
-            raise UpstreamError("model returned an empty stream")
-        # The include-usage chunk carries exact tokens when the provider
-        # supports it; otherwise ``None`` leaves the ledger row estimated.
-        publish_leaf_usage(
-            self,
-            served_model or self.model,
-            _normalize_usage(observed_usage),
+        collector = current_collector()
+        span_context = (
+            collector.span(
+                "model.stream",
+                {
+                    "model": self.model,
+                    "provider": self.provider,
+                    "prompt_tokens": sum(
+                        estimate_tokens(message["content"])
+                        for message in body["messages"]
+                    ),
+                    "estimated": True,
+                },
+            )
+            if collector is not None
+            else _null_span()
         )
+        with span_context as span:
+            try:
+                response = self._open_stream(body)
+            except UpstreamError:
+                raise
+            except Exception as error:
+                raise UpstreamError(f"model stream call failed: {error}")
+
+            produced = False
+            observed_usage: Optional[Dict[str, Any]] = None
+            served_model: Optional[str] = None
+            parts: List[str] = []
+            started = time.monotonic()
+            first_token_ms: Optional[float] = None
+            try:
+                with response:
+                    buffer = b""
+                    while True:
+                        chunk = response.read(512)
+                        if not chunk:
+                            break
+                        buffer += chunk
+                        deltas, buffer, done, usage, model = _consume_sse_frames(buffer)
+                        if usage is not None:
+                            observed_usage = usage
+                        if model:
+                            served_model = model
+                        for delta in deltas:
+                            produced = True
+                            if first_token_ms is None:
+                                first_token_ms = (
+                                    time.monotonic() - started
+                                ) * 1000.0
+                            parts.append(str(delta))
+                            yield str(delta)
+                        if done:
+                            break
+            except UpstreamError:
+                raise
+            except Exception as error:
+                raise UpstreamError(f"model stream failed: {error}")
+
+            if not produced:
+                raise UpstreamError("model returned an empty stream")
+            # The include-usage chunk carries exact tokens when the provider
+            # supports it; otherwise ``None`` leaves the ledger row estimated.
+            usage = _normalize_usage(observed_usage)
+            resolved_model = served_model or self.model
+            publish_leaf_usage(self, resolved_model, usage)
+            if span is not None:
+                span["attributes"].update(
+                    _trace_usage(
+                        resolved_model,
+                        usage,
+                        "".join(message["content"] for message in body["messages"]),
+                        "".join(parts),
+                        self.provider,
+                    )
+                )
+                span["attributes"]["first_token_ms"] = round(
+                    first_token_ms or 0.0, 3
+                )
+                span["attributes"]["streamed_chars"] = len("".join(parts))
+
 
 
 def build_gateway(

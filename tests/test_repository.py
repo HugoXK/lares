@@ -573,6 +573,106 @@ class RepositoryContract:
         )
         self.assertIsNone(self.repo.get_idempotency("old"))
 
+    # ------------------------------------------------------------- provenance
+    def _trace(self, turn_id="conv_1:1", **overrides):
+        trace = {
+            "turn_id": turn_id,
+            "tenant_id": "default",
+            "user_id": "u1",
+            "conversation_id": "conv_1",
+            "turn": 1,
+            "trace_id": "a" * 32,
+            "spans": [
+                {
+                    "name": "chat.turn",
+                    "span_id": "b" * 16,
+                    "parent_span_id": None,
+                    "trace_id": "a" * 32,
+                    "started_at": 1.0,
+                    "ended_at": 1.5,
+                    "duration_ms": 500.0,
+                    "status": "ok",
+                    "attributes": {"turn": 1},
+                }
+            ],
+            "prompt_hash": "hash",
+            "prompt_preview": "user: hi",
+            "status": "ok",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        }
+        trace.update(overrides)
+        return trace
+
+    def test_turn_trace_roundtrip_and_filters(self):
+        self.repo.save_turn_trace(self._trace())
+        self.repo.save_turn_trace(
+            self._trace(
+                "conv_2:1",
+                conversation_id="conv_2",
+                user_id="u2",
+                trace_id="c" * 32,
+                created_at=2.0,
+            )
+        )
+
+        loaded = self.repo.get_turn_trace("conv_1:1")
+        self.assertEqual(loaded["trace_id"], "a" * 32)
+        self.assertEqual(loaded["spans"][0]["name"], "chat.turn")
+        self.assertIsNone(self.repo.get_turn_trace("conv_1:1", tenant_id="other"))
+
+        self.assertEqual(
+            [row["turn_id"] for row in self.repo.list_turn_traces(user_id="u1")],
+            ["conv_1:1"],
+        )
+        self.assertEqual(
+            [
+                row["turn_id"]
+                for row in self.repo.list_turn_traces(conversation_id="conv_2")
+            ],
+            ["conv_2:1"],
+        )
+        self.assertEqual(
+            [row["turn_id"] for row in self.repo.list_turn_traces(since=1.5)],
+            ["conv_2:1"],
+        )
+        self.assertEqual(
+            [row["turn_id"] for row in self.repo.list_turn_traces(limit=1)],
+            ["conv_2:1"],
+        )
+        self.assertEqual(self.repo.list_turn_traces(limit=0), [])
+
+    def test_turn_trace_save_is_an_upsert(self):
+        self.repo.save_turn_trace(self._trace())
+        self.repo.save_turn_trace(
+            self._trace(status="error", prompt_preview="user: [redacted]")
+        )
+        rows = self.repo.list_turn_traces()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "error")
+        self.assertEqual(rows[0]["prompt_preview"], "user: [redacted]")
+
+    def test_turn_trace_prune(self):
+        self.repo.save_turn_trace(self._trace(created_at=1.0))
+        self.repo.save_turn_trace(
+            self._trace("conv_1:2", turn=2, created_at=10.0,
+                        trace_id="d" * 32)
+        )
+        self.assertEqual(self.repo.prune_turn_traces(5.0), 1)
+        self.assertEqual(
+            [row["turn_id"] for row in self.repo.list_turn_traces()],
+            ["conv_1:2"],
+        )
+
+    def test_turn_trace_rejects_malformed_rows(self):
+        with self.assertRaises(BadRequest):
+            self.repo.save_turn_trace(self._trace(trace_id="not-hex"))
+        with self.assertRaises(BadRequest):
+            self.repo.save_turn_trace(self._trace(spans="not-a-list"))
+        too_many = self._trace(spans=[{"name": "x", "span_id": "e" * 16}] * 129)
+        with self.assertRaises(BadRequest):
+            self.repo.save_turn_trace(too_many)
+
 
     # Fault-injection hooks: adapters with a real connection override these.
     def faulty_connection(self, real, fail_on):
