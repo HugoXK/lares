@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -403,6 +404,40 @@ MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
 }
 
 
+# Human labels ``db plan`` prints next to a pending version (#225). A step
+# without a label still prints, under its number.
+MIGRATION_NAMES: Dict[int, str] = {
+    1: "core schema",
+    2: "idempotency key expiry",
+    3: "tenant columns on characters and conversations",
+    4: "tenant keys on subscriptions and blocks",
+    5: "durable jobs",
+    6: "webhook events",
+    7: "memory embeddings",
+    8: "outbox",
+}
+
+
+def pending_migration_steps(
+    applied: Iterable[int],
+    versions: Optional[Iterable[int]] = None,
+) -> List[Dict[str, Any]]:
+    """Steps in ``versions`` (default: the SQLite ladder) not yet recorded.
+
+    Derived from the rows in ``schema_migrations``, never from
+    ``SCHEMA_VERSION - version``: a deleted intermediate row stays pending even
+    though a later step is applied (#225).
+    """
+
+    recorded = {int(step) for step in applied}
+    ladder = sorted(MIGRATION_STEPS if versions is None else versions)
+    return [
+        {"version": step, "name": MIGRATION_NAMES.get(step, f"step {step}")}
+        for step in ladder
+        if step not in recorded
+    ]
+
+
 def migration_checksum(statements: Union[str, Sequence[str]]) -> str:
     """Lowercase hex sha256 of the exact SQL text a migration step executes.
 
@@ -786,6 +821,11 @@ class InMemoryRepository:
         self.usage_records: List[Dict[str, Any]] = []
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
+
+    def pending_migrations(self) -> List[Dict[str, Any]]:
+        """Every step is pending: this adapter applies no migrations (#225)."""
+
+        return pending_migration_steps(())
 
     def save_character(self, character: Dict[str, Any]) -> None:
         value = copy.deepcopy(character)
@@ -1633,7 +1673,9 @@ class InMemoryRepository:
 class SqliteRepository:
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
 
-    def __init__(self, path: str = ":memory:") -> None:
+    def __init__(
+        self, path: str = ":memory:", *, apply_migrations: bool = True
+    ) -> None:
         self.path = path
         self._lock = threading.RLock()
         self._connection = sqlite3.connect(
@@ -1644,14 +1686,19 @@ class SqliteRepository:
         self._reported_drift: set[int] = set()
         with self._lock:
             if path != ":memory:":
-                self._connection.execute("PRAGMA journal_mode=WAL")
+                if apply_migrations:
+                    self._connection.execute("PRAGMA journal_mode=WAL")
+                else:
+                    # ``db plan`` reads a database without touching it (#225).
+                    self._connection.execute("PRAGMA query_only=ON")
             self._connection.execute("PRAGMA foreign_keys=ON")
             self._connection.execute("PRAGMA busy_timeout=5000")
-            self._migrate()
-            # Additive bootstrap: no versioned migration yet (#8 owns that).
-            self._connection.executescript(OUTBOX_SCHEMA)
-            self._connection.executescript(USAGE_SCHEMA)
-            self._connection.commit()
+            if apply_migrations:
+                self._migrate()
+                # Additive bootstrap: no versioned migration yet (#8 owns that).
+                self._connection.executescript(OUTBOX_SCHEMA)
+                self._connection.executescript(USAGE_SCHEMA)
+                self._connection.commit()
         self._transaction_depth = 0
 
     # ------------------------------------------------------------------ schema
@@ -1786,6 +1833,57 @@ class SqliteRepository:
             "SELECT MAX(version) AS version FROM schema_migrations"
         )
         return int(row["version"] or 0) if row else 0
+
+    def _recorded_versions(self) -> Optional[List[int]]:
+        """Versions in ``schema_migrations``, or ``None`` when the table is absent.
+
+        Only a really absent table means "empty database". A table that exists
+        but cannot be read (locked, read-only, I/O error) must raise: reporting
+        it as an empty database told ``db plan`` users the opposite of the truth
+        (#225 review B1).
+        """
+
+        table = self._fetchone(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'schema_migrations'"
+        )
+        if table is None:
+            return None
+        return [
+            int(row["version"])
+            for row in self._fetchall(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            )
+        ]
+
+    def pending_migrations(self) -> List[Dict[str, Any]]:
+        """Steps ``schema_migrations`` does not record yet, ascending (#225)."""
+
+        recorded = self._recorded_versions()
+        return pending_migration_steps(() if recorded is None else recorded)
+
+    @classmethod
+    def migration_plan(cls, path: str) -> Dict[str, Any]:
+        """``{"current": int, "pending": [...]}`` without migrating or writing.
+
+        A path that does not exist yet is reported as empty instead of being
+        created, so asking what an upgrade would do cannot become a write
+        (#225).
+        """
+
+        if path != ":memory:" and not os.path.exists(path):
+            return {"current": 0, "pending": pending_migration_steps(())}
+        repository = cls(path, apply_migrations=False)
+        try:
+            recorded = repository._recorded_versions()
+        finally:
+            repository.close()
+        if recorded is None:
+            return {"current": 0, "pending": pending_migration_steps(())}
+        return {
+            "current": max(recorded, default=0),
+            "pending": pending_migration_steps(recorded),
+        }
 
     def schema_status(self) -> Dict[str, Any]:
         """Schema facts ``lares db check`` reports (#105)."""

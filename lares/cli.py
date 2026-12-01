@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import sqlite3
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -791,8 +792,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     schedule_parser.add_argument("--quiet-start", type=int, default=22)
     schedule_parser.add_argument("--quiet-end", type=int, default=8)
     schedule_parser.add_argument("--tz-offset", type=float, default=0.0)
-    db_parser = subparsers.add_parser("db", help="inspect or migrate the database")
-    db_parser.add_argument("action", choices=["check", "migrate"])
+    db_parser = subparsers.add_parser(
+        "db", help="inspect, plan, or migrate the database"
+    )
+    db_parser.add_argument(
+        "action",
+        choices=["check", "migrate", "plan"],
+        help=(
+            "check: report schema facts; migrate: apply pending steps; "
+            "plan: list the pending steps and write nothing (exit 3 when any)"
+        ),
+    )
+    db_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print a single JSON document on stdout (check, plan)",
+    )
     worker_parser = subparsers.add_parser("worker", help="run the durable job worker")
     worker_parser.add_argument("--once", action="store_true")
     worker_parser.add_argument("--interval", type=float, default=5.0)
@@ -948,10 +963,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("\nstopping")
         return 0
     if args.command == "db":
+        import json
+
         from .config import Config
         from .factory import build_repository
+        from .repository import SqliteRepository
 
         config = Config.from_env()
+        if args.action == "plan":
+            try:
+                if config.is_postgres:
+                    from .postgres import PostgresRepository
+
+                    plan = PostgresRepository.migration_plan(config.database_url)
+                else:
+                    plan = SqliteRepository.migration_plan(config.sqlite_path)
+            except (sqlite3.Error, OSError) as error:
+                # A database that cannot be read is not an empty database; say
+                # so on stderr and fail instead of printing a confident plan
+                # (#225 review B1/F7).
+                print(f"error: cannot read the database: {error}", file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(plan, sort_keys=True))
+            else:
+                print(f"current {plan['current']}")
+                if plan["pending"]:
+                    print("pending:")
+                    for step in plan["pending"]:
+                        print(f"  {step['version']}  {step['name']}")
+                else:
+                    print("nothing pending")
+            return 3 if plan["pending"] else 0
+        if args.action == "migrate" and args.json:
+            print("db migrate does not accept --json", file=sys.stderr)
+            return 2
         repository = build_repository(config)
         try:
             if args.action == "migrate":
@@ -964,7 +1010,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 report.update(describe())
             report["stats"] = repository.stats()
-            print(report)
+            if args.json:
+                print(json.dumps(report, sort_keys=True))
+            else:
+                print(report)
         finally:
             repository.close()
         return 0

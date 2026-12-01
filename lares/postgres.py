@@ -35,6 +35,7 @@ from .repository import (
     _usage_bucket,
     migration_checksum,
     migration_checksum_verdict,
+    pending_migration_steps,
 )
 
 # #224: each Postgres step's DDL lives in one constant, so the text executed
@@ -404,7 +405,7 @@ def upsert_sql(
 class PostgresRepository(SqliteRepository):
     """Durable Postgres adapter sharing the SQLite contract."""
 
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, *, apply_migrations: bool = True) -> None:
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -423,7 +424,8 @@ class PostgresRepository(SqliteRepository):
         )
         # #224 review: one drift line per version per open, not per migrate.
         self._reported_drift: set[int] = set()
-        self._migrate()
+        if apply_migrations:
+            self._migrate()
 
     # ------------------------------------------------------------- connection
     def _migrate(self) -> None:
@@ -534,6 +536,57 @@ class PostgresRepository(SqliteRepository):
             with self._connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
                 return list(cursor.fetchall())
+
+    def _schema_table_exists(self) -> bool:
+        rows = self._fetchall(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = current_schema() "
+            "AND table_name = 'schema_migrations'"
+        )
+        return bool(rows)
+
+    def _recorded_versions(self) -> Optional[List[int]]:
+        """Versions in ``schema_migrations``, or ``None`` when the table is absent."""
+
+        if not self._schema_table_exists():
+            return None
+        return [
+            int(row["version"])
+            for row in self._fetchall(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            )
+        ]
+
+    def pending_migrations(self) -> List[Dict[str, Any]]:
+        """Postgres steps ``schema_migrations`` does not record yet (#225)."""
+
+        recorded = self._recorded_versions()
+        return pending_migration_steps(
+            () if recorded is None else recorded, sorted(POSTGRES_MIGRATION_STEPS)
+        )
+
+    @classmethod
+    def migration_plan(cls, dsn: str) -> Dict[str, Any]:
+        """``{"current": int, "pending": [...]}`` without migrating (#225)."""
+
+        repository = cls(dsn, apply_migrations=False)
+        try:
+            recorded = repository._recorded_versions()
+        finally:
+            repository.close()
+        if recorded is None:
+            return {
+                "current": 0,
+                "pending": pending_migration_steps(
+                    (), sorted(POSTGRES_MIGRATION_STEPS)
+                ),
+            }
+        return {
+            "current": max(recorded, default=0),
+            "pending": pending_migration_steps(
+                recorded, sorted(POSTGRES_MIGRATION_STEPS)
+            ),
+        }
 
     def schema_status(self) -> Dict[str, Any]:
         """Schema facts ``lares db check`` reports (#105).
