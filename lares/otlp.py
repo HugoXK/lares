@@ -158,6 +158,21 @@ def _otlp_value(value: Any) -> Optional[Dict[str, Any]]:
     return {"stringValue": str(value)}
 
 
+def _allowlist_items(allowlist: Optional[Iterable[str]]) -> Tuple[str, ...]:
+    """Normalise an allowlist value, including the string spellings.
+
+    ``None``, ``[]``, ``()`` and ``""`` all mean "no attributes"; a bare
+    string is one entry (not a sequence of characters), so ``"*"`` is the
+    wildcard and ``"tenant_id"`` is one key.
+    """
+
+    if allowlist is None:
+        return ()
+    if isinstance(allowlist, str):
+        return (allowlist,) if allowlist else ()
+    return tuple(str(item) for item in allowlist)
+
+
 def _allowed(attributes: Mapping[str, Any], allowlist: Iterable[str]) -> Dict[str, Any]:
     allowed = {str(item) for item in allowlist}
     if "*" in allowed:
@@ -193,11 +208,19 @@ def build_otlp_payload(
     """Build an OTLP/HTTP JSON request body for one turn trace."""
 
     tenant = str(record.get("tenant_id") or "default")
-    allowlist = (
-        (tenant_allowlists or {}).get(tenant)
-        or attribute_allowlist
-        or DEFAULT_ATTRIBUTE_ALLOWLIST
-    )
+    tenant_allowlists = tenant_allowlists or {}
+    if tenant in tenant_allowlists:
+        # A present key always wins: ``[]``, ``()``, ``""`` and ``None`` mean
+        # "export nothing for this tenant", ``"*"`` means everything. Only an
+        # absent key falls back to the global list, so an empty override can
+        # never leak it.
+        allowlist = _allowlist_items(tenant_allowlists[tenant])
+    else:
+        # The global list keeps its historical default: empty means the
+        # built-in allowlist, never "export everything".
+        allowlist = _allowlist_items(attribute_allowlist) or _allowlist_items(
+            DEFAULT_ATTRIBUTE_ALLOWLIST
+        )
     spans = [
         {**span, "attributes": dict(span.get("attributes") or {})}
         for span in (record.get("spans") or [])

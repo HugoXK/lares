@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from lares.config import Config
-from lares.tracing import configure_redaction, redact_text
+from lares.tracing import clean_attributes, configure_redaction, redact_text
 
 
 class ConfigTests(unittest.TestCase):
@@ -198,6 +198,29 @@ class ConfigTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 Config.from_env()
+
+    def test_configured_pattern_redacts_identifier_attributes_end_to_end(self):
+        pattern = r"tenant=[a-z]+"
+        with patch.dict(
+            os.environ,
+            {"LARES_TRACE_REDACT_PATTERNS": json.dumps([pattern])},
+            clear=False,
+        ):
+            config = Config.from_env()
+        self.addCleanup(configure_redaction)
+        configure_redaction(config.trace_redact_patterns)
+        cleaned = clean_attributes(
+            {
+                "tenant_id": "tenant=acme",
+                "conversation_id": "conv_423730561100",
+                "note": "tenant=acme called 13800138000",
+            }
+        )
+        self.assertEqual(cleaned["tenant_id"], "[redacted]")
+        # The phone-rule exemption for identifier keys still holds: an opaque
+        # digit-heavy handle is not a phone number.
+        self.assertEqual(cleaned["conversation_id"], "conv_423730561100")
+        self.assertEqual(cleaned["note"], "[redacted] called [number]")
 
     def test_bad_trace_allowlist_json_fails_fast(self):
         with patch.dict(

@@ -141,6 +141,71 @@ class PayloadTests(unittest.TestCase):
         attributes = {item["key"] for item in spans[0]["attributes"]}
         self.assertEqual(attributes, {"cache_hit"})
 
+    def test_empty_tenant_allowlist_spellings_all_deny(self):
+        # A present tenant key always wins. ``[]``, ``()``, ``""`` and ``None``
+        # mean "export no attributes for this tenant"; only a missing key falls
+        # back to the global list, so an empty override cannot leak it.
+        for override in ([], (), "", None):
+            with self.subTest(override=override):
+                payload = build_otlp_payload(
+                    trace_record(tenant="acme"),
+                    attribute_allowlist=("tenant_id", "turn"),
+                    tenant_allowlists={"acme": override},
+                )
+                spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                self.assertEqual(spans[0]["attributes"], [])
+                self.assertEqual(spans[1]["attributes"], [])
+
+    def test_tenant_override_other_spellings_and_missing_key(self):
+        # ``"*"`` is the wildcard, any other string is one key, ``{}`` and a
+        # missing key both fall back to the global list.
+        wildcard = build_otlp_payload(
+            trace_record(tenant="acme"),
+            attribute_allowlist=(),
+            tenant_allowlists={"acme": "*"},
+        )
+        wildcard_spans = wildcard["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        wildcard_keys = {item["key"] for item in wildcard_spans[0]["attributes"]}
+        self.assertIn("secret_note", wildcard_keys)
+        self.assertTrue(wildcard_spans[1]["attributes"])
+
+        single = build_otlp_payload(
+            trace_record(tenant="acme"),
+            attribute_allowlist=("tenant_id",),
+            tenant_allowlists={"acme": "cache_hit"},
+        )
+        single_spans = single["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        self.assertEqual(
+            {item["key"] for item in single_spans[0]["attributes"]},
+            {"cache_hit"},
+        )
+
+        for overrides in ({}, {"globex": ("cache_hit",)}):
+            with self.subTest(overrides=overrides):
+                payload = build_otlp_payload(
+                    trace_record(tenant="acme"),
+                    attribute_allowlist=("tenant_id",),
+                    tenant_allowlists=overrides,
+                )
+                spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                self.assertIn(
+                    "tenant_id",
+                    {item["key"] for item in spans[1]["attributes"]},
+                )
+
+    def test_global_empty_allowlist_keeps_the_built_in_default(self):
+        # The other side of the ``or``: an empty/absent global list means the
+        # shipped DEFAULT_ATTRIBUTE_ALLOWLIST, never "export everything".
+        for allowlist in ((), None):
+            with self.subTest(allowlist=allowlist):
+                payload = build_otlp_payload(
+                    trace_record(tenant="default"), attribute_allowlist=allowlist
+                )
+                spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                keys = {item["key"] for item in spans[0]["attributes"]}
+                self.assertIn("prompt_tokens", keys)
+                self.assertNotIn("secret_note", keys)
+
     def test_error_and_http_5xx_mark_the_span_error(self):
         record = trace_record(status="error")
         record["spans"][0]["attributes"]["http.status_code"] = 503

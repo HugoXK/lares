@@ -210,10 +210,10 @@ def is_identifier_key(key: str) -> bool:
 def redact_identifier(value: str) -> str:
     """Redact an identifier without the phone rule (#246, CI red on tracing).
 
-    Secrets and e-mails are still masked; the one rule skipped is the digit-run
-    phone matcher, because an identifier like ``conv_423730561100`` is exactly a
-    run of digits that means nothing to the redactor and everything to the
-    caller.
+    Secrets, e-mails, and operator/tenant patterns are still applied; the one
+    rule skipped is the digit-run phone matcher, because an identifier like
+    ``conv_423730561100`` is exactly a run of digits that means nothing to the
+    redactor and everything to the caller.
     """
 
     text = str(value)
@@ -221,6 +221,12 @@ def redact_identifier(value: str) -> str:
     text = _API_KEY_RE.sub("[redacted-key]", text)
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
     text = _EMAIL_RE.sub("[email]", text)
+    # Operator/tenant patterns apply to identifiers too: an id can carry a
+    # national id or card fragment, and skipping the configured rules here
+    # silently exported it. The one rule still skipped is the phone matcher,
+    # because a digit-heavy opaque handle is not a phone number.
+    for pattern in _EXTRA_REDACTIONS:
+        text = pattern.sub("[redacted]", text)
     return text
 
 
