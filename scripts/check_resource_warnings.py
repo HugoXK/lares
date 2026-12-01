@@ -39,6 +39,8 @@ COMMAND = [
 WARNING_RE = re.compile(r"ResourceWarning:")
 UNCLOSED_RE = re.compile(r"unclosed (?:file|database)")
 FAILURE_PREFIXES = ("FAILED", "ERROR:")
+BLOCK_HEADERS = ("FAIL:", "ERROR:")
+SEPARATOR_RE = re.compile(r"^=+$")
 
 # The leak class this gate can be blind to: on 3.11/3.12 an unclosed
 # ``sqlite3.Connection`` warns on no interpreter, so the probe is silent there.
@@ -49,6 +51,36 @@ connection = sqlite3.connect(":memory:")
 print("probe: sqlite3.Connection left open")
 """
 GAP_SUBJECT = "sqlite3.Connection unclosed"
+
+
+def failure_blocks(text):
+    """Return one report block per failing test, so the log names the test.
+
+    #216 made the gate's own verdict a machine-readable line, but a strict-suite
+    failure printed only ``FAIL: suite exited 1``: the failing test's name was
+    in the ``-v`` log and never reached the build output, so the next flake was
+    undiagnosable from the gate's own report. The caller indents these blocks so
+    they cannot be mistaken for that verdict.
+    """
+
+    lines = text.splitlines()
+    blocks = []
+    for index, line in enumerate(lines):
+        if not line.startswith(BLOCK_HEADERS):
+            continue
+        block = [line]
+        for follow in lines[index + 1:]:
+            if (
+                follow.startswith(BLOCK_HEADERS)
+                or SEPARATOR_RE.match(follow)
+                or follow.startswith("Ran ")
+            ):
+                break
+            block.append(follow)
+        while block and set(block[-1].strip()) <= {"-"}:
+            block.pop()
+        blocks.append(block)
+    return blocks
 
 
 def run_suite():
@@ -121,6 +153,11 @@ def main(argv):
     for line in lines:
         if WARNING_RE.search(line) or UNCLOSED_RE.search(line) or line.startswith(FAILURE_PREFIXES):
             print(line)
+    if code != 0:
+        for block in failure_blocks(text):
+            print("  " + block[0])
+            for line in [line for line in block[1:] if line.strip()][-4:]:
+                print("    " + line)
     reasons = []
     if code != 0:
         reasons.append("suite exited %d" % code)
