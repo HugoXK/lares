@@ -368,6 +368,29 @@ MAX_CANDIDATE_TEXT = 2000
 MAX_RETRIEVAL_PAYLOAD_BYTES = 512 * 1024
 RETRIEVAL_DROP_REASONS = ("budget", "top_k", "window")
 
+# P17 memory controls. Do-not-remember rules are per tenant/user configuration,
+# not audit history, so they live in their own additive table. ``pattern`` is
+# the normalized rule; ``warning`` records the broadness advice shown when the
+# rule was created. The unique key makes create idempotent without a read-then-
+# write race.
+PATTERN_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_patterns (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    warning TEXT,
+    created_at REAL NOT NULL,
+    meta TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_patterns_unique
+    ON memory_patterns(tenant_id, user_id, pattern);
+CREATE INDEX IF NOT EXISTS idx_memory_patterns_user
+    ON memory_patterns(tenant_id, user_id, created_at);
+"""
+
+MAX_PATTERN_ROW_LENGTH = 200
+
 
 def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
     """Validate one provenance row.
@@ -576,6 +599,43 @@ def _normalize_turn_retrieval(record: Dict[str, Any]) -> Dict[str, Any]:
             if record.get("updated_at") is not None
             else time.time()
         ),
+    }
+
+
+def _normalize_memory_pattern(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and bound one do-not-remember rule."""
+
+    if not isinstance(record, dict):
+        raise BadRequest("memory pattern must be an object")
+    pattern = str(record.get("pattern") or "").strip()
+    if not pattern:
+        raise BadRequest("pattern is required")
+    if len(pattern) > MAX_PATTERN_ROW_LENGTH:
+        raise BadRequest(
+            "pattern is capped at {} characters".format(MAX_PATTERN_ROW_LENGTH)
+        )
+    user_id = str(record.get("user_id") or "").strip()
+    if not user_id:
+        raise BadRequest("user_id is required")
+    meta = record.get("meta") or {}
+    if not isinstance(meta, dict):
+        raise BadRequest("meta must be an object")
+    return {
+        "id": str(record.get("id") or "pat_" + uuid.uuid4().hex),
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "user_id": user_id,
+        "pattern": pattern,
+        "warning": (
+            str(record["warning"])
+            if record.get("warning") not in (None, "")
+            else None
+        ),
+        "created_at": (
+            float(record["created_at"])
+            if record.get("created_at") is not None
+            else time.time()
+        ),
+        "meta": copy.deepcopy(meta),
     }
 
 
@@ -811,6 +871,15 @@ class Repository(Protocol):
         branch: Optional[str] = None,
         include_all: bool = False,
     ) -> List[Memory]: ...
+    def delete_memory(self, memory_id: str) -> bool: ...
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def delete_memory_pattern(self, pattern_id: str) -> bool: ...
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None: ...
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
@@ -987,6 +1056,7 @@ class InMemoryRepository:
         self.model_prices: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
+        self.memory_patterns: Dict[str, Dict[str, Any]] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
@@ -1099,6 +1169,52 @@ class InMemoryRepository:
             result.append(Memory.from_dict(memory.to_dict()))
         result.sort(key=lambda item: (item.status != "active", -item.importance))
         return result
+
+    def delete_memory(self, memory_id: str) -> bool:
+        """Hard delete one relic and its derived embedding. DSAR/undo purge."""
+
+        with self._list_lock:
+            removed = self.memories.pop(str(memory_id), None) is not None
+            self.embeddings.pop(str(memory_id), None)
+            return removed
+
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_pattern(record)
+        key = (value["tenant_id"], value["user_id"], value["pattern"])
+        with self._list_lock:
+            for existing_id, existing in self.memory_patterns.items():
+                if (
+                    existing["tenant_id"],
+                    existing["user_id"],
+                    existing["pattern"],
+                ) == key:
+                    value["id"] = existing_id
+                    break
+            self.memory_patterns[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._list_lock:
+            values = list(self.memory_patterns.values())
+        rows = [
+            value
+            for value in values
+            if (tenant_id is None or value["tenant_id"] == tenant_id)
+            and (user_id is None or value["user_id"] == user_id)
+        ]
+        rows.sort(key=lambda value: (value["created_at"], value["id"]))
+        return [copy.deepcopy(value) for value in rows[: int(limit)]]
+
+    def delete_memory_pattern(self, pattern_id: str) -> bool:
+        with self._list_lock:
+            return self.memory_patterns.pop(str(pattern_id), None) is not None
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
         key = (relationship["character_id"], relationship["user_id"])
@@ -1777,6 +1893,16 @@ class InMemoryRepository:
                 del self.proactive[index]
             erased["proactive"] = len(removed)
 
+        with self._list_lock:
+            pattern_ids = [
+                pattern_id
+                for pattern_id, row in self.memory_patterns.items()
+                if row.get("user_id") == user_id
+            ]
+            for pattern_id in pattern_ids:
+                del self.memory_patterns[pattern_id]
+        erased["patterns"] = len(pattern_ids)
+
         surviving_ids = set(self.memories.copy())
         embedding_ids = [
             memory_id
@@ -2018,6 +2144,7 @@ class SqliteRepository:
             self._connection.executescript(USAGE_SCHEMA)
             self._connection.executescript(TRACE_SCHEMA)
             self._connection.executescript(RETRIEVAL_SCHEMA)
+            self._connection.executescript(PATTERN_SCHEMA)
             self._ensure_column(
                 "usage_records", "currency", "TEXT NOT NULL DEFAULT 'usd'"
             )
@@ -2527,6 +2654,117 @@ class SqliteRepository:
         sql += " ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, importance DESC"
         rows = self._fetchall(sql, params)
         return [self._memory_from_row(row) for row in rows]
+
+    def delete_memory(self, memory_id: str) -> bool:
+        memory_id = str(memory_id)
+        with self._lock:
+            row = self._fetchone(
+                "SELECT id FROM memories WHERE id = ?", (memory_id,)
+            )
+            if row is None:
+                return False
+            self._execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            self._execute(
+                "DELETE FROM memory_embeddings WHERE memory_id = ?",
+                (memory_id,),
+            )
+            return True
+
+    def _memory_pattern_row(self, row: Any) -> Dict[str, Any]:
+        raw = row["meta"]
+        if isinstance(raw, dict):
+            meta = raw
+        else:
+            try:
+                meta = json.loads(raw or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "pattern": row["pattern"],
+            "warning": row["warning"],
+            "created_at": row["created_at"],
+            "meta": meta if isinstance(meta, dict) else {},
+        }
+
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_pattern(record)
+        with self._lock:
+            row = self._fetchone(
+                "SELECT id FROM memory_patterns "
+                "WHERE tenant_id = ? AND user_id = ? AND pattern = ?",
+                (value["tenant_id"], value["user_id"], value["pattern"]),
+            )
+            if row is not None:
+                value["id"] = row["id"]
+                self._execute(
+                    "UPDATE memory_patterns SET pattern = ?, warning = ?, "
+                    "created_at = ?, meta = ? WHERE id = ?",
+                    (
+                        value["pattern"],
+                        value["warning"],
+                        value["created_at"],
+                        json.dumps(
+                            value["meta"], ensure_ascii=False, sort_keys=True
+                        ),
+                        value["id"],
+                    ),
+                )
+            else:
+                self._execute(
+                    "INSERT INTO memory_patterns "
+                    "(id, tenant_id, user_id, pattern, warning, created_at, meta) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        value["id"],
+                        value["tenant_id"],
+                        value["user_id"],
+                        value["pattern"],
+                        value["warning"],
+                        value["created_at"],
+                        json.dumps(
+                            value["meta"], ensure_ascii=False, sort_keys=True
+                        ),
+                    ),
+                )
+        return copy.deepcopy(value)
+
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        sql = "SELECT * FROM memory_patterns WHERE 1=1"
+        params: List[Any] = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params.append(user_id)
+        sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
+        params.append(int(limit))
+        return [
+            self._memory_pattern_row(row) for row in self._fetchall(sql, params)
+        ]
+
+    def delete_memory_pattern(self, pattern_id: str) -> bool:
+        pattern_id = str(pattern_id)
+        with self._lock:
+            row = self._fetchone(
+                "SELECT id FROM memory_patterns WHERE id = ?", (pattern_id,)
+            )
+            if row is None:
+                return False
+            self._execute(
+                "DELETE FROM memory_patterns WHERE id = ?", (pattern_id,)
+            )
+            return True
 
     # ------------------------------------------------------------ relationships
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
@@ -3576,6 +3814,11 @@ class SqliteRepository:
                 "DELETE FROM turn_retrievals WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id, user_id),
+            ),
+            (
+                "patterns",
+                "DELETE FROM memory_patterns WHERE user_id = ?",
+                (user_id,),
             ),
             (
                 "embeddings",

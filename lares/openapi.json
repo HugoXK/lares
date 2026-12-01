@@ -585,6 +585,448 @@
         }
       }
     },
+    "/v1/memories/bulk/preview": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Preview a bulk memory patch or delete",
+        "description": "Resolves an explicit id list or a filter, returns the matched count, bounded samples and diffs, and a short-lived signed confirmation token. The token pins the exact ids and revisions; a filter is not re-evaluated at confirmation, so new relics cannot be swept in silently.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "operation"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "patch",
+                      "delete"
+                    ]
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 800
+                  },
+                  "selector": {
+                    "type": "object",
+                    "properties": {
+                      "character_id": {
+                        "type": "string"
+                      },
+                      "branch": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": [
+                          "active",
+                          "superseded",
+                          "tombstoned",
+                          "any"
+                        ]
+                      },
+                      "kinds": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "scope": {
+                        "type": "string",
+                        "enum": [
+                          "user_profile",
+                          "character",
+                          "conversation",
+                          "world"
+                        ]
+                      },
+                      "scope_id": {
+                        "type": "string"
+                      },
+                      "pinned": {
+                        "type": "boolean"
+                      },
+                      "text_contains": {
+                        "type": "string",
+                        "maxLength": 200
+                      }
+                    }
+                  },
+                  "patch": {
+                    "type": "object",
+                    "properties": {
+                      "text": {
+                        "type": "string",
+                        "maxLength": 8000
+                      },
+                      "importance": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "pinned": {
+                        "type": "boolean"
+                      }
+                    }
+                  },
+                  "hard": {
+                    "type": "boolean",
+                    "description": "Delete only: hard-delete now instead of writing a 24-hour tombstone."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed preview"
+          },
+          "400": {
+            "description": "Invalid selector or patch"
+          }
+        }
+      }
+    },
+    "/v1/memories/bulk": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Apply a confirmed bulk memory operation",
+        "description": "Verifies the signed preview token, re-checks each pinned revision, and applies the patch or tombstone per id. Partial failures are reported per id; a revision mismatch returns status conflict for that id and leaves it untouched.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "operation",
+                  "confirmation_token"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "patch",
+                      "delete"
+                    ]
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "selector": {
+                    "type": "object"
+                  },
+                  "patch": {
+                    "type": "object"
+                  },
+                  "hard": {
+                    "type": "boolean"
+                  },
+                  "confirmation_token": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Per-id results"
+          },
+          "403": {
+            "description": "Invalid, mismatched, or replayed confirmation"
+          },
+          "410": {
+            "description": "Confirmation expired"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Apply a confirmed bulk memory operation",
+        "description": "Alias of POST /v1/memories/bulk, matching the public design. The signed preview token is required.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "operation",
+                  "confirmation_token"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "patch",
+                      "delete"
+                    ]
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "selector": {
+                    "type": "object"
+                  },
+                  "patch": {
+                    "type": "object"
+                  },
+                  "hard": {
+                    "type": "boolean"
+                  },
+                  "confirmation_token": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Per-id results"
+          },
+          "403": {
+            "description": "Invalid, mismatched, or replayed confirmation"
+          },
+          "410": {
+            "description": "Confirmation expired"
+          }
+        }
+      }
+    },
+    "/v1/memories/forget-topic/preview": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Preview a semantic forget-topic cluster",
+        "description": "Scores the active relics selected by the optional character/scope filter against the topic (token overlap, plus embeddings when stored), returns bounded samples with the score breakdown, and signs the exact id list and state hashes. Nothing is deleted until the token is confirmed.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "topic"
+                ],
+                "properties": {
+                  "topic": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "selector": {
+                    "type": "object"
+                  },
+                  "threshold": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed topic preview"
+          }
+        }
+      }
+    },
+    "/v1/memories/forget-topic": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Delete the confirmed forget-topic cluster",
+        "description": "Verifies the signed preview token and soft-deletes only the ids it pinned, returning the same per-id results and undo token as a bulk delete.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "topic",
+                  "confirmation_token"
+                ],
+                "properties": {
+                  "topic": {
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "object"
+                  },
+                  "threshold": {
+                    "type": "number"
+                  },
+                  "confirmation_token": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Per-id delete results with undo token"
+          },
+          "403": {
+            "description": "Invalid or mismatched confirmation"
+          },
+          "410": {
+            "description": "Confirmation expired"
+          }
+        }
+      }
+    },
+    "/v1/memories/undo": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Undo a soft delete inside the 24-hour window",
+        "description": "Restores every tombstone carrying the token and reports expired ids separately. If no row is restorable the response is 410 undo_expired with the expired ids and an audit decision id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "undo_token"
+                ],
+                "properties": {
+                  "undo_token": {
+                    "type": "string",
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Restored ids and expired ids"
+          },
+          "410": {
+            "description": "undo_expired with expired ids"
+          }
+        }
+      }
+    },
+    "/v1/memories/do-not-remember": {
+      "get": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "List the caller's do-not-remember rules",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 200
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Patterns"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Add a do-not-remember rule",
+        "description": "Stores a bounded, normalized rule for the caller and checks it at write admission. A broad rule is accepted with a warning; it never blocks the user from creating it.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "pattern"
+                ],
+                "properties": {
+                  "pattern": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "reason": {
+                    "type": "string",
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored rule and optional warning"
+          }
+        }
+      }
+    },
+    "/v1/memories/do-not-remember/{patternId}": {
+      "delete": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Remove a do-not-remember rule",
+        "parameters": [
+          {
+            "name": "patternId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed"
+          },
+          "404": {
+            "description": "Pattern not found for this caller"
+          }
+        }
+      }
+    },
     "/v1/memories/{memoryId}": {
       "patch": {
         "tags": [
@@ -1323,6 +1765,19 @@
               "superseded",
               "tombstoned"
             ]
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "user_profile",
+              "character",
+              "conversation",
+              "world"
+            ]
+          },
+          "scope_id": {
+            "type": "string",
+            "nullable": true
           }
         }
       },

@@ -20,6 +20,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from .controls import UNDO_WINDOW_SECONDS
 from .errors import ApiError
 from .memory import (
     DEFAULT_HALF_LIFE,
@@ -48,6 +49,7 @@ class MaintenanceReport:
     jobs_pruned: int = 0
     traces_pruned: int = 0
     retrievals_pruned: int = 0
+    tombstones_purged: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -101,6 +103,35 @@ def _summary_text(cluster: List[Memory]) -> str:
         text = " ".join(memory.text.split())
         parts.append(text if len(text) <= 60 else text[:57] + "...")
     return f"{SUMMARY_PREFIX} " + "; ".join(parts)
+
+
+def _purge_expired_tombstones(app: Any, now: float) -> int:
+    """Hard-delete soft deletes whose 24-hour undo window has elapsed.
+
+    Only rows carrying ``deleted_at`` are eligible: older tombstones written
+    before undo existed are historical status changes, not pending deletes.
+    DSAR erase removes the row outright, so its undo token disappears with it.
+    """
+
+    delete = getattr(app.repo, "delete_memory", None)
+    if delete is None:
+        return 0
+    purged = 0
+    for memory in app.repo.list_memories(include_all=True):
+        if memory.status != "tombstoned":
+            continue
+        deleted_at = memory.meta.get("deleted_at")
+        if deleted_at is None:
+            continue
+        try:
+            age = now - float(deleted_at)
+        except (TypeError, ValueError):
+            continue
+        if age < UNDO_WINDOW_SECONDS:
+            continue
+        if delete(memory.id):
+            purged += 1
+    return purged
 
 
 def _backfill_embeddings(app: Any, memories: List[Memory], report: MaintenanceReport) -> None:
@@ -224,6 +255,7 @@ def run_maintenance(
                 )
 
     _backfill_embeddings(app, app.repo.list_memories(include_all=False), report)
+    report.tombstones_purged = _purge_expired_tombstones(app, now)
     _prune(app, now, float(retention_days or 0.0), report)
 
     if (
@@ -232,6 +264,7 @@ def run_maintenance(
         or report.embeddings_backfilled
         or report.events_pruned
         or report.jobs_pruned
+        or report.tombstones_purged
     ):
         app.repo.append_event(
             {

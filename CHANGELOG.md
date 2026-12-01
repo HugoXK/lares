@@ -107,6 +107,20 @@ record.
   grounding (recomputing for slice-1 turns). `lares audit turn` renders the
   reply, citations, scores, and unsupported flags, and `lares bench --suite
   grounding` gates unsupported-claim precision at >= 0.8.
+- **Memory controls (P17, #20)**: bulk patch/delete previews the matched set and
+  a signed, content-pinned confirmation token (`300s`); execute never re-runs
+  the filter and reports applied/conflict/not_found/failed per id. Soft deletes
+  write a 24-hour tombstone with one undo token per batch; `POST
+  /v1/memories/undo` restores the exact prior state, and maintenance hard-deletes
+  expired tombstones. `POST /v1/memories/forget-topic` previews a scored topic
+  cluster (token overlap plus stored embeddings, threshold `0.34`) and deletes
+  only the confirmed ids. Do-not-remember patterns are normalized, bounded, and
+  checked at write admission so a blocked candidate is never written or allowed
+  to supersede a preference; the audit event carries rule ids and text hashes,
+  never the text. `memory_patterns` is an additive tenant/user table on
+  InMemory, SQLite, and Postgres, covered by DSAR erase/export, and
+  `lares audit memory --user ...` plus `lares bench --suite controls` expose the
+  control history and the precision/undo gate.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must

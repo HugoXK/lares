@@ -236,6 +236,18 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print(format_grounding(report))
         return 0 if report["passed"] else 1
 
+    if suite == "controls":
+        from .controls import format_controls, run_controls_suite
+
+        report = run_controls_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_controls(report))
+        return 0 if report["passed"] else 1
+
     mode = getattr(args, "mode", None)
     if mode == "gate":
         import json
@@ -1020,6 +1032,46 @@ def _audit_turn(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_memory(args: argparse.Namespace) -> int:
+    """List memory activity recorded for one user, newest first."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        events = repository.list_events(
+            owner_id=str(args.user), limit=max(0, int(args.limit))
+        )
+    finally:
+        repository.close()
+    rows = [
+        event
+        for event in events
+        if str(event.get("type") or "").startswith("memory.")
+    ]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    print(f"user        {args.user}")
+    print(f"events      {len(rows)}")
+    for event in rows:
+        payload = event.get("payload") or {}
+        ids = payload.get("ids") or []
+        if not ids and payload.get("id"):
+            ids = [payload["id"]]
+        print(
+            "{}  {:<24} actor={} ids={} decision={}".format(
+                int(event.get("created_at") or 0),
+                event.get("type"),
+                payload.get("user_id") or payload.get("updated_by") or "-",
+                ",".join(str(item) for item in ids[:5]) or "-",
+                payload.get("decision_id") or "-",
+            )
+        )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -1044,7 +1096,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("--current", default=None)
     bench_parser.add_argument(
         "--suite",
-        choices=["adversarial", "multilingual", "long-horizon", "grounding"],
+        choices=["adversarial", "multilingual", "long-horizon", "grounding", "controls"],
         default=None,
     )
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
@@ -1259,6 +1311,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_turn_parser.add_argument("--turn", required=True)
     audit_turn_parser.add_argument("--json", action="store_true")
 
+    audit_memory_parser = audit_sub.add_parser(
+        "memory", help="every memory edit, deletion, undo, and actor for a user"
+    )
+    audit_memory_parser.add_argument("--user", required=True)
+    audit_memory_parser.add_argument("--limit", type=int, default=200)
+    audit_memory_parser.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.command == "demo":
         return demo()
@@ -1385,6 +1444,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_retrieval(args)
         if args.action == "turn":
             return _audit_turn(args)
+        if args.action == "memory":
+            return _audit_memory(args)
         audit_parser.print_help()
         return 2
 

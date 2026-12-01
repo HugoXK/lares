@@ -1,6 +1,7 @@
 import unittest
 
 from lares.app import ApiError, App
+from lares.controls import UNDO_WINDOW_SECONDS
 
 
 def make_app(**kwargs):
@@ -610,6 +611,234 @@ class AppTests(unittest.TestCase):
         self.assertEqual(spec["info"]["version"], "0.1.0")
         self.assertIn("/v1/characters", spec["paths"])
         self.assertIn("/v1/conversations/{conversationId}/messages", spec["paths"])
+
+
+class MemoryControlsTests(unittest.TestCase):
+    """Bulk edit, forget-topic, undo, scopes, and do-not-remember (#20)."""
+
+    def setUp(self):
+        self.app, self.character, self.conversation = make_app()
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        self.app.post_message(
+            self.conversation["id"], {"text": "I adopted a cat named Miso."}
+        )
+        self.app.post_message(
+            self.conversation["id"], {"text": "I moved to Kyoto last spring."}
+        )
+
+    def _memories(self):
+        return self.app.list_memories(self.character["id"])
+
+    def test_scope_is_derived_and_exposed(self):
+        memories = self._memories()
+        self.assertEqual(len(memories), 3)
+        for memory in memories:
+            self.assertEqual(memory["scope"], "character")
+            self.assertEqual(memory["scope_id"], self.character["id"])
+
+    def test_bulk_patch_preview_and_apply(self):
+        preview = self.app.preview_bulk_memories(
+            {
+                "operation": "patch",
+                "selector": {
+                    "character_id": self.character["id"],
+                    "scope": "character",
+                    "text_contains": "tea",
+                },
+                "patch": {"importance": 0.95, "pinned": True},
+            }
+        )
+        self.assertEqual(preview["matched"], 1)
+        self.assertTrue(preview["confirmation_token"])
+        self.assertEqual(preview["diffs"][0]["after"]["importance"], 0.95)
+        self.assertTrue(preview["diffs"][0]["after"]["pinned"])
+
+        applied = self.app.bulk_memories(
+            {
+                "operation": "patch",
+                "selector": {
+                    "character_id": self.character["id"],
+                    "scope": "character",
+                    "text_contains": "tea",
+                },
+                "patch": {"importance": 0.95, "pinned": True},
+                "confirmation_token": preview["confirmation_token"],
+            }
+        )
+        self.assertEqual(applied["applied"], 1)
+        tea = next(m for m in self._memories() if "tea" in m["text"])
+        self.assertEqual(tea["importance"], 0.95)
+        self.assertTrue(tea["meta"]["pinned"])
+        self.assertEqual(tea["meta"]["revision"], 1)
+
+        # The same token against the changed row is a per-id conflict, not a
+        # second write.
+        again = self.app.bulk_memories(
+            {
+                "operation": "patch",
+                "selector": {
+                    "character_id": self.character["id"],
+                    "scope": "character",
+                    "text_contains": "tea",
+                },
+                "patch": {"importance": 0.95, "pinned": True},
+                "confirmation_token": preview["confirmation_token"],
+            }
+        )
+        self.assertEqual(again["conflict"], 1)
+        self.assertEqual(again["applied"], 0)
+
+    def test_bulk_preview_reports_missing_ids(self):
+        preview = self.app.preview_bulk_memories(
+            {"operation": "delete", "ids": ["mem_missing"]}
+        )
+        self.assertEqual(preview["matched"], 0)
+        self.assertEqual(preview["missing_ids"], ["mem_missing"])
+
+    def test_bulk_delete_and_undo_restores_exact_state(self):
+        before = {memory["id"]: memory for memory in self._memories()}
+        preview = self.app.preview_bulk_memories(
+            {"operation": "delete", "ids": sorted(before)}
+        )
+        self.assertEqual(preview["matched"], 3)
+        applied = self.app.bulk_memories(
+            {
+                "operation": "delete",
+                "ids": sorted(before),
+                "confirmation_token": preview["confirmation_token"],
+            }
+        )
+        self.assertEqual(applied["applied"], 3)
+        self.assertTrue(applied["undo_token"])
+        self.assertEqual(self._memories(), [])
+        tombstoned = self.app.repo.list_memories(include_all=True)
+        self.assertTrue(all(row.status == "tombstoned" for row in tombstoned))
+        self.assertTrue(
+            all(row.meta.get("undo_token") == applied["undo_token"] for row in tombstoned)
+        )
+
+        undone = self.app.undo_memories({"undo_token": applied["undo_token"]})
+        self.assertEqual(undone["restored"], 3)
+        self.assertEqual(undone["expired"], 0)
+        after = {memory["id"]: memory for memory in self._memories()}
+        self.assertEqual(after, before)
+
+        with self.assertRaises(ApiError) as error:
+            self.app.undo_memories({"undo_token": applied["undo_token"]})
+        self.assertEqual(error.exception.status, 410)
+        self.assertEqual(error.exception.code, "undo_expired")
+
+    def test_undo_after_window_fails_with_audit_record(self):
+        now = [1000.0]
+        app, character, conversation = make_app(clock=lambda: now[0])
+        app.post_message(conversation["id"], {"text": "I prefer tea."})
+        memory = app.list_memories(character["id"])[0]
+        deleted = app.delete_memory(memory["id"])
+        now[0] += UNDO_WINDOW_SECONDS + 1
+
+        with self.assertRaises(ApiError) as error:
+            app.undo_memories({"undo_token": deleted["undo_token"]})
+        self.assertEqual(error.exception.status, 410)
+        self.assertEqual(error.exception.code, "undo_expired")
+        self.assertEqual(error.exception.extra["expired_ids"], [memory["id"]])
+        self.assertTrue(error.exception.extra["decision_id"])
+        events = app.repo.list_events(owner_id="keeper")
+        self.assertIn("memory.undo_failed", [event["type"] for event in events])
+
+    def test_dsar_erase_invalidates_undo_and_patterns(self):
+        memory = self._memories()[0]
+        deleted = self.app.delete_memory(memory["id"])
+        self.app.create_do_not_remember({"pattern": "salary"})
+        erased = self.app.dsar_erase("keeper")
+        self.assertGreaterEqual(erased["erased"]["patterns"], 1)
+        with self.assertRaises(ApiError) as error:
+            self.app.undo_memories({"undo_token": deleted["undo_token"]})
+        self.assertEqual(error.exception.code, "undo_expired")
+        self.assertEqual(self.app.list_do_not_remember()["patterns"], [])
+
+    def test_hard_delete_is_explicit_and_has_no_undo(self):
+        memory = self._memories()[0]
+        preview = self.app.preview_bulk_memories(
+            {"operation": "delete", "ids": [memory["id"]], "hard": True}
+        )
+        self.assertTrue(preview["hard"])
+        applied = self.app.bulk_memories(
+            {
+                "operation": "delete",
+                "ids": [memory["id"]],
+                "hard": True,
+                "confirmation_token": preview["confirmation_token"],
+            }
+        )
+        self.assertEqual(applied["applied"], 1)
+        self.assertNotIn("undo_token", applied)
+        self.assertIsNone(self.app.repo.get_memory(memory["id"]))
+
+    def test_forget_topic_deletes_only_confirmed_ids(self):
+        preview = self.app.preview_forget_topic(
+            {"topic": "Miso", "selector": {"character_id": self.character["id"]}}
+        )
+        self.assertEqual(preview["matched"], 1)
+        confirmed = preview["samples"][0]["id"]
+        self.assertTrue(preview["confirmation_token"])
+
+        # A relic written after the preview must not be swept in at execute.
+        self.app.post_message(
+            self.conversation["id"], {"text": "I feed Miso every morning."}
+        )
+        result = self.app.forget_topic(
+            {
+                "topic": "Miso",
+                "selector": {"character_id": self.character["id"]},
+                "confirmation_token": preview["confirmation_token"],
+            }
+        )
+        self.assertEqual(result["applied"], 1)
+        self.assertEqual(result["results"][0]["id"], confirmed)
+        remaining = [memory["text"] for memory in self._memories()]
+        self.assertTrue(any("feed Miso" in text for text in remaining))
+        self.assertFalse(any("adopted a cat" in text for text in remaining))
+
+        with self.assertRaises(ApiError) as error:
+            self.app.forget_topic(
+                {
+                    "topic": "Miso and something else",
+                    "selector": {"character_id": self.character["id"]},
+                    "confirmation_token": preview["confirmation_token"],
+                }
+            )
+        self.assertEqual(error.exception.code, "invalid_confirmation")
+
+    def test_do_not_remember_blocks_admission_with_reason(self):
+        created = self.app.create_do_not_remember({"pattern": "salary"})
+        self.assertIsNone(created["warning"])
+        self.assertEqual(self.app.list_do_not_remember()["count"], 1)
+
+        self.app.post_message(
+            self.conversation["id"], {"text": "My salary is 120k."}
+        )
+        self.assertFalse(any("salary" in memory["text"] for memory in self._memories()))
+        rejected = [
+            event
+            for event in self.app.repo.list_events(owner_id="keeper")
+            if event["type"] == "memory.rejected"
+        ]
+        self.assertEqual(rejected[0]["payload"]["count"], 1)
+        self.assertEqual(rejected[0]["payload"]["reason"], "do_not_remember")
+        self.assertTrue(rejected[0]["payload"]["text_hashes"])
+
+        self.app.delete_do_not_remember(created["pattern"]["id"])
+        self.app.post_message(
+            self.conversation["id"], {"text": "My salary is 120k."}
+        )
+        self.assertTrue(any("salary" in memory["text"] for memory in self._memories()))
+
+    def test_broad_pattern_is_accepted_with_a_warning(self):
+        created = self.app.create_do_not_remember({"pattern": "the"})
+        self.assertIn("common word", created["warning"])
+        self.assertEqual(created["pattern"]["warning"], created["warning"])
 
 
 if __name__ == "__main__":

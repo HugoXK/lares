@@ -28,6 +28,76 @@ class RepositoryContract:
         self.repo.delete_embeddings(["mem_1"])
         self.assertEqual(self.repo.get_embeddings(["mem_1"]), {})
 
+    def test_memory_pattern_contract(self):
+        first = self.repo.save_memory_pattern(
+            {
+                "tenant_id": "t1",
+                "user_id": "u1",
+                "pattern": "my address",
+                "warning": "broad",
+                "created_at": 1.0,
+                "meta": {"source": "test"},
+            }
+        )
+        self.assertTrue(first["id"].startswith("pat_"))
+        self.assertEqual(first["pattern"], "my address")
+
+        # Same tenant/user/pattern is idempotent and keeps the original id.
+        again = self.repo.save_memory_pattern(
+            {
+                "tenant_id": "t1",
+                "user_id": "u1",
+                "pattern": "my address",
+                "created_at": 2.0,
+                "meta": {},
+            }
+        )
+        self.assertEqual(again["id"], first["id"])
+        self.assertIsNone(again["warning"])
+        self.assertEqual(again["created_at"], 2.0)
+
+        self.repo.save_memory_pattern(
+            {"tenant_id": "t2", "user_id": "u1", "pattern": "my address"}
+        )
+        self.repo.save_memory_pattern(
+            {"tenant_id": "t1", "user_id": "u2", "pattern": "my address"}
+        )
+        rows = self.repo.list_memory_patterns(tenant_id="t1", user_id="u1")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["meta"], {})
+        self.assertEqual(len(self.repo.list_memory_patterns()), 3)
+        self.assertEqual(
+            len(self.repo.list_memory_patterns(tenant_id="t1")), 2
+        )
+        self.assertEqual(self.repo.list_memory_patterns(limit=0), [])
+
+        self.assertTrue(self.repo.delete_memory_pattern(first["id"]))
+        self.assertFalse(self.repo.delete_memory_pattern(first["id"]))
+        self.assertEqual(
+            len(self.repo.list_memory_patterns(tenant_id="t1", user_id="u1")), 0
+        )
+
+    def test_memory_pattern_validation(self):
+        with self.assertRaises(BadRequest):
+            self.repo.save_memory_pattern({"user_id": "u1", "pattern": ""})
+        with self.assertRaises(BadRequest):
+            self.repo.save_memory_pattern({"pattern": "x"})
+        with self.assertRaises(BadRequest):
+            self.repo.save_memory_pattern(
+                {"user_id": "u1", "pattern": "x" * 201}
+            )
+
+    def test_hard_delete_memory_removes_embedding(self):
+        memory = new_memory(
+            "fact", "forget me", meta={"character_id": "lar_1", "user_id": "u"}
+        )
+        self.repo.save_memory(memory)
+        self.repo.save_embedding(memory.id, "test", [1.0, 0.0])
+        self.assertTrue(self.repo.delete_memory(memory.id))
+        self.assertFalse(self.repo.delete_memory(memory.id))
+        self.assertIsNone(self.repo.get_memory(memory.id))
+        self.assertEqual(self.repo.get_embeddings([memory.id]), {})
+
     def test_character_roundtrip(self):
         character = {
             "id": "lar_1",

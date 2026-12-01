@@ -225,6 +225,36 @@ class TraceCliTests(unittest.TestCase):
         self.assertGreaterEqual(report["precision"], 0.8)
         self.assertGreater(report["cases"], 10)
 
+    def test_audit_memory_lists_the_subjects_activity(self):
+        code, output = self._run(
+            ["audit", "memory", "--user", "keeper", "--json"]
+        )
+        self.assertEqual(code, 0)
+        events = json.loads(output)
+        self.assertTrue(events)
+        self.assertTrue(all(event["type"].startswith("memory.") for event in events))
+        self.assertIn("memory.written", [event["type"] for event in events])
+
+    def test_audit_memory_text_renders_actor_and_ids(self):
+        code, output = self._run(["audit", "memory", "--user", "keeper"])
+        self.assertEqual(code, 0)
+        self.assertIn("user        keeper", output)
+        self.assertIn("memory.written", output)
+
+    def test_bench_controls_passes_the_gate(self):
+        code, output = self._run(["bench", "--suite", "controls"])
+        self.assertEqual(code, 0)
+        self.assertIn("controls", output)
+        self.assertIn("result     PASS", output)
+
+    def test_bench_controls_json_reports_metrics(self):
+        code, output = self._run(["bench", "--suite", "controls", "--json"])
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["undo_rate"], 1.0)
+        self.assertEqual(report["pattern_accuracy"], 1.0)
+
 
 class OutboxDispatchCliTests(unittest.TestCase):
     """``lares events dispatch`` must never burn the outbox to find handlers."""

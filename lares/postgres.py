@@ -362,6 +362,21 @@ POSTGRES_SCHEMA = [
     "ON turn_retrievals(user_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_turn_retrievals_conversation "
     "ON turn_retrievals(conversation_id, turn)",
+    """
+    CREATE TABLE IF NOT EXISTS memory_patterns (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        user_id TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        warning TEXT,
+        created_at DOUBLE PRECISION NOT NULL,
+        meta JSONB NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_patterns_unique "
+    "ON memory_patterns(tenant_id, user_id, pattern)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_patterns_user "
+    "ON memory_patterns(tenant_id, user_id, created_at)",
 ]
 
 TRUNCATE_TABLES = (
@@ -369,7 +384,7 @@ TRUNCATE_TABLES = (
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
     "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings, "
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
-    "turn_retrievals"
+    "turn_retrievals, memory_patterns"
 )
 
 
@@ -1776,6 +1791,11 @@ class PostgresRepository(SqliteRepository):
                 "DELETE FROM turn_retrievals WHERE user_id = %s OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = %s)",
                 (user_id, user_id),
+            ),
+            (
+                "patterns",
+                "DELETE FROM memory_patterns WHERE user_id = %s",
+                (user_id,),
             ),
             (
                 "embeddings",

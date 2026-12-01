@@ -126,6 +126,67 @@ def verify_session(
     return payload
 
 
+class ControlTokenExpired(Unauthorized):
+    """A signed control token was valid but past its expiry."""
+
+
+def sign_control(
+    payload: Mapping[str, Any],
+    secret: str,
+    *,
+    ttl: int = 300,
+    now: Optional[float] = None,
+) -> Tuple[str, int]:
+    """Sign a short-lived control payload (bulk/undo confirmation).
+
+    The format is deliberately separate from session tokens so a control token
+    can never be replayed as an authenticated session.
+    """
+
+    issued = int(time.time() if now is None else now)
+    body_payload = dict(payload)
+    body_payload["iat"] = issued
+    body_payload["exp"] = issued + int(ttl)
+    body = _b64encode(
+        json.dumps(body_payload, separators=(",", ":"), sort_keys=True).encode(
+            "utf-8"
+        )
+    )
+    signature = hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256)
+    token = f"c1.{body}.{_b64encode(signature.digest())}"
+    return token, body_payload["exp"]
+
+
+def verify_control(
+    token: str,
+    secret: str,
+    *,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Verify a control token and return its payload."""
+
+    try:
+        version, body, signature = token.split(".")
+    except (AttributeError, ValueError):
+        raise Unauthorized("malformed control token")
+    if version != "c1":
+        raise Unauthorized("unsupported control token version")
+    expected = hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest()
+    try:
+        provided = _b64decode(signature)
+    except Exception:
+        raise Unauthorized("malformed control signature")
+    if not hmac.compare_digest(provided, expected):
+        raise Unauthorized("invalid control signature")
+    try:
+        payload = json.loads(_b64decode(body).decode("utf-8"))
+    except Exception:
+        raise Unauthorized("malformed control payload")
+    if int(payload.get("exp", 0)) <= int(time.time() if now is None else now):
+        raise ControlTokenExpired("control token expired")
+    return payload
+
+
 def bearer_token(headers: Mapping[str, str]) -> Optional[str]:
     value = headers.get("Authorization") or headers.get("authorization") or ""
     if not value.lower().startswith("bearer "):

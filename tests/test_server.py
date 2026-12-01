@@ -267,6 +267,82 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["status"], "ready")
 
 
+    def test_memory_control_routes_round_trip(self):
+        conversation = self._request(
+            "POST",
+            "/v1/conversations",
+            {"character_id": self.character["id"]},
+        )[1]
+        self._request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "I prefer tea over coffee."},
+        )
+        patterns = self._request("GET", "/v1/memories/do-not-remember")
+        self.assertEqual(patterns[0], 200)
+        self.assertEqual(patterns[1]["count"], 0)
+
+        created = self._request(
+            "POST",
+            "/v1/memories/do-not-remember",
+            {"pattern": "salary"},
+        )
+        self.assertEqual(created[0], 201)
+        self.assertEqual(created[1]["pattern"]["pattern"], "salary")
+
+        preview = self._request(
+            "POST",
+            "/v1/memories/bulk/preview",
+            {
+                "operation": "patch",
+                "selector": {
+                    "character_id": self.character["id"],
+                    "text_contains": "tea",
+                },
+                "patch": {"importance": 0.9},
+            },
+        )
+        self.assertEqual(preview[0], 200)
+        self.assertEqual(preview[1]["matched"], 1)
+
+        applied = self._request(
+            "PATCH",
+            "/v1/memories/bulk",
+            {
+                "operation": "patch",
+                "selector": {
+                    "character_id": self.character["id"],
+                    "text_contains": "tea",
+                },
+                "patch": {"importance": 0.9},
+                "confirmation_token": preview[1]["confirmation_token"],
+            },
+        )
+        self.assertEqual(applied[0], 200, applied[1])
+        self.assertEqual(applied[1]["applied"], 1)
+
+        deleted = self._request(
+            "DELETE", f"/v1/memories/{preview[1]['samples'][0]['id']}"
+        )
+        self.assertEqual(deleted[0], 200)
+        stopped = self._request(
+            "POST",
+            "/v1/memories/undo",
+            {"undo_token": deleted[1]["undo_token"]},
+        )
+        self.assertEqual(stopped[0], 200)
+        self.assertEqual(stopped[1]["restored"], 1)
+
+        removed = self._request(
+            "DELETE",
+            f"/v1/memories/do-not-remember/{created[1]['pattern']['id']}",
+        )
+        self.assertEqual(removed[0], 200)
+        self.assertEqual(
+            self._request("GET", "/v1/memories/do-not-remember")[1]["count"], 0
+        )
+
+
 class SessionCachingTests(unittest.TestCase):
     """Session responses carry bearer tokens; they must never be cached."""
 

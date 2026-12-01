@@ -26,13 +26,32 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import __version__, dsar
 from .auth import (
     ROLES,
+    ControlTokenExpired,
     authenticate,
     current_principal,
     current_tenant,
     require_role,
     reset_principal,
     set_principal,
+    sign_control,
     sign_session,
+    verify_control,
+)
+from .controls import (
+    FORGET_TOPIC_MAX_CANDIDATES,
+    FORGET_TOPIC_POLICY,
+    FORGET_TOPIC_POLICY_VERSION,
+    FORGET_TOPIC_THRESHOLD,
+    MAX_PATTERN_LENGTH,
+    MAX_PATTERN_TOKENS,
+    UNDO_WINDOW_SECONDS,
+    match_topic,
+    normalize_pattern,
+    pattern_matches,
+    pattern_tokens,
+    pattern_warning,
+    restore_tombstone,
+    soft_delete,
 )
 from .embeddings import EmbeddingProvider, build_provider
 from .errors import ApiError, Forbidden, LaresError
@@ -47,13 +66,14 @@ from .maintenance import (
 )
 from .memory import (
     DEFAULT_HALF_LIFE,
+    SCOPES,
     WritePlan,
     fork,
+    memory_scope,
     new_memory,
     plan_writes,
     retrieve_with_candidates,
     rollback,
-    tombstone,
 )
 from .memory import (
     score as memory_score,
@@ -98,6 +118,17 @@ SUPPORT_REPLY = (
     "services."
 )
 
+MAX_BULK_MEMORIES = 200
+BULK_PREVIEW_SAMPLES = 20
+BULK_PREVIEW_DIFFS = 50
+BULK_CONFIRM_TTL = 300
+BULK_PATCH_FIELDS = ("text", "importance", "pinned")
+FORGET_TOPIC_PREVIEW_SAMPLES = 50
+FORGET_TOPIC_CONFIRM_TTL = 300
+MAX_FORGET_TOPIC_LENGTH = 200
+MAX_UNDO_TOKEN_LENGTH = 200
+MAX_DO_NOT_REMEMBER = 200
+
 POLICY_FALLBACK_REPLY = (
     "I'd rather not go there. Let's talk about something else — "
     "how has your day been?"
@@ -140,6 +171,13 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "memories", "{memory_id}"),
     ("v1", "memories", "{memory_id}", "pin"),
     ("v1", "memories", "{memory_id}", "unpin"),
+    ("v1", "memories", "bulk"),
+    ("v1", "memories", "bulk", "preview"),
+    ("v1", "memories", "forget-topic"),
+    ("v1", "memories", "forget-topic", "preview"),
+    ("v1", "memories", "undo"),
+    ("v1", "memories", "do-not-remember"),
+    ("v1", "memories", "do-not-remember", "{pattern_id}"),
     ("v1", "dsar", "{user_id}", "export"),
     ("v1", "dsar", "{user_id}", "erase"),
     ("v1", "maintenance", "run"),
@@ -230,6 +268,10 @@ class App:
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
+        # Bulk/undo confirmations are signed even when the deployment runs
+        # without auth (local dev): an unauthenticated operator must not be able
+        # to forge a "confirmed" bulk delete by editing the request body.
+        self._control_secret = auth_secret or uuid.uuid4().hex
         self.stripe_webhook_secret = stripe_webhook_secret
         self.webhook_tolerance = max(0, int(webhook_tolerance))
         self.oidc_verifier = oidc_verifier
@@ -516,11 +558,43 @@ class App:
         )
 
     def _plan_extraction(self, record: ExtractionRecord) -> WritePlan:
-        """Plan the write pipeline without applying it."""
+        """Plan the write pipeline without applying it.
 
-        return plan_writes(
+        Do-not-remember rules are admission control, so they are applied to the
+        extracted candidates **before** reconciliation: a blocked candidate can
+        neither be written nor supersede an existing preference. Rejected rows
+        keep a hash and the rule id, never the candidate text.
+        """
+
+        candidates = extract_memories(record.text)
+        patterns = self._patterns_for_user(record.user_id)
+        kept: List[Dict[str, Any]] = []
+        rejected: List[Dict[str, Any]] = []
+        for candidate in candidates:
+            text = str(candidate.get("text") or "")
+            hit = next(
+                (
+                    rule
+                    for rule in patterns
+                    if pattern_matches(rule["pattern"], text)
+                ),
+                None,
+            )
+            if hit is None:
+                kept.append(candidate)
+            else:
+                rejected.append(
+                    {
+                        "reason": "do_not_remember",
+                        "pattern_id": hit["id"],
+                        "text_hash": hashlib.sha256(
+                            text.encode("utf-8")
+                        ).hexdigest(),
+                    }
+                )
+        plan = plan_writes(
             self.repo.list_memories(record.character_id, record.branch_id),
-            extract_memories(record.text),
+            kept,
             branch_id=record.branch_id,
             source_turn=record.turn,
             source_id=record.source_id,
@@ -530,6 +604,22 @@ class App:
                 "user_id": record.user_id,
             },
         )
+        plan.skipped.extend(rejected)
+        return plan
+
+    def _patterns_for_user(self, user_id: str) -> List[Dict[str, Any]]:
+        list_patterns = getattr(self.repo, "list_memory_patterns", None)
+        if list_patterns is None:
+            return []
+        try:
+            rows = list_patterns(
+                tenant_id=current_tenant(),
+                user_id=str(user_id),
+                limit=MAX_DO_NOT_REMEMBER,
+            )
+        except Exception:  # pragma: no cover - defensive adapter failure
+            return []
+        return [row for row in rows if isinstance(row, dict)]
 
     def _apply_plan(
         self, plan: WritePlan, record: ExtractionRecord
@@ -549,6 +639,7 @@ class App:
                 self._append_event(
                     "memory.written",
                     {
+                        "user_id": record.user_id,
                         "ids": [memory.id for memory in plan.writes],
                         "turn": record.turn,
                     },
@@ -558,16 +649,50 @@ class App:
                 self._append_event(
                     "memory.superseded",
                     {
+                        "user_id": record.user_id,
                         "ids": [memory.id for memory in plan.superseded],
                         "reason": "contradiction",
                     },
                     session_id=record.conversation_id,
                 )
 
+            rejected = [
+                row
+                for row in plan.skipped
+                if row.get("reason") == "do_not_remember"
+            ]
+            if rejected:
+                self.metrics.inc(
+                    "lares_memory_rejected_total",
+                    labels={"reason": "do_not_remember"},
+                )
+                self._append_event(
+                    "memory.rejected",
+                    {
+                        "user_id": record.user_id,
+                        "reason": "do_not_remember",
+                        "count": len(rejected),
+                        "pattern_ids": sorted(
+                            {
+                                str(row.get("pattern_id"))
+                                for row in rejected
+                                if row.get("pattern_id")
+                            }
+                        ),
+                        "text_hashes": [
+                            str(row.get("text_hash"))
+                            for row in rejected
+                            if row.get("text_hash")
+                        ],
+                    },
+                    session_id=record.conversation_id,
+                )
+
             summary = {
                 "written": len(plan.writes),
-                "skipped": len(plan.skipped),
+                "skipped": len(plan.skipped) - len(rejected),
                 "superseded": len(plan.superseded),
+                "rejected": len(rejected),
             }
             if plan.writes or plan.skipped or plan.superseded:
                 self._append_event(
@@ -1785,10 +1910,29 @@ class App:
         character_id = memory.meta.get("character_id")
         if current_principal() and character_id:
             self._require_character(str(character_id))
-        tombstone(memory)
+        now = self.now()
+        token = uuid.uuid4().hex
+        actor = str(current_principal().get("sub") or "operator")
+        revision = int(memory.meta.get("revision") or 0)
+        soft_delete(memory, token=token, now=now, actor=actor)
+        memory.meta["previous_revision"] = revision
+        memory.meta["tombstone_reason"] = "delete"
+        memory.meta["revision"] = revision + 1
         self.repo.save_memory(memory)
-        self._append_event("memory.tombstoned", {"id": memory.id})
-        return {"memory": memory.to_dict()}
+        self._append_event(
+            "memory.tombstoned",
+            {
+                "user_id": memory.meta.get("user_id"),
+                "actor": actor,
+                "id": memory.id,
+                "undo_token": token,
+            },
+        )
+        return {
+            "memory": memory.to_dict(),
+            "undo_token": token,
+            "undo_expires_at": now + UNDO_WINDOW_SECONDS,
+        }
 
     def pin_memory(self, memory_id: str, *, pinned: bool) -> Dict[str, Any]:
         """Pin (or unpin) a relic. Pinned relics never decay."""
@@ -1809,6 +1953,839 @@ class App:
             "memory.pinned" if pinned else "memory.unpinned", {"id": memory.id}
         )
         return {"memory": memory.to_dict()}
+
+    # --------------------------------------------------------- bulk memory ops
+    def preview_bulk_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve a bulk selector and return a signed, preview-only plan."""
+
+        return self._bulk_memories(payload, execute=False)
+
+    def bulk_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Execute a previously previewed bulk plan.
+
+        The signed token is the source of truth for which ids may change: a
+        filter is re-evaluated only at preview time, so a turn created between
+        preview and confirmation can never be swept in silently.
+        """
+
+        return self._bulk_memories(payload, execute=True)
+
+    def _bulk_memories(
+        self, payload: Dict[str, Any], *, execute: bool
+    ) -> Dict[str, Any]:
+        operation = require_str(payload, "operation", max_length=16).lower()
+        if operation not in ("patch", "delete"):
+            raise ApiError(400, "bad_request", "operation must be patch or delete")
+
+        selector = payload.get("selector")
+        if selector is None:
+            selector = payload.get("filter") or {}
+        if not isinstance(selector, dict):
+            raise ApiError(400, "bad_request", "selector must be an object")
+        selector = dict(selector)
+        ids = payload.get("ids")
+        if ids is not None:
+            if not isinstance(ids, list) or not all(
+                isinstance(item, str) for item in ids
+            ):
+                raise ApiError(400, "bad_request", "ids must be a list of strings")
+            selector["ids"] = list(ids)
+        if not selector:
+            raise ApiError(
+                400,
+                "bad_request",
+                "selector or ids is required for a bulk operation",
+            )
+
+        patch: Dict[str, Any] = {}
+        if operation == "patch":
+            patch = self._bulk_patch(payload.get("patch"))
+        elif "patch" in payload:
+            raise ApiError(400, "bad_request", "delete does not accept a patch")
+        hard = payload.get("hard", False)
+        if not isinstance(hard, bool):
+            raise ApiError(400, "bad_request", "hard must be a boolean")
+        if hard and operation != "delete":
+            raise ApiError(400, "bad_request", "hard is only valid for delete")
+
+        request_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "operation": operation,
+                    "selector": selector,
+                    "patch": patch,
+                    "hard": hard,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        actor = str(current_principal().get("sub") or "operator")
+
+        if execute:
+            token = require_str(
+                payload, "confirmation_token", max_length=500000
+            )
+            try:
+                claims = verify_control(
+                    token, self._control_secret, now=self.now()
+                )
+            except ControlTokenExpired as error:
+                raise ApiError(410, "confirmation_expired", str(error))
+            except Exception as error:
+                raise ApiError(403, "invalid_confirmation", str(error))
+            if claims.get("kind") != "memory.bulk":
+                raise ApiError(403, "invalid_confirmation", "wrong token kind")
+            if claims.get("tenant") != current_tenant():
+                raise ApiError(403, "invalid_confirmation", "tenant mismatch")
+            if str(claims.get("sub") or "") != str(
+                current_principal().get("sub") or ""
+            ):
+                raise ApiError(403, "invalid_confirmation", "principal mismatch")
+            if claims.get("request_hash") != request_hash:
+                raise ApiError(
+                    403,
+                    "invalid_confirmation",
+                    "confirmation does not match this request",
+                )
+            selected_ids = [str(item) for item in claims.get("ids") or []]
+            expected = {
+                str(key): str(value)
+                for key, value in (claims.get("expected") or {}).items()
+            }
+            return self._apply_bulk(
+                operation,
+                selected_ids,
+                expected,
+                patch,
+                actor=actor,
+                decision_id=str(claims.get("decision_id") or ""),
+                hard=bool(claims.get("hard")),
+            )
+
+        selected, missing = self._select_bulk_memories(selector)
+        truncated = len(selected) > MAX_BULK_MEMORIES
+        selected = selected[:MAX_BULK_MEMORIES]
+        expected = {
+            memory.id: self._bulk_state(memory)
+            for memory in selected
+        }
+        decision_id = hashlib.sha256(
+            (
+                request_hash
+                + ":"
+                + ",".join(sorted(expected))
+            ).encode("utf-8")
+        ).hexdigest()
+        token, expires_at = sign_control(
+            {
+                "kind": "memory.bulk",
+                "tenant": current_tenant(),
+                "sub": str(current_principal().get("sub") or ""),
+                "operation": operation,
+                "ids": [memory.id for memory in selected],
+                "expected": expected,
+                "patch": patch,
+                "hard": hard,
+                "request_hash": request_hash,
+                "decision_id": decision_id,
+            },
+            self._control_secret,
+            ttl=BULK_CONFIRM_TTL,
+            now=self.now(),
+        )
+        self._append_event(
+            "memory.bulk_previewed",
+            {
+                "user_id": actor if actor != "operator" else None,
+                "operation": operation,
+                "matched": len(selected),
+                "missing": len(missing),
+                "truncated": truncated,
+                "hard": hard,
+                "decision_id": decision_id,
+            },
+        )
+        result: Dict[str, Any] = {
+            "operation": operation,
+            "matched": len(selected),
+            "truncated": truncated,
+            "missing_ids": missing,
+            "hard": hard,
+            "decision_id": decision_id,
+            "confirmation_token": token,
+            "expires_at": expires_at,
+            "samples": [memory.to_dict() for memory in selected[:BULK_PREVIEW_SAMPLES]],
+            "diffs": [
+                self._bulk_diff(memory, operation, patch, hard=hard)
+                for memory in selected[:BULK_PREVIEW_DIFFS]
+            ],
+        }
+        if len(selected) > BULK_PREVIEW_DIFFS:
+            result["diffs_truncated"] = True
+        return result
+
+    def _bulk_patch(self, raw: Any) -> Dict[str, Any]:
+        if not isinstance(raw, dict) or not raw:
+            raise ApiError(400, "bad_request", "patch must be a non-empty object")
+        unknown = sorted(set(raw) - set(BULK_PATCH_FIELDS))
+        if unknown:
+            raise ApiError(
+                400,
+                "bad_request",
+                "unsupported patch field: " + ", ".join(unknown),
+            )
+        patch: Dict[str, Any] = {}
+        if "text" in raw:
+            patch["text"] = require_str(raw, "text", max_length=MAX_TEXT)
+        if "importance" in raw:
+            patch["importance"] = require_number(
+                raw, "importance", minimum=0.0, maximum=1.0
+            )
+        if "pinned" in raw:
+            if not isinstance(raw["pinned"], bool):
+                raise ApiError(400, "bad_request", "pinned must be a boolean")
+            patch["pinned"] = raw["pinned"]
+        return patch
+
+    def _visible_memory(self, memory: Any) -> bool:
+        owner_tenant = memory.meta.get("tenant_id")
+        if owner_tenant is not None and str(owner_tenant) != current_tenant():
+            return False
+        character_id = memory.meta.get("character_id")
+        if character_id:
+            try:
+                self._require_character(str(character_id))
+            except ApiError:
+                return False
+        return True
+
+    def _select_bulk_memories(
+        self, selector: Dict[str, Any]
+    ) -> Tuple[List[Any], List[str]]:
+        requested = selector.get("ids")
+        missing: List[str] = []
+        selected: List[Any] = []
+        if requested is not None:
+            if not isinstance(requested, list) or not all(
+                isinstance(item, str) for item in requested
+            ):
+                raise ApiError(400, "bad_request", "ids must be a list of strings")
+            if len(selector) > 1:
+                raise ApiError(
+                    400,
+                    "bad_request",
+                    "ids cannot be combined with filter fields",
+                )
+            if len(requested) > MAX_BULK_MEMORIES * 4:
+                raise ApiError(
+                    400,
+                    "bad_request",
+                    "too many ids; preview at most {} at a time".format(
+                        MAX_BULK_MEMORIES * 4
+                    ),
+                )
+            for memory_id in dict.fromkeys(requested):
+                memory = self.repo.get_memory(memory_id)
+                if memory is None or not self._visible_memory(memory):
+                    missing.append(memory_id)
+                else:
+                    selected.append(memory)
+            selected.sort(key=lambda item: (item.created_at, item.id))
+            return selected, missing
+
+        character_id = selector.get("character_id")
+        if character_id is not None:
+            if not isinstance(character_id, str):
+                raise ApiError(400, "bad_request", "character_id must be a string")
+            self._require_character(character_id)
+            pool = self.repo.list_memories(character_id, include_all=True)
+        else:
+            pool = self.repo.list_memories(include_all=True)
+
+        status = selector.get("status", "active")
+        if status not in set(("active", "superseded", "tombstoned", "any")):
+            raise ApiError(400, "bad_request", "invalid status filter")
+        branch = selector.get("branch")
+        kinds = selector.get("kinds")
+        if kinds is not None:
+            if not isinstance(kinds, list) or not all(
+                isinstance(item, str) for item in kinds
+            ):
+                raise ApiError(400, "bad_request", "kinds must be a list")
+            allowed_kinds = set(kinds)
+        else:
+            allowed_kinds = None
+        scope = selector.get("scope")
+        if scope is not None and scope not in SCOPES:
+            raise ApiError(400, "bad_request", "invalid scope")
+        scope_id = selector.get("scope_id")
+        text_contains = selector.get("text_contains")
+        if text_contains is not None:
+            if not isinstance(text_contains, str) or not text_contains.strip():
+                raise ApiError(400, "bad_request", "text_contains must be text")
+            if len(text_contains) > 200:
+                raise ApiError(
+                    400, "bad_request", "text_contains is capped at 200 chars"
+                )
+            needle = text_contains.casefold()
+        else:
+            needle = None
+        pinned = selector.get("pinned")
+        if pinned is not None and not isinstance(pinned, bool):
+            raise ApiError(400, "bad_request", "pinned must be a boolean")
+
+        for memory in pool:
+            if status != "any" and memory.status != status:
+                continue
+            if branch is not None and memory.branch_id != branch:
+                continue
+            if allowed_kinds is not None and memory.kind not in allowed_kinds:
+                continue
+            if scope is not None and memory_scope(memory) != scope:
+                continue
+            if scope_id is not None and str(
+                memory.meta.get("scope_id") or ""
+            ) != str(scope_id):
+                continue
+            if pinned is not None and bool(memory.meta.get("pinned")) != pinned:
+                continue
+            if needle is not None and needle not in (memory.text or "").casefold():
+                continue
+            if not self._visible_memory(memory):
+                continue
+            selected.append(memory)
+        selected.sort(key=lambda item: (item.created_at, item.id))
+        return selected, missing
+
+    @staticmethod
+    def _bulk_state(memory: Any) -> str:
+        """A content hash a preview can compare-and-set against.
+
+        It covers every field a bulk patch can change plus the rest of
+        ``meta``, so a concurrent pin, correction, or tombstone invalidates the
+        preview even though the counter is only used for display.
+        """
+
+        payload = {
+            "kind": memory.kind,
+            "text": memory.text,
+            "importance": round(float(memory.importance), 6),
+            "confidence": round(float(memory.confidence), 6),
+            "status": memory.status,
+            "meta": {
+                key: value
+                for key, value in (memory.meta or {}).items()
+                if key not in ("revision", "updated_at", "updated_by")
+            },
+        }
+        return hashlib.sha256(
+            json.dumps(
+                payload, sort_keys=True, ensure_ascii=False, default=str
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+    @staticmethod
+    def _bulk_diff(
+        memory: Any, operation: str, patch: Dict[str, Any], *, hard: bool = False
+    ) -> Dict[str, Any]:
+        before = {
+            "text": memory.text,
+            "importance": memory.importance,
+            "pinned": bool(memory.meta.get("pinned")),
+            "status": memory.status,
+            "state_hash": App._bulk_state(memory),
+        }
+        if operation == "delete":
+            after = {
+                **before,
+                "status": "deleted" if hard else "tombstoned",
+                "hard": hard,
+            }
+        else:
+            after = dict(before)
+            after.update(patch)
+        return {"id": memory.id, "before": before, "after": after}
+
+    def _apply_bulk(
+        self,
+        operation: str,
+        ids: List[str],
+        expected: Dict[str, str],
+        patch: Dict[str, Any],
+        *,
+        actor: str,
+        decision_id: str,
+        hard: bool = False,
+    ) -> Dict[str, Any]:
+        now = self.now()
+        results: List[Dict[str, Any]] = []
+        changed: List[Any] = []
+        changed_text = False
+        counts = {"applied": 0, "conflict": 0, "not_found": 0, "failed": 0}
+        undo_token = None
+        if operation == "delete" and not hard:
+            undo_token = uuid.uuid4().hex
+        for memory_id in ids:
+            memory = self.repo.get_memory(memory_id)
+            if memory is None or not self._visible_memory(memory):
+                counts["not_found"] += 1
+                results.append({"id": memory_id, "status": "not_found"})
+                continue
+            state = self._bulk_state(memory)
+            if state != expected.get(memory_id, state):
+                counts["conflict"] += 1
+                results.append(
+                    {
+                        "id": memory_id,
+                        "status": "conflict",
+                        "expected_state": expected.get(memory_id),
+                        "actual_state": state,
+                    }
+                )
+                continue
+            revision = int(memory.meta.get("revision") or 0)
+            try:
+                if operation == "patch":
+                    if "text" in patch:
+                        memory.text = str(patch["text"])
+                        changed_text = True
+                    if "importance" in patch:
+                        memory.importance = float(patch["importance"])
+                    if "pinned" in patch:
+                        if patch["pinned"]:
+                            memory.meta["pinned"] = True
+                        else:
+                            memory.meta.pop("pinned", None)
+                    memory.meta["updated_at"] = now
+                    memory.meta["updated_by"] = actor
+                    memory.meta["revision"] = revision + 1
+                    self.repo.save_memory(memory)
+                    changed.append(memory)
+                    counts["applied"] += 1
+                    results.append(
+                        {
+                            "id": memory_id,
+                            "status": "applied",
+                            "revision": revision + 1,
+                        }
+                    )
+                    continue
+                if hard:
+                    delete = getattr(self.repo, "delete_memory", None)
+                    if delete is None:  # pragma: no cover - contract guard
+                        raise RuntimeError("repository has no hard delete")
+                    if not delete(memory_id):
+                        counts["not_found"] += 1
+                        results.append({"id": memory_id, "status": "not_found"})
+                        continue
+                    changed.append(memory)
+                    counts["applied"] += 1
+                    results.append(
+                        {"id": memory_id, "status": "deleted", "hard": True}
+                    )
+                    continue
+                # Soft delete: the tombstone carries the exact prior meta and a
+                # 24-hour undo token. The revision bump only guards later edits;
+                # undo restores the prior revision from previous_meta.
+                soft_delete(memory, token=str(undo_token), now=now, actor=actor)
+                memory.meta["previous_revision"] = revision
+                memory.meta["tombstone_reason"] = "bulk delete"
+                memory.meta["revision"] = revision + 1
+                self.repo.save_memory(memory)
+                changed.append(memory)
+                counts["applied"] += 1
+                results.append(
+                    {
+                        "id": memory_id,
+                        "status": "applied",
+                        "revision": revision + 1,
+                        "undo_token": undo_token,
+                    }
+                )
+            except Exception as error:  # one bad row must not abort the rest
+                counts["failed"] += 1
+                results.append(
+                    {
+                        "id": memory_id,
+                        "status": "failed",
+                        "error": type(error).__name__,
+                    }
+                )
+        if changed_text:
+            self._embed_and_store(
+                [memory for memory in changed if memory.status == "active"]
+            )
+        # Events are attributed to the relic owner so the subject's activity
+        # feed and DSAR erase both see them; the actor is recorded separately.
+        groups: Dict[Optional[str], List[str]] = {}
+        for memory in changed:
+            owner = memory.meta.get("user_id")
+            groups.setdefault(str(owner) if owner else None, []).append(memory.id)
+        for owner, changed_ids in groups.items():
+            self._append_event(
+                "memory.bulk_patched"
+                if operation == "patch"
+                else ("memory.bulk_purged" if hard else "memory.bulk_deleted"),
+                {
+                    "user_id": owner,
+                    "actor": actor,
+                    "ids": changed_ids,
+                    "applied": len(changed_ids),
+                    "conflict": counts["conflict"],
+                    "not_found": counts["not_found"],
+                    "failed": counts["failed"],
+                    "hard": hard,
+                    "decision_id": decision_id,
+                    **({"undo_token": undo_token} if undo_token else {}),
+                },
+            )
+        response: Dict[str, Any] = {
+            "operation": operation,
+            "results": results,
+            "applied": counts["applied"],
+            "conflict": counts["conflict"],
+            "not_found": counts["not_found"],
+            "failed": counts["failed"],
+            "hard": hard,
+            "decision_id": decision_id,
+        }
+        if undo_token:
+            response["undo_token"] = undo_token
+            response["undo_expires_at"] = now + UNDO_WINDOW_SECONDS
+        return response
+
+    # ---------------------------------------------------------- forget topic
+    def preview_forget_topic(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Preview the cluster a ``forget-topic`` request would delete."""
+
+        return self._forget_topic(payload, execute=False)
+
+    def forget_topic(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Execute a previously previewed ``forget-topic`` plan."""
+
+        return self._forget_topic(payload, execute=True)
+
+    def _forget_topic(
+        self, payload: Dict[str, Any], *, execute: bool
+    ) -> Dict[str, Any]:
+        topic = require_str(payload, "topic", max_length=MAX_FORGET_TOPIC_LENGTH)
+        selector = payload.get("selector") or {}
+        if not isinstance(selector, dict):
+            raise ApiError(400, "bad_request", "selector must be an object")
+        selector = dict(selector)
+        selector["status"] = "active"
+        raw_threshold = payload.get("threshold", FORGET_TOPIC_THRESHOLD)
+        if isinstance(raw_threshold, bool) or not isinstance(
+            raw_threshold, (int, float)
+        ):
+            raise ApiError(400, "bad_request", "threshold must be a number")
+        threshold = float(raw_threshold)
+        if not 0.0 < threshold <= 1.0:
+            raise ApiError(400, "bad_request", "threshold must be in (0, 1]")
+
+        request_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "topic_hash": hashlib.sha256(
+                        normalize_pattern(topic).encode("utf-8")
+                    ).hexdigest(),
+                    "selector": selector,
+                    "threshold": threshold,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        actor = str(current_principal().get("sub") or "operator")
+
+        if execute:
+            token = require_str(
+                payload, "confirmation_token", max_length=500000
+            )
+            try:
+                claims = verify_control(
+                    token, self._control_secret, now=self.now()
+                )
+            except ControlTokenExpired as error:
+                raise ApiError(410, "confirmation_expired", str(error))
+            except Exception as error:
+                raise ApiError(403, "invalid_confirmation", str(error))
+            if claims.get("kind") != "memory.forget_topic":
+                raise ApiError(403, "invalid_confirmation", "wrong token kind")
+            if claims.get("tenant") != current_tenant():
+                raise ApiError(403, "invalid_confirmation", "tenant mismatch")
+            if str(claims.get("sub") or "") != str(
+                current_principal().get("sub") or ""
+            ):
+                raise ApiError(403, "invalid_confirmation", "principal mismatch")
+            if claims.get("request_hash") != request_hash:
+                raise ApiError(
+                    403,
+                    "invalid_confirmation",
+                    "confirmation does not match this request",
+                )
+            ids = [str(item) for item in claims.get("ids") or []]
+            expected = {
+                str(key): str(value)
+                for key, value in (claims.get("expected") or {}).items()
+            }
+            result = self._apply_bulk(
+                "delete",
+                ids,
+                expected,
+                {},
+                actor=actor,
+                decision_id=str(claims.get("decision_id") or ""),
+            )
+            result["topic"] = topic
+            return result
+
+        selected, missing = self._select_bulk_memories(selector)
+        embeddings = None
+        get_embeddings = getattr(self.repo, "get_embeddings", None)
+        if get_embeddings is not None and selected:
+            try:
+                embeddings = get_embeddings([memory.id for memory in selected])
+            except Exception:  # pragma: no cover - defensive adapter failure
+                embeddings = None
+        vectors = self._embed_texts([topic])
+        topic_vector = vectors[0] if vectors else None
+        matches = match_topic(
+            selected,
+            topic,
+            topic_vector=topic_vector,
+            embeddings=embeddings,
+            threshold=threshold,
+            limit=FORGET_TOPIC_MAX_CANDIDATES + 1,
+        )
+        truncated = len(matches) > FORGET_TOPIC_MAX_CANDIDATES
+        matches = matches[:FORGET_TOPIC_MAX_CANDIDATES]
+        expected = {
+            row["id"]: self._bulk_state(
+                next(memory for memory in selected if memory.id == row["id"])
+            )
+            for row in matches
+        }
+        decision_id = hashlib.sha256(
+            (
+                request_hash
+                + ":"
+                + ",".join(sorted(expected))
+                + f":{FORGET_TOPIC_POLICY}:{FORGET_TOPIC_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
+        token, expires_at = sign_control(
+            {
+                "kind": "memory.forget_topic",
+                "tenant": current_tenant(),
+                "sub": str(current_principal().get("sub") or ""),
+                "ids": [row["id"] for row in matches],
+                "expected": expected,
+                "request_hash": request_hash,
+                "decision_id": decision_id,
+            },
+            self._control_secret,
+            ttl=FORGET_TOPIC_CONFIRM_TTL,
+            now=self.now(),
+        )
+        self._append_event(
+            "memory.forget_topic_previewed",
+            {
+                "user_id": actor if actor != "operator" else None,
+                "topic_hash": hashlib.sha256(
+                    normalize_pattern(topic).encode("utf-8")
+                ).hexdigest(),
+                "matched": len(matches),
+                "missing": len(missing),
+                "truncated": truncated,
+                "threshold": threshold,
+                "policy": FORGET_TOPIC_POLICY,
+                "policy_version": FORGET_TOPIC_POLICY_VERSION,
+                "decision_id": decision_id,
+            },
+        )
+        return {
+            "topic": topic,
+            "matched": len(matches),
+            "truncated": truncated,
+            "missing_ids": missing,
+            "threshold": threshold,
+            "policy": FORGET_TOPIC_POLICY,
+            "policy_version": FORGET_TOPIC_POLICY_VERSION,
+            "decision_id": decision_id,
+            "confirmation_token": token,
+            "expires_at": expires_at,
+            "samples": matches[:FORGET_TOPIC_PREVIEW_SAMPLES],
+            "diffs": [
+                self._bulk_diff(
+                    next(memory for memory in selected if memory.id == row["id"]),
+                    "delete",
+                    {},
+                )
+                for row in matches[:BULK_PREVIEW_DIFFS]
+            ],
+        }
+
+    # ------------------------------------------------------------------ undo
+    def undo_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Restore every tombstone carrying ``undo_token`` within 24 hours.
+
+        Rows past the window are reported, not silently restored. If nothing is
+        restorable the response is ``410 undo_expired`` with the token, the
+        expired ids, and an audit event, so a caller can distinguish "too late"
+        from "no such tombstone".
+        """
+
+        token = require_str(payload, "undo_token", max_length=MAX_UNDO_TOKEN_LENGTH)
+        now = self.now()
+        actor = str(current_principal().get("sub") or "operator")
+        matched = [
+            memory
+            for memory in self.repo.list_memories(include_all=True)
+            if str(memory.meta.get("undo_token") or "") == token
+            and self._visible_memory(memory)
+        ]
+        restored: List[Any] = []
+        expired: List[Any] = []
+        for memory in matched:
+            if restore_tombstone(memory, now=now, window=UNDO_WINDOW_SECONDS):
+                self.repo.save_memory(memory)
+                restored.append(memory)
+            else:
+                expired.append(memory)
+
+        if not restored:
+            decision_id = hashlib.sha256(
+                (token + ":" + ",".join(sorted(memory.id for memory in expired))).encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+            self._append_event(
+                "memory.undo_failed",
+                {
+                    "user_id": (
+                        expired[0].meta.get("user_id") if expired else None
+                    ),
+                    "actor": actor,
+                    "expired_ids": [memory.id for memory in expired],
+                    "reason": "undo_expired",
+                    "decision_id": decision_id,
+                },
+            )
+            raise ApiError(
+                410,
+                "undo_expired",
+                "no restorable tombstone for that token",
+                extra={
+                    "undo_token": token,
+                    "restored": 0,
+                    "expired": len(expired),
+                    "expired_ids": [memory.id for memory in expired],
+                    "decision_id": decision_id,
+                },
+            )
+
+        owners: Dict[Optional[str], List[str]] = {}
+        for memory in restored:
+            owner = memory.meta.get("user_id")
+            owners.setdefault(str(owner) if owner else None, []).append(memory.id)
+        for owner, ids in owners.items():
+            self._append_event(
+                "memory.undo",
+                {
+                    "user_id": owner,
+                    "actor": actor,
+                    "ids": ids,
+                    "expired_ids": [memory.id for memory in expired],
+                    "undo_token": token,
+                },
+            )
+        return {
+            "undo_token": token,
+            "restored": len(restored),
+            "expired": len(expired),
+            "restored_ids": [memory.id for memory in restored],
+            "expired_ids": [memory.id for memory in expired],
+        }
+
+    # ------------------------------------------------------- do-not-remember
+    def _pattern_owner(self, payload: Optional[Dict[str, Any]] = None) -> str:
+        subject = current_principal().get("sub")
+        if subject:
+            return str(subject)
+        if payload is not None and payload.get("user_id"):
+            return str(payload["user_id"])
+        return "keeper"
+
+    def create_do_not_remember(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        pattern = require_str(
+            payload, "pattern", max_length=MAX_PATTERN_LENGTH
+        )
+        normalized = normalize_pattern(pattern)
+        if len(pattern_tokens(normalized)) > MAX_PATTERN_TOKENS:
+            raise ApiError(
+                400,
+                "bad_request",
+                "pattern is capped at {} tokens".format(MAX_PATTERN_TOKENS),
+            )
+        owner = self._pattern_owner(payload)
+        warning = pattern_warning(normalized)
+        reason = payload.get("reason")
+        meta: Dict[str, Any] = {}
+        if reason is not None:
+            meta["reason"] = require_str(
+                payload, "reason", max_length=MAX_REASON
+            )
+        saved = self.repo.save_memory_pattern(
+            {
+                "tenant_id": current_tenant(),
+                "user_id": owner,
+                "pattern": normalized,
+                "warning": warning,
+                "created_at": self.now(),
+                "meta": meta,
+            }
+        )
+        self._append_event(
+            "memory.pattern_added",
+            {
+                "user_id": owner,
+                "actor": str(current_principal().get("sub") or "operator"),
+                "pattern_id": saved["id"],
+                "pattern_hash": hashlib.sha256(
+                    normalized.encode("utf-8")
+                ).hexdigest(),
+                "warning": bool(warning),
+            },
+        )
+        return {"pattern": saved, "warning": warning}
+
+    def list_do_not_remember(self, limit: int = MAX_DO_NOT_REMEMBER) -> Dict[str, Any]:
+        owner = self._pattern_owner()
+        rows = self.repo.list_memory_patterns(
+            tenant_id=current_tenant(), user_id=owner, limit=limit
+        )
+        return {"patterns": rows, "count": len(rows)}
+
+    def delete_do_not_remember(self, pattern_id: str) -> Dict[str, Any]:
+        owner = self._pattern_owner()
+        rows = self.repo.list_memory_patterns(
+            tenant_id=current_tenant(), user_id=owner, limit=MAX_DO_NOT_REMEMBER
+        )
+        target = next((row for row in rows if row["id"] == pattern_id), None)
+        if target is None:
+            raise ApiError(404, "not_found", "pattern not found")
+        self.repo.delete_memory_pattern(pattern_id)
+        self._append_event(
+            "memory.pattern_removed",
+            {
+                "user_id": owner,
+                "actor": str(current_principal().get("sub") or "operator"),
+                "pattern_id": pattern_id,
+            },
+        )
+        return {"deleted": True, "pattern_id": pattern_id}
 
     # ------------------------------------------------------------- maintenance
     def run_maintenance(
@@ -1934,6 +2911,7 @@ class App:
             "usage": False,
             "traces": False,
             "retrievals": False,
+            "patterns": False,
         }
 
         transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
@@ -2001,6 +2979,10 @@ class App:
             or row.get("conversation_id") in conversation_ids
         ]
 
+        pattern_rows = self.repo.list_memory_patterns(user_id=user_id, limit=cap)
+        truncated["patterns"] = len(pattern_rows) >= cap
+        patterns = pattern_rows
+
         return {
             "generated_at": now,
             "user_id": user_id,
@@ -2017,6 +2999,7 @@ class App:
             "usage": usage,
             "traces": traces,
             "retrievals": retrievals,
+            "patterns": patterns,
             "truncated": truncated,
             "exemptions": dsar.export_exemptions(),
         }
@@ -2684,6 +3667,36 @@ class App:
                 and parts[3] == "rollback"
             ):
                 return 200, self.rollback_conversation(parts[2], body)
+
+            if method == "POST" and parts == ["v1", "memories", "forget-topic", "preview"]:
+                return 200, self.preview_forget_topic(body)
+
+            if method == "POST" and parts == ["v1", "memories", "forget-topic"]:
+                return 200, self.forget_topic(body)
+
+            if method == "POST" and parts == ["v1", "memories", "undo"]:
+                return 200, self.undo_memories(body)
+
+            if method == "GET" and parts == ["v1", "memories", "do-not-remember"]:
+                return 200, self.list_do_not_remember(
+                    limit=self._query_int(query, "limit", MAX_DO_NOT_REMEMBER)
+                )
+
+            if method == "POST" and parts == ["v1", "memories", "do-not-remember"]:
+                return 201, self.create_do_not_remember(body)
+
+            if (
+                method == "DELETE"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "memories", "do-not-remember"]
+            ):
+                return 200, self.delete_do_not_remember(parts[3])
+
+            if method == "POST" and parts == ["v1", "memories", "bulk", "preview"]:
+                return 200, self.preview_bulk_memories(body)
+
+            if method in ("POST", "PATCH") and parts == ["v1", "memories", "bulk"]:
+                return 200, self.bulk_memories(body)
 
             if method == "PATCH" and len(parts) == 3 and parts[:2] == ["v1", "memories"]:
                 return 200, self.correct_memory(parts[2], body)

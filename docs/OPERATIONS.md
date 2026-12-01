@@ -532,6 +532,73 @@ lares bench --suite grounding
 Questions, short greetings, and imperative openers ("Tell me…") are not scored
 as claims, so pleasantries do not inflate the unsupported rate.
 
+## Memory controls (P17)
+
+Users need to correct memory in bulk, forget a topic, and stop a fact from being
+written in the first place. Every destructive path previews first and executes
+against a signed, short-lived token so the confirmed set cannot drift.
+
+### Bulk patch and delete
+
+`POST /v1/memories/bulk/preview` resolves an explicit id list or a filter and
+returns the matched count, bounded samples/diffs, and a confirmation token
+(`BULK_CONFIRM_TTL=300s`). The token pins the exact ids and a content hash per
+row; execute never re-evaluates the filter, so a relic written between preview
+and confirmation is not swept in. Execute is per-id and reports `applied`,
+`conflict`, `not_found`, and `failed` separately: one changed or missing relic
+cannot abort the rest.
+
+Soft delete writes a tombstone carrying `deleted_at`, `deleted_by`, the exact
+`previous_meta`, and one `undo_token` for the whole batch. `POST
+/v1/memories/undo` restores every row carrying that token within 24 hours and
+reports expired ids separately (`410 undo_expired`). Hard delete is explicit
+(`hard: true`), has no undo, and is the path DSAR erase and retention use.
+
+Patch fields are `text`, `importance`, and `pinned`. A patch that changes text
+re-embeds the relic; every patch bumps `revision` and records `updated_by`.
+Bulk events are attributed to the relic owner and carry the acting principal in
+`actor`, so the subject's activity feed and DSAR erase both see them.
+
+### Forget topic
+
+`POST /v1/memories/forget-topic/preview` scores active relics against the topic
+with token Jaccard plus containment, and dense cosine when stored embeddings
+exist. The score is the maximum component; `FORGET_TOPIC_THRESHOLD=0.34` and the
+candidate pool is capped at 200. The preview returns each match's component
+breakdown and signs the exact id list. Execute deletes only those ids, so a
+newly written relic about the same topic survives until the next preview.
+
+### Do not remember
+
+`POST /v1/memories/do-not-remember` stores a normalized token pattern for the
+caller (200 characters / 24 content tokens). Rules are checked at **write
+admission**, before reconciliation: a blocked candidate is neither written nor
+allowed to supersede an existing preference. The reply still succeeds. The
+`memory.rejected` audit event carries the rule ids and SHA-256 hashes of the
+blocked text, never the text itself, and increments
+`lares_memory_rejected_total{reason="do_not_remember"}`. Patterns are matched on
+token boundaries, so `tea` does not match `teapot`. Broad rules (common words,
+very short tokens, or no searchable words) are accepted with a warning rather
+than silently ignored.
+
+```bash
+# Preview, then apply a filtered patch.
+curl -s -X POST "$BASE_URL/v1/memories/bulk/preview" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"operation":"patch","selector":{"scope":"character","text_contains":"tea"},"patch":{"pinned":true}}'
+
+# Audit one subject's memory edits.
+lares audit memory --user u1
+lares audit memory --user u1 --json
+
+# Labelled-set gate: topic precision, undo, and pattern accuracy.
+lares bench --suite controls
+```
+
+`memory_patterns` is a tenant/user row with a unique `(tenant_id, user_id,
+pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
+subject's rules and DSAR export includes a `patterns` section.
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the
