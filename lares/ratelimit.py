@@ -162,10 +162,10 @@ class SqliteRateLimitStore:
 
 POSTGRES_TAKE_SQL = """
 UPDATE rate_limit_buckets
-   SET tokens = LEAST(:burst, tokens + GREATEST(0.0, :now - updated_at) * :rate) - :cost,
-       updated_at = :now
- WHERE bucket_key = :key
-   AND LEAST(:burst, tokens + GREATEST(0.0, :now - updated_at) * :rate) >= :cost
+   SET tokens = LEAST(%(burst)s, tokens + GREATEST(0.0, %(now)s - updated_at) * %(rate)s) - %(cost)s,
+       updated_at = %(now)s
+ WHERE bucket_key = %(key)s
+   AND LEAST(%(burst)s, tokens + GREATEST(0.0, %(now)s - updated_at) * %(rate)s) >= %(cost)s
 RETURNING tokens
 """
 
