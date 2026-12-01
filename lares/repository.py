@@ -49,6 +49,7 @@ from .migrations import (
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
 from .runtime import LarState
+from .tracing import merge_trace_records
 from .usage import model_price_changed, normalize_model_price
 
 # Bumped for #105: the outbox tables moved out of the unversioned bootstrap so
@@ -210,6 +211,132 @@ def pending_migration_steps(
     """
 
     return pending_migrations(applied, versions)
+
+
+# P03 local provenance. Additive bootstrap for the same reason as the ledger:
+# the checksummed migration engine is #8. A turn row is bounded by the
+# collector before it reaches this port; the adapter still validates the shape
+# so a caller cannot store an unbounded blob.
+TRACE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS turn_traces (
+    turn_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    conversation_id TEXT,
+    turn INTEGER NOT NULL DEFAULT 0,
+    trace_id TEXT NOT NULL,
+    spans_json TEXT NOT NULL,
+    prompt_hash TEXT,
+    prompt_preview TEXT,
+    status TEXT NOT NULL DEFAULT 'ok',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_tenant_created
+    ON turn_traces(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_user_created
+    ON turn_traces(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_conversation
+    ON turn_traces(conversation_id, turn);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_trace
+    ON turn_traces(trace_id);
+"""
+
+MAX_TRACE_SPANS = 128
+MAX_TRACE_PAYLOAD_BYTES = 256 * 1024
+
+
+def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one provenance row.
+
+    The collector already caps spans; this is the port's own bound so a direct
+    adapter caller cannot write an unbounded trace. Malformed rows are a
+    ``BadRequest`` rather than a silently empty trace.
+    """
+
+    if not isinstance(trace, dict):
+        raise BadRequest("turn trace must be an object")
+    turn_id = str(trace.get("turn_id") or "").strip()
+    trace_id = str(trace.get("trace_id") or "").strip()
+    if not turn_id or not trace_id:
+        raise BadRequest("turn trace requires turn_id and trace_id")
+    if not re.match(r"^[0-9a-f]{32}$", trace_id):
+        raise BadRequest("turn trace trace_id must be 32 lowercase hex characters")
+    spans = trace.get("spans")
+    if not isinstance(spans, list):
+        raise BadRequest("turn trace spans must be a list")
+    if len(spans) > MAX_TRACE_SPANS:
+        raise BadRequest("turn trace has too many spans")
+    cleaned_spans: List[Dict[str, Any]] = []
+    for span in spans:
+        if not isinstance(span, dict):
+            raise BadRequest("turn trace span must be an object")
+        name = str(span.get("name") or "").strip()
+        span_id = str(span.get("span_id") or "").strip()
+        if not name or not span_id:
+            raise BadRequest("turn trace span requires name and span_id")
+        attributes = span.get("attributes") or {}
+        if not isinstance(attributes, dict):
+            raise BadRequest("turn trace span attributes must be an object")
+        cleaned_spans.append(
+            {
+                "name": name,
+                "span_id": span_id,
+                "parent_span_id": span.get("parent_span_id"),
+                "trace_id": str(span.get("trace_id") or trace_id),
+                "started_at": float(span.get("started_at") or 0.0),
+                "ended_at": (
+                    float(span["ended_at"])
+                    if span.get("ended_at") is not None
+                    else None
+                ),
+                "duration_ms": max(0.0, float(span.get("duration_ms") or 0.0)),
+                "status": str(span.get("status") or "ok"),
+                "attributes": copy.deepcopy(attributes),
+            }
+        )
+    status = str(trace.get("status") or "ok")
+    if status not in ("ok", "error", "slow"):
+        raise BadRequest("turn trace status must be ok, error, or slow")
+    value = {
+        "turn_id": turn_id,
+        "tenant_id": str(trace.get("tenant_id") or "default"),
+        "user_id": (
+            str(trace["user_id"]) if trace.get("user_id") not in (None, "") else None
+        ),
+        "conversation_id": (
+            str(trace["conversation_id"])
+            if trace.get("conversation_id") not in (None, "")
+            else None
+        ),
+        "turn": max(0, int(trace.get("turn") or 0)),
+        "trace_id": trace_id,
+        "spans": cleaned_spans,
+        "prompt_hash": (
+            str(trace["prompt_hash"]) if trace.get("prompt_hash") else None
+        ),
+        "prompt_preview": (
+            str(trace["prompt_preview"]) if trace.get("prompt_preview") else None
+        ),
+        "status": status,
+        "created_at": (
+            float(trace["created_at"])
+            if trace.get("created_at") is not None
+            else time.time()
+        ),
+        "updated_at": (
+            float(trace["updated_at"])
+            if trace.get("updated_at") is not None
+            else time.time()
+        ),
+    }
+    try:
+        encoded = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise BadRequest("turn trace must be JSON serialisable") from error
+    if len(encoded) > MAX_TRACE_PAYLOAD_BYTES:
+        raise BadRequest("turn trace exceeds the size cap")
+    return value
 
 
 def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
@@ -507,6 +634,22 @@ class Repository(Protocol):
     def list_model_prices(self) -> List[Dict[str, Any]]: ...
     def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
 
+    def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
+    def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_turn_trace(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_turn_traces(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def prune_turn_traces(self, before: float) -> int: ...
+
     def append_moderation(self, log: Dict[str, Any]) -> None: ...
     def list_moderation(
         self, limit: int = 100, tenant_id: Optional[str] = None
@@ -594,8 +737,10 @@ class InMemoryRepository:
         self.outbox_consumers: Dict[Tuple[str, str], float] = {}
         self.usage_records: List[Dict[str, Any]] = []
         self.model_prices: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.turn_traces: Dict[str, Dict[str, Any]] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
+        self._trace_lock = threading.RLock()
 
     def pending_migrations(self) -> List[Dict[str, Any]]:
         """Every step is pending: this adapter applies no migrations (#225)."""
@@ -910,6 +1055,71 @@ class InMemoryRepository:
         self.model_prices[key] = value
         return copy.deepcopy(value)
 
+    def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        self.turn_traces[value["turn_id"]] = value
+        return copy.deepcopy(value)
+
+    def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        with self._trace_lock:
+            existing = self.turn_traces.get(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            self.turn_traces[value["turn_id"]] = value
+        return copy.deepcopy(value)
+
+    def get_turn_trace(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        trace = self.turn_traces.get(str(turn_id))
+        if trace is None:
+            return None
+        if tenant_id is not None and trace.get("tenant_id") != tenant_id:
+            return None
+        return copy.deepcopy(trace)
+
+    def list_turn_traces(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            trace
+            for trace in self.turn_traces.values()
+            if (tenant_id is None or trace.get("tenant_id") == tenant_id)
+            and (user_id is None or trace.get("user_id") == user_id)
+            and (
+                conversation_id is None
+                or trace.get("conversation_id") == conversation_id
+            )
+            and (since is None or float(trace["created_at"]) >= float(since))
+            and (until is None or float(trace["created_at"]) <= float(until))
+        ]
+        values.sort(
+            key=lambda trace: (float(trace["created_at"]), trace["turn_id"]),
+            reverse=True,
+        )
+        return [copy.deepcopy(trace) for trace in values[: int(limit)]]
+
+    def prune_turn_traces(self, before: float) -> int:
+        doomed = [
+            turn_id
+            for turn_id, trace in self.turn_traces.items()
+            if float(trace["created_at"]) < float(before)
+        ]
+        for turn_id in doomed:
+            del self.turn_traces[turn_id]
+        return len(doomed)
+
     def append_moderation(self, log: Dict[str, Any]) -> None:
         value = copy.deepcopy(log)
         value.setdefault("tenant_id", "default")
@@ -1211,6 +1421,16 @@ class InMemoryRepository:
             and record.get("conversation_id") not in conversation_ids
         ]
         erased["usage"] = before_usage - len(self.usage_records)
+
+        before_traces = len(self.turn_traces)
+        with self._trace_lock:
+            self.turn_traces = {
+                turn_id: trace
+                for turn_id, trace in self.turn_traces.items()
+                if trace.get("user_id") != user_id
+                and trace.get("conversation_id") not in conversation_ids
+            }
+        erased["traces"] = before_traces - len(self.turn_traces)
 
         with self._list_lock:
             job_ids = [
@@ -1524,6 +1744,7 @@ class SqliteRepository:
                 # Additive bootstrap: no versioned migration yet (#8 owns that).
                 self._connection.executescript(OUTBOX_SCHEMA)
                 self._connection.executescript(USAGE_SCHEMA)
+                self._connection.executescript(TRACE_SCHEMA)
                 self._ensure_column(
                     "usage_records", "currency", "TEXT NOT NULL DEFAULT 'usd'"
                 )
@@ -2512,6 +2733,115 @@ class SqliteRepository:
         )
         return int(row["total"]) if row is not None else 0
 
+    # -------------------------------------------------------------- provenance
+    def _turn_trace_row(self, row: Any) -> Dict[str, Any]:
+        return {
+            "turn_id": row["turn_id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "turn": int(row["turn"]),
+            "trace_id": row["trace_id"],
+            "spans": json.loads(row["spans_json"]),
+            "prompt_hash": row["prompt_hash"],
+            "prompt_preview": row["prompt_preview"],
+            "status": row["status"],
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        self._execute(
+            "INSERT OR REPLACE INTO turn_traces "
+            "(turn_id, tenant_id, user_id, conversation_id, turn, trace_id, "
+            "spans_json, prompt_hash, prompt_preview, status, created_at, "
+            "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                value["turn_id"],
+                value["tenant_id"],
+                value["user_id"],
+                value["conversation_id"],
+                value["turn"],
+                value["trace_id"],
+                json.dumps(value["spans"], ensure_ascii=False),
+                value["prompt_hash"],
+                value["prompt_preview"],
+                value["status"],
+                value["created_at"],
+                value["updated_at"],
+            ),
+        )
+        return value
+
+    def get_turn_trace(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        clause = " WHERE turn_id = ?"
+        params: List[Any] = [str(turn_id)]
+        if tenant_id is not None:
+            clause += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone(
+            "SELECT * FROM turn_traces" + clause, tuple(params)
+        )
+        return self._turn_trace_row(row) if row is not None else None
+
+    def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        with self.transaction():
+            existing = self.get_turn_trace(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            self.save_turn_trace(value)
+        return value
+
+    def list_turn_traces(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM turn_traces" + where +
+            " ORDER BY created_at DESC, turn_id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._turn_trace_row(row) for row in rows]
+
+    def prune_turn_traces(self, before: float) -> int:
+        with self._lock:
+            cursor = self._connection.execute(
+                "DELETE FROM turn_traces WHERE created_at < ?", (float(before),)
+            )
+            self._connection.commit()
+            return max(0, cursor.rowcount)
+
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
         self._execute(
@@ -2870,6 +3200,12 @@ class SqliteRepository:
             (
                 "usage",
                 "DELETE FROM usage_records WHERE user_id = ? OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id, user_id),
+            ),
+            (
+                "traces",
+                "DELETE FROM turn_traces WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id, user_id),
             ),

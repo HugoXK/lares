@@ -1034,6 +1034,44 @@ def doctor_checks(now: Optional[Callable[[], float]] = None) -> List[Dict[str, s
         if opened is not None:
             opened.close()
     return checks
+def _trace_show(args: argparse.Namespace) -> int:
+    """Print one turn's local provenance (redacted)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .tracing import render_trace
+
+    repository = build_repository(Config.from_env())
+    try:
+        trace = repository.get_turn_trace(args.turn)
+    finally:
+        repository.close()
+    if trace is None:
+        print("error: turn trace not found", file=sys.stderr)
+        return 2
+    print(render_trace(trace, as_json=args.json))
+    return 0
+
+
+def _audit_traces(args: argparse.Namespace) -> int:
+    """Report span coverage, missing spans, orphans, and retention lag."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .trace_report import build_trace_audit, render_trace_audit
+
+    config = Config.from_env()
+    repository = build_repository(config)
+    try:
+        audit = build_trace_audit(
+            repository,
+            limit=args.limit,
+            retention_days=config.retention_days,
+        )
+    finally:
+        repository.close()
+    print(render_trace_audit(audit, as_json=args.json))
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1255,8 +1293,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
              "default: now)",
     )
 
+    trace_parser = subparsers.add_parser(
+        "trace", help="inspect a turn's local provenance trace"
+    )
+    trace_sub = trace_parser.add_subparsers(dest="action")
+    trace_show_parser = trace_sub.add_parser(
+        "show", help="print the spans of one turn (<conversation_id>:<turn>)"
+    )
+    trace_show_parser.add_argument("turn")
+    trace_show_parser.add_argument("--json", action="store_true")
+
     audit_parser = subparsers.add_parser(
-        "audit", help="operator audit over the usage ledger"
+        "audit", help="operator audit over the usage ledger and turn traces"
     )
     audit_sub = audit_parser.add_subparsers(dest="action")
     audit_usage_parser = audit_sub.add_parser(
@@ -1272,6 +1320,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="inclusive UTC end; a date-only value covers that whole day",
     )
     audit_usage_parser.add_argument("--json", action="store_true")
+
+    audit_traces_parser = audit_sub.add_parser(
+        "traces", help="span coverage, missing spans, orphans, retention lag"
+    )
+    audit_traces_parser.add_argument("--limit", type=int, default=1000)
+    audit_traces_parser.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "demo":
@@ -1445,11 +1499,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         usage_parser.print_help()
         return 2
 
+    if args.command == "trace":
+        if args.action == "show":
+            return _trace_show(args)
+        trace_parser.print_help()
+        return 2
+
     if args.command == "audit":
-        if args.action != "usage":
-            audit_parser.print_help()
-            return 2
-        return _audit(args)
+        if args.action == "usage":
+            return _audit(args)
+        if args.action == "traces":
+            return _audit_traces(args)
+        audit_parser.print_help()
+        return 2
 
     if args.command == "events":
         return _events(args)

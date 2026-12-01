@@ -46,6 +46,7 @@ class MaintenanceReport:
     embeddings_backfilled: int = 0
     events_pruned: int = 0
     jobs_pruned: int = 0
+    traces_pruned: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -130,12 +131,15 @@ def _prune(app: Any, now: float, retention_days: float, report: MaintenanceRepor
     cutoff = now - retention_days * 86400.0
     prune_events = getattr(app.repo, "prune_events", None)
     prune_jobs = getattr(app.repo, "prune_jobs", None)
+    prune_traces = getattr(app.repo, "prune_turn_traces", None)
     if prune_events is not None:
         report.events_pruned = int(
             prune_events(cutoff, keep_types=RETAINED_EVENT_TYPES) or 0
         )
     if prune_jobs is not None:
         report.jobs_pruned = int(prune_jobs(cutoff) or 0)
+    if prune_traces is not None:
+        report.traces_pruned = int(prune_traces(cutoff) or 0)
 
 
 def run_maintenance(

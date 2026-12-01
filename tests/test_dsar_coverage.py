@@ -254,6 +254,22 @@ def _seed(repo, tag: str):
             "price_version": "coverage",
         }
     )
+    repo.save_turn_trace(
+        {
+            "turn_id": conversation + ":1",
+            "tenant_id": "default",
+            "user_id": user,
+            "conversation_id": conversation,
+            "turn": 1,
+            "trace_id": "c0ffee" + "0" * 26,
+            "spans": [],
+            "prompt_hash": None,
+            "prompt_preview": None,
+            "status": "ok",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        }
+    )
     repo.enqueue_job(
         {
             "id": "job-" + tag,
@@ -321,6 +337,7 @@ def _assert_erased(test, repo, ids) -> None:
         [],
     )
     test.assertFalse(repo.outbox_offset_recorded("probe", "obx-" + user[2:]))
+    test.assertEqual(repo.list_turn_traces(user_id=user), [])
 
 
 class InventoryGuardTests(unittest.TestCase):
@@ -632,6 +649,7 @@ TRUNCATED_SECTIONS = {
     "outbox": False,
     "proactive": False,
     "usage": False,
+    "traces": False,
 }
 
 
@@ -759,6 +777,7 @@ class ExportTruncationTests(unittest.TestCase):
         )
         self.assertEqual(len(payload["outbox"]), 1)
         self.assertEqual(len(payload["proactive"]), 1)
+        self.assertEqual(len(payload["traces"]), 1)
 
     def test_transactions_at_the_cap_are_reported(self):
         for index in range(CAP):

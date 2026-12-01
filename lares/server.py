@@ -38,6 +38,14 @@ from .observability import (
 )
 from .ratelimit import build_rate_limiter
 from .service import route_template
+from .tracing import (
+    TraceContext,
+    bind_trace,
+    format_traceparent,
+    new_span_id,
+    new_trace_id,
+    parse_traceparent,
+)
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 access_logger = logging.getLogger("lares.access")
@@ -220,6 +228,24 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ request
     def _handle(self) -> None:
+        incoming = parse_traceparent(
+            self.headers.get("Traceparent") or self.headers.get("traceparent")
+        )
+        context = incoming or TraceContext(
+            trace_id=new_trace_id(), span_id=new_span_id(), sampled=True
+        )
+        self._response_traceparent = format_traceparent(
+            TraceContext(
+                trace_id=context.trace_id,
+                span_id=new_span_id(),
+                sampled=context.sampled,
+                tracestate=context.tracestate,
+            )
+        )
+        with bind_trace(context):
+            self._handle_bound()
+
+    def _handle_bound(self) -> None:
         request_id = self.headers.get("X-Request-Id") or new_request_id()
         request_id_var.set(request_id)
         parsed = urlparse(self.path)
@@ -579,12 +605,15 @@ class _Handler(BaseHTTPRequestHandler):
     ) -> None:
         if request_id:
             self.send_header("X-Request-Id", request_id)
+        traceparent = getattr(self, "_response_traceparent", None)
+        if traceparent:
+            self.send_header("Traceparent", traceparent)
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, Idempotency-Key, X-Request-Id",
+                "Authorization, Content-Type, Idempotency-Key, X-Request-Id, Traceparent, Tracestate",
             )
             self.send_header(
                 "Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS"

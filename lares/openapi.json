@@ -1110,6 +1110,33 @@
         }
       }
     },
+    "/v1/turns/{turnId}/trace": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Read one turn's local provenance trace",
+        "description": "turnId is the composite <conversationId>:<turn>. Spans carry redacted attributes only; prompt text is represented by a SHA-256 digest and a redacted preview.",
+        "parameters": [
+          {
+            "name": "turnId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Turn trace"
+          },
+          "404": {
+            "description": "No trace for that turn"
+          }
+        }
+      }
+    },
     "/v1/maintenance/run": {
       "post": {
         "tags": [
