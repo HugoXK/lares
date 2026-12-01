@@ -84,19 +84,29 @@ class PriceEntry:
         return self.price.cached_per_mtok
 
 
+RATE_FIELDS = ("input_per_mtok", "output_per_mtok", "cached_per_mtok")
+
+
 def normalize_model_price(record: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate one ``model_prices`` row.
 
     Money is integer micros and the currency is a lowercase ISO-4217 code. A
-    price card without either is not a billable fact, so malformed input is a
-    ``BadRequest`` rather than a silently zero-priced model.
+    card missing either is not a billable fact, so malformed input raises
+    ``BadRequest`` instead of silently pricing a model at zero.
     """
 
+    if not isinstance(record, Mapping):
+        raise BadRequest("model price must be a mapping")
     model = str(record.get("model") or "").strip()
     version = str(record.get("version") or "").strip()
-    if not model or not version:
-        raise BadRequest("model price requires model and version")
-    currency = str(record.get("currency") or "usd").strip().lower()
+    if not model:
+        raise BadRequest("model price requires a model")
+    if not version:
+        raise BadRequest("model price requires a version")
+    raw_currency = record.get("currency")
+    if raw_currency is None or not str(raw_currency).strip():
+        raise BadRequest("model price requires a currency")
+    currency = str(raw_currency).strip().lower()
     if not CURRENCY_PATTERN.match(currency):
         raise BadRequest("model price currency must be a three-letter ISO code")
     value: Dict[str, Any] = {
@@ -104,31 +114,32 @@ def normalize_model_price(record: Mapping[str, Any]) -> Dict[str, Any]:
         "version": version,
         "currency": currency,
     }
-    for field in ("input_per_mtok", "output_per_mtok", "cached_per_mtok"):
-        try:
-            rate = int(record.get(field) or 0)
-        except (TypeError, ValueError) as error:
-            raise BadRequest(f"model price {field} must be an integer") from error
-        if rate < 0:
+    for field in RATE_FIELDS:
+        raw = record.get(field)
+        # ``True`` is an ``int`` in Python and ``int("300000")``/``int(3.9)``
+        # would round a float or parse a string, so only a real integral rate
+        # is accepted. A missing key is a defect, not a zero price.
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise BadRequest(f"model price {field} must be an integer")
+        if raw < 0:
             raise BadRequest(f"model price {field} must not be negative")
-        value[field] = rate
-    try:
-        effective_at = float(record.get("effective_at") or 0.0)
-    except (TypeError, ValueError) as error:
-        raise BadRequest("model price effective_at must be a timestamp") from error
+        value[field] = raw
+    raw_effective = record.get("effective_at")
+    if raw_effective is None:
+        effective_at = 0.0
+    elif isinstance(raw_effective, bool) or not isinstance(
+        raw_effective, (int, float)
+    ):
+        raise BadRequest("model price effective_at must be a timestamp")
+    else:
+        effective_at = float(raw_effective)
     if not math.isfinite(effective_at) or effective_at < 0:
         raise BadRequest("model price effective_at must be a non-negative timestamp")
     value["effective_at"] = effective_at
     return value
 
 
-MODEL_PRICE_FIELDS = (
-    "input_per_mtok",
-    "output_per_mtok",
-    "cached_per_mtok",
-    "currency",
-    "effective_at",
-)
+MODEL_PRICE_FIELDS = RATE_FIELDS + ("currency", "effective_at")
 
 
 def model_price_changed(
@@ -431,7 +442,11 @@ class UsageRecorder:
         attempt: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         context = current_usage_context()
-        price_version, price = self.price_book.price(model)
+        # One clock read prices the attempt and stamps it, so a card that
+        # becomes effective mid-flight cannot price and date one row differently.
+        created_at = float(self._clock())
+        card = self.price_book.lookup(model, at=created_at)
+        price_version, price = card.version, card.price
         prompt = max(0, int(prompt_tokens))
         completion = max(0, int(completion_tokens))
         cached = min(prompt, max(0, int(cached_tokens)))
@@ -456,7 +471,7 @@ class UsageRecorder:
             "status": status,
             "error_class": error_class,
             "latency_ms": max(0, int(latency_ms)),
-            "created_at": float(self._clock()),
+            "created_at": created_at,
         }
         try:
             self.repository.append_usage_record(record)
