@@ -1,0 +1,34 @@
+{
+  "chunks": [
+    "You made it ",
+    "through today. ",
+    "That counts."
+  ],
+  "model": "gpt-4o-mini",
+  "redaction_manifest": {
+    "redactions": {},
+    "version": 1
+  },
+  "reply": "You made it through today. That counts.",
+  "request": {
+    "messages": [
+      {
+        "content": "You are Miso, a warm companion.",
+        "role": "system"
+      },
+      {
+        "content": "Say something encouraging.",
+        "role": "user"
+      }
+    ],
+    "model": "gpt-4o-mini",
+    "params": {
+      "max_tokens": 128,
+      "stream": true
+    },
+    "temperature": 0.7
+  },
+  "request_hash": "633008f37c8c339ace619722acd4161158c9b723b4dec04c2050ce5094084c23",
+  "schema_version": 1,
+  "temperature": 0.7
+}
