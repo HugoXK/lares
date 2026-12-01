@@ -1,0 +1,348 @@
+"""Tenant and character cost budgets.
+
+Enforcement is a cached read of the usage ledger: before a chat turn the guard
+sums ``cost_micros`` for the current period and rejects when the scope is
+already exhausted. The turn's own cost is written *after* it runs, so the next
+call sees it; a single in-flight turn can therefore cross the limit, which is
+the documented overshoot bound. A rejection is itself a ledger row (status
+``rejected``, cost zero) plus an audit event, so a 402 is explainable rather
+than a bare quota error.
+
+Rollout is explicit: ``observe`` measures and logs, ``reject`` enforces, and
+``off`` is the default. Limits are per UTC day or calendar month, or all-time
+when ``period=total``.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import logging
+import threading
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+from .errors import QuotaExceeded
+from .observability import log_event
+from .usage import PriceBook
+
+LOGGER = logging.getLogger("lares.budget")
+
+BUDGET_MODES = ("off", "observe", "reject")
+BUDGET_PERIODS = ("day", "month", "total")
+BUDGET_POLICY_VERSION = "budget.v1"
+
+
+def period_window(period: str, now: float) -> Tuple[Optional[float], Optional[float]]:
+    """Return ``(start, reset_at)`` in epoch seconds for one budget period.
+
+    ``start`` is ``None`` for the all-time period. Boundaries are UTC so a
+    replica's local timezone cannot move them.
+    """
+
+    if period not in BUDGET_PERIODS:
+        raise ValueError("budget period must be day, month, or total")
+    if period == "total":
+        return None, None
+    moment = dt.datetime.fromtimestamp(float(now), tz=dt.timezone.utc)
+    if period == "day":
+        start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        reset = start + dt.timedelta(days=1)
+    else:
+        start = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if start.month == 12:
+            reset = start.replace(year=start.year + 1, month=1)
+        else:
+            reset = start.replace(month=start.month + 1)
+    return start.timestamp(), reset.timestamp()
+
+
+class BudgetGuard:
+    """Check tenant/character spend and raise ``QuotaExceeded`` on exhaustion."""
+
+    _MAX_CACHE_ENTRIES = 4096
+
+    def __init__(
+        self,
+        repository: Any,
+        *,
+        mode: str = "off",
+        period: str = "month",
+        tenant_limit_micros: int = 0,
+        character_limit_micros: int = 0,
+        cache_seconds: float = 2.0,
+        clock: Any = time.time,
+        price_book: Optional[PriceBook] = None,
+        metrics: Optional[Any] = None,
+    ) -> None:
+        if mode not in BUDGET_MODES:
+            raise ValueError("budget mode must be off, observe, or reject")
+        if period not in BUDGET_PERIODS:
+            raise ValueError("budget period must be day, month, or total")
+        self.repository = repository
+        self.mode = mode
+        self.period = period
+        self.tenant_limit_micros = max(0, int(tenant_limit_micros))
+        self.character_limit_micros = max(0, int(character_limit_micros))
+        self.cache_seconds = max(0.0, float(cache_seconds))
+        self.metrics = metrics
+        self._clock = clock
+        self._price_book = price_book or PriceBook()
+        self._cache: Dict[Tuple[str, str, str, Optional[float]], Tuple[float, int]] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        limits = self.tenant_limit_micros or self.character_limit_micros
+        return self.mode in ("observe", "reject") and bool(limits)
+
+    def attach_metrics(self, metrics: Any) -> None:
+        self.metrics = metrics
+
+    def check(
+        self,
+        *,
+        tenant_id: str,
+        character_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        """Reject when a configured scope is already at or above its limit."""
+
+        if not self.enabled:
+            return
+        current = float(self._clock() if now is None else now)
+        since, reset_at = period_window(self.period, current)
+        scopes: List[Tuple[str, int, Optional[str]]] = []
+        if self.tenant_limit_micros:
+            scopes.append(("tenant", self.tenant_limit_micros, None))
+        if self.character_limit_micros and character_id:
+            scopes.append(
+                ("character", self.character_limit_micros, str(character_id))
+            )
+
+        for scope, limit, scope_id in scopes:
+            spent = self._spent(tenant_id, scope, scope_id, since)
+            if spent < limit:
+                continue
+            decision_id = uuid.uuid4().hex
+            input_hash = hashlib.sha256(
+                json.dumps(
+                    {
+                        "tenant_id": tenant_id,
+                        "scope": scope,
+                        "limit_micros": limit,
+                        "spent_micros": spent,
+                        "period": self.period,
+                        "since": since,
+                        "character_id": scope_id,
+                        "policy_version": BUDGET_POLICY_VERSION,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+            details = {
+                "scope": scope,
+                "limit_micros": limit,
+                "spent_micros": spent,
+                "period": self.period,
+                "reset_at": reset_at,
+                "decision_id": decision_id,
+                "input_hash": input_hash,
+                "policy_version": BUDGET_POLICY_VERSION,
+            }
+            if self.mode == "observe":
+                if self.metrics is not None:
+                    self.metrics.inc(
+                        "lares_budget_observe_exceeded_total",
+                        labels={"scope": scope},
+                    )
+                log_event(
+                    LOGGER,
+                    "budget observed over limit",
+                    tenant_id=tenant_id,
+                    scope=scope,
+                    spent_micros=spent,
+                    limit_micros=limit,
+                    period=self.period,
+                )
+                continue
+
+            if self.metrics is not None:
+                self.metrics.inc(
+                    "lares_budget_rejections_total", labels={"scope": scope}
+                )
+            self._record_rejection(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                character_id=character_id,
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                scope=scope,
+                spent=spent,
+                limit=limit,
+                reset_at=reset_at,
+                decision_id=decision_id,
+                input_hash=input_hash,
+                now=current,
+            )
+            log_event(
+                LOGGER,
+                "budget rejected turn",
+                tenant_id=tenant_id,
+                scope=scope,
+                spent_micros=spent,
+                limit_micros=limit,
+                period=self.period,
+            )
+            raise QuotaExceeded(
+                f"{scope} budget exhausted",
+                extra={**details, "mode": self.mode},
+            )
+
+    def record(self, record: Dict[str, Any]) -> None:
+        """Apply one settled ledger row to the cached spend.
+
+        Called after a successful ledger write. If the write itself failed the
+        cache stays stale until its TTL expires, which is the same best-effort
+        contract as the ledger.
+        """
+
+        if record.get("status") != "ok":
+            return
+        if not self.enabled:
+            return
+        cost = int(record.get("cost_micros") or 0)
+        if cost <= 0:
+            return
+        tenant_id = str(record.get("tenant_id") or "default")
+        character_id = record.get("character_id")
+        with self._lock:
+            for key, (expiry, spent) in list(self._cache.items()):
+                if key[0] != tenant_id:
+                    continue
+                if key[1] == "tenant" or (
+                    key[1] == "character" and key[2] == character_id
+                ):
+                    self._cache[key] = (expiry, spent + cost)
+
+    def _spent(
+        self,
+        tenant_id: str,
+        scope: str,
+        scope_id: Optional[str],
+        since: Optional[float],
+    ) -> int:
+        key = (tenant_id, scope, scope_id or "", since)
+        monotonic = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None and cached[0] > monotonic:
+                return cached[1]
+        spent = int(
+            self.repository.usage_spend(
+                tenant_id,
+                character_id=scope_id if scope == "character" else None,
+                since=since,
+            )
+        )
+        with self._lock:
+            self._prune_locked(monotonic)
+            self._cache[key] = (monotonic + self.cache_seconds, spent)
+        return spent
+
+    def _prune_locked(self, monotonic: float) -> None:
+        """Drop expired keys and bound the cache.
+
+        Keys include the period start, so a long-lived process would otherwise
+        accumulate one entry per tenant per day. Rejections and turns are
+        low-frequency relative to reads, so pruning on write is enough.
+        """
+
+        expired = [
+            key for key, (expiry, _) in self._cache.items() if expiry <= monotonic
+        ]
+        for key in expired:
+            self._cache.pop(key, None)
+        if len(self._cache) < self._MAX_CACHE_ENTRIES:
+            return
+        overflow = len(self._cache) - self._MAX_CACHE_ENTRIES + 1
+        for key in list(self._cache)[:overflow]:
+            self._cache.pop(key, None)
+
+    def _record_rejection(
+        self,
+        *,
+        tenant_id: str,
+        user_id: Optional[str],
+        character_id: Optional[str],
+        conversation_id: Optional[str],
+        turn_id: Optional[str],
+        scope: str,
+        spent: int,
+        limit: int,
+        reset_at: Optional[float],
+        decision_id: str,
+        input_hash: str,
+        now: float,
+    ) -> None:
+        record = {
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "character_id": character_id,
+            "conversation_id": conversation_id,
+            "turn_id": turn_id,
+            "attempt": 1,
+            "provider": "budget",
+            "model": "budget",
+            "cost_micros": 0,
+            "price_version": self._price_book.version,
+            "estimated": 0,
+            "status": "rejected",
+            "error_class": "quota_exceeded",
+            "latency_ms": 0,
+            "created_at": now,
+        }
+        try:
+            self.repository.append_usage_record(record)
+        except Exception as error:  # noqa: BLE001 - never turn a 402 into a 500
+            log_event(
+                LOGGER,
+                "budget rejection ledger write failed",
+                tenant_id=tenant_id,
+                scope=scope,
+                error=type(error).__name__,
+            )
+        try:
+            self.repository.append_event(
+                {
+                    "type": "budget.rejected",
+                    "session_id": conversation_id,
+                    "payload": {
+                        "user_id": user_id,
+                        "character_id": character_id,
+                        "scope": scope,
+                        "limit_micros": limit,
+                        "spent_micros": spent,
+                        "period": self.period,
+                        "reset_at": reset_at,
+                        "decision_id": decision_id,
+                        "input_hash": input_hash,
+                        "policy_version": BUDGET_POLICY_VERSION,
+                        "mode": self.mode,
+                    },
+                    "created_at": now,
+                }
+            )
+        except Exception as error:  # noqa: BLE001 - audit best-effort
+            log_event(
+                LOGGER,
+                "budget rejection event write failed",
+                tenant_id=tenant_id,
+                scope=scope,
+                error=type(error).__name__,
+            )

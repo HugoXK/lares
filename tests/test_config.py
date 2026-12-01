@@ -101,6 +101,39 @@ class ConfigTests(unittest.TestCase):
             os.environ, {"LARES_STREAM_INCLUDE_USAGE": "1"}, clear=False
         ):
             self.assertTrue(Config.from_env().stream_include_usage)
+    def test_budget_config(self):
+        self.assertEqual(Config().budget_mode, "off")
+        self.assertEqual(Config().budget_period, "month")
+        with patch.dict(
+            os.environ,
+            {
+                "LARES_BUDGET_MODE": "reject",
+                "LARES_BUDGET_PERIOD": "day",
+                "LARES_BUDGET_TENANT_MICROS": "5000000",
+                "LARES_BUDGET_CHARACTER_MICROS": "500000",
+                "LARES_BUDGET_CACHE_SECONDS": "0.5",
+            },
+            clear=False,
+        ):
+            config = Config.from_env()
+        self.assertEqual(config.budget_mode, "reject")
+        self.assertEqual(config.budget_period, "day")
+        self.assertEqual(config.budget_tenant_micros, 5_000_000)
+        self.assertEqual(config.budget_character_micros, 500_000)
+        self.assertEqual(config.budget_cache_seconds, 0.5)
+
+        with patch.dict(
+            os.environ, {"LARES_BUDGET_MODE": "enforce"}, clear=False
+        ):
+            with self.assertRaises(ValueError):
+                Config.from_env()
+        with patch.dict(
+            os.environ,
+            {"LARES_BUDGET_MODE": "reject", "LARES_BUDGET_PERIOD": "week"},
+            clear=False,
+        ):
+            with self.assertRaises(ValueError):
+                Config.from_env()
 
 
 if __name__ == "__main__":

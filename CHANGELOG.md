@@ -48,7 +48,19 @@ record.
   attempts at zero cost. Implemented on InMemory, SQLite, and Postgres, covered
   by the shared repository contract; DSAR erase and export include the ledger.
   Writes are best-effort and emit `lares_usage_ledger_failures_total` rather
-  than failing a chat turn. Budget enforcement remains in P02.
+  than failing a chat turn.
+- **Cost budgets (P02 slice 2, #4)**: `LARES_BUDGET_MODE=off|observe|reject`
+  enforces per-tenant and/or per-character spend caps per UTC `day`, `month`, or
+  all-time `total` from cached ledger sums. `reject` returns a real
+  `402 quota_exceeded` (with `scope`, `spent_micros`, `limit_micros`,
+  `reset_at`, `decision_id`, `input_hash`, and `policy_version`) before
+  persisting the user turn, so a refusal
+  leaves no half-turn; safety-support replies bypass the guard. Rejections are
+  auditable as `usage_records.status="rejected"` rows plus `budget.rejected`
+  events, and emit `lares_budget_rejections_total`;
+  `observe` measures with `lares_budget_observe_exceeded_total` instead. A
+  configured budget implies metering. Overshoot is bounded to one in-flight
+  turn per replica by the post-turn cache update.
 - **Streamed usage (P02 slice 3, #4)**: streaming requests send
   `stream_options.include_usage` by default and price the final usage chunk, so
   a streamed turn matches the non-streaming cost for the same fixture. Providers

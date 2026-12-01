@@ -385,6 +385,51 @@ class RepositoryContract:
                 }
             )
 
+    def test_usage_spend_filters_tenant_character_and_window(self):
+        for user_id, character_id, cost, created_at in (
+            ("u1", "c1", 500, 10.0),
+            ("u1", "c1", 300, 20.0),
+            ("u1", "c2", 900, 15.0),
+            ("u2", "c1", 700, 15.0),
+        ):
+            self.repo.append_usage_record(
+                {
+                    "tenant_id": "a",
+                    "user_id": user_id,
+                    "character_id": character_id,
+                    "provider": "test",
+                    "model": "reference",
+                    "cost_micros": cost,
+                    "price_version": "test-v1",
+                    "created_at": created_at,
+                }
+            )
+
+        self.assertEqual(self.repo.usage_spend("a"), 2400)
+        self.assertEqual(self.repo.usage_spend("a", character_id="c1"), 1500)
+        self.assertEqual(self.repo.usage_spend("a", since=12.0), 1900)
+        self.assertEqual(
+            self.repo.usage_spend("a", character_id="c1", since=15.0), 1000
+        )
+        self.assertEqual(self.repo.usage_spend("b"), 0)
+
+        self.repo.append_usage_record(
+            {
+                "tenant_id": "a",
+                "provider": "budget",
+                "model": "budget",
+                "price_version": "test-v1",
+                "status": "rejected",
+                "cost_micros": 999,
+                "created_at": 30.0,
+            }
+        )
+        # A rejection is auditable but never billable.
+        self.assertEqual(self.repo.usage_spend("a"), 2400)
+        row = self.repo.list_usage_records(tenant_id="a", limit=1)[0]
+        self.assertEqual(row["status"], "rejected")
+        self.assertEqual(row["cost_micros"], 0)
+
     def test_moderation_and_blocks(self):
         self.repo.append_moderation(
             {

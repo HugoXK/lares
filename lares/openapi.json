@@ -493,6 +493,9 @@
           },
           "403": {
             "description": "Policy blocked"
+          },
+          "402": {
+            "description": "Budget exhausted (quota_exceeded)"
           }
         }
       }
@@ -516,6 +519,9 @@
         "responses": {
           "200": {
             "description": "Regenerated"
+          },
+          "402": {
+            "description": "Budget exhausted (quota_exceeded)"
           }
         }
       }

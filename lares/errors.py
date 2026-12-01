@@ -77,6 +77,11 @@ class Conflict(LaresError):
     default_code = "conflict"
 
 
+class QuotaExceeded(LaresError):
+    default_status = 402
+    default_code = "quota_exceeded"
+
+
 class PayloadTooLarge(LaresError):
     default_status = 413
     default_code = "payload_too_large"

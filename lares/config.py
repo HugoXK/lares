@@ -75,6 +75,11 @@ class Config:
     model_fallback_name: Optional[str] = None
     stream_include_usage: bool = True
     usage_ledger: bool = False
+    budget_mode: str = "off"
+    budget_period: str = "month"
+    budget_tenant_micros: int = 0
+    budget_character_micros: int = 0
+    budget_cache_seconds: float = 2.0
     embedding_base_url: Optional[str] = None
     embedding_api_key: Optional[str] = None
     embedding_model: Optional[str] = None
@@ -93,6 +98,16 @@ class Config:
             for origin in os.getenv("LARES_ALLOWED_ORIGINS", "").split(",")
             if origin.strip()
         )
+        budget_mode = os.getenv("LARES_BUDGET_MODE", "off").strip().lower()
+        if budget_mode not in ("off", "observe", "reject"):
+            raise ValueError(
+                "LARES_BUDGET_MODE must be off, observe, or reject"
+            )
+        budget_period = os.getenv("LARES_BUDGET_PERIOD", "month").strip().lower()
+        if budget_period not in ("day", "month", "total"):
+            raise ValueError(
+                "LARES_BUDGET_PERIOD must be day, month, or total"
+            )
         return cls(
             host=os.getenv("LARES_HOST", "127.0.0.1"),
             port=_env_int("LARES_PORT", 8787),
@@ -137,6 +152,17 @@ class Config:
             model_fallback_name=os.getenv("LARES_MODEL_FALLBACK_NAME") or None,
             stream_include_usage=_env_bool("LARES_STREAM_INCLUDE_USAGE", True),
             usage_ledger=_env_bool("LARES_USAGE_LEDGER", False),
+            budget_mode=budget_mode,
+            budget_period=budget_period,
+            budget_tenant_micros=max(
+                0, _env_int("LARES_BUDGET_TENANT_MICROS", 0)
+            ),
+            budget_character_micros=max(
+                0, _env_int("LARES_BUDGET_CHARACTER_MICROS", 0)
+            ),
+            budget_cache_seconds=max(
+                0.0, _env_float("LARES_BUDGET_CACHE_SECONDS", 2.0)
+            ),
             async_extraction=_env_bool("LARES_ASYNC_EXTRACTION", False),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),
             maintenance_interval=_env_float("LARES_MAINTENANCE_INTERVAL", 6 * 3600),

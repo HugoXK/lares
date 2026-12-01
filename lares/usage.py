@@ -417,11 +417,13 @@ class UsageRecorder:
         price_book: Optional[PriceBook] = None,
         metrics: Optional[Any] = None,
         clock: Optional[Callable[[], float]] = None,
+        on_record: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.repository = repository
         self.price_book = price_book or PriceBook()
         self.metrics = metrics
         self._clock = clock or time.time
+        self.on_record = on_record
 
     def attach_metrics(self, metrics: Any) -> None:
         self.metrics = metrics
@@ -516,6 +518,17 @@ class UsageRecorder:
             )
             if record["estimated"]:
                 self.metrics.inc("lares_usage_estimated_total")
+        if self.on_record is not None:
+            try:
+                self.on_record(record)
+            except Exception as error:  # noqa: BLE001 - metering stays best-effort
+                log_event(
+                    LOGGER,
+                    "usage ledger callback failed",
+                    tenant_id=record["tenant_id"],
+                    model=record["model"],
+                    error=type(error).__name__,
+                )
         return record
 
 

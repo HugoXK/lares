@@ -203,6 +203,7 @@ class App:
         policy: Optional[Policy] = None,
         repository: Optional[Repository] = None,
         gateway: Optional[ModelGateway] = None,
+        budget: Optional[Any] = None,
         clock: Optional[Any] = None,
         async_extraction: bool = False,
         history_max_chars: int = DEFAULT_MAX_HISTORY_CHARS,
@@ -219,6 +220,7 @@ class App:
         self.policy = policy or Policy()
         self.repo: Repository = repository or InMemoryRepository()
         self.gateway: ModelGateway = gateway or DeterministicGateway()
+        self.budget = budget
         self._clock = clock or time.time
         self.async_extraction = bool(async_extraction)
         self.history_max_chars = max(0, int(history_max_chars))
@@ -234,6 +236,9 @@ class App:
         attach = getattr(self.gateway, "attach_metrics", None)
         if attach is not None:
             attach(self.metrics)
+        attach_budget = getattr(self.budget, "attach_metrics", None)
+        if attach_budget is not None:
+            attach_budget(self.metrics)
 
         self._extraction_queue: "queue.Queue[ExtractionRecord]" = queue.Queue()
         self._extraction_cond = threading.Condition()
@@ -724,6 +729,25 @@ class App:
         }
 
     # ------------------------------------------------------------------ messages
+    def _check_budget(
+        self,
+        conversation: Dict[str, Any],
+        character: Dict[str, Any],
+        now: float,
+        *,
+        turn_id: Optional[str] = None,
+    ) -> None:
+        if self.budget is None:
+            return
+        self.budget.check(
+            tenant_id=current_tenant(),
+            character_id=character["id"],
+            user_id=conversation["user_id"],
+            conversation_id=conversation["id"],
+            turn_id=turn_id or str(int(conversation["turn"]) + 1),
+            now=now,
+        )
+
     def _chat_prelude(
         self,
         conversation_id: str,
@@ -756,6 +780,12 @@ class App:
                 "message blocked by policy",
                 {"labels": verdict["labels"]},
             )
+
+        # Safety support replies cost nothing, so a budget rejection must not
+        # turn a self-harm message away. Everything else is gated before the
+        # turn is persisted, so a 402 leaves no dangling user message.
+        if verdict["action"] != "support":
+            self._check_budget(conversation, character, now)
 
         history = self._history(conversation_id)
 
@@ -1193,6 +1223,12 @@ class App:
 
         user_text = messages[user_index]["text"]
         history = self._history(conversation_id, before_index=user_index)
+        self._check_budget(
+            conversation,
+            character,
+            self.now(),
+            turn_id=str(messages[assistant_index].get("turn") or ""),
+        )
         used = self._retrieve_memories(
             character["id"],
             conversation["branch_id"],

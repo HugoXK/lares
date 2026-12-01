@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from .budget import BudgetGuard
 from .config import Config
 from .embeddings import build_provider
 from .llm import build_gateway
@@ -49,13 +50,27 @@ def build_repository(config: Optional[Config] = None) -> Repository:
 def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -> App:
     config = config or Config.from_env()
     repository = build_repository(config)
-    usage_recorder = None
-    if config.usage_ledger:
-        # Load the effective-dated book once at startup. Future-dated cards
-        # activate by billing instant without a deploy; editing a card that is
-        # already in force takes effect on the next process start.
-        price_book = PriceBook(entries=repository.list_model_prices())
-        usage_recorder = UsageRecorder(repository, price_book=price_book)
+    # Load the effective-dated book once at startup. Future-dated cards
+    # activate by billing instant without a deploy; editing a card that is
+    # already in force takes effect on the next process start.
+    price_book = PriceBook(entries=repository.list_model_prices())
+    budget = BudgetGuard(
+        repository,
+        mode=config.budget_mode,
+        period=config.budget_period,
+        tenant_limit_micros=config.budget_tenant_micros,
+        character_limit_micros=config.budget_character_micros,
+        cache_seconds=config.budget_cache_seconds,
+        price_book=price_book,
+    )
+    # Enforcement reads the ledger, so a budget implies metering even when the
+    # operator left the ledger flag off.
+    meter_usage = config.usage_ledger or budget.enabled
+    usage_recorder = (
+        UsageRecorder(repository, price_book=price_book, on_record=budget.record)
+        if meter_usage
+        else None
+    )
     return App(
         token=config.token if token is None else token,
         auth_secret=config.auth_secret,
@@ -64,6 +79,7 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         oidc_verifier=build_oidc_verifier(config),
         repository=repository,
         gateway=build_gateway(config, usage_recorder=usage_recorder),
+        budget=budget if budget.enabled else None,
         async_extraction=config.async_extraction,
         history_max_chars=config.history_max_chars,
         consolidation_min_age_days=config.consolidation_min_age_days,
