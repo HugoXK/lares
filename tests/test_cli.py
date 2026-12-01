@@ -78,6 +78,49 @@ class TraceCliTests(unittest.TestCase):
         )
         app.post_message(conversation["id"], {"text": "I prefer tea."})
         self.turn_id = turn_key(conversation["id"], 1)
+        repository.save_turn_retrieval(
+            {
+                "turn_id": self.turn_id,
+                "tenant_id": "default",
+                "user_id": conversation["user_id"],
+                "conversation_id": conversation["id"],
+                "turn": 1,
+                "query_hash": "q" * 64,
+                "candidate_count": 1,
+                "selected_count": 1,
+                "truncated": False,
+                "dense": False,
+                "candidates": [
+                    {
+                        "memory_id": "mem_cli",
+                        "kind": "preference",
+                        "text": "I prefer tea.",
+                        "text_truncated": False,
+                        "branch_id": "main",
+                        "source_turn": 0,
+                        "source_id": None,
+                        "status": "active",
+                        "rank": 1,
+                        "selected": True,
+                        "dropped_reason": None,
+                        "score": 0.9,
+                        "components": {
+                            "jaccard": 0.5,
+                            "dense": None,
+                            "graph": None,
+                            "relevance": 0.5,
+                            "importance": 0.5,
+                            "recency": 1.0,
+                            "trust": 0.8,
+                        },
+                        "matched_terms": ["tea"],
+                        "reason": "matched 1 query term",
+                    }
+                ],
+                "created_at": 1.0,
+                "updated_at": 1.0,
+            }
+        )
         repository.close()
 
     def _run(self, argv):
@@ -120,6 +163,28 @@ class TraceCliTests(unittest.TestCase):
         self.assertEqual(audit["turns"], 1)
         self.assertEqual(audit["coverage"], 1.0)
         self.assertEqual(audit["missing_spans"], {})
+
+    def test_audit_retrieval_renders_scores_and_drops(self):
+        code, output = self._run(["audit", "retrieval", "--turn", self.turn_id])
+        self.assertEqual(code, 0)
+        self.assertIn("candidates  1", output)
+        self.assertIn("mem_cli", output)
+        self.assertIn("trust=0.80", output)
+        self.assertIn("matched 1 query term", output)
+
+    def test_audit_retrieval_json_includes_prompt_hash(self):
+        code, output = self._run(
+            ["audit", "retrieval", "--turn", self.turn_id, "--json"]
+        )
+        self.assertEqual(code, 0)
+        retrieval = json.loads(output)
+        self.assertEqual(retrieval["turn_id"], self.turn_id)
+        self.assertTrue(retrieval["prompt_hash"])
+        self.assertEqual(retrieval["candidates"][0]["memory_id"], "mem_cli")
+
+    def test_audit_retrieval_missing_turn_exits_2(self):
+        code, _ = self._run(["audit", "retrieval", "--turn", "missing:1"])
+        self.assertEqual(code, 2)
 
 
 class OutboxDispatchCliTests(unittest.TestCase):

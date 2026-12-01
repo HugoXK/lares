@@ -31,6 +31,25 @@ DEFAULT_WEIGHTS = (0.6, 0.25, 0.15)
 DEFAULT_HALF_LIFE = 7 * 24 * 3600
 EMBEDDING_BLEND = 0.5
 
+# Provenance tiers from P16. The tier is informational until P18's write
+# admission turns it into an admission decision; citations expose it so the
+# reader can see why a relic was trusted. Unknown tiers fall back to the
+# extractor baseline rather than silently claiming the highest trust.
+TRUST_SCORES = {
+    "user_authored": 1.0,
+    "user_confirmed": 0.95,
+    "extracted": 0.8,
+    "imported": 0.5,
+    "external": 0.3,
+}
+DEFAULT_TRUST_TIER = "extracted"
+
+# A retrieval snapshot is evidence, not a second copy of the memory corpus.
+# Text is capped per candidate and candidates per turn so a pathological pool
+# cannot turn one chat turn into an unbounded write.
+MAX_RETRIEVAL_CANDIDATES = 200
+MAX_CANDIDATE_TEXT = 2000
+
 
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
     """Cosine similarity of two vectors; ``0.0`` when undefined."""
@@ -91,24 +110,38 @@ def _token_set(text: str) -> Set[str]:
     return set(tokens(text))
 
 
+def _query_bigrams(query: str) -> List[str]:
+    return [
+        bigram
+        for run in _CJK_RE.findall((query or "").lower())
+        for bigram in _cjk_tokens(run)
+    ]
+
+
+def _relevance_from_tokens(
+    query_tokens: Set[str],
+    memory_tokens: Set[str],
+    memory_text: str,
+    query_bigrams: Sequence[str],
+) -> float:
+    if not query_tokens or not memory_tokens:
+        return 0.0
+    score = len(query_tokens & memory_tokens) / len(query_tokens | memory_tokens)
+    lowered = (memory_text or "").lower()
+    for bigram in query_bigrams:
+        if bigram in lowered:
+            score = max(score, 0.8)
+            break
+    return score
+
+
 def relevance(query: str, memory: "Memory") -> float:
     """Jaccard similarity, with a substring boost for CJK bigrams."""
 
-    query_tokens = _token_set(query)
-    if not query_tokens:
-        return 0.0
     memory_tokens = set(memory.keywords) | _token_set(memory.text)
-    if not memory_tokens:
-        return 0.0
-    score = len(query_tokens & memory_tokens) / len(query_tokens | memory_tokens)
-
-    lowered = (memory.text or "").lower()
-    for run in _CJK_RE.findall((query or "").lower()):
-        for bigram in _cjk_tokens(run):
-            if bigram in lowered:
-                score = max(score, 0.8)
-                break
-    return score
+    return _relevance_from_tokens(
+        _token_set(query), memory_tokens, memory.text, _query_bigrams(query)
+    )
 
 
 def recency(memory: "Memory", now: float, half_life: float = DEFAULT_HALF_LIFE) -> float:
@@ -174,6 +207,307 @@ def score(
     )
 
 
+def trust(memory: "Memory") -> float:
+    """Numeric trust for a relic's provenance tier.
+
+    ``meta.source_trust`` is written by the admission path (P18). Until then an
+    unlabelled relic is treated as ``extracted`` — the extractor produced it
+    from the user's own turn, so it is neither user-authored nor external.
+    """
+
+    tier = str(memory.meta.get("source_trust") or DEFAULT_TRUST_TIER)
+    return TRUST_SCORES.get(tier, TRUST_SCORES[DEFAULT_TRUST_TIER])
+
+
+def _matched_terms_from_tokens(
+    query_tokens: Set[str],
+    memory_tokens: Set[str],
+    *,
+    limit: int = 20,
+) -> List[str]:
+    return sorted(query_tokens & memory_tokens)[: max(0, int(limit))]
+
+
+def matched_terms(
+    query: str,
+    memory: "Memory",
+    *,
+    limit: int = 20,
+) -> List[str]:
+    """Query tokens that actually occur in the relic, bounded for the payload."""
+
+    memory_tokens = set(memory.keywords) | _token_set(memory.text)
+    return _matched_terms_from_tokens(
+        _token_set(query), memory_tokens, limit=limit
+    )
+
+
+def _components_from_tokens(
+    memory: "Memory",
+    now: float,
+    *,
+    query_tokens: Set[str],
+    query_bigrams: Sequence[str],
+    memory_tokens: Set[str],
+    weights: Sequence[float],
+    half_life: float,
+    query_embedding: Optional[Sequence[float]],
+    embeddings: Optional[Mapping[str, Sequence[float]]],
+) -> Dict[str, Any]:
+    jaccard = _relevance_from_tokens(
+        query_tokens, memory_tokens, memory.text, query_bigrams
+    )
+    dense: Optional[float] = None
+    vector = (embeddings or {}).get(memory.id)
+    if (
+        query_embedding is not None
+        and vector
+        and len(vector) == len(query_embedding)
+    ):
+        # Exactly ``blended_relevance``: no clamp. A clamped cosine makes the
+        # snapshot score disagree with ``score()`` (and re-orders the ranking)
+        # for any negative similarity, which is a behaviour change P18 does
+        # not get to make.
+        dense = cosine(query_embedding, vector)
+    blended = (
+        jaccard
+        if dense is None
+        else (1.0 - EMBEDDING_BLEND) * jaccard + EMBEDDING_BLEND * dense
+    )
+    w_relevance, w_importance, w_recency = weights
+    imp = importance(memory)
+    rec = recency(memory, now, half_life)
+    total = w_relevance * blended + w_importance * imp + w_recency * rec
+    return {
+        "jaccard": round(jaccard, 6),
+        "dense": None if dense is None else round(dense, 6),
+        "graph": None,
+        "relevance": round(blended, 6),
+        "importance": round(imp, 6),
+        "recency": round(rec, 6),
+        "trust": round(trust(memory), 6),
+        "weights": {
+            "relevance": w_relevance,
+            "importance": w_importance,
+            "recency": w_recency,
+        },
+        "score": round(total, 6),
+    }, total
+
+
+def score_components(
+    memory: "Memory",
+    query: str,
+    now: float,
+    *,
+    weights: Sequence[float] = DEFAULT_WEIGHTS,
+    half_life: float = DEFAULT_HALF_LIFE,
+    query_embedding: Optional[Sequence[float]] = None,
+    embeddings: Optional[Mapping[str, Sequence[float]]] = None,
+) -> Dict[str, Any]:
+    """Return every input to :func:`score`, so a citation is reproducible.
+
+    ``score`` is kept as the single arithmetic truth; this function computes
+    the same value from the same inputs and exposes the parts. ``graph`` is
+    ``None`` until a graph signal exists, and ``trust`` is informational: P16
+    surfaces it without feeding it into ranking, so retrieval behaviour is
+    unchanged from the pre-citation engine.
+    """
+
+    components, _ = _components_from_tokens(
+        memory,
+        now,
+        query_tokens=_token_set(query),
+        query_bigrams=_query_bigrams(query),
+        memory_tokens=set(memory.keywords) | _token_set(memory.text),
+        weights=weights,
+        half_life=half_life,
+        query_embedding=query_embedding,
+        embeddings=embeddings,
+    )
+    return components
+
+
+def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> str:
+    parts: List[str] = []
+    if matched:
+        parts.append(
+            "matched {} query term{}".format(
+                len(matched), "" if len(matched) == 1 else "s"
+            )
+        )
+    else:
+        parts.append("no lexical overlap")
+    if components.get("dense") is not None:
+        parts.append("dense similarity {:.3f}".format(float(components["dense"])))
+    parts.append("importance {:.3f}".format(float(components["importance"])))
+    parts.append("recency {:.3f}".format(float(components["recency"])))
+    return "; ".join(parts)
+
+
+def rank_candidates(
+    memories: Iterable[Memory],
+    query: str,
+    now: float,
+    *,
+    k: int = 8,
+    max_chars: int = 2000,
+    branch: Optional[str] = None,
+    weights: Sequence[float] = DEFAULT_WEIGHTS,
+    half_life: float = DEFAULT_HALF_LIFE,
+    query_embedding: Optional[Sequence[float]] = None,
+    embeddings: Optional[Mapping[str, Sequence[float]]] = None,
+    candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
+) -> List[Dict[str, Any]]:
+    """Rank the pool and record why each candidate was selected or dropped.
+
+    Selection is byte-for-byte the pre-citation algorithm: rank by score then
+    ``created_at``, consider only the top ``k * 4`` window, skip a candidate
+    that would overflow ``max_chars`` once something is selected, and stop at
+    ``k``. The returned rows are the inspection payload; selected memories are
+    touched exactly as before.
+    """
+
+    pool = [
+        memory
+        for memory in memories
+        if memory.status == "active"
+        and (branch is None or memory.branch_id == branch)
+    ]
+    query_tokens = _token_set(query)
+    query_bigrams = _query_bigrams(query)
+    rows: List[Dict[str, Any]] = []
+    for memory in pool:
+        memory_tokens = set(memory.keywords) | _token_set(memory.text)
+        components, raw_score = _components_from_tokens(
+            memory,
+            now,
+            query_tokens=query_tokens,
+            query_bigrams=query_bigrams,
+            memory_tokens=memory_tokens,
+            weights=weights,
+            half_life=half_life,
+            query_embedding=query_embedding,
+            embeddings=embeddings,
+        )
+        rows.append(
+            {
+                "memory": memory,
+                "score": components["score"],
+                # The exact value ``score()`` returns: sorting on this keeps
+                # the ranking byte-identical, while ``components["score"]``
+                # stays the rounded number a citation shows.
+                "score_raw": raw_score,
+                "components": components,
+                "matched": _matched_terms_from_tokens(
+                    query_tokens, memory_tokens
+                ),
+                "created_at": memory.created_at,
+            }
+        )
+    rows.sort(key=lambda row: (row["score_raw"], row["created_at"]), reverse=True)
+
+    window = rows[: max(0, int(k) * 4)]
+    for row in rows[len(window):]:
+        row["dropped_reason"] = "window"
+    selected_ids: Set[str] = set()
+    used = 0
+    stopped = False
+    for row in window:
+        memory = row["memory"]
+        if stopped:
+            row["dropped_reason"] = "top_k"
+            continue
+        cost = len(memory.text)
+        if selected_ids and used + cost > max_chars:
+            row["dropped_reason"] = "budget"
+            continue
+        selected_ids.add(memory.id)
+        used += cost
+        memory.touch(now)
+        row["dropped_reason"] = None
+        if len(selected_ids) >= k:
+            stopped = True
+
+    # ``candidate_limit`` bounds the inspection payload, not the ranking: the
+    # selection above ran over the whole ranked pool exactly as the
+    # pre-citation engine did, so a limit can never change what is retrieved.
+    rank_of = {id(row): index + 1 for index, row in enumerate(rows)}
+    limit = max(0, int(candidate_limit))
+    payload_rows = rows[:limit]
+    if limit < len(rows):
+        payload_rows = payload_rows + [
+            row for row in rows[limit:] if row["memory"].id in selected_ids
+        ]
+
+    candidates: List[Dict[str, Any]] = []
+    for row in payload_rows:
+        memory = row["memory"]
+        matched = row["matched"]
+        text = memory.text or ""
+        candidates.append(
+            {
+                "memory_id": memory.id,
+                "kind": memory.kind,
+                "text": text[:MAX_CANDIDATE_TEXT],
+                "text_truncated": len(text) > MAX_CANDIDATE_TEXT,
+                "branch_id": memory.branch_id,
+                "source_turn": int(memory.source_turn or 0),
+                "source_id": memory.source_id,
+                "status": memory.status,
+                "rank": rank_of[id(row)],
+                "selected": memory.id in selected_ids,
+                "dropped_reason": row.get("dropped_reason"),
+                "score": row["score"],
+                "components": dict(row["components"]),
+                "matched_terms": matched,
+                "reason": _citation_reason(row["components"], matched),
+            }
+        )
+    return candidates
+
+
+def retrieve_with_candidates(
+    memories: Iterable[Memory],
+    query: str,
+    now: float,
+    *,
+    k: int = 8,
+    max_chars: int = 2000,
+    branch: Optional[str] = None,
+    weights: Sequence[float] = DEFAULT_WEIGHTS,
+    half_life: float = DEFAULT_HALF_LIFE,
+    query_embedding: Optional[Sequence[float]] = None,
+    embeddings: Optional[Mapping[str, Sequence[float]]] = None,
+    candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
+) -> tuple[List[Memory], List[Dict[str, Any]]]:
+    """Retrieve memories and return the full inspection payload with them."""
+
+    pool = list(memories)
+    candidates = rank_candidates(
+        pool,
+        query,
+        now,
+        k=k,
+        max_chars=max_chars,
+        branch=branch,
+        weights=weights,
+        half_life=half_life,
+        query_embedding=query_embedding,
+        embeddings=embeddings,
+        candidate_limit=candidate_limit,
+    )
+    by_id = {memory.id: memory for memory in pool}
+    selected = [
+        by_id[str(candidate["memory_id"])]
+        for candidate in sorted(
+            candidates, key=lambda candidate: int(candidate["rank"])
+        )
+        if candidate.get("selected") and str(candidate["memory_id"]) in by_id
+    ]
+    return selected, candidates
+
+
 @dataclass
 class Memory:
     """A single memory record."""
@@ -225,6 +559,37 @@ def new_memory(kind: str, text: str, **kwargs: Any) -> Memory:
     return Memory(kind=kind, text=text, **kwargs)
 
 
+def resolve_candidate_text(
+    repository: Any, candidates: Sequence[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Attach display text to stored retrieval candidates from ``memories``.
+
+    The persisted snapshot keeps ranks, scores, matched terms and the
+    select/drop decision, but not the memory body: the body already lives in
+    ``memories`` and a second copy would survive a DSAR erase of the memory.
+    A candidate whose memory no longer exists (erased, deleted, or from an
+    older tenant) or is no longer ``active`` (tombstoned by a correction or a
+    delete) reports ``text=None`` rather than resurrecting stored text: the
+    retrieval row is evidence of the ranking, not a bypass around the live
+    memory's status.
+    """
+
+    resolved: List[Dict[str, Any]] = []
+    for candidate in candidates:
+        row = dict(candidate)
+        memory_id = str(row.get("memory_id") or "").strip()
+        memory = repository.get_memory(memory_id) if memory_id else None
+        active = (
+            memory is not None
+            and str(getattr(memory, "status", "active") or "active") == "active"
+        )
+        text = (memory.text or "") if active and memory is not None else None
+        row["text"] = None if text is None else text[:MAX_CANDIDATE_TEXT]
+        row["text_truncated"] = text is not None and len(text) > MAX_CANDIDATE_TEXT
+        resolved.append(row)
+    return resolved
+
+
 def retrieve(
     memories: Iterable[Memory],
     query: str,
@@ -246,40 +611,18 @@ def retrieve(
     similarity.
     """
 
-    pool = [
-        memory
-        for memory in memories
-        if memory.status == "active"
-        and (branch is None or memory.branch_id == branch)
-    ]
-    ranked = sorted(
-        pool,
-        key=lambda memory: (
-            score(
-                memory,
-                query,
-                now,
-                weights=weights,
-                half_life=half_life,
-                query_embedding=query_embedding,
-                embeddings=embeddings,
-            ),
-            memory.created_at,
-        ),
-        reverse=True,
+    selected, _ = retrieve_with_candidates(
+        memories,
+        query,
+        now,
+        k=k,
+        max_chars=max_chars,
+        branch=branch,
+        weights=weights,
+        half_life=half_life,
+        query_embedding=query_embedding,
+        embeddings=embeddings,
     )
-
-    selected: List[Memory] = []
-    used = 0
-    for memory in ranked[: max(0, k * 4)]:
-        cost = len(memory.text)
-        if selected and used + cost > max_chars:
-            continue
-        selected.append(memory)
-        used += cost
-        memory.touch(now)
-        if len(selected) >= k:
-            break
     return selected
 
 

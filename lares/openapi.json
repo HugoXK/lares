@@ -1137,6 +1137,33 @@
         }
       }
     },
+    "/v1/turns/{turnId}/retrieval": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Read the retrieval snapshot behind one turn",
+        "description": "Every ranked candidate with the score breakdown used for the turn: jaccard, dense, importance, recency, trust, weights, and the final score. selected and dropped_reason explain the context budget. prompt_hash joins the turn trace; the raw query and prompt are never stored. Only ids that were candidates for this tenant and turn are returned.",
+        "parameters": [
+          {
+            "name": "turnId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Retrieval snapshot"
+          },
+          "404": {
+            "description": "No snapshot for that turn"
+          }
+        }
+      }
+    },
     "/v1/maintenance/run": {
       "post": {
         "tags": [

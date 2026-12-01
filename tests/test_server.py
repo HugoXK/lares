@@ -81,6 +81,73 @@ class ServerTests(unittest.TestCase):
         self.assertIn("reply", reply)
         self.assertTrue(reply["memory_written"])
 
+    def test_retrieval_endpoint_returns_the_turn_snapshot(self):
+        status, conversation = self._request(
+            "POST", "/v1/conversations", {"character_id": self.character["id"]}
+        )
+        self.assertEqual(status, 201)
+        status, reply = self._request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "I prefer tea over coffee."},
+        )
+        self.assertEqual(status, 200)
+
+        status, reply = self._request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "What drink do I like?"},
+        )
+        self.assertEqual(status, 200)
+
+        key = f"{conversation['id']}:{reply['turn']}"
+        status, retrieval = self._request(
+            "GET", f"/v1/turns/{key}/retrieval"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(retrieval["turn_id"], key)
+        self.assertTrue(retrieval["candidates"])
+        self.assertTrue(retrieval["prompt_hash"])
+        status, missing = self._request(
+            "GET", "/v1/turns/conv_missing:1/retrieval"
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(missing["error"]["code"], "not_found")
+
+    def test_deleted_memory_body_is_not_served_from_a_stored_snapshot(self):
+        marker = "SECRET-MARKER-ZX81"
+        status, conversation = self._request(
+            "POST", "/v1/conversations", {"character_id": self.character["id"]}
+        )
+        self.assertEqual(status, 201)
+        status, reply = self._request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": f"I prefer {marker} tea."},
+        )
+        self.assertEqual(status, 200)
+        memory_id = reply["memory_written"][0]["id"]
+        status, second = self._request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "What drink do I like?"},
+        )
+        self.assertEqual(status, 200)
+        key = f"{conversation['id']}:{second['turn']}"
+        status, retrieval = self._request("GET", f"/v1/turns/{key}/retrieval")
+        self.assertEqual(status, 200)
+        self.assertIn(marker, json.dumps(retrieval))
+        status, _ = self._request("DELETE", f"/v1/memories/{memory_id}")
+        self.assertEqual(status, 200)
+        status, retrieval = self._request("GET", f"/v1/turns/{key}/retrieval")
+        self.assertEqual(status, 200)
+        candidate = [
+            item for item in retrieval["candidates"]
+            if item["memory_id"] == memory_id
+        ][0]
+        self.assertIsNone(candidate["text"])
+        self.assertNotIn(marker, json.dumps(retrieval))
+
     def test_invalid_json_returns_400(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         connection.request(
