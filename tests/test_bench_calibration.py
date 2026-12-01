@@ -14,7 +14,10 @@ from lares.cli import main
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "judge_labels.jsonl")
 FIXTURE_LANG = os.path.join(os.path.dirname(__file__), "fixtures", "judge_labels_lang.jsonl")
-LANGUAGE_FIELDS = ["abstained", "agreement", "answered", "ci_high", "ci_low", "kappa", "total"]
+LANGUAGE_FIELDS = [
+    "abstained", "agreement", "answered", "ci_high", "ci_low",
+    "insufficient_n", "kappa", "total",
+]
 
 
 def _run(argv):
@@ -135,18 +138,114 @@ def _assert_cli_succeeded(case, code, err):
         )
 
 
+def _disagreeing_cases(count=40):
+    """``count`` recall cases where the judge never agrees (kappa 0)."""
+
+    labels = ["accurate", "wrong"] * (count // 2)
+    return [
+        calibration.Case(
+            case_id="case-%d" % index,
+            dimension="memory_recall",
+            human_label=label,
+            judge_label="wrong",
+            confidence=0.9,
+        )
+        for index, label in enumerate(labels)
+    ]
+
+
+def _write_cases(cases):
+    handle = tempfile.NamedTemporaryFile(
+        "w", suffix=".jsonl", delete=False, encoding="utf-8")
+    with handle:
+        for case in cases:
+            handle.write(json.dumps({
+                "id": case.case_id, "dimension": case.dimension,
+                "human_label": case.human_label, "judge_label": case.judge_label,
+                "confidence": case.confidence, "language": case.language,
+            }) + "\n")
+    return handle.name
+
+
 class MinKappaTests(unittest.TestCase):
     def test_calibrate_marks_each_dimension_against_the_floor(self):
         cases = calibration.load_cases(FIXTURE)
         report = calibration.calibrate(cases, min_kappa=0.6)
         by_name = {row["dimension"]: row for row in report["dimensions"]}
         self.assertEqual(report["min_kappa"], 0.6)
-        self.assertFalse(by_name["memory_recall"]["passed"])
+        # The shipped fixture answers fewer than 30 recall cases: it carries the
+        # marker instead of a pass/fail verdict.
+        self.assertTrue(by_name["memory_recall"]["insufficient_n"])
+        self.assertTrue(by_name["memory_recall"]["passed"])
         self.assertTrue(by_name["safety"]["passed"])
         at_floor = calibration.calibrate(cases, min_kappa=0.0)
         self.assertTrue(all(row["passed"] for row in at_floor["dimensions"]))
+        enough = calibration.calibrate(_disagreeing_cases(), min_kappa=0.6)
+        row = enough["dimensions"][0]
+        self.assertEqual(row["answered"], 40)
+        self.assertFalse(row["insufficient_n"])
+        self.assertFalse(row["passed"])
         with self.assertRaises(calibration.CalibrationError):
             calibration.calibrate(cases, min_kappa=1.5)
+
+
+def _mixed_language_cases():
+    """Pooled kappa passes; one language block is below the floor on 4 cases."""
+
+    cases = []
+    for index in range(40):
+        label = "accurate" if index % 2 == 0 else "wrong"
+        cases.append(calibration.Case(
+            case_id="en-%d" % index,
+            dimension="memory_recall",
+            human_label=label,
+            judge_label=label,
+            confidence=0.9,
+            language="en",
+        ))
+    for index in range(4):
+        human = "accurate" if index % 2 == 0 else "wrong"
+        judge = "wrong" if human == "accurate" else "accurate"
+        cases.append(calibration.Case(
+            case_id="ja-%d" % index,
+            dimension="memory_recall",
+            human_label=human,
+            judge_label=judge,
+            confidence=0.9,
+            language="ja",
+        ))
+    return cases
+
+
+class LanguageFloorVisibilityTests(unittest.TestCase):
+    def test_few_answered_language_block_is_marked_not_failed(self):
+        report = calibration.calibrate(_mixed_language_cases(), min_kappa=0.6)
+        row = report["dimensions"][0]
+        self.assertGreaterEqual(row["kappa"], 0.6)
+        self.assertTrue(row["passed"])
+        self.assertFalse(row["insufficient_n"])
+        self.assertFalse(row["languages"]["en"]["insufficient_n"])
+        self.assertTrue(row["languages"]["ja"]["insufficient_n"])
+        self.assertLess(row["languages"]["ja"]["kappa"], 0.6)
+        # The block below the floor with few answers is exempt, so it is not a
+        # failure, but the marker must still name it and its numbers.
+        self.assertEqual(calibration.failing_rows(report), [])
+        out = calibration.format_calibration(report)
+        self.assertIn("memory_recall/ja insufficient-n (answered=4", out)
+        self.assertNotIn("memory_recall/ja kappa", out)
+        self.assertNotIn("memory_recall/ja kappa +", out)
+
+    def test_cli_marks_the_language_block_and_stays_green(self):
+        path = _write_cases(_mixed_language_cases())
+        try:
+            code, out, err = _run(
+                ["bench", "calibrate", "--fixtures", path, "--min-kappa", "0.6"])
+        finally:
+            os.unlink(path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("memory_recall/ja insufficient-n (answered=4", out)
+        self.assertNotIn("memory_recall/ja kappa", out)
+        self.assertNotIn(" < 0.600", out)
 
 
 class CliTests(unittest.TestCase):
@@ -167,21 +266,47 @@ class CliTests(unittest.TestCase):
         self.assertEqual((code, "--fixtures" in err), (2, True))
 
     def test_min_kappa_fails_a_dimension_by_name_and_exit(self):
-        code, out, err = _run(
-            ["bench", "calibrate", "--fixtures", FIXTURE, "--min-kappa", "0.6"])
+        path = _write_cases(_disagreeing_cases())
+        try:
+            code, out, err = _run(
+                ["bench", "calibrate", "--fixtures", path, "--min-kappa", "0.6"])
+        finally:
+            os.unlink(path)
         self.assertEqual(code, 1, err)
         self.assertIn("memory_recall kappa +0.000 < 0.600", out)
         self.assertNotIn("warmth kappa", out.split("memory_recall")[1])
 
-    def test_json_carries_passed_per_dimension_and_effective_floor(self):
+    def test_insufficient_n_passes_and_says_why(self):
         code, out, err = _run(
-            ["bench", "calibrate", "--fixtures", FIXTURE, "--min-kappa", "0.6", "--json"])
+            ["bench", "calibrate", "--fixtures", FIXTURE, "--min-kappa", "0.6"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("memory_recall insufficient-n (answered=4", out)
+        self.assertNotIn("< 0.600", out)
+
+    def test_json_carries_passed_per_dimension_and_effective_floor(self):
+        path = _write_cases(_disagreeing_cases())
+        try:
+            code, out, err = _run(
+                ["bench", "calibrate", "--fixtures", path,
+                 "--min-kappa", "0.6", "--json"])
+        finally:
+            os.unlink(path)
         self.assertEqual(code, 1, err)
         report = json.loads(out)
         self.assertEqual(report["min_kappa"], 0.6)
         by_name = {row["dimension"]: row for row in report["dimensions"]}
         self.assertEqual({name: row["passed"] for name, row in by_name.items()},
-                         {"memory_recall": False, "safety": True, "warmth": True})
+                         {"memory_recall": False})
+        self.assertFalse(by_name["memory_recall"]["insufficient_n"])
+
+        code, out, err = _run(
+            ["bench", "calibrate", "--fixtures", FIXTURE, "--min-kappa", "0.6", "--json"])
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        rows = {row["dimension"]: row for row in report["dimensions"]}
+        self.assertEqual(sorted(rows), ["memory_recall", "safety", "warmth"])
+        self.assertTrue(rows["memory_recall"]["insufficient_n"])
+        self.assertEqual({row["passed"] for row in rows.values()}, {True})
 
     def test_json_carries_passed_without_the_flag_and_stays_exit_zero(self):
         code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE, "--json"])
@@ -294,6 +419,7 @@ class PerLanguageTests(unittest.TestCase):
         self.assertEqual(row["languages"]["ja"], {
             "kappa": 0.0, "ci_low": 0.0, "ci_high": 0.0,
             "total": 2, "answered": 0, "abstained": 2, "agreement": 0,
+            "insufficient_n": True,
         })
         self.assertEqual(row["languages"]["en"]["answered"], 2)
         self.assertEqual(row["languages"]["en"]["kappa"], 1.0)
@@ -352,16 +478,37 @@ class PerLanguageTests(unittest.TestCase):
         self.assertEqual(calibration.failing_rows(report), [])
 
     def test_min_kappa_names_the_language_row(self):
-        report = calibration.calibrate_file(FIXTURE_LANG, min_kappa=0.6)
-        self.assertEqual(calibration.failing_rows(report), [("memory_recall/ja", 0.0)])
-        by_name = {row["dimension"]: row for row in report["dimensions"]}
-        self.assertFalse(by_name["memory_recall"]["passed"])  # pooled passes, ja does not
-        self.assertTrue(by_name["warmth"]["passed"])
-        code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE_LANG,
-                               "--min-kappa", "0.6"])
+        # 100 perfect English cases plus 30 Japanese cases at kappa 0.2: the
+        # pooled kappa passes, the Japanese block does not, and both blocks have
+        # enough answered rows for the floor to bite.
+        cases = []
+        for index in range(100):
+            label = "accurate" if index % 2 == 0 else "wrong"
+            cases.append(calibration.Case(
+                "en-%d" % index, "memory_recall", label, label, 0.9, "en"))
+        for index in range(30):
+            label = "accurate" if index % 2 == 0 else "wrong"
+            judge = label if index < 18 else ("wrong" if label == "accurate" else "accurate")
+            cases.append(calibration.Case(
+                "ja-%d" % index, "memory_recall", label, judge, 0.9, "ja"))
+        path = _write_cases(cases)
+        try:
+            report = calibration.calibrate_file(path, min_kappa=0.6)
+            by_name = {row["dimension"]: row for row in report["dimensions"]}
+            self.assertGreaterEqual(by_name["memory_recall"]["kappa"], 0.6)  # pooled
+            self.assertAlmostEqual(
+                by_name["memory_recall"]["languages"]["ja"]["kappa"], 0.2)
+            self.assertFalse(by_name["memory_recall"]["passed"])
+            self.assertEqual(
+                [name for name, _ in calibration.failing_rows(report)],
+                ["memory_recall/ja"])
+            code, out, err = _run(["bench", "calibrate", "--fixtures", path,
+                                   "--min-kappa", "0.6"])
+        finally:
+            os.unlink(path)
         self.assertEqual(code, 1, err)
-        self.assertIn("memory_recall/ja kappa +0.000 < 0.600", out)
-        self.assertNotIn("memory_recall kappa", out)
+        self.assertIn("memory_recall/ja kappa +0.200 < 0.600", out)
+        self.assertNotIn("insufficient-n", out)
         code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE_LANG,
                                "--min-kappa", "0.0"])
         self.assertEqual(code, 0, err)

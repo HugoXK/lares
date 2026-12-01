@@ -15,6 +15,13 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_ABSTAIN_THRESHOLD = 0.5
+# Below this many answered cases the 95% CI on kappa is wider than the
+# distance between the 0.6 floor and chance, so a pass/fail verdict there
+# measures sampling noise, not judge quality. Such rows are reported with
+# an ``insufficient-n`` marker instead of failing (#267, Chief ruling
+# 7319153984).
+MIN_ANSWERED_FOR_FLOOR = 30
+INSUFFICIENT_N = "insufficient-n"
 BOOTSTRAP_RESAMPLES = 1000
 BOOTSTRAP_SEED = 20261129
 ABSTAIN = "abstain"
@@ -190,16 +197,30 @@ def _dimension_report(
             block = _score(by_language[language], threshold)
             # A language with no answered case reports kappa 0.0 and never
             # borrows the pooled value (see docs/COMPANIONBENCH.md).
-            languages[language] = {key: block[key] for key in LANGUAGE_FIELDS}
+            entry = {key: block[key] for key in LANGUAGE_FIELDS}
+            # A language block gets the same exemption signal as its dimension
+            # so a reader (and --json) can tell "below floor" from
+            # "too few answered cases to say".
+            entry["insufficient_n"] = block["answered"] < MIN_ANSWERED_FOR_FLOOR
+            languages[language] = entry
     # The dimension verdict is the conjunction: a pooled kappa above the floor
-    # does not excuse a language below it.
-    passed = min_kappa is None or (
+    # does not excuse a language below it. A block with fewer than
+    # MIN_ANSWERED_FOR_FLOOR answered cases cannot pass or fail on kappa: its
+    # interval is wider than the floor's distance from chance, so it is reported
+    # as ``insufficient-n`` and exempted from the verdict.
+    insufficient_n = scored["answered"] < MIN_ANSWERED_FOR_FLOOR
+    passed = min_kappa is None or insufficient_n or (
         scored["kappa"] >= min_kappa
-        and all(block["kappa"] >= min_kappa for block in languages.values())
+        and all(
+            block["answered"] < MIN_ANSWERED_FOR_FLOOR
+            or block["kappa"] >= min_kappa
+            for block in languages.values()
+        )
     )
     row = {
         "dimension": dimension, "kappa": scored["kappa"], "ci_low": scored["ci_low"],
         "ci_high": scored["ci_high"], "passed": passed,
+        "insufficient_n": insufficient_n,
         "total": scored["total"], "answered": scored["answered"],
         "abstained": scored["abstained"], "agreement": scored["agreement"],
         "human_counts": dict(sorted(Counter(scored["human"]).items())),
@@ -218,10 +239,13 @@ def failing_rows(report: Dict[str, Any]) -> List[Tuple[str, float]]:
         return []
     failures: List[Tuple[str, float]] = []
     for row in report["dimensions"]:
-        if row["kappa"] < floor:
+        if row["answered"] >= MIN_ANSWERED_FOR_FLOOR and row["kappa"] < floor:
             failures.append((row["dimension"], row["kappa"]))
         for language, block in row.get("languages", {}).items():
-            if block["kappa"] < floor:
+            if (
+                block["answered"] >= MIN_ANSWERED_FOR_FLOOR
+                and block["kappa"] < floor
+            ):
                 failures.append(("%s/%s" % (row["dimension"], language), block["kappa"]))
     return failures
 
@@ -237,11 +261,16 @@ def calibrate(
     Every dimension row also carries ``languages``: the same fields, recomputed
     inside each language, so a pooled number cannot hide a weak language.
 
-    ``min_kappa`` is opt-in: when given, each row carries ``passed`` against
-    that floor (pooled **and** every language), and :func:`failing_rows` names
-    every dimension/language below it.
-    Without it no floor exists, so every row is vacuously ``passed`` and the
-    caller's exit code stays 0 (the default behaviour).
+    ``min_kappa`` is opt-in: when given, a dimension (and each language block)
+    with at least ``MIN_ANSWERED_FOR_FLOOR`` answered cases is ``passed`` only
+    if its kappa reaches that floor, and :func:`failing_rows` names every
+    dimension/language below it.
+    A block with fewer than 30 answered cases is reported as
+    ``insufficient-n`` and exempted: below ~30 answered rows the 95% CI on
+    kappa is wider than the distance between the floor and chance, so a
+    pass/fail verdict there would measure noise, not judge quality.
+    Without ``min_kappa`` no floor exists, so every row is vacuously ``passed``
+    and the caller's exit code stays 0 (the default behaviour).
     """
 
     limit = DEFAULT_ABSTAIN_THRESHOLD if threshold is None else threshold
@@ -283,6 +312,20 @@ def format_calibration(report: Dict[str, Any]) -> str:
         totals["total"], totals["answered"], totals["abstained"], totals["agreement"]))
     floor = report.get("min_kappa")
     if floor is not None:
+        for row in report["dimensions"]:
+            if row.get("insufficient_n"):
+                lines.append(
+                    "%s %s (answered=%d, kappa=%+.3f, CI [%+.3f, %+.3f])"
+                    % (row["dimension"], INSUFFICIENT_N, row["answered"],
+                       row["kappa"], row["ci_low"], row["ci_high"]))
+        for row in report["dimensions"]:
+            for language, block in row.get("languages", {}).items():
+                if block.get("insufficient_n"):
+                    lines.append(
+                        "%s/%s %s (answered=%d, kappa=%+.3f, CI [%+.3f, %+.3f])"
+                        % (row["dimension"], language, INSUFFICIENT_N,
+                           block["answered"], block["kappa"],
+                           block["ci_low"], block["ci_high"]))
         for name, kappa in failing_rows(report):
             lines.append("%s kappa %+.3f < %.3f" % (name, kappa, floor))
     return "\n".join(lines)
