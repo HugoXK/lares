@@ -44,6 +44,10 @@ from .controls import (
     FORGET_TOPIC_THRESHOLD,
     MAX_PATTERN_LENGTH,
     MAX_PATTERN_TOKENS,
+    PATTERN_POLICY,
+    PATTERN_POLICY_VERSION,
+    UNDO_POLICY,
+    UNDO_POLICY_VERSION,
     UNDO_WINDOW_SECONDS,
     match_topic,
     normalize_pattern,
@@ -70,6 +74,7 @@ from .memory import (
     WritePlan,
     fork,
     memory_scope,
+    memory_scope_id,
     new_memory,
     plan_writes,
     retrieve_with_candidates,
@@ -1919,6 +1924,11 @@ class App:
         memory.meta["tombstone_reason"] = "delete"
         memory.meta["revision"] = revision + 1
         self.repo.save_memory(memory)
+        decision_id = hashlib.sha256(
+            (
+                f"{memory.id}:{token}:{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
         self._append_event(
             "memory.tombstoned",
             {
@@ -1926,12 +1936,16 @@ class App:
                 "actor": actor,
                 "id": memory.id,
                 "undo_token": token,
+                "policy": UNDO_POLICY,
+                "policy_version": UNDO_POLICY_VERSION,
+                "decision_id": decision_id,
             },
         )
         return {
             "memory": memory.to_dict(),
             "undo_token": token,
             "undo_expires_at": now + UNDO_WINDOW_SECONDS,
+            "decision_id": decision_id,
         }
 
     def pin_memory(self, memory_id: str, *, pinned: bool) -> Dict[str, Any]:
@@ -2245,7 +2259,7 @@ class App:
             if scope is not None and memory_scope(memory) != scope:
                 continue
             if scope_id is not None and str(
-                memory.meta.get("scope_id") or ""
+                memory_scope_id(memory) or ""
             ) != str(scope_id):
                 continue
             if pinned is not None and bool(memory.meta.get("pinned")) != pinned:
@@ -2484,6 +2498,19 @@ class App:
         if not 0.0 < threshold <= 1.0:
             raise ApiError(400, "bad_request", "threshold must be in (0, 1]")
 
+        raw_exclude = payload.get("exclude_ids") or []
+        if not isinstance(raw_exclude, list):
+            raise ApiError(400, "bad_request", "exclude_ids must be an array")
+        exclude_ids = sorted(
+            {str(item) for item in raw_exclude if str(item).strip()}
+        )
+        if len(exclude_ids) > FORGET_TOPIC_MAX_CANDIDATES:
+            raise ApiError(
+                400,
+                "bad_request",
+                "exclude_ids is capped at {}".format(FORGET_TOPIC_MAX_CANDIDATES),
+            )
+
         request_hash = hashlib.sha256(
             json.dumps(
                 {
@@ -2492,6 +2519,7 @@ class App:
                     ).hexdigest(),
                     "selector": selector,
                     "threshold": threshold,
+                    "exclude_ids": exclude_ids,
                 },
                 sort_keys=True,
                 ensure_ascii=False,
@@ -2559,6 +2587,9 @@ class App:
             threshold=threshold,
             limit=FORGET_TOPIC_MAX_CANDIDATES + 1,
         )
+        if exclude_ids:
+            excluded = set(exclude_ids)
+            matches = [row for row in matches if row["id"] not in excluded]
         truncated = len(matches) > FORGET_TOPIC_MAX_CANDIDATES
         matches = matches[:FORGET_TOPIC_MAX_CANDIDATES]
         expected = {
@@ -2598,6 +2629,7 @@ class App:
                 ).hexdigest(),
                 "matched": len(matches),
                 "missing": len(missing),
+                "excluded": len(exclude_ids),
                 "truncated": truncated,
                 "threshold": threshold,
                 "policy": FORGET_TOPIC_POLICY,
@@ -2610,6 +2642,7 @@ class App:
             "matched": len(matches),
             "truncated": truncated,
             "missing_ids": missing,
+            "excluded_ids": exclude_ids,
             "threshold": threshold,
             "policy": FORGET_TOPIC_POLICY,
             "policy_version": FORGET_TOPIC_POLICY_VERSION,
@@ -2657,9 +2690,12 @@ class App:
 
         if not restored:
             decision_id = hashlib.sha256(
-                (token + ":" + ",".join(sorted(memory.id for memory in expired))).encode(
-                    "utf-8"
-                )
+                (
+                    token
+                    + ":"
+                    + ",".join(sorted(memory.id for memory in matched))
+                    + f":{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
+                ).encode("utf-8")
             ).hexdigest()
             self._append_event(
                 "memory.undo_failed",
@@ -2670,6 +2706,8 @@ class App:
                     "actor": actor,
                     "expired_ids": [memory.id for memory in expired],
                     "reason": "undo_expired",
+                    "policy": UNDO_POLICY,
+                    "policy_version": UNDO_POLICY_VERSION,
                     "decision_id": decision_id,
                 },
             )
@@ -2690,6 +2728,14 @@ class App:
         for memory in restored:
             owner = memory.meta.get("user_id")
             owners.setdefault(str(owner) if owner else None, []).append(memory.id)
+        decision_id = hashlib.sha256(
+            (
+                token
+                + ":"
+                + ",".join(sorted(memory.id for memory in restored))
+                + f":{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
         for owner, ids in owners.items():
             self._append_event(
                 "memory.undo",
@@ -2699,6 +2745,9 @@ class App:
                     "ids": ids,
                     "expired_ids": [memory.id for memory in expired],
                     "undo_token": token,
+                    "policy": UNDO_POLICY,
+                    "policy_version": UNDO_POLICY_VERSION,
+                    "decision_id": decision_id,
                 },
             )
         return {
@@ -2707,6 +2756,7 @@ class App:
             "expired": len(expired),
             "restored_ids": [memory.id for memory in restored],
             "expired_ids": [memory.id for memory in expired],
+            "decision_id": decision_id,
         }
 
     # ------------------------------------------------------- do-not-remember
@@ -2747,19 +2797,31 @@ class App:
                 "meta": meta,
             }
         )
+        pattern_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        decision_id = hashlib.sha256(
+            (
+                f"{current_tenant()}:{owner}:{pattern_hash}:"
+                f"{PATTERN_POLICY}:{PATTERN_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
         self._append_event(
             "memory.pattern_added",
             {
                 "user_id": owner,
                 "actor": str(current_principal().get("sub") or "operator"),
                 "pattern_id": saved["id"],
-                "pattern_hash": hashlib.sha256(
-                    normalized.encode("utf-8")
-                ).hexdigest(),
+                "pattern_hash": pattern_hash,
                 "warning": bool(warning),
+                "policy": PATTERN_POLICY,
+                "policy_version": PATTERN_POLICY_VERSION,
+                "decision_id": decision_id,
             },
         )
-        return {"pattern": saved, "warning": warning}
+        return {
+            "pattern": saved,
+            "warning": warning,
+            "decision_id": decision_id,
+        }
 
     def list_do_not_remember(self, limit: int = MAX_DO_NOT_REMEMBER) -> Dict[str, Any]:
         owner = self._pattern_owner()
@@ -2777,15 +2839,32 @@ class App:
         if target is None:
             raise ApiError(404, "not_found", "pattern not found")
         self.repo.delete_memory_pattern(pattern_id)
+        pattern_hash = hashlib.sha256(
+            str(target.get("pattern") or "").encode("utf-8")
+        ).hexdigest()
+        decision_id = hashlib.sha256(
+            (
+                f"{current_tenant()}:{owner}:{pattern_id}:{pattern_hash}:"
+                f"{PATTERN_POLICY}:{PATTERN_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
         self._append_event(
             "memory.pattern_removed",
             {
                 "user_id": owner,
                 "actor": str(current_principal().get("sub") or "operator"),
                 "pattern_id": pattern_id,
+                "pattern_hash": pattern_hash,
+                "policy": PATTERN_POLICY,
+                "policy_version": PATTERN_POLICY_VERSION,
+                "decision_id": decision_id,
             },
         )
-        return {"deleted": True, "pattern_id": pattern_id}
+        return {
+            "deleted": True,
+            "pattern_id": pattern_id,
+            "decision_id": decision_id,
+        }
 
     # ------------------------------------------------------------- maintenance
     def run_maintenance(

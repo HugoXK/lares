@@ -1,3 +1,4 @@
+import hashlib
 import unittest
 
 from lares.app import ApiError, App
@@ -637,6 +638,27 @@ class MemoryControlsTests(unittest.TestCase):
         for memory in memories:
             self.assertEqual(memory["scope"], "character")
             self.assertEqual(memory["scope_id"], self.character["id"])
+        preview = self.app.preview_bulk_memories(
+            {
+                "operation": "delete",
+                "selector": {
+                    "scope": "character",
+                    "scope_id": self.character["id"],
+                    "status": "active",
+                },
+            }
+        )
+        self.assertEqual(preview["matched"], 3)
+        other = self.app.preview_bulk_memories(
+            {
+                "operation": "delete",
+                "selector": {
+                    "scope": "character",
+                    "scope_id": "lar_someone_else",
+                },
+            }
+        )
+        self.assertEqual(other["matched"], 0)
 
     def test_bulk_patch_preview_and_apply(self):
         preview = self.app.preview_bulk_memories(
@@ -722,6 +744,14 @@ class MemoryControlsTests(unittest.TestCase):
         undone = self.app.undo_memories({"undo_token": applied["undo_token"]})
         self.assertEqual(undone["restored"], 3)
         self.assertEqual(undone["expired"], 0)
+        self.assertTrue(undone["decision_id"])
+        undo_event = next(
+            event
+            for event in self.app.repo.list_events(owner_id="keeper")
+            if event["type"] == "memory.undo"
+        )
+        self.assertEqual(undo_event["payload"]["decision_id"], undone["decision_id"])
+        self.assertEqual(undo_event["payload"]["policy"], "tombstone-undo")
         after = {memory["id"]: memory for memory in self._memories()}
         self.assertEqual(after, before)
 
@@ -811,10 +841,67 @@ class MemoryControlsTests(unittest.TestCase):
             )
         self.assertEqual(error.exception.code, "invalid_confirmation")
 
+    def test_forget_topic_per_item_opt_out_pins_exclusions(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I feed Miso every morning."}
+        )
+        candidates = [
+            memory
+            for memory in self._memories()
+            if "Miso" in memory["text"]
+        ]
+        self.assertEqual(len(candidates), 2)
+        excluded_id = candidates[0]["id"]
+
+        preview = self.app.preview_forget_topic(
+            {
+                "topic": "Miso",
+                "selector": {"character_id": self.character["id"]},
+                "exclude_ids": [excluded_id],
+            }
+        )
+        self.assertEqual(preview["matched"], 1)
+        self.assertEqual(preview["excluded_ids"], [excluded_id])
+        confirmed_id = preview["samples"][0]["id"]
+        self.assertNotEqual(confirmed_id, excluded_id)
+
+        with self.assertRaises(ApiError) as error:
+            self.app.forget_topic(
+                {
+                    "topic": "Miso",
+                    "selector": {"character_id": self.character["id"]},
+                    "confirmation_token": preview["confirmation_token"],
+                }
+            )
+        self.assertEqual(error.exception.code, "invalid_confirmation")
+
+        result = self.app.forget_topic(
+            {
+                "topic": "Miso",
+                "selector": {"character_id": self.character["id"]},
+                "exclude_ids": [excluded_id],
+                "confirmation_token": preview["confirmation_token"],
+            }
+        )
+        self.assertEqual(result["applied"], 1)
+        remaining_ids = {memory["id"] for memory in self._memories()}
+        self.assertIn(excluded_id, remaining_ids)
+        self.assertNotIn(confirmed_id, remaining_ids)
+
     def test_do_not_remember_blocks_admission_with_reason(self):
         created = self.app.create_do_not_remember({"pattern": "salary"})
         self.assertIsNone(created["warning"])
+        self.assertTrue(created["decision_id"])
         self.assertEqual(self.app.list_do_not_remember()["count"], 1)
+        added = next(
+            event
+            for event in self.app.repo.list_events(owner_id="keeper")
+            if event["type"] == "memory.pattern_added"
+        )
+        self.assertEqual(added["payload"]["decision_id"], created["decision_id"])
+        self.assertEqual(added["payload"]["policy"], "do-not-remember")
+        self.assertEqual(added["payload"]["policy_version"], "1")
+        self.assertEqual(added["payload"]["pattern_hash"], hashlib.sha256(b"salary").hexdigest())
 
         self.app.post_message(
             self.conversation["id"], {"text": "My salary is 120k."}

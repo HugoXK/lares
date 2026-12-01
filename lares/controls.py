@@ -34,6 +34,13 @@ FORGET_TOPIC_POLICY = "topic-overlap"
 FORGET_TOPIC_POLICY_VERSION = "1"
 FORGET_TOPIC_MAX_CANDIDATES = 200
 
+# Audit policy tags for the other control decisions. They are versioned so a
+# later score change can be told apart from decisions made under this policy.
+PATTERN_POLICY = "do-not-remember"
+PATTERN_POLICY_VERSION = "1"
+UNDO_POLICY = "tombstone-undo"
+UNDO_POLICY_VERSION = "1"
+
 # Single words that cannot carry a do-not-remember rule on their own. A pattern
 # built only from these is accepted (the user asked for it) but carries a
 # warning, because it would suppress almost every later fact.

@@ -565,7 +565,9 @@ Bulk events are attributed to the relic owner and carry the acting principal in
 with token Jaccard plus containment, and dense cosine when stored embeddings
 exist. The score is the maximum component; `FORGET_TOPIC_THRESHOLD=0.34` and the
 candidate pool is capped at 200. The preview returns each match's component
-breakdown and signs the exact id list. Execute deletes only those ids, so a
+breakdown and signs the exact id list. A caller can pass `exclude_ids` for a
+per-item opt-out; the exclusions are part of the signed request hash, so the
+execute call must repeat them. Execute deletes only the confirmed ids, so a
 newly written relic about the same topic survives until the next preview.
 
 ### Do not remember

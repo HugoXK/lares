@@ -85,6 +85,14 @@ class RedactionTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, cleaned)
 
+    def test_prefixed_identifiers_are_not_redacted_as_phones(self):
+        # Character/memory ids are ``lar_<digits>`` / ``mem_<digits>``; a long
+        # digit run inside an identifier is not a phone number, and redacting
+        # it would corrupt the join key in a trace.
+        for value in ("lar_883660053041", "mem_123456789012"):
+            self.assertEqual(redact_text(value), value)
+        self.assertIn("[number]", redact_text("call +1 555 123 4567"))
+
     def test_prompt_preview_is_redacted_and_bounded(self):
         preview = prompt_preview(
             [

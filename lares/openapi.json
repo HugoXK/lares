@@ -845,6 +845,14 @@
                     "type": "number",
                     "minimum": 0,
                     "maximum": 1
+                  },
+                  "exclude_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 200,
+                    "description": "Per-item opt-out: matched ids to leave untouched."
                   }
                 }
               }
@@ -884,6 +892,13 @@
                   },
                   "threshold": {
                     "type": "number"
+                  },
+                  "exclude_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Must match the preview for the token hash to verify."
                   },
                   "confirmation_token": {
                     "type": "string"
