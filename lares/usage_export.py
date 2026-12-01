@@ -6,10 +6,10 @@ One event is keyed by ``(tenant, UTC month)`` and carries the stored micro-cost,
 so retries are deduplicated by ``identifier`` and a report never re-prices
 history.
 
-Costs are USD micros because that is the unit of the published price book. The
-effective-dated currency holder arrives with the price-book slice; labelling an
-export in another currency before then would be a lie, so the currency is fixed
-at ``usd``.
+Costs are integer micros in the currency stamped on each ledger row by the
+effective-dated price book. A Stripe meter bills a single currency, so an
+export window that mixes currencies is refused rather than converted with an
+invented FX rate; the operator must split or convert the ledger first.
 """
 
 from __future__ import annotations
@@ -152,7 +152,9 @@ def verify_stripe_export(document: Dict[str, Any]) -> bool:
     return bool(expected) and expected == computed
 
 
-def _usd(micros: int) -> float:
+def _units(micros: int) -> float:
+    """Render integer micros as a decimal in the document currency."""
+
     return round(int(micros) / 1_000_000.0, 6)
 
 
@@ -182,6 +184,7 @@ def build_stripe_export(
     missing: List[str] = []
     unfinished: List[Dict[str, str]] = []
     zero_cost = 0
+    currencies: set = set()
     totals = {
         "records": 0,
         "cost_micros": 0,
@@ -197,13 +200,22 @@ def build_stripe_export(
         )
         for bucket in buckets:
             period = str(bucket.get("group") or "")
+            currency = str(bucket.get("currency") or EXPORT_CURRENCY)
+            if currency == "mixed":
+                raise BadRequest(
+                    f"tenant {tenant_id!r} period {period!r} mixes currencies; "
+                    "a Stripe meter bills one currency, so convert or split the "
+                    "ledger before exporting"
+                )
             cost_micros = int(bucket.get("cost_micros") or 0)
+            if cost_micros > 0:
+                currencies.add(currency)
             row: Dict[str, Any] = {
                 "tenant": tenant_id,
                 "period": period,
-                "currency": EXPORT_CURRENCY,
+                "currency": currency,
                 "cost_micros": cost_micros,
-                "cost_usd": _usd(cost_micros),
+                "cost": _units(cost_micros),
                 "records": int(bucket.get("records") or 0),
                 "estimated_records": int(bucket.get("estimated_records") or 0),
                 "unbilled_records": int(bucket.get("unbilled_records") or 0),
@@ -253,12 +265,20 @@ def build_stripe_export(
                 }
             )
 
-    totals["cost_usd"] = _usd(totals["cost_micros"])
-    totals["estimated_cost_usd"] = _usd(totals["estimated_cost_micros"])
+    totals["cost"] = _units(totals["cost_micros"])
+    totals["estimated_cost"] = _units(totals["estimated_cost_micros"])
+    if len(currencies) > 1:
+        raise BadRequest(
+            "the export window mixes currencies ("
+            + ", ".join(sorted(currencies))
+            + "); a Stripe meter bills one currency, so convert or split the "
+            "ledger before exporting"
+        )
+    export_currency = currencies.pop() if currencies else EXPORT_CURRENCY
     document: Dict[str, Any] = {
         "provider": EXPORT_PROVIDER,
         "version": EXPORT_VERSION,
-        "currency": EXPORT_CURRENCY,
+        "currency": export_currency,
         "event_name": name,
         "since": since,
         "until": until,
@@ -274,7 +294,7 @@ def build_stripe_export(
 
 
 def export_csv(document: Dict[str, Any]) -> str:
-    """Finance-friendly rows; totals are the sum of ``cost_usd``."""
+    """Finance-friendly rows; totals are the sum of ``cost``."""
 
     buffer = io.StringIO()
     fields = [
@@ -282,7 +302,7 @@ def export_csv(document: Dict[str, Any]) -> str:
         "period",
         "currency",
         "cost_micros",
-        "cost_usd",
+        "cost",
         "records",
         "estimated_records",
         "unbilled_records",

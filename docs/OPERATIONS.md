@@ -380,6 +380,34 @@ Ledger writes are best-effort: a database error increments
 read the stored `cost_micros`; a later price-book change never re-prices
 history.
 
+Every row also stores the `currency` of the card that priced it. A price card
+is keyed by `(model, version)` and carries integer micros per million prompt,
+completion, and cached tokens, a lowercase ISO-4217 currency, and an
+`effective_at` instant:
+
+```bash
+# Publish a card that takes effect at a future instant. Long-running replicas
+# load cards at startup; a card already loaded activates at its timestamp
+# without another restart.
+lares usage price set --model deepseek-chat --version 2026-12-01 \
+  --input-per-mtok 300000 --output-per-mtok 1200000 \
+  --cached-per-mtok 30000 --currency usd --effective-at 2026-12-01
+
+# Inspect stored cards. Built-in defaults remain the baseline for models with
+# no database card, and for instants before a card's effective_at.
+lares usage price list
+lares usage price list --json
+```
+
+A ledger row is priced at its own `created_at` with the newest card at or
+before that instant. A card that is only future-dated is not applied early: the
+row is zero-priced and stays visible as unpriced. `version` is stamped on the
+row, so a report never has to consult today's book.
+
+A published `(model, version)` is immutable: re-writing it with different rates
+is refused, because a version label must keep one meaning across replicas and
+past reports. Publish a new version to change a rate.
+
 ```bash
 # One tenant, grouped by model (default), day, provider, status, or character.
 lares usage report --tenant acme --from 2026-11-01 --to 2026-11-30 \
@@ -391,7 +419,7 @@ lares usage report --tenant acme --from 2026-11-01 --to 2026-11-30 \
 
 # Every tenant: spend, unbilled (error/rejected) attempts, and the spend that
 # still rests on local estimates. Until a provider invoice is reconciled,
-# unreconciled_estimated_usd is the amount that can still move.
+# unreconciled_estimated is the amount that can still move.
 lares audit usage --from 2026-11-01 --to 2026-11-30
 
 # Stripe metered export: one event per tenant and UTC month. The identifier is

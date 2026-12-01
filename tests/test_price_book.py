@@ -1,9 +1,15 @@
 """Effective-dated price cards: validation, immutability, and resolution."""
 
+import io
+import json
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
+from lares.cli import main
 from lares.errors import BadRequest
-from lares.repository import InMemoryRepository
+from lares.repository import InMemoryRepository, SqliteRepository
 from lares.usage import (
     DEFAULT_PRICE_BOOK,
     PRICE_BOOK_VERSION,
@@ -196,6 +202,162 @@ class RecorderPricingClockTest(unittest.TestCase):
         self.assertEqual(record["created_at"], 100.0)
         self.assertEqual(record["price_version"], "v9")
         self.assertEqual(record["cost_micros"], 999_999)
+
+
+def _card(**overrides):
+    value = {
+        "model": "deepseek-chat",
+        "version": "v2",
+        "input_per_mtok": 300_000,
+        "output_per_mtok": 1_200_000,
+        "cached_per_mtok": 30_000,
+        "currency": "eur",
+        "effective_at": 1_000.0,
+    }
+    value.update(overrides)
+    return value
+
+
+class RecorderPriceBookTests(unittest.TestCase):
+    def test_recorder_stamps_the_card_in_force(self):
+        repo = InMemoryRepository()
+        repo.upsert_model_price(_card(effective_at=0.0, currency="gbp"))
+        books = {
+            0.0: PriceBook(entries=repo.list_model_prices()),
+        }
+        first = UsageRecorder(repo, price_book=books[0.0], clock=lambda: 0.0)
+        row = first.record_attempt(
+            provider="p", model="deepseek-chat", prompt_tokens=1_000_000
+        )
+        self.assertEqual(row["currency"], "gbp")
+        self.assertEqual(row["price_version"], "v2")
+        self.assertEqual(row["cost_micros"], 300_000)
+
+
+class PriceCliTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = InMemoryRepository()
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch("lares.factory.build_repository", return_value=self.repo):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_set_then_list_round_trips(self):
+        code, out, err = self._run(
+            [
+                "usage", "price", "set",
+                "--model", "deepseek-chat",
+                "--version", "v2",
+                "--input-per-mtok", "300000",
+                "--output-per-mtok", "1200000",
+                "--cached-per-mtok", "30000",
+                "--currency", "eur",
+                "--effective-at", "2026-01-01",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("saved deepseek-chat version v2", out)
+        self.assertIn("restart long-running replicas", err)
+
+        code, out, _ = self._run(["usage", "price", "list", "--json"])
+        self.assertEqual(code, 0)
+        rows = json.loads(out)
+        self.assertEqual(rows[0]["currency"], "eur")
+        self.assertEqual(rows[0]["input_per_mtok"], 300_000)
+
+    def test_list_human_output_without_rows(self):
+        code, out, _ = self._run(["usage", "price", "list"])
+        self.assertEqual(code, 0)
+        self.assertIn("input/Mtok", out)
+        self.assertIn("built-in defaults", out)
+
+    def test_invalid_currency_is_a_clean_error(self):
+        code, _, err = self._run(
+            [
+                "usage", "price", "set",
+                "--model", "m",
+                "--version", "v1",
+                "--input-per-mtok", "1",
+                "--output-per-mtok", "1",
+                "--currency", "US",
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ISO code", err)
+
+    def test_an_existing_version_cannot_change_meaning(self):
+        argv = [
+            "usage", "price", "set",
+            "--model", "m",
+            "--version", "v1",
+            "--input-per-mtok", "1",
+            "--output-per-mtok", "1",
+        ]
+        self.assertEqual(self._run(argv)[0], 0)
+        argv[argv.index("--input-per-mtok") + 1] = "2"
+        code, _, err = self._run(argv)
+        self.assertEqual(code, 2)
+        self.assertIn("publish a new version", err)
+
+    def test_invalid_effective_date_is_a_clean_error(self):
+        code, _, err = self._run(
+            [
+                "usage", "price", "set",
+                "--model", "m",
+                "--version", "v1",
+                "--input-per-mtok", "1",
+                "--output-per-mtok", "1",
+                "--effective-at", "not-a-date",
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("invalid", err)
+
+
+class LegacySqliteUpgradeTests(unittest.TestCase):
+    def test_an_existing_usage_table_gains_currency(self):
+        import sqlite3
+
+        from lares.repository import USAGE_SCHEMA
+
+        legacy_schema = USAGE_SCHEMA.replace(
+            "    currency TEXT NOT NULL DEFAULT 'usd',\n", ""
+        )
+        self.assertNotIn("currency TEXT", legacy_schema)
+        with tempfile.TemporaryDirectory() as directory:
+            path = directory + "/legacy.db"
+            connection = sqlite3.connect(path)
+            connection.executescript(legacy_schema)
+            connection.commit()
+            connection.close()
+
+            repo = SqliteRepository(path)
+            try:
+                columns = {
+                    row["name"]
+                    for row in repo._connection.execute(
+                        "PRAGMA table_info(usage_records)"
+                    ).fetchall()
+                }
+                self.assertIn("currency", columns)
+                row = repo.append_usage_record(
+                    {
+                        "tenant_id": "a",
+                        "provider": "p",
+                        "model": "m",
+                        "price_version": "v1",
+                        "currency": "jpy",
+                        "created_at": 1.0,
+                    }
+                )
+                self.assertEqual(row["currency"], "jpy")
+            finally:
+                repo.close()
 
 
 if __name__ == "__main__":

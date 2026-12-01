@@ -665,6 +665,105 @@ def _usage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usage_price_list(args: argparse.Namespace) -> int:
+    """Print the effective-dated price book stored in the database."""
+
+    import json
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        rows = repository.list_model_prices()
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, sort_keys=True))
+        return 0
+    print(
+        "%-24s %-12s %14s %14s %14s %4s %s"
+        % ("model", "version", "input/Mtok", "output/Mtok", "cached/Mtok",
+           "curr", "effective_at")
+    )
+    for row in rows:
+        print(
+            "%-24s %-12s %14d %14d %14d %4s %s"
+            % (
+                row["model"][:24],
+                row["version"][:12],
+                row["input_per_mtok"],
+                row["output_per_mtok"],
+                row["cached_per_mtok"],
+                row["currency"],
+                _format_stamp(row["effective_at"]),
+            )
+        )
+    if not rows:
+        print("(no database price cards; built-in defaults are in force)")
+    return 0
+
+
+def _format_stamp(stamp: float) -> str:
+    import time
+
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(stamp)))
+
+
+def _usage_price_set(args: argparse.Namespace) -> int:
+    """Upsert one price card; future-dated cards activate without a deploy."""
+
+    import time
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage import normalize_model_price
+    from .usage_report import parse_window
+
+    try:
+        effective_at = parse_window(getattr(args, "effective_at", None))
+        value = normalize_model_price(
+            {
+                "model": args.model,
+                "version": args.version,
+                "input_per_mtok": args.input_per_mtok,
+                "output_per_mtok": args.output_per_mtok,
+                "cached_per_mtok": args.cached_per_mtok,
+                "currency": args.currency,
+                "effective_at": (
+                    time.time() if effective_at is None else effective_at
+                ),
+            }
+        )
+        repository = build_repository(Config.from_env())
+        try:
+            saved = repository.upsert_model_price(value)
+        finally:
+            repository.close()
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    print(
+        "saved %s version %s: input=%d output=%d cached=%d %s effective %s"
+        % (
+            saved["model"],
+            saved["version"],
+            saved["input_per_mtok"],
+            saved["output_per_mtok"],
+            saved["cached_per_mtok"],
+            saved["currency"],
+            _format_stamp(saved["effective_at"]),
+        )
+    )
+    print(
+        "restart long-running replicas to load this card; a card already "
+        "loaded at startup takes effect at its timestamp without another restart",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def _usage_export(args: argparse.Namespace) -> int:
     """Write the deterministic Stripe metered-usage export."""
 
@@ -1120,6 +1219,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="JSON meter-event document (default) or a finance CSV of rows",
     )
 
+    usage_price_parser = usage_sub.add_parser(
+        "price",
+        help="inspect or update the effective-dated model price book",
+    )
+    price_sub = usage_price_parser.add_subparsers(dest="price_action")
+    price_list_parser = price_sub.add_parser(
+        "list", help="print stored price cards (built-in defaults apply too)"
+    )
+    price_list_parser.add_argument("--json", action="store_true")
+    price_set_parser = price_sub.add_parser(
+        "set", help="upsert one price card keyed by model and version"
+    )
+    price_set_parser.add_argument("--model", required=True)
+    price_set_parser.add_argument("--version", required=True)
+    price_set_parser.add_argument(
+        "--input-per-mtok", type=int, required=True,
+        help="micros charged per million prompt tokens",
+    )
+    price_set_parser.add_argument(
+        "--output-per-mtok", type=int, required=True,
+        help="micros charged per million completion tokens",
+    )
+    price_set_parser.add_argument(
+        "--cached-per-mtok", type=int, default=0,
+        help="micros charged per million cached prompt tokens",
+    )
+    price_set_parser.add_argument(
+        "--currency", default="usd",
+        help="lowercase ISO-4217 code (default: usd)",
+    )
+    price_set_parser.add_argument(
+        "--effective-at", dest="effective_at", default=None,
+        help="when the card takes effect (YYYY-MM-DD, ISO-8601, or epoch; "
+             "default: now)",
+    )
+
     audit_parser = subparsers.add_parser(
         "audit", help="operator audit over the usage ledger"
     )
@@ -1300,6 +1435,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _usage(args)
         if args.action == "export":
             return _usage_export(args)
+        if args.action == "price":
+            if args.price_action == "list":
+                return _usage_price_list(args)
+            if args.price_action == "set":
+                return _usage_price_set(args)
+            usage_price_parser.print_help()
+            return 2
         usage_parser.print_help()
         return 2
 

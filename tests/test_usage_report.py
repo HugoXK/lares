@@ -33,6 +33,7 @@ def _record(
     estimated=0,
     status="ok",
     created_at=10.0,
+    currency="usd",
 ):
     return repo.append_usage_record(
         {
@@ -45,6 +46,7 @@ def _record(
             "cached_tokens": 0,
             "cost_micros": cost,
             "price_version": "test-v1",
+            "currency": currency,
             "estimated": estimated,
             "status": status,
             "created_at": created_at,
@@ -143,8 +145,9 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report["totals"]["unbilled_records"], 1)
         self.assertEqual(report["totals"]["estimated_records"], 2)
         self.assertEqual(report["totals"]["estimated_cost_micros"], 850)
-        self.assertEqual(report["totals"]["cost_usd"], 0.00085)
+        self.assertEqual(report["totals"]["cost"], 0.00085)
         self.assertEqual(report["totals"]["estimated_ratio"], 1.0)
+        self.assertEqual(report["totals"]["currency"], "usd")
         self.assertEqual(
             [row["group"] for row in report["rows"]],
             ["deepseek-chat", "deepseek-reasoner"],
@@ -158,6 +161,18 @@ class ReportTests(unittest.TestCase):
         groups = {row["group"]: row for row in report["rows"]}
         self.assertEqual(groups["c1"]["records"], 2)
         self.assertEqual(groups["unknown"]["records"], 1)
+
+    def test_currency_is_reported_and_mixed_is_flagged(self):
+        _record(
+            self.repo, model="eur-model", cost=100, created_at=12.0,
+            currency="eur",
+        )
+        report = build_usage_report(self.repo, tenant="a", group_by="model")
+        groups = {row["group"]: row for row in report["rows"]}
+        self.assertEqual(groups["eur-model"]["currency"], "eur")
+        self.assertEqual(groups["deepseek-chat"]["currency"], "usd")
+        self.assertEqual(report["totals"]["currency"], "mixed")
+        self.assertIn("currency=mixed", format_usage_report(report))
 
     def test_window_is_inclusive_for_a_date_end(self):
         late = _stamp(2026, 11, 30, 23, 59, 59)
@@ -218,7 +233,7 @@ class AuditTests(unittest.TestCase):
         audit = build_usage_audit(InMemoryRepository())
         self.assertEqual(audit["tenants"], [])
         self.assertEqual(audit["totals"]["records"], 0)
-        self.assertEqual(audit["totals"]["cost_usd"], 0.0)
+        self.assertEqual(audit["totals"]["cost"], 0.0)
 
 
 class CliTests(unittest.TestCase):
@@ -249,7 +264,7 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertIn("TOTAL", out)
-        self.assertIn("cost_usd", out)
+        self.assertIn("cost", out)
 
     def test_report_rejects_an_invalid_window(self):
         code, _, err = self._run(

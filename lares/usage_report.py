@@ -81,11 +81,22 @@ def _empty_totals() -> Dict[str, int]:
     }
 
 
-def _sum_rows(rows: List[Dict[str, Any]]) -> Dict[str, int]:
-    totals = _empty_totals()
+def _sum_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    totals: Dict[str, Any] = _empty_totals()
     for row in rows:
-        for field in totals:
+        for field in _empty_totals():
             totals[field] += int(row.get(field) or 0)
+    currencies = {
+        str(row.get("currency") or "usd")
+        for row in rows
+        if int(row.get("records") or 0) or int(row.get("cost_micros") or 0)
+    }
+    if not currencies:
+        totals["currency"] = "usd"
+    elif len(currencies) == 1:
+        totals["currency"] = currencies.pop()
+    else:
+        totals["currency"] = "mixed"
     return totals
 
 
@@ -93,14 +104,16 @@ def _ratio(part: int, whole: int) -> float:
     return round(part / whole, 6) if whole else 0.0
 
 
-def _usd(micros: int) -> float:
+def _units(micros: int) -> float:
+    """Render integer micros as a decimal in the row's own currency."""
+
     return round(int(micros) / 1_000_000.0, 6)
 
 
-def _decorate(totals: Dict[str, int]) -> Dict[str, Any]:
+def _decorate(totals: Dict[str, Any]) -> Dict[str, Any]:
     value: Dict[str, Any] = dict(totals)
-    value["cost_usd"] = _usd(totals["cost_micros"])
-    value["estimated_cost_usd"] = _usd(totals["estimated_cost_micros"])
+    value["cost"] = _units(totals["cost_micros"])
+    value["estimated_cost"] = _units(totals["estimated_cost_micros"])
     value["estimated_ratio"] = _ratio(
         totals["estimated_records"], totals["records"]
     )
@@ -163,12 +176,7 @@ def build_usage_audit(
         # spend that can still move when a provider invoice is compared later.
         entry["unreconciled_estimated_micros"] = totals["estimated_cost_micros"]
         rows.append(entry)
-    overall = _sum_rows(
-        [
-            {field: int(row.get(field) or 0) for field in _empty_totals()}
-            for row in rows
-        ]
-    )
+    overall = _sum_rows(rows)
     return {
         "since": since,
         "until": until,
@@ -194,19 +202,20 @@ def format_usage_report(report: Dict[str, Any]) -> str:
         % (format_window(report.get("since")), format_window(report.get("until"))),
         "group-by: " + str(report["group_by"]),
         "",
-        "%-24s %8s %10s %10s %11s %10s %9s %8s"
-        % ("group", "records", "prompt", "completion", "cost_usd",
-           "estimated", "unbilled", "errors"),
+        "%-24s %8s %10s %10s %11s %5s %10s %9s %8s"
+        % ("group", "records", "prompt", "completion", "cost",
+           "curr", "estimated", "unbilled", "errors"),
     ]
     for row in report["rows"]:
         lines.append(
-            "%-24s %8d %10d %10d %11.6f %10d %9d %8d"
+            "%-24s %8d %10d %10d %11.6f %5s %10d %9d %8d"
             % (
                 _safe(row["group"], 24),
                 row["records"],
                 row["prompt_tokens"],
                 row["completion_tokens"],
-                row["cost_usd"],
+                row["cost"],
+                _safe(row.get("currency") or "usd", 5),
                 row["estimated_records"],
                 row["unbilled_records"],
                 row["error_records"],
@@ -214,21 +223,26 @@ def format_usage_report(report: Dict[str, Any]) -> str:
         )
     totals = report["totals"]
     lines.append(
-        "%-24s %8d %10d %10d %11.6f %10d %9d %8d"
+        "%-24s %8d %10d %10d %11.6f %5s %10d %9d %8d"
         % (
             "TOTAL",
             totals["records"],
             totals["prompt_tokens"],
             totals["completion_tokens"],
-            totals["cost_usd"],
+            totals["cost"],
+            _safe(totals.get("currency") or "usd", 5),
             totals["estimated_records"],
             totals["unbilled_records"],
             totals["error_records"],
         )
     )
     lines.append(
-        "estimated_ratio=%0.4f estimated_cost_usd=%.6f"
-        % (totals["estimated_ratio"], totals["estimated_cost_usd"])
+        "estimated_ratio=%0.4f estimated_cost=%.6f currency=%s"
+        % (
+            totals["estimated_ratio"],
+            totals["estimated_cost"],
+            totals.get("currency") or "usd",
+        )
     )
     return "\n".join(lines)
 
@@ -238,36 +252,42 @@ def format_usage_audit(audit: Dict[str, Any]) -> str:
         "window: %s .. %s"
         % (format_window(audit.get("since")), format_window(audit.get("until"))),
         "",
-        "%-24s %8s %11s %9s %10s %13s"
-        % ("tenant", "records", "cost_usd", "unbilled", "estimated",
-           "estimated_usd"),
+        "%-24s %8s %11s %5s %9s %10s %13s"
+        % ("tenant", "records", "cost", "curr", "unbilled", "estimated",
+           "estimated_cost"),
     ]
     for row in audit["tenants"]:
         lines.append(
-            "%-24s %8d %11.6f %9d %10d %13.6f"
+            "%-24s %8d %11.6f %5s %9d %10d %13.6f"
             % (
                 _safe(row["tenant"], 24),
                 row["records"],
-                row["cost_usd"],
+                row["cost"],
+                _safe(row.get("currency") or "usd", 5),
                 row["unbilled_records"],
                 row["estimated_records"],
-                row["estimated_cost_usd"],
+                row["estimated_cost"],
             )
         )
     totals = audit["totals"]
     lines.append(
-        "%-24s %8d %11.6f %9d %10d %13.6f"
+        "%-24s %8d %11.6f %5s %9d %10d %13.6f"
         % (
             "TOTAL",
             totals["records"],
-            totals["cost_usd"],
+            totals["cost"],
+            _safe(totals.get("currency") or "usd", 5),
             totals["unbilled_records"],
             totals["estimated_records"],
-            totals["estimated_cost_usd"],
+            totals["estimated_cost"],
         )
     )
     lines.append(
-        "unreconciled_estimated_usd=%.6f" % totals["estimated_cost_usd"]
+        "unreconciled_estimated=%.6f currency=%s"
+        % (
+            totals["estimated_cost"],
+            totals.get("currency") or "usd",
+        )
     )
     return "\n".join(lines)
 

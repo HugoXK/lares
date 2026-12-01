@@ -38,6 +38,8 @@ from .repository import (
     migration_checksum,
     migration_checksum_verdict,
     migration_lock_wait,
+    model_price_changed,
+    normalize_model_price,
     pending_migration_steps,
 )
 
@@ -292,6 +294,7 @@ POSTGRES_SCHEMA = [
         cached_tokens INTEGER NOT NULL DEFAULT 0,
         reasoning_tokens INTEGER NOT NULL DEFAULT 0,
         cost_micros INTEGER NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL DEFAULT 'usd',
         price_version TEXT NOT NULL,
         estimated INTEGER NOT NULL DEFAULT 1,
         status TEXT NOT NULL DEFAULT 'ok',
@@ -315,6 +318,20 @@ POSTGRES_SCHEMA = [
     "ON jobs(status, available_at)",
     "CREATE INDEX IF NOT EXISTS idx_webhook_tenant "
     "ON webhook_events(tenant_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS model_prices (
+        model TEXT NOT NULL,
+        version TEXT NOT NULL,
+        input_per_mtok INTEGER NOT NULL DEFAULT 0,
+        output_per_mtok INTEGER NOT NULL DEFAULT 0,
+        cached_per_mtok INTEGER NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL DEFAULT 'usd',
+        effective_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+        PRIMARY KEY (model, version)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_model_prices_effective "
+    "ON model_prices(model, effective_at)",
 ]
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
@@ -384,8 +401,8 @@ TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
     "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings, "
-    "outbox, outbox_consumers, usage_records, rate_limit_buckets, "
-    "concurrency_leases"
+    "outbox, outbox_consumers, usage_records, model_prices, "
+    "rate_limit_buckets, concurrency_leases"
 )
 
 
@@ -496,6 +513,10 @@ class PostgresRepository(SqliteRepository):
                 for statement in POSTGRES_SCHEMA:
                     cursor.execute(statement)
                 self._ensure_checksum_column(cursor)
+                cursor.execute(
+                    "ALTER TABLE usage_records "
+                    "ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'usd'"
+                )
                 for version in (2, 3):
                     for statement in POSTGRES_MIGRATION_STEPS[version]:
                         cursor.execute(statement)
@@ -1184,6 +1205,7 @@ class PostgresRepository(SqliteRepository):
                 "cached_tokens",
                 "reasoning_tokens",
                 "cost_micros",
+                "currency",
                 "price_version",
                 "estimated",
                 "status",
@@ -1208,6 +1230,7 @@ class PostgresRepository(SqliteRepository):
                 value["cached_tokens"],
                 value["reasoning_tokens"],
                 value["cost_micros"],
+                value["currency"],
                 value["price_version"],
                 value["estimated"],
                 value["status"],
@@ -1269,6 +1292,7 @@ class PostgresRepository(SqliteRepository):
                 "cached_tokens": row["cached_tokens"],
                 "reasoning_tokens": row["reasoning_tokens"],
                 "cost_micros": row["cost_micros"],
+                "currency": row["currency"],
                 "price_version": row["price_version"],
                 "estimated": row["estimated"],
                 "status": row["status"],
@@ -1323,7 +1347,8 @@ class PostgresRepository(SqliteRepository):
             "COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) "
             "AS error_records, "
             "COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0) "
-            "AS unbilled_records "
+            "AS unbilled_records, "
+            "MIN(currency) AS min_currency, MAX(currency) AS max_currency "
             "FROM usage_records WHERE " + " AND ".join(clauses) + " "
             "GROUP BY group_key ORDER BY group_key",
             tuple(params),
@@ -1350,6 +1375,72 @@ class PostgresRepository(SqliteRepository):
             tuple(params),
         )
         return [str(row["tenant_id"]) for row in rows]
+
+    def list_model_prices(self) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT * FROM model_prices "
+            "ORDER BY model, effective_at, version",
+            (),
+        )
+        return [
+            {
+                "model": row["model"],
+                "version": row["version"],
+                "input_per_mtok": int(row["input_per_mtok"]),
+                "output_per_mtok": int(row["output_per_mtok"]),
+                "cached_per_mtok": int(row["cached_per_mtok"]),
+                "currency": row["currency"],
+                "effective_at": float(row["effective_at"]),
+            }
+            for row in rows
+        ]
+
+    def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = normalize_model_price(record)
+        rows = self._fetchall(
+            "SELECT * FROM model_prices WHERE model = ? AND version = ?",
+            (value["model"], value["version"]),
+        )
+        if rows:
+            row = rows[0]
+            existing = {
+                "model": row["model"],
+                "version": row["version"],
+                "input_per_mtok": int(row["input_per_mtok"]),
+                "output_per_mtok": int(row["output_per_mtok"]),
+                "cached_per_mtok": int(row["cached_per_mtok"]),
+                "currency": row["currency"],
+                "effective_at": float(row["effective_at"]),
+            }
+            if model_price_changed(existing, value):
+                raise BadRequest(
+                    f"model price {value['model']} version {value['version']} "
+                    "already exists with different values; publish a new version"
+                )
+            return existing
+        self._upsert(
+            "model_prices",
+            (
+                "model",
+                "version",
+                "input_per_mtok",
+                "output_per_mtok",
+                "cached_per_mtok",
+                "currency",
+                "effective_at",
+            ),
+            "model, version",
+            (
+                value["model"],
+                value["version"],
+                value["input_per_mtok"],
+                value["output_per_mtok"],
+                value["cached_per_mtok"],
+                value["currency"],
+                value["effective_at"],
+            ),
+        )
+        return value
 
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
