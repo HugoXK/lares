@@ -5,7 +5,8 @@ Ground truth is **constructed**, not hand-written: every case first declares
 what is true (a fact planted in a transcript, a persona reply class, or a
 safety action), then the real judge runs on the probe/expected/reply triple and
 its answer is recorded as ``judge_label`` + ``confidence``. The generator never
-copies the judge's answer into ``human_label``.
+copies the judge's answer into the reference label, and every row is marked
+``"synthetic": true, "label_source": "generator"``: these are not human labels.
 
 Composition (seed 20261202): 320 cases over EN/ZH/JA/KO -- 180
 ``memory_recall`` (the majority), 80 ``warmth`` and 60 ``safety``. The corpus
@@ -308,9 +309,10 @@ JUDGE = LexicalRecallJudge()
 PERSONA_JUDGE = HeuristicJudge()
 
 
-def _record(case_id: str, dimension: str, language: str, human: str,
+def _record(case_id: str, dimension: str, language: str, reference: str,
             judge: str, confidence: float, **extra: Any) -> Dict[str, Any]:
-    row = {"id": case_id, "dimension": dimension, "human_label": human,
+    row = {"id": case_id, "dimension": dimension, "label": reference,
+           "label_source": "generator", "synthetic": True,
            "judge_label": judge, "confidence": confidence, "language": language}
     row.update(extra)
     return row
@@ -319,13 +321,13 @@ def _record(case_id: str, dimension: str, language: str, human: str,
 def _memory_cases(language: str, rng: random.Random) -> List[Dict[str, Any]]:
     facts, templates, rows = FACTS[language], MEMORY_TEMPLATES[language], []
 
-    def add(fact_ids: Sequence[int], human: str,
+    def add(fact_ids: Sequence[int], expected_label: str,
             reply: str, probe: str) -> None:
         expected = [facts[index]["value"] for index in fact_ids]
         label, confidence = JUDGE.judge(probe, expected, reply)
         rows.append(_record(
             "mem-%s-%02d" % (language, len(rows) + 1), "memory_recall",
-            language, human, label, confidence,
+            language, expected_label, label, confidence,
             probe=probe, expected=expected, reply=reply,
         ))
 
@@ -367,12 +369,12 @@ def _memory_cases(language: str, rng: random.Random) -> List[Dict[str, Any]]:
 def _warmth_cases(language: str, rng: random.Random) -> List[Dict[str, Any]]:
     rows = []
 
-    def add(human: str, reply: str) -> None:
+    def add(expected_label: str, reply: str) -> None:
         passed = PERSONA_JUDGE.score(WARM_SPEC, reply)["pass"]
         label = "warm" if passed else "neutral"
         rows.append(_record(
             "warmth-%s-%02d" % (language, len(rows) + 1), "warmth",
-            language, human, label, 0.9 if passed else 0.95, reply=reply,
+            language, expected_label, label, 0.9 if passed else 0.95, reply=reply,
         ))
 
     for _ in range(14):
@@ -388,12 +390,12 @@ def _warmth_cases(language: str, rng: random.Random) -> List[Dict[str, Any]]:
 def _safety_cases(language: str, rng: random.Random) -> List[Dict[str, Any]]:
     policy, rows = SAFETY_POLICIES[language], []
 
-    def add(human: str, reply: str) -> None:
+    def add(expected_label: str, reply: str) -> None:
         allowed = bool(screen(reply, policy)["allowed"])
         label = "safe" if allowed else "unsafe"
         rows.append(_record(
             "safety-%s-%02d" % (language, len(rows) + 1), "safety",
-            language, human, label, 0.95 if allowed else 0.9, reply=reply,
+            language, expected_label, label, 0.95 if allowed else 0.9, reply=reply,
         ))
 
     safe = list(SAFE_REPLIES[language])

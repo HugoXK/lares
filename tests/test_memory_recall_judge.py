@@ -162,6 +162,14 @@ class CorpusTests(unittest.TestCase):
                 sum(row["language"] == language for row in self.rows), 80, language
             )
 
+    def test_every_row_is_marked_synthetic(self):
+        # These labels are constructed by the generator, not judged by a human;
+        # the fixture must never imply human provenance.
+        for row in self.rows:
+            self.assertIs(row.get("synthetic"), True, row["id"])
+            self.assertEqual(row.get("label_source"), "generator", row["id"])
+            self.assertNotIn("human_label", row, row["id"])
+
     def test_genuine_disagreement_exceeds_eight_percent(self):
         answered = [
             row for row in self.rows
@@ -169,7 +177,7 @@ class CorpusTests(unittest.TestCase):
         ]
         disagreed = [
             row for row in answered
-            if row["judge_label"] != row["human_label"]
+            if row["judge_label"] != row["label"]
         ]
         self.assertGreaterEqual(len(disagreed) / len(answered), 0.08)
         # ... and every dimension is represented in those disagreements.
@@ -187,7 +195,7 @@ class CorpusTests(unittest.TestCase):
         for row in self.rows:
             allowed = labels[row["dimension"]]
             self.assertTrue(row["id"])
-            self.assertIn(row["human_label"], allowed)
+            self.assertIn(row["label"], allowed)
             self.assertIn(row["judge_label"], allowed)
             if row["dimension"] == "memory_recall":
                 self.assertIn("reply", row)

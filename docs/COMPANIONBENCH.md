@@ -98,7 +98,10 @@ report = run_companion_bench(judge=judge)
 |---|---|---|
 | `id` | yes | stable case id |
 | `dimension` | yes | quality dimension (`warmth`, `memory_recall`, `safety`, ...) |
-| `human_label` | yes | the human judgement |
+| `human_label` | yes* | the human judgement (*synthetic fixtures use `label` instead, with `label_source`/`synthetic` below) |
+| `label` | yes* | reference label for a generated row; same meaning, different provenance |
+| `label_source` | no | `"generator"` on generated rows; absent on hand-written fixtures |
+| `synthetic` | no | `true` on generated rows: the label was not judged by a human |
 | `judge_label` | no | judge answer; omitted/`null`/`"abstain"` counts as an abstention |
 | `confidence` | no | judge confidence in `[0, 1]`, default `1.0` |
 | `language` | no | language tag of the case (`en`, `zh`, `ja`, `ko`, ...), default `en` |
@@ -119,7 +122,8 @@ python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels.jsonl --
 `--json` prints `{"threshold", "dimensions": [{"dimension", "kappa", "ci_low",
 "ci_high", "total", "answered", "abstained", "agreement", "human_counts",
 "judge_counts", "languages"?}], "totals"}`. Malformed fixtures (bad JSON,
-missing/empty `id`/`dimension`/`human_label`, non-string `judge_label`,
+missing/empty `id`/`dimension`/`human_label` (or `label`),
+non-string `judge_label`,
 `confidence` outside `[0, 1]`, non-string/empty `language`, empty file) exit `2`
 with a stderr message.
 
@@ -160,18 +164,29 @@ calibration rows were hand-written. `lares/judges.py` adds the missing port:
   partial multi-fact answer is `wrong`. Confidence is fixed per branch, so the
   port is deterministic and has no network access.
 
-`tests/fixtures/judge_labels_v2.jsonl` is generated, not hand-written. Each
-case declares the truth first — a fact planted in a transcript, a persona reply
-class, or a safety action — and the generator then runs the real judge and
-records `judge_label` + `confidence`. `human_label` is never copied from the
-judge. The corpus has 320 cases over EN/ZH/JA/KO: 180 `memory_recall`, 80
-`warmth`, 60 `safety`; each dimension carries per-language rows. It includes
-genuine disagreements by construction (lexical aliases the judge misses, flat
-replies the persona critic over-rates, warning text the substring safety gate
-blocks), so kappa measures the port rather than restating the construction.
+`tests/fixtures/judge_labels_v2.jsonl` is generated, not hand-written, and it is
+**synthetic**. Each case declares the truth first — a fact planted in a
+transcript, a persona reply class, or a safety action — and the generator then
+runs the real judge and records `judge_label` + `confidence`. The reference label
+lives in `label` (not `human_label`) and every row carries
+`"synthetic": true, "label_source": "generator"`; the reference label is never
+copied from the judge, but it is not a human judgement either. The corpus has
+320 cases over EN/ZH/JA/KO: 180 `memory_recall`, 80 `warmth`, 60 `safety`; each
+dimension carries per-language rows. It includes genuine disagreements by
+construction (lexical aliases the judge misses, flat replies the persona critic
+over-rates, warning text the substring safety gate blocks), so the printed kappa
+measures the judge against a construction, not against human opinion.
 `memory_recall` rows also carry the judge inputs (`probe`, `expected`,
 `reply`) so a label can be re-derived without the generator; the calibration
 parser ignores those extra fields.
+
+**Read the number for what it is.** Because the same construction rules produce
+both the reference label and the judge under test, a kappa on this corpus is
+generator self-consistency: it shows the port reproduces its own construction,
+not that it agrees with people. It must not be used to certify a human-agreement
+floor. The hand-written `tests/fixtures/judge_labels.jsonl` remains the fixture
+for any such gate, and a larger human-labelled corpus is still pending
+Owner-provided labels.
 
 Regenerate the fixture (same seed ⇒ byte-identical output):
 
@@ -185,7 +200,9 @@ python3 -m lares bench calibrate --fixtures tests/fixtures/judge_labels_v2.jsonl
 
 Do not tune labels or the floor to reach a target: if a dimension reports a
 kappa below the floor, that is the finding, and the per-language rows say where
-it lives.
+it lives. Note that the floor belongs to the gate that consumes these numbers
+(`#269`), not to this corpus: a kappa printed here only says how well the judge
+reproduces the generator's construction.
 
 ## Adversarial suite (P64b)
 
