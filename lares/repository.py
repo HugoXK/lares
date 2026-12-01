@@ -39,7 +39,9 @@ from .runtime import LarState
 # Bumped for #105: the outbox tables moved out of the unversioned bootstrap so
 # a restored or partially migrated database reaches them through ``_migrate()``
 # alone, not only through ``__init__``'s additive ``executescript``.
-SCHEMA_VERSION = 8
+# Bumped for #234: the shared rate-limit buckets and concurrency leases are a
+# forward-only step too, so a replica cannot meet a table its ladder never ran.
+SCHEMA_VERSION = 9
 
 
 def _json_references_user(
@@ -392,6 +394,24 @@ CREATE TABLE IF NOT EXISTS memory_embeddings (
 );
 """
 
+# #234: the shared bucket store and the concurrency leases P04c will enforce.
+# Leases are created here but nothing takes one yet: a reaper and a request-path
+# caller are separate slices, so an empty table is the correct state.
+MIGRATION_V9_RATE_LIMIT = """
+CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+    bucket_key TEXT PRIMARY KEY,
+    tokens REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS concurrency_leases (
+    tenant_id TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    holder TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, slot)
+);
+"""
+
 MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     1: (SCHEMA_V1,),
     2: MIGRATION_V2_SQL,
@@ -401,6 +421,7 @@ MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     6: (MIGRATION_V6_TABLES,),
     7: (MIGRATION_V7_TABLES,),
     8: (OUTBOX_SCHEMA,),
+    9: (MIGRATION_V9_RATE_LIMIT,),
 }
 
 
@@ -415,6 +436,7 @@ MIGRATION_NAMES: Dict[int, str] = {
     6: "webhook events",
     7: "memory embeddings",
     8: "outbox",
+    9: "rate limit buckets and concurrency leases",
 }
 
 
@@ -1881,6 +1903,9 @@ class SqliteRepository:
             # stays as defence, but it is no longer the only creator.
             self._exec_script(OUTBOX_SCHEMA)
             self._record_migration(8)
+        if current < 9:
+            self._exec_script(MIGRATION_V9_RATE_LIMIT)
+            self._record_migration(9)
 
     def _record_migration(self, version: int) -> None:
         """Store the step row with the digest of the SQL that just ran (#224)."""

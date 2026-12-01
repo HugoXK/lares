@@ -35,6 +35,17 @@ ERASE_COVERED: Dict[str, str] = {
 # table -> one-line reason it is not erased by the subject's erase.
 ERASE_EXEMPTIONS: Dict[str, str] = {
     "schema_migrations": "global migration ledger; no user linkage",
+    # #234: the shared rate-limit store. A bucket is a refilling counter keyed
+    # by the caller's key, not a subject record; a lease is a slot reservation
+    # that expires on its own.
+    "rate_limit_buckets": (
+        "refilling token counters over caller-chosen bucket keys; the row holds "
+        "counts with no subject content, and erase has no per-subject row (#234)"
+    ),
+    "concurrency_leases": (
+        "slot bookkeeping for concurrent requests (tenant, slot, holder, "
+        "expiry); the row expires on its own and carries no subject content (#234)"
+    ),
     "characters": (
         "tenant-owned persona definition; no user_id column (subject content "
         "lives in conversations/memories)"
@@ -69,6 +80,15 @@ EXPORT_SECTION_CAP = 1000
 # table -> one-line reason it is not in the export envelope.
 EXPORT_EXEMPTIONS: Dict[str, str] = {
     "messages": "nested under conversations: each conversation carries its own messages",
+    # #234: counters and lease slots carry no subject content to return.
+    "rate_limit_buckets": (
+        "refilling counters over caller-chosen bucket keys; nothing here is a "
+        "subject record, so there is no section to export (#234)"
+    ),
+    "concurrency_leases": (
+        "in-flight slot bookkeeping (tenant, slot, holder, expiry); it carries "
+        "no subject content to return (#234)"
+    ),
     "memory_embeddings": (
         "derived from memories; the vectors are recomputed from the exported "
         "text rather than sent as a separate record"

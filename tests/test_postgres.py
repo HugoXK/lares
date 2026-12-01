@@ -104,7 +104,7 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
     def test_schema_version(self):
         # PostgresRepository inherits schema_version() but keeps its own
         # migration list; #105 only moved the SQLite outbox into v8.
-        self.assertEqual(self.repo.schema_version(), 7)
+        self.assertEqual(self.repo.schema_version(), 9)
 
     def test_db_check_reports_postgres_without_sqlite_vocabulary(self):
         # #213 B1: the CLI probe `getattr(repository, "schema_status")` found
@@ -124,8 +124,8 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
 
         output = buffer.getvalue()
         self.assertEqual(code, 0, output)
-        self.assertIn("'schema_version': 7", output)
-        self.assertIn("'latest_version': 7", output)
+        self.assertIn("'schema_version': 9", output)
+        self.assertIn("'latest_version': 9", output)
         self.assertIn("'pending_steps': 0", output)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
         self.assertIn("'stats':", output)
