@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import patch
 from lares import cli
 from lares.config import Config
 from lares.factory import build_repository
+from lares.repository import SqliteRepository
 from lares.service import App
 
 
@@ -160,3 +162,72 @@ class OutboxDispatchCliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RedactDsnTests(unittest.TestCase):
+    """``db check`` must not print a password from the DSN (#237)."""
+
+    def test_helper_redacts_only_the_password(self):
+        self.assertEqual(
+            cli._redact_dsn("postgresql://alice:s3cr3t@db.internal:5432/lares"),
+            "postgresql://alice:***@db.internal:5432/lares",
+        )
+        self.assertEqual(
+            cli._redact_dsn("postgresql://alice@db.internal/lares"),
+            "postgresql://alice@db.internal/lares",
+        )
+        self.assertEqual(cli._redact_dsn("sqlite:///./x.db"), "sqlite:///./x.db")
+        self.assertEqual(cli._redact_dsn("memory"), "memory")
+
+    def test_helper_redacts_a_percent_encoded_password_as_written(self):
+        self.assertEqual(
+            cli._redact_dsn("postgresql://alice:p%40ss@db.internal/lares"),
+            "postgresql://alice:***@db.internal/lares",
+        )
+
+    def test_helper_redacts_a_password_query_parameter(self):
+        self.assertEqual(
+            cli._redact_dsn("postgresql:///lares?password=s3cr3t"),
+            "postgresql:///lares?password=***",
+        )
+        self.assertEqual(
+            cli._redact_dsn("postgresql:///lares?password=s3cr3t&sslmode=require"),
+            "postgresql:///lares?password=***&sslmode=require",
+        )
+        self.assertEqual(
+            cli._redact_dsn("postgresql://alice:pw@db/lares?password=other"),
+            "postgresql://alice:***@db/lares?password=***",
+        )
+        self.assertEqual(
+            cli._redact_dsn("postgresql:///lares?sslmode=require"),
+            "postgresql:///lares?sslmode=require",
+        )
+
+    def _check(self, *argv):
+        repository = SqliteRepository(":memory:")
+        buffer = io.StringIO()
+        env = {"LARES_DATABASE_URL": "postgresql://alice:s3cr3t@db.internal:5432/lares"}
+        with patch.dict(os.environ, env, clear=False), patch(
+            "lares.factory.build_repository", return_value=repository
+        ), contextlib.redirect_stdout(buffer):
+            code = cli.main(["db", "check", *argv])
+        return code, buffer.getvalue()
+
+    def test_db_check_report_does_not_print_the_password(self):
+        code, output = self._check()
+
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "'database': 'postgresql://alice:***@db.internal:5432/lares'", output
+        )
+        self.assertNotIn("s3cr3t", output)
+
+    def test_db_check_json_redacts_the_same_field(self):
+        code, output = self._check("--json")
+
+        self.assertEqual(code, 0)
+        self.assertNotIn("s3cr3t", output)
+        self.assertEqual(
+            json.loads(output)["database"],
+            "postgresql://alice:***@db.internal:5432/lares",
+        )
