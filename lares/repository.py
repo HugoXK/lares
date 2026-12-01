@@ -419,13 +419,14 @@ def migration_checksum_verdict(
 ) -> str:
     """``ok`` / ``drift`` / ``unverified`` for one ``schema_migrations`` row.
 
-    A ``NULL`` checksum is a row applied before #224, never an error. A version
-    this code does not know (a newer tip opened by older code) is unverified
-    too, because its SQL text cannot be recomputed here.
+    A ``NULL`` checksum is a row applied before #224, never an error. An empty
+    string is not ``NULL``, so it is ``drift`` instead of a silent legacy row.
+    A version this code does not know is unverified: its text cannot be
+    recomputed here.
     """
 
     expected = steps.get(int(version))
-    if not stored or expected is None:
+    if stored is None or expected is None:
         return "unverified"
     return "ok" if stored == migration_checksum(expected) else "drift"
 
@@ -1639,6 +1640,8 @@ class SqliteRepository:
             path, check_same_thread=False, timeout=5.0
         )
         self._connection.row_factory = sqlite3.Row
+        # #224 review: one drift line per version per open, not per migrate.
+        self._reported_drift: set[int] = set()
         with self._lock:
             if path != ":memory:":
                 self._connection.execute("PRAGMA journal_mode=WAL")
@@ -1758,14 +1761,16 @@ class SqliteRepository:
         for row in self._connection.execute(
             "SELECT version, checksum FROM schema_migrations ORDER BY version"
         ).fetchall():
+            version = int(row["version"])
+            if version in self._reported_drift:
+                continue
             if (
-                migration_checksum_verdict(
-                    row["version"], row["checksum"], MIGRATION_STEPS
-                )
+                migration_checksum_verdict(version, row["checksum"], MIGRATION_STEPS)
                 != "drift"
             ):
                 continue
-            expected = migration_checksum(MIGRATION_STEPS[int(row["version"])])
+            expected = migration_checksum(MIGRATION_STEPS[version])
+            self._reported_drift.add(version)
             print(
                 f"schema drift: version {int(row['version'])} "
                 f"recorded {row['checksum']} expected {expected}",

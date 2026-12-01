@@ -356,7 +356,6 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     ),
     7: (POSTGRES_V7_TABLE,),
 }
-
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
@@ -422,6 +421,8 @@ class PostgresRepository(SqliteRepository):
         self._connection = psycopg.connect(
             dsn, row_factory=dict_row, autocommit=True
         )
+        # #224 review: one drift line per version per open, not per migrate.
+        self._reported_drift: set[int] = set()
         self._migrate()
 
     # ------------------------------------------------------------- connection
@@ -445,7 +446,14 @@ class PostgresRepository(SqliteRepository):
                     # must stay guarded; the rest is idempotent DDL.
                     for statement in POSTGRES_MIGRATION_STEPS[4]:
                         cursor.execute(statement)
-                for version in (4, 5, 6):
+                self._record_postgres_migration(cursor, 4)
+                # #224 review: v5/v6 were recorded without ever executing, so
+                # a fresh database carried digests of DDL it never ran.
+                # #224 review: execute v5/v6 before recording them.
+                for version in (5, 6):
+                    if current < version:
+                        for statement in POSTGRES_MIGRATION_STEPS[version]:
+                            cursor.execute(statement)
                     self._record_postgres_migration(cursor, version)
                 for statement in POSTGRES_MIGRATION_STEPS[7]:
                     cursor.execute(statement)
@@ -481,16 +489,18 @@ class PostgresRepository(SqliteRepository):
             "SELECT version, checksum FROM schema_migrations ORDER BY version"
         )
         for row in cursor.fetchall():
+            version = int(row["version"])
+            if version in self._reported_drift:
+                continue
             if (
                 migration_checksum_verdict(
-                    row["version"], row["checksum"], POSTGRES_MIGRATION_STEPS
+                    version, row["checksum"], POSTGRES_MIGRATION_STEPS
                 )
                 != "drift"
             ):
                 continue
-            expected = migration_checksum(
-                POSTGRES_MIGRATION_STEPS[int(row["version"])]
-            )
+            expected = migration_checksum(POSTGRES_MIGRATION_STEPS[version])
+            self._reported_drift.add(version)
             print(
                 f"schema drift: version {int(row['version'])} "
                 f"recorded {row['checksum']} expected {expected}",

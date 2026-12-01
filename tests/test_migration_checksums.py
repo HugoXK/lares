@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+import uuid
 from unittest import mock
 
 from lares import cli
@@ -143,15 +144,69 @@ class ChecksumMigrationTests(unittest.TestCase):
         verdicts = [row["checksum"] for row in repo.schema_status()["migrations"]]
         self.assertEqual(verdicts, ["ok"] * 8)
 
+    def test_empty_checksum_is_drift_not_unverified(self):
+        SqliteRepository(self.path).close()
+        connection = sqlite3.connect(self.path)
+        connection.execute("UPDATE schema_migrations SET checksum = '' WHERE version = 3")
+        connection.commit()
+        connection.close()
+
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+
+        expected = migration_checksum(MIGRATION_STEPS[3])
+        self.assertEqual(
+            errors.getvalue().splitlines(),
+            ["schema drift: version 3 recorded  expected " + expected],
+        )
+        verdicts = [row["checksum"] for row in repo.schema_status()["migrations"]]
+        self.assertEqual(verdicts[2], "drift")
+
 
 @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
 class PostgresChecksumTests(unittest.TestCase):
-    def test_column_exists_and_fresh_rows_are_verified(self):
-        from lares.postgres import PostgresRepository
+    def _fresh_database(self):
+        """A brand-new, empty database: a seeded one would hide F1 (#224)."""
+        from psycopg import connect
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-        repo = PostgresRepository(DSN)
-        repo.reset()
+        params = conninfo_to_dict(DSN)
+        params["dbname"] = "lares_" + uuid.uuid4().hex[:12]
+        with connect(DSN, autocommit=True) as admin:
+            admin.execute(f"CREATE DATABASE {params['dbname']}")
+        self.addCleanup(self._drop_database, params["dbname"])
+        return make_conninfo(**params)
+
+    @staticmethod
+    def _drop_database(name):
+        from psycopg import connect
+
+        with connect(DSN, autocommit=True) as admin:
+            admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+    def test_fresh_open_creates_the_v5_v6_indexes_and_digests(self):
+        from lares.postgres import POSTGRES_MIGRATION_STEPS, PostgresRepository
+
+        repo = PostgresRepository(self._fresh_database())
         self.addCleanup(repo.close)
-        verdicts = [row["checksum"] for row in repo.schema_status()["migrations"]]
-        self.assertIn("ok", verdicts)
-        self.assertNotIn("drift", verdicts)
+
+        indexes = {
+            row["indexname"]
+            for row in repo._fetchall(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()"
+            )
+        }
+        self.assertLessEqual({"idx_jobs_claim", "idx_webhook_tenant"}, indexes)
+        rows = repo._fetchall("SELECT version, checksum FROM schema_migrations")
+        recorded = {int(row["version"]): row["checksum"] for row in rows}
+        for version in (5, 6):
+            self.assertEqual(
+                recorded[version],
+                migration_checksum(POSTGRES_MIGRATION_STEPS[version]),
+            )
+        self.assertEqual(
+            {row["checksum"] for row in repo.schema_status()["migrations"]},
+            {"ok"},
+        )
