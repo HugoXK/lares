@@ -717,6 +717,54 @@ class RepositoryContract:
         too_many = self._trace(spans=[{"name": "x", "span_id": "e" * 16}] * 129)
         with self.assertRaises(BadRequest):
             self.repo.save_turn_trace(too_many)
+    def test_a_failed_reservation_is_retried_not_replayed(self):
+        # #235 review F1: a 5xx must not become the cached answer for the key.
+        begun = self.repo.begin_idempotency(
+            "retry", "POST", "/v1/x", "hash", ttl=60, lease=5, owner="first"
+        )
+        self.assertEqual(begun["outcome"], "owner")
+        self.assertTrue(
+            self.repo.finish_idempotency(
+                "retry",
+                "first",
+                500,
+                {"error": {"code": "internal_error"}},
+                {},
+                ttl=60,
+            )
+        )
+        retried = self.repo.begin_idempotency(
+            "retry", "POST", "/v1/x", "hash", ttl=60, lease=5, owner="second"
+        )
+        self.assertEqual(retried["outcome"], "owner")
+        self.assertTrue(
+            self.repo.finish_idempotency(
+                "retry",
+                "second",
+                201,
+                {"ok": True},
+                {"Content-Type": "application/json"},
+                ttl=60,
+            )
+        )
+        replay = self.repo.begin_idempotency(
+            "retry", "POST", "/v1/x", "hash", ttl=60, lease=5, owner="third"
+        )
+        self.assertEqual(replay["outcome"], "replay")
+        self.assertEqual(replay["row"]["status_code"], 201)
+
+    def test_a_legacy_save_does_not_clobber_a_reservation(self):
+        # #235 review F3: save_idempotency must not reset lifecycle fields of
+        # a row another request currently holds.
+        begun = self.repo.begin_idempotency(
+            "held", "POST", "/v1/x", "hash", ttl=60, lease=60, owner="holder"
+        )
+        self.assertEqual(begun["outcome"], "owner")
+        self.repo.save_idempotency("held", "POST", "/v1/x", 201, {"legacy": True})
+        row = self.repo.get_idempotency("held")
+        self.assertEqual(row["state"], "in_flight")
+        self.assertEqual(row["owner"], "holder")
+        self.assertEqual(row["status"], 0)
 
 
     # Fault-injection hooks: adapters with a real connection override these.
@@ -844,7 +892,7 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
         return int(row[0])
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 9)
+        self.assertEqual(self.repo.schema_version(), 10)
 
     def test_erase_succeeds_without_outbox_tables(self):
         # A database upgraded from before the outbox slice has schema v7 but
@@ -1423,7 +1471,7 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
             )
         }
 
-    def test_v7_database_reaches_v8_through_migrate_alone(self):
+    def test_v7_database_reaches_the_latest_version_through_migrate_alone(self):
         repo = SqliteRepository(":memory:")
         self.addCleanup(repo.close)
         repo._connection.executescript(self.V7)
@@ -1432,7 +1480,7 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
 
         repo.migrate()
 
-        self.assertEqual(repo.schema_version(), 9)
+        self.assertEqual(repo.schema_version(), 10)
         status = repo.schema_status()
         self.assertEqual(status["pending_steps"], 0)
         self.assertEqual(status["outbox_tables"], ["outbox", "outbox_consumers"])
@@ -1456,6 +1504,6 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
         status = repo.schema_status()
 
         self.assertEqual(status["schema_version"], 7)
-        self.assertEqual(status["latest_version"], 9)
-        self.assertEqual(status["pending_steps"], 2)
+        self.assertEqual(status["latest_version"], 10)
+        self.assertEqual(status["pending_steps"], 3)
         self.assertEqual(status["outbox_tables"], [])

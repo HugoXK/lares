@@ -531,7 +531,7 @@ class PostgresRepository(SqliteRepository):
     def _execute_count(self, sql: str, params: Sequence[Any] = ()) -> int:
         with self._lock:
             with self._connection.cursor() as cursor:
-                cursor.execute(sql, params)
+                cursor.execute(sql.replace("?", "%s"), params)
                 return max(0, cursor.rowcount)
 
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[Dict[str, Any]]:
@@ -1664,10 +1664,20 @@ class PostgresRepository(SqliteRepository):
         ttl: int = 86400,
     ) -> None:
         now = time.time()
-        self._upsert(
-            "idempotency_keys",
-            ("key", "method", "path", "status", "response", "created_at", "body_hash", "expires_at"),
-            "key",
+        # #235 review F3: same contract as the SQLite sibling — a legacy cache
+        # write inserts a completed row and never resets an in-flight one.
+        self._execute(
+            "INSERT INTO idempotency_keys "
+            "(key, method, path, status, response, created_at, body_hash, "
+            "expires_at, state, status_code, response_headers, completed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, '{}', ?) "
+            "ON CONFLICT (key) DO UPDATE SET "
+            "method = EXCLUDED.method, path = EXCLUDED.path, "
+            "status = EXCLUDED.status, response = EXCLUDED.response, "
+            "created_at = EXCLUDED.created_at, body_hash = EXCLUDED.body_hash, "
+            "expires_at = EXCLUDED.expires_at, status_code = EXCLUDED.status_code, "
+            "response_headers = '{}', completed_at = EXCLUDED.completed_at "
+            "WHERE idempotency_keys.state <> 'in_flight'",
             (
                 key,
                 method,
@@ -1677,6 +1687,8 @@ class PostgresRepository(SqliteRepository):
                 now,
                 body_hash,
                 now + ttl,
+                int(status),
+                now,
             ),
         )
 

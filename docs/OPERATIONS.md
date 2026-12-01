@@ -25,6 +25,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_RATE_LIMIT_BURST` | `40` | token bucket burst |
 | `LARES_MAX_BODY_BYTES` | `1000000` | request body limit |
 | `LARES_IDEMPOTENCY_TTL` | `86400` | idempotency key lifetime (seconds) |
+| `LARES_IDEMPOTENCY_LEASE` | `60` | in-flight reservation lease before a retry may take over (seconds) |
 | `LARES_ALLOWED_ORIGINS` | empty | comma-separated CORS origins; `*` allows all |
 | `LARES_OIDC_ISSUER` | unset | OIDC issuer; with `_AUDIENCE`, enables JWT auth |
 | `LARES_OIDC_AUDIENCE` | unset | expected `aud` |

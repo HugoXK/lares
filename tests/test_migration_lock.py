@@ -85,6 +85,8 @@ class SqliteMigrationLockTests(unittest.TestCase):
         self._migrate_once()
         repository = SqliteRepository(self.path)
         self.addCleanup(repository.close)
+        # Only the top row can be re-applied: ``current`` is MAX(version), so
+        # a gap below the top stays a gap. Target the newest step (#235 = 10).
         repository._connection.execute(
             "DELETE FROM schema_migrations WHERE version = ?", (SCHEMA_VERSION,)
         )

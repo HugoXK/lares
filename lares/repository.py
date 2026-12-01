@@ -672,6 +672,28 @@ class Repository(Protocol):
         body_hash: str = "",
         ttl: int = 86400,
     ) -> None: ...
+    def begin_idempotency(
+        self,
+        key: str,
+        method: str,
+        path: str,
+        body_hash: str,
+        *,
+        ttl: float,
+        lease: float,
+        owner: str,
+    ) -> Dict[str, Any]: ...
+    def finish_idempotency(
+        self,
+        key: str,
+        owner: str,
+        status: int,
+        response: Dict[str, Any],
+        headers: Dict[str, str],
+        *,
+        ttl: float,
+    ) -> bool: ...
+    def prune_idempotency(self, before: float) -> int: ...
 
     def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]: ...
     def claim_job(
@@ -1156,14 +1178,140 @@ class InMemoryRepository:
         return (tenant_id, user_id, target_id) in self.blocks
 
     def get_idempotency(self, key: str) -> Optional[Dict[str, Any]]:
-        value = self.idempotency.get(key)
-        if not value:
-            return None
-        expires_at = value.get("expires_at")
-        if expires_at is not None and float(expires_at) < time.time():
-            self.idempotency.pop(key, None)
-            return None
-        return copy.deepcopy(value)
+        with self._list_lock:
+            value = self.idempotency.get(key)
+            if not value:
+                return None
+            expires_at = value.get("expires_at")
+            if expires_at is not None and float(expires_at) < time.time():
+                self.idempotency.pop(key, None)
+                return None
+            result = copy.deepcopy(value)
+        # #235: rows written before the lifecycle fields existed stay readable.
+        result.setdefault("state", "completed")
+        result.setdefault("status_code", result.get("status"))
+        result.setdefault("response_headers", {})
+        result.setdefault("owner", None)
+        result.setdefault("lease_expires_at", None)
+        result.setdefault("completed_at", None)
+        return result
+
+    def begin_idempotency(
+        self,
+        key: str,
+        method: str,
+        path: str,
+        body_hash: str,
+        *,
+        ttl: float,
+        lease: float,
+        owner: str,
+    ) -> Dict[str, Any]:
+        """Reserve ``key`` or report why the caller must not run (#235)."""
+
+        now = time.time()
+        with self._list_lock:
+            row = self.idempotency.get(key)
+            if row is not None and float(row.get("expires_at") or 0) < now:
+                self.idempotency.pop(key, None)
+                row = None
+            if row is None:
+                self.idempotency[key] = {
+                    "key": key,
+                    "method": method,
+                    "path": path,
+                    "status": 0,
+                    "response": {},
+                    "body_hash": body_hash,
+                    "created_at": now,
+                    "expires_at": now + float(ttl),
+                    "state": "in_flight",
+                    "status_code": None,
+                    "response_headers": {},
+                    "owner": owner,
+                    "lease_expires_at": now + float(lease),
+                    "completed_at": None,
+                }
+                return {"outcome": "owner", "owner": owner}
+            if row["method"] != method:
+                return {"outcome": "method_conflict"}
+            if row["path"] != path:
+                return {"outcome": "path_conflict"}
+            cached_hash = row.get("body_hash") or ""
+            if cached_hash and cached_hash != body_hash:
+                return {"outcome": "body_conflict"}
+            if (row.get("state") or "completed") == "in_flight":
+                lease_expires_at = float(row.get("lease_expires_at") or 0)
+                if lease_expires_at > now:
+                    return {
+                        "outcome": "in_flight",
+                        "retry_after": lease_expires_at - now,
+                    }
+                # The previous owner's lease lapsed: take it over instead of
+                # answering 409 forever.
+                row["owner"] = owner
+                row["lease_expires_at"] = now + float(lease)
+                return {"outcome": "owner", "owner": owner}
+            if (row.get("state") or "completed") == "failed":
+                # #235 review F1: a 5xx is transient — re-run instead of
+                # replaying it as the final answer for the key.
+                row.update(
+                    {
+                        "state": "in_flight",
+                        "status": 0,
+                        "status_code": None,
+                        "response": {},
+                        "response_headers": {},
+                        "owner": owner,
+                        "lease_expires_at": now + float(lease),
+                        "completed_at": None,
+                        "expires_at": now + float(ttl),
+                    }
+                )
+                return {"outcome": "owner", "owner": owner}
+            return {"outcome": "replay", "row": copy.deepcopy(row)}
+
+    def finish_idempotency(
+        self,
+        key: str,
+        owner: str,
+        status: int,
+        response: Dict[str, Any],
+        headers: Dict[str, str],
+        *,
+        ttl: float,
+    ) -> bool:
+        now = time.time()
+        with self._list_lock:
+            row = self.idempotency.get(key)
+            if (
+                row is None
+                or (row.get("state") or "completed") != "in_flight"
+                or row.get("owner") != owner
+            ):
+                return False
+            row.update(
+                {
+                    "state": "completed" if int(status) < 500 else "failed",
+                    "status": int(status),
+                    "status_code": int(status),
+                    "response": copy.deepcopy(response),
+                    "response_headers": dict(headers),
+                    "completed_at": now,
+                    "expires_at": now + float(ttl),
+                }
+            )
+            return True
+
+    def prune_idempotency(self, before: float) -> int:
+        removed = 0
+        with self._list_lock:
+            for key in list(self.idempotency):
+                completed_at = self.idempotency[key].get("completed_at")
+                if completed_at is not None and float(completed_at) < float(before):
+                    del self.idempotency[key]
+                    removed += 1
+        return removed
 
     def save_idempotency(
         self,
@@ -1176,16 +1324,30 @@ class InMemoryRepository:
         ttl: int = 86400,
     ) -> None:
         now = time.time()
-        self.idempotency[key] = {
-            "key": key,
-            "method": method,
-            "path": path,
-            "status": status,
-            "response": copy.deepcopy(response),
-            "body_hash": body_hash,
-            "created_at": now,
-            "expires_at": now + ttl,
-        }
+        with self._list_lock:
+            current = self.idempotency.get(key)
+            if current is not None and (
+                (current.get("state") or "completed") == "in_flight"
+            ):
+                # #235 review F3: a legacy cache write must not reset a row a
+                # request currently reserves.
+                return
+            self.idempotency[key] = {
+                "key": key,
+                "method": method,
+                "path": path,
+                "status": status,
+                "response": copy.deepcopy(response),
+                "body_hash": body_hash,
+                "created_at": now,
+                "expires_at": now + ttl,
+                "state": "completed",
+                "status_code": int(status),
+                "response_headers": {},
+                "owner": None,
+                "lease_expires_at": None,
+                "completed_at": now,
+            }
 
     def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
         now = time.time()
@@ -1994,6 +2156,13 @@ class SqliteRepository:
             self._connection.execute(sql, params)
             if not self._transaction_depth:
                 self._connection.commit()
+
+    def _execute_count(self, sql: str, params: Sequence[Any] = ()) -> int:
+        with self._lock:
+            cursor = self._connection.execute(sql, params)
+            if not self._transaction_depth:
+                self._connection.commit()
+            return max(0, cursor.rowcount)
 
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
         with self._lock:
@@ -2924,6 +3093,13 @@ class SqliteRepository:
         if expires_at is not None and float(expires_at) < time.time():
             self._execute("DELETE FROM idempotency_keys WHERE key = ?", (key,))
             return None
+        keys = row.keys()
+        headers_raw = row["response_headers"] if "response_headers" in keys else None
+        try:
+            headers = json.loads(headers_raw) if headers_raw else {}
+        except (TypeError, ValueError):
+            headers = {}
+        status_code = row["status_code"] if "status_code" in keys else None
         return {
             "key": row["key"],
             "method": row["method"],
@@ -2933,7 +3109,170 @@ class SqliteRepository:
             "body_hash": row["body_hash"] or "",
             "created_at": row["created_at"],
             "expires_at": expires_at,
+            # #235 lifecycle; a v8 row read with apply_migrations=False has no
+            # such columns and stays usable through the status fallback.
+            "state": (row["state"] if "state" in keys else None) or "completed",
+            "status_code": None if status_code is None else int(status_code),
+            "response_headers": headers,
+            "owner": row["owner"] if "owner" in keys else None,
+            "lease_expires_at": (
+                row["lease_expires_at"] if "lease_expires_at" in keys else None
+            ),
+            "completed_at": row["completed_at"] if "completed_at" in keys else None,
         }
+
+    def begin_idempotency(
+        self,
+        key: str,
+        method: str,
+        path: str,
+        body_hash: str,
+        *,
+        ttl: float,
+        lease: float,
+        owner: str,
+    ) -> Dict[str, Any]:
+        """Reserve ``key`` with one conditional insert, then classify (#235)."""
+
+        now = time.time()
+        lease_expires_at = now + float(lease)
+        params = (
+            key,
+            method,
+            path,
+            now,
+            body_hash,
+            now + float(ttl),
+            owner,
+            lease_expires_at,
+        )
+        for _ in range(3):
+            inserted = self._execute_count(
+                "INSERT INTO idempotency_keys "
+                "(key, method, path, status, response, created_at, body_hash, "
+                "expires_at, state, owner, lease_expires_at) "
+                "VALUES (?, ?, ?, 0, '{}', ?, ?, ?, 'in_flight', ?, ?) "
+                "ON CONFLICT (key) DO NOTHING",
+                params,
+            )
+            if inserted:
+                return {"outcome": "owner", "owner": owner}
+            row = self.get_idempotency(key)
+            if row is None:
+                # Deleted between the insert and the read: try the insert again.
+                continue
+            if row["method"] != method:
+                return {"outcome": "method_conflict"}
+            if row["path"] != path:
+                return {"outcome": "path_conflict"}
+            cached_hash = row.get("body_hash") or ""
+            if cached_hash and cached_hash != body_hash:
+                return {"outcome": "body_conflict"}
+            if row["state"] == "in_flight":
+                current_lease = float(row.get("lease_expires_at") or 0)
+                if current_lease > now:
+                    return {"outcome": "in_flight", "retry_after": current_lease - now}
+                claimed = self._take_over_idempotency(key, owner, lease_expires_at)
+                if claimed["outcome"] != "in_flight":
+                    return claimed
+                continue
+            if row["state"] == "failed":
+                # #235 review F1: a 5xx is transient — retry it instead of
+                # replaying it as the final answer for the key.
+                if self._retry_failed_idempotency(
+                    key, owner, now, lease_expires_at, float(ttl)
+                ):
+                    return {"outcome": "owner", "owner": owner}
+                continue
+            return {"outcome": "replay", "row": row}
+        # The key kept changing under us; fail safe and let the caller retry.
+        return {"outcome": "in_flight", "retry_after": float(lease)}
+
+    def _take_over_idempotency(
+        self, key: str, owner: str, lease_expires_at: float
+    ) -> Dict[str, Any]:
+        """Claim a reservation whose owner stopped before finalising it."""
+
+        claimed = self._execute_count(
+            "UPDATE idempotency_keys SET owner = ?, lease_expires_at = ? "
+            "WHERE key = ? AND state = 'in_flight' AND lease_expires_at <= ?",
+            (owner, lease_expires_at, key, time.time()),
+        )
+        if claimed:
+            return {"outcome": "owner", "owner": owner}
+        row = self.get_idempotency(key)
+        if row is None:
+            return {
+                "outcome": "in_flight",
+                "retry_after": max(0.0, lease_expires_at - time.time()),
+            }
+        # #235 review F2: losing the race means another request holds the row;
+        # it is still in flight, not a replayable answer (a replay here would
+        # carry status 0, which is not a valid HTTP status).
+        if row["state"] == "in_flight":
+            held_until = float(row.get("lease_expires_at") or 0)
+            return {
+                "outcome": "in_flight",
+                "retry_after": max(0.0, held_until - time.time()),
+            }
+        return {"outcome": "replay", "row": row}
+
+    def _retry_failed_idempotency(
+        self,
+        key: str,
+        owner: str,
+        now: float,
+        lease_expires_at: float,
+        ttl: float,
+    ) -> bool:
+        """Re-claim a row left ``failed`` by a 5xx so the retry re-runs (#235)."""
+
+        claimed = self._execute_count(
+            "UPDATE idempotency_keys SET state = 'in_flight', status = 0, "
+            "status_code = NULL, response = '{}', response_headers = '{}', "
+            "owner = ?, lease_expires_at = ?, completed_at = NULL, expires_at = ? "
+            "WHERE key = ? AND state = 'failed'",
+            (owner, lease_expires_at, now + float(ttl), key),
+        )
+        return claimed > 0
+
+    def finish_idempotency(
+        self,
+        key: str,
+        owner: str,
+        status: int,
+        response: Dict[str, Any],
+        headers: Dict[str, str],
+        *,
+        ttl: float,
+    ) -> bool:
+        now = time.time()
+        finished = self._execute_count(
+            "UPDATE idempotency_keys SET state = ?, status = ?, status_code = ?, "
+            "response = ?, response_headers = ?, completed_at = ?, expires_at = ? "
+            "WHERE key = ? AND state = 'in_flight' AND owner = ?",
+            (
+                "completed" if int(status) < 500 else "failed",
+                int(status),
+                int(status),
+                json.dumps(response, ensure_ascii=False),
+                json.dumps(headers, ensure_ascii=False),
+                now,
+                now + float(ttl),
+                key,
+                owner,
+            ),
+        )
+        return finished > 0
+
+    def prune_idempotency(self, before: float) -> int:
+        """Drop completed rows older than ``before``; in-flight rows stay."""
+
+        return self._execute_count(
+            "DELETE FROM idempotency_keys "
+            "WHERE completed_at IS NOT NULL AND completed_at < ?",
+            (float(before),),
+        )
 
     def save_idempotency(
         self,
@@ -2946,10 +3285,21 @@ class SqliteRepository:
         ttl: int = 86400,
     ) -> None:
         now = time.time()
+        # #235 review F3: the legacy cache writer must not reset the lifecycle
+        # fields of a reservation, so it inserts a completed row and only
+        # updates rows that are not in flight.
         self._execute(
-            "INSERT OR REPLACE INTO idempotency_keys "
-            "(key, method, path, status, response, created_at, body_hash, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO idempotency_keys "
+            "(key, method, path, status, response, created_at, body_hash, "
+            "expires_at, state, status_code, response_headers, completed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, '{}', ?) "
+            "ON CONFLICT (key) DO UPDATE SET "
+            "method = excluded.method, path = excluded.path, "
+            "status = excluded.status, response = excluded.response, "
+            "created_at = excluded.created_at, body_hash = excluded.body_hash, "
+            "expires_at = excluded.expires_at, status_code = excluded.status_code, "
+            "response_headers = '{}', completed_at = excluded.completed_at "
+            "WHERE idempotency_keys.state <> 'in_flight'",
             (
                 key,
                 method,
@@ -2959,6 +3309,8 @@ class SqliteRepository:
                 now,
                 body_hash,
                 now + ttl,
+                int(status),
+                now,
             ),
         )
 

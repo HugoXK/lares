@@ -186,11 +186,18 @@ is thread-safe; the in-process worker drains on shutdown.
 ## Idempotency
 
 Send `Idempotency-Key` on `POST`, `PATCH`, or `DELETE`. A replay returns the
-stored status and body with `Idempotent-Replayed: true`. A reused key with a
-different body or path returns `409 idempotency_conflict`. Keys expire after
-`LARES_IDEMPOTENCY_TTL` seconds (default 24h). `POST /v1/auth/session` is never
-cached: a replayed bearer token would outlive the DSAR erase that removed the
-user.
+stored status, body and `Content-Type` with `Idempotent-Replayed: true`. A
+reused key with a different body or path returns `409` with
+`error.code = "idempotency_conflict"`.
+The first request reserves the key; a duplicate that arrives while it is still
+running returns `409` with `error.code = "idempotency_in_progress"` and
+`Retry-After` (seconds) and never runs the handler a second time. Both 409s use
+the error envelope described under [Request IDs and errors](#request-ids-and-errors).
+If that request dies, its lease
+(`LARES_IDEMPOTENCY_LEASE`, default 60s) expires and the next retry takes the
+reservation over. Keys expire after `LARES_IDEMPOTENCY_TTL` seconds (default
+24h). `POST /v1/auth/session` is never cached: a replayed bearer token would
+outlive the DSAR erase that removed the user.
 
 ```bash
 curl -X POST http://127.0.0.1:8787/v1/billing/coins \

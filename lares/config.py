@@ -51,6 +51,7 @@ class Config:
     rate_limit_burst: int = 40
     max_body_bytes: int = 1_000_000
     idempotency_ttl: int = 24 * 3600
+    idempotency_lease: float = 60.0
     stripe_webhook_secret: Optional[str] = None
     webhook_tolerance: int = 300
     oidc_issuer: Optional[str] = None
@@ -121,6 +122,7 @@ class Config:
             rate_limit_burst=_env_int("LARES_RATE_LIMIT_BURST", 40),
             max_body_bytes=_env_int("LARES_MAX_BODY_BYTES", 1_000_000),
             idempotency_ttl=_env_int("LARES_IDEMPOTENCY_TTL", 24 * 3600),
+            idempotency_lease=_env_float("LARES_IDEMPOTENCY_LEASE", 60.0),
             stripe_webhook_secret=os.getenv("LARES_STRIPE_WEBHOOK_SECRET") or None,
             webhook_tolerance=_env_int("LARES_WEBHOOK_TOLERANCE", 300),
             oidc_issuer=os.getenv("LARES_OIDC_ISSUER") or None,

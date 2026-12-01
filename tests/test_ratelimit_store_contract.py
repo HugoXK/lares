@@ -202,8 +202,10 @@ class SchemaVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = SqliteRepository(os.path.join(tmp, "lares.db"))
             self.addCleanup(repo.close)
-            self.assertEqual(SCHEMA_VERSION, 9)
-            self.assertEqual(repo.schema_version(), 9)
+            # #235 bumped the ladder to v10; keep the pin exact so a later
+            # step must extend it deliberately, and keep v9's tables checked.
+            self.assertEqual(SCHEMA_VERSION, 10)
+            self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             names = {
                 row["name"]
                 for row in repo._fetchall(
@@ -223,13 +225,15 @@ class SchemaVersionTests(unittest.TestCase):
             repo._connection.executescript(
                 "DROP TABLE rate_limit_buckets; DROP TABLE concurrency_leases;"
             )
-            repo._connection.execute("DELETE FROM schema_migrations WHERE version = 9")
+            repo._connection.execute(
+                "DELETE FROM schema_migrations WHERE version >= 9"
+            )
             repo._connection.commit()
             repo.close()
 
             upgraded = SqliteRepository(path)
             self.addCleanup(upgraded.close)
-            self.assertEqual(upgraded.schema_version(), 9)
+            self.assertEqual(upgraded.schema_version(), SCHEMA_VERSION)
             self.assertTrue(upgraded.is_blocked("u-1", "lar_keep"))
             tables = {
                 row["name"]

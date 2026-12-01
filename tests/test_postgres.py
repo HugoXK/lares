@@ -1,5 +1,7 @@
+import hashlib
 import os
 import threading
+import time
 import unittest
 
 import test_outbox
@@ -104,7 +106,31 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
     def test_schema_version(self):
         # PostgresRepository inherits schema_version() but keeps its own
         # migration list; #105 only moved the SQLite outbox into v8.
-        self.assertEqual(self.repo.schema_version(), 9)
+        self.assertEqual(self.repo.schema_version(), 10)
+
+    def test_a_takeover_loser_is_told_in_flight(self):
+        # #235 review F2: the conditional UPDATE losing a race must not fall
+        # through to replaying a row that is still in flight (status 0).
+        digest = hashlib.sha256(b"{}").hexdigest()
+        started = self.repo.begin_idempotency(
+            "race-pg",
+            "POST",
+            "/v1/billing/coins",
+            digest,
+            ttl=3600,
+            lease=0.05,
+            owner="A",
+        )
+        self.assertEqual(started["outcome"], "owner")
+        time.sleep(0.1)
+
+        winner = self.repo._take_over_idempotency("race-pg", "B", time.time() + 60)
+        self.assertEqual(winner["outcome"], "owner")
+        loser = self.repo._take_over_idempotency("race-pg", "C", time.time() + 60)
+
+        self.assertEqual(loser["outcome"], "in_flight")
+        self.assertGreater(loser["retry_after"], 0)
+        self.assertEqual(self.repo.get_idempotency("race-pg")["state"], "in_flight")
 
     def test_db_check_reports_postgres_without_sqlite_vocabulary(self):
         # #213 B1: the CLI probe `getattr(repository, "schema_status")` found
@@ -124,8 +150,8 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
 
         output = buffer.getvalue()
         self.assertEqual(code, 0, output)
-        self.assertIn("'schema_version': 9", output)
-        self.assertIn("'latest_version': 9", output)
+        self.assertIn("'schema_version': 10", output)
+        self.assertIn("'latest_version': 10", output)
         self.assertIn("'pending_steps': 0", output)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
         self.assertIn("'stats':", output)
