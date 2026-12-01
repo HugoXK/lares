@@ -18,11 +18,19 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
 
 from .dsar import event_owner_predicate
 from .errors import BadRequest
 from .memory import Memory
+from .migrations import (
+    POSTGRES_MIGRATION_STEPS,
+    POSTGRES_V5_TABLE,
+    POSTGRES_V6_TABLE,
+    POSTGRES_V7_TABLE,
+    pending_migrations,
+    steps,
+)
 from .repository import (
     _USAGE_GROUP_BY,
     _USAGE_GROUP_BY_HELP,
@@ -40,49 +48,7 @@ from .repository import (
     migration_lock_wait,
     model_price_changed,
     normalize_model_price,
-    pending_migration_steps,
 )
-
-# #224: each Postgres step's DDL lives in one constant, so the text executed
-# and the text hashed are the same object. Frozen: whitespace edits change the
-# recorded digest. The tables themselves are created up front like before.
-POSTGRES_V5_TABLE = """
-    CREATE TABLE IF NOT EXISTS jobs (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL DEFAULT 'default',
-        type TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        status TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        max_attempts INTEGER NOT NULL DEFAULT 3,
-        available_at DOUBLE PRECISION NOT NULL,
-        locked_at DOUBLE PRECISION,
-        error TEXT,
-        created_at DOUBLE PRECISION NOT NULL,
-        updated_at DOUBLE PRECISION NOT NULL
-    )
-    """
-POSTGRES_V6_TABLE = """
-    CREATE TABLE IF NOT EXISTS webhook_events (
-        id TEXT PRIMARY KEY,
-        provider TEXT NOT NULL,
-        event_id TEXT NOT NULL,
-        tenant_id TEXT NOT NULL DEFAULT 'default',
-        type TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        status TEXT NOT NULL,
-        created_at DOUBLE PRECISION NOT NULL,
-        UNIQUE(provider, event_id)
-    )
-    """
-POSTGRES_V7_TABLE = """
-    CREATE TABLE IF NOT EXISTS memory_embeddings (
-        memory_id TEXT PRIMARY KEY,
-        model TEXT NOT NULL,
-        vector TEXT NOT NULL,
-        updated_at DOUBLE PRECISION NOT NULL
-    )
-    """
 
 POSTGRES_SCHEMA = [
     """
@@ -335,70 +301,6 @@ POSTGRES_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_usage_tenant_character_created "
     "ON usage_records(tenant_id, character_id, created_at)",
 ]
-# #224: the SQL each recorded version introduced, in execution order. A fresh
-# database records these digests; rows written before the column existed stay
-# NULL and report ``unverified``.
-POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
-    2: (
-        "ALTER TABLE idempotency_keys "
-        "ADD COLUMN IF NOT EXISTS body_hash TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE idempotency_keys "
-        "ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION",
-    ),
-    3: (
-        "ALTER TABLE characters "
-        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
-        "ALTER TABLE conversations "
-        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
-        "CREATE INDEX IF NOT EXISTS idx_characters_tenant "
-        "ON characters(tenant_id, created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_conversations_tenant "
-        "ON conversations(tenant_id, created_at)",
-    ),
-    4: (
-        "ALTER TABLE subscriptions "
-        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
-        "ALTER TABLE transactions "
-        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
-        "ALTER TABLE moderation_logs "
-        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
-        "ALTER TABLE blocks "
-        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
-        "ALTER TABLE subscriptions "
-        "DROP CONSTRAINT IF EXISTS subscriptions_pkey",
-        "ALTER TABLE subscriptions "
-        "ADD PRIMARY KEY (tenant_id, user_id)",
-        "ALTER TABLE blocks DROP CONSTRAINT IF EXISTS blocks_pkey",
-        "ALTER TABLE blocks "
-        "ADD PRIMARY KEY (tenant_id, user_id, target_id)",
-        "CREATE INDEX IF NOT EXISTS idx_transactions_tenant "
-        "ON transactions(tenant_id, user_id, created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_moderation_tenant "
-        "ON moderation_logs(tenant_id, created_at)",
-    ),
-    5: (
-        POSTGRES_V5_TABLE,
-        "CREATE INDEX IF NOT EXISTS idx_jobs_claim "
-        "ON jobs(status, available_at)",
-    ),
-    6: (
-        POSTGRES_V6_TABLE,
-        "CREATE INDEX IF NOT EXISTS idx_webhook_tenant "
-        "ON webhook_events(tenant_id, created_at)",
-    ),
-    7: (POSTGRES_V7_TABLE,),
-    # #234: same forward-only step as the SQLite ladder. v8 (the outbox split)
-    # has no Postgres counterpart in this ladder, so the step is recorded at 9
-    # and a fresh database reaches both tables in one open.
-    9: (
-        "CREATE TABLE IF NOT EXISTS rate_limit_buckets ("
-        " bucket_key TEXT PRIMARY KEY, tokens DOUBLE PRECISION NOT NULL,"
-        " updated_at DOUBLE PRECISION NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS concurrency_leases ("
-        " tenant_id TEXT NOT NULL, slot INTEGER NOT NULL, holder TEXT NOT NULL,"
-        " expires_at DOUBLE PRECISION NOT NULL, PRIMARY KEY (tenant_id, slot))",
-    ),
-}
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
@@ -510,45 +412,37 @@ class PostgresRepository(SqliteRepository):
         )
 
     def _apply_migrations(self) -> None:
+        # #232: validate before the bootstrap statements, same contract as the
+        # SQLite adapter: a broken registry runs no SQL at all.
+        registry = steps()
         with self._lock:
             with self._connection.cursor() as cursor:
                 for statement in POSTGRES_SCHEMA:
                     cursor.execute(statement)
                 self._ensure_checksum_column(cursor)
+                # #206: additive, unversioned column on databases that
+                # predate it; replayed on every open like the index
+                # re-asserts above.
                 cursor.execute(
                     "ALTER TABLE usage_records "
                     "ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'usd'"
                 )
-                for version in (2, 3):
-                    for statement in POSTGRES_MIGRATION_STEPS[version]:
-                        cursor.execute(statement)
-                    self._record_postgres_migration(cursor, version)
                 cursor.execute(
                     "SELECT MAX(version) AS version FROM schema_migrations"
                 )
                 current_row = cursor.fetchone()
                 current = int((current_row or {}).get("version") or 0)
-                if current < 4:
-                    # Only this step rewrites primary keys, so only this one
-                    # must stay guarded; the rest is idempotent DDL.
-                    for statement in POSTGRES_MIGRATION_STEPS[4]:
-                        cursor.execute(statement)
-                self._record_postgres_migration(cursor, 4)
-                # #224 review: v5/v6 were recorded without ever executing, so
-                # a fresh database carried digests of DDL it never ran.
-                # #224 review: execute v5/v6 before recording them.
-                for version in (5, 6):
-                    if current < version:
-                        for statement in POSTGRES_MIGRATION_STEPS[version]:
-                            cursor.execute(statement)
-                    self._record_postgres_migration(cursor, version)
-                for statement in POSTGRES_MIGRATION_STEPS[7]:
-                    cursor.execute(statement)
-                self._record_postgres_migration(cursor, 7)
-                if current < 9:
-                    for statement in POSTGRES_MIGRATION_STEPS[9]:
-                        cursor.execute(statement)
-                self._record_postgres_migration(cursor, 9)
+                # #232: the same one-walk registry as SQLite. A step with no
+                # Postgres text (v8, the outbox split) is skipped; a recorded
+                # version is never re-run, which is why the two index
+                # re-asserts live in POSTGRES_SCHEMA (``#242``), replayed on
+                # every open, instead of relying on a guarded step.
+                for step in registry:
+                    if not step.postgres_statements or step.version <= current:
+                        continue
+                    step.up(cursor)
+                    self._record_postgres_migration(cursor, step.version)
+                    step.post_check(cursor)
                 self._report_postgres_schema_drift(cursor)
 
     def _ensure_checksum_column(self, cursor: Any) -> None:
@@ -650,7 +544,7 @@ class PostgresRepository(SqliteRepository):
         """Postgres steps ``schema_migrations`` does not record yet (#225)."""
 
         recorded = self._recorded_versions()
-        return pending_migration_steps(
+        return pending_migrations(
             () if recorded is None else recorded, sorted(POSTGRES_MIGRATION_STEPS)
         )
 
@@ -666,13 +560,13 @@ class PostgresRepository(SqliteRepository):
         if recorded is None:
             return {
                 "current": 0,
-                "pending": pending_migration_steps(
+                "pending": pending_migrations(
                     (), sorted(POSTGRES_MIGRATION_STEPS)
                 ),
             }
         return {
             "current": max(recorded, default=0),
-            "pending": pending_migration_steps(
+            "pending": pending_migrations(
                 recorded, sorted(POSTGRES_MIGRATION_STEPS)
             ),
         }
