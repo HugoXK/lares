@@ -215,8 +215,12 @@ lares db migrate
 database), `latest_version` (the newest version the running code knows), and
 `pending_steps` (`latest_version - schema_version`, never negative), plus
 `outbox_tables` — the outbox tables that exist — and the table counts in
-`stats`. `db migrate` is idempotent and also runs at startup. Back up before a
-migration in production.
+`stats`. `migrations` lists one `{version, checksum}` per recorded step with a
+verdict: `ok` (the digest matches the SQL this code would run), `drift` (the
+digest differs, or the value is empty) or `unverified` (a row recorded before
+the checksum column existed, so its digest is `NULL`). Drift prints one stderr
+line per row and never repairs or aborts. `db migrate` is idempotent and also
+runs at startup. Back up before a migration in production.
 
 SQLite is at version 8 (#105 moved the outbox tables into a versioned step).
 Postgres keeps its own forward-only migration list at version 7: its outbox

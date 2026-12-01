@@ -9,8 +9,10 @@ pattern, so swapping adapters does not change the service.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -25,6 +27,7 @@ from typing import (
     Protocol,
     Sequence,
     Tuple,
+    Union,
 )
 
 from .dsar import event_owner_predicate
@@ -286,6 +289,146 @@ CREATE INDEX IF NOT EXISTS idx_usage_user_created
 CREATE INDEX IF NOT EXISTS idx_usage_conversation
     ON usage_records(conversation_id, turn_id);
 """
+
+# #224: one tuple per forward-only step. The text that executes and the text
+# that is hashed are the same constant, so the digest is reproducible on the
+# next open. These constants are frozen: even whitespace edits change the
+# hash of every step that used them.
+MIGRATION_V2_SQL = (
+    "ALTER TABLE idempotency_keys "
+    "ADD COLUMN body_hash TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE idempotency_keys ADD COLUMN expires_at REAL",
+)
+MIGRATION_V3_SQL = (
+    "ALTER TABLE characters "
+    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+    "ALTER TABLE conversations "
+    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+    "CREATE INDEX IF NOT EXISTS idx_characters_tenant "
+    "ON characters(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_conversations_tenant "
+    "ON conversations(tenant_id, created_at)",
+)
+MIGRATION_V4_TABLES = """
+CREATE TABLE IF NOT EXISTS subscriptions_v4 (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expires_at REAL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, user_id)
+);
+INSERT OR IGNORE INTO subscriptions_v4
+    (tenant_id, user_id, plan, status, expires_at, updated_at)
+    SELECT 'default', user_id, plan, status, expires_at, updated_at
+    FROM subscriptions;
+DROP TABLE subscriptions;
+ALTER TABLE subscriptions_v4 RENAME TO subscriptions;
+
+CREATE TABLE IF NOT EXISTS blocks_v4 (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, user_id, target_id)
+);
+INSERT OR IGNORE INTO blocks_v4
+    (tenant_id, user_id, target_id, created_at)
+    SELECT 'default', user_id, target_id, created_at FROM blocks;
+DROP TABLE blocks;
+ALTER TABLE blocks_v4 RENAME TO blocks;
+"""
+MIGRATION_V4_ALTERS = (
+    "ALTER TABLE transactions "
+    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+    "ALTER TABLE moderation_logs "
+    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_tenant "
+    "ON transactions(tenant_id, user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_moderation_tenant "
+    "ON moderation_logs(tenant_id, created_at)",
+)
+MIGRATION_V5_TABLES = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    available_at REAL NOT NULL,
+    locked_at REAL,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim
+    ON jobs(status, available_at);
+"""
+MIGRATION_V6_TABLES = """
+CREATE TABLE IF NOT EXISTS webhook_events (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(provider, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_tenant
+    ON webhook_events(tenant_id, created_at);
+"""
+MIGRATION_V7_TABLES = """
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    memory_id TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    vector TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""
+
+MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
+    1: (SCHEMA_V1,),
+    2: MIGRATION_V2_SQL,
+    3: MIGRATION_V3_SQL,
+    4: (MIGRATION_V4_TABLES,) + MIGRATION_V4_ALTERS,
+    5: (MIGRATION_V5_TABLES,),
+    6: (MIGRATION_V6_TABLES,),
+    7: (MIGRATION_V7_TABLES,),
+    8: (OUTBOX_SCHEMA,),
+}
+
+
+def migration_checksum(statements: Union[str, Sequence[str]]) -> str:
+    """Lowercase hex sha256 of the exact SQL text a migration step executes.
+
+    A step built from several statements hashes their joined text in order, so
+    the digest is reproducible from ``MIGRATION_STEPS`` alone (#224).
+    """
+
+    text = statements if isinstance(statements, str) else "\n".join(statements)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def migration_checksum_verdict(
+    version: int, stored: Optional[str], steps: Dict[int, Tuple[str, ...]]
+) -> str:
+    """``ok`` / ``drift`` / ``unverified`` for one ``schema_migrations`` row.
+
+    A ``NULL`` checksum is a row applied before #224, never an error. An empty
+    string is not ``NULL``, so it is ``drift`` instead of a silent legacy row.
+    A version this code does not know is unverified: its text cannot be
+    recomputed here.
+    """
+
+    expected = steps.get(int(version))
+    if stored is None or expected is None:
+        return "unverified"
+    return "ok" if stored == migration_checksum(expected) else "drift"
 
 
 def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
@@ -1497,6 +1640,8 @@ class SqliteRepository:
             path, check_same_thread=False, timeout=5.0
         )
         self._connection.row_factory = sqlite3.Row
+        # #224 review: one drift line per version per open, not per migrate.
+        self._reported_drift: set[int] = set()
         with self._lock:
             if path != ":memory:":
                 self._connection.execute("PRAGMA journal_mode=WAL")
@@ -1515,16 +1660,25 @@ class SqliteRepository:
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             "version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)"
         )
+        # #224: the column is added on open and is outside SCHEMA_VERSION. A
+        # database migrated before this change keeps NULL on its old rows.
+        migration_columns = {
+            row["name"]
+            for row in self._connection.execute(
+                "PRAGMA table_info(schema_migrations)"
+            )
+        }
+        if "checksum" not in migration_columns:
+            self._connection.execute(
+                "ALTER TABLE schema_migrations ADD COLUMN checksum TEXT"
+            )
         row = self._connection.execute(
             "SELECT MAX(version) AS version FROM schema_migrations"
         ).fetchone()
         current = int(row["version"] or 0) if row else 0
         if current < 1:
             self._connection.executescript(SCHEMA_V1)
-            self._connection.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?)",
-                (time.time(),),
-            )
+            self._record_migration(1)
         if current < 2:
             columns = {
                 row["name"]
@@ -1533,28 +1687,17 @@ class SqliteRepository:
                 )
             }
             if "body_hash" not in columns:
-                self._connection.execute(
-                    "ALTER TABLE idempotency_keys "
-                    "ADD COLUMN body_hash TEXT NOT NULL DEFAULT ''"
-                )
+                self._connection.execute(MIGRATION_V2_SQL[0])
             if "expires_at" not in columns:
-                self._connection.execute(
-                    "ALTER TABLE idempotency_keys ADD COLUMN expires_at REAL"
-                )
-            self._connection.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?)",
-                (time.time(),),
-            )
+                self._connection.execute(MIGRATION_V2_SQL[1])
+            self._record_migration(2)
         if current < 3:
             character_columns = {
                 row["name"]
                 for row in self._connection.execute("PRAGMA table_info(characters)")
             }
             if "tenant_id" not in character_columns:
-                self._connection.execute(
-                    "ALTER TABLE characters "
-                    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
-                )
+                self._connection.execute(MIGRATION_V3_SQL[0])
             conversation_columns = {
                 row["name"]
                 for row in self._connection.execute(
@@ -1562,55 +1705,12 @@ class SqliteRepository:
                 )
             }
             if "tenant_id" not in conversation_columns:
-                self._connection.execute(
-                    "ALTER TABLE conversations "
-                    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
-                )
-            self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_characters_tenant "
-                "ON characters(tenant_id, created_at)"
-            )
-            self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_conversations_tenant "
-                "ON conversations(tenant_id, created_at)"
-            )
-            self._connection.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)",
-                (time.time(),),
-            )
+                self._connection.execute(MIGRATION_V3_SQL[1])
+            self._connection.execute(MIGRATION_V3_SQL[2])
+            self._connection.execute(MIGRATION_V3_SQL[3])
+            self._record_migration(3)
         if current < 4:
-            self._connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS subscriptions_v4 (
-                    tenant_id TEXT NOT NULL DEFAULT 'default',
-                    user_id TEXT NOT NULL,
-                    plan TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    expires_at REAL,
-                    updated_at REAL NOT NULL,
-                    PRIMARY KEY (tenant_id, user_id)
-                );
-                INSERT OR IGNORE INTO subscriptions_v4
-                    (tenant_id, user_id, plan, status, expires_at, updated_at)
-                    SELECT 'default', user_id, plan, status, expires_at, updated_at
-                    FROM subscriptions;
-                DROP TABLE subscriptions;
-                ALTER TABLE subscriptions_v4 RENAME TO subscriptions;
-
-                CREATE TABLE IF NOT EXISTS blocks_v4 (
-                    tenant_id TEXT NOT NULL DEFAULT 'default',
-                    user_id TEXT NOT NULL,
-                    target_id TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    PRIMARY KEY (tenant_id, user_id, target_id)
-                );
-                INSERT OR IGNORE INTO blocks_v4
-                    (tenant_id, user_id, target_id, created_at)
-                    SELECT 'default', user_id, target_id, created_at FROM blocks;
-                DROP TABLE blocks;
-                ALTER TABLE blocks_v4 RENAME TO blocks;
-                """
-            )
+            self._connection.executescript(MIGRATION_V4_TABLES)
             transaction_columns = {
                 row["name"]
                 for row in self._connection.execute(
@@ -1618,10 +1718,7 @@ class SqliteRepository:
                 )
             }
             if "tenant_id" not in transaction_columns:
-                self._connection.execute(
-                    "ALTER TABLE transactions "
-                    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
-                )
+                self._connection.execute(MIGRATION_V4_ALTERS[0])
             moderation_columns = {
                 row["name"]
                 for row in self._connection.execute(
@@ -1629,94 +1726,56 @@ class SqliteRepository:
                 )
             }
             if "tenant_id" not in moderation_columns:
-                self._connection.execute(
-                    "ALTER TABLE moderation_logs "
-                    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
-                )
-            self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_transactions_tenant "
-                "ON transactions(tenant_id, user_id, created_at)"
-            )
-            self._connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_moderation_tenant "
-                "ON moderation_logs(tenant_id, created_at)"
-            )
-            self._connection.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)",
-                (time.time(),),
-            )
+                self._connection.execute(MIGRATION_V4_ALTERS[1])
+            self._connection.execute(MIGRATION_V4_ALTERS[2])
+            self._connection.execute(MIGRATION_V4_ALTERS[3])
+            self._record_migration(4)
         if current < 5:
-            self._connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY,
-                    tenant_id TEXT NOT NULL DEFAULT 'default',
-                    type TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    max_attempts INTEGER NOT NULL DEFAULT 3,
-                    available_at REAL NOT NULL,
-                    locked_at REAL,
-                    error TEXT,
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_jobs_claim
-                    ON jobs(status, available_at);
-                """
-            )
-            self._connection.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?)",
-                (time.time(),),
-            )
+            self._connection.executescript(MIGRATION_V5_TABLES)
+            self._record_migration(5)
         if current < 6:
-            self._connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS webhook_events (
-                    id TEXT PRIMARY KEY,
-                    provider TEXT NOT NULL,
-                    event_id TEXT NOT NULL,
-                    tenant_id TEXT NOT NULL DEFAULT 'default',
-                    type TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    UNIQUE(provider, event_id)
-                );
-                CREATE INDEX IF NOT EXISTS idx_webhook_tenant
-                    ON webhook_events(tenant_id, created_at);
-                """
-            )
-            self._connection.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?)",
-                (time.time(),),
-            )
+            self._connection.executescript(MIGRATION_V6_TABLES)
+            self._record_migration(6)
         if current < 7:
-            self._connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS memory_embeddings (
-                    memory_id TEXT PRIMARY KEY,
-                    model TEXT NOT NULL,
-                    vector TEXT NOT NULL,
-                    updated_at REAL NOT NULL
-                );
-                """
-            )
-            self._connection.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?)",
-                (time.time(),),
-            )
+            self._connection.executescript(MIGRATION_V7_TABLES)
+            self._record_migration(7)
         if current < 8:
             # #105: one forward-only step, reusing OUTBOX_SCHEMA so the DDL is
             # not duplicated as a second literal. The __init__ bootstrap below
             # stays as defence, but it is no longer the only creator.
             self._connection.executescript(OUTBOX_SCHEMA)
-            self._connection.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?)",
-                (time.time(),),
-            )
+            self._record_migration(8)
         self._connection.commit()
+        self._report_schema_drift()
+
+    def _record_migration(self, version: int) -> None:
+        """Store the step row with the digest of the SQL that just ran (#224)."""
+        self._connection.execute(
+            "INSERT INTO schema_migrations (version, applied_at, checksum) "
+            "VALUES (?, ?, ?)",
+            (version, time.time(), migration_checksum(MIGRATION_STEPS[version])),
+        )
+
+    def _report_schema_drift(self) -> None:
+        """One stderr line per drifted row; never repairs, never raises."""
+        for row in self._connection.execute(
+            "SELECT version, checksum FROM schema_migrations ORDER BY version"
+        ).fetchall():
+            version = int(row["version"])
+            if version in self._reported_drift:
+                continue
+            if (
+                migration_checksum_verdict(version, row["checksum"], MIGRATION_STEPS)
+                != "drift"
+            ):
+                continue
+            expected = migration_checksum(MIGRATION_STEPS[version])
+            self._reported_drift.add(version)
+            print(
+                f"schema drift: version {int(row['version'])} "
+                f"recorded {row['checksum']} expected {expected}",
+                file=sys.stderr,
+            )
 
     def migrate(self) -> None:
         with self._lock:
@@ -1743,6 +1802,20 @@ class SqliteRepository:
             "pending_steps": max(0, SCHEMA_VERSION - version),
             "outbox_tables": [
                 name for name in ("outbox", "outbox_consumers") if name in names
+            ],
+            # #224: one verdict per recorded step; every key above is
+            # unchanged so existing parsers keep working.
+            "migrations": [
+                {
+                    "version": int(row["version"]),
+                    "checksum": migration_checksum_verdict(
+                        row["version"], row["checksum"], MIGRATION_STEPS
+                    ),
+                }
+                for row in self._fetchall(
+                    "SELECT version, checksum FROM schema_migrations "
+                    "ORDER BY version"
+                )
             ],
         }
 

@@ -13,11 +13,12 @@ so it behaves the same as the SQLite reference.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from .dsar import event_owner_predicate
 from .errors import BadRequest
@@ -32,7 +33,50 @@ from .repository import (
     _normalize_outbox_event,
     _normalize_usage_record,
     _usage_bucket,
+    migration_checksum,
+    migration_checksum_verdict,
 )
+
+# #224: each Postgres step's DDL lives in one constant, so the text executed
+# and the text hashed are the same object. Frozen: whitespace edits change the
+# recorded digest. The tables themselves are created up front like before.
+POSTGRES_V5_TABLE = """
+    CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        available_at DOUBLE PRECISION NOT NULL,
+        locked_at DOUBLE PRECISION,
+        error TEXT,
+        created_at DOUBLE PRECISION NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL
+    )
+    """
+POSTGRES_V6_TABLE = """
+    CREATE TABLE IF NOT EXISTS webhook_events (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        UNIQUE(provider, event_id)
+    )
+    """
+POSTGRES_V7_TABLE = """
+    CREATE TABLE IF NOT EXISTS memory_embeddings (
+        memory_id TEXT PRIMARY KEY,
+        model TEXT NOT NULL,
+        vector TEXT NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL
+    )
+    """
 
 POSTGRES_SCHEMA = [
     """
@@ -208,46 +252,9 @@ POSTGRES_SCHEMA = [
         expires_at DOUBLE PRECISION
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS jobs (
-        id TEXT PRIMARY KEY,
-        tenant_id TEXT NOT NULL DEFAULT 'default',
-        type TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        status TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        max_attempts INTEGER NOT NULL DEFAULT 3,
-        available_at DOUBLE PRECISION NOT NULL,
-        locked_at DOUBLE PRECISION,
-        error TEXT,
-        created_at DOUBLE PRECISION NOT NULL,
-        updated_at DOUBLE PRECISION NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, available_at)",
-    """
-    CREATE TABLE IF NOT EXISTS webhook_events (
-        id TEXT PRIMARY KEY,
-        provider TEXT NOT NULL,
-        event_id TEXT NOT NULL,
-        tenant_id TEXT NOT NULL DEFAULT 'default',
-        type TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        status TEXT NOT NULL,
-        created_at DOUBLE PRECISION NOT NULL,
-        UNIQUE(provider, event_id)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_webhook_tenant "
-    "ON webhook_events(tenant_id, created_at)",
-    """
-    CREATE TABLE IF NOT EXISTS memory_embeddings (
-        memory_id TEXT PRIMARY KEY,
-        model TEXT NOT NULL,
-        vector TEXT NOT NULL,
-        updated_at DOUBLE PRECISION NOT NULL
-    )
-    """,
+    POSTGRES_V5_TABLE,
+    POSTGRES_V6_TABLE,
+    POSTGRES_V7_TABLE,
     """
     CREATE TABLE IF NOT EXISTS outbox (
         id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',
@@ -296,7 +303,59 @@ POSTGRES_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_usage_conversation "
     "ON usage_records(conversation_id, turn_id)",
 ]
-
+# #224: the SQL each recorded version introduced, in execution order. A fresh
+# database records these digests; rows written before the column existed stay
+# NULL and report ``unverified``.
+POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
+    2: (
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS body_hash TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION",
+    ),
+    3: (
+        "ALTER TABLE characters "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE conversations "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "CREATE INDEX IF NOT EXISTS idx_characters_tenant "
+        "ON characters(tenant_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_conversations_tenant "
+        "ON conversations(tenant_id, created_at)",
+    ),
+    4: (
+        "ALTER TABLE subscriptions "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE transactions "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE moderation_logs "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE blocks "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE subscriptions "
+        "DROP CONSTRAINT IF EXISTS subscriptions_pkey",
+        "ALTER TABLE subscriptions "
+        "ADD PRIMARY KEY (tenant_id, user_id)",
+        "ALTER TABLE blocks DROP CONSTRAINT IF EXISTS blocks_pkey",
+        "ALTER TABLE blocks "
+        "ADD PRIMARY KEY (tenant_id, user_id, target_id)",
+        "CREATE INDEX IF NOT EXISTS idx_transactions_tenant "
+        "ON transactions(tenant_id, user_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_moderation_tenant "
+        "ON moderation_logs(tenant_id, created_at)",
+    ),
+    5: (
+        POSTGRES_V5_TABLE,
+        "CREATE INDEX IF NOT EXISTS idx_jobs_claim "
+        "ON jobs(status, available_at)",
+    ),
+    6: (
+        POSTGRES_V6_TABLE,
+        "CREATE INDEX IF NOT EXISTS idx_webhook_tenant "
+        "ON webhook_events(tenant_id, created_at)",
+    ),
+    7: (POSTGRES_V7_TABLE,),
+}
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
@@ -362,6 +421,8 @@ class PostgresRepository(SqliteRepository):
         self._connection = psycopg.connect(
             dsn, row_factory=dict_row, autocommit=True
         )
+        # #224 review: one drift line per version per open, not per migrate.
+        self._reported_drift: set[int] = set()
         self._migrate()
 
     # ------------------------------------------------------------- connection
@@ -370,117 +431,81 @@ class PostgresRepository(SqliteRepository):
             with self._connection.cursor() as cursor:
                 for statement in POSTGRES_SCHEMA:
                     cursor.execute(statement)
-                cursor.execute(
-                    "ALTER TABLE idempotency_keys "
-                    "ADD COLUMN IF NOT EXISTS body_hash TEXT NOT NULL DEFAULT ''"
-                )
-                cursor.execute(
-                    "ALTER TABLE idempotency_keys "
-                    "ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION"
-                )
-                cursor.execute(
-                    "ALTER TABLE characters "
-                    "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'"
-                )
-                cursor.execute(
-                    "ALTER TABLE conversations "
-                    "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'"
-                )
-                cursor.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_characters_tenant "
-                    "ON characters(tenant_id, created_at)"
-                )
-                cursor.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_conversations_tenant "
-                    "ON conversations(tenant_id, created_at)"
-                )
-                cursor.execute(
-                    "INSERT INTO schema_migrations (version, applied_at) "
-                    "VALUES (2, %s) ON CONFLICT (version) DO NOTHING",
-                    (time.time(),),
-                )
-                cursor.execute(
-                    "INSERT INTO schema_migrations (version, applied_at) "
-                    "VALUES (3, %s) ON CONFLICT (version) DO NOTHING",
-                    (time.time(),),
-                )
+                self._ensure_checksum_column(cursor)
+                for version in (2, 3):
+                    for statement in POSTGRES_MIGRATION_STEPS[version]:
+                        cursor.execute(statement)
+                    self._record_postgres_migration(cursor, version)
                 cursor.execute(
                     "SELECT MAX(version) AS version FROM schema_migrations"
                 )
                 current_row = cursor.fetchone()
                 current = int((current_row or {}).get("version") or 0)
                 if current < 4:
-                    cursor.execute(
-                        "ALTER TABLE subscriptions "
-                        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'"
-                    )
-                    cursor.execute(
-                        "ALTER TABLE transactions "
-                        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'"
-                    )
-                    cursor.execute(
-                        "ALTER TABLE moderation_logs "
-                        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'"
-                    )
-                    cursor.execute(
-                        "ALTER TABLE blocks "
-                        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'"
-                    )
-                    cursor.execute(
-                        "ALTER TABLE subscriptions "
-                        "DROP CONSTRAINT IF EXISTS subscriptions_pkey"
-                    )
-                    cursor.execute(
-                        "ALTER TABLE subscriptions "
-                        "ADD PRIMARY KEY (tenant_id, user_id)"
-                    )
-                    cursor.execute(
-                        "ALTER TABLE blocks DROP CONSTRAINT IF EXISTS blocks_pkey"
-                    )
-                    cursor.execute(
-                        "ALTER TABLE blocks "
-                        "ADD PRIMARY KEY (tenant_id, user_id, target_id)"
-                    )
-                    cursor.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_transactions_tenant "
-                        "ON transactions(tenant_id, user_id, created_at)"
-                    )
-                    cursor.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_moderation_tenant "
-                        "ON moderation_logs(tenant_id, created_at)"
-                    )
-                cursor.execute(
-                    "INSERT INTO schema_migrations (version, applied_at) "
-                    "VALUES (4, %s) ON CONFLICT (version) DO NOTHING",
-                    (time.time(),),
+                    # Only this step rewrites primary keys, so only this one
+                    # must stay guarded; the rest is idempotent DDL.
+                    for statement in POSTGRES_MIGRATION_STEPS[4]:
+                        cursor.execute(statement)
+                self._record_postgres_migration(cursor, 4)
+                # #224 review: v5/v6 were recorded without ever executing, so
+                # a fresh database carried digests of DDL it never ran.
+                # #224 review: execute v5/v6 before recording them.
+                for version in (5, 6):
+                    if current < version:
+                        for statement in POSTGRES_MIGRATION_STEPS[version]:
+                            cursor.execute(statement)
+                    self._record_postgres_migration(cursor, version)
+                for statement in POSTGRES_MIGRATION_STEPS[7]:
+                    cursor.execute(statement)
+                self._record_postgres_migration(cursor, 7)
+                self._report_postgres_schema_drift(cursor)
+
+    def _ensure_checksum_column(self, cursor: Any) -> None:
+        """Add the nullable column once, guarded like the other ALTERs (#224)."""
+        cursor.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = current_schema() "
+            "AND table_name = 'schema_migrations' AND column_name = 'checksum'"
+        )
+        if cursor.fetchone() is None:
+            cursor.execute(
+                "ALTER TABLE schema_migrations ADD COLUMN checksum TEXT"
+            )
+
+    def _record_postgres_migration(self, cursor: Any, version: int) -> None:
+        cursor.execute(
+            "INSERT INTO schema_migrations (version, applied_at, checksum) "
+            "VALUES (%s, %s, %s) ON CONFLICT (version) DO NOTHING",
+            (
+                version,
+                time.time(),
+                migration_checksum(POSTGRES_MIGRATION_STEPS[version]),
+            ),
+        )
+
+    def _report_postgres_schema_drift(self, cursor: Any) -> None:
+        """Same contract as SQLite: one stderr line, no repair, still open."""
+        cursor.execute(
+            "SELECT version, checksum FROM schema_migrations ORDER BY version"
+        )
+        for row in cursor.fetchall():
+            version = int(row["version"])
+            if version in self._reported_drift:
+                continue
+            if (
+                migration_checksum_verdict(
+                    version, row["checksum"], POSTGRES_MIGRATION_STEPS
                 )
-                cursor.execute(
-                    "INSERT INTO schema_migrations (version, applied_at) "
-                    "VALUES (5, %s) ON CONFLICT (version) DO NOTHING",
-                    (time.time(),),
-                )
-                cursor.execute(
-                    "INSERT INTO schema_migrations (version, applied_at) "
-                    "VALUES (6, %s) ON CONFLICT (version) DO NOTHING",
-                    (time.time(),),
-                )
-                cursor.execute(
-                    "CREATE TABLE IF NOT EXISTS memory_embeddings ("
-                    "memory_id TEXT PRIMARY KEY, "
-                    "model TEXT NOT NULL, "
-                    "vector TEXT NOT NULL, "
-                    "updated_at DOUBLE PRECISION NOT NULL)"
-                )
-                cursor.execute(
-                    "INSERT INTO schema_migrations (version, applied_at) "
-                    "VALUES (7, %s) ON CONFLICT (version) DO NOTHING",
-                    (time.time(),),
-                )
-                cursor.execute(
-                    "INSERT INTO schema_migrations (version, applied_at) "
-                    "VALUES (7, %s) ON CONFLICT (version) DO NOTHING",
-                    (time.time(),),
-                )
+                != "drift"
+            ):
+                continue
+            expected = migration_checksum(POSTGRES_MIGRATION_STEPS[version])
+            self._reported_drift.add(version)
+            print(
+                f"schema drift: version {int(row['version'])} "
+                f"recorded {row['checksum']} expected {expected}",
+                file=sys.stderr,
+            )
 
     def reset(self) -> None:
         with self._lock:
@@ -534,6 +559,19 @@ class PostgresRepository(SqliteRepository):
             "pending_steps": 0,
             "outbox_tables": [
                 name for name in ("outbox", "outbox_consumers") if name in names
+            ],
+            # #224: one verdict per recorded step; every key above is unchanged.
+            "migrations": [
+                {
+                    "version": int(row["version"]),
+                    "checksum": migration_checksum_verdict(
+                        row["version"], row["checksum"], POSTGRES_MIGRATION_STEPS
+                    ),
+                }
+                for row in self._fetchall(
+                    "SELECT version, checksum FROM schema_migrations "
+                    "ORDER BY version"
+                )
             ],
         }
 
