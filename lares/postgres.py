@@ -306,6 +306,15 @@ POSTGRES_SCHEMA = [
     "ON usage_records(user_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_usage_conversation "
     "ON usage_records(conversation_id, turn_id)",
+    # #242 F1: both indexes are also part of steps 5/6 so their DDL is hashed,
+    # but a guarded step never re-runs on an up-to-date database — a dropped
+    # index, a partial restore or a pre-#230 database therefore stayed
+    # index-less forever, and the drift detector cannot see DDL it never
+    # hashed. Re-assert both on every open, exactly like the v7 behaviour.
+    "CREATE INDEX IF NOT EXISTS idx_jobs_claim "
+    "ON jobs(status, available_at)",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_tenant "
+    "ON webhook_events(tenant_id, created_at)",
 ]
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay

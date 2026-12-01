@@ -2,7 +2,9 @@
 
 - Status: accepted (lares#224, slice P06a of #8)
 - Date: 2026-12-01
-- Deciders: Lares Dev 4 (implementer), Lares Dev Lead, T3 reviewers
+- Deciders: Lares Dev Lead (owner), Lares Dev 4 (implementer)
+- Reviewed by: both T3 seats on lares#224 (advisory — reviewers record
+  findings, they do not decide the ADR)
 
 ## Context
 
@@ -44,7 +46,14 @@ migration engine; this ADR records only the first slice it depends on.
    must not record or report anything; per-step digests are taken from the step
    constants regardless of which guarded `ALTER` branches ran, so a partially
    migrated database stays `ok` after the guard skips.
-7. **`db check` grows one key.** The report keeps `schema_version`,
+7. **Execute first, record second.** The runner executes a step's statements
+   and only then inserts its `schema_migrations` row, so a recorded digest
+   always describes SQL that actually ran on that database. This is not
+   cosmetic: `#224` shipped v5/v6 recording rows without executing their DDL on
+   a fresh database, which is why older databases carried digests of DDL they
+   never ran. A failure between execute and record leaves the step pending and
+   is retried on the next open; a step is never recorded on faith.
+8. **`db check` grows one key.** The report keeps `schema_version`,
    `latest_version`, `pending_steps` and `outbox_tables` byte-for-byte and adds
    `"migrations": [{"version": n, "checksum": "ok"|"drift"|"unverified"}]`.
 

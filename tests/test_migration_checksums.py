@@ -46,6 +46,14 @@ class ChecksumMigrationTests(unittest.TestCase):
             [row["checksum"] for row in rows],
             [migration_checksum(MIGRATION_STEPS[n]) for n in range(1, 9)],
         )
+        # #242 F2: that comparison is constant-vs-constant, so it stays green
+        # while a real database drifts. Pin at least one literal digest: it can
+        # only change by editing the frozen v1 SQL, which is a schema change
+        # and must be a new version, never a quiet edit.
+        self.assertEqual(
+            rows[0]["checksum"],
+            "43252364a9baae208c51894bd76c536120d9f483b365c37e78b004e89f11b56f",
+        )
         self.assertEqual(SCHEMA_VERSION, 8)
 
     def test_helper_hashes_the_executed_text_in_order(self):
@@ -208,5 +216,47 @@ class PostgresChecksumTests(unittest.TestCase):
             )
         self.assertEqual(
             {row["checksum"] for row in repo.schema_status()["migrations"]},
+            {"ok"},
+        )
+        # #242 F2: same pinning argument on the Postgres side.
+        self.assertEqual(
+            recorded[5],
+            "60c45caf7d5a43c1a5aa64537c57a9484a14f89ce20c644529bdefeff57f8bd3",
+        )
+
+    def test_reopen_restores_the_v5_v6_indexes_after_a_drop(self):
+        """#242 F1: a dropped index comes back on the next open, quietly."""
+
+        from lares.postgres import PostgresRepository
+
+        wanted = {"idx_jobs_claim", "idx_webhook_tenant"}
+
+        def indexes(repository):
+            return {
+                row["indexname"]
+                for row in repository._fetchall(
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE schemaname = current_schema()"
+                )
+            } & wanted
+
+        dsn = self._fresh_database()
+        repo = PostgresRepository(dsn)
+        self.addCleanup(repo.close)
+        self.assertEqual(indexes(repo), wanted)
+
+        for statement in ("DROP INDEX idx_jobs_claim", "DROP INDEX idx_webhook_tenant"):
+            repo._connection.execute(statement)
+        self.assertEqual(indexes(repo), set())
+
+        repo.close()
+        reopened = PostgresRepository(dsn)
+        self.addCleanup(reopened.close)
+
+        self.assertEqual(indexes(reopened), wanted)
+        # F1 acceptance 2: the re-asserted DDL lives outside the hashed steps,
+        # so no recorded digest moves and no drift line is produced.
+        self.assertEqual(
+            {row["checksum"] for row in reopened.schema_status()["migrations"]},
             {"ok"},
         )
