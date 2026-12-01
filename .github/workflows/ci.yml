@@ -104,6 +104,13 @@ jobs:
           python-version: "3.12"
       - name: Install
         run: python -m pip install -e ".[postgres]"
+      - name: Rate-limit store contract (Postgres half)
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+          LARES_DATABASE_URL: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: |
+          python -m lares db migrate
+          python -m unittest tests.test_ratelimit_store_contract -v
       - name: Postgres contract tests
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares

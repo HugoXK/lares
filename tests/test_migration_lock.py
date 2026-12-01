@@ -86,7 +86,7 @@ class SqliteMigrationLockTests(unittest.TestCase):
         repository = SqliteRepository(self.path)
         self.addCleanup(repository.close)
         repository._connection.execute(
-            "DELETE FROM schema_migrations WHERE version = 8"
+            "DELETE FROM schema_migrations WHERE version = ?", (SCHEMA_VERSION,)
         )
         repository._connection.commit()
         holder = self._hold_write_lock()
@@ -105,8 +105,8 @@ class SqliteMigrationLockTests(unittest.TestCase):
             time.sleep(0.4)  # let the migrator reach its wait loop
             holder.execute(
                 "INSERT INTO schema_migrations (version, applied_at, checksum) "
-                "VALUES (8, 123.0, ?)",
-                (migration_checksum(MIGRATION_STEPS[8]),),
+                "VALUES (?, 123.0, ?)",
+                (SCHEMA_VERSION, migration_checksum(MIGRATION_STEPS[SCHEMA_VERSION])),
             )
             holder.commit()
         finally:
@@ -115,14 +115,19 @@ class SqliteMigrationLockTests(unittest.TestCase):
 
         self.assertTrue(done.is_set())
         rows = self._recorded()
-        self.assertEqual([version for version, _ in rows], list(range(1, 9)))
-        # Our row is still the one recorded: step 8 was skipped, not re-applied.
-        self.assertEqual(dict(rows)[8], 123.0)
+        self.assertEqual(
+            [version for version, _ in rows], list(range(1, SCHEMA_VERSION + 1))
+        )
+        # Our row is still the one recorded: the newest step was skipped, not
+        # re-applied.
+        self.assertEqual(dict(rows)[SCHEMA_VERSION], 123.0)
 
     def test_a_pending_step_is_applied_when_no_one_races(self):
         self._migrate_once()
         connection = sqlite3.connect(self.path)
-        connection.execute("DELETE FROM schema_migrations WHERE version = 8")
+        connection.execute(
+            "DELETE FROM schema_migrations WHERE version = ?", (SCHEMA_VERSION,)
+        )
         connection.commit()
         connection.close()
 
@@ -133,8 +138,10 @@ class SqliteMigrationLockTests(unittest.TestCase):
             repository.close()
 
         rows = self._recorded()
-        self.assertEqual([version for version, _ in rows], list(range(1, 9)))
-        self.assertNotEqual(dict(rows)[8], 123.0)
+        self.assertEqual(
+            [version for version, _ in rows], list(range(1, SCHEMA_VERSION + 1))
+        )
+        self.assertNotEqual(dict(rows)[SCHEMA_VERSION], 123.0)
 
     def test_busy_lock_raises_instead_of_migrating_twice(self):
         self._migrate_once()

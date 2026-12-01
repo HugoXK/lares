@@ -36,7 +36,7 @@ from .observability import (
     new_request_id,
     request_id_var,
 )
-from .ratelimit import RateLimiter
+from .ratelimit import build_rate_limiter
 from .service import route_template
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
@@ -652,9 +652,10 @@ class LaresServer(ThreadingHTTPServer):
         self.config = config or Config()
         self.verbose = verbose
         self.metrics = getattr(app, "metrics", None) or Metrics()
-        self.limiter = RateLimiter(
-            self.config.rate_limit_per_minute, self.config.rate_limit_burst
-        )
+        # #234: with ``LARES_RATE_LIMIT_STORE`` unset this is the same
+        # in-process limiter as before; ``database`` puts the buckets in the
+        # configured database so N replicas share one limit.
+        self.limiter = build_rate_limiter(self.config)
         # The guard lives at the bind decision, so a library caller
         # (``LaresServer(host="")``) and the container path hit the same check
         # as the CLI.  Credentials: ``--token`` (``app.token``), ``LARES_TOKEN``

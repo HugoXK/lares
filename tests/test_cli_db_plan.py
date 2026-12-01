@@ -103,7 +103,10 @@ class DbPlanCliTests(unittest.TestCase):
             plan["pending"], [{"version": 5, "name": MIGRATION_NAMES[5]}]
         )
         # plan read the rows; it did not re-apply the step it found missing.
-        self.assertEqual(self._recorded_versions(), [1, 2, 3, 4, 6, 7, 8])
+        self.assertEqual(
+            self._recorded_versions(),
+            [v for v in range(1, SCHEMA_VERSION + 1) if v != 5],
+        )
 
     def test_plan_on_an_empty_file_reports_every_step(self):
         sqlite3.connect(self.path).close()  # exists, but has no schema table
@@ -153,7 +156,7 @@ class DbPlanCliTests(unittest.TestCase):
         code, out, err = self._run("plan")
 
         self.assertEqual(code, 3, err)
-        self.assertIn("current 8", out)
+        self.assertIn(f"current {SCHEMA_VERSION}", out)
         self.assertIn(f"  5  {MIGRATION_NAMES[5]}", out)
 
     def test_plan_human_output_when_nothing_is_pending(self):
@@ -162,7 +165,7 @@ class DbPlanCliTests(unittest.TestCase):
         code, out, err = self._run("plan")
 
         self.assertEqual(code, 0, err)
-        self.assertEqual(out, "current 8\nnothing pending\n")
+        self.assertEqual(out, f"current {SCHEMA_VERSION}\nnothing pending\n")
 
     def test_check_human_output_keeps_its_keys(self):
         self._migrate()

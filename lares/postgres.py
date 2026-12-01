@@ -368,12 +368,24 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "ON webhook_events(tenant_id, created_at)",
     ),
     7: (POSTGRES_V7_TABLE,),
+    # #234: same forward-only step as the SQLite ladder. v8 (the outbox split)
+    # has no Postgres counterpart in this ladder, so the step is recorded at 9
+    # and a fresh database reaches both tables in one open.
+    9: (
+        "CREATE TABLE IF NOT EXISTS rate_limit_buckets ("
+        " bucket_key TEXT PRIMARY KEY, tokens DOUBLE PRECISION NOT NULL,"
+        " updated_at DOUBLE PRECISION NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS concurrency_leases ("
+        " tenant_id TEXT NOT NULL, slot INTEGER NOT NULL, holder TEXT NOT NULL,"
+        " expires_at DOUBLE PRECISION NOT NULL, PRIMARY KEY (tenant_id, slot))",
+    ),
 }
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
     "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings, "
-    "outbox, outbox_consumers, usage_records"
+    "outbox, outbox_consumers, usage_records, rate_limit_buckets, "
+    "concurrency_leases"
 )
 
 
@@ -510,6 +522,10 @@ class PostgresRepository(SqliteRepository):
                 for statement in POSTGRES_MIGRATION_STEPS[7]:
                     cursor.execute(statement)
                 self._record_postgres_migration(cursor, 7)
+                if current < 9:
+                    for statement in POSTGRES_MIGRATION_STEPS[9]:
+                        cursor.execute(statement)
+                self._record_postgres_migration(cursor, 9)
                 self._report_postgres_schema_drift(cursor)
 
     def _ensure_checksum_column(self, cursor: Any) -> None:
