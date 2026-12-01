@@ -112,6 +112,10 @@ jobs:
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
         run: python -m unittest discover -s tests -p "test_dsar_coverage.py" -v
+      - name: Migration checksum tests (fresh-database index assertions)
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: python -m unittest discover -s tests -p "test_migration_checksums.py" -v
 
   docker:
     name: docker build
