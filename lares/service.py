@@ -13,6 +13,7 @@ latency never depends on them.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import queue
 import threading
@@ -49,7 +50,7 @@ from .memory import (
     fork,
     new_memory,
     plan_writes,
-    retrieve,
+    retrieve_with_candidates,
     rollback,
     tombstone,
 )
@@ -153,6 +154,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "moderation", "block"),
     ("v1", "moderation", "logs"),
     ("v1", "turns", "{turn_id}", "trace"),
+    ("v1", "turns", "{turn_id}", "retrieval"),
     ("v1", "webhooks", "{provider}"),
 )
 
@@ -378,7 +380,7 @@ class App:
                 embeddings = self.repo.get_embeddings(
                     [memory.id for memory in pool]
                 )
-            used = retrieve(
+            used, candidates = retrieve_with_candidates(
                 pool,
                 text,
                 now,
@@ -390,6 +392,12 @@ class App:
             )
             for memory in used:
                 self.repo.save_memory(memory)
+            self._record_retrieval(
+                text,
+                candidates,
+                candidate_count=len(pool),
+                dense=bool(query_embedding),
+            )
             if span is not None:
                 span["attributes"].update(
                     {
@@ -414,6 +422,54 @@ class App:
                     }
                 )
         return used
+
+    def _record_retrieval(
+        self,
+        query: str,
+        candidates: List[Dict[str, Any]],
+        *,
+        candidate_count: int,
+        dense: bool,
+    ) -> None:
+        """Persist the bounded inspection snapshot for the active turn.
+
+        The snapshot is evidence for citations, so a write failure is counted
+        but never allowed to fail the chat turn. When there is no active turn
+        collector (CLI retrieval, benchmarks) there is nothing to attach it to.
+        """
+
+        collector = current_collector()
+        if collector is None or not collector.turn_id:
+            return
+        save = getattr(self.repo, "save_turn_retrieval", None)
+        if save is None:
+            return
+        now = float(collector.created_at or self.now())
+        record = {
+            "turn_id": collector.turn_id,
+            "tenant_id": collector.tenant_id or current_tenant(),
+            "user_id": collector.user_id,
+            "conversation_id": collector.conversation_id,
+            "turn": int(collector.turn or 0),
+            "query_hash": hashlib.sha256(
+                (query or "").encode("utf-8")
+            ).hexdigest(),
+            "candidate_count": max(0, int(candidate_count)),
+            "selected_count": sum(
+                1 for candidate in candidates if candidate.get("selected")
+            ),
+            "truncated": int(candidate_count) > len(candidates),
+            "dense": bool(dense),
+            "candidates": candidates,
+            "created_at": now,
+            "updated_at": now,
+        }
+        try:
+            save(record)
+        except Exception:
+            self.metrics.inc(
+                "lares_retrieval_dropped_total", labels={"reason": "write_failed"}
+            )
 
     def _screen_reply(self, reply: str) -> Tuple[str, Dict[str, Any]]:
         """Enforce the output-side policy. Returns (delivered_text, verdict)."""
@@ -731,6 +787,30 @@ class App:
         if conversation_id:
             self._require_conversation(str(conversation_id))
         return trace
+
+    def get_turn_retrieval(self, turn_id: str) -> Dict[str, Any]:
+        """Read the exact retrieval snapshot behind one turn (P16).
+
+        The snapshot stores every ranked candidate with the score breakdown
+        used for the turn. ``prompt_hash`` is joined from the turn trace so a
+        reader can prove the reply was generated from this context without
+        storing the prompt itself.
+        """
+
+        key = unquote(str(turn_id))
+        retrieval = self.repo.get_turn_retrieval(
+            key, tenant_id=current_tenant()
+        )
+        if retrieval is None:
+            raise ApiError(404, "not_found", "turn retrieval not found")
+        conversation_id = retrieval.get("conversation_id")
+        if conversation_id:
+            self._require_conversation(str(conversation_id))
+        trace = self.repo.get_turn_trace(key, tenant_id=current_tenant())
+        result = dict(retrieval)
+        result["prompt_hash"] = (trace or {}).get("prompt_hash")
+        result["trace_id"] = (trace or {}).get("trace_id")
+        return result
 
     def _require_conversation(self, conversation_id: str) -> Dict[str, Any]:
         conversation = self.repo.get_conversation(
@@ -1768,6 +1848,7 @@ class App:
             "proactive": False,
             "usage": False,
             "traces": False,
+            "retrievals": False,
         }
 
         transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
@@ -1826,6 +1907,15 @@ class App:
             or row.get("conversation_id") in conversation_ids
         ]
 
+        retrieval_rows = self.repo.list_turn_retrievals(limit=cap)
+        truncated["retrievals"] = len(retrieval_rows) >= cap
+        retrievals = [
+            row
+            for row in retrieval_rows
+            if row.get("user_id") == user_id
+            or row.get("conversation_id") in conversation_ids
+        ]
+
         return {
             "generated_at": now,
             "user_id": user_id,
@@ -1841,6 +1931,7 @@ class App:
             "proactive": proactive,
             "usage": usage,
             "traces": traces,
+            "retrievals": retrievals,
             "truncated": truncated,
             "exemptions": dsar.export_exemptions(),
         }
@@ -2393,6 +2484,14 @@ class App:
                 and parts[3] == "trace"
             ):
                 return 200, self.get_turn_trace(parts[2])
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "turns"]
+                and parts[3] == "retrieval"
+            ):
+                return 200, self.get_turn_retrieval(parts[2])
 
             if method == "GET" and parts == ["v1", "admin", "stats"]:
                 require_role("admin")

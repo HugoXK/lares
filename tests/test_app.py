@@ -49,6 +49,65 @@ class AppTests(unittest.TestCase):
         self.assertIn("tea", second["reply"].lower())
         self.assertEqual(second["turn"], 2)
 
+    def test_message_persists_a_reproducible_retrieval_snapshot(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        self.app.post_message(
+            self.conversation["id"], {"text": "Do I like tea?"}
+        )
+        key = f"{self.conversation['id']}:2"
+        stored = self.app.repo.get_turn_retrieval(key)
+        self.assertIsNotNone(stored)
+        self.assertGreaterEqual(stored["candidate_count"], 1)
+        self.assertEqual(stored["selected_count"], 1)
+        candidate = stored["candidates"][0]
+        self.assertTrue(candidate["selected"])
+        self.assertEqual(
+            set(candidate["components"]),
+            {
+                "jaccard",
+                "dense",
+                "graph",
+                "relevance",
+                "importance",
+                "recency",
+                "trust",
+                "weights",
+                "score",
+            },
+        )
+        self.assertIn("tea", candidate["matched_terms"])
+        self.assertTrue(candidate["reason"])
+
+        snapshot = self.app.get_turn_retrieval(key)
+        self.assertEqual(snapshot["turn_id"], key)
+        self.assertEqual(snapshot["candidates"][0]["memory_id"],
+                         candidate["memory_id"])
+        trace = self.app.repo.get_turn_trace(key)
+        self.assertEqual(snapshot["prompt_hash"], trace["prompt_hash"])
+        self.assertEqual(snapshot["trace_id"], trace["trace_id"])
+
+    def test_retrieval_snapshot_is_tenant_scoped(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        self.app.post_message(
+            self.conversation["id"], {"text": "What drink do I like?"}
+        )
+        key = f"{self.conversation['id']}:2"
+        self.app.repo.save_turn_retrieval(
+            {
+                **self.app.repo.get_turn_retrieval(key),
+                "turn_id": "conv_other:1",
+                "tenant_id": "other",
+                "conversation_id": None,
+            }
+        )
+        with self.assertRaises(ApiError) as context:
+            self.app.get_turn_retrieval("conv_other:1")
+        self.assertEqual(context.exception.status, 404)
+
     def test_memory_correction_supersedes_old_relic(self):
         result = self.app.post_message(
             self.conversation["id"], {"text": "I prefer tea over coffee."}

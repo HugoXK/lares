@@ -6,10 +6,14 @@ from lares.memory import (
     fork,
     new_memory,
     plan_writes,
+    rank_candidates,
     relevance,
     retrieve,
+    retrieve_with_candidates,
     rollback,
+    score_components,
     tokens,
+    trust,
 )
 
 NOW = 1_800_000_000.0
@@ -181,6 +185,94 @@ class WritePlanTests(unittest.TestCase):
         )
         self.assertEqual(len(plan.writes), 1)
         self.assertEqual(len(plan.skipped), 1)
+
+
+class CitationTests(unittest.TestCase):
+    def test_score_components_reproduce_the_ranked_score(self):
+        memory = new_memory(
+            "preference", "I prefer tea over coffee.", importance=0.7
+        )
+        components = score_components(memory, "tea", NOW)
+        self.assertEqual(
+            set(components),
+            {
+                "jaccard",
+                "dense",
+                "graph",
+                "relevance",
+                "importance",
+                "recency",
+                "trust",
+                "weights",
+                "score",
+            },
+        )
+        self.assertGreater(components["jaccard"], 0.0)
+        self.assertIsNone(components["dense"])
+        self.assertIsNone(components["graph"])
+        self.assertAlmostEqual(
+            components["score"],
+            0.6 * components["relevance"]
+            + 0.25 * components["importance"]
+            + 0.15 * components["recency"],
+            places=5,
+        )
+        self.assertEqual(components["trust"], 0.8)
+
+    def test_trust_tier_is_read_from_provenance(self):
+        memory = new_memory(
+            "fact", "Imported card.", meta={"source_trust": "external"}
+        )
+        self.assertEqual(trust(memory), 0.3)
+        memory.meta["source_trust"] = "user_confirmed"
+        self.assertEqual(trust(memory), 0.95)
+        memory.meta["source_trust"] = "made-up"
+        self.assertEqual(trust(memory), 0.8)
+
+    def test_rank_candidates_explains_selection_and_budget_drops(self):
+        memories = [
+            new_memory("fact", "tea " + "x" * 120, importance=0.9),
+            new_memory("fact", "tea " + "y" * 120, importance=0.8),
+            new_memory("fact", "tea " + "z" * 120, importance=0.7),
+            new_memory("fact", "unrelated", importance=0.6),
+        ]
+        selected, candidates = retrieve_with_candidates(
+            memories, "tea", NOW, k=3, max_chars=130
+        )
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(len(candidates), 4)
+        self.assertEqual([row["rank"] for row in candidates], [1, 2, 3, 4])
+        self.assertTrue(candidates[0]["selected"])
+        self.assertIsNone(candidates[0]["dropped_reason"])
+        self.assertEqual(candidates[1]["dropped_reason"], "budget")
+        self.assertEqual(candidates[2]["dropped_reason"], "budget")
+        self.assertEqual(candidates[3]["dropped_reason"], "budget")
+        self.assertIn("tea", candidates[0]["matched_terms"])
+        self.assertIn("matched 1 query term", candidates[0]["reason"])
+
+    def test_rank_candidates_marks_rows_beyond_the_top_k(self):
+        memories = [new_memory("fact", "tea", importance=0.1 * index)
+                    for index in range(10)]
+        candidates = rank_candidates(memories, "tea", NOW, k=1)
+        self.assertEqual(candidates[0]["dropped_reason"], None)
+        self.assertEqual(candidates[1]["dropped_reason"], "top_k")
+        self.assertEqual(candidates[3]["dropped_reason"], "top_k")
+        self.assertEqual(candidates[4]["dropped_reason"], "window")
+
+    def test_rank_candidates_marks_rows_beyond_the_window(self):
+        memories = [new_memory("fact", "tea", importance=0.01 * index)
+                    for index in range(6)]
+        candidates = rank_candidates(memories, "tea", NOW, k=1)
+        # The selection window is k * 4 = 4 rows; later rows are never scored
+        # into the selection decision and say so.
+        self.assertEqual(candidates[4]["dropped_reason"], "window")
+        self.assertEqual(candidates[5]["dropped_reason"], "window")
+
+    def test_candidate_text_is_capped_and_flagged(self):
+        memory = new_memory("fact", "tea " + "x" * 2100)
+        candidates = rank_candidates([memory], "tea", NOW)
+        self.assertTrue(candidates[0]["text_truncated"])
+        self.assertEqual(len(candidates[0]["text"]), 2000)
 
 
 if __name__ == "__main__":

@@ -456,6 +456,43 @@ span name) and `lares_trace_dropped_total` (labelled by `span_cap`,
 erase removes the subject's traces, and DSAR export includes a `traces`
 section with the same ownership rule as usage rows.
 
+## Retrieval inspection (P16)
+
+Every chat turn also writes one bounded `turn_retrievals` row: the ranked
+candidates behind that turn, the score breakdown that produced the order, and
+why each candidate was selected or dropped. It is the evidence behind
+citations, not a second copy of the memory corpus. The raw query and prompt are
+never stored — only a SHA-256 `query_hash`; `prompt_hash` is read from the
+turn trace when the snapshot is served.
+
+Components are `jaccard`, `dense` (null without embeddings), `graph` (null
+until a graph signal exists), `importance`, `recency`, and `trust` (from
+`meta.source_trust`, default `extracted`), plus the weights and the final
+`score`. `matched_terms` lists the query tokens that occurred in the relic;
+`reason` is a one-line summary. `selected` and `dropped_reason`
+(`budget`, `top_k`, `window`) explain the context budget. Ranking arithmetic is
+unchanged from the pre-citation engine: `trust` is exposed, not folded into
+the score until P18's admission work.
+
+Snapshots are capped at 200 candidates, 2000 characters per candidate, and
+512 KiB per turn; a larger pool is marked `truncated`. Retention uses the same
+`LARES_RETENTION_DAYS` pass (`retrievals_pruned` in the maintenance report),
+DSAR erase sweeps the subject's snapshots, and DSAR export includes a
+`retrievals` section.
+
+```bash
+# The candidates, scores, and drops behind one turn.
+lares audit retrieval --turn conv_abc:3
+lares audit retrieval --turn conv_abc:3 --json
+
+curl -H "Authorization: Bearer $TOKEN" \
+  "$BASE_URL/v1/turns/conv_abc:3/retrieval"
+```
+
+Reads are tenant-scoped and return `404` for another tenant's turn. A snapshot
+write failure emits `lares_retrieval_dropped_total{reason="write_failed"}` and
+never fails the chat turn.
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the

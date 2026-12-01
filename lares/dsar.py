@@ -31,6 +31,7 @@ ERASE_COVERED: Dict[str, str] = {
     "usage_records": "usage",
     "jobs": "jobs",
     "turn_traces": "traces",
+    "turn_retrievals": "retrievals",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -65,6 +66,7 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "proactive_events": "proactive",
     "usage_records": "usage",
     "turn_traces": "traces",
+    "turn_retrievals": "retrievals",
 }
 
 # Every capped export section asks its adapter for at most this many rows;

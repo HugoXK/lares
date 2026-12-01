@@ -79,6 +79,39 @@ class ServerTests(unittest.TestCase):
         self.assertIn("reply", reply)
         self.assertTrue(reply["memory_written"])
 
+    def test_retrieval_endpoint_returns_the_turn_snapshot(self):
+        status, conversation = self._request(
+            "POST", "/v1/conversations", {"character_id": self.character["id"]}
+        )
+        self.assertEqual(status, 201)
+        status, reply = self._request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "I prefer tea over coffee."},
+        )
+        self.assertEqual(status, 200)
+
+        status, reply = self._request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "What drink do I like?"},
+        )
+        self.assertEqual(status, 200)
+
+        key = f"{conversation['id']}:{reply['turn']}"
+        status, retrieval = self._request(
+            "GET", f"/v1/turns/{key}/retrieval"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(retrieval["turn_id"], key)
+        self.assertTrue(retrieval["candidates"])
+        self.assertTrue(retrieval["prompt_hash"])
+        status, missing = self._request(
+            "GET", "/v1/turns/conv_missing:1/retrieval"
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(missing["error"]["code"], "not_found")
+
     def test_invalid_json_returns_400(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         connection.request(

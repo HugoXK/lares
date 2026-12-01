@@ -369,6 +369,7 @@ python3 -m lares serve --port 8787
 | `lares audit usage` | 每个租户的花费、未计费尝试与估算敞口 |
 | `lares trace show <conversation>:<turn>` | 读取单轮对话的脱敏链路追踪 |
 | `lares audit traces` | span 覆盖率、缺失 span、孤儿抽取与保留期滞后 |
+| `lares audit retrieval --turn <id>` | 单轮引用候选的精确评分明细 |
 
 `make help` 列出全部目标。`make ci` 运行 lint、测试、CompanionBench 和覆盖率门槛。
 
