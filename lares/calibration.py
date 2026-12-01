@@ -58,8 +58,11 @@ def parse_case(raw: Any, *, line_no: int = 0) -> Case:
     if not 0.0 <= float(confidence) <= 1.0:
         raise CalibrationError("line %d: confidence must be within [0, 1]" % line_no)
     language = text("language") if "language" in raw else "en"
+    # ``label`` is the reference label for a synthetic row (see ``label_source``);
+    # hand-written fixtures keep the original ``human_label`` key.
+    label_key = "human_label" if "human_label" in raw else "label"
     return Case(
-        text("id"), text("dimension"), text("human_label"), judge_label, float(confidence),
+        text("id"), text("dimension"), text(label_key), judge_label, float(confidence),
         language,
     )
 
