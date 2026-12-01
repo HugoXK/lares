@@ -377,6 +377,30 @@ POSTGRES_SCHEMA = [
     "ON memory_patterns(tenant_id, user_id, pattern)",
     "CREATE INDEX IF NOT EXISTS idx_memory_patterns_user "
     "ON memory_patterns(tenant_id, user_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS inbox_items (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        user_id TEXT NOT NULL,
+        character_id TEXT NOT NULL,
+        decision_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        memory_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        state TEXT NOT NULL DEFAULT 'unread',
+        created_at DOUBLE PRECISION NOT NULL,
+        read_at DOUBLE PRECISION,
+        snoozed_until DOUBLE PRECISION,
+        converted_conversation_id TEXT
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_items_decision "
+    "ON inbox_items(tenant_id, user_id, decision_id)",
+    "CREATE INDEX IF NOT EXISTS idx_inbox_items_user_created "
+    "ON inbox_items(tenant_id, user_id, created_at, id)",
+    "CREATE INDEX IF NOT EXISTS idx_inbox_items_user_state "
+    "ON inbox_items(tenant_id, user_id, state, created_at, id)",
 ]
 
 TRUNCATE_TABLES = (
@@ -384,7 +408,7 @@ TRUNCATE_TABLES = (
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
     "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings, "
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
-    "turn_retrievals, memory_patterns"
+    "turn_retrievals, memory_patterns, inbox_items"
 )
 
 
@@ -584,6 +608,9 @@ class PostgresRepository(SqliteRepository):
             with self._connection.cursor() as cursor:
                 cursor.execute(sql, params)
                 return max(0, cursor.rowcount)
+
+    def _write_count(self, sql: str, params: Sequence[Any] = ()) -> int:
+        return self._execute_count(sql.replace("?", "%s"), params)
 
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -1795,6 +1822,11 @@ class PostgresRepository(SqliteRepository):
             (
                 "patterns",
                 "DELETE FROM memory_patterns WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
+                "inbox",
+                "DELETE FROM inbox_items WHERE user_id = %s",
                 (user_id,),
             ),
             (

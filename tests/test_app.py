@@ -612,6 +612,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(spec["info"]["version"], "0.1.0")
         self.assertIn("/v1/characters", spec["paths"])
         self.assertIn("/v1/conversations/{conversationId}/messages", spec["paths"])
+        self.assertIn("/v1/inbox/{itemId}/convert", spec["paths"])
 
 
 class MemoryControlsTests(unittest.TestCase):

@@ -248,6 +248,18 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print(format_controls(report))
         return 0 if report["passed"] else 1
 
+    if suite == "inbox":
+        from .inbox import format_inbox, run_inbox_suite
+
+        report = run_inbox_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_inbox(report))
+        return 0 if report["passed"] else 1
+
     mode = getattr(args, "mode", None)
     if mode == "gate":
         import json
@@ -1096,7 +1108,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("--current", default=None)
     bench_parser.add_argument(
         "--suite",
-        choices=["adversarial", "multilingual", "long-horizon", "grounding", "controls"],
+        choices=["adversarial", "multilingual", "long-horizon", "grounding", "controls", "inbox"],
         default=None,
     )
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")

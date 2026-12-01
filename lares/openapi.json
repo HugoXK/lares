@@ -41,6 +41,10 @@
     },
     {
       "name": "moderation"
+    },
+    {
+      "name": "inbox",
+      "description": "User-visible proactive inbox and conversation starters."
     }
   ],
   "security": [
@@ -1159,6 +1163,224 @@
         }
       }
     },
+    "/v1/inbox": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "List inbox items",
+        "description": "Newest-first keyset pagination over (created_at, id). Expired snoozes are released before the page is read.",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Defaults to the signed-in subject."
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "unread",
+                "read",
+                "dismissed",
+                "snoozed",
+                "converted",
+                "character_unavailable"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page with items, count, unread total, and next_cursor"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{itemId}": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Read one inbox item",
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Item"
+          },
+          "403": {
+            "description": "Not the owner"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Character unavailable"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{itemId}/read": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Mark an unread item read",
+        "description": "Idempotent; an already-read item returns changed=false.",
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Item and changed flag"
+          },
+          "409": {
+            "description": "Item is not unread"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{itemId}/dismiss": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Dismiss an active item",
+        "description": "Idempotent; converted items cannot be dismissed.",
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Item and changed flag"
+          },
+          "409": {
+            "description": "Item cannot be dismissed"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{itemId}/snooze": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Snooze an active item",
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "seconds": {
+                    "type": "number",
+                    "description": "Relative snooze; default 3600."
+                  },
+                  "until": {
+                    "type": "number",
+                    "description": "Absolute epoch seconds; wins over seconds."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Item and changed flag"
+          },
+          "400": {
+            "description": "Invalid or out-of-range snooze"
+          },
+          "409": {
+            "description": "Item cannot be snoozed"
+          }
+        }
+      }
+    },
+    "/v1/inbox/{itemId}/convert": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Convert an item into a conversation",
+        "description": "Creates exactly one conversation and pins its id on the item. Repeating the call returns created=false and the same conversation.",
+        "parameters": [
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Item, conversation summary, and created flag"
+          },
+          "409": {
+            "description": "Item is not convertible or its conversation is gone"
+          }
+        }
+      }
+    },
     "/v1/proactive": {
       "get": {
         "tags": [
@@ -1834,6 +2056,21 @@
           },
           "user_id": {
             "type": "string"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "memory_ids": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "string"
+            }
           }
         }
       }

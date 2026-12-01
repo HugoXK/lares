@@ -601,6 +601,39 @@ lares bench --suite controls
 pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
 subject's rules and DSAR export includes a `patterns` section.
 
+### Inbox
+
+A proactive decision that selects at least one candidate writes one
+`inbox_items` row per `(tenant_id, user_id, decision_id)` and returns it as
+`inbox_item`. The unique key makes a redelivery update the existing item's
+title, body, kind, and `memory_ids` without resetting `read`/`dismissed`/
+`converted`. The item body is bounded (200-character title, 4000-character
+body, 50 memory ids); no model call happens while listing.
+
+The lifecycle is `unread -> read -> dismissed|snoozed|converted`. `read` and
+`dismiss` are idempotent; `snooze` accepts relative `seconds` or an absolute
+`until`, capped at 90 days, and an expired snooze is released to `unread`
+before the next list. `convert` creates exactly one conversation, stores its id
+on the item, and repeating the call returns the same conversation with
+`created=false`. A character that disappeared before conversion marks the item
+`character_unavailable` and returns `409`, so the inbox never shows an action
+that cannot be completed.
+
+`GET /v1/inbox` is owner/admin-scoped and pages newest-first by `(created_at,
+id)`; the cursor is opaque and a malformed cursor is a `400`, not a scan. The
+response carries `count`, the current `unread` total, and `next_cursor`. Each
+transition appends `inbox.read`, `inbox.dismissed`, `inbox.snoozed`,
+`inbox.converted`, or `inbox.item_created` with `decision_id`, `policy=
+"inbox-lifecycle"`, and `policy_version`. DSAR export includes an `inbox`
+section and erase removes the subject's items.
+
+```bash
+curl -s "$BASE_URL/v1/inbox?state=unread" -H "Authorization: Bearer $TOKEN"
+curl -s -X POST "$BASE_URL/v1/inbox/$ITEM_ID/convert" \
+  -H "Authorization: Bearer $TOKEN"
+lares bench --suite inbox
+```
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the

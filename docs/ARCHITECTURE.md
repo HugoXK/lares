@@ -93,7 +93,8 @@ tables through idempotent DDL at connect time.
 Tables: `characters`, `conversations`, `messages`, `memories`, `relationships`,
 `lar_state`, `events`, `proactive_events`, `subscriptions`, `transactions`,
 `moderation_logs`, `blocks`, `idempotency_keys`, `jobs`, `webhook_events`,
-`memory_embeddings`, `schema_migrations`.
+`memory_embeddings`, `schema_migrations`, `usage_records`, `model_prices`,
+`turn_traces`, `turn_retrievals`, `memory_patterns`, `inbox_items`.
 
 Production:
 

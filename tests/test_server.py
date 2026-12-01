@@ -267,6 +267,64 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["status"], "ready")
 
 
+    def test_inbox_routes_round_trip(self):
+        status, decision = self._request(
+            "POST",
+            "/v1/proactive/decide",
+            {
+                "candidates": [
+                    {
+                        "kind": "check_in",
+                        "relationship_gain": 0.9,
+                        "event_value": 0.8,
+                        "interruption_cost": 0.2,
+                        "cost": 0.1,
+                    }
+                ],
+                "state": {"quiet": [0, 0], "sent_today": 0},
+                "character_id": self.character["id"],
+                "user_id": "keeper",
+            },
+        )
+        self.assertEqual(status, 200)
+        item_id = decision["inbox_item"]["id"]
+
+        status, listing = self._request("GET", "/v1/inbox")
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["count"], 1)
+        self.assertEqual(listing["unread"], 1)
+
+        status, read = self._request("POST", f"/v1/inbox/{item_id}/read")
+        self.assertEqual(status, 200)
+        self.assertEqual(read["item"]["state"], "read")
+
+        status, snoozed = self._request(
+            "POST", f"/v1/inbox/{item_id}/snooze", {"seconds": 60}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(snoozed["item"]["state"], "snoozed")
+        status, listing = self._request("GET", "/v1/inbox?state=snoozed")
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["count"], 1)
+
+        status, converted = self._request(
+            "POST", f"/v1/inbox/{item_id}/convert"
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(converted["created"])
+        status, again = self._request(
+            "POST", f"/v1/inbox/{item_id}/convert"
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(again["created"])
+        self.assertEqual(
+            again["conversation"]["id"], converted["conversation"]["id"]
+        )
+
+        status, fetched = self._request("GET", f"/v1/inbox/{item_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(fetched["item"]["state"], "converted")
+
     def test_memory_control_routes_round_trip(self):
         conversation = self._request(
             "POST",

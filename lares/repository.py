@@ -29,7 +29,14 @@ from typing import (
 )
 
 from .dsar import event_owner_predicate
-from .errors import BadRequest
+from .errors import BadRequest, Conflict
+from .inbox import (
+    ACTIVE_INBOX_STATES,
+    decode_cursor,
+    encode_cursor,
+    merge_redelivery,
+    normalize_item,
+)
 from .memory import Memory
 from .runtime import LarState
 from .tracing import merge_trace_records
@@ -390,6 +397,34 @@ CREATE INDEX IF NOT EXISTS idx_memory_patterns_user
 """
 
 MAX_PATTERN_ROW_LENGTH = 200
+
+# P37 inbox. Additive like the other post-v8 tables: the checksummed migration
+# engine is #8. ``(tenant_id, user_id, decision_id)`` is unique so a redelivered
+# proactive decision updates one item instead of creating a second.
+INBOX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS inbox_items (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    memory_ids_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL DEFAULT 'unread',
+    created_at REAL NOT NULL,
+    read_at REAL,
+    snoozed_until REAL,
+    converted_conversation_id TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_items_decision
+    ON inbox_items(tenant_id, user_id, decision_id);
+CREATE INDEX IF NOT EXISTS idx_inbox_items_user_created
+    ON inbox_items(tenant_id, user_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_inbox_items_user_state
+    ON inbox_items(tenant_id, user_id, state, created_at, id);
+"""
 
 
 def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
@@ -881,6 +916,40 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]: ...
     def delete_memory_pattern(self, pattern_id: str) -> bool: ...
 
+    def save_inbox_item(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_inbox_item(
+        self, item_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+        cursor: Optional[str] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]: ...
+    def count_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+    ) -> int: ...
+    def update_inbox_item(
+        self, item_id: str, tenant_id: str, patch: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]: ...
+    def release_snoozed_inbox_items(
+        self, tenant_id: str, user_id: str, now: float
+    ) -> int: ...
+    def convert_inbox_item(
+        self,
+        item_id: str,
+        tenant_id: str,
+        conversation: Dict[str, Any],
+        now: float,
+    ) -> Optional[Dict[str, Any]]: ...
+
     def save_relationship(self, relationship: Dict[str, Any]) -> None: ...
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
 
@@ -1057,6 +1126,7 @@ class InMemoryRepository:
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
         self.memory_patterns: Dict[str, Dict[str, Any]] = {}
+        self.inbox_items: Dict[str, Dict[str, Any]] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
@@ -1215,6 +1285,165 @@ class InMemoryRepository:
     def delete_memory_pattern(self, pattern_id: str) -> bool:
         with self._list_lock:
             return self.memory_patterns.pop(str(pattern_id), None) is not None
+
+    def save_inbox_item(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = normalize_item(record)
+        with self._list_lock:
+            existing = next(
+                (
+                    row
+                    for row in self.inbox_items.values()
+                    if row["tenant_id"] == value["tenant_id"]
+                    and row["user_id"] == value["user_id"]
+                    and row["decision_id"] == value["decision_id"]
+                ),
+                None,
+            )
+            if existing is not None:
+                value = merge_redelivery(existing, value)
+                value["id"] = existing["id"]
+            self.inbox_items[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def get_inbox_item(
+        self, item_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        value = self.inbox_items.get(str(item_id))
+        if value is None:
+            return None
+        if tenant_id is not None and value["tenant_id"] != tenant_id:
+            return None
+        return copy.deepcopy(value)
+
+    def list_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+        cursor: Optional[str] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        if limit <= 0:
+            return {"items": [], "next_cursor": None}
+        cursor_key = decode_cursor(cursor) if cursor else None
+        with self._list_lock:
+            rows = [
+                copy.deepcopy(row)
+                for row in self.inbox_items.values()
+                if row["tenant_id"] == tenant_id and row["user_id"] == user_id
+            ]
+        rows.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
+        if cursor_key is not None:
+            cursor_created, cursor_id = cursor_key
+            rows = [
+                row
+                for row in rows
+                if row["created_at"] < cursor_created
+                or (
+                    row["created_at"] == cursor_created
+                    and row["id"] < cursor_id
+                )
+            ]
+        if state is not None:
+            rows = [row for row in rows if row["state"] == state]
+        page = rows[: int(limit)]
+        next_cursor = None
+        if len(rows) > len(page) and page:
+            next_cursor = encode_cursor(page[-1]["created_at"], page[-1]["id"])
+        return {"items": page, "next_cursor": next_cursor}
+
+    def count_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+    ) -> int:
+        with self._list_lock:
+            return sum(
+                1
+                for row in self.inbox_items.values()
+                if row["tenant_id"] == tenant_id
+                and row["user_id"] == user_id
+                and (state is None or row["state"] == state)
+            )
+
+    def update_inbox_item(
+        self, item_id: str, tenant_id: str, patch: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            value = self.inbox_items.get(str(item_id))
+            if value is None or value["tenant_id"] != tenant_id:
+                return None
+            allowed = {
+                "state",
+                "read_at",
+                "snoozed_until",
+                "converted_conversation_id",
+            }
+            updated = dict(value)
+            for key, raw in patch.items():
+                if key not in allowed:
+                    raise BadRequest(f"inbox field {key} is not mutable")
+                updated[key] = raw
+            self.inbox_items[updated["id"]] = copy.deepcopy(updated)
+        return copy.deepcopy(updated)
+
+    def release_snoozed_inbox_items(
+        self, tenant_id: str, user_id: str, now: float
+    ) -> int:
+        released = 0
+        with self._list_lock:
+            for item_id, value in list(self.inbox_items.items()):
+                if (
+                    value["tenant_id"] == tenant_id
+                    and value["user_id"] == user_id
+                    and value["state"] == "snoozed"
+                    and value.get("snoozed_until") is not None
+                    and float(value["snoozed_until"]) <= float(now)
+                ):
+                    value["state"] = "unread"
+                    value["snoozed_until"] = None
+                    self.inbox_items[item_id] = copy.deepcopy(value)
+                    released += 1
+        return released
+
+    def convert_inbox_item(
+        self,
+        item_id: str,
+        tenant_id: str,
+        conversation: Dict[str, Any],
+        now: float,
+    ) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            value = self.inbox_items.get(str(item_id))
+            if value is None or value["tenant_id"] != tenant_id:
+                return None
+            if value["state"] == "converted":
+                existing = self.conversations.get(
+                    str(value.get("converted_conversation_id") or "")
+                )
+                return {
+                    "item": copy.deepcopy(value),
+                    "conversation": copy.deepcopy(existing),
+                    "created": False,
+                }
+            if value["state"] not in ACTIVE_INBOX_STATES:
+                raise Conflict("inbox item is not convertible in its current state")
+            value = dict(value)
+            value["state"] = "converted"
+            value["converted_conversation_id"] = conversation["id"]
+            if value.get("read_at") is None:
+                value["read_at"] = now
+            value["snoozed_until"] = None
+            self.inbox_items[value["id"]] = copy.deepcopy(value)
+            self.conversations[conversation["id"]] = copy.deepcopy(conversation)
+        return {
+            "item": copy.deepcopy(value),
+            "conversation": copy.deepcopy(conversation),
+            "created": True,
+        }
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
         key = (relationship["character_id"], relationship["user_id"])
@@ -1903,6 +2132,16 @@ class InMemoryRepository:
                 del self.memory_patterns[pattern_id]
         erased["patterns"] = len(pattern_ids)
 
+        with self._list_lock:
+            inbox_ids = [
+                item_id
+                for item_id, row in self.inbox_items.items()
+                if row.get("user_id") == user_id
+            ]
+            for item_id in inbox_ids:
+                del self.inbox_items[item_id]
+        erased["inbox"] = len(inbox_ids)
+
         surviving_ids = set(self.memories.copy())
         embedding_ids = [
             memory_id
@@ -2145,6 +2384,7 @@ class SqliteRepository:
             self._connection.executescript(TRACE_SCHEMA)
             self._connection.executescript(RETRIEVAL_SCHEMA)
             self._connection.executescript(PATTERN_SCHEMA)
+            self._connection.executescript(INBOX_SCHEMA)
             self._ensure_column(
                 "usage_records", "currency", "TEXT NOT NULL DEFAULT 'usd'"
             )
@@ -2409,6 +2649,13 @@ class SqliteRepository:
             self._connection.execute(sql, params)
             if not self._transaction_depth:
                 self._connection.commit()
+
+    def _write_count(self, sql: str, params: Sequence[Any] = ()) -> int:
+        with self._lock:
+            cursor = self._connection.execute(sql, params)
+            if not self._transaction_depth:
+                self._connection.commit()
+            return max(0, int(cursor.rowcount))
 
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
         with self._lock:
@@ -2765,6 +3012,248 @@ class SqliteRepository:
                 "DELETE FROM memory_patterns WHERE id = ?", (pattern_id,)
             )
             return True
+
+    def _inbox_item_row(self, row: Any) -> Dict[str, Any]:
+        raw = row["memory_ids_json"]
+        if isinstance(raw, (list, tuple)):
+            memory_ids = list(raw)
+        else:
+            try:
+                memory_ids = json.loads(raw or "[]")
+            except (TypeError, ValueError):
+                memory_ids = []
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "character_id": row["character_id"],
+            "decision_id": row["decision_id"],
+            "kind": row["kind"],
+            "title": row["title"],
+            "body": row["body"],
+            "memory_ids": memory_ids if isinstance(memory_ids, list) else [],
+            "state": row["state"],
+            "created_at": row["created_at"],
+            "read_at": row["read_at"],
+            "snoozed_until": row["snoozed_until"],
+            "converted_conversation_id": row["converted_conversation_id"],
+        }
+
+    def save_inbox_item(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = normalize_item(record)
+        with self._lock:
+            row = self._fetchone(
+                "SELECT * FROM inbox_items WHERE tenant_id = ? "
+                "AND user_id = ? AND decision_id = ?",
+                (value["tenant_id"], value["user_id"], value["decision_id"]),
+            )
+            if row is not None:
+                value["id"] = row["id"]
+                self._execute(
+                    "UPDATE inbox_items SET kind = ?, title = ?, body = ?, "
+                    "memory_ids_json = ? WHERE id = ?",
+                    (
+                        value["kind"],
+                        value["title"],
+                        value["body"],
+                        json.dumps(value["memory_ids"], ensure_ascii=False),
+                        value["id"],
+                    ),
+                )
+                row = self._fetchone(
+                    "SELECT * FROM inbox_items WHERE id = ?", (value["id"],)
+                )
+                return self._inbox_item_row(row)
+            self._execute(
+                "INSERT INTO inbox_items "
+                "(id, tenant_id, user_id, character_id, decision_id, kind, "
+                "title, body, memory_ids_json, state, created_at, read_at, "
+                "snoozed_until, converted_conversation_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    value["id"],
+                    value["tenant_id"],
+                    value["user_id"],
+                    value["character_id"],
+                    value["decision_id"],
+                    value["kind"],
+                    value["title"],
+                    value["body"],
+                    json.dumps(value["memory_ids"], ensure_ascii=False),
+                    value["state"],
+                    value["created_at"],
+                    value["read_at"],
+                    value["snoozed_until"],
+                    value["converted_conversation_id"],
+                ),
+            )
+        return copy.deepcopy(value)
+
+    def get_inbox_item(
+        self, item_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        sql = "SELECT * FROM inbox_items WHERE id = ?"
+        params: List[Any] = [str(item_id)]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone(sql, params)
+        return self._inbox_item_row(row) if row is not None else None
+
+    def list_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+        cursor: Optional[str] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        if limit <= 0:
+            return {"items": [], "next_cursor": None}
+        sql = "SELECT * FROM inbox_items WHERE tenant_id = ? AND user_id = ?"
+        params: List[Any] = [tenant_id, user_id]
+        if state is not None:
+            sql += " AND state = ?"
+            params.append(state)
+        if cursor:
+            cursor_created, cursor_id = decode_cursor(cursor)
+            sql += " AND (created_at < ? OR (created_at = ? AND id < ?))"
+            params.extend([cursor_created, cursor_created, cursor_id])
+        sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.append(int(limit) + 1)
+        rows = [self._inbox_item_row(row) for row in self._fetchall(sql, params)]
+        page = rows[: int(limit)]
+        next_cursor = None
+        if len(rows) > len(page) and page:
+            next_cursor = encode_cursor(page[-1]["created_at"], page[-1]["id"])
+        return {"items": page, "next_cursor": next_cursor}
+
+    def count_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+    ) -> int:
+        sql = "SELECT COUNT(*) AS n FROM inbox_items WHERE tenant_id = ? AND user_id = ?"
+        params: List[Any] = [tenant_id, user_id]
+        if state is not None:
+            sql += " AND state = ?"
+            params.append(state)
+        row = self._fetchone(sql, params)
+        return int(row["n"] or 0) if row is not None else 0
+
+    def update_inbox_item(
+        self, item_id: str, tenant_id: str, patch: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        allowed = {
+            "state",
+            "read_at",
+            "snoozed_until",
+            "converted_conversation_id",
+        }
+        unknown = set(patch) - allowed
+        if unknown:
+            raise BadRequest(f"inbox field {sorted(unknown)[0]} is not mutable")
+        with self._lock:
+            row = self._fetchone(
+                "SELECT * FROM inbox_items WHERE id = ? AND tenant_id = ?",
+                (str(item_id), tenant_id),
+            )
+            if row is None:
+                return None
+            assignments = ", ".join(f"{key} = ?" for key in patch)
+            params: List[Any] = [patch[key] for key in patch]
+            params.extend([str(item_id), tenant_id])
+            if patch:
+                self._execute(
+                    f"UPDATE inbox_items SET {assignments} "
+                    "WHERE id = ? AND tenant_id = ?",
+                    params,
+                )
+            row = self._fetchone(
+                "SELECT * FROM inbox_items WHERE id = ? AND tenant_id = ?",
+                (str(item_id), tenant_id),
+            )
+        return self._inbox_item_row(row) if row is not None else None
+
+    def release_snoozed_inbox_items(
+        self, tenant_id: str, user_id: str, now: float
+    ) -> int:
+        return self._write_count(
+            "UPDATE inbox_items SET state = 'unread', snoozed_until = NULL "
+            "WHERE tenant_id = ? AND user_id = ? AND state = 'snoozed' "
+            "AND snoozed_until IS NOT NULL AND snoozed_until <= ?",
+            (tenant_id, user_id, float(now)),
+        )
+
+    def convert_inbox_item(
+        self,
+        item_id: str,
+        tenant_id: str,
+        conversation: Dict[str, Any],
+        now: float,
+    ) -> Optional[Dict[str, Any]]:
+        with self.transaction():
+            row = self._fetchone(
+                "SELECT * FROM inbox_items WHERE id = ? AND tenant_id = ?",
+                (str(item_id), tenant_id),
+            )
+            if row is None:
+                return None
+            current = self._inbox_item_row(row)
+            if current["state"] == "converted":
+                return {
+                    "item": current,
+                    "conversation": self.get_conversation(
+                        str(current.get("converted_conversation_id") or ""),
+                        tenant_id=tenant_id,
+                    ),
+                    "created": False,
+                }
+            if current["state"] not in ACTIVE_INBOX_STATES:
+                raise Conflict(
+                    "inbox item is not convertible in its current state"
+                )
+            changed = self._write_count(
+                "UPDATE inbox_items SET state = 'converted', "
+                "converted_conversation_id = ?, snoozed_until = NULL, "
+                "read_at = COALESCE(read_at, ?) "
+                "WHERE id = ? AND tenant_id = ? AND state IN "
+                "('unread', 'read', 'snoozed') "
+                "AND converted_conversation_id IS NULL",
+                (conversation["id"], float(now), str(item_id), tenant_id),
+            )
+            if changed == 0:
+                row = self._fetchone(
+                    "SELECT * FROM inbox_items WHERE id = ? AND tenant_id = ?",
+                    (str(item_id), tenant_id),
+                )
+                current = self._inbox_item_row(row) if row is not None else None
+                if current is not None and current["state"] == "converted":
+                    return {
+                        "item": current,
+                        "conversation": self.get_conversation(
+                            str(current.get("converted_conversation_id") or ""),
+                            tenant_id=tenant_id,
+                        ),
+                        "created": False,
+                    }
+                raise Conflict(
+                    "inbox item is not convertible in its current state"
+                )
+            self.save_conversation(conversation)
+            row = self._fetchone(
+                "SELECT * FROM inbox_items WHERE id = ? AND tenant_id = ?",
+                (str(item_id), tenant_id),
+            )
+            updated = self._inbox_item_row(row)
+        return {
+            "item": updated,
+            "conversation": copy.deepcopy(conversation),
+            "created": True,
+        }
 
     # ------------------------------------------------------------ relationships
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
@@ -3818,6 +4307,11 @@ class SqliteRepository:
             (
                 "patterns",
                 "DELETE FROM memory_patterns WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "inbox",
+                "DELETE FROM inbox_items WHERE user_id = ?",
                 (user_id,),
             ),
             (

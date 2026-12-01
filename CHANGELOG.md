@@ -121,6 +121,17 @@ record.
   InMemory, SQLite, and Postgres, covered by DSAR erase/export, and
   `lares audit memory --user ...` plus `lares bench --suite controls` expose the
   control history and the precision/undo gate.
+- **Inbox (P37, #40)**: a proactive decision that selects at least one candidate
+  now also writes an `inbox_items` row (unread, one per decision; a redelivery
+  updates content without resetting the user's state). `GET /v1/inbox` pages
+  newest-first by `(created_at, id)` with an opaque cursor and an unread count;
+  `read`, `dismiss`, `snooze`, and `convert` are explicit transitions, each
+  audited with a `decision_id`, `policy`, and `policy_version`. An expired
+  snooze returns to unread before the page is read, conversion creates exactly
+  one conversation and pins its id, and a missing character is surfaced as
+  `character_unavailable` instead of stranding the item. The table is covered
+  by DSAR export/erase on InMemory, SQLite, and Postgres, and `lares bench
+  --suite inbox` gates dedupe, snooze, convert, ordering, and cursors.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must

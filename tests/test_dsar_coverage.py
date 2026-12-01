@@ -321,6 +321,18 @@ def _seed(repo, tag: str):
             "meta": {"source": "coverage"},
         }
     )
+    repo.save_inbox_item(
+        {
+            "tenant_id": "default",
+            "user_id": user,
+            "character_id": character,
+            "decision_id": "pro-" + tag,
+            "kind": "check_in",
+            "title": "Coverage inbox item",
+            "body": "subject inbox body",
+            "created_at": 1.0,
+        }
+    )
     return user, character, conversation, memory
 
 
@@ -349,6 +361,9 @@ def _assert_erased(test, repo, ids) -> None:
 
     test.assertEqual(repo.get_embeddings([memory]), {})
     test.assertEqual(repo.list_memory_patterns(user_id=user), [])
+    test.assertEqual(
+        repo.list_inbox_items(tenant_id="default", user_id=user)["items"], []
+    )
     test.assertEqual(repo.list_messages(conversation), [])
     test.assertEqual(
         [item for item in repo.list_conversations() if item["user_id"] == user],
@@ -698,6 +713,7 @@ TRUNCATED_SECTIONS = {
     "traces": False,
     "retrievals": False,
     "patterns": False,
+    "inbox": False,
 }
 
 

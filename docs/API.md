@@ -53,6 +53,12 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/relationships/:characterId` | affinity and level |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history; `character_id=` |
+| GET | `/v1/inbox` | inbox page; `state=`, `cursor=`, `limit=` |
+| GET | `/v1/inbox/:itemId` | one inbox item |
+| POST | `/v1/inbox/:itemId/read` | mark read (idempotent) |
+| POST | `/v1/inbox/:itemId/dismiss` | dismiss (idempotent) |
+| POST | `/v1/inbox/:itemId/snooze` | snooze with `seconds` or `until` |
+| POST | `/v1/inbox/:itemId/convert` | convert to exactly one conversation |
 | GET | `/v1/events` | life-log events; `session_id=`, `limit=` |
 | POST | `/v1/billing/subscribe` | set a subscription + ledger entry |
 | POST | `/v1/billing/coins` | record a coin purchase |

@@ -457,6 +457,7 @@ Retries, a secondary provider, and embeddings are configured separately; see
 | `lares audit memory --user <id>` | every memory edit, deletion, undo, and actor |
 | `lares bench --suite grounding` | unsupported-claim precision gate (>= 0.8) |
 | `lares bench --suite controls` | forget-topic precision, undo, and pattern match gate |
+| `lares bench --suite inbox` | inbox dedupe, snooze, convert, and cursor gate |
 
 `make help` lists every target. `make ci` runs lint, tests, CompanionBench, and
 the coverage gate.
@@ -610,6 +611,12 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | GET | `/v1/relationships/:characterId` | affinity and level |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history |
+| GET | `/v1/inbox` | list inbox items; `state=`, `cursor=`, `limit=` |
+| GET | `/v1/inbox/:itemId` | read one inbox item |
+| POST | `/v1/inbox/:itemId/read` | mark unread -> read (idempotent) |
+| POST | `/v1/inbox/:itemId/dismiss` | dismiss an active item (idempotent) |
+| POST | `/v1/inbox/:itemId/snooze` | snooze with `seconds` or absolute `until` |
+| POST | `/v1/inbox/:itemId/convert` | create exactly one conversation from an item |
 | GET | `/v1/events` | life-log events (`session_id`, `limit`) |
 
 ### Billing, moderation, and compliance

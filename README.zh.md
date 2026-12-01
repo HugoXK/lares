@@ -374,6 +374,7 @@ python3 -m lares serve --port 8787
 | `lares audit memory --user <id>` | 每一次记忆写入、删除、撤销与操作者 |
 | `lares bench --suite grounding` | 无支撑声明精确率门槛（>= 0.8） |
 | `lares bench --suite controls` | 主题遗忘精确率、撤销与规则匹配门槛 |
+| `lares bench --suite inbox` | 收件箱去重、稍后提醒、转换与会话分页门槛 |
 
 `make help` 列出全部目标。`make ci` 运行 lint、测试、CompanionBench 和覆盖率门槛。
 
@@ -507,6 +508,12 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | GET | `/v1/relationships/:characterId` | 亲密度与等级 |
 | POST | `/v1/proactive/decide` | 运行主动策略 |
 | GET | `/v1/proactive` | 主动决策历史 |
+| GET | `/v1/inbox` | 列出收件箱条目；`state=`、`cursor=`、`limit=` |
+| GET | `/v1/inbox/:itemId` | 读取单条收件箱条目 |
+| POST | `/v1/inbox/:itemId/read` | 标记未读 -> 已读（幂等） |
+| POST | `/v1/inbox/:itemId/dismiss` | 忽略活跃条目（幂等） |
+| POST | `/v1/inbox/:itemId/snooze` | 用 `seconds` 或绝对 `until` 稍后提醒 |
+| POST | `/v1/inbox/:itemId/convert` | 从条目创建且只创建一个会话 |
 | GET | `/v1/events` | 生活日志事件（`session_id`、`limit`） |
 
 ### 计费、审核与合规

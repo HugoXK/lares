@@ -58,9 +58,26 @@ from .controls import (
     soft_delete,
 )
 from .embeddings import EmbeddingProvider, build_provider
-from .errors import ApiError, Forbidden, LaresError
+from .errors import ApiError, Conflict, Forbidden, LaresError
 from .extract import extract_memories
 from .grounding import ground_reply
+from .inbox import (
+    MAX_INBOX_BODY,
+    MAX_INBOX_ITEMS,
+    MAX_INBOX_MEMORY_IDS,
+    MAX_INBOX_TITLE,
+    MAX_SNOOZE_SECONDS,
+    default_copy,
+)
+from .inbox import (
+    decision_id as inbox_decision_id,
+)
+from .inbox import (
+    input_hash as inbox_input_hash,
+)
+from .inbox import (
+    public_item as public_inbox_item,
+)
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
@@ -190,6 +207,12 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "relationships", "{user_id}"),
     ("v1", "proactive"),
     ("v1", "proactive", "decide"),
+    ("v1", "inbox"),
+    ("v1", "inbox", "{item_id}"),
+    ("v1", "inbox", "{item_id}", "read"),
+    ("v1", "inbox", "{item_id}", "dismiss"),
+    ("v1", "inbox", "{item_id}", "snooze"),
+    ("v1", "inbox", "{item_id}", "convert"),
     ("v1", "events"),
     ("v1", "billing", "subscribe"),
     ("v1", "billing", "coins"),
@@ -2991,6 +3014,7 @@ class App:
             "traces": False,
             "retrievals": False,
             "patterns": False,
+            "inbox": False,
         }
 
         transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
@@ -3062,6 +3086,12 @@ class App:
         truncated["patterns"] = len(pattern_rows) >= cap
         patterns = pattern_rows
 
+        inbox_page = self.repo.list_inbox_items(
+            tenant_id=current_tenant(), user_id=user_id, limit=cap
+        )
+        inbox = inbox_page.get("items") or []
+        truncated["inbox"] = len(inbox) >= cap
+
         return {
             "generated_at": now,
             "user_id": user_id,
@@ -3079,6 +3109,7 @@ class App:
             "traces": traces,
             "retrievals": retrievals,
             "patterns": patterns,
+            "inbox": inbox,
             "truncated": truncated,
             "exemptions": dsar.export_exemptions(),
         }
@@ -3213,23 +3244,375 @@ class App:
         user_id = payload.get("user_id")
         if character_id and current_principal():
             self._require_character(str(character_id))
+
+        inbox_payload: Optional[Dict[str, Any]] = None
         if character_id and user_id:
-            self.repo.append_proactive(
-                {
-                    "id": "pro_" + uuid.uuid4().hex[:16],
-                    "character_id": character_id,
-                    "user_id": user_id,
-                    "kind": "decision",
-                    "payload": {"candidates": len(candidates)},
-                    "decision": result,
+            self._require_inbox_access(str(user_id))
+            if selected:
+                # Validate every caller-supplied field before the decision row
+                # is written, so a bad title/body/memory_ids cannot leave a
+                # history entry without the item it promised.
+                kind = str(selected[0].kind or "check_in")
+                title = optional_str(payload, "title", max_length=MAX_INBOX_TITLE)
+                body = optional_str(payload, "body", max_length=MAX_INBOX_BODY)
+                memory_ids = payload.get("memory_ids") or []
+                if not isinstance(memory_ids, list) or not all(
+                    isinstance(item, str) for item in memory_ids
+                ):
+                    raise ApiError(
+                        400, "bad_request", "memory_ids must be a list of strings"
+                    )
+                if len(memory_ids) > MAX_INBOX_MEMORY_IDS:
+                    raise ApiError(
+                        400,
+                        "bad_request",
+                        f"memory_ids is capped at {MAX_INBOX_MEMORY_IDS} items",
+                    )
+                character = self.repo.get_character(
+                    str(character_id), tenant_id=current_tenant()
+                )
+                name = (
+                    PersonaSpec.from_card(character["card"]).name
+                    if character
+                    else "Your companion"
+                )
+                default_title, default_body = default_copy(kind, name)
+                inbox_payload = {
+                    "tenant_id": current_tenant(),
+                    "user_id": str(user_id),
+                    "character_id": str(character_id),
+                    "kind": kind,
+                    "title": title or default_title,
+                    "body": body if body is not None else default_body,
+                    "memory_ids": memory_ids,
+                    "state": "unread",
                     "created_at": now,
                 }
-            )
+
+        # Durable adapters commit the decision, the item, and the audit event
+        # together; InMemory keeps the same ordering without a rollback journal.
+        with self.repo.transaction():
+            if character_id and user_id:
+                decision_event_id = "pro_" + uuid.uuid4().hex[:16]
+                self.repo.append_proactive(
+                    {
+                        "id": decision_event_id,
+                        "character_id": character_id,
+                        "user_id": user_id,
+                        "kind": "decision",
+                        "payload": {"candidates": len(candidates)},
+                        "decision": result,
+                        "created_at": now,
+                    }
+                )
+                if inbox_payload is not None:
+                    inbox_item = self.repo.save_inbox_item(
+                        {**inbox_payload, "decision_id": decision_event_id}
+                    )
+                    self._append_inbox_event(
+                        inbox_item,
+                        "create",
+                        "inbox.item_created",
+                        inbox_decision_id(
+                            "create", inbox_item["id"], "unread"
+                        ),
+                    )
+                    result["inbox_item"] = public_inbox_item(
+                        inbox_item, now=now
+                    )
         return result
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         self._require_character(character_id)
         return self.repo.list_proactive(character_id, limit)
+
+    # -------------------------------------------------------------------- inbox
+    def _inbox_user(self, payload: Optional[Dict[str, Any]] = None) -> str:
+        principal = current_principal()
+        mode = str(principal.get("mode") or "") if principal else ""
+        subject = principal.get("sub") if principal else None
+        # A signed session names its own owner. The open/local/static modes are
+        # operator or development identities, not a person's inbox, so they
+        # default to the same ``keeper`` as conversations and messages.
+        if (
+            subject
+            and mode not in ("open", "local", "static")
+            and str(subject) not in ("", "anonymous")
+        ):
+            return str(subject)
+        if payload is not None and payload.get("user_id"):
+            return str(payload["user_id"])
+        return "keeper"
+
+    def _require_inbox_access(self, user_id: str) -> None:
+        principal = current_principal()
+        if not principal:
+            return
+        roles = principal.get("roles") or []
+        if "admin" in roles or principal.get("mode") == "static":
+            return
+        if not (self.token or self.auth_secret):
+            return
+        if str(principal.get("sub") or "") == str(user_id):
+            return
+        raise Forbidden("inbox access is limited to the account owner or an admin")
+
+    def _inbox_item(self, item_id: str) -> Dict[str, Any]:
+        item = self.repo.get_inbox_item(str(item_id), tenant_id=current_tenant())
+        if item is None:
+            raise ApiError(404, "not_found", "inbox item not found")
+        self._require_inbox_access(str(item.get("user_id") or ""))
+        character_id = str(item.get("character_id") or "")
+        if character_id:
+            try:
+                self._require_character(character_id)
+            except ApiError:
+                # A removed character must not strand an actionable item.
+                if item.get("state") != "character_unavailable":
+                    updated = self.repo.update_inbox_item(
+                        item["id"],
+                        current_tenant(),
+                        {"state": "character_unavailable", "snoozed_until": None},
+                    )
+                    item = updated or item
+                raise ApiError(
+                    409,
+                    "character_unavailable",
+                    "the inbox item's character is no longer available",
+                )
+        return item
+
+    def _append_inbox_event(
+        self,
+        item: Dict[str, Any],
+        action: str,
+        event_type: str,
+        decision_id: str,
+    ) -> None:
+        owner = str(item.get("user_id") or "keeper")
+        self.metrics.inc(
+            "lares_inbox_transitions_total",
+            labels={"state": str(item.get("state") or "unread")},
+        )
+        self._append_event(
+            event_type,
+            {
+                "user_id": owner,
+                "actor": str(current_principal().get("sub") or "operator"),
+                "item_id": item.get("id"),
+                "decision_id": decision_id,
+                "input_hash": inbox_input_hash(item),
+                "state": item.get("state"),
+                "character_id": item.get("character_id"),
+                "policy": "inbox-lifecycle",
+                "policy_version": "1",
+                "action": action,
+            },
+        )
+
+    def list_inbox(
+        self,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        state: Optional[str] = None,
+        cursor: Optional[str] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        payload = payload or {}
+        user_id = str(payload.get("user_id") or self._inbox_user())
+        self._require_inbox_access(user_id)
+        limit = max(0, min(int(limit), MAX_INBOX_ITEMS))
+        if state is not None and state not in (
+            "unread",
+            "read",
+            "dismissed",
+            "snoozed",
+            "converted",
+            "character_unavailable",
+        ):
+            raise ApiError(400, "bad_request", "invalid inbox state")
+        self.repo.release_snoozed_inbox_items(
+            current_tenant(), user_id, self.now()
+        )
+        page = self.repo.list_inbox_items(
+            tenant_id=current_tenant(),
+            user_id=user_id,
+            state=state,
+            cursor=cursor,
+            limit=limit,
+        )
+        now = self.now()
+        items = [
+            public_inbox_item(item, now=now) for item in page.get("items") or []
+        ]
+        unread = self.repo.count_inbox_items(
+            tenant_id=current_tenant(), user_id=user_id, state="unread"
+        )
+        return {
+            "items": items,
+            "count": len(items),
+            "unread": unread,
+            "next_cursor": page.get("next_cursor"),
+        }
+
+    def read_inbox_item(self, item_id: str) -> Dict[str, Any]:
+        item = self._inbox_item(item_id)
+        if item.get("state") == "read":
+            return {"item": public_inbox_item(item, now=self.now()), "changed": False}
+        if item.get("state") != "unread":
+            raise ApiError(
+                409,
+                "invalid_state",
+                "only an unread item can be marked read",
+            )
+        now = self.now()
+        updated = self.repo.update_inbox_item(
+            item["id"], current_tenant(), {"state": "read", "read_at": now}
+        )
+        if updated is None:  # pragma: no cover - item existed above
+            raise ApiError(404, "not_found", "inbox item not found")
+        self._append_inbox_event(
+            updated,
+            "read",
+            "inbox.read",
+            inbox_decision_id("read", updated["id"], updated["state"]),
+        )
+        return {"item": public_inbox_item(updated, now=now), "changed": True}
+
+    def dismiss_inbox_item(self, item_id: str) -> Dict[str, Any]:
+        item = self._inbox_item(item_id)
+        if item.get("state") == "dismissed":
+            return {
+                "item": public_inbox_item(item, now=self.now()),
+                "changed": False,
+            }
+        if item.get("state") not in ("unread", "read", "snoozed"):
+            raise ApiError(
+                409, "invalid_state", "inbox item cannot be dismissed"
+            )
+        now = self.now()
+        updated = self.repo.update_inbox_item(
+            item["id"],
+            current_tenant(),
+            {
+                "state": "dismissed",
+                "snoozed_until": None,
+                "read_at": item.get("read_at") or now,
+            },
+        )
+        if updated is None:  # pragma: no cover
+            raise ApiError(404, "not_found", "inbox item not found")
+        self._append_inbox_event(
+            updated,
+            "dismiss",
+            "inbox.dismissed",
+            inbox_decision_id("dismiss", updated["id"], updated["state"]),
+        )
+        return {"item": public_inbox_item(updated, now=now), "changed": True}
+
+    def snooze_inbox_item(
+        self, item_id: str, payload: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        payload = payload or {}
+        item = self._inbox_item(item_id)
+        if item.get("state") not in ("unread", "read", "snoozed"):
+            raise ApiError(409, "invalid_state", "inbox item cannot be snoozed")
+        now = self.now()
+        until = payload.get("until")
+        if until is not None:
+            if isinstance(until, bool) or not isinstance(until, (int, float)):
+                raise ApiError(400, "bad_request", "until must be a timestamp")
+            snoozed_until = float(until)
+        else:
+            seconds = payload.get("seconds", 3600)
+            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+                raise ApiError(400, "bad_request", "seconds must be a number")
+            snoozed_until = now + float(seconds)
+        if snoozed_until <= now:
+            raise ApiError(400, "bad_request", "snooze must be in the future")
+        if snoozed_until - now > MAX_SNOOZE_SECONDS:
+            raise ApiError(
+                400,
+                "bad_request",
+                "snooze is capped at 90 days",
+            )
+        updated = self.repo.update_inbox_item(
+            item["id"],
+            current_tenant(),
+            {
+                "state": "snoozed",
+                "snoozed_until": snoozed_until,
+                "read_at": item.get("read_at") or now,
+            },
+        )
+        if updated is None:  # pragma: no cover
+            raise ApiError(404, "not_found", "inbox item not found")
+        self._append_inbox_event(
+            updated,
+            "snooze",
+            "inbox.snoozed",
+            inbox_decision_id("snooze", updated["id"], updated["state"]),
+        )
+        return {"item": public_inbox_item(updated, now=now), "changed": True}
+
+    def convert_inbox_item(self, item_id: str) -> Dict[str, Any]:
+        item = self._inbox_item(item_id)
+        if item.get("state") == "converted" and item.get(
+            "converted_conversation_id"
+        ):
+            conversation_id = str(item["converted_conversation_id"])
+            conversation = self.repo.get_conversation(
+                conversation_id, tenant_id=current_tenant()
+            )
+            if conversation is not None:
+                return {
+                    "item": public_inbox_item(item, now=self.now()),
+                    "conversation": self._conversation_summary(conversation),
+                    "created": False,
+                }
+        now = self.now()
+        conversation = {
+            "id": "conv_" + uuid.uuid4().hex[:12],
+            "character_id": str(item["character_id"]),
+            "user_id": str(item["user_id"]),
+            "branch_id": "main",
+            "parent_id": None,
+            "turn": 0,
+            "created_at": now,
+            "tenant_id": current_tenant(),
+        }
+        try:
+            converted = self.repo.convert_inbox_item(
+                item["id"], current_tenant(), conversation, now
+            )
+        except Conflict as error:
+            raise ApiError(409, "invalid_state", str(error))
+        if converted is None:
+            raise ApiError(404, "not_found", "inbox item not found")
+        if converted.get("created"):
+            self._append_inbox_event(
+                converted["item"],
+                "convert",
+                "inbox.converted",
+                inbox_decision_id(
+                    "convert", converted["item"]["id"], "converted"
+                ),
+            )
+        conversation = converted.get("conversation") or self.repo.get_conversation(
+            str(converted["item"].get("converted_conversation_id") or ""),
+            tenant_id=current_tenant(),
+        )
+        if conversation is None:
+            raise ApiError(
+                409,
+                "conversation_missing",
+                "the converted conversation is no longer available",
+            )
+        return {
+            "item": public_inbox_item(converted["item"], now=now),
+            "conversation": self._conversation_summary(conversation),
+            "created": bool(converted.get("created")),
+        }
 
     # -------------------------------------------------------------------- auth
     def create_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -3848,6 +4231,35 @@ class App:
                     reverse=True,
                 )
                 return 200, {"items": items, "next_cursor": next_cursor}
+
+            if method == "GET" and parts == ["v1", "inbox"]:
+                return 200, self.list_inbox(
+                    {
+                        "user_id": query.get("user_id", [None])[0],
+                    },
+                    state=query.get("state", [None])[0],
+                    cursor=query.get("cursor", [None])[0],
+                    limit=self._query_int(query, "limit", 20),
+                )
+
+            if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "inbox"]:
+                item = self._inbox_item(parts[2])
+                return 200, {"item": public_inbox_item(item, now=self.now())}
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "inbox"]
+            ):
+                action = parts[3]
+                if action == "read":
+                    return 200, self.read_inbox_item(parts[2])
+                if action == "dismiss":
+                    return 200, self.dismiss_inbox_item(parts[2])
+                if action == "snooze":
+                    return 200, self.snooze_inbox_item(parts[2], body)
+                if action == "convert":
+                    return 200, self.convert_inbox_item(parts[2])
 
             if method == "GET" and parts == ["v1", "events"]:
                 session_id = query.get("session_id", [None])[0]
