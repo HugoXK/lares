@@ -13,6 +13,11 @@ record.
   pin, correction and rollback. Same-origin only, keyboard-navigable, 375 px,
   `prefers-reduced-motion`; the bearer token is entered once in the tab or
   injected by a same-origin proxy.
+- **Doctor (#233)**: `lares doctor` runs nine isolated checks — `database`,
+  `schema`, `drift`, `clock`, `disk`, `model`, `embedding`, `auth`, `billing` —
+  as a table or one `--json` document, exiting 1 when any check fails. It never
+  creates, migrates, or repairs a database, never probes the model or Stripe,
+  and never prints a token.
 - **Persistence**: `Repository` port with `InMemoryRepository`,
   `SqliteRepository`, and optional `PostgresRepository` (SQLite schema v8,
   idempotency table, tenant-scoped characters/conversations/billing/moderation,

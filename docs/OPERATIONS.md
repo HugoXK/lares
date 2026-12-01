@@ -229,6 +229,43 @@ connect, not through a versioned step, so `db check` on Postgres reports
 `latest_version` 7 and `pending_steps` 0. Both adapters are forward-only; there
 is no downgrade path.
 
+## Doctor
+
+`lares doctor` answers "is this deployment healthy" in one command. It runs
+nine checks, one line each, and never creates, migrates, or repairs anything:
+
+```
+ok    database   sqlite reachable
+ok    schema     version 8 of 8, nothing pending
+ok    drift      8 applied steps match their recorded digests
+ok    clock      within 0.2s of the database clock
+ok    disk       728.6 GiB free under /srv/lares
+warn  model      not configured: LARES_MODEL_BASE_URL unset, no call made
+ok    embedding  dimension 256, provider unset (lexical fallback)
+ok    auth       open: no token, auth secret, or oidc issuer configured
+ok    billing    no stripe key configured, billing disabled
+```
+
+Line format is `ok|warn|fail  <check>  <detail>`. `--json` prints one document
+instead, `{"checks": [{"name", "status", "detail"}], "ok": bool}`.
+
+| check | what it proves |
+| --- | --- |
+| `database` | the store opens and answers `SELECT 1`; a missing SQLite file is `warn not initialised`, not a fail and not a side effect |
+| `schema` | recorded version against the version this code knows, with the pending steps named |
+| `drift` | the `#224` verdict per recorded step: any `drift` fails, a legacy `unverified` row warns |
+| `clock` | local clock against the database clock; `> 2 s` warns, `> 30 s` fails (token-bucket refill and lease expiry both assume the two agree) |
+| `disk` | free space under the database path; under 1 GiB warns |
+| `model` | a provider is configured — never a network call |
+| `embedding` | the dimension is positive; the provider is optional, lexical fallback when unset |
+| `auth` | which mode is on: token, auth secret, OIDC, or explicitly open. Never prints a token, prefix, or hash |
+| `billing` | when a Stripe key is configured, the price book loads |
+
+Exit code is `0` when no check failed, `1` when any check is `fail`, and `2` on
+a usage error. `warn` never changes the exit code. Each check is isolated: point
+`LARES_DATABASE_URL` at a directory and only the `database` line fails, the
+other eight still print. Use it before an upgrade and after a restore.
+
 ## Scheduler
 
 The proactive scheduler is a separate worker:

@@ -13,7 +13,7 @@ import random
 import sqlite3
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 from .memory import Memory, fork, new_memory, retrieve, rollback
@@ -764,6 +764,179 @@ def _audit(args: argparse.Namespace) -> int:
     return 0
 
 
+_DOCTOR_CLOCK_WARN_SECONDS = 2.0
+_DOCTOR_CLOCK_FAIL_SECONDS = 30.0
+_DOCTOR_DISK_WARN_BYTES = 1024 ** 3
+
+
+def _doctor_entry(name: str, status: str, detail: str) -> Dict[str, str]:
+    return {"name": name, "status": status, "detail": detail}
+
+
+def _doctor_line(entry: Dict[str, str]) -> str:
+    return f"{entry['status']}  {entry['name']}  {entry['detail']}"
+
+
+def doctor_checks(now: Optional[Callable[[], float]] = None) -> List[Dict[str, str]]:
+    """Run the nine ``lares doctor`` checks, each isolated from the rest (#233).
+
+    Every check answers for itself and a check that cannot run reports ``warn``
+    with the reason, so one broken subsystem never hides the other eight. The
+    reader is opened with ``apply_migrations=False``: doctor inspects, it never
+    creates, migrates, or repairs anything.
+
+    ``now`` is an epoch-seconds callable for the clock check; tests inject a
+    skewed clock through it.
+    """
+
+    import shutil
+
+    from .config import Config
+
+    config = Config.from_env()
+    local_now = time.time if now is None else now
+    state: Dict[str, Any] = {}
+
+    def repository():
+        opened = state.get("repository")
+        if opened is None:
+            raise RuntimeError(state.get("reason") or "no database connection")
+        return opened
+
+    def check_database() -> Tuple[str, str]:
+        if not config.is_postgres:
+            path = config.sqlite_path
+            if path != ":memory:":
+                if os.path.isdir(path):
+                    return "fail", f"not a database file: {path} is a directory"
+                if not os.path.exists(path):
+                    state["reason"] = f"not initialised: {path} does not exist"
+                    return "warn", state["reason"]
+        if config.is_postgres:
+            from .postgres import PostgresRepository
+
+            opened = PostgresRepository(config.database_url, apply_migrations=False)
+            flavour = "postgres"
+        else:
+            from .repository import SqliteRepository
+
+            opened = SqliteRepository(config.sqlite_path, apply_migrations=False)
+            flavour = "sqlite"
+        try:
+            opened._fetchone("SELECT 1 AS one")
+        except Exception:
+            opened.close()
+            raise
+        state["repository"] = opened
+        return "ok", f"{flavour} reachable"
+
+    def check_schema() -> Tuple[str, str]:
+        opened = repository()
+        status = opened.schema_status()
+        current = int(status["schema_version"])
+        latest = int(status["latest_version"])
+        pending = opened.pending_migrations()
+        if not pending:
+            return "ok", f"version {current} of {latest}, nothing pending"
+        versions = ",".join(str(int(step["version"])) for step in pending)
+        return "warn", f"version {current} of {latest}, pending {versions}"
+
+    def check_drift() -> Tuple[str, str]:
+        rows = repository().schema_status().get("migrations", [])
+        drifted = [row for row in rows if row.get("checksum") == "drift"]
+        unverified = [row for row in rows if row.get("checksum") == "unverified"]
+        if drifted:
+            versions = ",".join(str(int(row["version"])) for row in drifted)
+            return "fail", f"drifted versions {versions}"
+        if unverified:
+            versions = ",".join(str(int(row["version"])) for row in unverified)
+            return "warn", f"unverified versions {versions}"
+        return "ok", f"{len(rows)} applied steps match their recorded digests"
+
+    def check_clock() -> Tuple[str, str]:
+        opened = repository()
+        if config.is_postgres:
+            sql = "SELECT CAST(EXTRACT(EPOCH FROM now()) AS BIGINT) AS now_epoch"
+        else:
+            sql = "SELECT CAST(strftime('%s', 'now') AS INTEGER) AS now_epoch"
+        row = opened._fetchone(sql)
+        database_now = float(row["now_epoch"])
+        skew = abs(float(local_now()) - database_now)
+        if skew >= _DOCTOR_CLOCK_FAIL_SECONDS:
+            return "fail", f"local clock differs from the database by {skew:.1f}s"
+        if skew >= _DOCTOR_CLOCK_WARN_SECONDS:
+            return "warn", f"local clock differs from the database by {skew:.1f}s"
+        return "ok", f"within {skew:.1f}s of the database clock"
+
+    def check_disk() -> Tuple[str, str]:
+        target = os.getcwd()
+        if not config.is_postgres:
+            path = config.sqlite_path
+            if path != ":memory:":
+                target = os.path.dirname(os.path.abspath(path)) or "."
+        usage = shutil.disk_usage(target)
+        detail = f"{usage.free / float(1024 ** 3):.1f} GiB free under {target}"
+        return ("warn" if usage.free < _DOCTOR_DISK_WARN_BYTES else "ok"), detail
+
+    def check_model() -> Tuple[str, str]:
+        if config.model_base_url:
+            return "ok", f"provider configured for {config.model_name}, no call made"
+        return "warn", "not configured: LARES_MODEL_BASE_URL unset, no call made"
+
+    def check_embedding() -> Tuple[str, str]:
+        dimension = int(config.embedding_dim)
+        if dimension <= 0:
+            return "fail", f"dimension {dimension} is not positive"
+        if config.embedding_model:
+            return "ok", f"{config.embedding_model}, dimension {dimension}"
+        return "ok", f"dimension {dimension}, provider unset (lexical fallback)"
+
+    def check_auth() -> Tuple[str, str]:
+        # Never echo a token, a prefix, or a hash: only which mode is on.
+        if config.token:
+            return "ok", "token configured"
+        if config.auth_secret:
+            return "ok", "auth secret configured"
+        if config.oidc_configured:
+            return "ok", "oidc configured"
+        return "ok", "open: no token, auth secret, or oidc issuer configured"
+
+    def check_billing() -> Tuple[str, str]:
+        if not config.stripe_webhook_secret:
+            return "ok", "no stripe key configured, billing disabled"
+        from .usage import PriceBook
+
+        book = PriceBook()
+        book.label(config.model_name)
+        return "ok", f"price book {book.version} readable"
+
+    checks: List[Dict[str, str]] = []
+    plan = (
+        ("database", check_database),
+        ("schema", check_schema),
+        ("drift", check_drift),
+        ("clock", check_clock),
+        ("disk", check_disk),
+        ("model", check_model),
+        ("embedding", check_embedding),
+        ("auth", check_auth),
+        ("billing", check_billing),
+    )
+    try:
+        for name, check in plan:
+            try:
+                status, detail = check()
+            except Exception as error:  # noqa: BLE001 - isolation is the point
+                status = "warn"
+                detail = f"cannot run: {type(error).__name__}: {' '.join(str(error).split())}"
+            checks.append(_doctor_entry(name, status, detail))
+    finally:
+        opened = state.get("repository")
+        if opened is not None:
+            opened.close()
+    return checks
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -846,6 +1019,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--json",
         action="store_true",
         help="print a single JSON document on stdout (check, plan)",
+    )
+    doctor_parser = subparsers.add_parser(
+        "doctor", help="run the nine isolated health checks and exit 1 on any fail"
+    )
+    doctor_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON document instead of one line per check",
     )
     worker_parser = subparsers.add_parser("worker", help="run the durable job worker")
     worker_parser.add_argument("--once", action="store_true")
@@ -1065,6 +1246,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 75
         return 0
+    if args.command == "doctor":
+        import json
+
+        checks = doctor_checks()
+        ok = all(check["status"] != "fail" for check in checks)
+        if args.json:
+            print(json.dumps({"checks": checks, "ok": ok}, sort_keys=True))
+        else:
+            for entry in checks:
+                print(_doctor_line(entry))
+        return 0 if ok else 1
     if args.command == "worker":
         from .config import Config
         from .factory import build_app
