@@ -1,10 +1,10 @@
 # ADR 0004 — a versioned `api_keys` table every store adapter can serve
 
-- Status: proposed (lares#7, slice P05a-2)
+- Status: accepted (lares#7, slice P05a-2)
 - Date: 2026-12-02
 - Deciders: Lares Dev Lead (owner), Lares Dev 1 (implementer)
-- Reviewed by: T2 seat on the slice PR (advisory — reviewers record findings,
-  they do not decide the ADR)
+- Reviewed by: both T3 seats on lares#290 (advisory — reviewers record
+  findings, they do not decide the ADR)
 
 ## Context
 
@@ -34,15 +34,16 @@ that own them (`#283`).
    `lares/apikeys.py` produced, never the secret; `scopes_json` is the
    normalised scope tuple as JSON; the three timestamps are `REAL`/`DOUBLE
    PRECISION` unix seconds, with `NULL` meaning "never".
-3. **`key_prefix` is globally unique, and that is safe because it is
-   public.** The prefix is 12 hex chars (48 bits) chosen at mint time and
-   returned to the caller, so it is the natural lookup key for a request that
-   arrives with no tenant context yet — the row is found by prefix, then the
-   accessor re-checks `tenant_id` before returning it. `UNIQUE` keeps a
-   collision a mint-time error rather than a silent second row that would make
-   lookup ambiguous. Consequently **every** accessor filters on `tenant_id`
-   even after the unique lookup: uniqueness is a correctness aid, not an
-   authorisation mechanism.
+3. **`key_prefix` is globally unique, and that is not authorisation.** The
+   prefix is 12 hex chars (48 bits) chosen at mint time and returned to the
+   caller. This slice's accessors are tenant-first: `tenant_id` is a required,
+   non-empty keyword argument, every read filters on it, and there is **no**
+   prefix-only accessor — a request must already carry a tenant context before
+   it can look a key up. The global `UNIQUE` is kept for `#283`'s prefix-only
+   resolver, where the tenant is taken *from the row* rather than re-checked
+   after a prefix lookup; today it only guarantees that one prefix cannot
+   exist under two tenants. Uniqueness is a correctness aid, not an
+   authorisation mechanism, and it never substitutes for the tenant predicate.
 4. **`tenant_id` gets an index.** Revocation of a whole tenant, and the future
    admin listing, scan by tenant, not by prefix. `idx_api_keys_tenant` keeps
    that from being a full-table scan once keys accumulate.
@@ -97,9 +98,10 @@ that own them (`#283`).
   `tests/test_migration_checksums.py`; that friction is the point of
   ADR 0001.
 - `key_prefix` uniqueness is global, so two tenants cannot hold the same
-  prefix. At 48 bits and one prefix per key this is a non-issue in practice,
-  but a mint-time retry is the required behaviour and belongs to the slice
-  that mints keys.
+  prefix. A collision surfaces as `ApiKeyPrefixConflict` (a `ValueError`,
+  raised `from` the driver exception, message naming the prefix only) from
+  whichever adapter executed the insert; the mint-time retry is the required
+  behaviour and belongs to the slice that mints keys.
 - Postgres parity is covered by the same SQL text with `DOUBLE PRECISION`
   timestamps; the `postgres integration` CI job, not local runs, is the
   evidence for that adapter.

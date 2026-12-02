@@ -17,6 +17,7 @@ from lares import apikeys
 from lares.errors import Unauthorized
 from lares.repository import SCHEMA_VERSION, SqliteRepository
 from lares.store import (
+    ApiKeyPrefixConflict,
     create_key_record,
     lookup_by_prefix,
     revoke_key,
@@ -81,10 +82,10 @@ class ApiKeySchemaTests(unittest.TestCase):
         self.assertEqual(len(recorded[13]), 64)
         self.assertEqual(self.repo.schema_version(), 13)
 
-    def test_a_duplicate_prefix_is_refused_by_the_database(self):
+    def test_a_duplicate_prefix_raises_the_adapter_neutral_conflict(self):
         _, first = make_record(self.repo, "acme", ["memory:read"])
         minted = apikeys.mint_key("other", "ci", ["memory:read"], now=1000)[1]
-        with self.assertRaises(sqlite3.IntegrityError):
+        with self.assertRaises(ApiKeyPrefixConflict) as caught:
             create_key_record(
                 self.repo,
                 tenant_id="other",
@@ -93,6 +94,34 @@ class ApiKeySchemaTests(unittest.TestCase):
                 scopes=minted["scopes"],
                 key_id=minted["id"],
             )
+        self.assertIsInstance(caught.exception.__cause__, sqlite3.IntegrityError)
+        # The driver text names the constraint, sometimes the values; the
+        # normalised message names the public prefix and nothing else.
+        self.assertIn(first["key_prefix"], str(caught.exception))
+        self.assertNotIn("UNIQUE", str(caught.exception))
+        self.assertNotIn(first["key_hash"], str(caught.exception))
+
+    def test_a_postgres_unique_violation_is_normalised_without_psycopg(self):
+        """Fake the driver shape: ``sqlstate == "23505"`` must be enough."""
+
+        class FakeUniqueViolation(Exception):
+            sqlstate = "23505"
+
+        class _Repository:
+            def _execute(self, sql, values):
+                raise FakeUniqueViolation(
+                    'duplicate key value violates unique constraint "api_keys_key_prefix_key"'
+                )
+
+        with self.assertRaises(ApiKeyPrefixConflict) as caught:
+            create_key_record(
+                _Repository(),
+                tenant_id="acme",
+                key_prefix="0f1e2d3c4b5a",
+                key_hash="scrypt$4096$8$1$c2FsdA==$ZGlnZXN0",
+                scopes=["memory:read"],
+            )
+        self.assertIsInstance(caught.exception.__cause__, FakeUniqueViolation)
 
     def test_drop_then_reapply_rebuilds_the_table(self):
         plaintext, stored = make_record(self.repo, "acme", ["memory:read"])
@@ -182,6 +211,40 @@ class ApiKeyStoreTests(unittest.TestCase):
         self.assertFalse(
             revoke_key(self.repo, tenant_id="acme", key_id="key_absent")
         )
+
+    def test_lookup_without_a_tenant_cannot_read_another_tenants_row(self):
+        """A prefix alone is not a read handle; the tenant predicate is required.
+
+        ``_tenant()`` maps ``None``/``""`` to the shared ``default`` tenant, so
+        both calls must miss ``acme``'s row instead of degrading to a
+        prefix-only lookup (ADR 0004 section 3).
+        """
+
+        plaintext, _stored = make_record(self.repo, "acme", ["memory:read"])
+        prefix = apikeys.parse_key(plaintext)[0]
+
+        for tenant in (None, ""):
+            with self.subTest(tenant=tenant):
+                self.assertIsNone(
+                    lookup_by_prefix(self.repo, tenant_id=tenant, key_prefix=prefix)
+                )
+        self.assertIsNotNone(
+            lookup_by_prefix(self.repo, tenant_id="acme", key_prefix=prefix)
+        )
+
+    def test_principal_and_audit_event_carry_no_key_material(self):
+        """The outward projections return identity, never the verifier digest."""
+
+        plaintext, stored = make_record(self.repo, "acme", ["memory:read"])
+        self.assertIn("key_hash", stored)
+
+        principal = apikeys.principal_for(stored, now=1001.0)
+        event = apikeys.audit_event("created", stored)
+
+        self.assertNotIn("key_hash", principal)
+        self.assertNotIn("key_hash", event["payload"])
+        self.assertNotIn(stored["key_hash"], json.dumps(principal))
+        self.assertNotIn(stored["key_hash"], json.dumps(event))
 
     def test_revocation_is_visible_to_a_second_connection(self):
         plaintext, stored = make_record(self.repo, "acme", ["memory:read"])

@@ -257,6 +257,30 @@ class PostgresChecksumTests(unittest.TestCase):
             recorded[11],
             "39d3e95ecfd9c243dd4a6fd0f68e03e837855b64ec22ec3709dd4281707e9e64",
         )
+        # #290 v13: scoped api keys. Same argument as v11 — the fresh path has
+        # to create the table, its tenant index, its primary key, the prefix
+        # UNIQUE constraint and the pinned digest, or a future refactor could
+        # silently drop the step and stay green.
+        self.assertEqual(
+            repo._fetchall("SELECT to_regclass('api_keys')::text AS name")[0][
+                "name"
+            ],
+            "api_keys",
+        )
+        self.assertIn("idx_api_keys_tenant", indexes)
+        self.assertIn("api_keys_pkey", indexes)
+        constraints = {
+            row["conname"]: row["contype"]
+            for row in repo._fetchall(
+                "SELECT conname, contype FROM pg_constraint "
+                "WHERE conrelid = 'api_keys'::regclass"
+            )
+        }
+        self.assertEqual(constraints.get("api_keys_key_prefix_key"), "u")
+        self.assertEqual(
+            recorded[13],
+            "6796d19b22dfe0226f1c97e9505326aa84923fa4323f96c18cc5ce69402fba2b",
+        )
 
     def test_reopen_restores_the_v5_v6_indexes_after_a_drop(self):
         """#242 F1: a dropped index comes back on the next open, quietly."""

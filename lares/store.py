@@ -8,7 +8,8 @@ The API key accessors at the bottom take a repository adapter (``SqliteRepositor
 or ``PostgresRepository``) rather than a raw connection: both adapters expose the
 same bound-parameter ``_execute``/``_execute_count``/``_fetchone`` helpers, so
 one implementation covers both dialects and the adapter keeps its commit and
-lock rules. They never touch key material: the row holds the scrypt digest.
+lock rules. They never return the secret; the scrypt digest is returned so the
+caller can verify it.
 """
 
 from __future__ import annotations
@@ -142,6 +143,26 @@ API_KEY_COLUMNS = (
 _SELECT_RECORD = "SELECT " + ", ".join(API_KEY_COLUMNS) + " FROM api_keys"
 
 
+class ApiKeyPrefixConflict(ValueError):
+    """A minted prefix already exists; the minting slice retries with a new one."""
+
+
+def _is_unique_violation(exc: BaseException) -> bool:
+    """Adapter-neutral uniqueness test without importing psycopg.
+
+    SQLite raises ``IntegrityError`` for several constraint kinds, so the
+    message has to say ``UNIQUE``; psycopg raises ``UniqueViolation`` whose
+    ``sqlstate`` is ``23505``. The class-name check covers drivers that expose
+    neither attribute.
+    """
+
+    if isinstance(exc, sqlite3.IntegrityError):
+        return "UNIQUE" in str(exc).upper()
+    if getattr(exc, "sqlstate", None) == "23505":
+        return True
+    return "UniqueViolation" in type(exc).__name__
+
+
 def _tenant(tenant_id: Optional[str]) -> str:
     return str(tenant_id or "default")
 
@@ -182,12 +203,21 @@ def create_key_record(
         json.dumps(list(apikeys.normalize_scopes(scopes))),
         created,
     )
-    repository._execute(
-        "INSERT INTO api_keys "
-        "(id, tenant_id, key_prefix, key_hash, scopes_json, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        values,
-    )
+    try:
+        repository._execute(
+            "INSERT INTO api_keys "
+            "(id, tenant_id, key_prefix, key_hash, scopes_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            values,
+        )
+    except Exception as exc:
+        if not _is_unique_violation(exc):
+            raise
+        # The driver message names the constraint (and on some drivers the
+        # values); only the public prefix goes into ours.
+        raise ApiKeyPrefixConflict(
+            f"api_key prefix {prefix!r} already exists"
+        ) from exc
     stored = lookup_by_prefix(repository, tenant_id=tenant, key_prefix=prefix)
     if stored is None:
         raise RuntimeError(f"api_key {values[0]!r} vanished after insert")
