@@ -30,7 +30,7 @@ from typing import (
     Tuple,
 )
 
-from .dsar import event_owner_predicate
+from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
 from .memory import Memory
 
@@ -1914,6 +1914,15 @@ class InMemoryRepository:
             for job_id in job_ids:
                 del self.jobs[job_id]
             erased["jobs"] = len(job_ids)
+
+        webhook_erased = 0
+        for event in self.webhook_events.values():
+            if _json_references_user(
+                event.get("payload"), user_id, conversation_ids + message_ids
+            ):
+                event["payload"] = copy.deepcopy(ERASED_WEBHOOK_PAYLOAD)
+                webhook_erased += 1
+        erased["webhook_events"] = webhook_erased
 
         relationship_keys = [
             key for key in list(self.relationships) if key[1] == user_id
@@ -4196,6 +4205,33 @@ class SqliteRepository:
                             "DELETE FROM jobs WHERE id = ?", (job_id,)
                         )
                 erased["jobs"] = len(job_ids)
+                webhook_stub = json.dumps(ERASED_WEBHOOK_PAYLOAD, ensure_ascii=False)
+                webhook_erased = 0
+                has_webhooks = self._connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'webhook_events'"
+                ).fetchone() is not None
+                if has_webhooks:
+                    for row in self._connection.execute(
+                        "SELECT id, payload FROM webhook_events"
+                    ):
+                        try:
+                            payload = json.loads(row["payload"] or "{}")
+                        except (TypeError, ValueError):
+                            # Keep rows that cannot be inspected: erase must
+                            # never rewrite a delivery it cannot attribute,
+                            # exactly like the outbox sweep above.
+                            continue
+                        if _json_references_user(
+                            payload, user_id, conversation_ids + message_ids
+                        ):
+                            self._connection.execute(
+                                "UPDATE webhook_events SET payload = ? "
+                                "WHERE id = ?",
+                                (webhook_stub, row["id"]),
+                            )
+                            webhook_erased += 1
+                erased["webhook_events"] = webhook_erased
                 if marker is not None:
                     self._insert_event(marker, erased)
                 self._connection.commit()

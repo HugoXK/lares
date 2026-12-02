@@ -10,7 +10,7 @@ counter proves the erase covers it, which export section carries it, and why a
 side is missing. Data changes here are the reviewable unit.
 """
 
-from typing import Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 # table -> key in ``hard_delete_user_data``'s ``erased`` result.
 ERASE_COVERED: Dict[str, str] = {
@@ -33,6 +33,7 @@ ERASE_COVERED: Dict[str, str] = {
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",
     "proactive_prefs": "proactive_prefs",
+    "webhook_events": "webhook_events",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -54,9 +55,6 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "lives in conversations/memories)"
     ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
-    "webhook_events": (
-        "webhook envelope payload can embed user text; swept by the G2 slice in #120"
-    ),
     "model_prices": (
         "global effective-dated rate card keyed by model and version; no "
         "tenant, user, or subject content"
@@ -130,7 +128,9 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "not carry a subject's queued work"
     ),
     "webhook_events": (
-        "webhook envelope payload can embed user text; swept by the G2 slice in #120"
+        "delivery bookkeeping, not content: erase replaces the payload with a "
+        "stub (#120 G2) and the envelope returns no webhook rows; only "
+        "provider/event_id/type/status survive for duplicate detection"
     ),
     "model_prices": (
         "global rate card; not the subject's record, so there is nothing to "
@@ -153,6 +153,10 @@ EXPORT_ROW_EXEMPTIONS: Dict[str, str] = {
 # still reachable (or deliberately not returned). This is the named 5-vs-13
 # asymmetry: erase proves 13 counters, export emits 9 sections.
 ERASE_WITHOUT_EXPORT: Dict[str, str] = {
+    "webhook_events": (
+        "webhook_events: erase overwrites the payload with a stub; the envelope "
+        "has no section for delivery bookkeeping (#120 G2)"
+    ),
     "embeddings": "carried by memory_embeddings: derived from the exported memories themselves",
     "messages": "carried by conversations: every conversation embeds its messages",
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
@@ -163,6 +167,11 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
         "API exists yet, so there is no section to return (#38 P35a-3)"
     ),
 }
+
+# #120 G2: the one payload an erased webhook delivery keeps. It names no field,
+# key, length or hash of what it replaced, and a replay is still rejected because
+# the (provider, event_id) row survives.
+ERASED_WEBHOOK_PAYLOAD: Dict[str, Any] = {"_erased": True, "reason": "dsar"}
 
 # Tables that are never the subject's own record on either side.
 GLOBAL_TABLES = ("schema_migrations", "characters")
