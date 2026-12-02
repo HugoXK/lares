@@ -1039,7 +1039,9 @@ class FramedModifierTests(unittest.TestCase):
     def test_a_frame_plus_a_bare_verb_is_not_a_claim(self):
         # "he said." names a subject and a verb but no predicate, so both
         # memories carry it; certifying it would prove neither.
-        for reply in ("Tell me he said.", "Tell me they agreed."):
+        # "they agreed" is no longer here: agreement is a state, not an act of
+        # speaking, so the clause stays a claim (round 15 F2).
+        for reply in ("Tell me he said.",):
             with self.subTest(reply=reply):
                 result = ground_reply(reply, self._memories())
                 self.assertNotEqual(result["grounding"]["status"], "grounded")
@@ -1196,10 +1198,47 @@ class FramedClauseContentTests(unittest.TestCase):
         self.assertEqual(result["grounding"]["status"], "grounded")
         self.assertIn("m3", [citation["memory_id"] for citation in result["citations"]])
 
+    def test_an_agreement_verb_is_content(self):
+        # Round 15 F2: agreement is a state, not an act of speaking, so the
+        # closed reporting set no longer contains agree/agrees/agreed. The
+        # clause stays a claim instead of being freed by any relic that merely
+        # mentions the verb.
+        for clause in ("they agreed", "he agreed", "she agrees"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_degree_adverb_is_content_on_both_sides(self):
+        # Round 15 B1: "truly"/"seriously" are degree/veridical, not manner,
+        # and they were still in the frame set while its comment claimed
+        # manner-only. If one of them is added back, this test must go red --
+        # that is the invariant, not the exact wording of the comment.
+        for clause in (
+            "he said truly",
+            "he truly said",
+            "he said seriously",
+            "he seriously said",
+        ):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_the_time_adverb_claim_needs_more_than_a_verb_only_relic(self):
+        # Round 15 T2, claim layer only. This pins that "he said then" is a
+        # claim and that a relic carrying only the verb does not certify the
+        # reply. It is NOT a proof that the time word is scored: the support
+        # scorer still treats "then" as a stopword, and the real fix is a
+        # follow-up card after the freeze (Lead ruling 2026-12-02T18:04Z).
+        result = ground_reply(
+            "Mira is a doctor. Tell me he said then.",
+            [candidate("m0", "Mira is a doctor.")],
+        )
+        self.assertEqual(result["grounding"]["claims"], 2)
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual([c["memory_id"] for c in result["citations"]], [])
+
     def test_a_bare_reporting_verb_stays_free(self):
         # The one shape that is genuinely empty: a personal subject plus a
         # reporting verb and nothing else. Both seats' free controls.
-        for clause in ("he said", "they agreed", "he quickly said", "he said quickly"):
+        for clause in ("he said", "he quickly said", "he said quickly", "he told"):
             reply = f"Mira is a doctor. Tell me {clause}."
             with self.subTest(clause=clause):
                 result = ground_reply(reply, self._memories())

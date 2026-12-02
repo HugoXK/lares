@@ -181,28 +181,36 @@ _CONTRACTION_AUXILIARIES = frozenset(("s", "re", "m", "ve", "d", "ll"))
 # the clause, so this is the grammatical object, not a content-word whitelist.
 _FRAME_OBJECTS = frozenset(("me", "us", "him", "her", "them", "you", "yourself"))
 
-# Adverbs that may stand between a framed subject and its verb without adding a
-# predicate of their own ("Tell me he quickly said.", "he said quickly."). The
-# list only ever keeps a clause a claim when it misses a word, so it cannot
-# open the hole the round-11 guard closed (#281 round 11, F2).
+# Adverbs that describe *how* someone spoke and add no predicate of their own
+# ("Tell me he quickly said.", "he said honestly."). Only five manner-of-
+# speaking words live here. Degree and veridical words -- "truly", "seriously",
+# "really", "actually" -- are content: "he truly said" asserts more than "he
+# said", and a set that calls them manner would free the clause (round 15 B1;
+# the earlier set still carried "truly"/"seriously" while its comment claimed
+# manner-only). The list only ever keeps a clause a claim when it misses a
+# word, so it cannot open the hole the round-11 guard closed (#281 round 11 F2).
 _FRAME_ADVERBS = frozenset((
     "quickly",
     "slowly",
     "honestly",
     "candidly",
     "frankly",
-    "seriously",
-    "truly",
 ))
 
-# Frequency, time and focus adverbs are content, not frame noise: "he lied
-# twice" and "he died later" say more than "he lied" and "he died", "he only
-# said" is a contrast, and "he said then" still carries when it happened.
-# Only the manner adverbs above may be skipped, on either side of the verb
-# (#281 round 13, T3 seat 1 F1: the set was aliased for the trailing filter
-# but still contained "then"/"really"/"actually", so "Tell me he said then."
-# stayed free and was certified by an unrelated relic, contradicting the
-# contract this module states).
+# Frequency and time adverbs are content, not frame noise: "he lied twice" and
+# "he died later" say more than "he lied" and "he died", and "he said then"
+# carries *when* the speaking happened. They are skipped on neither side of the
+# verb, so the clause stays a claim (round 15 B1: "then"/"really"/"actually"
+# were still in the aliased set and freed "Tell me he said then.").
+#
+# Claim layer only, and that is the honest limit of this guard: the support
+# scorer does not yet require the relic to carry the time word, because
+# "then" is a stopword there (``lares/memory.py``), so
+# "Mira is a doctor. He said then." is still certified by a relic "He said.".
+# The gap is recorded in the ADR-equivalent comment here and in the round-15
+# review thread; the real fix is a follow-up card after the freeze (Lead
+# ruling 2026-12-02T18:04Z). Do not read a green suite here as proof that the
+# time word is scored.
 _TRAILING_FRAME_ADVERBS = _FRAME_ADVERBS
 
 # A reporting verb names the act of speaking and carries no predicate of its
@@ -212,9 +220,10 @@ _TRAILING_FRAME_ADVERBS = _FRAME_ADVERBS
 # clause stays a claim even when no object follows it (#281 round 12, seat 1
 # F1: dropping one token without checking that it reports also dropped an
 # intransitive predicate and certified "Tell me he resigned." as grounded
-# while no relic supported it). The list is deliberately narrower than the
-# round-13 order: ask/answer/claim/deny/admit/insist are left out, so a clause
-# built on one of them stays a claim. That is the fail-closed side of the
+# while no relic supported it). "agree" is not here: agreement is a state, not
+# an act of speaking, so "they agreed" stays a claim (round 15 F2). The list is
+# deliberately narrower than the round-13 order: ask/answer/claim/deny/admit/
+# insist are left out too, so a clause built on one of them stays a claim. That is the fail-closed side of the
 # contract -- a verb missing from this set can only keep a clause charged, it
 # cannot free an assertion (#281 round 14, security anchor N1).
 _REPORTING_VERBS = frozenset((
@@ -226,9 +235,6 @@ _REPORTING_VERBS = frozenset((
     "tells",
     "telling",
     "told",
-    "agree",
-    "agrees",
-    "agreed",
     "mention",
     "mentions",
     "mentioned",
@@ -413,10 +419,14 @@ def _framed_clause_has_content(text: str) -> bool:
     Only the subject and that one reporting verb are removed. Everything else
     is content -- an object pronoun ("he hit her"), an object noun ("he visited
     Paris", "he said birds"), a negation ("he said no", "he said nothing"), a
-    frequency/time/focus adverb ("he lied twice", "he died later", "he said
-    then", "he only said") and a manner adverb once it follows the verb ("he
-    said quickly" is the single free shape behind it). The verb is matched
-    once, never by sweeping word forms:
+    time/frequency/focus adverb ("he lied twice", "he died later", "he said
+    then", "he only said"), a degree adverb ("he truly said", "he said
+    seriously") and a manner adverb once it follows the verb ("he said quickly"
+    is the single free shape behind it). The claim this guard makes is narrow:
+    such a clause stays a claim. It does not promise that support scoring
+    requires the time or degree word -- it does not yet (see
+    ``_TRAILING_FRAME_ADVERBS``). The verb is matched once, never by sweeping
+    word forms:
     ``_is_finite_verb`` accepts every word ending in "ed" or "s", so stripping
     by form would drop "birds", "Paris" and "concerns" and swallow a real
     assertion (#281 round 11, T3 seat 1 F1). A closed list of manner adverbs
