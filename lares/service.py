@@ -2304,23 +2304,6 @@ class App:
                 "forbidden",
                 "roles must be a subset of the authenticated principal's roles",
             )
-            raise ApiError(
-                403,
-                "forbidden",
-                "tenant_id must match the authenticated tenant",
-            )
-        if cross_user and not privileged:
-            raise ApiError(
-                403,
-                "forbidden",
-                "user_id must match the authenticated subject",
-            )
-        if not privileged and not set(roles).issubset(set(actor_roles)):
-            raise ApiError(
-                403,
-                "forbidden",
-                "roles must be a subset of the authenticated principal's roles",
-            )
 
         token, expires_at = sign_session(
             user_id,

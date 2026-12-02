@@ -79,11 +79,12 @@ curl -H 'Authorization: Bearer dev-secret' http://127.0.0.1:8787/v1/characters
 Signed session:
 
 ```bash
-# Anonymous deferral: fixed to the default tenant and the anonymous subject.
+# Operator issuance: an authenticated caller is required and there is no
+# anonymous session; a static operator mints the subject in its own tenant.
 curl -s -X POST http://127.0.0.1:8787/v1/auth/session \
   -H 'Authorization: Bearer dev-secret' \
   -H 'Content-Type: application/json' \
-  -d '{"ttl":86400}'
+  -d '{"user_id":"u1","ttl":86400}'
 
 # Member renewal: must match the caller's tenant and user_id.
 curl -s -X POST http://127.0.0.1:8787/v1/auth/session \
