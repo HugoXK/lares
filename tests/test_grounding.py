@@ -600,3 +600,131 @@ class ClauseCarryTests(unittest.TestCase):
         self.assertTrue(row["supported"])
         self.assertAlmostEqual(row["support"], 1.0)
         self.assertEqual(result["grounding"]["status"], "grounded")
+
+
+class ResidueClaimTests(unittest.TestCase):
+    """A dropped non-claim fragment is still scored, never free.
+
+    ``claim_remainder`` returns ``None`` for a one-token sentence, so
+    ``Mira is a doctor. Dead.`` used to certify the doctor and cite the relic
+    for a predicate no relic contains (#281 round 5, Lead ``7339540248``). A
+    fragment whose content tokens survive the phatic filter is now scored as
+    its own residue clause *and* charged to the claim it trails, so the reply
+    cannot be ``grounded`` while the fragment is uncarried. Fragments with no
+    content token left (``Thanks!``, ``Good night.``) stay free.
+    """
+
+    DOC = "Mira is a doctor."
+
+    # Every residue family the round-5 matrix named: one-token, bang, two- and
+    # three-token, prepositional-only, U+2026, mixed ideographic full stop,
+    # multiple residues, a leading fragment, and a pronoun fragment.
+    FRAGMENTS = (
+        "Mira is a doctor. Dead.",
+        "Mira is a doctor. Dead!",
+        "Mira is a doctor. She is dead.",
+        "Mira is a doctor. In Paris.",
+        "Mira is a doctor. \u2026dead.",
+        "Mira is a doctor. \u2026 dead.",
+        "Mira is a doctor\u3002dead.",
+        "Mira is a doctor. Dead. Alive.",
+        "Dead. Mira is a doctor.",
+        "Mira is a doctor. He lied.",
+    )
+
+    def _result(self, reply, relics):
+        return ground_reply(reply, relics)
+
+    def test_residue_fragments_fail_closed(self):
+        relics = [candidate("m0", self.DOC)]
+        for reply in self.FRAGMENTS:
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertNotEqual(
+                    result["grounding"]["status"], "grounded"
+                )
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+                for row in result["grounding"]["sentences"]:
+                    if row["text"] != self.DOC:
+                        self.assertIsNot(row["supported"], True, row)
+
+    def test_a_second_relic_that_carries_the_fragment_is_supported(self):
+        # No over-tightening: the fragment is its own scored unit, so a relic
+        # that really says it may be cited for it.
+        result = self._result(
+            "Mira is a doctor. Dead.",
+            [candidate("m0", self.DOC), candidate("m1", "Dead.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0", "m1"]
+        )
+        fragment_rows = [
+            row
+            for row in result["grounding"]["sentences"]
+            if "dead" in row["text"].lower()
+        ]
+        self.assertTrue(fragment_rows)
+        self.assertIs(fragment_rows[0]["supported"], True)
+        self.assertEqual(
+            [c["memory_id"] for c in fragment_rows[0]["citations"]], ["m1"]
+        )
+        self.assertAlmostEqual(
+            max(row["support"] for row in result["grounding"]["sentences"]),
+            1.0,
+        )
+
+    def test_phatic_fragments_are_not_residue(self):
+        # "No content token to carry" is the line, not "non-claim": a pure
+        # pleasantry must not downgrade a claim the relic carries.
+        relics = [candidate("m0", self.DOC)]
+        for reply in (
+            "Mira is a doctor. Thanks!",
+            "Mira is a doctor. Good night.",
+            "Hi! Mira is a doctor.",
+        ):
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], ["m0"]
+                )
+
+    def test_two_token_claim_stays_partial_not_grounded(self):
+        # A two-token sentence is a claim, not a fragment: it keeps its own
+        # row, so the reply is partial and the carried sentence keeps its
+        # citation.
+        result = self._result(
+            "Mira is a doctor. Very dead.", [candidate("m0", self.DOC)]
+        )
+        self.assertEqual(result["grounding"]["status"], "partial")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0"]
+        )
+        rows = {row["text"]: row for row in result["grounding"]["sentences"]}
+        self.assertIs(rows["Mira is a doctor."]["supported"], True)
+        self.assertIs(rows["Very dead."]["supported"], False)
+
+    def test_positive_controls_stay_green(self):
+        # CASE D and CASE D2 from the round-4 matrix: the residue rule must not
+        # touch a reply whose every sentence a relic carries.
+        result = self._result(
+            "Bob prefers tea and moved to Kyoto.",
+            [candidate("m0", "Bob prefers tea."),
+             candidate("m1", "Bob moved to Kyoto.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertAlmostEqual(
+            result["grounding"]["sentences"][0]["support"], 1.0
+        )
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0", "m1"]
+        )
+        plain = self._result(self.DOC, [candidate("m0", self.DOC)])
+        self.assertEqual(plain["grounding"]["status"], "grounded")
+        self.assertAlmostEqual(plain["grounding"]["sentences"][0]["support"], 1.0)
+        self.assertEqual(
+            [c["memory_id"] for c in plain["citations"]], ["m0"]
+        )

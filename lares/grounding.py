@@ -177,8 +177,12 @@ def _request_frame_length(rest: Sequence[str]) -> Optional[int]:
     return None
 
 
-def claim_remainder(sentence: str) -> Optional[str]:
-    """The clause of ``sentence`` a relic must support, or ``None``.
+def _peeled_claim(sentence: str) -> Optional[str]:
+    """``sentence`` with its greeting/request/recall frame peeled, or ``None``.
+
+    ``None`` means the sentence asserts nothing a relic could carry: it is a
+    question, a bare greeting, or a request ("Tell me how today felt."). The
+    claim gate below only adds the token-count and phatic tests on top.
 
     Questions are not claims, and neither are short greetings or imperative
     openers. A greeting glued to a declarative clause is scored on the clause
@@ -223,10 +227,39 @@ def claim_remainder(sentence: str) -> Optional[str]:
         text = " ".join(words[consumed:]).lstrip(" ,:;.!?。！？-—").strip()
     if not text:
         return None
+    return text
+
+
+def claim_remainder(sentence: str) -> Optional[str]:
+    """The clause of ``sentence`` a relic must support, or ``None``."""
+
+    text = _peeled_claim(sentence)
+    if text is None:
+        return None
     content = set(tokens(text))
     if len(content) < MIN_CLAIM_TOKENS:
         return None
     if content <= _PHATIC_TOKENS:
+        return None
+    return text
+
+
+def residue_remainder(sentence: str) -> Optional[str]:
+    """A fragment too short to be a claim that still asserts something.
+
+    ``Dead.`` / ``In Paris.`` / ``Lied.`` fail the claim gate on token count
+    only; that is not the same as a pleasantry. The rest of the gate is
+    unchanged: questions, requests and phatic-only fragments return ``None``
+    and stay free, so "Tell me how today felt." cannot downgrade a reply.
+    """
+
+    text = _peeled_claim(sentence)
+    if text is None:
+        return None
+    content = set(tokens(text))
+    if not content or content <= _PHATIC_TOKENS:
+        return None
+    if len(content) >= MIN_CLAIM_TOKENS:
         return None
     return text
 
@@ -347,6 +380,7 @@ def _scored_support(
     clause_tokens: Set[str],
     candidate: Mapping[str, Any],
     sentence_subject: Optional[str] = None,
+    fragment: bool = False,
 ) -> float:
     """Coverage of one clause by one relic, with the role and order guards."""
 
@@ -354,9 +388,13 @@ def _scored_support(
     relic_tokens = set(tokens(relic))
     if not clause_tokens or not relic_tokens:
         return 0.0
-    if _negation_mismatch(clause, relic) or not _subject_compatible(
-        clause, relic, sentence_subject
-    ):
+    if _negation_mismatch(clause, relic):
+        return 0.0
+    # A residue fragment ("Dead.") has no subject to borrow: the claim it
+    # trails already had its own subject checked, so reading the fragment's
+    # first word as a subject would only refuse the relic that literally
+    # carries it (#281 round 5).
+    if not fragment and not _subject_compatible(clause, relic, sentence_subject):
         return 0.0
     shared = clause_tokens & relic_tokens
     coverage = len(shared) / len(clause_tokens)
@@ -409,9 +447,50 @@ def ground_reply(
     claims = 0
     supported_claims = 0
 
-    for sentence in split_sentences(reply):
-        scored_text = claim_remainder(sentence)
-        if scored_text is None:
+    sentences = split_sentences(reply)
+    scored_texts: List[Optional[str]] = [
+        claim_remainder(sentence) for sentence in sentences
+    ]
+    # A sentence that fails the claim gate is not automatically harmless. If it
+    # still names a content token ("Dead." after "Mira is a doctor.") that token
+    # has to be carried by a relic, or the reply certifies a predicate no relic
+    # contains -- exactly the hole that let "Mira is a doctor. Dead." through
+    # (#281 round 5). Only fragments with no content token left after the
+    # phatic filter ("Thanks!", "Hi!", "Good night.") may be dropped; the rest
+    # are scored as their own residue clause instead of vanishing.
+    residue_texts: Dict[int, str] = {
+        index: text
+        for index, sentence in enumerate(sentences)
+        for text in [residue_remainder(sentence) if scored_texts[index] is None else None]
+        if text is not None
+    }
+    residue_rows = set(residue_texts)
+    # The fragment is scored as its own unit (so a relic that really carries it
+    # can be cited for it) and is also charged to the claim it trails: a claim
+    # is not certified while the assertion hanging off it cannot be attributed.
+    # "Mira is a doctor. Dead." must not cite m0 for the doctor alone.
+    residual_clauses: List[List[str]] = [[] for _ in sentences]
+    pending: List[int] = []
+    last_claim: Optional[int] = None
+    for index, sentence in enumerate(sentences):
+        if index in residue_rows:
+            if last_claim is None:
+                pending.append(index)
+            else:
+                residual_clauses[last_claim].append(sentence)
+            continue
+        if scored_texts[index] is None:
+            continue
+        if pending:
+            residual_clauses[index].extend(sentences[item] for item in pending)
+            pending = []
+        last_claim = index
+
+    residue_uncarried = False
+    for index, sentence in enumerate(sentences):
+        scored_text = scored_texts[index]
+        is_fragment_row = scored_text is None and index in residue_rows
+        if scored_text is None and not is_fragment_row:
             rows.append(
                 {
                     "text": sentence,
@@ -423,6 +502,11 @@ def ground_reply(
                 }
             )
             continue
+        if is_fragment_row:
+            # The fragment is its own scored unit: it has no claim frame left
+            # to peel, and it stays a fragment (no subject of its own) so the
+            # subject guard is not read off its first word.
+            scored_text = residue_texts[index]
 
         claims += 1
         # Score the peeled clause, not the raw sentence: the claim decision and
@@ -442,7 +526,15 @@ def ground_reply(
         clause_support: List[tuple] = []
         unscorable: List[str] = []
         sentence_subject = _subject_head(scored_text)
-        for clause in _clauses(scored_text):
+        if is_fragment_row:
+            clause_texts = [(scored_text, True)]
+        else:
+            clause_texts = [
+                (clause, False) for clause in _clauses(scored_text)
+            ] + [
+                (clause, True) for clause in residual_clauses[index]
+            ]
+        for clause, fragment in clause_texts:
             clause_tokens = set(tokens(clause))
             if not clause_tokens:
                 # A residue clause with no scorable token cannot be certified
@@ -455,7 +547,11 @@ def ground_reply(
             residue: Set[str] = set(clause_tokens)
             for candidate in allowed:
                 value = _scored_support(
-                    clause, clause_tokens, candidate, sentence_subject
+                    clause,
+                    clause_tokens,
+                    candidate,
+                    sentence_subject,
+                    fragment,
                 )
                 spare = clause_tokens - set(
                     tokens(str(candidate.get("text") or ""))
@@ -570,6 +666,11 @@ def ground_reply(
         supported = carried and bool(citation_rows)
         if supported:
             supported_claims += 1
+        elif is_fragment_row:
+            # An uncarried residue voids the reply's citations entirely: the
+            # reply asserted a predicate we cannot attribute, so citing a
+            # relic for the neighbouring claim would launder it.
+            residue_uncarried = True
         rows.append(
             {
                 "text": sentence,
@@ -580,6 +681,9 @@ def ground_reply(
                 "reason": reason,
             }
         )
+
+    if residue_uncarried:
+        cited.clear()
 
     if claims == 0:
         status = "no_claims"
