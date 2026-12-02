@@ -1000,3 +1000,94 @@ class WhPronounClauseTests(unittest.TestCase):
                     result["grounding"]["status"], "unsupported"
                 )
                 self.assertEqual(result["citations"], [])
+
+
+class FramedModifierTests(unittest.TestCase):
+    """Round 11: a modifier between the frame and its wh-clause is not a claim.
+
+    ``Tell me honestly what he said.`` used to peel neither the frame nor the
+    question: the adverb sat where ``_request_frame_length`` looked for a
+    subject, so the clause behind it was scored as an assertion and two
+    memories with opposite contents ("He said hello." / "He said goodbye.")
+    both certified it at 1.0. The rule is the head that follows the frame, not
+    a list of adverbs: a wh word opens an embedded question whatever stands
+    between it and the opener (#281 round 11).
+    """
+
+    CONTRADICTORY = (
+        ("m1", "He said hello."),
+        ("m2", "He said goodbye."),
+    )
+
+    def _memories(self):
+        return [candidate(mid, text) for mid, text in self.CONTRADICTORY]
+
+    def test_modifier_before_the_wh_clause_stays_free(self):
+        for reply in (
+            "Tell me honestly what he said.",
+            "Tell me again what he said.",
+            "Tell me then what he said.",
+            "Please candidly tell me what he said.",
+        ):
+            with self.subTest(reply=reply):
+                result = ground_reply(reply, self._memories())
+                self.assertEqual(result["grounding"]["status"], "no_claims")
+                self.assertEqual(result["grounding"]["claims"], 0)
+                self.assertEqual(result["citations"], [])
+                self.assertFalse(is_claim(reply))
+
+    def test_a_frame_plus_a_bare_verb_is_not_a_claim(self):
+        # "he said." names a subject and a verb but no predicate, so both
+        # memories carry it; certifying it would prove neither.
+        for reply in ("Tell me he said.", "Tell me they agreed."):
+            with self.subTest(reply=reply):
+                result = ground_reply(reply, self._memories())
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(result["grounding"]["claims"], 0)
+                self.assertEqual(result["citations"], [])
+
+    def test_recall_question_stays_free(self):
+        result = ground_reply(
+            "Tell me what you remember.", [candidate("m1", "You remember the tea.")]
+        )
+        self.assertEqual(result["grounding"]["claims"], 0)
+        self.assertEqual(result["citations"], [])
+
+    def test_a_framed_clause_with_a_predicate_is_still_scored(self):
+        # The guard must not swallow the round-7/9 wins: a clause with a real
+        # predicate stays a claim and can be certified by its own relic.
+        for reply, relic in (
+            ("Tell me she was here.", "She was here."),
+            ("Tell me he is back.", "He is back."),
+            ("Tell me it is raining.", "It is raining."),
+            ("Tell me the dog ate it.", "The dog ate it."),
+        ):
+            with self.subTest(reply=reply):
+                self.assertTrue(is_claim(reply))
+                result = ground_reply(reply, [candidate("m1", relic)])
+                self.assertEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], ["m1"]
+                )
+
+    def test_a_named_subject_behind_the_frame_is_scored(self):
+        # "my sister called." / "someone called." name their own subject, so
+        # they stay claims: dropping them would let the frame hide an
+        # unsupported assertion behind it. Only a bare personal pronoun plus a
+        # verb ("he said.") is contentless.
+        base = [candidate("m0", "Mira is a doctor.")]
+        for reply, relic in (
+            ("Mira is a doctor. Tell me someone called.", "Someone called."),
+            ("Mira is a doctor. Tell me my sister called.", "My sister called."),
+        ):
+            with self.subTest(reply=reply):
+                unsupported = ground_reply(reply, base)
+                self.assertEqual(
+                    unsupported["grounding"]["status"], "unsupported"
+                )
+                self.assertEqual(unsupported["citations"], [])
+                carried = ground_reply(reply, base + [candidate("m1", relic)])
+                self.assertEqual(carried["grounding"]["status"], "grounded")
+                self.assertEqual(
+                    [c["memory_id"] for c in carried["citations"]], ["m0", "m1"]
+                )

@@ -302,23 +302,65 @@ def _request_frame_length(rest: Sequence[str]) -> Optional[int]:
     index = 0
     while index < len(words) and _subject_word(words[index]) in _FRAME_OBJECTS:
         index += 1
-    if (
-        index < len(words)
-        and words[index] in _WH_WORDS
-        and not str(rest[index]).endswith(",")
-    ):
-        # A wh-clause is a question, not an assertion, even when the words
-        # behind the wh word are a pronoun subject plus a finite verb:
-        # "Tell me what he said." must stay free instead of scoring
-        # "he said." as a claim, which two contradictory memories could both
-        # certify at 1.0 (#281 round 9, R3 F1 / R1 B1). A comma marks a
-        # discourse phrase ("Tell you what, you own ..."), where the clause
-        # after the comma is still an assertion.
-        return None
+    # The first head after the frame decides what follows it: a subject opens
+    # an assertion, a wh word opens an embedded question. Anything that is
+    # neither -- an adverb, an interjection, a discourse particle -- carries no
+    # head of its own, so it is skipped. That is the rule, not a list of
+    # adverbs: "Tell me honestly what he said." is a question, and so is any
+    # "Tell me <modifier> what ..." that a later list would have missed
+    # (#281 round 11).
     for offset in range(index, len(words)):
-        if _subject_word(words[offset]) in _SUBJECT_WORDS:
+        word = words[offset]
+        if _subject_word(word) in _SUBJECT_WORDS:
             return offset
+        if word in _WH_WORDS and not str(rest[offset]).endswith(","):
+            # A wh-clause is a question, not an assertion, even when the words
+            # behind the wh word are a pronoun subject plus a finite verb:
+            # "Tell me what he said." must stay free instead of scoring
+            # "he said." as a claim, which two contradictory memories could
+            # both certify at 1.0 (#281 round 9, R3 F1 / R1 B1). A comma marks
+            # a discourse phrase ("Tell you what, you own ..."), where the
+            # clause after the comma is still an assertion.
+            return None
     return _declarative_start(words)
+
+
+def _framed_clause_has_content(text: str) -> bool:
+    """Whether a clause behind a request frame says anything a relic can carry.
+
+    A clause made only of its subject and a finite verb ("he said.", "they
+    agreed.") names no predicate: every relic that merely mentions the verb
+    carries it, including two that contradict each other, so certifying it
+    proves nothing (#281 round 11). Content is what survives once the subject,
+    the finite verb and any negations are removed.
+    """
+
+    words = [word for word in _plain_words(text) if word]
+    if not words:
+        return False
+    head = _subject_word(words[0])
+    if head not in _SUBJECT_PRONOUNS:
+        # "the dog ate it", "my sister called", "someone called", "nothing is
+        # wrong": a subject that is not a personal pronoun -- including one
+        # built on a possessive -- names something of its own, so the clause
+        # keeps content even when the rest is a bare verb. Only a personal
+        # pronoun can be satisfied by any relic that mentions the same verb.
+        return True
+    contracted = ("'" in words[0] or "\u2019" in words[0]) and head in _SUBJECT_PRONOUNS
+    rest = words[1:]
+    if rest and not contracted:
+        # "he is back" -> "back"; "he said" -> nothing. A contracted subject
+        # ("she's here") already carries its auxiliary, so its rest stands.
+        rest = rest[1:]
+    remaining = [
+        word
+        for word in rest
+        if _subject_word(word) not in _SUBJECT_PRONOUNS
+        and word not in _POSSESSIVES
+        and not _is_finite_verb(word)
+        and word not in _NEGATIONS
+    ]
+    return bool(set(tokens(" ".join(remaining))))
 
 
 def _peel_frame(sentence: str) -> Tuple[Optional[str], bool]:
@@ -358,6 +400,10 @@ def _peel_frame(sentence: str) -> Tuple[Optional[str], bool]:
             break
         text = " ".join(words[consumed:]).lstrip(" ,:;.!?。！？-—").strip()
     if not text:
+        return None, False
+    if framed and not _framed_clause_has_content(text):
+        # "Tell me he said." peels to a clause with no predicate: it is a
+        # request to repeat something, not an assertion to certify.
         return None, False
     return text, framed
 
