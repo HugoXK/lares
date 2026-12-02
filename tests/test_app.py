@@ -603,6 +603,47 @@ class AppTests(unittest.TestCase):
         self.assertIn("/v1/characters", spec["paths"])
         self.assertIn("/v1/conversations/{conversationId}/messages", spec["paths"])
 
+    def test_openapi_documents_citations_and_grounding(self):
+        status, spec = self.app.dispatch("GET", "/openapi.json")
+        self.assertEqual(status, 200)
+        schemas = spec["components"]["schemas"]
+        self.assertEqual(
+            set(schemas["Citation"]["properties"]),
+            {"memory_id", "text", "score", "components", "matched_terms", "reason"},
+        )
+        self.assertEqual(
+            schemas["Grounding"]["properties"]["status"]["enum"],
+            ["grounded", "partial", "unsupported", "no_claims"],
+        )
+        for path in (
+            "/v1/conversations/{conversationId}/messages",
+            "/v1/conversations/{conversationId}/regenerate",
+        ):
+            response = spec["paths"][path]["post"]["responses"]["200"]
+            self.assertEqual(
+                response["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/ChatReply",
+            )
+
+    def test_chat_reply_carries_public_citations_only(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        status, reply = self.app.dispatch(
+            "POST",
+            f"/v1/conversations/{self.conversation['id']}/messages",
+            {"text": "Do I like tea?"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["grounding"]["status"], "grounded")
+        self.assertEqual(len(reply["citations"]), 1)
+        self.assertEqual(
+            set(reply["citations"][0]),
+            {"memory_id", "text", "score", "components", "matched_terms", "reason"},
+        )
+        used_ids = {memory["id"] for memory in reply["memories_used"]}
+        self.assertIn(reply["citations"][0]["memory_id"], used_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
