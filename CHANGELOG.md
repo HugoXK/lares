@@ -191,6 +191,20 @@ record.
   `auth.session.issued` event. Deployments upgrading across this change **must
   rotate `LARES_AUTH_SECRET`** in the release window (release blocker;
   Owner/deployment operator).
+- **Scoped API keys (P05a-2, #7)**: migration 13 adds `api_keys` — `id`,
+  `tenant_id`, `key_prefix` (globally unique lookup handle), `key_hash` (the
+  scrypt digest `lares.apikeys` produced; the secret is never stored),
+  `scopes_json`, `created_at`, `revoked_at`, `last_used_at` — plus a
+  `tenant_id` index. Four accessors (`create_key_record`, `lookup_by_prefix`,
+  `revoke_key`, `touch_last_used`) take a repository so SQLite and Postgres
+  share one implementation, and every read filters on `tenant_id` even after
+  the unique prefix lookup, so a leaked prefix cannot read another tenant's
+  row. Revocation is a timestamp, never a delete. The table is a documented
+  DSAR erase/export exemption (no subject column; `key_hash` is credential
+  material; erasing it would silently revoke keys a tenant is still using)
+  instead of a silent omission. `name` and `expires_at` from `mint_key` have
+  no v13 column yet; expiry lands in P05a-3 as an additive step, not a
+  reinterpretation of this one.
 - **Edge**: rate limiting, body limits, CORS, request IDs, structured errors,
   and access logs.
 - **Idempotency**: body hash, TTL expiry, and `409 idempotency_conflict` on

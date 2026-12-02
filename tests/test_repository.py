@@ -1077,7 +1077,7 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
         return int(row[0])
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 12)
+        self.assertEqual(self.repo.schema_version(), 13)
 
     def test_erase_succeeds_without_outbox_tables(self):
         # A database upgraded from before the outbox slice has schema v7 but
@@ -1661,7 +1661,7 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
 
         repo.migrate()
 
-        self.assertEqual(repo.schema_version(), 12)
+        self.assertEqual(repo.schema_version(), 13)
         status = repo.schema_status()
         self.assertEqual(status["pending_steps"], 0)
         self.assertEqual(status["outbox_tables"], ["outbox", "outbox_consumers"])
@@ -1685,8 +1685,8 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
         status = repo.schema_status()
 
         self.assertEqual(status["schema_version"], 7)
-        self.assertEqual(status["latest_version"], 12)
-        self.assertEqual(status["pending_steps"], 5)
+        self.assertEqual(status["latest_version"], 13)
+        self.assertEqual(status["pending_steps"], 6)
         self.assertEqual(status["outbox_tables"], [])
 
 
@@ -1712,7 +1712,7 @@ class PatternSchemaMigrationTests(unittest.TestCase):
 
             repo.migrate()
             self.assertEqual(
-                (repo.schema_version(), repo.pending_migrations()), (12, [])
+                (repo.schema_version(), repo.pending_migrations()), (13, [])
             )
             self.assertIn("memory_patterns", self._tables(repo))
             repo.close()
@@ -1720,6 +1720,6 @@ class PatternSchemaMigrationTests(unittest.TestCase):
             reopened = SqliteRepository(path)
             self.addCleanup(reopened.close)
             self.assertEqual(
-                (reopened.schema_version(), reopened.pending_migrations()), (12, [])
+                (reopened.schema_version(), reopened.pending_migrations()), (13, [])
             )
             self.assertIn("memory_patterns", self._tables(reopened))
