@@ -68,7 +68,7 @@ from .proactive import select as select_proactive
 from .proactive import utility as candidate_utility
 from .repository import InMemoryRepository, Repository
 from .runtime import LarState, interact
-from .safety import Policy, screen
+from .safety import Policy, effective_quiet, screen
 from .tracing import (
     TraceCollector,
     capture_trace,
@@ -2168,7 +2168,7 @@ class App:
         if not isinstance(quiet, list) or len(quiet) != 2:
             raise ApiError(400, "bad_request", "quiet must be [start_hour, end_hour]")
         try:
-            quiet_hours = (int(quiet[0]), int(quiet[1]))
+            quiet_hours = effective_quiet(self.policy, (int(quiet[0]), int(quiet[1])))
             max_per_day = int(state.get("max_per_day", 2))
             sent_today = int(state.get("sent_today", 0))
             min_gap = float(state.get("min_gap", 4 * 3600))

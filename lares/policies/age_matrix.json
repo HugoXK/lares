@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "regions": {
+    "BR": {"min_age": 18, "required_level": "self_declared"},
+    "DE": {"min_age": 18, "required_level": "document"},
+    "GB": {"min_age": 18, "required_level": "self_declared"},
+    "KR": {"min_age": 19, "required_level": "self_declared"},
+    "US": {"min_age": 18, "required_level": "self_declared"}
+  }
+}
