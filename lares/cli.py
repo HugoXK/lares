@@ -1138,6 +1138,54 @@ def _audit_retrieval(args: argparse.Namespace) -> int:
     return 0
 
 
+def _finding_line(item: Dict[str, str]) -> str:
+    return (
+        f"{item['severity']:<7} {item['code']:<34} {item['path']}: {item['message']}"
+    )
+
+
+def _character(args: argparse.Namespace) -> int:
+    """``lares character lint|diff|import`` (#32): offline, JSON-first."""
+
+    from .character import diff_specs, exit_code, import_card, lint_card, load_card
+
+    try:
+        if args.action == "diff":
+            changes = diff_specs(
+                PersonaSpec.from_card(load_card(args.before)),
+                PersonaSpec.from_card(load_card(args.after)),
+            )
+            breaking = any(change["breaking"] for change in changes)
+            if args.json:
+                print(json.dumps({"changes": changes, "breaking": breaking},
+                                 indent=2, sort_keys=True))
+            else:
+                for change in changes:
+                    mark = "!" if change["breaking"] else " "
+                    print(f"{mark}{change['change']:<8} {change['path']}: "
+                          f"{change['from']} -> {change['to']}")
+            return 0
+        if args.action == "import":
+            findings, target = import_card(args.path, args.out)
+            if target is not None:
+                print(target)
+                return 0
+            print("refused: error-severity findings; the store is untouched",
+                  file=sys.stderr)
+        else:
+            findings = lint_card(load_card(args.path))
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"findings": findings, "ok": exit_code(findings) == 0},
+                         indent=2, sort_keys=True))
+    else:
+        for item in findings:
+            print(_finding_line(item))
+    return 3 if args.action == "import" else exit_code(findings)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -1397,6 +1445,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_retrieval_parser.add_argument("--turn", required=True)
     audit_retrieval_parser.add_argument("--json", action="store_true")
 
+    character_parser = subparsers.add_parser(
+        "character", help="lint, diff, or import a character card offline"
+    )
+    character_sub = character_parser.add_subparsers(dest="action")
+    lint_parser = character_sub.add_parser(
+        "lint", help="validate one card and print JSON findings"
+    )
+    lint_parser.add_argument("path")
+    lint_parser.add_argument("--json", action="store_true")
+    diff_parser = character_sub.add_parser(
+        "diff", help="field-level diff of two card files"
+    )
+    diff_parser.add_argument("before")
+    diff_parser.add_argument("after")
+    diff_parser.add_argument("--json", action="store_true")
+    import_parser = character_sub.add_parser(
+        "import", help="lint then write one native card into --out"
+    )
+    import_parser.add_argument("path")
+    import_parser.add_argument("--out", default="characters")
+    import_parser.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.command == "demo":
         return demo()
@@ -1568,6 +1638,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
         usage_parser.print_help()
         return 2
+
+    if args.command == "character":
+        return _character(args)
 
     if args.command == "trace":
         if args.action == "show":
