@@ -32,7 +32,7 @@ AMBIGUOUS_FLOOR = 0.3
 
 MAX_CITATIONS_PER_SENTENCE = 2
 GROUNDING_POLICY = "token-coverage"
-GROUNDING_POLICY_VERSION = "2"
+GROUNDING_POLICY_VERSION = "3"
 
 _SENTENCE_TERMINATORS = ".!?。！？"
 # Imperatives ask for something instead of asserting it, so they are not
@@ -226,6 +226,43 @@ def _is_finite_verb(word: str) -> bool:
     )
 
 
+def _own_subject(text: str) -> Optional[str]:
+    """The subject a clause names for itself, or ``None``.
+
+    A clause with its own subject and a finite verb is an assertion even when
+    its only content token is a phatic word (``He is back.``) or when the verb
+    is the copula (``He is a doctor.``). Such a clause must be scored instead of
+    dropped as a pleasantry, and it must keep its subject guard: a third-person
+    pronoun may not borrow a relic that names someone else (#281 round 9).
+
+    First- and second-person pleasantries (``I'm here.``, ``You're back.``)
+    stay free: they are about the two speakers, not a third party.
+    """
+
+    words = [word for word in _plain_words(text) if word]
+    if not words:
+        return None
+    subject = _subject_word(words[0])
+    if subject in _POSSESSIVES and len(words) > 1:
+        subject = _subject_word(words[1])
+    if subject in ("i", "we", "you"):
+        return None
+    named = (
+        subject in _SUBJECT_PRONOUNS
+        or subject in _POSSESSIVES
+        or (text or "").lstrip()[:1].isupper()
+    )
+    if not named:
+        return None
+    # A contraction in the first word ("it's", "they're", "she's") carries the
+    # finite auxiliary in the same token as the subject.
+    if _is_finite_verb(words[0]) and ("'" in words[0] or "\u2019" in words[0]):
+        return subject
+    if any(_is_finite_verb(word) for word in words[1:]):
+        return subject
+    return None
+
+
 def _declarative_start(rest: Sequence[str]) -> Optional[int]:
     """Where the assertion behind an imperative opener begins, or ``None``.
 
@@ -397,6 +434,11 @@ def residue_remainder(sentence: str) -> Optional[str]:
         if framed and any(
             _is_finite_verb(word) for word in _plain_words(text)
         ):
+            return text
+        # A clause that names its own subject and a finite verb is an assertion,
+        # not a pleasantry: "He is back." / "He is okay." must be scored (and
+        # fail closed) instead of vanishing as phatic (#281 round 9).
+        if _own_subject(text) is not None:
             return text
         return None
     if len(content) >= MIN_CLAIM_TOKENS:
@@ -641,6 +683,12 @@ def ground_reply(
         if text is not None
     }
     residue_rows = set(residue_texts)
+    # A residue that names its own subject and finite verb is a clause, not a
+    # bare fragment: it keeps the subject guard, so "He is a doctor." cannot
+    # borrow the relic "Mira is a doctor." (#281 round 9).
+    subject_residues = {
+        text for text in residue_texts.values() if _own_subject(text) is not None
+    }
     # A request such as "Tell me I'm a marine biologist." keeps its introduced
     # clause as a claim (B1c), but the clause is also an instruction to assert
     # something. It is charged to the claim it trails like a residue fragment:
@@ -663,7 +711,7 @@ def ground_reply(
     # A request clause names its own subject, so it is scored with the subject
     # guard on, unlike a residue fragment ("Dead.") that borrows the subject of
     # the claim it trails.
-    framed_residuals: Set[str] = set()
+    framed_residuals: Set[str] = set(subject_residues)
     pending: List[int] = []
     last_claim: Optional[int] = None
     for index, sentence in enumerate(sentences):
@@ -731,7 +779,9 @@ def ground_reply(
         unscorable: List[str] = []
         sentence_subject = _subject_head(scored_text)
         if is_fragment_row:
-            clause_texts = [(scored_text, True)]
+            clause_texts = [
+                (scored_text, scored_text not in subject_residues)
+            ]
         else:
             clause_texts = [
                 (clause, False) for clause in _clauses(scored_text)

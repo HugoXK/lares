@@ -100,7 +100,7 @@ class GroundingTests(unittest.TestCase):
         self.assertEqual(result["grounding"]["policy"], "token-coverage")
         # Bumped to 2: `is_claim` became `claim_remainder` and the scoring
         # now runs on the peeled clause, so pre/post audit rows differ.
-        self.assertEqual(result["grounding"]["policy_version"], "2")
+        self.assertEqual(result["grounding"]["policy_version"], "3")
         sentence = result["grounding"]["sentences"][0]
         self.assertTrue(sentence["supported"])
         self.assertEqual(sentence["citations"][0]["role"], "primary")
@@ -865,3 +865,86 @@ class ResidueClaimTests(unittest.TestCase):
         self.assertEqual(
             [c["memory_id"] for c in result["citations"]], ["m0", "m1"]
         )
+
+class PhaticSubjectTests(unittest.TestCase):
+    """A phatic word behind a third-person subject is still an assertion.
+
+    ``Mira is a doctor. He is back.`` used to drop ``He is back.`` as a
+    pleasantry, so the reply stayed ``grounded`` and cited ``m0`` for a memory
+    that says nothing about it; ``Mira is a doctor. He is a doctor.`` was worse:
+    the one content token (``doctor``) was scored as a fragment with the subject
+    guard switched off, so a third-person pronoun borrowed a named subject
+    (#281 round 9).
+    """
+
+    DOC = "Mira is a doctor."
+    PHATIC_ADJECTIVES = (
+        "back", "fine", "okay", "ok", "here", "ready", "home", "awake",
+        "alive", "done", "tired", "late", "early", "busy", "hungry", "sad",
+        "happy",
+    )
+
+    def _result(self, reply, relics=None):
+        return ground_reply(reply, relics or [candidate("m0", self.DOC)])
+
+    def test_third_person_phatic_predicate_fails_closed(self):
+        # Lead's 17-word matrix: 6 used to fail open (back/fine/okay/ok/here/
+        # ready); none may now leave the reply grounded with a citation.
+        for adjective in self.PHATIC_ADJECTIVES:
+            reply = "Mira is a doctor. He is {}.".format(adjective)
+            with self.subTest(adjective=adjective):
+                result = self._result(reply)
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+                row = next(
+                    row
+                    for row in result["grounding"]["sentences"]
+                    if row["text"] != self.DOC
+                )
+                self.assertIsNot(row["supported"], True)
+
+    def test_third_person_pronoun_does_not_borrow_a_named_subject(self):
+        for reply in (
+            "Mira is a doctor. He is a doctor.",
+            "Mira is a doctor. She is a doctor.",
+            "Mira is a doctor. They are doctors.",
+        ):
+            with self.subTest(reply=reply):
+                result = self._result(reply)
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(result["grounding"]["support_rate"], 0.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+
+    def test_named_subject_phatic_predicate_fails_closed(self):
+        # The first sentence is still carried by m0, so the reply is partial,
+        # never grounded: "Sam is back." has no relic of its own.
+        result = self._result("Mira is a doctor. Sam is back.")
+        self.assertEqual(result["grounding"]["status"], "partial")
+        row = next(
+            row
+            for row in result["grounding"]["sentences"]
+            if row["text"] != self.DOC
+        )
+        self.assertIs(row["supported"], False)
+
+    def test_first_and_second_person_pleasantries_stay_free(self):
+        for reply in ("I'm here.", "You're back.", "Thanks!", "Good morning."):
+            with self.subTest(reply=reply):
+                result = self._result(reply)
+                self.assertEqual(result["grounding"]["status"], "no_claims")
+                self.assertEqual(result["citations"], [])
+
+    def test_dead_fragment_behaviour_is_unchanged(self):
+        # The round-5/6 residue rule is correct and must not be over-tightened
+        # by this round: "Dead." stays unsupported; "Dead now." stays partial
+        # with the citation coming only from the relic sentence.
+        dead = self._result("Mira is a doctor. Dead.")
+        self.assertEqual(dead["grounding"]["status"], "unsupported")
+        self.assertEqual([c["memory_id"] for c in dead["citations"]], [])
+        now = self._result("Mira is a doctor. Dead now.")
+        self.assertEqual(now["grounding"]["status"], "partial")
+        self.assertEqual([c["memory_id"] for c in now["citations"]], ["m0"])
