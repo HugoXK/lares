@@ -4,10 +4,13 @@ import json
 import os
 import re
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+from lares.config import Config
 from lares.fixtures import (
     ChatRequest,
     Fixture,
@@ -15,6 +18,9 @@ from lares.fixtures import (
     FixtureStore,
     MissingFixture,
 )
+from lares.llm import FallbackGateway, FixtureGateway, RetryingGateway, build_gateway
+from lares.memory import Memory
+from lares.persona import PersonaSpec
 
 CHAT_DIR = os.path.join(os.path.dirname(__file__), "fixtures", "chat")
 SECRETS = r"sk-[A-Za-z0-9_-]{8,}|Authorization\s*:|@[A-Za-z0-9.-]+\.(com|cn)"
@@ -155,3 +161,187 @@ class FixtureReplayTests(unittest.TestCase):
         path.write_text(json.dumps(document), encoding="utf-8")
         with self.assertRaises(FixtureError):
             self.store.replay(request)
+
+
+class _RecordingLeaf:
+    """A leaf that counts entries; ``reply`` raises so a call is undeniable."""
+
+    name = "recording-leaf"
+    provider = "test"
+
+    def __init__(self):
+        self.reply_calls = 0
+        self.stream_calls = 0
+
+    def reply(self, spec, memories, user_text, history=()):
+        self.reply_calls += 1
+        raise AssertionError("the leaf must not be entered in replay mode")
+
+    def stream_reply(self, spec, memories, user_text, history=()):
+        self.stream_calls += 1
+        raise AssertionError("the leaf must not be entered in replay mode")
+
+
+class _AnsweringLeaf:
+    """A leaf that answers and counts; used to prove record mode writes once."""
+
+    name = "answering-leaf"
+    provider = "test"
+
+    def __init__(self, text="I'm here. Tell me how today felt."):
+        self.text = text
+        self.reply_calls = 0
+
+    def reply(self, spec, memories, user_text, history=()):
+        self.reply_calls += 1
+        return self.text
+
+    def stream_reply(self, spec, memories, user_text, history=()):
+        self.reply_calls += 1
+        # Keep the spaces: a chunk boundary is not a licence to drop them.
+        yield from re.findall(r"\S+\s*", self.text)
+
+
+class FixtureGatewayTests(unittest.TestCase):
+    """Slice b: the gateway is the one production call site (#69)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = FixtureStore(self.tmp.name)
+        self.spec = PersonaSpec(name="Miso", greeting="I'm here.")
+        self.memories = [Memory(id="m1", kind="preference", text="I prefer tea.")]
+
+    def _gateway(self, store, mode, inner=None):
+        return FixtureGateway(store, mode=mode, inner=inner, model="gpt-4o-mini")
+
+    def test_replay_answers_from_the_fixture_without_entering_the_leaf(self):
+        leaf = _RecordingLeaf()
+        gateway = self._gateway(self.store, "replay", inner=leaf)
+        self.store.record(
+            gateway.request_for(self.spec, self.memories, "hi"), "recorded answer"
+        )
+
+        self.assertEqual(gateway.reply(self.spec, self.memories, "hi"), "recorded answer")
+        self.assertEqual(leaf.reply_calls, 0)
+
+    def test_replay_of_an_empty_directory_raises_missing_fixture(self):
+        leaf = _RecordingLeaf()
+        empty = tempfile.mkdtemp()
+        self.addCleanup(os.rmdir, empty)
+        gateway = self._gateway(FixtureStore(empty), "replay", inner=leaf)
+
+        with self.assertRaises(MissingFixture):
+            gateway.reply(self.spec, self.memories, "hi")
+        with self.assertRaises(MissingFixture):
+            list(gateway.stream_reply(self.spec, self.memories, "hi"))
+        self.assertEqual((leaf.reply_calls, leaf.stream_calls), (0, 0))
+
+    def test_replay_never_holds_a_leaf_even_when_the_composite_has_one(self):
+        config = Config(fixture_mode="replay", fixture_dir=self.tmp.name,
+                        model_base_url="http://127.0.0.1:9", model_api_key="k")
+        gateway = build_gateway(config, fixture_store=self.store)
+
+        self.assertIsInstance(gateway, FixtureGateway)
+        self.assertIsNone(gateway.inner, "replay must not keep a network-capable leaf")
+        with self.assertRaises(MissingFixture):
+            gateway.reply(self.spec, self.memories, "hi")
+
+    def test_the_fixture_wrapper_sits_outside_retry_and_fallback(self):
+        config = Config(
+            fixture_mode="record",
+            fixture_dir=self.tmp.name,
+            model_retries=2,
+            model_base_url="http://127.0.0.1:9",
+            model_api_key="k",
+            model_fallback_base_url="http://127.0.0.1:8",
+            model_fallback_api_key="k2",
+        )
+        gateway = build_gateway(config, fixture_store=self.store)
+
+        self.assertIsInstance(gateway, FixtureGateway)
+        # FallbackGateway is applied last, so it is the outermost leaf wrapper;
+        # both of its arms carry their own RetryingGateway. The fixture wrapper
+        # must still sit above all of it.
+        self.assertIsInstance(gateway.inner, FallbackGateway)
+        self.assertIsInstance(gateway.inner.primary, RetryingGateway)
+        self.assertIsInstance(gateway.inner.secondary, RetryingGateway)
+
+    def test_record_writes_exactly_one_fixture_per_logical_call(self):
+        leaf = _AnsweringLeaf()
+        gateway = self._gateway(self.store, "record", inner=leaf)
+
+        self.assertEqual(gateway.reply(self.spec, self.memories, "hi"), leaf.text)
+        self.assertEqual(leaf.reply_calls, 1)
+        names = [name for name in os.listdir(self.tmp.name) if name.endswith(".json")]
+        self.assertEqual(len(names), 1)
+
+        # Replaying the same logical call reads that row back: no second write.
+        replay = self._gateway(FixtureStore(self.tmp.name), "replay")
+        self.assertEqual(replay.reply(self.spec, self.memories, "hi"), leaf.text)
+        self.assertEqual(
+            len([n for n in os.listdir(self.tmp.name) if n.endswith(".json")]), 1
+        )
+
+    def test_record_streams_the_chunks_and_stores_them(self):
+        leaf = _AnsweringLeaf("I'm here. Tell me how today felt.")
+        gateway = self._gateway(self.store, "record", inner=leaf)
+
+        chunks = list(gateway.stream_reply(self.spec, self.memories, "hi"))
+        self.assertEqual("".join(chunks), leaf.text)
+        request = gateway.request_for(self.spec, self.memories, "hi", ())
+        self.assertEqual(self.store.load(request).chunks, tuple(chunks))
+
+
+class FixtureConfigTests(unittest.TestCase):
+    """The mode is config, not an env read at the call site (#69)."""
+
+    def test_defaults_are_off_and_the_shipped_fixture_directory(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            config = Config.from_env()
+        self.assertEqual(config.fixture_mode, "off")
+        self.assertEqual(config.fixture_dir, "tests/fixtures/chat")
+
+    def test_unknown_mode_fails_at_startup_not_on_the_first_chat_call(self):
+        with mock.patch.dict(
+            os.environ, {"LARES_FIXTURE_MODE": "replayy"}, clear=True
+        ):
+            with self.assertRaises(ValueError) as caught:
+                Config.from_env()
+        self.assertIn("LARES_FIXTURE_MODE", str(caught.exception))
+
+    def test_replay_mode_is_read_from_the_environment(self):
+        with mock.patch.dict(
+            os.environ,
+            {"LARES_FIXTURE_MODE": "Replay", "LARES_FIXTURE_DIR": "/tmp/x"},
+            clear=True,
+        ):
+            config = Config.from_env()
+        self.assertEqual(config.fixture_mode, "replay")
+        self.assertEqual(config.fixture_dir, "/tmp/x")
+
+
+class DemoStaysDeterministicTests(unittest.TestCase):
+    """Acceptance 3: `lares demo` runs on the reference path, fixture mode off."""
+
+    def test_demo_ignores_fixture_configuration_entirely(self):
+        env = dict(os.environ)
+        env.pop("LARES_MODEL_BASE_URL", None)
+        env.pop("LARES_MODEL_API_KEY", None)
+        # Replay pointed at a directory that does not exist: any call through
+        # FixtureGateway would raise MissingFixture and fail the demo.
+        env["LARES_FIXTURE_MODE"] = "replay"
+        env["LARES_FIXTURE_DIR"] = os.path.join(env["TMPDIR"] if "TMPDIR" in env else "/tmp",
+                                                "lares-no-fixtures-here")
+        run = subprocess.run(
+            [sys.executable, "-m", "lares", "demo"],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("Lares reference demo", run.stdout)
+        self.assertNotIn("MissingFixture", run.stdout + run.stderr)
+        self.assertFalse(os.path.isdir(env["LARES_FIXTURE_DIR"]))

@@ -24,6 +24,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Seque
 
 from .config import Config
 from .errors import UpstreamError
+from .fixtures import ChatRequest, FixtureStore
 from .memory import Memory
 from .persona import PersonaSpec
 from .tracing import current_collector, record_prompt
@@ -627,6 +628,95 @@ class OpenAICompatibleGateway:
 
 
 
+class FixtureGateway:
+    """Record chat calls to, or replay them from, a ``FixtureStore`` (#69).
+
+    ``replay`` is the whole point: it answers only from the store and holds no
+    leaf at all, so a missing recording raises ``MissingFixture`` instead of
+    quietly reaching the network. ``record`` passes the call to the leaf and
+    writes one redacted fixture afterwards.
+
+    It is composed *outside* ``RetryingGateway``/``FallbackGateway`` on purpose:
+    a retry then re-reads the same fixture rather than writing a second one, so
+    the recording stays one row per logical prompt.
+    """
+
+    def __init__(
+        self,
+        store: FixtureStore,
+        *,
+        mode: str,
+        inner: Optional[ModelGateway] = None,
+        model: str = "fixture",
+        temperature: float = 0.85,
+        max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+    ) -> None:
+        if mode not in ("record", "replay"):
+            raise ValueError("fixture mode must be record or replay")
+        if mode == "record" and inner is None:
+            raise ValueError("record mode needs a leaf gateway to record from")
+        self.store = store
+        self.mode = mode
+        self.inner = inner
+        self.model = model
+        self.temperature = temperature
+        self.max_history_chars = max_history_chars
+        self.name = f"fixture({mode})"
+        self.provider = getattr(inner, "provider", "fixture") if inner else "fixture"
+
+    def request_for(
+        self,
+        spec: PersonaSpec,
+        memories: Sequence[Memory],
+        user_text: str,
+        history: Sequence[Mapping[str, Any]] = (),
+    ) -> ChatRequest:
+        messages = _record_prompt(
+            spec,
+            memories,
+            user_text,
+            history,
+            model=self.model,
+            max_history_chars=self.max_history_chars,
+        )
+        return ChatRequest(
+            model=self.model, messages=messages, temperature=self.temperature
+        )
+
+    def reply(
+        self,
+        spec: PersonaSpec,
+        memories: Sequence[Memory],
+        user_text: str,
+        history: Sequence[Mapping[str, Any]] = (),
+    ) -> str:
+        request = self.request_for(spec, memories, user_text, history)
+        if self.mode == "replay":
+            return self.store.replay(request)
+        assert self.inner is not None
+        reply = self.inner.reply(spec, memories, user_text, history)
+        self.store.record(request, reply)
+        return reply
+
+    def stream_reply(
+        self,
+        spec: PersonaSpec,
+        memories: Sequence[Memory],
+        user_text: str,
+        history: Sequence[Mapping[str, Any]] = (),
+    ) -> Iterator[str]:
+        request = self.request_for(spec, memories, user_text, history)
+        if self.mode == "replay":
+            yield from self.store.replay_stream(request)
+            return
+        assert self.inner is not None
+        chunks: List[str] = []
+        for chunk in self.inner.stream_reply(spec, memories, user_text, history):
+            chunks.append(chunk)
+            yield chunk
+        self.store.record(request, "".join(chunks), chunks=chunks)
+
+
 def build_gateway(
     config: Optional[Config] = None,
     *,
@@ -635,6 +725,7 @@ def build_gateway(
     model: Optional[str] = None,
     timeout: Optional[float] = None,
     usage_recorder: Optional[Any] = None,
+    fixture_store: Optional[FixtureStore] = None,
 ) -> ModelGateway:
     """Build a gateway from explicit values or a ``Config``.
 
@@ -645,6 +736,10 @@ def build_gateway(
     ``usage_recorder`` observes each **leaf** provider call. Wrapping the leaf
     rather than the composite is what makes a retry and a fallback produce
     separate ledger rows with the model that actually answered.
+
+    ``fixture_store`` (with ``Config.fixture_mode``) wraps the finished
+    composite: outside the retry and fallback wrappers, so a retry re-reads a
+    fixture instead of writing a second one (#69).
     """
 
     resolved_base = base_url or (config.model_base_url if config else None)
@@ -697,6 +792,21 @@ def build_gateway(
                 secondary, retries=retries, backoff=backoff
             )
         primary = FallbackGateway(primary, secondary)
+
+    mode = config.fixture_mode if config is not None else "off"
+    if mode != "off":
+        store = fixture_store
+        if store is None:
+            directory = config.fixture_dir if config is not None else "tests/fixtures/chat"
+            store = FixtureStore(directory)
+        primary = FixtureGateway(
+            store,
+            mode=mode,
+            # Replay holds no leaf: "never calls the network" is a property of
+            # the object graph, not of a branch someone can forget to take.
+            inner=primary if mode == "record" else None,
+            model=resolved_model,
+        )
 
     return primary
 

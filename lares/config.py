@@ -141,6 +141,8 @@ class Config:
     model_fallback_api_key: Optional[str] = None
     model_fallback_name: Optional[str] = None
     stream_include_usage: bool = True
+    fixture_dir: str = "tests/fixtures/chat"
+    fixture_mode: str = "off"
     usage_ledger: bool = False
     budget_mode: str = "off"
     budget_period: str = "month"
@@ -186,6 +188,12 @@ class Config:
             raise ValueError(
                 "LARES_BUDGET_PERIOD must be day, month, or total"
             )
+        # #69: an unknown fixture mode must fail here, at startup, not on the
+        # first chat call -- a typo that silently reverted to `off` would let a
+        # recorded scenario quietly go back to the live gateway.
+        fixture_mode = os.getenv("LARES_FIXTURE_MODE", "off").strip().lower()
+        if fixture_mode not in ("off", "record", "replay"):
+            raise ValueError("LARES_FIXTURE_MODE must be off, record, or replay")
         return cls(
             host=os.getenv("LARES_HOST", "127.0.0.1"),
             port=_env_int("LARES_PORT", 8787),
@@ -230,6 +238,8 @@ class Config:
             model_fallback_api_key=os.getenv("LARES_MODEL_FALLBACK_API_KEY") or None,
             model_fallback_name=os.getenv("LARES_MODEL_FALLBACK_NAME") or None,
             stream_include_usage=_env_bool("LARES_STREAM_INCLUDE_USAGE", True),
+            fixture_dir=os.getenv("LARES_FIXTURE_DIR") or "tests/fixtures/chat",
+            fixture_mode=fixture_mode,
             usage_ledger=_env_bool("LARES_USAGE_LEDGER", False),
             budget_mode=budget_mode,
             budget_period=budget_period,
