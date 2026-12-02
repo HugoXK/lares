@@ -7,6 +7,12 @@ record.
 
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
+- **Character cards (#32)**: `lares character lint|diff|import` checks a
+  native or SillyTavern V2/V3 card offline and JSON-first; importing flattens
+  `character_book` entries into `canon` exactly once, so re-importing an
+  exported card is a fixed point, and a non-integer `boundaries.min_age`
+  (`"18"`, `["18"]`, `"abc"`, `true`) is a `boundaries.min_age` finding instead
+  of an escaping `TypeError`/`ValueError`.
 - **Proactive fatigue policy (#38)**: `lares.proactive.decide()` returns one
   explainable `Decision` per candidate, naming the first gate that fired
   (`opt_out`, `muted`, `snoozed`, `quiet_hours`, `budget`, `gap`, `fatigued`,

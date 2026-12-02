@@ -53,6 +53,21 @@ DEFAULT_BOUNDARIES: Dict[str, Any] = {
 }
 
 
+def parse_min_age(value: Any) -> Optional[int]:
+    """Return ``value`` as an age, or ``None`` when it is not an integer.
+
+    Card boundaries come from user files, so a string, a list or a bool must
+    become a finding rather than a ``TypeError``/``ValueError`` escaping
+    ``lint_card``. ``bool`` is excluded on purpose: ``True`` is not an age.
+    """
+
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
 def _as_list(value: Any) -> List[str]:
     """Normalise a card field that may be a string, list, or ``None``."""
 
@@ -127,7 +142,11 @@ class PersonaSpec:
                 if not content:
                     continue
                 label = ", ".join(_as_list(keys)) or str(entry.get("comment") or "lore")
-                canon.append(f"{label}: {content}" if label else content)
+                line = f"{label}: {content}" if label else content
+                if line not in canon:
+                    # Re-importing an exported card must not grow ``canon``:
+                    # the book entry was already flattened on the first pass.
+                    canon.append(line)
 
         examples: List[Dict[str, str]] = []
         for item in _as_list(data.get("mes_example")):
@@ -163,8 +182,10 @@ class PersonaSpec:
             issues.append("voice.system_prompt and traits.personality are both empty")
         if not self.canon:
             issues.append("canon is empty; persona consistency cannot be evaluated")
-        min_age = int(self.boundaries.get("min_age", 18) or 0)
-        if min_age < 18:
+        min_age = parse_min_age(self.boundaries.get("min_age", 18))
+        if min_age is None:
+            issues.append("boundaries.min_age must be an integer")
+        elif min_age < 18:
             issues.append("boundaries.min_age must be >= 18 for the default policy")
         return issues
 
