@@ -85,10 +85,12 @@ class TeenPolicyTests(unittest.TestCase):
     def test_effective_quiet_applies_the_floor_when_no_window_is_asked_for(self):
         self.assertEqual(effective_quiet(Policy(teen=True), (0, 0)), (21, 8))
 
-    def test_effective_quiet_does_not_touch_a_daytime_window(self):
-        # quiet is documented as a night window; a non-wrapping window is a
-        # caller bug and teen mode leaves it exactly as asked.
-        self.assertEqual(effective_quiet(Policy(teen=True), (13, 14)), (13, 14))
+    def test_effective_quiet_fails_closed_on_a_daytime_window(self):
+        # quiet arrives in the request body, so a teen client must not be able
+        # to trade the 21:00-08:00 floor for a narrow daytime window.
+        self.assertEqual(effective_quiet(Policy(teen=True), (13, 14)), (21, 8))
+        self.assertEqual(effective_quiet(Policy(teen=True), (0, 8)), (21, 8))
+        self.assertEqual(effective_quiet(Policy(teen=False), (13, 14)), (13, 14))
 
 
 if __name__ == "__main__":

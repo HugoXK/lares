@@ -48,6 +48,11 @@ class NullProviderTests(unittest.TestCase):
         self.assertEqual(provider.verify({}, None)["result"], "unknown")
         self.assertEqual(provider.verify({}, b"")["result"], "unknown")
 
+    def test_null_provider_takes_the_region_threshold_and_still_says_unknown(self):
+        verdict = NullProvider().verify({"id": "u1"}, None, min_age=21)
+        self.assertEqual(verdict["result"], "unknown")
+        self.assertIsNone(verdict["expires_at"])
+
 
 class GateTests(unittest.TestCase):
     def test_no_record_treats_the_user_as_a_minor(self):
@@ -79,7 +84,12 @@ class GateTests(unittest.TestCase):
 
     def test_unexpired_adult_opens_the_gate(self):
         decision = decide(
-            {"result": "verified_adult", "method": "self_declared", "expires_at": NOW + 1},
+            {
+                "result": "verified_adult",
+                "method": "self_declared",
+                "min_age": 18,
+                "expires_at": NOW + 1,
+            },
             now=NOW,
             region="US",
             matrix=matrix(),
@@ -90,7 +100,12 @@ class GateTests(unittest.TestCase):
 
     def test_expired_adult_re_requires_verification(self):
         decision = decide(
-            {"result": "verified_adult", "method": "document", "expires_at": NOW - 1},
+            {
+                "result": "verified_adult",
+                "method": "document",
+                "min_age": 18,
+                "expires_at": NOW - 1,
+            },
             now=NOW,
             region="US",
             matrix=matrix(),
@@ -101,7 +116,12 @@ class GateTests(unittest.TestCase):
 
     def test_expiry_is_inclusive_fail_closed(self):
         decision = decide(
-            {"result": "verified_adult", "method": "document", "expires_at": NOW},
+            {
+                "result": "verified_adult",
+                "method": "document",
+                "min_age": 18,
+                "expires_at": NOW,
+            },
             now=NOW,
             region="US",
             matrix=matrix(),
@@ -111,7 +131,7 @@ class GateTests(unittest.TestCase):
 
     def test_adult_without_an_expiry_is_not_trusted(self):
         decision = decide(
-            {"result": "verified_adult", "method": "document"},
+            {"result": "verified_adult", "method": "document", "min_age": 18},
             now=NOW,
             region="US",
             matrix=matrix(),
@@ -121,7 +141,12 @@ class GateTests(unittest.TestCase):
 
     def test_a_method_weaker_than_the_region_requirement_is_not_enough(self):
         decision = decide(
-            {"result": "verified_adult", "method": "self_declared", "expires_at": NOW + 1},
+            {
+                "result": "verified_adult",
+                "method": "self_declared",
+                "min_age": 18,
+                "expires_at": NOW + 1,
+            },
             now=NOW,
             region="DE",
             matrix=matrix(),
@@ -129,6 +154,49 @@ class GateTests(unittest.TestCase):
         self.assertFalse(decision.adult)
         self.assertTrue(decision.teen)
         self.assertEqual(decision.reason, "level_insufficient")
+
+    def test_an_adult_proof_below_the_region_min_age_is_rejected(self):
+        decision = decide(
+            {
+                "result": "verified_adult",
+                "method": "self_declared",
+                "min_age": 18,
+                "expires_at": NOW + 1,
+            },
+            now=NOW,
+            region="KR",
+            matrix=matrix(),
+        )
+        self.assertFalse(decision.adult)
+        self.assertTrue(decision.teen)
+        self.assertEqual(decision.reason, "threshold_unverified")
+        self.assertEqual(decision.min_age, 19)
+
+    def test_an_adult_proof_at_the_region_min_age_opens_that_region(self):
+        decision = decide(
+            {
+                "result": "verified_adult",
+                "method": "self_declared",
+                "min_age": 19,
+                "expires_at": NOW + 1,
+            },
+            now=NOW,
+            region="KR",
+            matrix=matrix(),
+        )
+        self.assertTrue(decision.adult)
+        self.assertEqual(decision.reason, "verified")
+
+    def test_a_legacy_adult_event_without_a_min_age_is_rejected(self):
+        decision = decide(
+            {"result": "verified_adult", "method": "document", "expires_at": NOW + 1},
+            now=NOW,
+            region="US",
+            matrix=matrix(),
+        )
+        self.assertFalse(decision.adult)
+        self.assertTrue(decision.teen)
+        self.assertEqual(decision.reason, "threshold_unverified")
 
     def test_a_failed_verification_never_deletes_the_account(self):
         repo = InMemoryRepository()
@@ -156,35 +224,39 @@ class GateTests(unittest.TestCase):
 
 
 class RegionMatrixTests(unittest.TestCase):
-    def test_unknown_region_resolves_to_the_strictest_entry(self):
+    def test_unknown_region_composes_the_strictest_row_per_component(self):
+        # US 18/self_declared, DE 18/document, KR 19/self_declared: the composed
+        # row takes the strictest value of each component, not one market's row.
         key, entry = resolve_region(matrix(), "ZZ")
+        self.assertEqual(key, "ZZ")
         self.assertEqual(entry["min_age"], 19)
-        self.assertEqual(entry["required_level"], "self_declared")
-        self.assertEqual(key, "KR")
+        self.assertEqual(entry["required_level"], "document")
 
-    def test_strictest_breaks_min_age_ties_by_level(self):
+    def test_the_composed_row_never_understates_any_component(self):
         key, entry = resolve_region(
             matrix(
                 regions={
                     "AA": {"min_age": 18, "required_level": "self_declared"},
-                    "BB": {"min_age": 18, "required_level": "document"},
-                    "CC": {"min_age": 17, "required_level": "vendor"},
+                    "BB": {"min_age": 17, "required_level": "document"},
+                    "CC": {"min_age": 16, "required_level": "vendor"},
                 }
             ),
             "ZZ",
         )
-        self.assertEqual(key, "BB")
-        self.assertEqual(entry["required_level"], "document")
+        self.assertEqual(key, "ZZ")
+        self.assertEqual(entry["min_age"], 18)
+        self.assertEqual(entry["required_level"], "vendor")
 
-    def test_strictest_is_stable_across_insertion_order(self):
+    def test_the_composed_row_is_stable_across_insertion_order(self):
         forward = {
             "AA": {"min_age": 19, "required_level": "document"},
-            "BB": {"min_age": 19, "required_level": "document"},
+            "BB": {"min_age": 18, "required_level": "vendor"},
         }
         backward = {"BB": forward["BB"], "AA": forward["AA"]}
-        first = resolve_region(matrix(regions=forward), "ZZ")[0]
-        second = resolve_region(matrix(regions=backward), "ZZ")[0]
-        self.assertEqual(first, second)
+        self.assertEqual(
+            resolve_region(matrix(regions=forward), "ZZ"),
+            resolve_region(matrix(regions=backward), "ZZ"),
+        )
 
     def test_known_region_is_returned_verbatim(self):
         key, entry = resolve_region(matrix(), "de")
@@ -213,6 +285,27 @@ class RegionMatrixTests(unittest.TestCase):
             self.assertGreaterEqual(entry["min_age"], 16)
             self.assertIn(entry["required_level"], ("none", "self_declared", "document", "vendor"))
 
+    def test_duplicate_region_keys_with_conflicting_rows_are_rejected(self):
+        conflicting = matrix(
+            regions={
+                "us": {"min_age": 18, "required_level": "self_declared"},
+                "US": {"min_age": 21, "required_level": "vendor"},
+            }
+        )
+        with self.assertRaises(ValueError):
+            resolve_region(conflicting, "US")
+
+    def test_duplicate_region_keys_with_equal_rows_collapse_to_one(self):
+        duplicated = matrix(
+            regions={
+                "us": {"min_age": 18, "required_level": "self_declared"},
+                "US": {"min_age": 18, "required_level": "self_declared"},
+            }
+        )
+        name, entry = resolve_region(duplicated, "US")
+        self.assertEqual(name, "US")
+        self.assertEqual(entry, {"min_age": 18, "required_level": "self_declared"})
+
     def test_a_malformed_matrix_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "bad.json")
@@ -235,12 +328,19 @@ class RegionMatrixTests(unittest.TestCase):
         self.assertTrue(policy.teen)
         self.assertEqual(policy.min_age, 18)
         self.assertEqual(policy.region, "US")
-        self.assertFalse(decide(
-            {"result": "verified_adult", "method": "self_declared", "expires_at": NOW + 1},
-            now=NOW,
-            region="US",
-            matrix=matrix(),
-        ).teen)
+        self.assertFalse(
+            decide(
+                {
+                    "result": "verified_adult",
+                    "method": "self_declared",
+                    "min_age": 18,
+                    "expires_at": NOW + 1,
+                },
+                now=NOW,
+                region="US",
+                matrix=matrix(),
+            ).teen
+        )
 
 
 class AgeVerificationParsingTests(unittest.TestCase):
@@ -248,9 +348,68 @@ class AgeVerificationParsingTests(unittest.TestCase):
         parsed = AgeVerification.from_mapping({"result": "ADULT", "method": "x"})
         self.assertEqual(parsed.result, "unknown")
 
+    def test_an_unparseable_expiry_fails_closed_instead_of_raising(self):
+        parsed = AgeVerification.from_mapping(
+            {"result": "verified_adult", "method": "document", "expires_at": "never"}
+        )
+        self.assertIsNone(parsed.expires_at)
+        decision = decide(
+            {
+                "result": "verified_adult",
+                "method": "document",
+                "min_age": 18,
+                "expires_at": "never",
+            },
+            now=NOW,
+            region="US",
+            matrix=matrix(),
+        )
+        self.assertFalse(decision.adult)
+        self.assertTrue(decision.teen)
+        self.assertEqual(decision.reason, "missing_expiry")
+
+    def test_a_boolean_or_non_finite_expiry_is_not_a_timestamp(self):
+        for bad in (True, float("nan"), float("inf"), [1], object()):
+            with self.subTest(expires_at=bad):
+                parsed = AgeVerification.from_mapping(
+                    {"result": "verified_adult", "method": "document", "expires_at": bad}
+                )
+                self.assertIsNone(parsed.expires_at)
+
+    def test_a_non_mapping_verdict_falls_back_to_the_defaults(self):
+        for raw in (["verified_adult"], "verified_adult", 7):
+            with self.subTest(raw=raw):
+                parsed = AgeVerification.from_mapping(raw)
+                self.assertEqual(parsed.result, "unknown")
+                self.assertEqual(parsed.method, "none")
+                self.assertIsNone(parsed.expires_at)
+                self.assertIsNone(parsed.min_age)
+
+    def test_min_age_is_parsed_or_fails_closed(self):
+        self.assertEqual(
+            AgeVerification.from_mapping({"min_age": 19}).min_age, 19
+        )
+        self.assertEqual(
+            AgeVerification.from_mapping({"min_age": "19"}).min_age, 19
+        )
+        for bad in (True, None, "nineteen", -1, 18.5, [19]):
+            with self.subTest(min_age=bad):
+                self.assertIsNone(AgeVerification.from_mapping({"min_age": bad}).min_age)
+
+    def test_a_numeric_string_expiry_is_still_accepted(self):
+        parsed = AgeVerification.from_mapping(
+            {"result": "verified_adult", "method": "document", "expires_at": str(NOW + 10)}
+        )
+        self.assertEqual(parsed.expires_at, NOW + 10)
+
     def test_unknown_levels_are_weaker_than_none(self):
         decision = decide(
-            {"result": "verified_adult", "method": "telepathy", "expires_at": NOW + 1},
+            {
+                "result": "verified_adult",
+                "method": "telepathy",
+                "min_age": 18,
+                "expires_at": NOW + 1,
+            },
             now=NOW,
             region="US",
             matrix=matrix(),
@@ -308,24 +467,132 @@ class AgeEventContract:
         payload = record_verification(
             self.repo,
             "u1",
-            {"result": "verified_adult", "method": "document", "expires_at": NOW + 1},
+            {
+                "result": "verified_adult",
+                "method": "document",
+                "min_age": 18,
+                "expires_at": NOW + 1,
+            },
             evidence=b"PASSPORT-1234",
             now=NOW,
         )
         self.assertEqual(
             set(payload),
-            {"user_id", "result", "method", "evidence_sha256", "verified_at", "expires_at"},
+            {
+                "user_id",
+                "result",
+                "method",
+                "evidence_sha256",
+                "verified_at",
+                "expires_at",
+                "min_age",
+                "matrix_version",
+            },
         )
+        self.assertEqual(payload["matrix_version"], load_matrix()["version"])
         events = self.repo.list_events(owner_id="u1", limit=10)
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["type"], EVENT_TYPE)
         self.assertEqual(events[0]["payload"], payload)
 
+    def test_payload_carries_the_min_age_the_proof_was_checked_against(self):
+        payload = record_verification(
+            self.repo,
+            "u1",
+            {
+                "result": "verified_adult",
+                "method": "document",
+                "min_age": 19,
+                "expires_at": NOW + 1,
+            },
+            now=NOW,
+        )
+        self.assertEqual(payload["min_age"], 19)
+
+    def test_payload_carries_the_matrix_version_it_was_recorded_under(self):
+        payload = record_verification(
+            self.repo,
+            "u1",
+            {
+                "result": "verified_adult",
+                "method": "document",
+                "min_age": 18,
+                "expires_at": NOW + 1,
+            },
+            now=NOW,
+            matrix_version=7,
+        )
+        self.assertEqual(payload["matrix_version"], 7)
+
+    def test_latest_verification_reads_through_the_parser(self):
+        self.repo.append_event(
+            {
+                "type": EVENT_TYPE,
+                "payload": {
+                    "user_id": "u-bad",
+                    "result": "verified_adult",
+                    "method": "document",
+                    "min_age": "nineteen",
+                    "expires_at": "never",
+                },
+                "session_id": None,
+                "created_at": NOW,
+            }
+        )
+        latest = latest_verification(self.repo, "u-bad")
+        self.assertIsNotNone(latest)
+        self.assertIsNone(latest.expires_at)
+        self.assertIsNone(latest.min_age)
+
+    def test_a_legacy_event_without_a_matrix_version_still_reads(self):
+        self.repo.append_event(
+            {
+                "type": EVENT_TYPE,
+                "payload": {
+                    "user_id": "u-legacy",
+                    "result": "verified_adult",
+                    "method": "document",
+                    "evidence_sha256": None,
+                    "verified_at": NOW,
+                    "expires_at": NOW + 60,
+                },
+                "session_id": None,
+                "created_at": NOW,
+            }
+        )
+        latest = latest_verification(self.repo, "u-legacy")
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest.result, "verified_adult")
+        self.assertEqual(latest.expires_at, NOW + 60)
+
+    def test_dsar_erasure_removes_the_age_verification(self):
+        record_verification(
+            self.repo,
+            "u-erase",
+            {
+                "result": "verified_adult",
+                "method": "document",
+                "min_age": 18,
+                "expires_at": NOW + 1,
+            },
+            evidence=b"PASSPORT-1234",
+            now=NOW,
+        )
+        self.assertIsNotNone(latest_verification(self.repo, "u-erase"))
+        erased = self.repo.hard_delete_user_data("u-erase")
+        self.assertGreaterEqual(erased.get("events", 0), 1)
+        self.assertIsNone(latest_verification(self.repo, "u-erase"))
+
     def test_serialized_event_carries_no_raw_evidence_or_birth_date(self):
         record_verification(
             self.repo,
             "u1",
-            {"result": "verified_adult", "method": "document", "expires_at": NOW + 1},
+            {
+                "result": "verified_adult",
+                "method": "document",
+                "min_age": 18,
+                "expires_at": NOW + 1,
+            },
             evidence=b"PASSPORT-1234",
             now=NOW,
         )
@@ -357,6 +624,14 @@ class AgeEventContract:
         self.assertEqual(hash_evidence(b"x"), hash_evidence(b"x"))
         self.assertNotEqual(hash_evidence(b"x"), hash_evidence(b"y"))
         self.assertIsNone(hash_evidence(None))
+        self.assertEqual(hash_evidence(bytearray(b"x")), hash_evidence(b"x"))
+        self.assertEqual(hash_evidence(memoryview(b"x")), hash_evidence(b"x"))
+
+    def test_hash_evidence_refuses_text_and_other_types(self):
+        for bad in ("PASSPORT-1234", 1234, ["x"], object()):
+            with self.subTest(evidence=bad):
+                with self.assertRaises(TypeError):
+                    hash_evidence(bad)
 
 
 class InMemoryAgeEventTests(AgeEventContract, unittest.TestCase):

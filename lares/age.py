@@ -1,15 +1,17 @@
 """Age assurance: provider port, adult gate, and the versioned regional matrix.
 
 Evidence is handled in memory only. One ``age_verification`` event stores
-``{user_id, result, method, evidence_sha256, verified_at, expires_at}``; the
-``user_id`` is the one identifier, matched by ``list_events(owner_id=...)`` and
-the DSAR hard delete. No evidence, birth date, document, or name is stored.
+``{user_id, result, method, evidence_sha256, verified_at, expires_at, min_age,
+matrix_version}``; the ``user_id`` is the one identifier, matched by
+``list_events(owner_id=...)`` and the DSAR hard delete. No evidence, birth date,
+document, or name is stored.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,8 +29,38 @@ MATRIX_PATH = Path(__file__).with_name("policies") / "age_matrix.json"
 
 
 class AgeAssurance(Protocol):
-    def verify(self, user: Mapping[str, Any], evidence: Optional[bytes] = None) -> Mapping[str, Any]:
+    def verify(
+        self,
+        user: Mapping[str, Any],
+        evidence: Optional[bytes] = None,
+        *,
+        min_age: int = 18,
+    ) -> Mapping[str, Any]:
         ...
+
+
+def _coerce_expiry(value: Any) -> Optional[float]:
+    """A usable timestamp, else ``None``: a provider cannot crash or fake a gate."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return None
+    return stamp if math.isfinite(stamp) else None
+
+
+def _coerce_min_age(value: Any) -> Optional[int]:
+    """The age a proof was checked against, else ``None``: never guess a threshold."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
 
 
 @dataclass(frozen=True)
@@ -36,25 +68,34 @@ class AgeVerification:
     result: str = RESULT_UNKNOWN
     method: str = "none"
     expires_at: Optional[float] = None
+    min_age: Optional[int] = None
 
     @classmethod
     def from_mapping(cls, raw: Optional[Mapping[str, Any]]) -> "AgeVerification":
         if isinstance(raw, cls):
             return raw
-        result, expires_at = (raw or {}).get("result"), (raw or {}).get("expires_at")
+        fields = raw if isinstance(raw, Mapping) else {}
+        result = fields.get("result")
         if result not in (RESULT_ADULT, RESULT_MINOR, RESULT_UNKNOWN):
             result = RESULT_UNKNOWN
         return cls(
             result=result,
-            method=str((raw or {}).get("method") or "none"),
-            expires_at=None if expires_at is None else float(expires_at),
+            method=str(fields.get("method") or "none"),
+            expires_at=_coerce_expiry(fields.get("expires_at")),
+            min_age=_coerce_min_age(fields.get("min_age")),
         )
 
 
 class NullProvider:
     """Offline default: no vendor is contracted, so nothing is verified."""
 
-    def verify(self, user: Mapping[str, Any], evidence: Optional[bytes] = None) -> Dict[str, Any]:
+    def verify(
+        self,
+        user: Mapping[str, Any],
+        evidence: Optional[bytes] = None,
+        *,
+        min_age: int = 18,
+    ) -> Dict[str, Any]:
         return {"result": RESULT_UNKNOWN, "method": "none", "expires_at": None}
 
 
@@ -67,6 +108,7 @@ class AgeDecision:
     min_age: int
     required_level: str
     method: str
+    min_age_verified: Optional[int]
     region: str
     resolved_region: str
     matrix_version: int
@@ -76,8 +118,9 @@ class AgeDecision:
 def hash_evidence(evidence: Optional[bytes]) -> Optional[str]:
     if evidence is None:
         return None
-    raw = evidence.encode("utf-8") if isinstance(evidence, str) else bytes(evidence)
-    return hashlib.sha256(raw).hexdigest()
+    if not isinstance(evidence, (bytes, bytearray, memoryview)):
+        raise TypeError("evidence must be bytes, bytearray, or memoryview")
+    return hashlib.sha256(bytes(evidence)).hexdigest()
 
 
 def _clean_matrix(raw: Any) -> Dict[str, Any]:
@@ -98,7 +141,13 @@ def _clean_matrix(raw: Any) -> Dict[str, Any]:
         bad_age = isinstance(min_age, bool) or not isinstance(min_age, int) or min_age < 0
         if bad_age or level not in LEVELS:
             raise ValueError(f"age matrix {name} has an invalid min_age or level")
-        cleaned[name] = {"min_age": min_age, "required_level": level}
+        row = {"min_age": min_age, "required_level": level}
+        if name in cleaned:
+            # "us" and "US" are the same market: only an exact duplicate is fine.
+            if cleaned[name] != row:
+                raise ValueError(f"age matrix {name} is defined twice with different rows")
+            continue
+        cleaned[name] = row
     return {"version": version, "regions": cleaned}
 
 
@@ -110,14 +159,18 @@ def load_matrix(path: Optional[str] = None) -> Dict[str, Any]:
         raise ValueError(f"cannot read age matrix {target}: {error}") from error
 
 
-def _strictest(regions):
-    best = None
-    for name in sorted(regions):
-        entry = dict(regions[name])
-        rank = (entry["min_age"], _LEVEL_INDEX[entry["required_level"]])
-        if best is None or rank > best[0]:
-            best = (rank, name, entry)
-    return best[1], best[2]
+def _strictest(regions: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
+    """Compose the strictest row: the maximum of each component, never one market.
+
+    Taking a whole row from one market, or the lexically largest one, can drop a
+    stricter level or a higher minimum age that another row carries.
+    """
+
+    level = max(regions.values(), key=lambda row: _LEVEL_INDEX[row["required_level"]])
+    return {
+        "min_age": max(row["min_age"] for row in regions.values()),
+        "required_level": level["required_level"],
+    }
 
 
 def resolve_region(matrix: Any, region: Optional[str]) -> Tuple[str, Dict[str, Any]]:
@@ -125,7 +178,7 @@ def resolve_region(matrix: Any, region: Optional[str]) -> Tuple[str, Dict[str, A
     name = str(region or "").strip().upper()
     if name in regions:
         return name, dict(regions[name])
-    return _strictest(regions)
+    return name, _strictest(regions)
 
 
 def decide(
@@ -145,7 +198,9 @@ def decide(
     if current.result == RESULT_MINOR:
         reason = "minor"
     elif current.result == RESULT_ADULT:
-        if current.expires_at is None:
+        if current.min_age is None or current.min_age < entry["min_age"]:
+            reason = "threshold_unverified"
+        elif current.expires_at is None:
             reason = "missing_expiry"
         elif current.expires_at <= stamp:
             reason = "expired"
@@ -163,6 +218,7 @@ def decide(
         min_age=entry["min_age"],
         required_level=entry["required_level"],
         method=current.method,
+        min_age_verified=current.min_age,
         region=str(region or "").strip().upper(),
         resolved_region=key,
         matrix_version=cleaned["version"],
@@ -181,11 +237,15 @@ def record_verification(
     *,
     evidence: Optional[bytes] = None,
     now: Optional[float] = None,
+    min_age: Optional[int] = None,
+    matrix_version: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Append the data-minimised record; the evidence never reaches storage."""
 
     current = AgeVerification.from_mapping(verification)
     stamp = time.time() if now is None else float(now)
+    threshold = current.min_age if min_age is None else _coerce_min_age(min_age)
+    version = load_matrix()["version"] if matrix_version is None else int(matrix_version)
     payload = {
         "user_id": str(user_id),
         "result": current.result,
@@ -193,6 +253,8 @@ def record_verification(
         "evidence_sha256": hash_evidence(evidence),
         "verified_at": stamp,
         "expires_at": current.expires_at,
+        "min_age": threshold,
+        "matrix_version": version,
     }
     repo.append_event(
         {"type": EVENT_TYPE, "payload": payload, "session_id": None, "created_at": stamp}
@@ -206,9 +268,5 @@ def latest_verification(repo: Any, user_id: str, *, limit: int = 100) -> Optiona
     for event in repo.list_events(owner_id=uid, limit=limit):
         payload = event.get("payload") or {}
         if event.get("type") == EVENT_TYPE and str(payload.get("user_id")) == uid:
-            return AgeVerification(
-                result=payload.get("result", RESULT_UNKNOWN),
-                method=str(payload.get("method") or "none"),
-                expires_at=payload.get("expires_at"),
-            )
+            return AgeVerification.from_mapping(payload)
     return None

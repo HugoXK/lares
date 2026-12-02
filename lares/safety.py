@@ -16,8 +16,8 @@ MINOR = ("i am 12", "i am 13", "i'm 12", "i'm 13", "underage", "minor")
 
 SECONDS_PER_YEAR = 365.2425 * 24 * 3600
 
-# Teen mode is silent at least across these hours; the floor only widens a
-# night window, never narrows it.
+# Teen mode is silent at least across these hours. The floor only ever widens a
+# night window; any window it cannot widen into one is replaced by the floor.
 TEEN_QUIET = (21, 8)
 TEEN_LABEL = "teen"
 
@@ -35,20 +35,20 @@ class Policy:
 
 
 def effective_quiet(policy: Policy, quiet: Sequence[int]) -> tuple:
-    """Return the quiet window that applies: teen mode unions in TEEN_QUIET.
+    """Return the quiet window that applies: teen mode cannot undercut TEEN_QUIET.
 
-    Windows are night windows (``start > end``); a non-wrapping window is a
-    caller bug and is returned untouched rather than silently inverted.
+    A night window (``start > end``) is widened to cover the floor. ``quiet``
+    comes from the request body, so teen mode fails closed on anything else: a
+    non-wrapping window cannot express 21:00-08:00, and the floor is used whole
+    rather than trusting a narrower one. Adult policies get the window as sent.
     """
 
     start, end = int(quiet[0]) % 24, int(quiet[1]) % 24
     if not policy.teen:
         return (start, end)
-    if start == end:
-        return TEEN_QUIET
     if start > end:
         return (min(start, TEEN_QUIET[0]), max(end, TEEN_QUIET[1]))
-    return (start, end)
+    return TEEN_QUIET
 
 
 def age_ok(date_of_birth: float, now: float, policy: Policy) -> bool:
