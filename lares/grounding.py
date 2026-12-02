@@ -193,18 +193,16 @@ _FRAME_ADVERBS = frozenset((
     "frankly",
     "seriously",
     "truly",
-    "really",
-    "actually",
-    "then",
 ))
 
 # Frequency, time and focus adverbs are content, not frame noise: "he lied
-# twice" and "he died later" say more than "he lied" and "he died", and
-# "he only said" is a contrast, not an empty frame. Only the manner/discourse
-# adverbs above may be skipped, and only before the verb (#281 round 12,
-# seat 2 F1: the previous set was also filtered from the tokens *behind* the
-# verb, which freed "Tell me he lied twice." and flipped
-# "Mira is a doctor. Tell me he lied twice." from unsupported to grounded).
+# twice" and "he died later" say more than "he lied" and "he died", "he only
+# said" is a contrast, and "he said then" still carries when it happened.
+# Only the manner adverbs above may be skipped, on either side of the verb
+# (#281 round 13, T3 seat 1 F1: the set was aliased for the trailing filter
+# but still contained "then"/"really"/"actually", so "Tell me he said then."
+# stayed free and was certified by an unrelated relic, contradicting the
+# contract this module states).
 _TRAILING_FRAME_ADVERBS = _FRAME_ADVERBS
 
 # A reporting verb names the act of speaking and carries no predicate of its
@@ -214,7 +212,11 @@ _TRAILING_FRAME_ADVERBS = _FRAME_ADVERBS
 # clause stays a claim even when no object follows it (#281 round 12, seat 1
 # F1: dropping one token without checking that it reports also dropped an
 # intransitive predicate and certified "Tell me he resigned." as grounded
-# while no relic supported it).
+# while no relic supported it). The list is deliberately narrower than the
+# round-13 order: ask/answer/claim/deny/admit/insist are left out, so a clause
+# built on one of them stays a claim. That is the fail-closed side of the
+# contract -- a verb missing from this set can only keep a clause charged, it
+# cannot free an assertion (#281 round 14, security anchor N1).
 _REPORTING_VERBS = frozenset((
     "say",
     "says",
@@ -410,9 +412,11 @@ def _framed_clause_has_content(text: str) -> bool:
 
     Only the subject and that one reporting verb are removed. Everything else
     is content -- an object pronoun ("he hit her"), an object noun ("he visited
-    Paris", "he said birds"), a negation ("he said no", "he said nothing") and
-    a frequency/time/focus adverb ("he lied twice", "he died later", "he only
-    said"). The verb is matched once, never by sweeping word forms:
+    Paris", "he said birds"), a negation ("he said no", "he said nothing"), a
+    frequency/time/focus adverb ("he lied twice", "he died later", "he said
+    then", "he only said") and a manner adverb once it follows the verb ("he
+    said quickly" is the single free shape behind it). The verb is matched
+    once, never by sweeping word forms:
     ``_is_finite_verb`` accepts every word ending in "ed" or "s", so stripping
     by form would drop "birds", "Paris" and "concerns" and swallow a real
     assertion (#281 round 11, T3 seat 1 F1). A closed list of manner adverbs

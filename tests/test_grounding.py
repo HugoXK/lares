@@ -1104,7 +1104,7 @@ class FramedClauseContentTests(unittest.TestCase):
     def test_an_adverb_before_the_verb_stays_free(self):
         # F2, same root cause in the other direction: a bare adverb does not
         # make a subject-plus-verb clause a predicate.
-        for clause in ("he quickly said", "he honestly said", "they then agreed"):
+        for clause in ("he quickly said", "he honestly said"):
             reply = f"Mira is a doctor. Tell me {clause}."
             with self.subTest(clause=clause):
                 result = ground_reply(reply, self._memories())
@@ -1168,6 +1168,33 @@ class FramedClauseContentTests(unittest.TestCase):
         for clause in ("he only said", "he just said"):
             with self.subTest(clause=clause):
                 self._assert_not_free(clause)
+
+    def test_a_time_or_focus_adverb_beside_a_reporting_verb_is_content(self):
+        # Round 13, seat 1 F1: "then"/"really"/"actually" are time and focus
+        # adverbs, not manner, so they carry content on either side of the
+        # verb. Keeping them in the frame set freed "he said then" and let an
+        # unrelated relic certify it.
+        for clause in (
+            "he said then",
+            "they then agreed",
+            "he then said",
+            "he said really",
+            "he said actually",
+        ):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_time_adverb_clause_is_grounded_by_its_own_relic(self):
+        # Positive control for the rule above: once "he said then" is a claim,
+        # its own relic must certify it. Two shades of the same failure mode --
+        # free when unsupported and grounded by the right memory.
+        result = ground_reply(
+            "Mira is a doctor. Tell me he said then.",
+            self._memories() + [candidate("m3", "He said then.")],
+        )
+        self.assertEqual(result["grounding"]["claims"], 2)
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertIn("m3", [citation["memory_id"] for citation in result["citations"]])
 
     def test_a_bare_reporting_verb_stays_free(self):
         # The one shape that is genuinely empty: a personal subject plus a
