@@ -191,7 +191,9 @@ class GroundingTests(unittest.TestCase):
         self.assertEqual(grounding["supported"], 1)
         sentence = grounding["sentences"][0]
         self.assertTrue(sentence["supported"])
-        self.assertAlmostEqual(sentence["support"], 0.8)
+        # 1.0, not 0.8: the recall frame ("I remember") is peeled like the
+        # greeting, so it no longer enters the coverage arithmetic at all.
+        self.assertAlmostEqual(sentence["support"], 1.0)
         self.assertEqual(sentence["citations"][0]["memory_id"], "mem_tea")
         self.assertEqual(len(result["citations"]), 1)
 
@@ -468,4 +470,133 @@ class ClauseResidueTests(unittest.TestCase):
             [citation["memory_id"] for citation in row["citations"]],
             ["m0", "m1"],
         )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+
+
+class ClauseCarryTests(unittest.TestCase):
+    """A clause may only cite a relic that carries every token of the clause.
+
+    The per-clause floor closed ``and dead.`` but any punctuation missing from
+    ``_CLAUSE_SEPARATORS`` glued the residue onto the main clause, where 2/3
+    coverage certifies it (#281 round 4, seat 2 ``6146325538``). The rule below
+    is separator-independent -- a clause's content tokens must be a subset of
+    the cited relic's tokens -- so a punctuation nobody listed cannot reopen
+    the hole, and the two positive controls are pinned next to the negatives.
+    """
+
+    DOC = "Mira is a doctor."
+
+    # One entry per separator family the review matrix named, plus the
+    # ellipsis forms, which used to score 1.000 because the residue sentence
+    # was dropped as a one-token non-claim (#281 round 4, Lead).
+    GLUED = (
+        "Mira is a doctor and dead.",
+        "Mira is a doctor but dead.",
+        "Mira is a doctor or dead.",
+        "Mira is a doctor, dead.",
+        "Mira is a doctor; dead.",
+        "Mira is a doctor - dead.",
+        "Mira is a doctor -- dead.",
+        "Mira is a doctor — dead.",
+        "Mira is a doctor – dead.",
+        "Mira is a doctor/dead.",
+        "Mira is a doctor /dead.",
+        "Mira is a doctor (dead).",
+        "Mira is a doctor(dead).",
+        "Mira is a doctor) dead.",
+        "Mira is a doctor: dead.",
+        "Mira is a doctor & dead.",
+        "Mira is a doctor—dead.",
+        "Mira is a doctor--dead.",
+        "Mira is a doctor... dead.",
+        "Mira is a doctor ... dead.",
+        "Mira is a doctor...dead.",
+        "Mira is a doctor … dead.",
+        "Mira is a doctor …dead.",
+    )
+
+    def _row(self, reply, relics):
+        result = ground_reply(reply, relics)
+        return result, result["grounding"]["sentences"][0]
+
+    def test_every_separator_family_fails_closed(self):
+        relics = [candidate("m0", self.DOC)]
+        for reply in self.GLUED:
+            with self.subTest(reply=reply):
+                result, row = self._row(reply, relics)
+                self.assertFalse(row["supported"])
+                self.assertEqual(row["citations"], [])
+                self.assertNotEqual(
+                    result["grounding"]["status"], "grounded"
+                )
+                # Matrix D control: an unglued copy of the same relic.
+                control, control_row = self._row(self.DOC, relics)
+                self.assertTrue(control_row["supported"])
+                self.assertAlmostEqual(control_row["support"], 1.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in control_row["citations"]],
+                    ["m0"],
+                )
+                self.assertEqual(control["grounding"]["status"], "grounded")
+                # Matrix C control: two clauses carried by two relics.
+                result_c, row_c = self._row(
+                    "Bob prefers tea and moved to Kyoto.",
+                    [
+                        candidate("m0", "Bob prefers tea."),
+                        candidate("m1", "Bob moved to Kyoto."),
+                    ],
+                )
+                self.assertTrue(row_c["supported"])
+                self.assertAlmostEqual(row_c["support"], 1.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in row_c["citations"]],
+                    ["m0", "m1"],
+                )
+                self.assertEqual(result_c["grounding"]["status"], "grounded")
+
+    def test_over_refusal_control_stays_unsupported(self):
+        # "and so does Alice" is a second clause no relic carries: it must not
+        # be certified by the clause that is carried.
+        result, row = self._row(
+            "Bob prefers tea and so does Alice.",
+            [
+                candidate("m0", "Bob prefers tea."),
+                candidate("m1", "Bob moved to Kyoto."),
+            ],
+        )
+        self.assertFalse(row["supported"])
+        self.assertEqual(row["citations"], [])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_residue_before_the_clause_fails_closed_too(self):
+        # The rule is about tokens, not about where the punctuation sits: a
+        # suffix-only guard would let the predicate lead the sentence.
+        result, row = self._row(
+            "Dead, Mira is a doctor.", [candidate("m0", self.DOC)]
+        )
+        self.assertFalse(row["supported"])
+        self.assertEqual(row["citations"], [])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_a_relic_that_carries_the_residue_is_still_supported(self):
+        # No over-tightening: the same sentence is fine when the relic says it.
+        result, row = self._row(
+            "Bob moved to Kyoto and lied.",
+            [candidate("m0", "Bob moved to Kyoto and lied.")],
+        )
+        self.assertTrue(row["supported"])
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in row["citations"]], ["m0"]
+        )
+
+    def test_recall_frame_is_not_charged_against_the_relic(self):
+        # "I remember" is a frame, not an assertion: the strict carry rule
+        # must not turn the shipped recall reply shape into a false negative.
+        result, row = self._row(
+            "I remember you prefer tea over coffee.",
+            [candidate("m0", "You prefer tea over coffee.")],
+        )
+        self.assertTrue(row["supported"])
+        self.assertAlmostEqual(row["support"], 1.0)
         self.assertEqual(result["grounding"]["status"], "grounded")

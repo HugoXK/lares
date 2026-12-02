@@ -40,6 +40,11 @@ _SENTENCE_TERMINATORS = ".!?。！？"
 # whole sentence: the default no-canon engine answers a memory question with
 # "hi I remember: ...", and that clause is a declarative claim.
 _IMPERATIVE_OPENERS = frozenset(("tell", "say", "let", "please", "share"))
+# "I remember: ..." is a recall frame, not an assertion. Once a clause must be
+# carried token for token, charging the frame verb against the relic would turn
+# the shipped reply shape into a false negative (#281 round 4).
+_RECALL_SUBJECTS = frozenset(("i", "we"))
+_RECALL_VERBS = frozenset(("remember", "recall"))
 _GREETING_OPENERS = frozenset(
     (
         "hi",
@@ -88,12 +93,17 @@ _ABBREVIATIONS = frozenset((
 def _period_closes_sentence(text: str, index: int) -> bool:
     """Whether the ``.`` at ``index`` ends a sentence (#281 review F5).
 
-    Decimals ("3.5") and known abbreviations ("Dr.", "e.g.") are not boundaries.
+    Decimals ("3.5"), known abbreviations ("Dr.", "e.g.") and ellipses ("...")
+    are not boundaries. An ellipsis that split the sentence would leave the
+    residue after it behind as a one-token non-claim and certify the first
+    half at full coverage (#281 round 4).
     """
 
     before = text[index - 1] if index else ""
     after = text[index + 1] if index + 1 < len(text) else ""
     if before.isdigit() and after.isdigit():
+        return False
+    if before == "." or after == ".":
         return False
     word = ""
     cursor = index - 1
@@ -200,6 +210,14 @@ def claim_remainder(sentence: str) -> Optional[str]:
             if frame is None:
                 return None
             consumed = 1 + frame
+        if (
+            not consumed
+            and len(lowered) > 2
+            and lowered[0] in _RECALL_SUBJECTS
+            and lowered[1] in _RECALL_VERBS
+        ):
+            # Peel the frame and keep scoring the claim it introduces.
+            consumed = 2
         if not consumed:
             break
         text = " ".join(words[consumed:]).lstrip(" ,:;.!?。！？-—").strip()
@@ -434,15 +452,33 @@ def ground_reply(
                 continue
             best_value = 0.0
             best_candidate: Optional[Mapping[str, Any]] = None
+            residue: Set[str] = set(clause_tokens)
             for candidate in allowed:
                 value = _scored_support(
                     clause, clause_tokens, candidate, sentence_subject
                 )
-                if value > best_value:
-                    best_value, best_candidate = value, candidate
-            clause_support.append((clause, best_value, best_candidate))
+                spare = clause_tokens - set(
+                    tokens(str(candidate.get("text") or ""))
+                )
+                # Prefer the relic that leaves the least of the clause
+                # uncarried; coverage and residue agree (1.0 == no residue),
+                # the tie-break only keeps the reason honest.
+                if value > best_value or (
+                    value == best_value and len(spare) < len(residue)
+                ):
+                    best_value = value
+                    best_candidate = candidate
+                    residue = spare
+            clause_support.append(
+                (clause, best_value, best_candidate, residue)
+            )
+        # A clause may only cite a relic that carries every token of it. The
+        # coverage floor alone let an appended predicate ride a 2/3 match, and
+        # any punctuation can append one: a separator list is a whitelist and
+        # this rule is not (#281 round 4, seat 2 6146325538).
         carried = bool(clause_support) and not unscorable and all(
-            value >= threshold for _, value, _ in clause_support
+            value >= threshold and not residue
+            for _, value, _, residue in clause_support
         )
 
         reason = ""
@@ -458,18 +494,27 @@ def ground_reply(
             # Union coverage cleared the bar, but at least one clause was not
             # carried by a single relic; nothing can be cited, so say which
             # clause fell short instead of crediting the whole sentence.
-            missed = next(
+            shortfall = next(
                 (
-                    clause
-                    for clause, value, _ in clause_support
-                    if value < threshold
+                    (clause, value, residue)
+                    for clause, value, _, residue in clause_support
+                    if value < threshold or residue
                 ),
-                scored_text,
+                (scored_text, 0.0, set()),
             )
-            reason = (
-                "lexical coverage {:.3f} spread across relics; "
-                "no single relic reached the {:.2f} floor for clause {!r}"
-            ).format(coverage, threshold, missed)
+            clause, value, residue = shortfall
+            if residue and value >= threshold:
+                # The clause cleared the floor but names tokens the relic does
+                # not carry; say which, so the failure is auditable.
+                reason = (
+                    "clause {!r} carries tokens {!r} that no single relic "
+                    "carries"
+                ).format(clause, sorted(residue))
+            else:
+                reason = (
+                    "lexical coverage {:.3f} spread across relics; "
+                    "no single relic reached the {:.2f} floor for clause {!r}"
+                ).format(coverage, threshold, clause)
         elif coverage >= ambiguous_floor and judge is not None:
             # The judge sees the scored clause, without the greeting that the
             # claim decision already peeled (#281 review F8).
@@ -501,7 +546,7 @@ def ground_reply(
         if carried and not judged:
             # Cite the relic that carried each clause, primary first, capped.
             seen: Set[str] = set()
-            for _clause, value, candidate in clause_support:
+            for _clause, value, candidate, _residue in clause_support:
                 if candidate is None:
                     continue
                 memory_id = str(candidate["memory_id"])
