@@ -231,6 +231,31 @@ POSTGRES_V9_RATE_LIMIT = (
     " expires_at DOUBLE PRECISION NOT NULL, PRIMARY KEY (tenant_id, slot))",
 )
 
+# #38 / P35a-2: per-user proactive preferences, one row per
+# ``(tenant_id, user_id)``. The fatigue policy already lives in
+# ``lares/proactive.py`` (P35a-1); this is its durable store.
+MIGRATION_V11_PROACTIVE_PREFS = """
+CREATE TABLE IF NOT EXISTS proactive_prefs (
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    fatigue REAL NOT NULL DEFAULT 0.0,
+    fatigue_updated_at REAL NOT NULL DEFAULT 0.0,
+    mute_until REAL,
+    snooze_until REAL,
+    last_feedback TEXT,
+    PRIMARY KEY (tenant_id, user_id)
+);
+"""
+
+POSTGRES_V11_PROACTIVE_PREFS = (
+    "CREATE TABLE IF NOT EXISTS proactive_prefs ("
+    " user_id TEXT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " fatigue DOUBLE PRECISION NOT NULL DEFAULT 0.0,"
+    " fatigue_updated_at DOUBLE PRECISION NOT NULL DEFAULT 0.0,"
+    " mute_until DOUBLE PRECISION, snooze_until DOUBLE PRECISION,"
+    " last_feedback TEXT, PRIMARY KEY (tenant_id, user_id))",
+)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -299,6 +324,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "UPDATE idempotency_keys SET status_code = status "
         "WHERE status_code IS NULL",
     ),
+    11: POSTGRES_V11_PROACTIVE_PREFS,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -573,7 +599,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -626,6 +652,12 @@ STEPS: Tuple[Migration, ...] = (
         MIGRATION_V10_IDEMPOTENCY,
         POSTGRES_MIGRATION_STEPS[10],
         sqlite_up=_sqlite_up_v10,
+    ),
+    Migration(
+        11,
+        "proactive preferences",
+        (MIGRATION_V11_PROACTIVE_PREFS,),
+        POSTGRES_MIGRATION_STEPS[11],
     ),
 )
 
