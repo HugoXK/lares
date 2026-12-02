@@ -28,33 +28,23 @@ class AuthBindingTests(unittest.TestCase):
         self.assertEqual(status, 200)
         return [e for e in events["items"] if e["type"] == "auth.session.issued"]
 
-    def test_anonymous_is_limited_to_default_and_anonymous(self):
+    def test_unauthenticated_caller_cannot_issue_a_session(self):
+        # #90 replaces the earlier "anonymous is limited to default/anonymous"
+        # rule: issuance itself now requires an authenticated principal.
         for body in (
+            {},
+            {"user_id": "anonymous"},
             {"user_id": "victim", "tenant_id": "tenant-b"},
             {"user_id": "victim"},
             {"tenant_id": "tenant-b"},
             {"user_id": "anonymous", "roles": ["admin"]},
         ):
             status, payload = self._mint(body)
-            self.assertEqual(status, 403, (body, payload))
-            self.assertNotIn("token", payload)
-
-        for body in ({}, {"user_id": "anonymous"}):
-            status, payload = self._mint(body)
-            self.assertEqual(status, 201, (body, payload))
-            headers = {"Authorization": f"Bearer {payload['token']}"}
-            status, principal = self.app.dispatch(
-                "GET", "/v1/auth/me", headers=headers
-            )
-            self.assertEqual(status, 200)
+            self.assertEqual(status, 401, (body, payload))
             self.assertEqual(
-                (principal["sub"], principal["tenant_id"]),
-                ("anonymous", "default"),
+                payload["error"]["code"], "authentication_required", body
             )
-        status, _ = self.app.dispatch(
-            "GET", "/v1/dsar/victim/export", headers=headers
-        )
-        self.assertEqual(status, 403)
+            self.assertNotIn("token", payload)
 
     def test_member_is_bound_to_tenant_and_subject(self):
         member = self._static_session("alice", "tenant-a")
@@ -62,11 +52,16 @@ class AuthBindingTests(unittest.TestCase):
             {"user_id": "alice", "tenant_id": "tenant-b"},
             {"user_id": "bob", "tenant_id": "tenant-a"},
             {"user_id": "bob"},
-            {"user_id": "alice"},
             {"user_id": "alice", "tenant_id": "tenant-a", "roles": ["admin"]},
         ):
             status, payload = self._mint(body, member)
             self.assertEqual(status, 403, (body, payload))
+
+        # Omitting tenant_id inherits the caller's tenant (#90); it never falls
+        # back to ``default``.
+        status, payload = self._mint({"user_id": "alice"}, member)
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["tenant_id"], "tenant-a")
 
         status, payload = self._mint(
             {"user_id": "alice", "tenant_id": "tenant-a", "roles": "member"},

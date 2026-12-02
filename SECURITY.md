@@ -57,12 +57,20 @@ Out of scope:
   explicitly and every such issuance emits an `auth.session.issued` audit event.
 - Characters and conversations are tenant-scoped; cross-tenant reads return
   `404`.
+- `POST /v1/auth/session` requires an already authenticated principal. An
+  unauthenticated caller cannot mint a token, not even for the default tenant.
+- A member may only reissue a session for its own `sub` in its own tenant, and
+  only with roles it already holds. A member cannot choose another `user_id`,
+  switch tenants, or escalate to `admin`.
+- The static `LARES_TOKEN` and an authenticated `admin` principal may issue for
+  another tenant or subject. Every privileged issuance (cross-tenant or
+  cross-user) records the actor, target tenant, and target subject in
+  `auth.session.issued` before the token is returned; a member renewal is not
+  audited.
 - Admin routes (`/v1/admin/stats`, `/v1/moderation/logs`) require the `admin`
   role.
-- Admin tokens require an authenticated admin principal such as `LARES_TOKEN`;
-  unauthenticated callers can only mint member sessions.
-- Tenant isolation must be extended to billing and moderation tables before a
-  multi-tenant launch.
+- Tenant isolation now covers session issuance, billing, and moderation reads
+  and writes. It must still be audited before a multi-tenant launch.
 
 ### Audit retention (ADR-lite 0001)
 

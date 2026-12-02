@@ -130,7 +130,7 @@ Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住�
 
 - **生成前门禁。** 年龄、露骨内容、配置话题和自伤在生成前筛查；自伤走支持性回复，绝不 roleplay。
 - **生成后筛查。** 助手输出在返回和落库前经过同一套策略。
-- **租户隔离与 RBAC。** 会话 claim 携带 `tenant_id` 和 `roles`；跨租户读取返回 `404`，管理端路由要求 `admin` 角色。
+- **租户隔离与 RBAC。** 会话 claim 携带 `tenant_id` 和 `roles`；跨租户读取返回 `404`，管理端路由要求 `admin` 角色，签发会话必须已有认证主体。普通成员只能为自己的 subject、在自己租户内续签；跨租户或跨用户签发仅限管理员，且会写入审计。
 - **DSAR 与保留期。** 按用户导出和硬删除所有表的数据，包括向量；`dsar.erased` 审计事件按设计保留。事件和已完成任务超过可配置保留期后清理。
 
 ### 生产形态的服务
@@ -491,7 +491,7 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | GET | `/ready` | 就绪（仓储检查） |
 | GET | `/metrics` | Prometheus 文本 |
 | GET | `/openapi.json` | OpenAPI 3 文档 |
-| POST | `/v1/auth/session` | 签发 HMAC 会话 token |
+| POST | `/v1/auth/session` | 用已认证主体换取 HMAC 会话 token |
 | GET | `/v1/auth/me` | 当前 principal（租户、角色） |
 | GET | `/v1/admin/stats` | 仅管理端的仓储统计 |
 

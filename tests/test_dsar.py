@@ -320,7 +320,9 @@ class DsarTests(unittest.TestCase):
         self.assertEqual(sum(second["erased"].values()), 0)
 
     def test_erase_requires_owner_or_admin_when_auth_enabled(self):
-        app, character = make_app(token="dev", auth_secret="secret")
+        app, character = make_app(
+            token="operator-secret", auth_secret="secret"
+        )
         seed_activity(app, character, "u1")
         seed_activity(app, character, "u2")
 
@@ -328,7 +330,7 @@ class DsarTests(unittest.TestCase):
             "POST",
             "/v1/auth/session",
             {"user_id": "u1"},
-            {"Authorization": "Bearer dev"},
+            {"Authorization": "Bearer operator-secret"},
         )
         self.assertEqual(status, 201)
         owner = {"Authorization": f"Bearer {session['token']}"}
@@ -339,6 +341,38 @@ class DsarTests(unittest.TestCase):
         status, payload = app.dispatch("GET", "/v1/dsar/u1/export", {}, owner)
         self.assertEqual(status, 200)
         self.assertEqual(payload["user_id"], "u1")
+
+    def test_forged_session_cannot_reach_another_users_dsar(self):
+        app, character = make_app(token="operator-secret", auth_secret="secret")
+        seed_activity(app, character, "u1")
+        seed_activity(app, character, "u2")
+
+        status, payload = app.dispatch(
+            "POST", "/v1/auth/session", {"user_id": "u2"}
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(payload["error"]["code"], "authentication_required")
+
+        status, session = app.dispatch(
+            "POST",
+            "/v1/auth/session",
+            {"user_id": "u1"},
+            {"Authorization": "Bearer operator-secret"},
+        )
+        self.assertEqual(status, 201)
+        owner = {"Authorization": f"Bearer {session['token']}"}
+
+        status, payload = app.dispatch(
+            "POST",
+            "/v1/auth/session",
+            {"user_id": "u2"},
+            owner,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["error"]["code"], "forbidden")
+
+        status, _ = app.dispatch("GET", "/v1/dsar/u2/export", {}, owner)
+        self.assertEqual(status, 403)
 
     def test_static_token_is_operator_equivalent(self):
         app, character = make_app(token="operator-secret")

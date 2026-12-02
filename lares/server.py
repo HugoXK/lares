@@ -1,10 +1,11 @@
 """Dependency-free HTTP server for the Lares service.
 
-The server is a local reference gateway, not a production edge: it has no TLS,
-relies on the service layer for tenant isolation, and uses an in-process rate
-limiter. It does include the
-production-shaped concerns that matter for the API contract: request IDs,
-structured errors, CORS, body limits, idempotency keys, metrics, and SSE.
+The server is a local reference gateway, not a production edge: it has no TLS
+and an in-process rate limiter. Tenant isolation, RBAC, and authenticated
+session issuance are enforced by the service, not by this transport. It does
+include the production-shaped concerns that matter for the API contract:
+request IDs, structured errors, CORS, body limits, idempotency keys, metrics,
+and SSE.
 """
 
 from __future__ import annotations

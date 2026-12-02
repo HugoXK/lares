@@ -183,13 +183,16 @@ addresses are normalised to their IPv4 form before the bind.
 
 - Static token: set `LARES_TOKEN`, send `Authorization: Bearer <token>`. It is
   an admin principal.
-- Sessions: set `LARES_AUTH_SECRET`, call `POST /v1/auth/session` after your real
-  identity check, then send the returned token.
-- Session claims include `tenant_id` and `roles`. Issuance is principal-bound:
-  anonymous callers are limited to the `default` tenant and the `anonymous`
-  subject; members must match `current_tenant()` and their own `user_id`;
-  admin/static principals may cross tenants explicitly and every such issuance
-  emits `auth.session.issued` (operator-only via `GET /v1/events`).
+- Sessions: set `LARES_AUTH_SECRET`, then call `POST /v1/auth/session` with an
+  already authenticated principal (the static operator token, a valid session,
+  or an OIDC token) after your real identity check. The returned token is sent
+  as `Authorization: Bearer <token>`.
+- Session claims include `tenant_id` and `roles`. A member may only reissue for
+  its own subject, in its own tenant, with roles it already holds. The static
+  operator and admin principals may cross tenants or subjects; every privileged
+  issuance is recorded as `auth.session.issued` with the actor and target.
+- An unauthenticated caller cannot mint a session, including a default-tenant
+  one.
 - Characters and conversations are tenant-scoped; cross-tenant reads return
   `404`.
 

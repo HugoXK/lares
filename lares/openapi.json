@@ -113,10 +113,9 @@
         "tags": [
           "auth"
         ],
-        "summary": "Issue an HMAC-signed session token",
-        "description": "Issuance is bound to the caller principal. Anonymous callers are limited to the default tenant and the anonymous subject; member sessions must match the caller's tenant_id and user_id; admin/static principals may cross tenant/user explicitly and every such issuance emits an auth.session.issued audit event.",
+        "summary": "Exchange an authenticated principal for an HMAC-signed session token",
+        "description": "The caller must already authenticate with the static operator token, a valid session, or an OIDC token. A member may only reissue for its own subject in its own tenant with roles it already holds. An admin or static operator may issue for another tenant or subject; every privileged issuance is recorded as an auth.session.issued audit event.",
         "security": [
-          {},
           {
             "bearerAuth": []
           }
@@ -130,14 +129,17 @@
                 "properties": {
                   "user_id": {
                     "type": "string",
-                    "description": "Required for member/admin/static issuance; anonymous issuance omits it or uses anonymous."
+                    "maxLength": 200,
+                    "description": "Required; may only differ from the caller's subject for an admin/static principal."
                   },
                   "tenant_id": {
                     "type": "string",
-                    "description": "Defaults to default; members must match current_tenant()."
+                    "maxLength": 64,
+                    "description": "Defaults to the authenticated principal's tenant; a member may only use its own tenant."
                   },
                   "roles": {
                     "description": "A list of roles or a single role string; a string is normalized to a list.",
+                    "maxItems": 5,
                     "oneOf": [
                       {
                         "type": "array",
@@ -164,7 +166,8 @@
                   "ttl": {
                     "type": "integer",
                     "minimum": 60,
-                    "maximum": 2592000
+                    "maximum": 2592000,
+                    "default": 86400
                   }
                 }
               }
@@ -175,11 +178,35 @@
           "201": {
             "description": "Session issued"
           },
+          "400": {
+            "description": "Invalid request or auth_not_configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Unauthorized"
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "403": {
-            "description": "Issuance does not match the caller principal (tenant or user_id mismatch, or admin role without an admin principal)"
+            "description": "Tenant, subject, or role escalation denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
