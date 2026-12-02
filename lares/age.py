@@ -70,6 +70,22 @@ class AgeVerification:
     expires_at: Optional[float] = None
     min_age: Optional[int] = None
 
+    def __post_init__(self) -> None:
+        """Normalise at construction: an in-process instance is not a bypass.
+
+        ``from_mapping`` returns an instance unchanged when it is given one, so
+        the fail-closed coercion has to live on the type itself. Otherwise a
+        caller can build ``AgeVerification(expires_at=float("nan"))`` and hand
+        the gate a "verified" adult with no usable expiry (or a string like
+        ``"never"`` that raises on comparison).
+        """
+
+        result = self.result if self.result in (RESULT_ADULT, RESULT_MINOR, RESULT_UNKNOWN) else RESULT_UNKNOWN
+        object.__setattr__(self, "result", result)
+        object.__setattr__(self, "method", str(self.method or "none"))
+        object.__setattr__(self, "expires_at", _coerce_expiry(self.expires_at))
+        object.__setattr__(self, "min_age", _coerce_min_age(self.min_age))
+
     @classmethod
     def from_mapping(cls, raw: Optional[Mapping[str, Any]]) -> "AgeVerification":
         if isinstance(raw, cls):

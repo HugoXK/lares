@@ -634,6 +634,86 @@ class AgeEventContract:
                     hash_evidence(bad)
 
 
+class AgeGateInstanceShapeTests(unittest.TestCase):
+    """B1: the gate fails closed for an ``AgeVerification`` instance, not only mappings.
+
+    ``latest_verification`` returns the instance type and ``decide(latest_verification(...))``
+    is the natural call, so the instance must not be able to carry a NaN/inf/string
+    expiry past the gate as a verified adult.
+    """
+
+    def _instance(self, **overrides):
+        fields = {
+            "result": "verified_adult",
+            "method": "document",
+            "min_age": 18,
+            "expires_at": NOW + 1,
+        }
+        fields.update(overrides)
+        return AgeVerification(**fields)
+
+    def test_a_valid_instance_still_opens_the_gate(self):
+        decision = decide(self._instance(), now=NOW, region="US", matrix=matrix())
+        self.assertTrue(decision.adult)
+        self.assertFalse(decision.teen)
+        self.assertEqual(decision.reason, "verified")
+
+    def test_an_expired_instance_still_reads_expired(self):
+        decision = decide(self._instance(expires_at=NOW - 1), now=NOW, region="US", matrix=matrix())
+        self.assertFalse(decision.adult)
+        self.assertEqual(decision.reason, "expired")
+
+    def test_an_unusable_instance_expiry_fails_closed_in_both_shapes(self):
+        for bad in (float("nan"), float("inf"), float("-inf"), "never", "1e400", True, [1]):
+            with self.subTest(expires_at=bad):
+                mapping = decide(
+                    {
+                        "result": "verified_adult",
+                        "method": "document",
+                        "min_age": 18,
+                        "expires_at": bad,
+                    },
+                    now=NOW,
+                    region="US",
+                    matrix=matrix(),
+                )
+                instance = decide(
+                    self._instance(expires_at=bad), now=NOW, region="US", matrix=matrix()
+                )
+                for shape, decision in (("mapping", mapping), ("instance", instance)):
+                    self.assertFalse(decision.adult, shape)
+                    self.assertTrue(decision.teen, shape)
+                    self.assertEqual(decision.reason, "missing_expiry", shape)
+                    self.assertIsNone(decision.expires_at, shape)
+
+    def test_the_instance_construction_itself_normalises_the_expiry(self):
+        for bad in (float("nan"), float("inf"), "never", "1e400", True):
+            with self.subTest(expires_at=bad):
+                self.assertIsNone(AgeVerification(expires_at=bad).expires_at)
+
+    def test_a_stricter_region_plus_a_nan_instance_expiry_does_not_open(self):
+        # KR requires 19 + document: the threshold is met, so the missing expiry is
+        # the reason that must keep the gate closed.
+        decision = decide(
+            self._instance(min_age=19, expires_at=float("nan")),
+            now=NOW,
+            region="KR",
+            matrix=matrix(),
+        )
+        self.assertFalse(decision.adult)
+        self.assertEqual(decision.reason, "missing_expiry")
+
+    def test_an_instance_below_the_regional_threshold_fails_closed(self):
+        decision = decide(
+            self._instance(min_age=18, expires_at=float("nan")),
+            now=NOW,
+            region="KR",
+            matrix=matrix(),
+        )
+        self.assertFalse(decision.adult)
+        self.assertEqual(decision.reason, "threshold_unverified")
+
+
 class InMemoryAgeEventTests(AgeEventContract, unittest.TestCase):
     def make_repo(self):
         return InMemoryRepository()
