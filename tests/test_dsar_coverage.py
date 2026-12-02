@@ -270,6 +270,41 @@ def _seed(repo, tag: str):
             "updated_at": 1.0,
         }
     )
+    repo.save_turn_retrieval(
+        {
+            "turn_id": conversation + ":1",
+            "tenant_id": "default",
+            "user_id": user,
+            "conversation_id": conversation,
+            "turn": 1,
+            "query_hash": "q" * 64,
+            "candidate_count": 1,
+            "selected_count": 1,
+            "truncated": False,
+            "dense": False,
+            "candidates": [
+                {
+                    "memory_id": memory,
+                    "kind": "fact",
+                    "text": "subject memory",
+                    "text_truncated": False,
+                    "branch_id": "main",
+                    "source_turn": 1,
+                    "source_id": None,
+                    "status": "active",
+                    "rank": 1,
+                    "selected": True,
+                    "dropped_reason": None,
+                    "score": 0.9,
+                    "components": {"jaccard": 0.4, "importance": 0.5},
+                    "matched_terms": ["subject"],
+                    "reason": "matched 1 query term",
+                }
+            ],
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        }
+    )
     repo.enqueue_job(
         {
             "id": "job-" + tag,
@@ -338,6 +373,7 @@ def _assert_erased(test, repo, ids) -> None:
     )
     test.assertFalse(repo.outbox_offset_recorded("probe", "obx-" + user[2:]))
     test.assertEqual(repo.list_turn_traces(user_id=user), [])
+    test.assertEqual(repo.list_turn_retrievals(user_id=user), [])
 
 
 class InventoryGuardTests(unittest.TestCase):
@@ -650,6 +686,7 @@ TRUNCATED_SECTIONS = {
     "proactive": False,
     "usage": False,
     "traces": False,
+    "retrievals": False,
 }
 
 
@@ -778,6 +815,7 @@ class ExportTruncationTests(unittest.TestCase):
         self.assertEqual(len(payload["outbox"]), 1)
         self.assertEqual(len(payload["proactive"]), 1)
         self.assertEqual(len(payload["traces"]), 1)
+        self.assertEqual(len(payload["retrievals"]), 1)
 
     def test_transactions_at_the_cap_are_reported(self):
         for index in range(CAP):

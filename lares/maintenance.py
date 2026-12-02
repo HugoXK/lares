@@ -48,6 +48,7 @@ class MaintenanceReport:
     jobs_pruned: int = 0
     traces_pruned: int = 0
     idempotency_pruned: int = 0
+    retrievals_pruned: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -146,6 +147,7 @@ def _prune(
     prune_events = getattr(app.repo, "prune_events", None)
     prune_jobs = getattr(app.repo, "prune_jobs", None)
     prune_traces = getattr(app.repo, "prune_turn_traces", None)
+    prune_retrievals = getattr(app.repo, "prune_turn_retrievals", None)
     if prune_events is not None:
         report.events_pruned = int(
             prune_events(cutoff, keep_types=RETAINED_EVENT_TYPES) or 0
@@ -154,6 +156,8 @@ def _prune(
         report.jobs_pruned = int(prune_jobs(cutoff) or 0)
     if prune_traces is not None:
         report.traces_pruned = int(prune_traces(cutoff) or 0)
+    if prune_retrievals is not None:
+        report.retrievals_pruned = int(prune_retrievals(cutoff) or 0)
 
 
 def run_maintenance(

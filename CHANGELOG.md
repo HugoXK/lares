@@ -123,6 +123,18 @@ record.
   `LARES_TRACE_ENABLED=0` also stops `http.request` collection and the response
   `Traceparent`, not only chat turns. Durable extraction jobs carry `traceparent` so a worker joins
   the originating trace without a live context.
+- **Retrieval inspection (P16, #18)**: every chat turn writes one bounded
+  `turn_retrievals` snapshot with every ranked candidate, the score breakdown
+  (`jaccard`, `dense`, `graph`, `importance`, `recency`, `trust`, weights,
+  final score), matched query terms, a one-line reason, and the selection
+  decision (`selected`, `dropped_reason` = `budget`/`top_k`/`window`).
+  `GET /v1/turns/{turnId}/retrieval` and `lares audit retrieval --turn ...`
+  reproduce the exact context behind a reply; `prompt_hash` is joined from the
+  turn trace, and the raw query/prompt are never stored. Snapshots are
+  tenant-scoped, capped at 200 candidates / 2000 chars each / 512 KiB, retained
+  by the normal retention pass, and covered by DSAR erase/export and the shared
+  InMemory/SQLite/Postgres repository contract. A snapshot write failure emits
+  `lares_retrieval_dropped_total` and never fails a chat turn.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must

@@ -8,6 +8,7 @@ and a proactive policy that respects the user.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import sqlite3
@@ -1074,6 +1075,69 @@ def _audit_traces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_retrieval(args: argparse.Namespace) -> int:
+    """Print the exact retrieval snapshot behind one turn."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        retrieval = repository.get_turn_retrieval(args.turn)
+        trace = repository.get_turn_trace(args.turn)
+        if retrieval is not None and "candidates" in retrieval:
+            from .memory import resolve_candidate_text
+
+            retrieval["candidates"] = resolve_candidate_text(
+                repository, retrieval.get("candidates") or []
+            )
+    finally:
+        repository.close()
+    if retrieval is None:
+        print("error: turn retrieval not found", file=sys.stderr)
+        return 2
+    if args.json:
+        payload = dict(retrieval)
+        payload["prompt_hash"] = (trace or {}).get("prompt_hash")
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(f"turn        {retrieval['turn_id']}")
+    print(f"query hash  {retrieval['query_hash']}")
+    print(f"prompt hash {(trace or {}).get('prompt_hash') or '-'}")
+    print(
+        "candidates  {} (selected {}, truncated {})".format(
+            retrieval["candidate_count"],
+            retrieval["selected_count"],
+            "yes" if retrieval["truncated"] else "no",
+        )
+    )
+    for candidate in retrieval["candidates"]:
+        marker = "*" if candidate["selected"] else " "
+        components = candidate.get("components") or {}
+        print(
+            "{} {:>2} {:<12} score={:.4f} jaccard={:.3f} dense={} trust={:.2f} {}{}".format(
+                marker,
+                candidate["rank"],
+                candidate["memory_id"],
+                float(candidate.get("score") or 0.0),
+                float(components.get("jaccard") or 0.0),
+                (
+                    "n/a"
+                    if components.get("dense") is None
+                    else "{:.3f}".format(float(components["dense"]))
+                ),
+                float(components.get("trust") or 0.0),
+                candidate.get("reason") or "",
+                (
+                    ""
+                    if candidate.get("dropped_reason") is None
+                    else " [dropped: " + str(candidate["dropped_reason"]) + "]"
+                ),
+            )
+        )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -1327,6 +1391,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_traces_parser.add_argument("--limit", type=int, default=1000)
     audit_traces_parser.add_argument("--json", action="store_true")
 
+    audit_retrieval_parser = audit_sub.add_parser(
+        "retrieval", help="score breakdown for one turn's retrieval candidates"
+    )
+    audit_retrieval_parser.add_argument("--turn", required=True)
+    audit_retrieval_parser.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.command == "demo":
         return demo()
@@ -1510,6 +1580,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit(args)
         if args.action == "traces":
             return _audit_traces(args)
+        if args.action == "retrieval":
+            return _audit_retrieval(args)
         audit_parser.print_help()
         return 2
 

@@ -1,3 +1,4 @@
+import json
 import unittest
 
 from lares.app import ApiError, App
@@ -48,6 +49,96 @@ class AppTests(unittest.TestCase):
         self.assertGreaterEqual(len(second["memories_used"]), 1)
         self.assertIn("tea", second["reply"].lower())
         self.assertEqual(second["turn"], 2)
+
+    def test_message_persists_a_reproducible_retrieval_snapshot(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        self.app.post_message(
+            self.conversation["id"], {"text": "Do I like tea?"}
+        )
+        key = f"{self.conversation['id']}:2"
+        stored = self.app.repo.get_turn_retrieval(key)
+        self.assertIsNotNone(stored)
+        self.assertGreaterEqual(stored["candidate_count"], 1)
+        self.assertEqual(stored["selected_count"], 1)
+        candidate = stored["candidates"][0]
+        self.assertTrue(candidate["selected"])
+        self.assertNotIn("text", candidate)
+        self.assertNotIn("text_truncated", candidate)
+        self.assertNotIn("I prefer tea over coffee.", json.dumps(stored))
+        self.assertEqual(
+            set(candidate["components"]),
+            {
+                "jaccard",
+                "dense",
+                "graph",
+                "relevance",
+                "importance",
+                "recency",
+                "trust",
+                "weights",
+                "score",
+            },
+        )
+        self.assertIn("tea", candidate["matched_terms"])
+        self.assertTrue(candidate["reason"])
+
+        snapshot = self.app.get_turn_retrieval(key)
+        self.assertEqual(snapshot["turn_id"], key)
+        self.assertEqual(snapshot["candidates"][0]["memory_id"],
+                         candidate["memory_id"])
+        self.assertIn("tea", snapshot["candidates"][0]["text"])
+        self.assertFalse(snapshot["candidates"][0]["text_truncated"])
+        trace = self.app.repo.get_turn_trace(key)
+        self.assertEqual(snapshot["prompt_hash"], trace["prompt_hash"])
+        self.assertEqual(snapshot["trace_id"], trace["trace_id"])
+
+    def test_deleted_memory_disappears_from_the_retrieval_snapshot(self):
+        marker = "SECRET-MARKER-ZX81"
+        first = self.app.post_message(
+            self.conversation["id"], {"text": f"I prefer {marker} tea."}
+        )
+        memory_id = first["memory_written"][0]["id"]
+        self.app.post_message(
+            self.conversation["id"], {"text": "Do I like tea?"}
+        )
+        key = f"{self.conversation['id']}:2"
+        before = self.app.get_turn_retrieval(key)
+        candidate = [
+            item for item in before["candidates"] if item["memory_id"] == memory_id
+        ][0]
+        self.assertIn(marker, candidate["text"])
+        # The delete path tombstones the live row; the snapshot keeps its
+        # ranking evidence but must not keep serving the body.
+        self.app.delete_memory(memory_id)
+        after = self.app.get_turn_retrieval(key)
+        tombstoned = [
+            item for item in after["candidates"] if item["memory_id"] == memory_id
+        ][0]
+        self.assertIsNone(tombstoned["text"])
+        self.assertFalse(tombstoned["text_truncated"])
+        self.assertNotIn(marker, json.dumps(after))
+
+    def test_retrieval_snapshot_is_tenant_scoped(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        self.app.post_message(
+            self.conversation["id"], {"text": "What drink do I like?"}
+        )
+        key = f"{self.conversation['id']}:2"
+        self.app.repo.save_turn_retrieval(
+            {
+                **self.app.repo.get_turn_retrieval(key),
+                "turn_id": "conv_other:1",
+                "tenant_id": "other",
+                "conversation_id": None,
+            }
+        )
+        with self.assertRaises(ApiError) as context:
+            self.app.get_turn_retrieval("conv_other:1")
+        self.assertEqual(context.exception.status, 404)
 
     def test_memory_correction_supersedes_old_relic(self):
         result = self.app.post_message(

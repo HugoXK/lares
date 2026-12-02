@@ -1,3 +1,4 @@
+import json
 import sys
 import threading
 import time
@@ -765,6 +766,150 @@ class RepositoryContract:
         self.assertEqual(row["state"], "in_flight")
         self.assertEqual(row["owner"], "holder")
         self.assertEqual(row["status"], 0)
+
+    def _retrieval(self, turn_id="conv_1:1", **overrides):
+        record = {
+            "turn_id": turn_id,
+            "tenant_id": "default",
+            "user_id": "u1",
+            "conversation_id": "conv_1",
+            "turn": 1,
+            "query_hash": "q" * 64,
+            "candidate_count": 1,
+            "selected_count": 1,
+            "truncated": False,
+            "dense": False,
+            "candidates": [
+                {
+                    "memory_id": "mem_1",
+                    "kind": "fact",
+                    "text": "The keeper prefers tea.",
+                    "text_truncated": False,
+                    "branch_id": "main",
+                    "source_turn": 1,
+                    "source_id": "msg_1",
+                    "status": "active",
+                    "rank": 1,
+                    "selected": True,
+                    "dropped_reason": None,
+                    "score": 0.9,
+                    "components": {
+                        "jaccard": 0.4,
+                        "dense": None,
+                        "graph": None,
+                        "importance": 0.5,
+                        "recency": 1.0,
+                        "trust": 0.8,
+                    },
+                    "matched_terms": ["tea"],
+                    "reason": "matched 1 query term",
+                }
+            ],
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        }
+        record.update(overrides)
+        return record
+
+    def test_turn_retrieval_roundtrip_and_filters(self):
+        self.repo.save_turn_retrieval(self._retrieval())
+        self.repo.save_turn_retrieval(
+            self._retrieval(
+                "conv_2:1",
+                conversation_id="conv_2",
+                user_id="u2",
+                created_at=2.0,
+            )
+        )
+
+        loaded = self.repo.get_turn_retrieval("conv_1:1")
+        self.assertEqual(loaded["candidates"][0]["memory_id"], "mem_1")
+        self.assertEqual(loaded["candidates"][0]["components"]["trust"], 0.8)
+        self.assertIsNone(
+            self.repo.get_turn_retrieval("conv_1:1", tenant_id="other")
+        )
+        self.assertEqual(
+            [
+                row["turn_id"]
+                for row in self.repo.list_turn_retrievals(user_id="u1")
+            ],
+            ["conv_1:1"],
+        )
+        self.assertEqual(
+            [
+                row["turn_id"]
+                for row in self.repo.list_turn_retrievals(
+                    conversation_id="conv_2"
+                )
+            ],
+            ["conv_2:1"],
+        )
+        self.assertEqual(
+            [
+                row["turn_id"]
+                for row in self.repo.list_turn_retrievals(since=1.5)
+            ],
+            ["conv_2:1"],
+        )
+        self.assertEqual(self.repo.list_turn_retrievals(limit=0), [])
+
+    def test_turn_retrieval_does_not_persist_the_candidate_body(self):
+        self.repo.save_turn_retrieval(self._retrieval())
+        loaded = self.repo.get_turn_retrieval("conv_1:1")
+        candidate = loaded["candidates"][0]
+        self.assertNotIn("text", candidate)
+        self.assertNotIn("text_truncated", candidate)
+        self.assertNotIn("keeper prefers tea", json.dumps(loaded))
+
+    def test_turn_retrieval_save_is_an_upsert(self):
+        self.repo.save_turn_retrieval(self._retrieval())
+        self.repo.save_turn_retrieval(
+            self._retrieval(
+                candidate_count=0,
+                candidates=[],
+                selected_count=0,
+            )
+        )
+        rows = self.repo.list_turn_retrievals()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["candidates"], [])
+        self.assertEqual(rows[0]["selected_count"], 0)
+
+    def test_turn_retrieval_prune(self):
+        self.repo.save_turn_retrieval(self._retrieval(created_at=1.0))
+        self.repo.save_turn_retrieval(
+            self._retrieval("conv_1:2", turn=2, created_at=10.0)
+        )
+        self.assertEqual(self.repo.prune_turn_retrievals(5.0), 1)
+        self.assertEqual(
+            [
+                row["turn_id"]
+                for row in self.repo.list_turn_retrievals()
+            ],
+            ["conv_1:2"],
+        )
+
+    def test_turn_retrieval_rejects_malformed_rows(self):
+        with self.assertRaises(BadRequest):
+            self.repo.save_turn_retrieval(self._retrieval(query_hash=""))
+        with self.assertRaises(BadRequest):
+            self.repo.save_turn_retrieval(
+                self._retrieval(candidates="not-a-list")
+            )
+        with self.assertRaises(BadRequest):
+            self.repo.save_turn_retrieval(
+                self._retrieval(candidates=[{"memory_id": "mem_1",
+                                              "dropped_reason": "guess"}]))
+        with self.assertRaises(BadRequest):
+            self.repo.save_turn_retrieval(
+                self._retrieval(
+                    candidates=[
+                        {"memory_id": "mem_" + str(index), "components": {}}
+                        for index in range(201)
+                    ]
+                )
+            )
+
 
 
     # Fault-injection hooks: adapters with a real connection override these.

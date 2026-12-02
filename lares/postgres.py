@@ -41,6 +41,7 @@ from .repository import (
     _idempotency_keys_for_user,
     _json_references_user,
     _normalize_outbox_event,
+    _normalize_turn_retrieval,
     _normalize_turn_trace,
     _normalize_usage_record,
     _usage_bucket,
@@ -326,13 +327,36 @@ POSTGRES_SCHEMA = [
     "ON turn_traces(conversation_id, turn)",
     "CREATE INDEX IF NOT EXISTS idx_turn_traces_trace "
     "ON turn_traces(trace_id)",
+    """
+    CREATE TABLE IF NOT EXISTS turn_retrievals (
+        turn_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        user_id TEXT,
+        conversation_id TEXT,
+        turn INTEGER NOT NULL DEFAULT 0,
+        query_hash TEXT NOT NULL,
+        candidate_count INTEGER NOT NULL DEFAULT 0,
+        selected_count INTEGER NOT NULL DEFAULT 0,
+        truncated INTEGER NOT NULL DEFAULT 0,
+        dense INTEGER NOT NULL DEFAULT 0,
+        candidates_json TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_turn_retrievals_tenant_created "
+    "ON turn_retrievals(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_retrievals_user_created "
+    "ON turn_retrievals(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_retrievals_conversation "
+    "ON turn_retrievals(conversation_id, turn)",
 ]
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
     "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings, "
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
-    "rate_limit_buckets, concurrency_leases"
+    "rate_limit_buckets, concurrency_leases, turn_retrievals"
 )
 
 
@@ -1522,6 +1546,125 @@ class PostgresRepository(SqliteRepository):
             self._connection.commit()
         return removed
 
+    def _turn_retrieval_row(self, row: Mapping[str, Any]) -> Dict[str, Any]:
+        return {
+            "turn_id": row["turn_id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "turn": int(row["turn"]),
+            "query_hash": row["query_hash"],
+            "candidate_count": int(row["candidate_count"]),
+            "selected_count": int(row["selected_count"]),
+            "truncated": bool(row["truncated"]),
+            "dense": bool(row["dense"]),
+            "candidates": (
+                json.loads(row["candidates_json"])
+                if isinstance(row["candidates_json"], str)
+                else row["candidates_json"]
+            ),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_retrieval(record)
+        self._upsert(
+            "turn_retrievals",
+            (
+                "turn_id",
+                "tenant_id",
+                "user_id",
+                "conversation_id",
+                "turn",
+                "query_hash",
+                "candidate_count",
+                "selected_count",
+                "truncated",
+                "dense",
+                "candidates_json",
+                "created_at",
+                "updated_at",
+            ),
+            "turn_id",
+            (
+                value["turn_id"],
+                value["tenant_id"],
+                value["user_id"],
+                value["conversation_id"],
+                value["turn"],
+                value["query_hash"],
+                value["candidate_count"],
+                value["selected_count"],
+                1 if value["truncated"] else 0,
+                1 if value["dense"] else 0,
+                json.dumps(value["candidates"], ensure_ascii=False),
+                value["created_at"],
+                value["updated_at"],
+            ),
+        )
+        return value
+
+    def get_turn_retrieval(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        clause = " WHERE turn_id = ?"
+        params: List[Any] = [str(turn_id)]
+        if tenant_id is not None:
+            clause += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone(
+            "SELECT * FROM turn_retrievals" + clause, tuple(params)
+        )
+        return self._turn_retrieval_row(row) if row is not None else None
+
+    def list_turn_retrievals(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM turn_retrievals" + where +
+            " ORDER BY created_at DESC, turn_id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._turn_retrieval_row(row) for row in rows]
+
+    def prune_turn_retrievals(self, before: float) -> int:
+        with self._lock:
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM turn_retrievals WHERE created_at < %s",
+                    (float(before),),
+                )
+                removed = max(0, cursor.rowcount)
+            self._connection.commit()
+        return removed
+
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
         self._upsert(
@@ -1713,6 +1856,12 @@ class PostgresRepository(SqliteRepository):
             (
                 "traces",
                 "DELETE FROM turn_traces WHERE user_id = %s OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id, user_id),
+            ),
+            (
+                "retrievals",
+                "DELETE FROM turn_retrievals WHERE user_id = %s OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = %s)",
                 (user_id, user_id),
             ),

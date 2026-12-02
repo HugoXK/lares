@@ -242,8 +242,39 @@ CREATE INDEX IF NOT EXISTS idx_turn_traces_trace
     ON turn_traces(trace_id);
 """
 
+# P16 retrieval inspection. The service writes one immutable snapshot per chat
+# turn; it is the evidence behind citations, not the retrieval corpus. Bounded
+# on both sides (candidates and bytes) so a pathological pool cannot turn one
+# turn into an unbounded write.
+RETRIEVAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS turn_retrievals (
+    turn_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    conversation_id TEXT,
+    turn INTEGER NOT NULL DEFAULT 0,
+    query_hash TEXT NOT NULL,
+    candidate_count INTEGER NOT NULL DEFAULT 0,
+    selected_count INTEGER NOT NULL DEFAULT 0,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    dense INTEGER NOT NULL DEFAULT 0,
+    candidates_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_retrievals_tenant_created
+    ON turn_retrievals(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_retrievals_user_created
+    ON turn_retrievals(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_retrievals_conversation
+    ON turn_retrievals(conversation_id, turn);
+"""
+
 MAX_TRACE_SPANS = 128
 MAX_TRACE_PAYLOAD_BYTES = 256 * 1024
+MAX_RETRIEVAL_CANDIDATES = 200
+MAX_RETRIEVAL_PAYLOAD_BYTES = 512 * 1024
+RETRIEVAL_DROP_REASONS = ("budget", "top_k", "window")
 
 
 def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
@@ -337,6 +368,122 @@ def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
     if len(encoded) > MAX_TRACE_PAYLOAD_BYTES:
         raise BadRequest("turn trace exceeds the size cap")
     return value
+
+
+def _normalize_turn_retrieval(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one retrieval snapshot.
+
+    The service already bounds the candidate list; this is the port's own
+    guarantee so a direct adapter caller cannot write an unbounded blob. A
+    malformed candidate is rejected rather than silently dropped: the snapshot
+    is citation evidence, and a quiet loss would make the inspection endpoint
+    lie.
+    """
+
+    if not isinstance(record, dict):
+        raise BadRequest("turn retrieval must be an object")
+    turn_id = str(record.get("turn_id") or "").strip()
+    if not turn_id:
+        raise BadRequest("turn retrieval requires turn_id")
+    query_hash = str(record.get("query_hash") or "").strip()
+    if not query_hash:
+        raise BadRequest("turn retrieval requires query_hash")
+    candidates = record.get("candidates")
+    if not isinstance(candidates, list):
+        raise BadRequest("turn retrieval candidates must be a list")
+    if len(candidates) > MAX_RETRIEVAL_CANDIDATES:
+        raise BadRequest("turn retrieval has too many candidates")
+    cleaned: List[Dict[str, Any]] = []
+    selected_count = 0
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            raise BadRequest("turn retrieval candidate must be an object")
+        memory_id = str(candidate.get("memory_id") or "").strip()
+        if not memory_id:
+            raise BadRequest("turn retrieval candidate requires memory_id")
+        # The candidate body is deliberately not persisted: it already lives
+        # in ``memories``, and a second copy would survive a DSAR erase. A
+        # caller that still sends ``text`` is accepted and ignored, so the
+        # stored row never grows a body.
+        components = candidate.get("components") or {}
+        if not isinstance(components, dict):
+            raise BadRequest("turn retrieval components must be an object")
+        matched = candidate.get("matched_terms") or []
+        if not isinstance(matched, list):
+            raise BadRequest("turn retrieval matched_terms must be a list")
+        matched_terms = [str(term)[:128] for term in matched[:20]]
+        reason = str(candidate.get("reason") or "")[:512]
+        dropped = candidate.get("dropped_reason")
+        if dropped is not None and dropped not in RETRIEVAL_DROP_REASONS:
+            raise BadRequest("turn retrieval has an unknown drop reason")
+        selected = bool(candidate.get("selected"))
+        if selected:
+            selected_count += 1
+        cleaned.append(
+            {
+                "memory_id": memory_id,
+                "kind": str(candidate.get("kind") or "fact"),
+                "branch_id": str(candidate.get("branch_id") or "main"),
+                "source_turn": max(0, int(candidate.get("source_turn") or 0)),
+                "source_id": (
+                    str(candidate["source_id"])
+                    if candidate.get("source_id") not in (None, "")
+                    else None
+                ),
+                "status": str(candidate.get("status") or "active"),
+                "rank": max(0, int(candidate.get("rank") or 0)),
+                "selected": selected,
+                "dropped_reason": dropped,
+                "score": float(candidate.get("score") or 0.0),
+                "components": copy.deepcopy(components),
+                "matched_terms": matched_terms,
+                "reason": reason,
+            }
+        )
+    try:
+        encoded = json.dumps(cleaned, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise BadRequest("turn retrieval must be JSON serialisable") from error
+    if len(encoded) > MAX_RETRIEVAL_PAYLOAD_BYTES:
+        raise BadRequest("turn retrieval exceeds the size cap")
+    return {
+        "turn_id": turn_id,
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "user_id": (
+            str(record["user_id"])
+            if record.get("user_id") not in (None, "")
+            else None
+        ),
+        "conversation_id": (
+            str(record["conversation_id"])
+            if record.get("conversation_id") not in (None, "")
+            else None
+        ),
+        "turn": max(0, int(record.get("turn") or 0)),
+        "query_hash": query_hash,
+        "candidate_count": max(
+            0,
+            int(
+                record["candidate_count"]
+                if record.get("candidate_count") is not None
+                else len(cleaned)
+            ),
+        ),
+        "selected_count": selected_count,
+        "truncated": bool(record.get("truncated")),
+        "dense": bool(record.get("dense")),
+        "candidates": cleaned,
+        "created_at": (
+            float(record["created_at"])
+            if record.get("created_at") is not None
+            else time.time()
+        ),
+        "updated_at": (
+            float(record["updated_at"])
+            if record.get("updated_at") is not None
+            else time.time()
+        ),
+    }
 
 
 def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
@@ -650,6 +797,21 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]: ...
     def prune_turn_traces(self, before: float) -> int: ...
 
+    def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_turn_retrieval(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_turn_retrievals(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def prune_turn_retrievals(self, before: float) -> int: ...
+
     def append_moderation(self, log: Dict[str, Any]) -> None: ...
     def list_moderation(
         self, limit: int = 100, tenant_id: Optional[str] = None
@@ -760,6 +922,7 @@ class InMemoryRepository:
         self.usage_records: List[Dict[str, Any]] = []
         self.model_prices: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
+        self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
@@ -1140,6 +1303,60 @@ class InMemoryRepository:
         ]
         for turn_id in doomed:
             del self.turn_traces[turn_id]
+        return len(doomed)
+
+    def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_retrieval(record)
+        self.turn_retrievals[value["turn_id"]] = value
+        return copy.deepcopy(value)
+
+    def get_turn_retrieval(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        record = self.turn_retrievals.get(str(turn_id))
+        if record is None:
+            return None
+        if tenant_id is not None and record.get("tenant_id") != tenant_id:
+            return None
+        return copy.deepcopy(record)
+
+    def list_turn_retrievals(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            record
+            for record in self.turn_retrievals.values()
+            if (tenant_id is None or record.get("tenant_id") == tenant_id)
+            and (user_id is None or record.get("user_id") == user_id)
+            and (
+                conversation_id is None
+                or record.get("conversation_id") == conversation_id
+            )
+            and (since is None or float(record["created_at"]) >= float(since))
+            and (until is None or float(record["created_at"]) <= float(until))
+        ]
+        values.sort(
+            key=lambda record: (float(record["created_at"]), record["turn_id"]),
+            reverse=True,
+        )
+        return [copy.deepcopy(record) for record in values[: int(limit)]]
+
+    def prune_turn_retrievals(self, before: float) -> int:
+        doomed = [
+            turn_id
+            for turn_id, record in self.turn_retrievals.items()
+            if float(record["created_at"]) < float(before)
+        ]
+        for turn_id in doomed:
+            del self.turn_retrievals[turn_id]
         return len(doomed)
 
     def append_moderation(self, log: Dict[str, Any]) -> None:
@@ -1594,6 +1811,15 @@ class InMemoryRepository:
             }
         erased["traces"] = before_traces - len(self.turn_traces)
 
+        before_retrievals = len(self.turn_retrievals)
+        self.turn_retrievals = {
+            turn_id: record
+            for turn_id, record in self.turn_retrievals.items()
+            if record.get("user_id") != user_id
+            and record.get("conversation_id") not in conversation_ids
+        }
+        erased["retrievals"] = before_retrievals - len(self.turn_retrievals)
+
         with self._list_lock:
             job_ids = [
                 job_id
@@ -1907,6 +2133,7 @@ class SqliteRepository:
                 self._connection.executescript(OUTBOX_SCHEMA)
                 self._connection.executescript(USAGE_SCHEMA)
                 self._connection.executescript(TRACE_SCHEMA)
+                self._connection.executescript(RETRIEVAL_SCHEMA)
                 self._ensure_column(
                     "usage_records", "currency", "TEXT NOT NULL DEFAULT 'usd'"
                 )
@@ -3011,6 +3238,107 @@ class SqliteRepository:
             self._connection.commit()
             return max(0, cursor.rowcount)
 
+    def _turn_retrieval_row(self, row: Any) -> Dict[str, Any]:
+        return {
+            "turn_id": row["turn_id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "turn": int(row["turn"]),
+            "query_hash": row["query_hash"],
+            "candidate_count": int(row["candidate_count"]),
+            "selected_count": int(row["selected_count"]),
+            "truncated": bool(row["truncated"]),
+            "dense": bool(row["dense"]),
+            "candidates": json.loads(row["candidates_json"]),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_retrieval(record)
+        self._execute(
+            "INSERT OR REPLACE INTO turn_retrievals "
+            "(turn_id, tenant_id, user_id, conversation_id, turn, query_hash, "
+            "candidate_count, selected_count, truncated, dense, candidates_json, "
+            "created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                value["turn_id"],
+                value["tenant_id"],
+                value["user_id"],
+                value["conversation_id"],
+                value["turn"],
+                value["query_hash"],
+                value["candidate_count"],
+                value["selected_count"],
+                1 if value["truncated"] else 0,
+                1 if value["dense"] else 0,
+                json.dumps(value["candidates"], ensure_ascii=False),
+                value["created_at"],
+                value["updated_at"],
+            ),
+        )
+        return value
+
+    def get_turn_retrieval(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        clause = " WHERE turn_id = ?"
+        params: List[Any] = [str(turn_id)]
+        if tenant_id is not None:
+            clause += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone(
+            "SELECT * FROM turn_retrievals" + clause, tuple(params)
+        )
+        return self._turn_retrieval_row(row) if row is not None else None
+
+    def list_turn_retrievals(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM turn_retrievals" + where +
+            " ORDER BY created_at DESC, turn_id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._turn_retrieval_row(row) for row in rows]
+
+    def prune_turn_retrievals(self, before: float) -> int:
+        with self._lock:
+            cursor = self._connection.execute(
+                "DELETE FROM turn_retrievals WHERE created_at < ?",
+                (float(before),),
+            )
+            self._connection.commit()
+            return max(0, cursor.rowcount)
+
     # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
         self._execute(
@@ -3558,6 +3886,12 @@ class SqliteRepository:
             (
                 "traces",
                 "DELETE FROM turn_traces WHERE user_id = ? OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id, user_id),
+            ),
+            (
+                "retrievals",
+                "DELETE FROM turn_retrievals WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id, user_id),
             ),
