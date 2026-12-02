@@ -14,6 +14,13 @@ record.
   each send and decays with quiet time, and elapsed `mute_until`/`snooze_until`
   values lapse on read, so no cleanup job is needed. `select()` keeps its
   signature and return type and now delegates to `decide()`.
+- **Releases (#71)**: `.github/workflows/release.yml` turns a semver tag into
+  a gated sdist + wheel, multi-arch images on GHCR, a CycloneDX SBOM, SLSA
+  provenance, a keyless cosign signature, a PyPI trusted publish and a GitHub
+  release; the attestation and the keyless signature are published to GHCR
+  (`packages: write` on `attest`/`sign`, with `sign` logging in to `ghcr.io`
+  first); `make release-dry-run` builds and lints locally, and
+  `scripts/check_release_workflow.py` machine-checks the invariants.
 - **Web console (#243)**: a no-build lararium at `/`, served by the same
   process: character niches around one room, the conversation and memory
   ledger with branch/provenance, relationship state, and a relic ribbon for
