@@ -18,6 +18,7 @@ import json
 import time
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
+from . import apikeys
 from .errors import Forbidden, Unauthorized
 
 ROLES = ("member", "admin")
@@ -51,6 +52,19 @@ def current_roles() -> Sequence[str]:
 def require_role(role: str) -> None:
     if role not in current_roles():
         raise Forbidden(f"role '{role}' is required")
+
+
+def require_scope(scope: str) -> None:
+    """Require ``scope`` on a key principal; no-op without a ``scopes`` list."""
+
+    principal = current_principal()
+    scopes = principal.get("scopes")
+    if scopes is None:
+        return
+    held = scopes if isinstance(scopes, (list, tuple)) else []
+    if "admin" in current_roles() or "admin" in held or scope in held:
+        return
+    raise Forbidden(f"scope '{scope}' is required", extra={"required_scope": scope})
 
 
 def _b64encode(data: bytes) -> str:
@@ -140,16 +154,23 @@ def authenticate(
     static_token: Optional[str] = None,
     auth_secret: Optional[str] = None,
     oidc_verifier: Optional[Any] = None,
+    api_key_store: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Authenticate a request.
 
     Returns a principal dict when a token is configured and valid, ``None`` when
-    authentication is disabled (no static token, signing secret, or OIDC).
-    HMAC session tokens start with ``v1.``; other tokens go to the OIDC
+    authentication is disabled (no static token, signing secret, OIDC verifier
+    or API-key store). HMAC session tokens start with ``v1.``; a ``lares_``
+    token is resolved through ``api_key_store``; other tokens go to the OIDC
     verifier when one is configured.
     """
 
-    if not static_token and not auth_secret and oidc_verifier is None:
+    if (
+        not static_token
+        and not auth_secret
+        and oidc_verifier is None
+        and api_key_store is None
+    ):
         return None
 
     token = bearer_token(headers)
@@ -163,6 +184,11 @@ def authenticate(
             "tenant_id": "default",
             "roles": ["admin"],
         }
+
+    if api_key_store is not None and token.startswith(apikeys.KEY_PREFIX):
+        principal = apikeys.authenticate_api_key(token, api_key_store)
+        if principal is not None:
+            return principal
 
     if token.startswith("v1.") and auth_secret:
         payload = verify_session(token, auth_secret)
