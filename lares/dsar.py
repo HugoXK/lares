@@ -63,6 +63,11 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "do-not-remember rules: storage slice S1 has no service writer and no "
         "erase path; the service slice wires both (#20)"
     ),
+    "api_keys": (
+        "tenant-scoped credentials keyed by tenant_id, not by a subject: there "
+        "is no user column to select on, and sweep must never silently disable "
+        "a tenant's live keys. Revocation is an explicit admin action (#7 P05a-2)"
+    ),
 }
 
 # table -> export section that carries the subject's rows. ``conversations``
@@ -143,6 +148,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "memory_patterns": (
         "control state, not conversation content; the service slice adds the "
         "export section with create (#20)"
+    ),
+    "api_keys": (
+        "prefix, scopes and timestamps belong to a tenant, not to a subject; "
+        "``key_hash`` is credential material and is never exported (exporting "
+        "it would hand out a verifier). The table has no subject column (#7 P05a-2)"
     ),
 }
 

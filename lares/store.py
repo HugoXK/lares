@@ -1,16 +1,26 @@
-"""SQLite-backed store for memories and Lar state.
+"""SQLite-backed store for memories and Lar state, plus API key accessors.
 
 The reference store uses only the standard library. It is intentionally small:
 the production service will replace it with Postgres + pgvector, but the schema
 and access pattern stay the same.
+
+The API key accessors at the bottom take a repository adapter (``SqliteRepository``
+or ``PostgresRepository``) rather than a raw connection: both adapters expose the
+same bound-parameter ``_execute``/``_execute_count``/``_fetchone`` helpers, so
+one implementation covers both dialects and the adapter keeps its commit and
+lock rules. They never return the secret; the scrypt digest is returned so the
+caller can verify it.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Iterable, List, Optional
+import time
+import uuid
+from typing import Any, Dict, Iterable, List, Optional
 
+from . import apikeys
 from .memory import Memory
 from .runtime import LarState
 
@@ -115,3 +125,150 @@ class Store:
         if row is None:
             return None
         return LarState.from_dict(json.loads(row["payload"]))
+
+
+# ------------------------------------------------------------------ api keys
+#: v13 column order; ``lookup_by_prefix`` reads exactly these names so the
+#: result works for ``sqlite3.Row`` and for psycopg's ``dict_row`` alike.
+API_KEY_COLUMNS = (
+    "id",
+    "tenant_id",
+    "key_prefix",
+    "key_hash",
+    "scopes_json",
+    "created_at",
+    "revoked_at",
+    "last_used_at",
+)
+_SELECT_RECORD = "SELECT " + ", ".join(API_KEY_COLUMNS) + " FROM api_keys"
+
+
+class ApiKeyPrefixConflict(ValueError):
+    """A minted prefix already exists; the minting slice retries with a new one."""
+
+
+def _is_unique_violation(exc: BaseException) -> bool:
+    """Adapter-neutral uniqueness test without importing psycopg.
+
+    SQLite raises ``IntegrityError`` for several constraint kinds, so the
+    message has to say ``UNIQUE``; psycopg raises ``UniqueViolation`` whose
+    ``sqlstate`` is ``23505``. The class-name check covers drivers that expose
+    neither attribute.
+    """
+
+    if isinstance(exc, sqlite3.IntegrityError):
+        return "UNIQUE" in str(exc).upper()
+    if getattr(exc, "sqlstate", None) == "23505":
+        return True
+    return "UniqueViolation" in type(exc).__name__
+
+
+def _tenant(tenant_id: Optional[str]) -> str:
+    return str(tenant_id or "default")
+
+
+def _decode_api_key(row: Any) -> Dict[str, Any]:
+    record = {name: row[name] for name in API_KEY_COLUMNS}
+    record["scopes"] = json.loads(record.pop("scopes_json") or "[]")
+    return record
+
+
+def create_key_record(
+    repository: Any,
+    *,
+    tenant_id: str,
+    key_prefix: str,
+    key_hash: str,
+    scopes: Iterable[str],
+    now: Optional[float] = None,
+    key_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Insert one ``api_keys`` row and return it; the plaintext never enters.
+
+    ``mint_key`` also returns ``name`` and ``expires_at``; neither has a v13
+    column, so they stay in the caller's hands (P05a-3 owns expiry, and it
+    needs an additive column, not a reinterpretation of this one).
+    """
+
+    tenant = _tenant(tenant_id)
+    prefix = str(key_prefix or "")
+    if not prefix:
+        raise ValueError("an API key prefix is required")
+    created = time.time() if now is None else float(now)
+    values = (
+        key_id or ("key_" + uuid.uuid4().hex),
+        tenant,
+        prefix,
+        str(key_hash),
+        json.dumps(list(apikeys.normalize_scopes(scopes))),
+        created,
+    )
+    try:
+        repository._execute(
+            "INSERT INTO api_keys "
+            "(id, tenant_id, key_prefix, key_hash, scopes_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            values,
+        )
+    except Exception as exc:
+        if not _is_unique_violation(exc):
+            raise
+        # The driver message names the constraint (and on some drivers the
+        # values); only the public prefix goes into ours.
+        raise ApiKeyPrefixConflict(
+            f"api_key prefix {prefix!r} already exists"
+        ) from exc
+    stored = lookup_by_prefix(repository, tenant_id=tenant, key_prefix=prefix)
+    if stored is None:
+        raise RuntimeError(f"api_key {values[0]!r} vanished after insert")
+    return stored
+
+
+def lookup_by_prefix(
+    repository: Any, *, tenant_id: str, key_prefix: str
+) -> Optional[Dict[str, Any]]:
+    """The tenant's live-or-revoked row for one prefix, or ``None``.
+
+    The caller still has to verify the secret and call ``principal_for``: this
+    hands back the digest, never a principal.
+    """
+
+    row = repository._fetchone(
+        _SELECT_RECORD + " WHERE tenant_id = ? AND key_prefix = ?",
+        (_tenant(tenant_id), str(key_prefix)),
+    )
+    return None if row is None else _decode_api_key(row)
+
+
+def revoke_key(
+    repository: Any, *, tenant_id: str, key_id: str, now: Optional[float] = None
+) -> bool:
+    """Stamp ``revoked_at`` once; ``True`` only when this call revoked the row."""
+
+    changed = repository._execute_count(
+        "UPDATE api_keys SET revoked_at = ? "
+        "WHERE tenant_id = ? AND id = ? AND revoked_at IS NULL",
+        (
+            time.time() if now is None else float(now),
+            _tenant(tenant_id),
+            str(key_id),
+        ),
+    )
+    return changed > 0
+
+
+def touch_last_used(
+    repository: Any, *, tenant_id: str, key_id: str, now: Optional[float] = None
+) -> bool:
+    """Record successful use of a live key; a revoked row is never touched."""
+
+    changed = repository._execute_count(
+        "UPDATE api_keys SET last_used_at = ? "
+        "WHERE tenant_id = ? AND id = ? AND revoked_at IS NULL",
+        (
+            time.time() if now is None else float(now),
+            _tenant(tenant_id),
+            str(key_id),
+        ),
+    )
+    return changed > 0

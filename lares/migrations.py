@@ -280,6 +280,34 @@ POSTGRES_V12_PATTERNS = (
     "ON memory_patterns(tenant_id, user_id, pattern)",
 )
 
+# P05a-2 (#7): hashed, scoped API keys. ``key_prefix`` is the public lookup
+# handle, so it is unique across tenants; every accessor still filters on
+# ``tenant_id`` so a prefix alone cannot read another tenant's row. The secret
+# is never stored, only the scrypt digest ``lares/apikeys.py`` produced.
+# v12 is already taken by the memory-pattern store (#20), so this step is v13.
+MIGRATION_V13_API_KEYS = """
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    key_prefix TEXT NOT NULL UNIQUE,
+    key_hash TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    revoked_at REAL,
+    last_used_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id);
+"""
+
+POSTGRES_V13_API_KEYS = (
+    "CREATE TABLE IF NOT EXISTS api_keys ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " key_prefix TEXT NOT NULL UNIQUE, key_hash TEXT NOT NULL,"
+    " scopes_json TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,"
+    " revoked_at DOUBLE PRECISION, last_used_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id)",
+)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -350,6 +378,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     ),
     11: POSTGRES_V11_PROACTIVE_PREFS,
     12: POSTGRES_V12_PATTERNS,
+    13: POSTGRES_V13_API_KEYS,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -624,7 +653,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -689,6 +718,12 @@ STEPS: Tuple[Migration, ...] = (
         "memory patterns",
         (MIGRATION_V12_PATTERNS,),
         POSTGRES_MIGRATION_STEPS[12],
+    ),
+    Migration(
+        13,
+        "scoped api keys",
+        (MIGRATION_V13_API_KEYS,),
+        POSTGRES_MIGRATION_STEPS[13],
     ),
 )
 
