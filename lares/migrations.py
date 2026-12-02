@@ -256,6 +256,30 @@ POSTGRES_V11_PROACTIVE_PREFS = (
     " last_feedback TEXT, PRIMARY KEY (tenant_id, user_id))",
 )
 
+# #20: unique per user, so create is idempotent without a read-then-write race.
+MIGRATION_V12_PATTERNS = """
+CREATE TABLE IF NOT EXISTS memory_patterns (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    warning TEXT,
+    created_at REAL NOT NULL,
+    meta TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_patterns_unique
+    ON memory_patterns(tenant_id, user_id, pattern);
+"""
+
+POSTGRES_V12_PATTERNS = (
+    "CREATE TABLE IF NOT EXISTS memory_patterns ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " user_id TEXT NOT NULL, pattern TEXT NOT NULL, warning TEXT,"
+    " created_at DOUBLE PRECISION NOT NULL, meta TEXT NOT NULL)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_patterns_unique "
+    "ON memory_patterns(tenant_id, user_id, pattern)",
+)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -325,6 +349,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "WHERE status_code IS NULL",
     ),
     11: POSTGRES_V11_PROACTIVE_PREFS,
+    12: POSTGRES_V12_PATTERNS,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -599,7 +624,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -658,6 +683,12 @@ STEPS: Tuple[Migration, ...] = (
         "proactive preferences",
         (MIGRATION_V11_PROACTIVE_PREFS,),
         POSTGRES_MIGRATION_STEPS[11],
+    ),
+    Migration(
+        12,
+        "memory patterns",
+        (MIGRATION_V12_PATTERNS,),
+        POSTGRES_MIGRATION_STEPS[12],
     ),
 )
 

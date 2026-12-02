@@ -30,6 +30,7 @@ from typing import (
     Tuple,
 )
 
+from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
 from .memory import Memory
@@ -551,6 +552,41 @@ def _normalize_proactive_prefs(record: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _memory_pattern_key(value: Dict[str, Any]) -> Tuple[str, str, str]:
+    return (value["tenant_id"], value["user_id"], value["pattern"])
+
+
+def _normalize_memory_pattern(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one rule; a broad one is accepted with a warning, malformed is not."""
+
+    if not isinstance(record, dict):
+        raise BadRequest("memory pattern must be an object")
+    pattern = normalize_pattern(record.get("pattern"))
+    if not pattern:
+        raise BadRequest("pattern is required")
+    if len(pattern) > MAX_PATTERN_LENGTH:
+        raise BadRequest("pattern is capped at {} characters".format(MAX_PATTERN_LENGTH))
+    user_id = str(record.get("user_id") or "").strip()
+    if not user_id:
+        raise BadRequest("user_id is required")
+    meta = record.get("meta")
+    if meta is None:
+        meta = {}
+    if not isinstance(meta, dict):
+        raise BadRequest("meta must be an object")
+    warning = record.get("warning") or pattern_warning(pattern)
+    created = record.get("created_at")
+    return {
+        "id": str(record.get("id") or "pat_" + uuid.uuid4().hex),
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "user_id": user_id,
+        "pattern": pattern,
+        "warning": str(warning) if warning else None,
+        "created_at": float(created) if created is not None else time.time(),
+        "meta": copy.deepcopy(meta),
+    }
+
+
 def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
     if isinstance(value, dict):
         return any((key == "tenant_id" and str(item) != tenant_id)
@@ -851,6 +887,12 @@ class Repository(Protocol):
     ) -> Optional[Dict[str, Any]]: ...
     def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
 
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_memory_patterns(self, tenant_id: Optional[str] = None,
+                             user_id: Optional[str] = None,
+                             limit: int = 1000) -> List[Dict[str, Any]]: ...
+    def delete_memory_pattern(self, pattern_id: str) -> bool: ...
+
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def get_turn_trace(
@@ -994,6 +1036,7 @@ class InMemoryRepository:
         self.proactive_prefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
+        self.memory_patterns: Dict[str, Dict[str, Any]] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
@@ -1321,6 +1364,37 @@ class InMemoryRepository:
         value = _normalize_proactive_prefs(record)
         self.proactive_prefs[(value["tenant_id"], value["user_id"])] = value
         return copy.deepcopy(value)
+
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_pattern(record)
+        with self._list_lock:
+            for existing in self.memory_patterns.values():
+                if _memory_pattern_key(existing) == _memory_pattern_key(value):
+                    return copy.deepcopy(existing)
+            self.memory_patterns[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._list_lock:
+            values = list(self.memory_patterns.values())
+        rows = [
+            value for value in values
+            if (tenant_id is None or value["tenant_id"] == tenant_id)
+            and (user_id is None or value["user_id"] == user_id)
+        ]
+        rows.sort(key=lambda value: (value["created_at"], value["id"]))
+        return [copy.deepcopy(value) for value in rows[: int(limit)]]
+
+    def delete_memory_pattern(self, pattern_id: str) -> bool:
+        with self._list_lock:
+            return self.memory_patterns.pop(str(pattern_id), None) is not None
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
@@ -3252,6 +3326,75 @@ class SqliteRepository:
             ),
         )
         return value
+
+    @staticmethod
+    def _memory_pattern_row(row: Any) -> Dict[str, Any]:
+        try:
+            meta = json.loads(row["meta"] or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "pattern": row["pattern"],
+            "warning": row["warning"],
+            "created_at": row["created_at"],
+            "meta": meta if isinstance(meta, dict) else {},
+        }
+
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_pattern(record)
+        with self._lock:
+            row = self._fetchone(
+                "SELECT * FROM memory_patterns "
+                "WHERE tenant_id = ? AND user_id = ? AND pattern = ?",
+                _memory_pattern_key(value),
+            )
+            if row is not None:
+                return self._memory_pattern_row(row)
+            self._execute(
+                "INSERT INTO memory_patterns "
+                "(id, tenant_id, user_id, pattern, warning, created_at, meta) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    value["id"], value["tenant_id"], value["user_id"],
+                    value["pattern"], value["warning"], value["created_at"],
+                    json.dumps(value["meta"], ensure_ascii=False, sort_keys=True),
+                ),
+            )
+        return copy.deepcopy(value)
+
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        sql = "SELECT * FROM memory_patterns WHERE 1=1"
+        params: List[Any] = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params.append(user_id)
+        sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
+        params.append(int(limit))
+        return [self._memory_pattern_row(row) for row in self._fetchall(sql, params)]
+
+    def delete_memory_pattern(self, pattern_id: str) -> bool:
+        with self._lock:
+            existing = self._fetchone(
+                "SELECT id FROM memory_patterns WHERE id = ?", (str(pattern_id),)
+            )
+            if existing is None:
+                return False
+            self._execute("DELETE FROM memory_patterns WHERE id = ?", (str(pattern_id),))
+            return True
+
     def usage_spend(
         self,
         tenant_id: str,

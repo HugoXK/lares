@@ -59,6 +59,10 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "global effective-dated rate card keyed by model and version; no "
         "tenant, user, or subject content"
     ),
+    "memory_patterns": (
+        "do-not-remember rules: storage slice S1 has no service writer and no "
+        "erase path; the service slice wires both (#20)"
+    ),
 }
 
 # table -> export section that carries the subject's rows. ``conversations``
@@ -135,6 +139,10 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "model_prices": (
         "global rate card; not the subject's record, so there is nothing to "
         "return for one subject"
+    ),
+    "memory_patterns": (
+        "control state, not conversation content; the service slice adds the "
+        "export section with create (#20)"
     ),
 }
 

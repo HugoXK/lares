@@ -42,14 +42,14 @@ class ChecksumMigrationTests(unittest.TestCase):
         )
         self.assertEqual(
             [int(row["version"]) for row in rows],
-            list(range(1, 12)),
+            list(range(1, 13)),
         )
         self.assertEqual({len(row["checksum"]) for row in rows}, {64})
         self.assertEqual(
             [row["checksum"] for row in rows],
             [
                 migration_checksum(MIGRATION_STEPS[n])
-                for n in range(1, 12)
+                for n in range(1, 13)
             ],
         )
         # #242 F2: that comparison is constant-vs-constant, so it stays green
@@ -67,7 +67,7 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[10]["checksum"],
             "eb4b14031207bf20fb951f14132e4a9040e24ac2f3bb9351a2e1aa6e48fd8baa",
         )
-        self.assertEqual(SCHEMA_VERSION, 11)
+        self.assertEqual(SCHEMA_VERSION, 12)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):
@@ -123,8 +123,8 @@ class ChecksumMigrationTests(unittest.TestCase):
         ), contextlib.redirect_stdout(buffer):
             self.assertEqual(cli.main(["db", "check"]), 0)
         report = buffer.getvalue()
-        self.assertIn("'schema_version': 11", report)
-        self.assertIn("'latest_version': 11", report)
+        self.assertIn("'schema_version': 12", report)
+        self.assertIn("'latest_version': 12", report)
         self.assertIn("'pending_steps': 0", report)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", report)
         self.assertIn("'checksum': 'drift'", report)
@@ -143,7 +143,7 @@ class ChecksumMigrationTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual(
             [row["checksum"] for row in repo.schema_status()["migrations"]],
-            ["unverified"] * 11,
+            ["unverified"] * 12,
         )
 
     def test_existing_checksum_column_is_not_re_added(self):
@@ -164,7 +164,7 @@ class ChecksumMigrationTests(unittest.TestCase):
         ]
         self.assertEqual(columns.count("checksum"), 1)
         verdicts = [row["checksum"] for row in repo.schema_status()["migrations"]]
-        self.assertEqual(verdicts, ["ok"] * 11)
+        self.assertEqual(verdicts, ["ok"] * 12)
 
     def test_empty_checksum_is_drift_not_unverified(self):
         SqliteRepository(self.path).close()
