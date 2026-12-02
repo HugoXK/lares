@@ -32,6 +32,15 @@ record.
   (`packages: write` on `attest`/`sign`, with `sign` logging in to `ghcr.io`
   first); `make release-dry-run` builds and lints locally, and
   `scripts/check_release_workflow.py` machine-checks the invariants.
+- **Follow-up query rewriting (#17)**: `lares.query_rewrite.rewrite()` is a
+  deterministic, rule-based rewriter for pronouns and ellipsis over the last
+  four turns. It returns up to three deduped `Variant`s — the literal query
+  first and never altered, then a resolved variant that binds the pronoun to
+  the most recent named entity (both candidates when the pronoun is ambiguous,
+  never a guess; a place named after a preposition is not the person), then an
+  entity-expanded variant for elliptical follow-ups.
+  No model call, no cache, no clock: query text is data, so instruction-shaped
+  input changes no rule.
 - **Web console (#243)**: a no-build lararium at `/`, served by the same
   process: character niches around one room, the conversation and memory
   ledger with branch/provenance, relationship state, and a relic ribbon for
