@@ -190,29 +190,70 @@ _FRAME_ADVERBS = frozenset((
     "slowly",
     "honestly",
     "candidly",
-    "again",
-    "then",
-    "really",
-    "actually",
-    "just",
-    "simply",
-    "truly",
     "frankly",
     "seriously",
-    "still",
-    "soon",
-    "later",
-    "already",
-    "almost",
-    "nearly",
-    "perhaps",
-    "maybe",
-    "only",
-    "even",
-    "also",
-    "always",
-    "once",
-    "twice",
+    "truly",
+    "really",
+    "actually",
+    "then",
+))
+
+# Frequency, time and focus adverbs are content, not frame noise: "he lied
+# twice" and "he died later" say more than "he lied" and "he died", and
+# "he only said" is a contrast, not an empty frame. Only the manner/discourse
+# adverbs above may be skipped, and only before the verb (#281 round 12,
+# seat 2 F1: the previous set was also filtered from the tokens *behind* the
+# verb, which freed "Tell me he lied twice." and flipped
+# "Mira is a doctor. Tell me he lied twice." from unsupported to grounded).
+_TRAILING_FRAME_ADVERBS = _FRAME_ADVERBS
+
+# A reporting verb names the act of speaking and carries no predicate of its
+# own: "Tell me he said." asks for the words, it does not assert anything a
+# relic can contradict. Every other bare verb is content -- "he resigned",
+# "it rained", "he lied twice" assert something about the subject -- so the
+# clause stays a claim even when no object follows it (#281 round 12, seat 1
+# F1: dropping one token without checking that it reports also dropped an
+# intransitive predicate and certified "Tell me he resigned." as grounded
+# while no relic supported it).
+_REPORTING_VERBS = frozenset((
+    "say",
+    "says",
+    "saying",
+    "said",
+    "tell",
+    "tells",
+    "telling",
+    "told",
+    "agree",
+    "agrees",
+    "agreed",
+    "mention",
+    "mentions",
+    "mentioned",
+    "explain",
+    "explains",
+    "explained",
+    "repeat",
+    "repeats",
+    "repeated",
+    "add",
+    "adds",
+    "added",
+    "reply",
+    "replies",
+    "replied",
+    "note",
+    "notes",
+    "noted",
+    "state",
+    "states",
+    "stated",
+    "confirm",
+    "confirms",
+    "confirmed",
+    "comment",
+    "comments",
+    "commented",
 ))
 # An embedded question is still a request even though it carries a finite verb:
 # "Tell me how today felt." asks, it does not assert.
@@ -367,15 +408,17 @@ def _framed_clause_has_content(text: str) -> bool:
     carries it, including two that contradict each other, so certifying it
     proves nothing (#281 round 11).
 
-    Only the subject and that one finite verb are removed. Everything else is
-    content -- an object pronoun ("he hit her"), an object noun ("he visited
-    Paris", "he said birds") and a negation ("he said no", "he said nothing").
-    The verb is matched once, never by sweeping word forms: ``_is_finite_verb``
-    accepts every word ending in "ed" or "s", so stripping by form would drop
-    "birds", "Paris" and "concerns" and swallow a real assertion (#281 round
-    11, T3 seat 1 F1). A closed list of frame adverbs may stand on either side
-    of the verb ("he quickly said", "he said quickly"); a word missing from
-    that list only keeps the clause a claim, it cannot hide one.
+    Only the subject and that one reporting verb are removed. Everything else
+    is content -- an object pronoun ("he hit her"), an object noun ("he visited
+    Paris", "he said birds"), a negation ("he said no", "he said nothing") and
+    a frequency/time/focus adverb ("he lied twice", "he died later", "he only
+    said"). The verb is matched once, never by sweeping word forms:
+    ``_is_finite_verb`` accepts every word ending in "ed" or "s", so stripping
+    by form would drop "birds", "Paris" and "concerns" and swallow a real
+    assertion (#281 round 11, T3 seat 1 F1). A closed list of manner adverbs
+    may stand on either side of the verb ("he quickly said", "he said
+    quickly"); a word missing from that list only keeps the clause a claim, it
+    cannot hide one.
     """
 
     words = [word for word in _plain_words(text) if word]
@@ -400,11 +443,18 @@ def _framed_clause_has_content(text: str) -> bool:
         index += 1  # "he quickly said": the adverb is not the verb
     if index >= len(rest):
         return False
-    # Drop the one verb. Everything behind it stays: "he said" has nothing
+    # Drop the one verb, and keep everything behind it: "he said" has nothing
     # left, while "he hit her", "he visited Paris" and "he said no" keep an
     # object or a negation, which is content even when it looks like a verb.
-    remaining = [word for word in rest[index + 1 :] if word not in _FRAME_ADVERBS]
-    return bool(remaining)
+    # A bare verb is empty only when it *reports*: "he resigned", "it rained"
+    # and "he lied" are assertions of their own, so they stay claims (#281
+    # round 12, seats 1+2).
+    remaining = [
+        word for word in rest[index + 1 :] if word not in _TRAILING_FRAME_ADVERBS
+    ]
+    if remaining:
+        return True
+    return rest[index] not in _REPORTING_VERBS
 
 
 def _peel_frame(sentence: str) -> Tuple[Optional[str], bool]:

@@ -1129,6 +1129,56 @@ class FramedClauseContentTests(unittest.TestCase):
                     reply,
                 )
 
+    def test_an_intransitive_predicate_is_content(self):
+        # Round 12, seat 1 F1: the positional rule dropped exactly one token,
+        # so a bare intransitive verb -- the whole predicate -- disappeared and
+        # the clause became free. "he resigned" asserts something a relic must
+        # carry, even with no object behind it.
+        for clause in ("he resigned", "it rained", "she died", "they laughed", "he slept"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_an_intransitive_clause_is_grounded_by_its_own_relic(self):
+        # The other half of the same rule: once the clause is a claim, its own
+        # word-for-word relic must certify it instead of the gate reporting
+        # "no claims" for a sentence that plainly asserts something.
+        result = ground_reply("Tell me it rained.", [candidate("m0", "It rained.")])
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(result["grounding"]["claims"], 1)
+        self.assertEqual(
+            [citation["memory_id"] for citation in result["citations"]], ["m0"]
+        )
+
+    def test_a_frequency_or_time_adverb_is_content(self):
+        # Round 12, seat 2 F1: "twice"/"later"/"once"/"again" change what is
+        # asserted, so they must not be filtered out from behind the verb.
+        for clause in (
+            "he lied twice",
+            "he died later",
+            "he agreed once",
+            "he said again",
+            "he always said",
+        ):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_focus_adverb_before_the_verb_is_content(self):
+        # "only said" and "just said" are contrasts, not an empty frame; they
+        # stay content on the near side of the verb as well.
+        for clause in ("he only said", "he just said"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_bare_reporting_verb_stays_free(self):
+        # The one shape that is genuinely empty: a personal subject plus a
+        # reporting verb and nothing else. Both seats' free controls.
+        for clause in ("he said", "they agreed", "he quickly said", "he said quickly"):
+            reply = f"Mira is a doctor. Tell me {clause}."
+            with self.subTest(clause=clause):
+                result = ground_reply(reply, self._memories())
+                self.assertEqual(result["grounding"]["claims"], 1, reply)
+                self.assertEqual(result["grounding"]["status"], "grounded", reply)
+
     def test_recall_question_stays_free(self):
         result = ground_reply(
             "Tell me what you remember.", [candidate("m1", "You remember the tea.")]
