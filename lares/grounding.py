@@ -32,7 +32,7 @@ AMBIGUOUS_FLOOR = 0.3
 
 MAX_CITATIONS_PER_SENTENCE = 2
 GROUNDING_POLICY = "token-coverage"
-GROUNDING_POLICY_VERSION = "3"
+GROUNDING_POLICY_VERSION = "4"
 
 _SENTENCE_TERMINATORS = ".!?。！？"
 # Imperatives ask for something instead of asserting it, so they are not
@@ -298,10 +298,27 @@ def _request_frame_length(rest: Sequence[str]) -> Optional[int]:
     ("Tell me it is raining.", #281 round 7).
     """
 
-    for index, word in enumerate(rest):
-        if _subject_word(word.strip(",:;.!?。！？")) in _SUBJECT_WORDS:
-            return index
-    return _declarative_start(rest)
+    words = [word.lower().strip(",:;.!?。！？") for word in rest]
+    index = 0
+    while index < len(words) and _subject_word(words[index]) in _FRAME_OBJECTS:
+        index += 1
+    if (
+        index < len(words)
+        and words[index] in _WH_WORDS
+        and not str(rest[index]).endswith(",")
+    ):
+        # A wh-clause is a question, not an assertion, even when the words
+        # behind the wh word are a pronoun subject plus a finite verb:
+        # "Tell me what he said." must stay free instead of scoring
+        # "he said." as a claim, which two contradictory memories could both
+        # certify at 1.0 (#281 round 9, R3 F1 / R1 B1). A comma marks a
+        # discourse phrase ("Tell you what, you own ..."), where the clause
+        # after the comma is still an assertion.
+        return None
+    for offset in range(index, len(words)):
+        if _subject_word(words[offset]) in _SUBJECT_WORDS:
+            return offset
+    return _declarative_start(words)
 
 
 def _peel_frame(sentence: str) -> Tuple[Optional[str], bool]:
@@ -324,7 +341,7 @@ def _peel_frame(sentence: str) -> Tuple[Optional[str], bool]:
             # An imperative opener asks for something; it must not exempt the
             # assertion that follows it (#281 review B1c). Peel the request
             # frame and score from the first subject it introduces.
-            frame = _request_frame_length(lowered[1:])
+            frame = _request_frame_length(words[1:])
             if frame is None:
                 return None, False
             consumed = 1 + frame
@@ -412,7 +429,7 @@ def residue_remainder(sentence: str) -> Optional[str]:
     and stay free, so "Tell me how today felt." cannot downgrade a reply.
     """
 
-    text, framed = _peel_frame(sentence)
+    text = _peel_frame(sentence)[0]
     if text is None:
         return None
     content = set(tokens(text))
@@ -425,15 +442,6 @@ def residue_remainder(sentence: str) -> Optional[str]:
         # A fragment whose raw words carry a negation is never phatic: it
         # stays a scored unit and fails closed when no relic carries it.
         if set(_plain_words(text)) & _NEGATIONS:
-            return text
-        # The phatic exemption belongs to the reply's own pleasantries
-        # ("I'm here.", "Hi there."), not to a declarative clause an
-        # imperative asked the reply to assert. "Tell me she was here."
-        # peels to "she was here.", whose only content token is "here"; it
-        # was dropped as phatic and the reply stayed grounded (#281 round 7).
-        if framed and any(
-            _is_finite_verb(word) for word in _plain_words(text)
-        ):
             return text
         # A clause that names its own subject and a finite verb is an assertion,
         # not a pleasantry: "He is back." / "He is okay." must be scored (and

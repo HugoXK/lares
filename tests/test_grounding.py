@@ -98,9 +98,11 @@ class GroundingTests(unittest.TestCase):
         self.assertEqual(len(result["grounding"]["decision_id"]), 64)
         self.assertEqual(len(result["grounding"]["input_hash"]), 64)
         self.assertEqual(result["grounding"]["policy"], "token-coverage")
-        # Bumped to 2: `is_claim` became `claim_remainder` and the scoring
-        # now runs on the peeled clause, so pre/post audit rows differ.
-        self.assertEqual(result["grounding"]["policy_version"], "3")
+        # Bumped to 4: `is_claim` became `claim_remainder`, the scoring now
+        # runs on the peeled clause, and round 9 stopped a wh-clause behind an
+        # imperative from being scored as an assertion, so pre/post audit rows
+        # differ.
+        self.assertEqual(result["grounding"]["policy_version"], "4")
         sentence = result["grounding"]["sentences"][0]
         self.assertTrue(sentence["supported"])
         self.assertEqual(sentence["citations"][0]["role"], "primary")
@@ -948,3 +950,53 @@ class PhaticSubjectTests(unittest.TestCase):
         now = self._result("Mira is a doctor. Dead now.")
         self.assertEqual(now["grounding"]["status"], "partial")
         self.assertEqual([c["memory_id"] for c in now["citations"]], ["m0"])
+
+
+class WhPronounClauseTests(unittest.TestCase):
+    """A wh-clause behind an imperative asks; it does not assert.
+
+    ``Tell me what he said.`` used to peel to ``he said.``, which the round-9
+    subject rule then scored as a claim: two memories with opposite contents
+    ("He said hello." / "He said goodbye.") both certified it at 1.0. The wh
+    word is the operator's supplement, not the assertion (#281 round 9, R3 F1
+    / R1 B1).
+    """
+
+    def test_wh_clause_with_pronoun_subject_stays_free(self):
+        for reply in (
+            "Tell me what he said.",
+            "Tell me why she left.",
+            "Tell me how he felt.",
+            "Tell me where they went.",
+        ):
+            with self.subTest(reply=reply):
+                self.assertFalse(is_claim(reply))
+                result = ground_reply(
+                    reply, [candidate("m1", "He said hello.")]
+                )
+                self.assertEqual(result["grounding"]["status"], "no_claims")
+                self.assertEqual(result["citations"], [])
+
+    def test_wh_clause_cannot_be_certified_by_contradictory_memories(self):
+        result = ground_reply(
+            "Tell me what he said.",
+            [
+                candidate("m1", "He said hello."),
+                candidate("m2", "He said goodbye."),
+            ],
+        )
+        self.assertEqual(result["grounding"]["status"], "no_claims")
+        self.assertEqual(result["grounding"]["claims"], 0)
+        self.assertEqual(result["citations"], [])
+
+    def test_bare_lexical_past_stays_scored_and_fails_closed(self):
+        # These carry no copula and no auxiliary, so they are pinned here as
+        # claims that fail closed rather than as free requests (R1 N1).
+        for reply in ("Tell me the dog ate it.", "Tell me Mira left early."):
+            with self.subTest(reply=reply):
+                self.assertTrue(is_claim(reply))
+                result = ground_reply(reply, [])
+                self.assertEqual(
+                    result["grounding"]["status"], "unsupported"
+                )
+                self.assertEqual(result["citations"], [])
