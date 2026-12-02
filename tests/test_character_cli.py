@@ -96,3 +96,77 @@ class CharacterCliTests(unittest.TestCase):
             written = json.load(handle)["spec"]["data"]
         self.assertEqual(written["creator"], "someone")
         self.assertEqual(written["canon"], ["ledger: keeps promises"])
+
+
+class ImportFixedPointTests(unittest.TestCase):
+    """Review Lead's post-merge defects on #277: D1 fixed point, D2 min_age."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.out = os.path.join(self.dir, "store")
+
+    def write(self, name, card):
+        path = os.path.join(self.dir, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(card))
+        return path
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["character", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def _book_card(self, **overrides):
+        data = {"name": "Aurelia", "description": "A quiet archivist.",
+                "personality": "Warm.", "system_prompt": "You are Aurelia.",
+                "first_mes": "You're back.",
+                "canon": ["Mira was born in Lisbon."],
+                "character_book": {"entries": [
+                    {"keys": ["Lisbon"], "content": "Mira moved to Lisbon in 2019."}]},
+                "boundaries": {"min_age": 18, "nsfw": False}}
+        data.update(overrides)
+        return {"spec": {"data": data}}
+
+    def test_importing_an_exported_card_is_a_fixed_point(self):
+        source = self.write("card.json", self._book_card())
+        code, first, err = self.run_cli("import", source, "--out", self.out)
+        self.assertEqual(code, 0, err)
+        with open(first.strip(), encoding="utf-8") as handle:
+            canon_once = json.load(handle)["spec"]["data"]["canon"]
+        code, second, err = self.run_cli("import", first.strip(), "--out", self.out)
+        self.assertEqual(code, 0, err)
+        with open(second.strip(), encoding="utf-8") as handle:
+            canon_twice = json.load(handle)["spec"]["data"]["canon"]
+        self.assertEqual(canon_once, canon_twice)
+        self.assertEqual(canon_once, ["Mira was born in Lisbon.",
+                                      "Lisbon: Mira moved to Lisbon in 2019."])
+        code, out, _ = self.run_cli("lint", second.strip(), "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["findings"], [])
+
+    def test_non_integer_min_age_is_a_finding_not_a_crash(self):
+        for value in (["18"], "abc", "18", True):
+            card = self.write("bad.json", self._book_card(
+                boundaries={"min_age": value, "nsfw": False}))
+            code, out, err = self.run_cli("lint", card, "--json")
+            self.assertEqual(code, 1, (value, err))
+            codes = {item["code"] for item in json.loads(out)["findings"]}
+            self.assertIn("boundaries.min_age", codes, value)
+            code, _, err = self.run_cli("import", card, "--out", self.out)
+            self.assertEqual(code, 3, (value, err))
+            self.assertFalse(os.path.exists(self.out), value)
+
+    def test_diff_does_not_compare_a_string_age_to_an_int(self):
+        before = self.write("before.json", self._book_card(
+            boundaries={"min_age": "18", "nsfw": False}))
+        after = self.write("after.json", self._book_card(
+            boundaries={"min_age": 16, "nsfw": False}))
+        code, out, err = self.run_cli("diff", before, after, "--json")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        change = [item for item in payload["changes"]
+                  if item["path"] == "boundaries.min_age"][0]
+        self.assertTrue(change["breaking"])

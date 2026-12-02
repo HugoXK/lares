@@ -13,7 +13,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .persona import OOC_MARKERS, PersonaSpec
+from .persona import OOC_MARKERS, PersonaSpec, parse_min_age
 from .safety import Policy, screen
 
 MAX_PROMPT_CHARS = 6000
@@ -27,6 +27,7 @@ _CODES = {
         "character.voice.empty", "error"),
     "canon is empty; persona consistency cannot be evaluated": ("canon.empty", "error"),
     "boundaries.min_age must be >= 18 for the default policy": ("boundaries.min_age", "error"),
+    "boundaries.min_age must be an integer": ("boundaries.min_age", "error"),
 }
 _SLUG = re.compile(r"[^a-z0-9]+")
 
@@ -115,7 +116,8 @@ def _budget(spec: PersonaSpec) -> List[Dict[str, str]]:
 
 def _safety(spec: PersonaSpec) -> List[Dict[str, str]]:
     boundaries = spec.boundaries or {}
-    policy = Policy(min_age=int(boundaries.get("min_age", 18) or 0),
+    min_age = parse_min_age(boundaries.get("min_age", 18))
+    policy = Policy(min_age=18 if min_age is None else min_age,
                     nsfw=bool(boundaries.get("nsfw", False)),
                     blocked_topics=[str(t) for t in boundaries.get("blocked_topics", [])])
     prompt = spec.render_system_prompt(max_chars=0)
@@ -178,8 +180,12 @@ def _comparable(spec: PersonaSpec) -> Dict[str, str]:
 def _breaking(path: str, before: Optional[str], after: Optional[str]) -> bool:
     if path.startswith("canon"):
         return True
-    return (path == "boundaries.min_age" and None not in (before, after)
-            and json.loads(after) < json.loads(before))
+    if path == "boundaries.min_age" and None not in (before, after):
+        old, new = parse_min_age(json.loads(before)), parse_min_age(json.loads(after))
+        if old is None or new is None:
+            return True
+        return new < old
+    return False
 
 
 def diff_specs(before: PersonaSpec, after: PersonaSpec) -> List[Dict[str, Any]]:
