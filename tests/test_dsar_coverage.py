@@ -714,14 +714,29 @@ class WebhookPayloadEraseTests(unittest.TestCase):
         finally:
             repository.close()
 
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
-    def test_postgres_stubs_the_subject_payload(self):
+    def _fresh_postgres(self):
         from lares.postgres import PostgresRepository
 
         repository = PostgresRepository(DSN)
+        self._seed(repository)
+        return repository
+
+    # Each Postgres case gets its own repository: ``_assert_idempotent`` asserts on
+    # a first erase over a freshly seeded row, so chaining it after
+    # ``_assert_stubbed`` on the same database read a legitimate 0 as a failure
+    # (postgres integration job 143568451251, 2026-12-02).
+    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    def test_postgres_stubs_the_subject_payload(self):
+        repository = self._fresh_postgres()
         try:
-            self._seed(repository)
             self._assert_stubbed(repository)
+        finally:
+            repository.close()
+
+    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    def test_postgres_erase_is_idempotent(self):
+        repository = self._fresh_postgres()
+        try:
             self._assert_idempotent(repository)
         finally:
             repository.close()
