@@ -37,7 +37,7 @@ EXPORT_EXEMPTIONS = dsar.EXPORT_EXEMPTIONS
 
 # Research slices that still sit in ERASE_EXEMPTIONS and must name their
 # slice. ``jobs`` left this list when #174 made it a covered erase class.
-G_RESEARCH = ("webhook_events", "lar_state")
+G_RESEARCH = ("lar_state",)
 
 # Exemptions whose reason is a permanent property of the table rather than a
 # follow-up slice. Every other exemption must cite ``#<issue>`` so the entry
@@ -248,6 +248,13 @@ def _seed(repo, tag: str):
         }
     )
     repo.record_outbox_offset("probe", "obx-" + tag)
+    repo.record_webhook_event(
+        "stripe",
+        "evt-" + tag,
+        "default",
+        "charge.succeeded",
+        {"user_id": user, "text": user + "-private"},
+    )
     repo.append_usage_record(
         {
             "tenant_id": "default",
@@ -599,6 +606,218 @@ class JobsInventoryTests(unittest.TestCase):
         self.assertIn("jobs", dsar.ERASE_COVERED)
         self.assertNotIn("jobs", dsar.ERASE_EXEMPTIONS)
         self.assertEqual(dsar.ERASE_COVERED["jobs"], "jobs")
+
+
+WEBHOOK_SUBJECT = "evt-g2-subject"
+WEBHOOK_DECOY = "evt-g2-decoy"
+WEBHOOK_STUB = {"_erased": True, "reason": "dsar"}
+
+
+class WebhookPayloadEraseTests(unittest.TestCase):
+    """G2 of #120: a webhook payload is subject data; its row is delivery state.
+
+    The signed option (a): erase overwrites ``payload`` with a stub and keeps
+    ``(provider, event_id)``, so a replayed delivery is rejected both before and
+    after the erase. The stub names no field, key, length or hash of the payload
+    it replaced.
+    """
+
+    def _seed(self, repository):
+        repository.record_webhook_event(
+            "stripe",
+            WEBHOOK_SUBJECT,
+            "default",
+            "charge.succeeded",
+            {"user_id": "u-1", "text": "u-1-private card 4242"},
+        )
+        repository.record_webhook_event(
+            "stripe",
+            WEBHOOK_DECOY,
+            "default",
+            "charge.succeeded",
+            {"user_id": "u-2", "text": "u-2-private"},
+        )
+
+    def _events(self, repository):
+        return {
+            event["event_id"]: event
+            for event in repository.list_webhook_events(limit=100)
+        }
+
+    def _assert_stubbed(self, repository):
+        self.assertFalse(
+            repository.record_webhook_event(
+                "stripe", WEBHOOK_SUBJECT, "default", "charge.succeeded", {}
+            ),
+            "a delivery recorded before the erase must be rejected",
+        )
+
+        erased = repository.hard_delete_user_data("u-1")
+        self.assertEqual(erased["webhook_events"], 1)
+
+        events = self._events(repository)
+        subject = events[WEBHOOK_SUBJECT]
+        self.assertEqual(subject["payload"], WEBHOOK_STUB)
+        self.assertEqual(
+            (subject["provider"], subject["type"], subject["status"]),
+            ("stripe", "charge.succeeded", "processed"),
+            "the dedupe and request columns must survive the erase",
+        )
+        self.assertEqual(
+            events[WEBHOOK_DECOY]["payload"],
+            {"user_id": "u-2", "text": "u-2-private"},
+            "another subject's delivery must survive untouched",
+        )
+        self.assertNotIn("u-1-private card 4242", json.dumps(events))
+        self.assertFalse(
+            repository.record_webhook_event(
+                "stripe", WEBHOOK_SUBJECT, "default", "charge.succeeded", {}
+            ),
+            "a replay after the erase must still be rejected",
+        )
+        self.assertEqual(
+            self._events(repository)[WEBHOOK_SUBJECT]["payload"], WEBHOOK_STUB
+        )
+
+    def _assert_idempotent(self, repository):
+        first = repository.hard_delete_user_data("u-1")
+        second = repository.hard_delete_user_data("u-1")
+        self.assertEqual(first["webhook_events"], 1)
+        self.assertEqual(second["webhook_events"], 0, "the second erase is a no-op")
+        self.assertEqual(
+            self._events(repository)[WEBHOOK_SUBJECT]["payload"], WEBHOOK_STUB
+        )
+
+    # The Stripe handler resolves the subject as ``metadata.user_id or
+    # data.object.client_reference_id`` (``lares/payments.py``), so a delivery
+    # whose only identity is ``client_reference_id`` must be attributed too.
+    def _assert_client_reference_id_erased(self, repository):
+        event_id = "evt-g2-crid"
+        repository.record_webhook_event(
+            "stripe",
+            "evt-g2-crid-uid",
+            "default",
+            "invoice.paid",
+            {"user_id": "u-1", "note": "explicit identity"},
+        )
+        repository.record_webhook_event(
+            "stripe",
+            event_id,
+            "default",
+            "checkout.session.completed",
+            {
+                "id": event_id,
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "id": "cs_test_crid",
+                        "client_reference_id": "u-1",
+                        "customer_details": {
+                            "email": "u-1@example.invalid",
+                            "name": "U One",
+                        },
+                    }
+                },
+            },
+        )
+
+        erased = repository.hard_delete_user_data("u-1")
+
+        self.assertEqual(erased["webhook_events"], 2)
+        stored = self._events(repository)[event_id]
+        self.assertEqual(stored["payload"], WEBHOOK_STUB)
+        self.assertNotIn("u-1@example.invalid", json.dumps(stored))
+        self.assertNotIn("client_reference_id", json.dumps(stored))
+
+    def test_inmemory_erases_a_client_reference_id_delivery(self):
+        repository = InMemoryRepository()
+        self._assert_client_reference_id_erased(repository)
+
+    def test_sqlite_erases_a_client_reference_id_delivery(self):
+        repository = SqliteRepository(":memory:")
+        try:
+            self._assert_client_reference_id_erased(repository)
+        finally:
+            repository.close()
+
+    def test_inmemory_stubs_the_subject_payload(self):
+        repository = InMemoryRepository()
+        self._seed(repository)
+        self._assert_stubbed(repository)
+
+    def test_sqlite_stubs_the_subject_payload(self):
+        repository = SqliteRepository(":memory:")
+        try:
+            self._seed(repository)
+            self._assert_stubbed(repository)
+        finally:
+            repository.close()
+
+    def test_inmemory_erase_is_idempotent(self):
+        repository = InMemoryRepository()
+        self._seed(repository)
+        self._assert_idempotent(repository)
+
+    def test_sqlite_erase_is_idempotent(self):
+        repository = SqliteRepository(":memory:")
+        try:
+            self._seed(repository)
+            self._assert_idempotent(repository)
+        finally:
+            repository.close()
+
+    def _fresh_postgres(self, seed=True):
+        import psycopg
+
+        from lares.postgres import PostgresRepository
+
+        # The job runs every Postgres case against one shared database, so a row
+        # stubbed by an earlier case makes this case's seed a no-op and reads a
+        # correct 0 as a first-erase failure (job 143573832184, 2026-12-02).
+        # Each case therefore starts from an empty slice of the table.
+        with psycopg.connect(DSN) as connection:
+            connection.execute(
+                "DELETE FROM webhook_events "
+                "WHERE provider = 'stripe' AND event_id LIKE 'evt-g2-%'"
+            )
+        repository = PostgresRepository(DSN)
+        if seed:
+            self._seed(repository)
+        return repository
+
+    # Each Postgres case gets its own repository: ``_assert_idempotent`` asserts on
+    # a first erase over a freshly seeded row, so chaining it after
+    # ``_assert_stubbed`` on the same database read a legitimate 0 as a failure
+    # (postgres integration job 143568451251, 2026-12-02).
+    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    def test_postgres_stubs_the_subject_payload(self):
+        repository = self._fresh_postgres()
+        try:
+            self._assert_stubbed(repository)
+        finally:
+            repository.close()
+
+    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    def test_postgres_erases_a_client_reference_id_delivery(self):
+        repository = self._fresh_postgres(seed=False)
+        try:
+            self._assert_client_reference_id_erased(repository)
+        finally:
+            repository.close()
+
+    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    def test_postgres_erase_is_idempotent(self):
+        repository = self._fresh_postgres()
+        try:
+            self._assert_idempotent(repository)
+        finally:
+            repository.close()
+
+
+class WebhookInventoryTests(unittest.TestCase):
+    def test_webhook_events_is_covered_and_no_longer_exempt(self):
+        self.assertEqual(dsar.ERASE_COVERED["webhook_events"], "webhook_events")
+        self.assertNotIn("webhook_events", dsar.ERASE_EXEMPTIONS)
 
 
 class ExportSymmetryTests(unittest.TestCase):

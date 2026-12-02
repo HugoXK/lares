@@ -20,7 +20,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
 
-from .dsar import event_owner_predicate
+from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
 from .memory import Memory
 from .migrations import (
@@ -2001,6 +2001,26 @@ class PostgresRepository(SqliteRepository):
                             "DELETE FROM jobs WHERE id = ANY(%s)", (job_ids,)
                         )
                     erased["jobs"] = len(job_ids)
+                    cursor.execute("SELECT id, payload FROM webhook_events")
+                    webhook_ids = []
+                    for row in cursor.fetchall():
+                        try:
+                            payload = json.loads(row["payload"] or "{}")
+                        except (TypeError, ValueError):
+                            # Keep rows that cannot be inspected: erase must
+                            # never rewrite a delivery it cannot attribute.
+                            continue
+                        if _json_references_user(
+                            payload, user_id, conversation_ids + message_ids
+                        ):
+                            webhook_ids.append(row["id"])
+                    webhook_stub = json.dumps(ERASED_WEBHOOK_PAYLOAD, ensure_ascii=False)
+                    for webhook_id in webhook_ids:
+                        cursor.execute(
+                            "UPDATE webhook_events SET payload = %s WHERE id = %s",
+                            (webhook_stub, webhook_id),
+                        )
+                    erased["webhook_events"] = len(webhook_ids)
                     if marker is not None:
                         payload = dict(marker.get("payload") or {})
                         payload["erased"] = erased
