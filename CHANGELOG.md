@@ -20,6 +20,11 @@ record.
   each send and decays with quiet time, and elapsed `mute_until`/`snooze_until`
   values lapse on read, so no cleanup job is needed. `select()` keeps its
   signature and return type and now delegates to `decide()`.
+- **Proactive preferences storage (#38)**: migration 11 adds `proactive_prefs`,
+  one validated row per `(tenant_id, user_id)` holding `fatigue`,
+  `fatigue_updated_at`, `mute_until`, `snooze_until` and `last_feedback`, in
+  InMemory, SQLite and Postgres. Saving is an upsert, values are bounded, and
+  the DSAR erase removes and counts the row. No endpoint or CLI reads it yet.
 - **Releases (#71)**: `.github/workflows/release.yml` turns a semver tag into
   a gated sdist + wheel, multi-arch images on GHCR, a CycloneDX SBOM, SLSA
   provenance, a keyless cosign signature, a PyPI trusted publish and a GitHub

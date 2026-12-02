@@ -486,6 +486,70 @@ def _normalize_turn_retrieval(record: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+PROACTIVE_FEEDBACK_VALUES = ("dismiss", "mute", "report")
+
+
+def _normalize_proactive_prefs(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one per-user proactive control row (#38 / P35a-2).
+
+    The policy layer owns what the numbers mean; the port guarantees the shape
+    every adapter stores: ``fatigue`` in ``[0, 1]``, absolute Unix timestamps,
+    and one feedback word. Unknown keys are rejected, not dropped.
+    """
+
+    if not isinstance(record, dict):
+        raise BadRequest("proactive prefs must be an object")
+    allowed = {
+        "user_id",
+        "tenant_id",
+        "fatigue",
+        "fatigue_updated_at",
+        "mute_until",
+        "snooze_until",
+        "last_feedback",
+    }
+    unknown = sorted(set(record) - allowed)
+    if unknown:
+        raise BadRequest(f"unknown proactive prefs field(s): {unknown}")
+    user_id = str(record.get("user_id") or "").strip()
+    if not user_id:
+        raise BadRequest("proactive prefs require user_id")
+    tenant_id = str(record.get("tenant_id") or "default").strip() or "default"
+    fatigue = record.get("fatigue", 0.0)
+    if isinstance(fatigue, bool) or not isinstance(fatigue, (int, float)):
+        raise BadRequest("proactive prefs fatigue must be a number")
+    fatigue = float(fatigue)
+    if not 0.0 <= fatigue <= 1.0:
+        raise BadRequest("proactive prefs fatigue must be within 0..1")
+    updated_at = record.get("fatigue_updated_at", 0.0)
+    if isinstance(updated_at, bool) or not isinstance(updated_at, (int, float)):
+        raise BadRequest("proactive prefs fatigue_updated_at must be a timestamp")
+    timestamps: Dict[str, Optional[float]] = {}
+    for name in ("mute_until", "snooze_until"):
+        value = record.get(name)
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise BadRequest(f"proactive prefs {name} must be a timestamp")
+            value = float(value)
+        timestamps[name] = value
+    feedback = record.get("last_feedback")
+    if feedback is not None:
+        feedback = str(feedback)
+        if feedback not in PROACTIVE_FEEDBACK_VALUES:
+            raise BadRequest(
+                "proactive prefs last_feedback must be dismiss, mute or report"
+            )
+    return {
+        "user_id": user_id,
+        "tenant_id": tenant_id,
+        "fatigue": fatigue,
+        "fatigue_updated_at": float(updated_at),
+        "mute_until": timestamps["mute_until"],
+        "snooze_until": timestamps["snooze_until"],
+        "last_feedback": feedback,
+    }
+
+
 def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
     if isinstance(value, dict):
         return any((key == "tenant_id" and str(item) != tenant_id)
@@ -781,6 +845,11 @@ class Repository(Protocol):
     def list_model_prices(self) -> List[Dict[str, Any]]: ...
     def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
 
+    def get_proactive_prefs(
+        self, *, tenant_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def get_turn_trace(
@@ -921,6 +990,7 @@ class InMemoryRepository:
         self.outbox_consumers: Dict[Tuple[str, str], float] = {}
         self.usage_records: List[Dict[str, Any]] = []
         self.model_prices: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.proactive_prefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
         self._outbox_lock = threading.RLock()
@@ -1238,6 +1308,17 @@ class InMemoryRepository:
                 )
             return copy.deepcopy(existing)
         self.model_prices[key] = value
+        return copy.deepcopy(value)
+
+    def get_proactive_prefs(
+        self, *, tenant_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        value = self.proactive_prefs.get((str(tenant_id), str(user_id)))
+        return copy.deepcopy(value) if value is not None else None
+
+    def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_proactive_prefs(record)
+        self.proactive_prefs[(value["tenant_id"], value["user_id"])] = value
         return copy.deepcopy(value)
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
@@ -1867,6 +1948,13 @@ class InMemoryRepository:
         for key in subscription_keys:
             del self.subscriptions[key]
         erased["subscriptions"] = len(subscription_keys)
+
+        prefs_keys = [
+            key for key in list(self.proactive_prefs) if key[1] == user_id
+        ]
+        for key in prefs_keys:
+            del self.proactive_prefs[key]
+        erased["proactive_prefs"] = len(prefs_keys)
 
         with self._list_lock:
             removed = [
@@ -3104,6 +3192,56 @@ class SqliteRepository:
             ),
         )
         return value
+    def get_proactive_prefs(
+        self, *, tenant_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM proactive_prefs WHERE tenant_id = ? AND user_id = ?",
+            (str(tenant_id), str(user_id)),
+        )
+        if row is None:
+            return None
+        return {
+            "user_id": row["user_id"],
+            "tenant_id": row["tenant_id"],
+            "fatigue": float(row["fatigue"]),
+            "fatigue_updated_at": float(row["fatigue_updated_at"]),
+            "mute_until": (
+                float(row["mute_until"])
+                if row["mute_until"] is not None
+                else None
+            ),
+            "snooze_until": (
+                float(row["snooze_until"])
+                if row["snooze_until"] is not None
+                else None
+            ),
+            "last_feedback": row["last_feedback"],
+        }
+
+    def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_proactive_prefs(record)
+        self._execute(
+            "INSERT INTO proactive_prefs "
+            "(user_id, tenant_id, fatigue, fatigue_updated_at, mute_until, "
+            "snooze_until, last_feedback) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(tenant_id, user_id) DO UPDATE SET "
+            "fatigue = excluded.fatigue, "
+            "fatigue_updated_at = excluded.fatigue_updated_at, "
+            "mute_until = excluded.mute_until, "
+            "snooze_until = excluded.snooze_until, "
+            "last_feedback = excluded.last_feedback",
+            (
+                value["user_id"],
+                value["tenant_id"],
+                value["fatigue"],
+                value["fatigue_updated_at"],
+                value["mute_until"],
+                value["snooze_until"],
+                value["last_feedback"],
+            ),
+        )
+        return value
     def usage_spend(
         self,
         tenant_id: str,
@@ -3942,6 +4080,11 @@ class SqliteRepository:
             (
                 "blocks",
                 "DELETE FROM blocks WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "proactive_prefs",
+                "DELETE FROM proactive_prefs WHERE user_id = ?",
                 (user_id,),
             ),
             (

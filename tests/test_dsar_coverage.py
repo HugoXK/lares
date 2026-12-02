@@ -228,6 +228,14 @@ def _seed(repo, tag: str):
         }
     )
     repo.add_block(user, "target-" + tag, tenant_id="default")
+    repo.save_proactive_prefs(
+        {
+            "user_id": user,
+            "tenant_id": "default",
+            "fatigue": 0.5,
+            "fatigue_updated_at": 1.0,
+        }
+    )
     repo.save_idempotency(
         "idem-" + tag, "POST", "/v1/messages", 200, {"user_id": user}
     )

@@ -1902,6 +1902,11 @@ class PostgresRepository(SqliteRepository):
                 (user_id,),
             ),
             (
+                "proactive_prefs",
+                "DELETE FROM proactive_prefs WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
                 "subscriptions",
                 "DELETE FROM subscriptions WHERE user_id = %s",
                 (user_id,),

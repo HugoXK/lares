@@ -204,7 +204,7 @@ class SchemaVersionTests(unittest.TestCase):
             self.addCleanup(repo.close)
             # #235 bumped the ladder to v10; keep the pin exact so a later
             # step must extend it deliberately, and keep v9's tables checked.
-            self.assertEqual(SCHEMA_VERSION, 10)
+            self.assertEqual(SCHEMA_VERSION, 11)
             self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             names = {
                 row["name"]

@@ -297,7 +297,7 @@ class IdempotencyReplayTests(unittest.TestCase):
 
         self._serve()
 
-        self.assertEqual(self.repo.schema_version(), 10)
+        self.assertEqual(self.repo.schema_version(), 11)
         columns = {
             row["name"]
             for row in self.repo._fetchall("PRAGMA table_info(idempotency_keys)")

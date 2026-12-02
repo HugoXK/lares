@@ -32,6 +32,7 @@ ERASE_COVERED: Dict[str, str] = {
     "jobs": "jobs",
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",
+    "proactive_prefs": "proactive_prefs",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -114,6 +115,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "them; export omits them until one exists (#120 follow-up)"
     ),
     "schema_migrations": "global migration ledger; holds no subject content",
+    "proactive_prefs": (
+        "per-user fatigue, mute and snooze controls: erase clears them, but they "
+        "are control state rather than conversation content, so export omits "
+        "them until `/v1/proactive/why` can name them (#38 P35a-3)"
+    ),
     "characters": (
         "tenant-owned persona definition; no user linkage, so there is nothing "
         "to return for one subject"
@@ -152,6 +158,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
     "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",
     "jobs": "jobs: erase clears them; a queued job is internal work, not part of the subject record",
+    "proactive_prefs": (
+        "proactive_prefs: erase clears the per-user controls; no list or export "
+        "API exists yet, so there is no section to return (#38 P35a-3)"
+    ),
 }
 
 # Tables that are never the subject's own record on either side.
