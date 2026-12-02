@@ -7,6 +7,13 @@ record.
 
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
+- **Proactive fatigue policy (#38)**: `lares.proactive.decide()` returns one
+  explainable `Decision` per candidate, naming the first gate that fired
+  (`opt_out`, `muted`, `snoozed`, `quiet_hours`, `budget`, `gap`, `fatigued`,
+  `threshold`, `selected`). A deterministic half-life `FatigueState` grows with
+  each send and decays with quiet time, and elapsed `mute_until`/`snooze_until`
+  values lapse on read, so no cleanup job is needed. `select()` keeps its
+  signature and return type and now delegates to `decide()`.
 - **Web console (#243)**: a no-build lararium at `/`, served by the same
   process: character niches around one room, the conversation and memory
   ledger with branch/provenance, relationship state, and a relic ribbon for
