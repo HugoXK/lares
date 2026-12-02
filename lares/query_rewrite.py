@@ -235,6 +235,62 @@ _ENTITY = re.compile(r"\b[A-Z][a-z]{2,}\b")
 _WORD = re.compile(r"[A-Za-z][A-Za-z']*")
 _SENTENCE = re.compile(r"[^.!?;]+")
 
+#: Words that may be set off by a comma at the start of a sentence without
+#: naming anybody ("Honestly, …"). A whitelist on purpose: a comma after a
+#: word is not evidence that the word is a discourse marker, so "Mira, Jonas
+#: and I went to the market" keeps Mira.
+DISCOURSE_MARKERS = frozenset(
+    {
+        "actually",
+        "apparently",
+        "basically",
+        "clearly",
+        "frankly",
+        "honestly",
+        "hopefully",
+        "luckily",
+        "obviously",
+        "sadly",
+        "seriously",
+        "strangely",
+        "unfortunately",
+    }
+)
+
+#: Multi-word openers whose object is a person, not a place: "According to
+#: Mira, …" names Mira, and the "to" belongs to the opener, not to the
+#: locative rule. The opener's own words are never names.
+OPENER_PHRASES = (
+    ("according", "to"),
+    ("as", "for"),
+    ("based", "on"),
+    ("look", "at"),
+    ("looking", "at"),
+    ("speaking", "of"),
+    ("talking", "about"),
+    ("thanks", "to"),
+)
+
+
+def _opener_marks(lowered: Sequence[str]) -> tuple:
+    """Return (indices inside an opener, indices directly after one).
+
+    A word directly after an opener is a person candidate even when its
+    predecessor is a locative preposition, because that preposition is part of
+    the opener: "According to Mira" names Mira, not a place.
+    """
+
+    inside: set = set()
+    person: set = set()
+    for start in range(len(lowered)):
+        for phrase in OPENER_PHRASES:
+            end = start + len(phrase)
+            if tuple(lowered[start:end]) == phrase:
+                inside.update(range(start, end))
+                if end < len(lowered):
+                    person.add(end)
+    return inside, person
+
 
 @dataclass(frozen=True)
 class Variant:
@@ -263,24 +319,28 @@ def _entities(text: str) -> List[str]:
 
     A sentence-initial capital is a name candidate too — "Mira and Jonas went to
     the market" names both people — unless the word is a known non-name
-    (``NON_ENTITY_WORDS`` / ``SENTENCE_OPENERS``) or is set off by a comma, the
-    way a discourse opener is ("Long, but the view…" names nobody). A name that
-    directly follows a locative preposition is a place and is left out, so
-    "Mira moved to Lisbon" cannot bind "she" to Lisbon.
+    (``NON_ENTITY_WORDS`` / ``SENTENCE_OPENERS`` / ``DISCOURSE_MARKERS``). A name
+    that directly follows a locative preposition is a place and is left out, so
+    "Mira moved to Lisbon" cannot bind "she" to Lisbon, unless the preposition
+    belongs to a person-taking opener ("According to Mira"): then the name is
+    kept and the opener's own words are dropped.
     """
 
     found: List[str] = []
     for sentence in _SENTENCE.findall(text):
         words = _WORD.findall(sentence)
+        lowered = [word.lower() for word in words]
+        inside, person = _opener_marks(lowered)
         for index, word in enumerate(words):
-            lowered = word.lower()
-            if lowered in NON_ENTITY_WORDS or lowered in SENTENCE_OPENERS:
+            if index in inside:
+                continue
+            if lowered[index] in NON_ENTITY_WORDS:
+                continue
+            if lowered[index] in SENTENCE_OPENERS or lowered[index] in DISCOURSE_MARKERS:
                 continue
             if not _ENTITY.fullmatch(word):
                 continue
-            if index == 0 and sentence.lstrip().startswith(word + ","):
-                continue
-            if index and words[index - 1].lower() in LOCATIVE_PREPOSITIONS:
+            if index and index not in person and lowered[index - 1] in LOCATIVE_PREPOSITIONS:
                 continue
             if word not in found:
                 found.append(word)

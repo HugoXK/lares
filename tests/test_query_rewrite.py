@@ -76,6 +76,43 @@ class ResolutionTests(unittest.TestCase):
             ],
         )
 
+    def test_comma_separated_name_list_keeps_every_name(self):
+        history = [turn("user", "Mira, Jonas and I went to the market.")]
+        variants = rewrite(history, "did she like it?")
+        resolved = [v.query for v in variants if v.kind == "resolved"]
+        self.assertEqual(sorted(resolved), ["did Jonas like it?", "did Mira like it?"])
+
+    def test_a_comma_after_a_name_is_not_a_discourse_marker(self):
+        history = [turn("user", "Mira, the plan works.")]
+        variants = rewrite(history, "did she like it?")
+        self.assertEqual(
+            [(v.kind, v.query) for v in variants],
+            [("literal", "did she like it?"), ("resolved", "did Mira like it?")],
+        )
+
+    def test_a_real_discourse_marker_is_still_not_a_name(self):
+        for text in ("Honestly, I liked the trail.", "Seriously, the plan works."):
+            with self.subTest(text=text):
+                variants = rewrite([turn("user", text)], "did she like it?")
+                self.assertEqual([v.kind for v in variants], ["literal"])
+
+    def test_opener_phrase_binds_the_person_not_the_opener(self):
+        for text in (
+            "According to Mira, the plan works.",
+            "Speaking of Mira, the plan works.",
+            "As for Mira, the plan works.",
+            "Look at Mira.",
+        ):
+            with self.subTest(text=text):
+                variants = rewrite([turn("user", text)], "did she like it?")
+                self.assertEqual(
+                    [(v.kind, v.query) for v in variants],
+                    [
+                        ("literal", "did she like it?"),
+                        ("resolved", "did Mira like it?"),
+                    ],
+                )
+
     def test_ellipsis_follow_up_expands_with_the_entity(self):
         variants = rewrite(HISTORY, "what about last time?")
         expanded = [v.query for v in variants if v.kind == "entity_expanded"]
