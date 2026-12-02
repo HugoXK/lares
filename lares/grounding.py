@@ -18,9 +18,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set
 
 from .memory import tokens
 
-# A sentence needs enough content to make a factual claim. Short greetings and
-# acknowledgements are not scored as claims, and neither are questions.
-MIN_CLAIM_TOKENS = 3
+# A sentence needs enough distinct content tokens to make a factual claim.
+# Counted as a set: "Tea tea tea." repeats one token and asserts nothing, while
+# "Mira lied." is a real two-token assertion the old gate of three dropped
+# silently (#281 review F4/F7).
+MIN_CLAIM_TOKENS = 2
 
 # Fraction of a sentence's content tokens that must occur in the supporting
 # relic. Above `SUPPORT_THRESHOLD` is supported; below `AMBIGUOUS_FLOOR` is
@@ -77,17 +79,57 @@ _CITATION_FIELDS = (
 )
 
 
+_ABBREVIATIONS = frozenset((
+    "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "etc",
+    "approx", "fig", "dept", "no",
+))
+
+
+def _period_closes_sentence(text: str, index: int) -> bool:
+    """Whether the ``.`` at ``index`` ends a sentence (#281 review F5).
+
+    Decimals ("3.5") and known abbreviations ("Dr.", "e.g.") are not boundaries.
+    """
+
+    before = text[index - 1] if index else ""
+    after = text[index + 1] if index + 1 < len(text) else ""
+    if before.isdigit() and after.isdigit():
+        return False
+    word = ""
+    cursor = index - 1
+    while cursor >= 0 and text[cursor].isalpha():
+        word = text[cursor] + word
+        cursor -= 1
+    lowered = word.lower()
+    if lowered in _ABBREVIATIONS:
+        return False
+    abbreviation_shape = (
+        (cursor >= 0 and text[cursor] == ".")
+        or (after.isalpha() and text[index + 2:index + 3] == ".")
+    )
+    if len(lowered) == 1 and abbreviation_shape:
+        # "e.g." / "i.e.": the trailing single letter is part of the abbreviation.
+        return False
+    return True
+
+
 def split_sentences(text: str) -> List[str]:
     """Split a reply into sentences, keeping terminal punctuation.
 
-    A deterministic splitter is enough for attribution and keeps the audit
-    replayable. Newlines are hard boundaries as well.
+    Deterministic so an audit can replay it; newlines are hard boundaries, and
+    decimals, abbreviations and quoted speech stay inside their sentence.
     """
 
     sentences: List[str] = []
     start = 0
+    in_quote = False
     for index, char in enumerate(text or ""):
-        if char in _SENTENCE_TERMINATORS or char == "\n":
+        if char == '"':
+            in_quote = not in_quote
+        boundary = char == "\n" or (char in _SENTENCE_TERMINATORS and not in_quote)
+        if boundary and char == "." and not _period_closes_sentence(text, index):
+            boundary = False
+        if boundary:
             piece = text[start:index + 1].strip()
             if piece:
                 sentences.append(piece)
@@ -96,6 +138,33 @@ def split_sentences(text: str) -> List[str]:
     if tail:
         sentences.append(tail)
     return sentences
+
+
+# A request frame runs from the imperative verb to the clause it introduces:
+# "Tell you what, you own ..." / "Please note you own ..." / "Say, you own ...".
+# Phatic sentences stay pleasantries even at two tokens: "I'm here." asserts
+# nothing a relic could support.
+_PHATIC_TOKENS = frozenset((
+    "here", "there", "back", "now", "ok", "okay", "fine", "good", "well",
+    "ready", "sure", "yes", "no", "hi", "hello", "hey", "thanks", "thank",
+    "bye", "goodbye", "morning", "night", "day", "again", "too", "so",
+    "i", "i'm", "am", "you're", "it's", "we're", "glad", "nice", "great",
+))
+_SUBJECT_WORDS = frozenset(
+    ("i", "you", "we", "they", "he", "she", "my", "your", "his", "her", "their", "our")
+)
+
+
+def _request_frame_length(rest: Sequence[str]) -> Optional[int]:
+    """Tokens between an imperative opener and the clause it introduces.
+
+    ``None`` when no subject follows: "Tell me how today felt." is a request.
+    """
+
+    for index, word in enumerate(rest):
+        if word.strip(",:;.!?。！？") in _SUBJECT_WORDS:
+            return index
+    return None
 
 
 def claim_remainder(sentence: str) -> Optional[str]:
@@ -115,29 +184,169 @@ def claim_remainder(sentence: str) -> Optional[str]:
     while text:
         if text.endswith(("?", "？")):
             return None
-        content = tokens(text)
-        if len(content) < MIN_CLAIM_TOKENS:
-            return None
         words = text.split()
         lowered = [word.lower().strip(",:;.!?。！？") for word in words]
-        if lowered[0] in _IMPERATIVE_OPENERS:
-            return None
         consumed = 1 if lowered[0] in _GREETING_OPENERS else 0
         if not consumed:
             for phrase in _GREETING_PHRASES:
                 if tuple(lowered[: len(phrase)]) == phrase:
                     consumed = len(phrase)
                     break
+        if not consumed and lowered[0] in _IMPERATIVE_OPENERS:
+            # An imperative opener asks for something; it must not exempt the
+            # assertion that follows it (#281 review B1c). Peel the request
+            # frame and score from the first subject it introduces.
+            frame = _request_frame_length(lowered[1:])
+            if frame is None:
+                return None
+            consumed = 1 + frame
         if not consumed:
-            return text
+            break
         text = " ".join(words[consumed:]).lstrip(" ,:;.!?。！？-—").strip()
-    return None
+    if not text:
+        return None
+    content = set(tokens(text))
+    if len(content) < MIN_CLAIM_TOKENS:
+        return None
+    if content <= _PHATIC_TOKENS:
+        return None
+    return text
 
 
 def is_claim(sentence: str) -> bool:
     """Whether a sentence asserts something a relic could support."""
 
     return claim_remainder(sentence) is not None
+
+
+_SUBJECT_PRONOUNS = frozenset(("i", "you", "we", "they", "he", "she", "it"))
+_POSSESSIVES = frozenset(("my", "your", "his", "her", "their", "our", "its"))
+_NEGATIONS = frozenset((
+    "not", "never", "no", "none", "nobody", "nothing", "nowhere", "neither",
+    "nor", "cannot", "can't", "don't", "doesn't", "didn't", "isn't", "wasn't",
+    "aren't", "weren't", "won't", "wouldn't", "shouldn't", "couldn't",
+    "hasn't", "haven't", "hadn't", "ain't",
+))
+_CLAUSE_SEPARATORS = (" and ", " but ", " or ", "; ", ", ")
+
+
+def _plain_words(text: str) -> List[str]:
+    return [
+        word.lower().strip(",:;.!?。！？\"'()[]")
+        for word in (text or "").split()
+    ]
+
+
+def _subject_head(text: str) -> Optional[str]:
+    """The sentence's subject head: "your sister" -> "sister", "You" -> "you"."""
+
+    words = [word for word in _plain_words(text) if word]
+    if not words:
+        return None
+    head = words[0]
+    if head in _POSSESSIVES:
+        return words[1] if len(words) > 1 else head
+    return head
+
+
+def _looks_like_verb(word: str) -> bool:
+    """A verb-initial clause continues the sentence's subject."""
+
+    return word.endswith(("ed", "ing")) or (
+        word.endswith("s") and not word.endswith("ss")
+    )
+
+
+def _subject_compatible(
+    clause: str, relic: str, sentence_subject: Optional[str] = None
+) -> bool:
+    """A pronoun subject never borrows a relic that names a third party.
+
+    "You adopted a cat named Miso." must not ride on "Your sister adopted a cat
+    named Miso." (#281 review B1b); two pronouns stay compatible because the
+    reply speaks about a second-person relic in the first person.
+    """
+
+    left = _subject_head(clause)
+    if left is not None and sentence_subject is not None:
+        if _looks_like_verb(left):
+            left = sentence_subject
+    right = _subject_head(relic)
+    if left is None or right is None or left == right:
+        return True
+    left_pronoun = left in _SUBJECT_PRONOUNS
+    right_pronoun = right in _SUBJECT_PRONOUNS
+    if left_pronoun and right_pronoun:
+        return True
+    if left_pronoun or right_pronoun:
+        return False
+    return False
+
+
+def _negation_mismatch(clause: str, relic: str) -> bool:
+    """A negated claim is not supported by the affirmative form of it."""
+
+    left = any(word in _NEGATIONS for word in _plain_words(clause))
+    right = any(word in _NEGATIONS for word in _plain_words(relic))
+    return left != right
+
+
+def _order_preserved(left: Sequence[str], right: Sequence[str]) -> bool:
+    """Whether every shared token keeps its relative order (LCS == overlap)."""
+
+    shared = set(left) & set(right)
+    if not shared:
+        return True
+    left_hits = [token for token in left if token in shared]
+    right_hits = [token for token in right if token in shared]
+    # Longest common subsequence of the two hit sequences.
+    previous = [0] * (len(right_hits) + 1)
+    for token in left_hits:
+        current = [0]
+        for index, other in enumerate(right_hits, start=1):
+            if token == other:
+                current.append(previous[index - 1] + 1)
+            else:
+                current.append(max(previous[index], current[index - 1]))
+        previous = current
+    return previous[-1] == len(shared)
+
+
+def _clauses(text: str) -> List[str]:
+    """Split a claim into the clauses that each need one supporting relic."""
+
+    pieces = [text]
+    for separator in _CLAUSE_SEPARATORS:
+        expanded: List[str] = []
+        for piece in pieces:
+            expanded.extend(piece.split(separator))
+        pieces = expanded
+    return [piece.strip(" ,;") for piece in pieces if piece.strip(" ,;")]
+
+
+def _scored_support(
+    clause: str,
+    clause_tokens: Set[str],
+    candidate: Mapping[str, Any],
+    sentence_subject: Optional[str] = None,
+) -> float:
+    """Coverage of one clause by one relic, with the role and order guards."""
+
+    relic = str(candidate.get("text") or "")
+    relic_tokens = set(tokens(relic))
+    if not clause_tokens or not relic_tokens:
+        return 0.0
+    if _negation_mismatch(clause, relic) or not _subject_compatible(
+        clause, relic, sentence_subject
+    ):
+        return 0.0
+    shared = clause_tokens & relic_tokens
+    coverage = len(shared) / len(clause_tokens)
+    if coverage >= SUPPORT_THRESHOLD and not _order_preserved(
+        list(tokens(clause)), list(tokens(relic))
+    ):
+        return 0.0
+    return coverage
 
 
 def _support(sentence_tokens: Set[str], candidate: Mapping[str, Any]) -> float:
@@ -209,35 +418,51 @@ def ground_reply(
             if not sentence_tokens
             else len(sentence_tokens & union) / len(sentence_tokens)
         )
-        scored = sorted(
-            (
-                (_support(sentence_tokens, candidate), candidate)
-                for candidate in allowed
-            ),
-            key=lambda item: (item[0], item[1].get("score") or 0.0),
-            reverse=True,
+        # One relic must carry each clause: union coverage made a spliced
+        # sentence ("Bob prefers tea over coffee in Kyoto." from an Alice relic
+        # plus a Bob relic) look supported (#281 review B1).
+        clause_support: List[tuple] = []
+        sentence_subject = _subject_head(scored_text)
+        for clause in _clauses(scored_text):
+            clause_tokens = set(tokens(clause))
+            if len(clause_tokens) < MIN_CLAIM_TOKENS:
+                continue
+            best_value = 0.0
+            best_candidate: Optional[Mapping[str, Any]] = None
+            for candidate in allowed:
+                value = _scored_support(
+                    clause, clause_tokens, candidate, sentence_subject
+                )
+                if value > best_value:
+                    best_value, best_candidate = value, candidate
+            clause_support.append((clause, best_value, best_candidate))
+        carried = bool(clause_support) and all(
+            value >= threshold for _, value, _ in clause_support
         )
-        # A sentence can combine two supported claims ("tea and Kyoto"). Cite
-        # each relic that contributes above the floor, up to the cap, even when
-        # no single relic covers the whole sentence.
-        supporting = [
-            (value, candidate)
-            for value, candidate in scored
-            if value >= ambiguous_floor and value > 0.0
-        ][: max(1, int(max_citations))]
 
         reason = ""
         judged = False
-        if coverage >= threshold:
+        supporting: List[tuple] = []
+        if carried:
             reason = "lexical coverage {:.3f}".format(coverage)
+        elif coverage >= threshold:
+            # Union coverage cleared the bar, but no single relic carried every
+            # clause; nothing can be cited, so say that explicitly.
+            reason = (
+                "lexical coverage {:.3f} spread across relics; "
+                "no single relic reached the {:.2f} floor"
+            ).format(coverage, threshold)
         elif coverage >= ambiguous_floor and judge is not None:
-            decision = judge(sentence, allowed)
+            # The judge sees the scored clause, without the greeting that the
+            # claim decision already peeled (#281 review F8).
+            decision = judge(scored_text, allowed)
             if decision is not None and str(decision) in allowed_by_id:
                 chosen = allowed_by_id[str(decision)]
                 value = _support(sentence_tokens, chosen)
                 supporting = [(max(value, ambiguous_floor), chosen)]
                 coverage = max(coverage, value)
                 judged = True
+                carried = True
                 reason = "model judge attributed to relic"
             elif decision is not None:
                 # A judge must never invent a citation id.
@@ -255,6 +480,19 @@ def ground_reply(
             supporting = []
             reason = "no supporting relic above {:.2f}".format(threshold)
 
+        if carried and not judged:
+            # Cite the relic that carried each clause, primary first, capped.
+            seen: Set[str] = set()
+            for _clause, value, candidate in clause_support:
+                if candidate is None:
+                    continue
+                memory_id = str(candidate["memory_id"])
+                if memory_id in seen:
+                    continue
+                seen.add(memory_id)
+                supporting.append((value, candidate))
+            supporting = supporting[: max(1, int(max_citations))]
+
         citation_rows: List[Dict[str, Any]] = []
         for index, (value, candidate) in enumerate(supporting):
             citation_rows.append(
@@ -266,16 +504,7 @@ def ground_reply(
             )
             cited.setdefault(str(candidate["memory_id"]), _citation(candidate))
 
-        supported = (coverage >= threshold or judged) and bool(citation_rows)
-        if not supported and coverage >= threshold:
-            # Union coverage cleared the bar but no single relic reached the
-            # floor, so no citation could be filed. Say that instead of echoing
-            # a support fraction next to supported=False, which an auditor
-            # cannot tell apart from "unsupported".
-            reason = (
-                "lexical coverage {:.3f} spread across relics; "
-                "no single relic reached the {:.2f} floor"
-            ).format(coverage, ambiguous_floor)
+        supported = carried and bool(citation_rows)
         if supported:
             supported_claims += 1
         rows.append(

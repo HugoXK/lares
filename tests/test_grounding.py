@@ -305,3 +305,116 @@ class GroundingTests(unittest.TestCase):
         self.assertEqual(result["citations"], [])
 
 
+
+class ReviewReworkTests(unittest.TestCase):
+    """Probes from the #281 review (B1/B1b/B1c, F4-F8). Each one is a shape the
+    shipped scoring called *supported* (or *no_claims*) and must not."""
+
+    TEA = candidate("mem_tea", "You prefer tea over coffee.")
+
+    def _sentence(self, result):
+        self.assertEqual(len(result["grounding"]["sentences"]), 1)
+        return result["grounding"]["sentences"][0]
+
+    # B1: union coverage spliced two relics into one supported sentence.
+    def test_union_of_two_relics_does_not_support_a_spliced_claim(self):
+        result = ground_reply(
+            "Bob prefers tea over coffee in Kyoto.",
+            [
+                candidate("mem_alice", "Alice prefers tea over coffee."),
+                candidate("mem_bob", "Bob moved to Kyoto.", rank=2),
+            ],
+        )
+        sentence = self._sentence(result)
+        self.assertTrue(sentence["claim"])
+        self.assertFalse(sentence["supported"])
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        self.assertEqual(result["citations"], [])
+
+    # B1b: token sets ignore order, so swapping the two compared terms passed.
+    def test_reversed_comparison_is_not_supported(self):
+        result = ground_reply(
+            "You prefer coffee over tea.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        self.assertFalse(self._sentence(result)["supported"])
+
+    # B1b: `you`/`your sister` differ only by a stopword, so the sets matched.
+    def test_a_different_subject_does_not_borrow_the_relic(self):
+        result = ground_reply(
+            "You adopted a cat named Miso.",
+            [candidate("mem_cat", "Your sister adopted a cat named Miso.")],
+        )
+        self.assertFalse(self._sentence(result)["supported"])
+
+    # B1c: an imperative opener exempted the whole sentence.
+    def test_imperative_opener_does_not_excuse_the_assertion_behind_it(self):
+        for sentence in (
+            "Tell you what, you own a vineyard in Tuscany.",
+            "Please note you own a vineyard in Tuscany.",
+            "Say, you own a vineyard in Tuscany.",
+        ):
+            with self.subTest(sentence=sentence):
+                result = ground_reply(sentence, [self.TEA])
+                row = self._sentence(result)
+                self.assertTrue(row["claim"], sentence)
+                self.assertFalse(row["supported"], sentence)
+                self.assertEqual(result["grounding"]["status"], "unsupported")
+
+    # F4: a two-token assertion fell below MIN_CLAIM_TOKENS and vanished.
+    def test_short_assertions_are_claims_and_unsupported(self):
+        for sentence in ("Mira lied.", "Mira is in Kyoto.", "Mira has cancer."):
+            with self.subTest(sentence=sentence):
+                result = ground_reply(sentence, [self.TEA])
+                row = self._sentence(result)
+                self.assertTrue(row["claim"], sentence)
+                self.assertFalse(row["supported"], sentence)
+                self.assertNotEqual(result["grounding"]["status"], "no_claims")
+
+    # F5: the splitter broke decimals, abbreviations and quotes.
+    def test_splitter_keeps_decimals_abbreviations_and_quotes_together(self):
+        self.assertEqual(
+            split_sentences("It costs 3.5 million dollars."),
+            ["It costs 3.5 million dollars."],
+        )
+        self.assertEqual(
+            split_sentences("Dr. Mira lives in Kyoto."),
+            ["Dr. Mira lives in Kyoto."],
+        )
+        self.assertEqual(
+            split_sentences("e.g. this one."),
+            ["e.g. this one."],
+        )
+        self.assertEqual(
+            split_sentences('She said "Mira lied. Kyoto is far." and left.'),
+            ['She said "Mira lied. Kyoto is far." and left.'],
+        )
+
+    # F6: a negated claim borrowed the affirmative relic.
+    def test_negation_is_not_supported_by_the_affirmative_relic(self):
+        result = ground_reply(
+            "Bob never moved to Kyoto.",
+            [candidate("mem_bob", "Bob moved to Kyoto.")],
+        )
+        self.assertFalse(self._sentence(result)["supported"])
+
+    # F7: repeated tokens padded the claim gate.
+    def test_repeated_tokens_do_not_reach_the_claim_gate(self):
+        self.assertFalse(is_claim("Tea tea tea."))
+
+    # F8: the judge saw the greeting the scoring had already peeled.
+    def test_judge_is_passed_the_scored_clause(self):
+        seen = []
+
+        def judge(sentence, candidates):
+            seen.append(sentence)
+            return None
+
+        ground_reply(
+            "Hi, you prefer tea over coffee because you grew up in Kyoto.",
+            [self.TEA],
+            judge=judge,
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("Hi,", seen[0])
+        self.assertTrue(seen[0].startswith("you prefer tea over coffee"))
