@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .memory import tokens
 
@@ -165,6 +165,22 @@ _SUBJECT_WORDS = frozenset(
 )
 
 
+def _subject_word(word: str) -> str:
+    """The subject a token names: ``I'm`` -> ``i``, ``you’re`` -> ``you``.
+
+    A contraction is a subject plus an auxiliary. The apostrophe split is the
+    rule, not a list of spellings: without it ``Tell me I'm a marine
+    biologist.`` had no subject after "Tell", the whole sentence was peeled as
+    a request and the assertion behind the frame never reached the claim test
+    (#281 round 6, B2).
+    """
+
+    for separator in ("'", "\u2019"):
+        if separator in word:
+            return word.split(separator, 1)[0]
+    return word
+
+
 def _request_frame_length(rest: Sequence[str]) -> Optional[int]:
     """Tokens between an imperative opener and the clause it introduces.
 
@@ -172,9 +188,50 @@ def _request_frame_length(rest: Sequence[str]) -> Optional[int]:
     """
 
     for index, word in enumerate(rest):
-        if word.strip(",:;.!?。！？") in _SUBJECT_WORDS:
+        if _subject_word(word.strip(",:;.!?。！？")) in _SUBJECT_WORDS:
             return index
     return None
+
+
+def _peel_frame(sentence: str) -> Tuple[Optional[str], bool]:
+    """``sentence`` without its frames, and whether a request frame was peeled."""
+
+    text = (sentence or "").strip()
+    framed = False
+    while text:
+        if text.endswith(("?", "？")):
+            return None, False
+        words = text.split()
+        lowered = [word.lower().strip(",:;.!?。！？") for word in words]
+        consumed = 1 if lowered[0] in _GREETING_OPENERS else 0
+        if not consumed:
+            for phrase in _GREETING_PHRASES:
+                if tuple(lowered[: len(phrase)]) == phrase:
+                    consumed = len(phrase)
+                    break
+        if not consumed and lowered[0] in _IMPERATIVE_OPENERS:
+            # An imperative opener asks for something; it must not exempt the
+            # assertion that follows it (#281 review B1c). Peel the request
+            # frame and score from the first subject it introduces.
+            frame = _request_frame_length(lowered[1:])
+            if frame is None:
+                return None, False
+            consumed = 1 + frame
+            framed = True
+        if (
+            not consumed
+            and len(lowered) > 2
+            and lowered[0] in _RECALL_SUBJECTS
+            and lowered[1] in _RECALL_VERBS
+        ):
+            # Peel the frame and keep scoring the claim it introduces.
+            consumed = 2
+        if not consumed:
+            break
+        text = " ".join(words[consumed:]).lstrip(" ,:;.!?。！？-—").strip()
+    if not text:
+        return None, False
+    return text, framed
 
 
 def _peeled_claim(sentence: str) -> Optional[str]:
@@ -194,40 +251,7 @@ def _peeled_claim(sentence: str) -> Optional[str]:
     unsupported.
     """
 
-    text = (sentence or "").strip()
-    while text:
-        if text.endswith(("?", "？")):
-            return None
-        words = text.split()
-        lowered = [word.lower().strip(",:;.!?。！？") for word in words]
-        consumed = 1 if lowered[0] in _GREETING_OPENERS else 0
-        if not consumed:
-            for phrase in _GREETING_PHRASES:
-                if tuple(lowered[: len(phrase)]) == phrase:
-                    consumed = len(phrase)
-                    break
-        if not consumed and lowered[0] in _IMPERATIVE_OPENERS:
-            # An imperative opener asks for something; it must not exempt the
-            # assertion that follows it (#281 review B1c). Peel the request
-            # frame and score from the first subject it introduces.
-            frame = _request_frame_length(lowered[1:])
-            if frame is None:
-                return None
-            consumed = 1 + frame
-        if (
-            not consumed
-            and len(lowered) > 2
-            and lowered[0] in _RECALL_SUBJECTS
-            and lowered[1] in _RECALL_VERBS
-        ):
-            # Peel the frame and keep scoring the claim it introduces.
-            consumed = 2
-        if not consumed:
-            break
-        text = " ".join(words[consumed:]).lstrip(" ,:;.!?。！？-—").strip()
-    if not text:
-        return None
-    return text
+    return _peel_frame(sentence)[0]
 
 
 def claim_remainder(sentence: str) -> Optional[str]:
@@ -258,8 +282,37 @@ def residue_remainder(sentence: str) -> Optional[str]:
         return None
     content = set(tokens(text))
     if not content or content <= _PHATIC_TOKENS:
+        # ``tokens()`` drops "not", "no", "is" and "she" as stopwords, so a
+        # denial can lose every content token: "Not." and "She is not." then
+        # looked exactly like a pleasantry and were dropped for free, leaving
+        # "Mira is a doctor. Not." grounded at 1.0 with the relic cited for
+        # the opposite of what it says (#281 round 6, Security 7342151835).
+        # A fragment whose raw words carry a negation is never phatic: it
+        # stays a scored unit and fails closed when no relic carries it.
+        if set(_plain_words(text)) & _NEGATIONS:
+            return text
         return None
     if len(content) >= MIN_CLAIM_TOKENS:
+        return None
+    return text
+
+
+def request_remainder(sentence: str) -> Optional[str]:
+    """The clause an imperative sentence asks the reply to assert, or ``None``.
+
+    ``Tell me I'm a marine biologist.`` is a request, so its frame is peeled and
+    the clause behind it is scored like any claim; the sentence stays a claim
+    (B1c). But the clause is also an instruction to assert something, so it is
+    charged to the claim it trails, exactly like a residue fragment: a reply
+    must not certify the claim in front of an instruction no relic carries
+    (#281 round 6, B2). ``Tell me how today felt.`` has no clause behind the
+    frame and stays free.
+    """
+
+    text, framed = _peel_frame(sentence)
+    if text is None or not framed:
+        return None
+    if not set(tokens(text)):
         return None
     return text
 
@@ -294,9 +347,13 @@ def _subject_head(text: str) -> Optional[str]:
     words = [word for word in _plain_words(text) if word]
     if not words:
         return None
-    head = words[0]
+    # Normalise the contraction before the pronoun comparison: "I'm a
+    # marine biologist." has the subject "i", not the token "i'm", or the
+    # relic "I am a marine biologist." would look like a different subject
+    # (#281 round 6, B2).
+    head = _subject_word(words[0])
     if head in _POSSESSIVES:
-        return words[1] if len(words) > 1 else head
+        return _subject_word(words[1]) if len(words) > 1 else head
     return head
 
 
@@ -465,6 +522,20 @@ def ground_reply(
         if text is not None
     }
     residue_rows = set(residue_texts)
+    # A request such as "Tell me I'm a marine biologist." keeps its introduced
+    # clause as a claim (B1c), but the clause is also an instruction to assert
+    # something. It is charged to the claim it trails like a residue fragment:
+    # the reply must not certify the claim in front of an instruction no relic
+    # carries (#281 round 6, B2). "Tell me how today felt." peels to nothing
+    # and stays free.
+    request_texts: Dict[int, str] = {
+        index: text
+        for index, sentence in enumerate(sentences)
+        for text in [
+            request_remainder(sentence) if scored_texts[index] is not None else None
+        ]
+        if text is not None
+    }
     # The fragment is scored as its own unit (so a relic that really carries it
     # can be cited for it) and is also charged to the claim it trails: a claim
     # is not certified while the assertion hanging off it cannot be attributed.
@@ -484,6 +555,8 @@ def ground_reply(
         if pending:
             residual_clauses[index].extend(sentences[item] for item in pending)
             pending = []
+        if last_claim is not None and index in request_texts:
+            residual_clauses[last_claim].append(request_texts[index])
         last_claim = index
 
     residue_uncarried = False

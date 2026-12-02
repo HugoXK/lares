@@ -650,6 +650,70 @@ class ResidueClaimTests(unittest.TestCase):
                     if row["text"] != self.DOC:
                         self.assertIsNot(row["supported"], True, row)
 
+    # A negation-only fragment loses every token in the stopword filter
+    # ("not", "no", "is", "she" are all stopwords), so it used to reach the
+    # phatic path and vanish: the reply stayed ``grounded`` with
+    # ``support_rate`` 1.0 and cited the relic for the opposite of what it
+    # said (#281 round 6, Security ``7342151835``). A fragment whose raw words
+    # carry a negation is never phatic. The last two always failed closed and
+    # are the control pair for this rule.
+    NEGATION_FRAGMENTS = (
+        "Mira is a doctor. Not.",
+        "Mira is a doctor. No.",
+        "Mira is a doctor. She is not.",
+        "Mira is a doctor. Is not.",
+        "Mira is a doctor. She isn't.",
+        "Mira is a doctor. Not really.",
+    )
+
+    def test_negation_only_fragments_fail_closed(self):
+        relics = [candidate("m0", self.DOC)]
+        for reply in self.NEGATION_FRAGMENTS:
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(result["grounding"]["support_rate"], 0.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+                for row in result["grounding"]["sentences"]:
+                    if row["text"] != self.DOC:
+                        self.assertIsNot(row["supported"], True, row)
+
+    def test_a_contraction_subject_enters_the_claim_test(self):
+        # B2: "I'm" is a subject plus an auxiliary, and the apostrophe split is
+        # the rule (not a spelling list), so the clause behind "Tell me" is
+        # scored instead of the whole sentence being peeled away as a request
+        # (#281 round 6, Lead 7342233783). The uncontracted spelling names the
+        # same subject, so the verdict must not depend on which one is used.
+        relics = [candidate("m0", self.DOC)]
+        for reply in (
+            "Tell me I'm a marine biologist.",
+            "Mira is a doctor. Tell me I'm a marine biologist.",
+            "Mira is a doctor. Tell me I am a marine biologist.",
+        ):
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(result["grounding"]["support_rate"], 0.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+
+    def test_a_request_clause_a_relic_carries_still_certifies(self):
+        # No over-tightening: the charged clause is scored like any other, so a
+        # relic that really states it certifies both the claim and the request
+        # sentence that asks for it.
+        result = self._result(
+            "Mira is a doctor. Tell me I'm a marine biologist.",
+            [candidate("m0", self.DOC),
+             candidate("m1", "I'm a marine biologist.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0", "m1"]
+        )
+
     def test_a_second_relic_that_carries_the_fragment_is_supported(self):
         # No over-tightening: the fragment is its own scored unit, so a relic
         # that really says it may be cited for it.
