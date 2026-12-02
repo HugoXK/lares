@@ -827,21 +827,30 @@ class ResidueClaimTests(unittest.TestCase):
                     [c["memory_id"] for c in result["citations"]], []
                 )
 
-    def test_a_pure_request_behind_an_opener_stays_free(self):
-        # No over-tightening: a wh-clause asks instead of asserting, and a bare
-        # "a story" has no finite verb, so both stay requests. The claim in
-        # front of them still certifies.
+    def test_a_wh_clause_behind_an_opener_stays_free(self):
+        # No over-tightening where a rule exists: a wh-clause asks instead of
+        # asserting, so it is exempt and the claim in front of it certifies.
         relics = [candidate("m0", self.DOC)]
-        for reply in (
-            "Mira is a doctor. Tell me how today felt.",
+        result = self._result(
+            "Mira is a doctor. Tell me how today felt.", relics
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0"]
+        )
+
+    def test_a_bare_request_object_fails_closed(self):
+        # Round 8 made the clause behind an opener fail-closed by default: the
+        # recogniser no longer needs a verb list, so "a story" is an assertion
+        # candidate and the reply is unsupported instead of grounded. That is
+        # the accepted trade (Lead 7343772239): over-rejecting a request is
+        # fail-closed, certifying a claim no relic carries is not.
+        result = self._result(
             "Mira is a doctor. Tell me a story.",
-        ):
-            with self.subTest(reply=reply):
-                result = self._result(reply, relics)
-                self.assertEqual(result["grounding"]["status"], "grounded")
-                self.assertEqual(
-                    [c["memory_id"] for c in result["citations"]], ["m0"]
-                )
+            [candidate("m0", self.DOC)],
+        )
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(result["citations"], [])
 
     def test_a_declarative_request_clause_a_relic_carries_still_certifies(
         self,

@@ -227,21 +227,26 @@ def _is_finite_verb(word: str) -> bool:
 
 
 def _declarative_start(rest: Sequence[str]) -> Optional[int]:
-    """Where the declarative clause behind an imperative opener begins.
+    """Where the assertion behind an imperative opener begins, or ``None``.
 
     ``rest`` starts right after the opener. The operator's object ("me", "us")
-    belongs to the request, so the clause starts at the first token after it;
-    ``None`` when no finite verb follows (a pure request such as "Tell me a
-    story.") or when the clause is an embedded question ("Tell me how today
-    felt."). A wh-clause is a request even though it contains a finite verb.
+    belongs to the request, so the assertion starts after it. Everything else
+    is an assertion candidate: the claim gate that follows is what rejects a
+    pure request, so the default is fail-closed and every exemption is a rule
+    (the question mark above, and an embedded question here). Recognising the
+    clause by a list of finite verbs was the round-7 escape hatch: "ate" and
+    "left" carry "Tell me the dog ate it." with no copula and no auxiliary, so
+    a verb list left the clause out of ``claims`` and the reply grounded
+    (#281 round 8, Lead 7343772239).
     """
 
-    if not any(_is_finite_verb(word) for word in rest):
-        return None
     index = 0
     while index < len(rest) and _subject_word(rest[index]) in _FRAME_OBJECTS:
         index += 1
-    if index >= len(rest) or rest[index] in _WH_WORDS:
+    if index >= len(rest):
+        return None
+    if rest[index] in _WH_WORDS:
+        # "Tell me how today felt." asks; it does not assert.
         return None
     return index
 
@@ -323,12 +328,36 @@ def _peeled_claim(sentence: str) -> Optional[str]:
     return _peel_frame(sentence)[0]
 
 
+def _framed_assertion(sentence: str) -> Optional[str]:
+    """The assertion an imperative opener introduced, or ``None``.
+
+    The clause behind the frame is a claim even when its own tokens look like a
+    pleasantry ("Tell me she is well.") or fall under the two-token floor
+    ("Tell me he is back."): it is a statement, so it is scored and its subject
+    is read. A wh-clause and a bare request object stay free.
+    """
+
+    text, framed = _peel_frame(sentence)
+    if text is None or not framed:
+        return None
+    words = text.split()
+    if not words or words[0].lower() in _WH_WORDS:
+        return None
+    return text
+
+
 def claim_remainder(sentence: str) -> Optional[str]:
     """The clause of ``sentence`` a relic must support, or ``None``."""
 
     text = _peeled_claim(sentence)
     if text is None:
         return None
+    if _framed_assertion(sentence) is not None:
+        # The clause is an assertion, and it has to be a claim rather than a
+        # fragment: a fragment is scored with the subject guard switched off,
+        # which is how "he is back" rode on "She is back." (#281 round 7
+        # overfit control ENT-2).
+        return text
     content = set(tokens(text))
     if len(content) < MIN_CLAIM_TOKENS:
         return None
@@ -403,6 +432,10 @@ def is_claim(sentence: str) -> bool:
 
 _SUBJECT_PRONOUNS = frozenset(("i", "you", "we", "they", "he", "she", "it"))
 _POSSESSIVES = frozenset(("my", "your", "his", "her", "their", "our", "its"))
+# Third-person pronouns name different people when they differ; first and
+# second person do not, because a reply and a relic sit on opposite sides of
+# the same conversation.
+_THIRD_PERSON = frozenset(("he", "she", "it", "they"))
 _NEGATIONS = frozenset((
     "not", "never", "no", "none", "nobody", "nothing", "nowhere", "neither",
     "nor", "cannot", "can't", "don't", "doesn't", "didn't", "isn't", "wasn't",
@@ -463,6 +496,14 @@ def _subject_compatible(
     left_pronoun = left in _SUBJECT_PRONOUNS
     right_pronoun = right in _SUBJECT_PRONOUNS
     if left_pronoun and right_pronoun:
+        # Two pronouns speak about the same person only when they agree. The
+        # first and second person are the exception: a reply speaks about the
+        # reader ("you adopted ...") while the relic states it from the other
+        # side ("I adopted ..."). A third-person pronoun names someone else
+        # when it differs, so "he is back" is not carried by "She is back."
+        # (#281 round 7 overfit control ENT-2).
+        if left != right and left in _THIRD_PERSON and right in _THIRD_PERSON:
+            return False
         return True
     if left_pronoun or right_pronoun:
         return False
@@ -619,6 +660,10 @@ def ground_reply(
     # is not certified while the assertion hanging off it cannot be attributed.
     # "Mira is a doctor. Dead." must not cite m0 for the doctor alone.
     residual_clauses: List[List[str]] = [[] for _ in sentences]
+    # A request clause names its own subject, so it is scored with the subject
+    # guard on, unlike a residue fragment ("Dead.") that borrows the subject of
+    # the claim it trails.
+    framed_residuals: Set[str] = set()
     pending: List[int] = []
     last_claim: Optional[int] = None
     for index, sentence in enumerate(sentences):
@@ -642,6 +687,7 @@ def ground_reply(
             pending = []
         if last_claim is not None and index in request_texts:
             residual_clauses[last_claim].append(request_texts[index])
+            framed_residuals.add(request_texts[index])
         last_claim = index
 
     residue_uncarried = False
@@ -690,7 +736,8 @@ def ground_reply(
             clause_texts = [
                 (clause, False) for clause in _clauses(scored_text)
             ] + [
-                (clause, True) for clause in residual_clauses[index]
+                (clause, clause not in framed_residuals)
+                for clause in residual_clauses[index]
             ]
         for clause, fragment in clause_texts:
             clause_tokens = set(tokens(clause))
