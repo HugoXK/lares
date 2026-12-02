@@ -84,19 +84,32 @@ _CITATION_FIELDS = (
 )
 
 
+# Titles and units that can be followed by a name inside one sentence. Only a
+# word from this set, followed by a capitalised continuation, keeps the period
+# open: "Dr. Mira moved to Lisbon." is one sentence, while "etc." and "no" --
+# which are ordinary sentence-final words -- always end theirs. Carrying them
+# in an unconditional set merged "We have tea, coffee, etc. Do you want some?"
+# into a single piece that then ends in "?", so `claim_remainder` returned
+# ``None`` and the declarative claim in front of the question vanished from the
+# score: a fail-open of the exact kind the claim gate exists to stop (#288
+# review B1/1).
 _ABBREVIATIONS = frozenset((
-    "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "etc",
-    "approx", "fig", "dept", "no",
+    "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs",
+    "approx", "fig", "dept",
 ))
 
 
 def _period_closes_sentence(text: str, index: int) -> bool:
     """Whether the ``.`` at ``index`` ends a sentence (#281 review F5).
 
-    Decimals ("3.5"), known abbreviations ("Dr.", "e.g.") and ellipses ("...")
-    are not boundaries. An ellipsis that split the sentence would leave the
-    residue after it behind as a one-token non-claim and certify the first
-    half at full coverage (#281 round 4).
+    Decimals ("3.5"), ellipses ("...") and a title abbreviation followed by a
+    capitalised word ("Dr.", "St.") are not boundaries. A period after a
+    word that is an ordinary English word ("etc.", "no.") is a boundary even
+    when the next sentence starts with a capital, because suppressing it
+    deletes the claim in front of a following question (#288 review B1/1).
+    An ellipsis that split the sentence would leave the residue after it
+    behind as a one-token non-claim and certify the first half at full
+    coverage (#281 round 4).
     """
 
     before = text[index - 1] if index else ""
@@ -112,7 +125,12 @@ def _period_closes_sentence(text: str, index: int) -> bool:
         cursor -= 1
     lowered = word.lower()
     if lowered in _ABBREVIATIONS:
-        return False
+        # An ordinal ("1st", "2nd") is a sentence end, not a title: the
+        # abbreviation set must not swallow it (#288 review B1/2).
+        if cursor >= 0 and text[cursor].isdigit():
+            return True
+        rest = text[index + 1:].lstrip()
+        return not rest[:1].isupper()
     abbreviation_shape = (
         (cursor >= 0 and text[cursor] == ".")
         or (after.isalpha() and text[index + 2:index + 3] == ".")
@@ -134,7 +152,11 @@ def split_sentences(text: str) -> List[str]:
     start = 0
     in_quote = False
     for index, char in enumerate(text or ""):
-        if char == '"':
+        # Models emit curly double quotes far more often than ASCII ones, and
+        # toggling on ``"`` alone split 'She said “Go. Now.” and left.' inside
+        # the quotation: the first half was scored as a claim and the tail was
+        # charged as a fragment (#288 review F2/2).
+        if char in '"“”':
             in_quote = not in_quote
         boundary = char == "\n" or (char in _SENTENCE_TERMINATORS and not in_quote)
         if boundary and char == "." and not _period_closes_sentence(text, index):
@@ -153,12 +175,16 @@ def split_sentences(text: str) -> List[str]:
 # A request frame runs from the imperative verb to the clause it introduces:
 # "Tell you what, you own ..." / "Please note you own ..." / "Say, you own ...".
 # Phatic sentences stay pleasantries even at two tokens: "I'm here." asserts
-# nothing a relic could support.
+# nothing a relic could support. Entries are compared against ``tokens()``
+# output, not against the raw word: ``tokens()`` stems "It's" to ``it'``
+# (``memory._stem`` drops the trailing "s"), so the bare ``"it's"`` entry could
+# never match and "It's good." / "It's fine." / "It's here." were scored as
+# claims -- a fail-closed error, but a false one (#288 review B2/3).
 _PHATIC_TOKENS = frozenset((
     "here", "there", "back", "now", "ok", "okay", "fine", "good", "well",
     "ready", "sure", "yes", "no", "hi", "hello", "hey", "thanks", "thank",
     "bye", "goodbye", "morning", "night", "day", "again", "too", "so",
-    "i", "i'm", "am", "you're", "it's", "we're", "glad", "nice", "great",
+    "i", "i'm", "am", "you're", "it'", "we're", "glad", "nice", "great",
 ))
 _SUBJECT_WORDS = frozenset(
     ("i", "you", "we", "they", "he", "she", "my", "your", "his", "her", "their", "our")
