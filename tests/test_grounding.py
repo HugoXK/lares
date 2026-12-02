@@ -2,8 +2,10 @@ import unittest
 
 from lares.grounding import (
     SUPPORT_THRESHOLD,
+    claim_remainder,
     ground_reply,
     is_claim,
+    residue_remainder,
     split_sentences,
 )
 
@@ -83,6 +85,83 @@ class SentenceTests(unittest.TestCase):
         self.assertTrue(
             is_claim("Good news: you won a chess tournament in Reykjavik.")
         )
+
+
+class SentenceBoundaryOverMergeTests(unittest.TestCase):
+    """Words that can end a sentence must not swallow the next one.
+
+    ``etc`` and ``no`` sat in the unconditional abbreviation set, so
+    "We have tea, coffee, etc. Do you want some?" split into a single piece.
+    That piece ends in "?", ``claim_remainder`` returns ``None`` for it, and
+    the declarative half disappeared from the score without a citation and
+    without a flag -- the fail-open direction the claim gate exists to stop
+    (#288 review B1/1, B1/2).
+    """
+
+    def test_sentence_final_words_still_end_the_sentence(self):
+        for text, first in (
+            ("We have tea, coffee, etc. Do you want some?",
+             "We have tea, coffee, etc."),
+            ("I said no. Then he left.", "I said no."),
+            ("I came 1st. Then I left.", "I came 1st."),
+        ):
+            with self.subTest(text=text):
+                pieces = split_sentences(text)
+                self.assertEqual(len(pieces), 2, pieces)
+                self.assertEqual(pieces[0], first)
+
+    def test_a_declaration_in_front_of_a_question_is_not_freed(self):
+        # Before the fix this reply had zero claims: the question's "?" made
+        # the merged piece a non-claim, so an invented statement was reported
+        # as "grounded" with nothing cited and nothing flagged.
+        result = ground_reply(
+            "We own a boat, etc. Do you want some?",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        self.assertEqual(result["grounding"]["claims"], 1)
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        self.assertEqual(result["citations"], [])
+
+    def test_split_pieces_stay_scored(self):
+        # Splitting must not turn scored content into free text: a piece that
+        # is too short to be a claim is still charged as a residue.
+        for piece in ("I said no.", "Then he left."):
+            with self.subTest(piece=piece):
+                self.assertTrue(
+                    claim_remainder(piece) is not None
+                    or residue_remainder(piece) is not None
+                )
+
+    def test_titles_do_not_end_their_sentence(self):
+        for text, head in (
+            ("Dr. Mira moved to Lisbon. Then she left.", "Dr. Mira"),
+            ("St. Petersburg is cold. Then she left.", "St. Petersburg"),
+        ):
+            with self.subTest(text=text):
+                pieces = split_sentences(text)
+                self.assertEqual(len(pieces), 2, pieces)
+                self.assertTrue(pieces[0].startswith(head), pieces[0])
+
+    def test_curly_quotes_hold_like_ascii_quotes(self):
+        for ascii_text, curly_text in (
+            ('She said "Mira lied. Kyoto is far." and left.',
+             "She said \u201cMira lied. Kyoto is far.\u201d and left."),
+            ('She said "I live in Lisbon." Then left.',
+             "She said \u201cI live in Lisbon.\u201d Then left."),
+        ):
+            with self.subTest(curly=curly_text):
+                curly = [part.replace("\u201c", '"').replace("\u201d", '"')
+                         for part in split_sentences(curly_text)]
+                self.assertEqual(curly, split_sentences(ascii_text))
+
+    def test_phatic_contraction_matches_the_tokenizer(self):
+        # ``tokens()`` stems "It's" to ``it'``; the unstemmed entry never
+        # matched, so these pleasantries were scored as claims (#288 B2/3).
+        for text in ("It's good.", "It's fine.", "It's here."):
+            with self.subTest(text=text):
+                self.assertFalse(is_claim(text))
+        # The entry must not suppress a real predicate.
+        self.assertTrue(is_claim("It's raining."))
 
 
 class GroundingTests(unittest.TestCase):
