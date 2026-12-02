@@ -68,9 +68,10 @@ def _json_references_user(
     """Report whether stored JSON belongs to ``user_id``.
 
     Matching is structural, never a raw substring search: only a ``user_id``
-    field equal to ``user_id``, or an identifier field whose value is one of
-    ``related_ids`` (the subject's conversation and message ids), counts. A
-    cached response for another user whose prose merely mentions the subject
+    field (or ``client_reference_id``, the payments fallback the Stripe handler
+    itself reads) equal to ``user_id``, or an identifier field whose value is
+    one of ``related_ids`` (the subject's conversation and message ids), counts.
+    A cached response for another user whose prose merely mentions the subject
     is therefore preserved.
     """
 
@@ -79,7 +80,7 @@ def _json_references_user(
     def matches(node: Any) -> bool:
         if isinstance(node, dict):
             for key, child in node.items():
-                if key == "user_id" and child == user_id:
+                if key in ("user_id", "client_reference_id") and child == user_id:
                     return True
                 if (
                     isinstance(child, str)

@@ -688,6 +688,58 @@ class WebhookPayloadEraseTests(unittest.TestCase):
             self._events(repository)[WEBHOOK_SUBJECT]["payload"], WEBHOOK_STUB
         )
 
+    # The Stripe handler resolves the subject as ``metadata.user_id or
+    # data.object.client_reference_id`` (``lares/payments.py``), so a delivery
+    # whose only identity is ``client_reference_id`` must be attributed too.
+    def _assert_client_reference_id_erased(self, repository):
+        event_id = "evt-g2-crid"
+        repository.record_webhook_event(
+            "stripe",
+            "evt-g2-crid-uid",
+            "default",
+            "invoice.paid",
+            {"user_id": "u-1", "note": "explicit identity"},
+        )
+        repository.record_webhook_event(
+            "stripe",
+            event_id,
+            "default",
+            "checkout.session.completed",
+            {
+                "id": event_id,
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "id": "cs_test_crid",
+                        "client_reference_id": "u-1",
+                        "customer_details": {
+                            "email": "u-1@example.invalid",
+                            "name": "U One",
+                        },
+                    }
+                },
+            },
+        )
+
+        erased = repository.hard_delete_user_data("u-1")
+
+        self.assertEqual(erased["webhook_events"], 2)
+        stored = self._events(repository)[event_id]
+        self.assertEqual(stored["payload"], WEBHOOK_STUB)
+        self.assertNotIn("u-1@example.invalid", json.dumps(stored))
+        self.assertNotIn("client_reference_id", json.dumps(stored))
+
+    def test_inmemory_erases_a_client_reference_id_delivery(self):
+        repository = InMemoryRepository()
+        self._assert_client_reference_id_erased(repository)
+
+    def test_sqlite_erases_a_client_reference_id_delivery(self):
+        repository = SqliteRepository(":memory:")
+        try:
+            self._assert_client_reference_id_erased(repository)
+        finally:
+            repository.close()
+
     def test_inmemory_stubs_the_subject_payload(self):
         repository = InMemoryRepository()
         self._seed(repository)
@@ -714,7 +766,7 @@ class WebhookPayloadEraseTests(unittest.TestCase):
         finally:
             repository.close()
 
-    def _fresh_postgres(self):
+    def _fresh_postgres(self, seed=True):
         import psycopg
 
         from lares.postgres import PostgresRepository
@@ -729,7 +781,8 @@ class WebhookPayloadEraseTests(unittest.TestCase):
                 "WHERE provider = 'stripe' AND event_id LIKE 'evt-g2-%'"
             )
         repository = PostgresRepository(DSN)
-        self._seed(repository)
+        if seed:
+            self._seed(repository)
         return repository
 
     # Each Postgres case gets its own repository: ``_assert_idempotent`` asserts on
@@ -741,6 +794,14 @@ class WebhookPayloadEraseTests(unittest.TestCase):
         repository = self._fresh_postgres()
         try:
             self._assert_stubbed(repository)
+        finally:
+            repository.close()
+
+    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    def test_postgres_erases_a_client_reference_id_delivery(self):
+        repository = self._fresh_postgres(seed=False)
+        try:
+            self._assert_client_reference_id_erased(repository)
         finally:
             repository.close()
 

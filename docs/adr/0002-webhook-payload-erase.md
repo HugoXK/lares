@@ -53,9 +53,15 @@ stub or not.
 
 ## Risk and rollback
 
-Attribution is the same structural predicate as the outbox sweep, so a payload
-that names the subject indirectly (free text only) is not attributed and stays;
-this is the standing limit of payload sweeps, recorded here rather than silently
-accepted. Rollback is reverting the code: rows already stubbed keep the stub
-(the original payload is gone by design and is not recoverable), and the counts
-stop being reported.
+Attribution is structural over the identity fields the application itself
+reads: `user_id`, `client_reference_id` (the fallback the Stripe handler uses at
+`lares/payments.py`), and the subject's conversation/message ids. A delivery
+whose only identity is a provider field outside that set — a bare
+`customer_details.email`, a `customer` object id, or free text — is not
+attributed and stays. Widening the set is a code change with its own regression
+test, not a silent pass; the earlier wording that only "free text" escapes was
+too narrow (the `client_reference_id` case was a real miss, found in the
+`#285` security review). This is the standing limit of payload sweeps, recorded
+here rather than silently accepted. Rollback is reverting the code: rows already
+stubbed keep the stub (the original payload is gone by design and is not
+recoverable), and the counts stop being reported.
