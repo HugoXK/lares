@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean
+.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -22,6 +22,7 @@ help:
 	@echo "  make docker    build the container image"
 	@echo "  make docker-run  run via docker compose"
 	@echo "  make ci        lint + tests + strict-warning tests + bench + bench-gate + bench-calibrate + coverage"
+	@echo "  make release-dry-run  lint the release workflow and build sdist + wheel locally"
 
 test:
 	python3 -m unittest discover -s tests -v
@@ -102,6 +103,15 @@ docker-run:
 	docker compose up --build
 
 ci: lint test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-gate bench-calibrate coverage
+
+# #71: build the release artifacts locally and lint the release workflow. No
+# tag, no network: setuptools' PEP 517 hooks build straight from the tree, so
+# the same command works on a machine without `build` installed.
+release-dry-run:
+	python3 scripts/check_release_workflow.py
+	@mkdir -p dist
+	python3 -c "from setuptools import build_meta; print(build_meta.build_sdist('dist')); print(build_meta.build_wheel('dist'))"
+	@ls -1 dist
 
 clean:
 	rm -rf build dist *.egg-info .coverage htmlcov __pycache__ .ruff_cache lares.db lares.db-wal lares.db-shm
