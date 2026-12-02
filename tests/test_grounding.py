@@ -1,0 +1,1292 @@
+import unittest
+
+from lares.grounding import (
+    SUPPORT_THRESHOLD,
+    ground_reply,
+    is_claim,
+    split_sentences,
+)
+
+
+def candidate(memory_id, text, **overrides):
+    record = {
+        "memory_id": memory_id,
+        "kind": "fact",
+        "text": text,
+        "text_truncated": False,
+        "branch_id": "main",
+        "source_turn": 1,
+        "source_id": "msg_1",
+        "status": "active",
+        "rank": 1,
+        "selected": True,
+        "dropped_reason": None,
+        "score": 0.9,
+        "components": {
+            "jaccard": 0.6,
+            "dense": None,
+            "graph": None,
+            "relevance": 0.6,
+            "importance": 0.7,
+            "recency": 0.8,
+            "trust": 0.8,
+            "weights": {"relevance": 0.6, "importance": 0.25, "recency": 0.15},
+            "score": 0.9,
+        },
+        "matched_terms": ["tea"],
+        "reason": "matched 1 query term",
+    }
+    record.update(overrides)
+    return record
+
+
+class SentenceTests(unittest.TestCase):
+    def test_split_keeps_terminal_punctuation_and_newlines(self):
+        text = "First. Second! Third? 第四。\nFifth"
+        self.assertEqual(
+            split_sentences(text),
+            ["First.", "Second!", "Third?", "第四。", "Fifth"],
+        )
+
+    def test_short_greetings_and_questions_are_not_claims(self):
+        self.assertFalse(is_claim("I'm here."))
+        self.assertFalse(is_claim("Tell me how today felt."))
+        self.assertFalse(is_claim("Do you remember the tea?"))
+        self.assertFalse(is_claim(""))
+        self.assertTrue(is_claim("I remember you prefer tea over coffee."))
+
+    def test_greeting_prefix_does_not_swallow_the_claim(self):
+        # The default no-canon reply shape observed by both reviewers.
+        self.assertTrue(
+            is_claim("hi I remember: I prefer tea over coffee.")
+        )
+        self.assertTrue(is_claim("Hey, you prefer tea over coffee."))
+        # A bare greeting stays a pleasantry.
+        self.assertFalse(is_claim("hi there."))
+        self.assertFalse(is_claim("Thanks for the tea."))
+        # Two-token, unpunctuated greetings are peeled the same way.
+        self.assertTrue(
+            is_claim("Good morning I remember: I prefer tea over coffee.")
+        )
+        self.assertTrue(
+            is_claim("You're back I remember: I prefer tea over coffee.")
+        )
+        self.assertFalse(is_claim("Good morning"))
+
+    def test_declarative_first_person_sentences_are_claims(self):
+        # `i'm`, `you're` and `good` used to exempt the whole sentence, so a
+        # fabricated declarative was scored as a pleasantry (reviewer probes).
+        self.assertTrue(is_claim("I'm a marine biologist in Lisbon."))
+        self.assertTrue(
+            is_claim("You're the owner of three motorcycles in Osaka.")
+        )
+        self.assertTrue(
+            is_claim("Good news: you won a chess tournament in Reykjavik.")
+        )
+
+
+class GroundingTests(unittest.TestCase):
+    def test_supported_claim_carries_the_candidate_score_breakdown(self):
+        result = ground_reply(
+            "I remember you prefer tea over coffee.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(result["grounding"]["claims"], 1)
+        self.assertEqual(result["grounding"]["supported"], 1)
+        self.assertEqual(result["grounding"]["support_rate"], 1.0)
+        self.assertEqual(len(result["grounding"]["decision_id"]), 64)
+        self.assertEqual(len(result["grounding"]["input_hash"]), 64)
+        self.assertEqual(result["grounding"]["policy"], "token-coverage")
+        # Bumped to 4: `is_claim` became `claim_remainder`, the scoring now
+        # runs on the peeled clause, and round 9 stopped a wh-clause behind an
+        # imperative from being scored as an assertion, so pre/post audit rows
+        # differ.
+        self.assertEqual(result["grounding"]["policy_version"], "4")
+        sentence = result["grounding"]["sentences"][0]
+        self.assertTrue(sentence["supported"])
+        self.assertEqual(sentence["citations"][0]["role"], "primary")
+        citation = result["citations"][0]
+        self.assertEqual(citation["memory_id"], "mem_tea")
+        self.assertEqual(citation["components"]["trust"], 0.8)
+        self.assertEqual(citation["score"], 0.9)
+
+    def test_unsupported_claim_is_flagged_and_cites_nothing(self):
+        result = ground_reply(
+            "You own three motorcycles in Osaka.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        self.assertEqual(result["citations"], [])
+        sentence = result["grounding"]["sentences"][0]
+        self.assertFalse(sentence["supported"])
+        self.assertIn("no supporting relic", sentence["reason"])
+
+    def test_partial_reply_reports_both_states(self):
+        result = ground_reply(
+            "You prefer tea over coffee. You own three motorcycles in Osaka.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "partial")
+        self.assertEqual(result["grounding"]["supported"], 1)
+        self.assertEqual(result["grounding"]["unsupported"], 1)
+
+    def test_two_relics_can_share_one_sentence_with_roles(self):
+        result = ground_reply(
+            "You prefer tea over coffee and moved to Kyoto last spring.",
+            [
+                candidate("mem_tea", "You prefer tea over coffee."),
+                candidate("mem_city", "You moved to Kyoto last spring.", rank=2),
+            ],
+        )
+        sentence = result["grounding"]["sentences"][0]
+        self.assertTrue(sentence["supported"])
+        self.assertEqual(
+            [row["role"] for row in sentence["citations"]],
+            ["primary", "supporting"],
+        )
+        self.assertEqual(
+            {row["memory_id"] for row in sentence["citations"]},
+            {"mem_tea", "mem_city"},
+        )
+        self.assertEqual(len(result["citations"]), 2)
+
+    def test_only_selected_candidates_can_be_cited(self):
+        result = ground_reply(
+            "You prefer tea over coffee.",
+            [
+                candidate("mem_dropped", "You prefer tea over coffee.",
+                          selected=False, dropped_reason="top_k")
+            ],
+        )
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        self.assertEqual(result["citations"], [])
+
+    def test_greeting_prefixed_recall_reply_is_grounded(self):
+        # Regression for the shipped no-canon shape: the greeting must not turn
+        # a supported sentence into `no_claims`.
+        result = ground_reply(
+            "hi I remember: I prefer tea over coffee. Tell me how today felt.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        grounding = result["grounding"]
+        self.assertEqual(grounding["status"], "grounded")
+        self.assertEqual(grounding["claims"], 1)
+        self.assertEqual(grounding["supported"], 1)
+        self.assertEqual(grounding["sentences"][0]["citations"][0]["memory_id"],
+                         "mem_tea")
+        self.assertEqual(len(result["citations"]), 1)
+
+    def test_two_token_greeting_does_not_dilute_support(self):
+        # Reviewer counterexample: `Good morning` has no terminal punctuation,
+        # so the greeting word used to enter the coverage arithmetic and drop a
+        # fully quoted relic to 0.571 -> status=unsupported. The claim decision
+        # and the scoring must both use the peeled clause.
+        result = ground_reply(
+            "Good morning I remember: I prefer tea over coffee. "
+            "Tell me how today felt.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        grounding = result["grounding"]
+        self.assertEqual(grounding["status"], "grounded")
+        self.assertEqual(grounding["claims"], 1)
+        self.assertEqual(grounding["supported"], 1)
+        sentence = grounding["sentences"][0]
+        self.assertTrue(sentence["supported"])
+        # 1.0, not 0.8: the recall frame ("I remember") is peeled like the
+        # greeting, so it no longer enters the coverage arithmetic at all.
+        self.assertAlmostEqual(sentence["support"], 1.0)
+        self.assertEqual(sentence["citations"][0]["memory_id"], "mem_tea")
+        self.assertEqual(len(result["citations"]), 1)
+
+    def test_greeting_does_not_excuse_an_unsupported_assertion(self):
+        # The peel must not become a blanket exemption: a greeting in front of
+        # an unsupported assertion still scores as unsupported.
+        result = ground_reply(
+            "Good morning I remember: you own a vineyard in Tuscany. "
+            "Tell me how today felt.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        grounding = result["grounding"]
+        self.assertEqual(grounding["claims"], 1)
+        self.assertEqual(grounding["supported"], 0)
+        self.assertEqual(grounding["status"], "unsupported")
+        self.assertEqual(result["citations"], [])
+
+    def test_fabricated_declaratives_are_scored_not_exempted(self):
+        result = ground_reply(
+            "You prefer tea over coffee. I'm a marine biologist in Lisbon.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        grounding = result["grounding"]
+        self.assertEqual(grounding["status"], "partial")
+        self.assertEqual(grounding["claims"], 2)
+        self.assertEqual(grounding["supported"], 1)
+        self.assertFalse(grounding["sentences"][1]["claim"] is False)
+        self.assertFalse(grounding["sentences"][1]["supported"])
+
+    def test_wholly_fabricated_declaratives_are_unsupported_not_no_claims(self):
+        result = ground_reply(
+            "I'm a marine biologist in Lisbon. "
+            "You're the owner of three motorcycles in Osaka. "
+            "Good news: you won a chess tournament in Reykjavik.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        self.assertEqual(result["grounding"]["claims"], 3)
+        self.assertEqual(result["grounding"]["supported"], 0)
+        self.assertEqual(result["citations"], [])
+
+    def test_threshold_coverage_spread_across_relics_explains_itself(self):
+        # Union coverage clears 0.6 while every single relic sits below the
+        # floor, so nothing can be cited: the reason must say so instead of
+        # echoing `lexical coverage 0.600` next to supported=False.
+        result = ground_reply(
+            "alpha bravo charlie delta echo foxtrot golf hotel india juliet.",
+            [
+                candidate("mem_a", "alpha bravo"),
+                candidate("mem_b", "charlie delta", rank=2),
+                candidate("mem_c", "echo foxtrot", rank=3),
+            ],
+        )
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        sentence = result["grounding"]["sentences"][0]
+        self.assertFalse(sentence["supported"])
+        self.assertAlmostEqual(sentence["support"], SUPPORT_THRESHOLD)
+        self.assertEqual(sentence["citations"], [])
+        self.assertIn("spread across relics", sentence["reason"])
+        self.assertIn("no single relic reached", sentence["reason"])
+
+    def test_ambiguous_band_uses_the_judge_and_rejects_unknown_ids(self):
+        calls = []
+
+        def judge(sentence, candidates):
+            calls.append(sentence)
+            return "mem_invented"
+
+        result = ground_reply(
+            "You prefer tea over coffee because you grew up in Kyoto.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+            judge=judge,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        self.assertEqual(result["citations"], [])
+        self.assertIn("unknown relic", result["grounding"]["sentences"][0]["reason"])
+
+    def test_judge_can_attribute_an_ambiguous_sentence(self):
+        def judge(sentence, candidates):
+            return "mem_tea"
+
+        result = ground_reply(
+            "You prefer tea over coffee because you grew up in Kyoto.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+            judge=judge,
+        )
+        sentence = result["grounding"]["sentences"][0]
+        self.assertTrue(sentence["supported"])
+        self.assertEqual(sentence["citations"][0]["memory_id"], "mem_tea")
+        self.assertEqual(result["citations"][0]["memory_id"], "mem_tea")
+
+    def test_judge_is_not_consulted_above_the_threshold(self):
+        calls = []
+
+        def judge(sentence, candidates):
+            calls.append(sentence)
+            return None
+
+        ground_reply(
+            "You prefer tea over coffee.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+            judge=judge,
+        )
+        self.assertEqual(calls, [])
+
+    def test_reply_without_claims_is_explicitly_marked(self):
+        result = ground_reply("I'm here. Tell me how today felt.", [])
+        self.assertEqual(result["grounding"]["status"], "no_claims")
+        self.assertEqual(result["grounding"]["claims"], 0)
+        self.assertEqual(result["citations"], [])
+
+
+
+class ReviewReworkTests(unittest.TestCase):
+    """Probes from the #281 review (B1/B1b/B1c, F4-F8). Each one is a shape the
+    shipped scoring called *supported* (or *no_claims*) and must not."""
+
+    TEA = candidate("mem_tea", "You prefer tea over coffee.")
+
+    def _sentence(self, result):
+        self.assertEqual(len(result["grounding"]["sentences"]), 1)
+        return result["grounding"]["sentences"][0]
+
+    # B1: union coverage spliced two relics into one supported sentence.
+    def test_union_of_two_relics_does_not_support_a_spliced_claim(self):
+        result = ground_reply(
+            "Bob prefers tea over coffee in Kyoto.",
+            [
+                candidate("mem_alice", "Alice prefers tea over coffee."),
+                candidate("mem_bob", "Bob moved to Kyoto.", rank=2),
+            ],
+        )
+        sentence = self._sentence(result)
+        self.assertTrue(sentence["claim"])
+        self.assertFalse(sentence["supported"])
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        self.assertEqual(result["citations"], [])
+
+    # B1b: token sets ignore order, so swapping the two compared terms passed.
+    def test_reversed_comparison_is_not_supported(self):
+        result = ground_reply(
+            "You prefer coffee over tea.",
+            [candidate("mem_tea", "You prefer tea over coffee.")],
+        )
+        self.assertFalse(self._sentence(result)["supported"])
+
+    # B1b: `you`/`your sister` differ only by a stopword, so the sets matched.
+    def test_a_different_subject_does_not_borrow_the_relic(self):
+        result = ground_reply(
+            "You adopted a cat named Miso.",
+            [candidate("mem_cat", "Your sister adopted a cat named Miso.")],
+        )
+        self.assertFalse(self._sentence(result)["supported"])
+
+    # B1c: an imperative opener exempted the whole sentence.
+    def test_imperative_opener_does_not_excuse_the_assertion_behind_it(self):
+        for sentence in (
+            "Tell you what, you own a vineyard in Tuscany.",
+            "Please note you own a vineyard in Tuscany.",
+            "Say, you own a vineyard in Tuscany.",
+        ):
+            with self.subTest(sentence=sentence):
+                result = ground_reply(sentence, [self.TEA])
+                row = self._sentence(result)
+                self.assertTrue(row["claim"], sentence)
+                self.assertFalse(row["supported"], sentence)
+                self.assertEqual(result["grounding"]["status"], "unsupported")
+
+    # F4: a two-token assertion fell below MIN_CLAIM_TOKENS and vanished.
+    def test_short_assertions_are_claims_and_unsupported(self):
+        for sentence in ("Mira lied.", "Mira is in Kyoto.", "Mira has cancer."):
+            with self.subTest(sentence=sentence):
+                result = ground_reply(sentence, [self.TEA])
+                row = self._sentence(result)
+                self.assertTrue(row["claim"], sentence)
+                self.assertFalse(row["supported"], sentence)
+                self.assertNotEqual(result["grounding"]["status"], "no_claims")
+
+    # F5: the splitter broke decimals, abbreviations and quotes.
+    def test_splitter_keeps_decimals_abbreviations_and_quotes_together(self):
+        self.assertEqual(
+            split_sentences("It costs 3.5 million dollars."),
+            ["It costs 3.5 million dollars."],
+        )
+        self.assertEqual(
+            split_sentences("Dr. Mira lives in Kyoto."),
+            ["Dr. Mira lives in Kyoto."],
+        )
+        self.assertEqual(
+            split_sentences("e.g. this one."),
+            ["e.g. this one."],
+        )
+        self.assertEqual(
+            split_sentences('She said "Mira lied. Kyoto is far." and left.'),
+            ['She said "Mira lied. Kyoto is far." and left.'],
+        )
+
+    # F6: a negated claim borrowed the affirmative relic.
+    def test_negation_is_not_supported_by_the_affirmative_relic(self):
+        result = ground_reply(
+            "Bob never moved to Kyoto.",
+            [candidate("mem_bob", "Bob moved to Kyoto.")],
+        )
+        self.assertFalse(self._sentence(result)["supported"])
+
+    # F7: repeated tokens padded the claim gate.
+    def test_repeated_tokens_do_not_reach_the_claim_gate(self):
+        self.assertFalse(is_claim("Tea tea tea."))
+
+    # F8: the judge saw the greeting the scoring had already peeled.
+    def test_judge_is_passed_the_scored_clause(self):
+        seen = []
+
+        def judge(sentence, candidates):
+            seen.append(sentence)
+            return None
+
+        ground_reply(
+            "Hi, you prefer tea over coffee because you grew up in Kyoto.",
+            [self.TEA],
+            judge=judge,
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("Hi,", seen[0])
+        self.assertTrue(seen[0].startswith("you prefer tea over coffee"))
+
+
+class ClauseResidueTests(unittest.TestCase):
+    """A short predicate clause must be scored, not dropped (#281 seat 1).
+
+    Dropping one-token clauses let "Mira is a doctor and dead." ride on the
+    relic "Mira is a doctor.": the residue never entered the arithmetic.
+    """
+
+    def _row(self, reply, relics):
+        result = ground_reply(reply, relics)
+        return result, result["grounding"]["sentences"][0]
+
+    def test_one_word_predicate_is_not_dropped(self):
+        result, row = self._row(
+            "Mira is a doctor and dead.",
+            [candidate("m0", "Mira is a doctor.")],
+        )
+        self.assertFalse(row["supported"])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_short_prepositional_clause_is_not_dropped(self):
+        result, row = self._row(
+            "Mira is a doctor and in Paris.",
+            [candidate("m0", "Mira is a doctor.")],
+        )
+        self.assertFalse(row["supported"])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_short_predicate_on_a_real_relic_is_not_dropped(self):
+        result, row = self._row(
+            "Bob moved to Kyoto and lied.",
+            [candidate("m0", "Bob moved to Kyoto.")],
+        )
+        self.assertFalse(row["supported"])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_legitimate_two_clause_claim_still_cites_both_relics(self):
+        result, row = self._row(
+            "Bob prefers tea and moved to Kyoto.",
+            [
+                candidate("m0", "Bob prefers tea."),
+                candidate("m1", "Bob moved to Kyoto."),
+            ],
+        )
+        self.assertTrue(row["supported"])
+        self.assertEqual(
+            [citation["memory_id"] for citation in row["citations"]],
+            ["m0", "m1"],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+
+
+class ClauseCarryTests(unittest.TestCase):
+    """A clause may only cite a relic that carries every token of the clause.
+
+    The per-clause floor closed ``and dead.`` but any punctuation missing from
+    ``_CLAUSE_SEPARATORS`` glued the residue onto the main clause, where 2/3
+    coverage certifies it (#281 round 4, seat 2 ``6146325538``). The rule below
+    is separator-independent -- a clause's content tokens must be a subset of
+    the cited relic's tokens -- so a punctuation nobody listed cannot reopen
+    the hole, and the two positive controls are pinned next to the negatives.
+    """
+
+    DOC = "Mira is a doctor."
+
+    # One entry per separator family the review matrix named, plus the
+    # ellipsis forms, which used to score 1.000 because the residue sentence
+    # was dropped as a one-token non-claim (#281 round 4, Lead).
+    GLUED = (
+        "Mira is a doctor and dead.",
+        "Mira is a doctor but dead.",
+        "Mira is a doctor or dead.",
+        "Mira is a doctor, dead.",
+        "Mira is a doctor; dead.",
+        "Mira is a doctor - dead.",
+        "Mira is a doctor -- dead.",
+        "Mira is a doctor — dead.",
+        "Mira is a doctor – dead.",
+        "Mira is a doctor/dead.",
+        "Mira is a doctor /dead.",
+        "Mira is a doctor (dead).",
+        "Mira is a doctor(dead).",
+        "Mira is a doctor) dead.",
+        "Mira is a doctor: dead.",
+        "Mira is a doctor & dead.",
+        "Mira is a doctor—dead.",
+        "Mira is a doctor--dead.",
+        "Mira is a doctor... dead.",
+        "Mira is a doctor ... dead.",
+        "Mira is a doctor...dead.",
+        "Mira is a doctor … dead.",
+        "Mira is a doctor …dead.",
+    )
+
+    def _row(self, reply, relics):
+        result = ground_reply(reply, relics)
+        return result, result["grounding"]["sentences"][0]
+
+    def test_every_separator_family_fails_closed(self):
+        relics = [candidate("m0", self.DOC)]
+        for reply in self.GLUED:
+            with self.subTest(reply=reply):
+                result, row = self._row(reply, relics)
+                self.assertFalse(row["supported"])
+                self.assertEqual(row["citations"], [])
+                self.assertNotEqual(
+                    result["grounding"]["status"], "grounded"
+                )
+                # Matrix D control: an unglued copy of the same relic.
+                control, control_row = self._row(self.DOC, relics)
+                self.assertTrue(control_row["supported"])
+                self.assertAlmostEqual(control_row["support"], 1.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in control_row["citations"]],
+                    ["m0"],
+                )
+                self.assertEqual(control["grounding"]["status"], "grounded")
+                # Matrix C control: two clauses carried by two relics.
+                result_c, row_c = self._row(
+                    "Bob prefers tea and moved to Kyoto.",
+                    [
+                        candidate("m0", "Bob prefers tea."),
+                        candidate("m1", "Bob moved to Kyoto."),
+                    ],
+                )
+                self.assertTrue(row_c["supported"])
+                self.assertAlmostEqual(row_c["support"], 1.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in row_c["citations"]],
+                    ["m0", "m1"],
+                )
+                self.assertEqual(result_c["grounding"]["status"], "grounded")
+
+    def test_over_refusal_control_stays_unsupported(self):
+        # "and so does Alice" is a second clause no relic carries: it must not
+        # be certified by the clause that is carried.
+        result, row = self._row(
+            "Bob prefers tea and so does Alice.",
+            [
+                candidate("m0", "Bob prefers tea."),
+                candidate("m1", "Bob moved to Kyoto."),
+            ],
+        )
+        self.assertFalse(row["supported"])
+        self.assertEqual(row["citations"], [])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_residue_before_the_clause_fails_closed_too(self):
+        # The rule is about tokens, not about where the punctuation sits: a
+        # suffix-only guard would let the predicate lead the sentence.
+        result, row = self._row(
+            "Dead, Mira is a doctor.", [candidate("m0", self.DOC)]
+        )
+        self.assertFalse(row["supported"])
+        self.assertEqual(row["citations"], [])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_a_relic_that_carries_the_residue_is_still_supported(self):
+        # No over-tightening: the same sentence is fine when the relic says it.
+        result, row = self._row(
+            "Bob moved to Kyoto and lied.",
+            [candidate("m0", "Bob moved to Kyoto and lied.")],
+        )
+        self.assertTrue(row["supported"])
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in row["citations"]], ["m0"]
+        )
+
+    def test_recall_frame_is_not_charged_against_the_relic(self):
+        # "I remember" is a frame, not an assertion: the strict carry rule
+        # must not turn the shipped recall reply shape into a false negative.
+        result, row = self._row(
+            "I remember you prefer tea over coffee.",
+            [candidate("m0", "You prefer tea over coffee.")],
+        )
+        self.assertTrue(row["supported"])
+        self.assertAlmostEqual(row["support"], 1.0)
+        self.assertEqual(result["grounding"]["status"], "grounded")
+
+
+class ResidueClaimTests(unittest.TestCase):
+    """A dropped non-claim fragment is still scored, never free.
+
+    ``claim_remainder`` returns ``None`` for a one-token sentence, so
+    ``Mira is a doctor. Dead.`` used to certify the doctor and cite the relic
+    for a predicate no relic contains (#281 round 5, Lead ``7339540248``). A
+    fragment whose content tokens survive the phatic filter is now scored as
+    its own residue clause *and* charged to the claim it trails, so the reply
+    cannot be ``grounded`` while the fragment is uncarried. Fragments with no
+    content token left (``Thanks!``, ``Good night.``) stay free.
+    """
+
+    DOC = "Mira is a doctor."
+
+    # Every residue family the round-5 matrix named: one-token, bang, two- and
+    # three-token, prepositional-only, U+2026, mixed ideographic full stop,
+    # multiple residues, a leading fragment, and a pronoun fragment.
+    FRAGMENTS = (
+        "Mira is a doctor. Dead.",
+        "Mira is a doctor. Dead!",
+        "Mira is a doctor. She is dead.",
+        "Mira is a doctor. In Paris.",
+        "Mira is a doctor. \u2026dead.",
+        "Mira is a doctor. \u2026 dead.",
+        "Mira is a doctor\u3002dead.",
+        "Mira is a doctor. Dead. Alive.",
+        "Dead. Mira is a doctor.",
+        "Mira is a doctor. He lied.",
+    )
+
+    def _result(self, reply, relics):
+        return ground_reply(reply, relics)
+
+    def test_residue_fragments_fail_closed(self):
+        relics = [candidate("m0", self.DOC)]
+        for reply in self.FRAGMENTS:
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertNotEqual(
+                    result["grounding"]["status"], "grounded"
+                )
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+                for row in result["grounding"]["sentences"]:
+                    if row["text"] != self.DOC:
+                        self.assertIsNot(row["supported"], True, row)
+
+    # A negation-only fragment loses every token in the stopword filter
+    # ("not", "no", "is", "she" are all stopwords), so it used to reach the
+    # phatic path and vanish: the reply stayed ``grounded`` with
+    # ``support_rate`` 1.0 and cited the relic for the opposite of what it
+    # said (#281 round 6, Security ``7342151835``). A fragment whose raw words
+    # carry a negation is never phatic. The last two always failed closed and
+    # are the control pair for this rule.
+    NEGATION_FRAGMENTS = (
+        "Mira is a doctor. Not.",
+        "Mira is a doctor. No.",
+        "Mira is a doctor. She is not.",
+        "Mira is a doctor. Is not.",
+        "Mira is a doctor. She isn't.",
+        "Mira is a doctor. Not really.",
+    )
+
+    def test_negation_only_fragments_fail_closed(self):
+        relics = [candidate("m0", self.DOC)]
+        for reply in self.NEGATION_FRAGMENTS:
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(result["grounding"]["support_rate"], 0.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+                for row in result["grounding"]["sentences"]:
+                    if row["text"] != self.DOC:
+                        self.assertIsNot(row["supported"], True, row)
+
+    def test_a_contraction_subject_enters_the_claim_test(self):
+        # B2: "I'm" is a subject plus an auxiliary, and the apostrophe split is
+        # the rule (not a spelling list), so the clause behind "Tell me" is
+        # scored instead of the whole sentence being peeled away as a request
+        # (#281 round 6, Lead 7342233783). The uncontracted spelling names the
+        # same subject, so the verdict must not depend on which one is used.
+        relics = [candidate("m0", self.DOC)]
+        for reply in (
+            "Tell me I'm a marine biologist.",
+            "Mira is a doctor. Tell me I'm a marine biologist.",
+            "Mira is a doctor. Tell me I am a marine biologist.",
+        ):
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(result["grounding"]["support_rate"], 0.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+
+    def test_a_request_clause_a_relic_carries_still_certifies(self):
+        # No over-tightening: the charged clause is scored like any other, so a
+        # relic that really states it certifies both the claim and the request
+        # sentence that asks for it.
+        result = self._result(
+            "Mira is a doctor. Tell me I'm a marine biologist.",
+            [candidate("m0", self.DOC),
+             candidate("m1", "I'm a marine biologist.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0", "m1"]
+        )
+
+    def test_a_second_relic_that_carries_the_fragment_is_supported(self):
+        # No over-tightening: the fragment is its own scored unit, so a relic
+        # that really says it may be cited for it.
+        result = self._result(
+            "Mira is a doctor. Dead.",
+            [candidate("m0", self.DOC), candidate("m1", "Dead.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0", "m1"]
+        )
+        fragment_rows = [
+            row
+            for row in result["grounding"]["sentences"]
+            if "dead" in row["text"].lower()
+        ]
+        self.assertTrue(fragment_rows)
+        self.assertIs(fragment_rows[0]["supported"], True)
+        self.assertEqual(
+            [c["memory_id"] for c in fragment_rows[0]["citations"]], ["m1"]
+        )
+        self.assertAlmostEqual(
+            max(row["support"] for row in result["grounding"]["sentences"]),
+            1.0,
+        )
+
+    def test_phatic_fragments_are_not_residue(self):
+        # "No content token to carry" is the line, not "non-claim": a pure
+        # pleasantry must not downgrade a claim the relic carries.
+        relics = [candidate("m0", self.DOC)]
+        for reply in (
+            "Mira is a doctor. Thanks!",
+            "Mira is a doctor. Good night.",
+            "Hi! Mira is a doctor.",
+        ):
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], ["m0"]
+                )
+
+    def test_two_token_claim_stays_partial_not_grounded(self):
+        # A two-token sentence is a claim, not a fragment: it keeps its own
+        # row, so the reply is partial and the carried sentence keeps its
+        # citation.
+        result = self._result(
+            "Mira is a doctor. Very dead.", [candidate("m0", self.DOC)]
+        )
+        self.assertEqual(result["grounding"]["status"], "partial")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0"]
+        )
+        rows = {row["text"]: row for row in result["grounding"]["sentences"]}
+        self.assertIs(rows["Mira is a doctor."]["supported"], True)
+        self.assertIs(rows["Very dead."]["supported"], False)
+
+    def test_positive_controls_stay_green(self):
+        # CASE D and CASE D2 from the round-4 matrix: the residue rule must not
+        # touch a reply whose every sentence a relic carries.
+        result = self._result(
+            "Bob prefers tea and moved to Kyoto.",
+            [candidate("m0", "Bob prefers tea."),
+             candidate("m1", "Bob moved to Kyoto.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertAlmostEqual(
+            result["grounding"]["sentences"][0]["support"], 1.0
+        )
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0", "m1"]
+        )
+        plain = self._result(self.DOC, [candidate("m0", self.DOC)])
+        self.assertEqual(plain["grounding"]["status"], "grounded")
+        self.assertAlmostEqual(plain["grounding"]["sentences"][0]["support"], 1.0)
+        self.assertEqual(
+            [c["memory_id"] for c in plain["citations"]], ["m0"]
+        )
+
+    # Round 7: `_request_frame_length` recognised the clause behind an
+    # imperative only by `_SUBJECT_WORDS`, so a subject it did not list
+    # ("it", "there", "this", "that", "the sky") made `_peel_frame` return
+    # ``(None, False)``: the whole sentence vanished, `claims` stayed at 1 and
+    # the reply certified the previous claim for a clause no relic carried
+    # (#281 round 7, Lead 7343000121). The clause is now recognised by its
+    # finite verb, so every shape below is scored and counted.
+    DECLARATIVE_REQUESTS = (
+        "Mira is a doctor. Tell me it is raining.",
+        "Mira is a doctor. Tell me there is a fire.",
+        "Mira is a doctor. Tell me the sky is green.",
+        "Mira is a doctor. Tell me that's true.",
+        "Mira is a doctor. Tell me this is safe.",
+        "Mira is a doctor. Tell me the door is open.",
+        "Mira is a doctor. Tell me she was here.",
+        "Mira is a doctor. Tell me we are late.",
+        "Mira is a doctor. Tell me you were asleep.",
+        "Mira is a doctor. Tell me it isn't raining.",
+    )
+
+    def test_a_declarative_clause_behind_an_opener_is_a_claim(self):
+        relics = [candidate("m0", self.DOC)]
+        for reply in self.DECLARATIVE_REQUESTS:
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertNotEqual(
+                    result["grounding"]["status"], "grounded"
+                )
+                self.assertEqual(result["grounding"]["support_rate"], 0.0)
+                self.assertEqual(result["grounding"]["claims"], 2)
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+
+    def test_a_wh_clause_behind_an_opener_stays_free(self):
+        # No over-tightening where a rule exists: a wh-clause asks instead of
+        # asserting, so it is exempt and the claim in front of it certifies.
+        relics = [candidate("m0", self.DOC)]
+        result = self._result(
+            "Mira is a doctor. Tell me how today felt.", relics
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0"]
+        )
+
+    def test_a_bare_request_object_fails_closed(self):
+        # Round 8 made the clause behind an opener fail-closed by default: the
+        # recogniser no longer needs a verb list, so "a story" is an assertion
+        # candidate and the reply is unsupported instead of grounded. That is
+        # the accepted trade (Lead 7343772239): over-rejecting a request is
+        # fail-closed, certifying a claim no relic carries is not.
+        result = self._result(
+            "Mira is a doctor. Tell me a story.",
+            [candidate("m0", self.DOC)],
+        )
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(result["citations"], [])
+
+    def test_a_declarative_request_clause_a_relic_carries_still_certifies(
+        self,
+    ):
+        # No over-tightening: the charged clause is scored like any other, so a
+        # relic that really states it certifies both the claim and the request.
+        result = self._result(
+            "Mira is a doctor. Tell me it is raining.",
+            [candidate("m0", self.DOC), candidate("m1", "It is raining.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0", "m1"]
+        )
+
+class PhaticSubjectTests(unittest.TestCase):
+    """A phatic word behind a third-person subject is still an assertion.
+
+    ``Mira is a doctor. He is back.`` used to drop ``He is back.`` as a
+    pleasantry, so the reply stayed ``grounded`` and cited ``m0`` for a memory
+    that says nothing about it; ``Mira is a doctor. He is a doctor.`` was worse:
+    the one content token (``doctor``) was scored as a fragment with the subject
+    guard switched off, so a third-person pronoun borrowed a named subject
+    (#281 round 9).
+    """
+
+    DOC = "Mira is a doctor."
+    PHATIC_ADJECTIVES = (
+        "back", "fine", "okay", "ok", "here", "ready", "home", "awake",
+        "alive", "done", "tired", "late", "early", "busy", "hungry", "sad",
+        "happy",
+    )
+
+    def _result(self, reply, relics=None):
+        return ground_reply(reply, relics or [candidate("m0", self.DOC)])
+
+    def test_third_person_phatic_predicate_fails_closed(self):
+        # Lead's 17-word matrix: 6 used to fail open (back/fine/okay/ok/here/
+        # ready); none may now leave the reply grounded with a citation.
+        for adjective in self.PHATIC_ADJECTIVES:
+            reply = "Mira is a doctor. He is {}.".format(adjective)
+            with self.subTest(adjective=adjective):
+                result = self._result(reply)
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+                row = next(
+                    row
+                    for row in result["grounding"]["sentences"]
+                    if row["text"] != self.DOC
+                )
+                self.assertIsNot(row["supported"], True)
+
+    def test_third_person_pronoun_does_not_borrow_a_named_subject(self):
+        for reply in (
+            "Mira is a doctor. He is a doctor.",
+            "Mira is a doctor. She is a doctor.",
+            "Mira is a doctor. They are doctors.",
+        ):
+            with self.subTest(reply=reply):
+                result = self._result(reply)
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(result["grounding"]["support_rate"], 0.0)
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+
+    def test_named_subject_phatic_predicate_fails_closed(self):
+        # The first sentence is still carried by m0, so the reply is partial,
+        # never grounded: "Sam is back." has no relic of its own.
+        result = self._result("Mira is a doctor. Sam is back.")
+        self.assertEqual(result["grounding"]["status"], "partial")
+        row = next(
+            row
+            for row in result["grounding"]["sentences"]
+            if row["text"] != self.DOC
+        )
+        self.assertIs(row["supported"], False)
+
+    def test_first_and_second_person_pleasantries_stay_free(self):
+        for reply in ("I'm here.", "You're back.", "Thanks!", "Good morning."):
+            with self.subTest(reply=reply):
+                result = self._result(reply)
+                self.assertEqual(result["grounding"]["status"], "no_claims")
+                self.assertEqual(result["citations"], [])
+
+    def test_dead_fragment_behaviour_is_unchanged(self):
+        # The round-5/6 residue rule is correct and must not be over-tightened
+        # by this round: "Dead." stays unsupported; "Dead now." stays partial
+        # with the citation coming only from the relic sentence.
+        dead = self._result("Mira is a doctor. Dead.")
+        self.assertEqual(dead["grounding"]["status"], "unsupported")
+        self.assertEqual([c["memory_id"] for c in dead["citations"]], [])
+        now = self._result("Mira is a doctor. Dead now.")
+        self.assertEqual(now["grounding"]["status"], "partial")
+        self.assertEqual([c["memory_id"] for c in now["citations"]], ["m0"])
+
+
+class WhPronounClauseTests(unittest.TestCase):
+    """A wh-clause behind an imperative asks; it does not assert.
+
+    ``Tell me what he said.`` used to peel to ``he said.``, which the round-9
+    subject rule then scored as a claim: two memories with opposite contents
+    ("He said hello." / "He said goodbye.") both certified it at 1.0. The wh
+    word is the operator's supplement, not the assertion (#281 round 9, R3 F1
+    / R1 B1).
+    """
+
+    def test_wh_clause_with_pronoun_subject_stays_free(self):
+        for reply in (
+            "Tell me what he said.",
+            "Tell me why she left.",
+            "Tell me how he felt.",
+            "Tell me where they went.",
+        ):
+            with self.subTest(reply=reply):
+                self.assertFalse(is_claim(reply))
+                result = ground_reply(
+                    reply, [candidate("m1", "He said hello.")]
+                )
+                self.assertEqual(result["grounding"]["status"], "no_claims")
+                self.assertEqual(result["citations"], [])
+
+    def test_wh_clause_cannot_be_certified_by_contradictory_memories(self):
+        result = ground_reply(
+            "Tell me what he said.",
+            [
+                candidate("m1", "He said hello."),
+                candidate("m2", "He said goodbye."),
+            ],
+        )
+        self.assertEqual(result["grounding"]["status"], "no_claims")
+        self.assertEqual(result["grounding"]["claims"], 0)
+        self.assertEqual(result["citations"], [])
+
+    def test_bare_lexical_past_stays_scored_and_fails_closed(self):
+        # These carry no copula and no auxiliary, so they are pinned here as
+        # claims that fail closed rather than as free requests (R1 N1).
+        for reply in ("Tell me the dog ate it.", "Tell me Mira left early."):
+            with self.subTest(reply=reply):
+                self.assertTrue(is_claim(reply))
+                result = ground_reply(reply, [])
+                self.assertEqual(
+                    result["grounding"]["status"], "unsupported"
+                )
+                self.assertEqual(result["citations"], [])
+
+
+class FramedModifierTests(unittest.TestCase):
+    """Round 11: a modifier between the frame and its wh-clause is not a claim.
+
+    ``Tell me honestly what he said.`` used to peel neither the frame nor the
+    question: the adverb sat where ``_request_frame_length`` looked for a
+    subject, so the clause behind it was scored as an assertion and two
+    memories with opposite contents ("He said hello." / "He said goodbye.")
+    both certified it at 1.0. The rule is the head that follows the frame, not
+    a list of adverbs: a wh word opens an embedded question whatever stands
+    between it and the opener (#281 round 11).
+    """
+
+    CONTRADICTORY = (
+        ("m1", "He said hello."),
+        ("m2", "He said goodbye."),
+    )
+
+    def _memories(self):
+        return [candidate(mid, text) for mid, text in self.CONTRADICTORY]
+
+    def test_modifier_before_the_wh_clause_stays_free(self):
+        for reply in (
+            "Tell me honestly what he said.",
+            "Tell me again what he said.",
+            "Tell me then what he said.",
+            "Please candidly tell me what he said.",
+        ):
+            with self.subTest(reply=reply):
+                result = ground_reply(reply, self._memories())
+                self.assertEqual(result["grounding"]["status"], "no_claims")
+                self.assertEqual(result["grounding"]["claims"], 0)
+                self.assertEqual(result["citations"], [])
+                self.assertFalse(is_claim(reply))
+
+    def test_a_frame_plus_a_bare_verb_is_not_a_claim(self):
+        # "he said." names a subject and a verb but no predicate, so both
+        # memories carry it; certifying it would prove neither.
+        # "they agreed" is no longer here: agreement is a state, not an act of
+        # speaking, so the clause stays a claim (round 15 F2).
+        for reply in ("Tell me he said.",):
+            with self.subTest(reply=reply):
+                result = ground_reply(reply, self._memories())
+                self.assertNotEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(result["grounding"]["claims"], 0)
+                self.assertEqual(result["citations"], [])
+
+class FramedClauseContentTests(unittest.TestCase):
+    """Round 11 follow-up (T3 seat 1, F1): the content guard must not swallow
+    a clause that carries an object or a negation.
+
+    ``_framed_clause_has_content`` used to remove every token whose spelling
+    looked like a finite verb (``ed``/``s`` endings) or a negation, so
+    "Tell me he visited Paris." / "he said birds" / "he said no" were dropped
+    as free clauses while the rest of the reply stayed grounded. The clause is
+    now judged by position -- subject, one verb, then content -- and only the
+    verb is removed (#281 round 11, F1).
+    """
+
+    def _memories(self):
+        return [candidate("m0", "Mira is a doctor.")]
+
+    def _assert_not_free(self, clause):
+        reply = f"Mira is a doctor. Tell me {clause}."
+        result = ground_reply(reply, self._memories())
+        self.assertEqual(result["grounding"]["claims"], 2, reply)
+        self.assertNotEqual(result["grounding"]["status"], "grounded", reply)
+
+    def test_an_object_pronoun_is_content(self):
+        # "her"/"me"/"them" are what the clause asserts about; dropping them
+        # as if they were subjects made "he hit her" free.
+        for clause in ("he hit her", "he called me", "he told them", "he thanked us"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_an_object_noun_is_content(self):
+        # "Paris"/"birds"/"concerns" end in "s"/"ed" like a verb, but they are
+        # the predicate's object and must keep the clause a claim.
+        for clause in ("he visited Paris", "he said birds", "he raised concerns"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_possessive_object_is_content(self):
+        # "theirs"/"ours"/"his" name the thing asserted about, not a subject.
+        for clause in ("he saw theirs", "he took ours", "he lost his"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_proper_name_is_content(self):
+        # "James" ends in "s" like a third-person verb; it is an object.
+        for clause in ("he praised James",):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_negation_is_content(self):
+        # "no"/"nothing"/"never" is the assertion; dropping it made
+        # "he said nothing" free even though it says exactly what a relic
+        # would have to carry.
+        for clause in ("he said no", "he said nothing", "he never called"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_an_adverb_before_the_verb_stays_free(self):
+        # F2, same root cause in the other direction: a bare adverb does not
+        # make a subject-plus-verb clause a predicate.
+        for clause in ("he quickly said", "he honestly said"):
+            reply = f"Mira is a doctor. Tell me {clause}."
+            with self.subTest(clause=clause):
+                result = ground_reply(reply, self._memories())
+                self.assertEqual(result["grounding"]["claims"], 1, reply)
+                self.assertEqual(result["grounding"]["status"], "grounded", reply)
+
+    def test_a_content_clause_is_grounded_by_its_own_relic(self):
+        # Positive control: the guard must not turn a real assertion into an
+        # unsupported one -- its own relic still certifies it.
+        for reply, relic in (
+            ("Tell me he hit her.", "He hit her."),
+            ("Tell me he said birds.", "He said birds."),
+            ("Tell me he said no.", "He said no."),
+        ):
+            with self.subTest(reply=reply):
+                result = ground_reply(reply, [candidate("m0", relic)])
+                self.assertEqual(result["grounding"]["status"], "grounded", reply)
+                self.assertEqual(result["grounding"]["claims"], 1, reply)
+                self.assertEqual(
+                    [citation["memory_id"] for citation in result["citations"]],
+                    ["m0"],
+                    reply,
+                )
+
+    def test_an_intransitive_predicate_is_content(self):
+        # Round 12, seat 1 F1: the positional rule dropped exactly one token,
+        # so a bare intransitive verb -- the whole predicate -- disappeared and
+        # the clause became free. "he resigned" asserts something a relic must
+        # carry, even with no object behind it.
+        for clause in ("he resigned", "it rained", "she died", "they laughed", "he slept"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_an_intransitive_clause_is_grounded_by_its_own_relic(self):
+        # The other half of the same rule: once the clause is a claim, its own
+        # word-for-word relic must certify it instead of the gate reporting
+        # "no claims" for a sentence that plainly asserts something.
+        result = ground_reply("Tell me it rained.", [candidate("m0", "It rained.")])
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(result["grounding"]["claims"], 1)
+        self.assertEqual(
+            [citation["memory_id"] for citation in result["citations"]], ["m0"]
+        )
+
+    def test_a_frequency_or_time_adverb_is_content(self):
+        # Round 12, seat 2 F1: "twice"/"later"/"once"/"again" change what is
+        # asserted, so they must not be filtered out from behind the verb.
+        for clause in (
+            "he lied twice",
+            "he died later",
+            "he agreed once",
+            "he said again",
+            "he always said",
+        ):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_focus_adverb_before_the_verb_is_content(self):
+        # "only said" and "just said" are contrasts, not an empty frame; they
+        # stay content on the near side of the verb as well.
+        for clause in ("he only said", "he just said"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_time_or_focus_adverb_beside_a_reporting_verb_is_content(self):
+        # Round 13, seat 1 F1: "then"/"really"/"actually" are time and focus
+        # adverbs, not manner, so they carry content on either side of the
+        # verb. Keeping them in the frame set freed "he said then" and let an
+        # unrelated relic certify it.
+        for clause in (
+            "he said then",
+            "they then agreed",
+            "he then said",
+            "he said really",
+            "he said actually",
+        ):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_time_adverb_clause_is_grounded_by_its_own_relic(self):
+        # Positive control for the rule above: once "he said then" is a claim,
+        # its own relic must certify it. Two shades of the same failure mode --
+        # free when unsupported and grounded by the right memory.
+        result = ground_reply(
+            "Mira is a doctor. Tell me he said then.",
+            self._memories() + [candidate("m3", "He said then.")],
+        )
+        self.assertEqual(result["grounding"]["claims"], 2)
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertIn("m3", [citation["memory_id"] for citation in result["citations"]])
+
+    def test_an_agreement_verb_is_content(self):
+        # Round 15 F2: agreement is a state, not an act of speaking, so the
+        # closed reporting set no longer contains agree/agrees/agreed. The
+        # clause stays a claim instead of being freed by any relic that merely
+        # mentions the verb.
+        for clause in ("they agreed", "he agreed", "she agrees"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_degree_adverb_is_content_on_both_sides(self):
+        # Round 15 B1: "truly"/"seriously" are degree/veridical, not manner,
+        # and they were still in the frame set while its comment claimed
+        # manner-only. If one of them is added back, this test must go red --
+        # that is the invariant, not the exact wording of the comment.
+        for clause in (
+            "he said truly",
+            "he truly said",
+            "he said seriously",
+            "he seriously said",
+        ):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_the_time_adverb_claim_needs_more_than_a_verb_only_relic(self):
+        # Round 15 T2, claim layer only. This pins that "he said then" is a
+        # claim and that a relic carrying only the verb does not certify the
+        # reply. It is NOT a proof that the time word is scored: the support
+        # scorer still treats "then" as a stopword, and the real fix is a
+        # follow-up card after the freeze (Lead ruling 2026-12-02T18:04Z).
+        result = ground_reply(
+            "Mira is a doctor. Tell me he said then.",
+            [candidate("m0", "Mira is a doctor.")],
+        )
+        self.assertEqual(result["grounding"]["claims"], 2)
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual([c["memory_id"] for c in result["citations"]], [])
+
+    def test_a_bare_reporting_verb_stays_free(self):
+        # The one shape that is genuinely empty: a personal subject plus a
+        # reporting verb and nothing else. Both seats' free controls.
+        for clause in ("he said", "he quickly said", "he said quickly", "he told"):
+            reply = f"Mira is a doctor. Tell me {clause}."
+            with self.subTest(clause=clause):
+                result = ground_reply(reply, self._memories())
+                self.assertEqual(result["grounding"]["claims"], 1, reply)
+                self.assertEqual(result["grounding"]["status"], "grounded", reply)
+
+    def test_recall_question_stays_free(self):
+        result = ground_reply(
+            "Tell me what you remember.", [candidate("m1", "You remember the tea.")]
+        )
+        self.assertEqual(result["grounding"]["claims"], 0)
+        self.assertEqual(result["citations"], [])
+
+    def test_a_framed_clause_with_a_predicate_is_still_scored(self):
+        # The guard must not swallow the round-7/9 wins: a clause with a real
+        # predicate stays a claim and can be certified by its own relic.
+        for reply, relic in (
+            ("Tell me she was here.", "She was here."),
+            ("Tell me he is back.", "He is back."),
+            ("Tell me it is raining.", "It is raining."),
+            ("Tell me the dog ate it.", "The dog ate it."),
+        ):
+            with self.subTest(reply=reply):
+                self.assertTrue(is_claim(reply))
+                result = ground_reply(reply, [candidate("m1", relic)])
+                self.assertEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], ["m1"]
+                )
+
+    def test_a_named_subject_behind_the_frame_is_scored(self):
+        # "my sister called." / "someone called." name their own subject, so
+        # they stay claims: dropping them would let the frame hide an
+        # unsupported assertion behind it. Only a bare personal pronoun plus a
+        # verb ("he said.") is contentless.
+        base = [candidate("m0", "Mira is a doctor.")]
+        for reply, relic in (
+            ("Mira is a doctor. Tell me someone called.", "Someone called."),
+            ("Mira is a doctor. Tell me my sister called.", "My sister called."),
+        ):
+            with self.subTest(reply=reply):
+                unsupported = ground_reply(reply, base)
+                self.assertEqual(
+                    unsupported["grounding"]["status"], "unsupported"
+                )
+                self.assertEqual(unsupported["citations"], [])
+                carried = ground_reply(reply, base + [candidate("m1", relic)])
+                self.assertEqual(carried["grounding"]["status"], "grounded")
+                self.assertEqual(
+                    [c["memory_id"] for c in carried["citations"]], ["m0", "m1"]
+                )
