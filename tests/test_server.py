@@ -413,6 +413,51 @@ class WebhookServerTests(unittest.TestCase):
         self.assertEqual(status, 401)
 
 
+class SessionIssuanceServerTests(unittest.TestCase):
+    def setUp(self):
+        self.server = LaresServer(
+            App(token="operator-secret", auth_secret="secret"), port=0
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request(self, body, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        request_headers = dict(headers or {})
+        request_headers.setdefault("Content-Type", "application/json")
+        connection.request(
+            "POST",
+            "/v1/auth/session",
+            body=json.dumps(body),
+            headers=request_headers,
+        )
+        response = connection.getresponse()
+        raw = response.read()
+        status = response.status
+        connection.close()
+        return status, json.loads(raw.decode("utf-8"))
+
+    def test_anonymous_http_session_request_is_rejected(self):
+        status, payload = self._request({"user_id": "victim"})
+        self.assertEqual(status, 401)
+        self.assertEqual(payload["error"]["code"], "authentication_required")
+
+    def test_operator_http_session_request_is_issued(self):
+        status, payload = self._request(
+            {"user_id": "u1", "tenant_id": "tenant-a"},
+            {"Authorization": "Bearer operator-secret"},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(payload["tenant_id"], "tenant-a")
+        self.assertTrue(payload["token"])
+
+
 class HardenedServerTests(unittest.TestCase):
     def setUp(self):
         config = Config(

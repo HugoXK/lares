@@ -31,7 +31,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/ready` | readiness (repository check) |
 | GET | `/metrics` | Prometheus text exposition |
 | GET | `/openapi.json` | OpenAPI 3 document |
-| POST | `/v1/auth/session` | issue an HMAC-signed session token |
+| POST | `/v1/auth/session` | exchange an authenticated principal for a signed token |
 | GET | `/v1/auth/me` | current principal (tenant, roles) |
 | GET | `/v1/admin/stats` | admin-only repository stats |
 | GET | `/v1/characters` | list Lares |
@@ -79,10 +79,12 @@ curl -H 'Authorization: Bearer dev-secret' http://127.0.0.1:8787/v1/characters
 Signed session:
 
 ```bash
-# Anonymous deferral: fixed to the default tenant and the anonymous subject.
+# Operator issuance: an authenticated caller is required and there is no
+# anonymous session; a static operator mints the subject in its own tenant.
 curl -s -X POST http://127.0.0.1:8787/v1/auth/session \
+  -H 'Authorization: Bearer dev-secret' \
   -H 'Content-Type: application/json' \
-  -d '{"ttl":86400}'
+  -d '{"user_id":"u1","ttl":86400}'
 
 # Member renewal: must match the caller's tenant and user_id.
 curl -s -X POST http://127.0.0.1:8787/v1/auth/session \
@@ -99,20 +101,20 @@ curl -s -X POST http://127.0.0.1:8787/v1/auth/session \
 
 The token is `v1.<base64url(payload)>.<base64url(hmac)>` and is stateless. It
 carries `tenant_id` and `roles` (for example `["member"]` or `["admin"]`). In
-production, issue it only after a real identity check (OAuth, OIDC, SIWE, etc.).
+production, call this endpoint from your trusted backend after a real identity
+check (OAuth, OIDC, SIWE, etc.), using the static operator token or an admin
+session. The endpoint is not an anonymous login form.
 
-Session issuance is principal-bound; a mismatch returns `403`:
-
-- Anonymous (no bearer) → `tenant_id` forced to `default`, subject forced to
-  `anonymous`; naming another tenant or user_id returns `403`.
-- Member (signed session without `admin`) → must match `current_tenant()` and
-  `principal.sub`; renewing without `tenant_id` on a non-default tenant is
-  `403` (fail closed).
-- Admin/static → may cross tenant/user; every issuance writes an
-  `auth.session.issued` event, visible only to static/local operators.
-- Minting an admin session requires an authenticated admin principal, such as
-  the static `LARES_TOKEN`; roles accept a list or a single string, and an
-  empty list falls back to `["member"]`.
+- Every issuance requires an authenticated principal: a static operator token,
+  a valid session, or a verified OIDC token.
+- A member may only reissue for its own `sub` in its current tenant and only
+  with roles it already holds. A member cannot switch tenants, choose another
+  user, or mint an `admin` session.
+- The static operator and admin principals may issue for another tenant or
+  subject. Every such cross-tenant/cross-user issuance writes an
+  `auth.session.issued` audit event with the actor and target.
+- Omitting `tenant_id` inherits the caller's tenant; it never silently falls
+  back to `default`.
 - Characters and conversations are tenant-scoped. A cross-tenant read returns
   `404`, not `403`, so existence is not leaked.
 - `GET /v1/admin/stats` and `GET /v1/moderation/logs` require the `admin` role.

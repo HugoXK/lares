@@ -179,14 +179,18 @@ record.
   by the normal retention pass, and covered by DSAR erase/export and the shared
   InMemory/SQLite/Postgres repository contract. A snapshot write failure emits
   `lares_retrieval_dropped_total` and never fails a chat turn.
-- **Auth**: static bearer token and HMAC-signed session tokens.
-- **Security (#19)**: session issuance is principal-bound — anonymous sessions
-  are fixed to the `default` tenant/`anonymous` subject, member sessions must
-  match `current_tenant()` and `principal.sub`, admin/static cross-tenant
-  issuance emits an operator-only `auth.session.issued` event; members renewing
-  without `tenant_id` on a non-default tenant now get `403`. Deployments
-  upgrading across this change **must rotate `LARES_AUTH_SECRET`** in the
-  release window (release blocker; Owner/deployment operator).
+- **Auth**: static bearer token and HMAC-signed session tokens; issuance
+  requires an authenticated principal and cannot widen tenant, subject, or role
+  authority.
+- **Security (#19, #90)**: session issuance is principal-bound — an
+  unauthenticated caller cannot mint a session at all (`401
+  authentication_required`); member sessions must match `current_tenant()` and
+  `principal.sub` and may only carry a subset of the caller's roles; omitting
+  `tenant_id` inherits the caller's tenant instead of falling back to
+  `default`; admin/static cross-tenant issuance emits an operator-only
+  `auth.session.issued` event. Deployments upgrading across this change **must
+  rotate `LARES_AUTH_SECRET`** in the release window (release blocker;
+  Owner/deployment operator).
 - **Edge**: rate limiting, body limits, CORS, request IDs, structured errors,
   and access logs.
 - **Idempotency**: body hash, TTL expiry, and `409 idempotency_conflict` on

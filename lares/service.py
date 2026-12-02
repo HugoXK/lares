@@ -2237,54 +2237,39 @@ class App:
         return self.repo.list_proactive(character_id, limit)
 
     # -------------------------------------------------------------------- auth
+    # Session issuance is an authorization boundary, not a public login form.
+    # A caller must already be authenticated by a static operator token, a
+    # signed session, or an OIDC verifier. The issued token can only preserve or
+    # narrow the caller's authority: members stay in their own tenant, cannot
+    # mint another user's identity, and cannot escalate to admin.
+    _SESSION_ISSUER_MODES = frozenset({"static", "session", "oidc"})
+    _SESSION_PRIVILEGED_MODES = frozenset({"static"})
+
     def create_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.auth_secret:
             raise ApiError(400, "auth_not_configured", "session auth is not configured")
 
         principal = current_principal()
         mode = str(principal.get("mode") or "")
-        principal_roles = principal.get("roles") or []
-        privileged = "admin" in principal_roles or mode == "static"
-        requested_user = optional_str(payload, "user_id", max_length=MAX_USER_ID)
-        requested_tenant = optional_str(payload, "tenant_id", max_length=64)
+        actor = str(principal.get("sub") or "")
+        actor_tenant = str(principal.get("tenant_id") or "default")
+        actor_roles = [
+            str(role)
+            for role in (principal.get("roles") or [])
+            if isinstance(role, str)
+        ]
+        if mode not in self._SESSION_ISSUER_MODES or not actor:
+            raise ApiError(
+                401,
+                "authentication_required",
+                "an authenticated principal is required to issue a session",
+            )
 
-        if not principal or mode == "open":
-            # Unauthenticated callers may only get the default tenant and the
-            # anonymous subject; anything else would be a forged claim.
-            if requested_tenant not in (None, "default"):
-                raise ApiError(
-                    403,
-                    "forbidden",
-                    "anonymous sessions are limited to the default tenant",
-                )
-            if requested_user not in (None, "anonymous"):
-                raise ApiError(
-                    403,
-                    "forbidden",
-                    "anonymous sessions cannot choose another user_id",
-                )
-            user_id = "anonymous"
-            tenant_id = "default"
-        else:
-            user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
-            tenant_id = requested_tenant or "default"
-            if not privileged:
-                if tenant_id != current_tenant():
-                    raise ApiError(
-                        403,
-                        "forbidden",
-                        "session tenant must match the caller's tenant",
-                    )
-                if user_id != str(principal.get("sub") or ""):
-                    raise ApiError(
-                        403,
-                        "forbidden",
-                        "session user_id must match the caller's subject",
-                    )
-
+        user_id = require_str(payload, "user_id", max_length=MAX_USER_ID)
         ttl = require_int(
             payload, "ttl", minimum=60, maximum=30 * 86400, default=24 * 3600
         )
+        tenant_id = optional_str(payload, "tenant_id", max_length=64) or actor_tenant
         raw_roles = payload.get("roles") or ["member"]
         if isinstance(raw_roles, str):
             raw_roles = [raw_roles]
@@ -2297,12 +2282,29 @@ class App:
             if not isinstance(role, str):
                 raise ApiError(400, "bad_request", "roles must be strings")
             roles.append(ensure_allowed(role, ROLES, "role"))
-        if "admin" in roles and "admin" not in principal_roles:
+
+        privileged = mode in self._SESSION_PRIVILEGED_MODES or "admin" in actor_roles
+        cross_tenant = tenant_id != actor_tenant
+        cross_user = user_id != actor
+        if cross_tenant and not privileged:
             raise ApiError(
                 403,
                 "forbidden",
-                "admin role requires an authenticated admin principal",
+                "tenant_id must match the authenticated tenant",
             )
+        if cross_user and not privileged:
+            raise ApiError(
+                403,
+                "forbidden",
+                "user_id must match the authenticated subject",
+            )
+        if not privileged and not set(roles).issubset(set(actor_roles)):
+            raise ApiError(
+                403,
+                "forbidden",
+                "roles must be a subset of the authenticated principal's roles",
+            )
+
         token, expires_at = sign_session(
             user_id,
             self.auth_secret,
@@ -2312,13 +2314,14 @@ class App:
         )
         if privileged:
             # Cross-tenant issuance is explicit operator behaviour, never
-            # silent; ``subject_user_id`` avoids the DSAR erase payload key.
+            # silent; ``subject_user_id`` avoids the DSAR erase payload key
+            # (#89 keeps these audit rows after an erase).
             self._append_event(
                 "auth.session.issued",
                 {
                     "actor_sub": principal.get("sub"),
                     "actor_mode": mode,
-                    "actor_roles": list(principal_roles),
+                    "actor_roles": list(actor_roles),
                     "subject_user_id": user_id,
                     "target_tenant": tenant_id,
                     "roles": list(roles),

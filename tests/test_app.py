@@ -342,6 +342,24 @@ class AppTests(unittest.TestCase):
         status, _ = app.dispatch("GET", "/v1/characters", headers=headers)
         self.assertEqual(status, 200)
 
+    def test_session_issuance_requires_authentication(self):
+        app = App(auth_secret="secret")
+        status, payload = app.dispatch(
+            "POST", "/v1/auth/session", {"user_id": "u1"}
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(payload["error"]["code"], "authentication_required")
+
+    def test_anonymous_cannot_mint_cross_tenant_session(self):
+        app = App(auth_secret="secret")
+        status, payload = app.dispatch(
+            "POST",
+            "/v1/auth/session",
+            {"user_id": "victim", "tenant_id": "secret-tenant"},
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(payload["error"]["code"], "authentication_required")
+
     def test_list_conversations_and_proactive_history(self):
         self.app.create_conversation({"character_id": self.character["id"]})
         status, listing = self.app.dispatch(
@@ -376,13 +394,16 @@ class AppTests(unittest.TestCase):
         self, app, user_id, tenant_id="default", roles=("member",), headers=None
     ):
         if headers is None and app.token:
-            # Multi-tenant setup needs an operator-equivalent static token;
-            # anonymous issuance is limited to the default tenant (#19).
+            # Session issuance requires an authenticated principal (#90), so the
+            # helper uses the app's static operator token.
             headers = {"Authorization": f"Bearer {app.token}"}
+        body = {"user_id": user_id, "roles": list(roles)}
+        if tenant_id is not None:
+            body["tenant_id"] = tenant_id
         status, payload = app.dispatch(
             "POST",
             "/v1/auth/session",
-            {"user_id": user_id, "tenant_id": tenant_id, "roles": list(roles)},
+            body,
             headers,
         )
         self.assertEqual(status, 201, payload)
@@ -521,11 +542,13 @@ class AppTests(unittest.TestCase):
         self.assertEqual(logs_b["items"], [])
 
     def test_member_cannot_mint_admin_session(self):
-        app = App(auth_secret="secret")
+        app = App(token="dev", auth_secret="secret")
+        member = self._session(app, "m", "default", ("member",))
         status, payload = app.dispatch(
             "POST",
             "/v1/auth/session",
             {"user_id": "m", "roles": ["admin"]},
+            member,
         )
         self.assertEqual(status, 403)
         self.assertEqual(payload["error"]["code"], "forbidden")

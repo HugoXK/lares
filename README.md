@@ -181,7 +181,10 @@ The name also gives the product a vocabulary instead of a feature list:
 - **Post-generation screening.** Assistant output passes the same policy before it
   is returned or stored.
 - **Tenant isolation and RBAC.** Session claims carry `tenant_id` and `roles`;
-  cross-tenant reads return `404`, and admin routes require the `admin` role.
+  cross-tenant reads return `404`, admin routes require the `admin` role, and
+  session issuance requires an authenticated principal. A member can only
+  reissue for its own subject and tenant; cross-tenant or cross-user issuance is
+  admin-only and audited.
 - **DSAR and retention.** Export and hard-delete per user across every table,
   including stored embeddings; the `dsar.erased` audit event survives by design.
   Events and finished jobs are pruned past a configurable retention window.
@@ -597,7 +600,7 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | GET | `/ready` | readiness (repository check) |
 | GET | `/metrics` | Prometheus text exposition |
 | GET | `/openapi.json` | OpenAPI 3 document |
-| POST | `/v1/auth/session` | issue an HMAC-signed session token |
+| POST | `/v1/auth/session` | exchange an authenticated principal for a signed token |
 | GET | `/v1/auth/me` | current principal (tenant, roles) |
 | GET | `/v1/admin/stats` | admin-only repository stats |
 
