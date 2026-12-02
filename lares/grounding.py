@@ -163,6 +163,28 @@ _PHATIC_TOKENS = frozenset((
 _SUBJECT_WORDS = frozenset(
     ("i", "you", "we", "they", "he", "she", "my", "your", "his", "her", "their", "our")
 )
+# A clause behind an imperative opener is declarative when it carries a finite
+# verb. Recognising the clause by that verb -- instead of by a subject whitelist
+# -- is what stops the next fail-open: "Tell me it is raining." has the same
+# shape as "Tell me you were asleep.", but "it" was not a listed subject, so
+# `_peel_frame` returned ``(None, False)`` and the whole sentence vanished from
+# the claim count (#281 round 7, Lead 7343000121).
+_FINITE_VERBS = frozenset((
+    "am", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did",
+    "will", "would", "shall", "should", "can", "could", "may", "might",
+    "must",
+))
+_CONTRACTION_AUXILIARIES = frozenset(("s", "re", "m", "ve", "d", "ll"))
+# The imperative's object belongs to the request, not to the clause behind it:
+# "Tell me | it is raining."  Only object pronouns sit between the opener and
+# the clause, so this is the grammatical object, not a content-word whitelist.
+_FRAME_OBJECTS = frozenset(("me", "us", "him", "her", "them", "you", "yourself"))
+# An embedded question is still a request even though it carries a finite verb:
+# "Tell me how today felt." asks, it does not assert.
+_WH_WORDS = frozenset((
+    "how", "what", "when", "where", "which", "who", "whom", "whose", "why",
+))
 
 
 def _subject_word(word: str) -> str:
@@ -181,16 +203,63 @@ def _subject_word(word: str) -> str:
     return word
 
 
+def _is_finite_verb(word: str) -> bool:
+    """Whether ``word`` can carry a declarative clause (a finite verb form)."""
+
+    if not word:
+        return False
+    if word in _NEGATIONS:
+        # isn't / don't / won't / cannot: a negated auxiliary is a finite verb.
+        return True
+    if word in _FINITE_VERBS:
+        return True
+    for separator in ("'", "\u2019"):
+        if separator in word:
+            # "that's" -> that + is: a contraction of a subject and a
+            # finite auxiliary. The apostrophe split is the rule, not a
+            # spelling list (same rule as `_subject_word`).
+            return word.split(separator, 1)[1] in _CONTRACTION_AUXILIARIES
+    # Finite lexical forms without a lexicon: past tense ("rained") and
+    # third person singular ("owns"). "ss"/"us" endings are not verbs.
+    return word.endswith("ed") or (
+        word.endswith("s") and not word.endswith(("ss", "us"))
+    )
+
+
+def _declarative_start(rest: Sequence[str]) -> Optional[int]:
+    """Where the declarative clause behind an imperative opener begins.
+
+    ``rest`` starts right after the opener. The operator's object ("me", "us")
+    belongs to the request, so the clause starts at the first token after it;
+    ``None`` when no finite verb follows (a pure request such as "Tell me a
+    story.") or when the clause is an embedded question ("Tell me how today
+    felt."). A wh-clause is a request even though it contains a finite verb.
+    """
+
+    if not any(_is_finite_verb(word) for word in rest):
+        return None
+    index = 0
+    while index < len(rest) and _subject_word(rest[index]) in _FRAME_OBJECTS:
+        index += 1
+    if index >= len(rest) or rest[index] in _WH_WORDS:
+        return None
+    return index
+
+
 def _request_frame_length(rest: Sequence[str]) -> Optional[int]:
     """Tokens between an imperative opener and the clause it introduces.
 
-    ``None`` when no subject follows: "Tell me how today felt." is a request.
+    ``None`` when no clause follows: "Tell me how today felt." is a request.
+    The first rule keeps the shipped opener shapes ("Please note you own ...")
+    working by starting the clause at its subject; the fallback catches a
+    declarative clause whose subject is not in `_SUBJECT_WORDS`
+    ("Tell me it is raining.", #281 round 7).
     """
 
     for index, word in enumerate(rest):
         if _subject_word(word.strip(",:;.!?。！？")) in _SUBJECT_WORDS:
             return index
-    return None
+    return _declarative_start(rest)
 
 
 def _peel_frame(sentence: str) -> Tuple[Optional[str], bool]:
@@ -277,7 +346,7 @@ def residue_remainder(sentence: str) -> Optional[str]:
     and stay free, so "Tell me how today felt." cannot downgrade a reply.
     """
 
-    text = _peeled_claim(sentence)
+    text, framed = _peel_frame(sentence)
     if text is None:
         return None
     content = set(tokens(text))
@@ -290,6 +359,15 @@ def residue_remainder(sentence: str) -> Optional[str]:
         # A fragment whose raw words carry a negation is never phatic: it
         # stays a scored unit and fails closed when no relic carries it.
         if set(_plain_words(text)) & _NEGATIONS:
+            return text
+        # The phatic exemption belongs to the reply's own pleasantries
+        # ("I'm here.", "Hi there."), not to a declarative clause an
+        # imperative asked the reply to assert. "Tell me she was here."
+        # peels to "she was here.", whose only content token is "here"; it
+        # was dropped as phatic and the reply stayed grounded (#281 round 7).
+        if framed and any(
+            _is_finite_verb(word) for word in _plain_words(text)
+        ):
             return text
         return None
     if len(content) >= MIN_CLAIM_TOKENS:
@@ -548,12 +626,19 @@ def ground_reply(
             if last_claim is None:
                 pending.append(index)
             else:
-                residual_clauses[last_claim].append(sentence)
+                # Charge the scored clause, not the raw sentence: when a
+                # request frame introduced it, "Tell me it is raining." must
+                # be carried as "it is raining.", or the request's own words
+                # ("tell") would be charged to a relic that states the clause
+                # (#281 round 7).
+                residual_clauses[last_claim].append(residue_texts[index])
             continue
         if scored_texts[index] is None:
             continue
         if pending:
-            residual_clauses[index].extend(sentences[item] for item in pending)
+            residual_clauses[index].extend(
+                residue_texts[item] for item in pending
+            )
             pending = []
         if last_claim is not None and index in request_texts:
             residual_clauses[last_claim].append(request_texts[index])

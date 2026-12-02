@@ -792,3 +792,67 @@ class ResidueClaimTests(unittest.TestCase):
         self.assertEqual(
             [c["memory_id"] for c in plain["citations"]], ["m0"]
         )
+
+    # Round 7: `_request_frame_length` recognised the clause behind an
+    # imperative only by `_SUBJECT_WORDS`, so a subject it did not list
+    # ("it", "there", "this", "that", "the sky") made `_peel_frame` return
+    # ``(None, False)``: the whole sentence vanished, `claims` stayed at 1 and
+    # the reply certified the previous claim for a clause no relic carried
+    # (#281 round 7, Lead 7343000121). The clause is now recognised by its
+    # finite verb, so every shape below is scored and counted.
+    DECLARATIVE_REQUESTS = (
+        "Mira is a doctor. Tell me it is raining.",
+        "Mira is a doctor. Tell me there is a fire.",
+        "Mira is a doctor. Tell me the sky is green.",
+        "Mira is a doctor. Tell me that's true.",
+        "Mira is a doctor. Tell me this is safe.",
+        "Mira is a doctor. Tell me the door is open.",
+        "Mira is a doctor. Tell me she was here.",
+        "Mira is a doctor. Tell me we are late.",
+        "Mira is a doctor. Tell me you were asleep.",
+        "Mira is a doctor. Tell me it isn't raining.",
+    )
+
+    def test_a_declarative_clause_behind_an_opener_is_a_claim(self):
+        relics = [candidate("m0", self.DOC)]
+        for reply in self.DECLARATIVE_REQUESTS:
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertNotEqual(
+                    result["grounding"]["status"], "grounded"
+                )
+                self.assertEqual(result["grounding"]["support_rate"], 0.0)
+                self.assertEqual(result["grounding"]["claims"], 2)
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], []
+                )
+
+    def test_a_pure_request_behind_an_opener_stays_free(self):
+        # No over-tightening: a wh-clause asks instead of asserting, and a bare
+        # "a story" has no finite verb, so both stay requests. The claim in
+        # front of them still certifies.
+        relics = [candidate("m0", self.DOC)]
+        for reply in (
+            "Mira is a doctor. Tell me how today felt.",
+            "Mira is a doctor. Tell me a story.",
+        ):
+            with self.subTest(reply=reply):
+                result = self._result(reply, relics)
+                self.assertEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(
+                    [c["memory_id"] for c in result["citations"]], ["m0"]
+                )
+
+    def test_a_declarative_request_clause_a_relic_carries_still_certifies(
+        self,
+    ):
+        # No over-tightening: the charged clause is scored like any other, so a
+        # relic that really states it certifies both the claim and the request.
+        result = self._result(
+            "Mira is a doctor. Tell me it is raining.",
+            [candidate("m0", self.DOC), candidate("m1", "It is raining.")],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [c["memory_id"] for c in result["citations"]], ["m0", "m1"]
+        )
