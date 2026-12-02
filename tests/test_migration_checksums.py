@@ -60,6 +60,13 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[0]["checksum"],
             "43252364a9baae208c51894bd76c536120d9f483b365c37e78b004e89f11b56f",
         )
+        # v11 (#38): the same F2 argument on the newest step. A literal digest
+        # can only move by editing the frozen v11 DDL, which is a schema change
+        # and must be a new version, never a quiet edit.
+        self.assertEqual(
+            rows[10]["checksum"],
+            "eb4b14031207bf20fb951f14132e4a9040e24ac2f3bb9351a2e1aa6e48fd8baa",
+        )
         self.assertEqual(SCHEMA_VERSION, 11)
 
 
@@ -229,6 +236,20 @@ class PostgresChecksumTests(unittest.TestCase):
         self.assertEqual(
             recorded[5],
             "60c45caf7d5a43c1a5aa64537c57a9484a14f89ce20c644529bdefeff57f8bd3",
+        )
+        # #38 v11: a genuinely fresh database must create the new table, its
+        # primary-key index and the pinned digest. Without these three lines a
+        # future refactor of the fresh path could drop v11 and stay green.
+        self.assertEqual(
+            repo._fetchall("SELECT to_regclass('proactive_prefs')::text AS name")[0][
+                "name"
+            ],
+            "proactive_prefs",
+        )
+        self.assertIn("proactive_prefs_pkey", indexes)
+        self.assertEqual(
+            recorded[11],
+            "39d3e95ecfd9c243dd4a6fd0f68e03e837855b64ec22ec3709dd4281707e9e64",
         )
 
     def test_reopen_restores_the_v5_v6_indexes_after_a_drop(self):
