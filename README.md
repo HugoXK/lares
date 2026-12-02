@@ -476,6 +476,8 @@ keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 | `lares trace show <conversation>:<turn>` | read one turn's redacted provenance trace |
 | `lares audit traces` | span coverage, missing spans, orphans, retention lag |
 | `lares audit retrieval --turn <id>` | exact score breakdown for one turn's citations |
+| `lares audit turn --turn <id>` | reply, citations, scores, and unsupported-claim flags |
+| `lares bench --suite grounding` | unsupported-claim precision gate (>= 0.8) |
 
 `make help` lists every target. `make ci` runs lint, tests, CompanionBench, and
 the coverage gate.

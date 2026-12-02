@@ -271,6 +271,18 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print(format_long_horizon(report))
         return 0 if report["passed"] else 1
 
+    if suite == "grounding":
+        from .grounding import format_grounding, run_grounding_suite
+
+        report = run_grounding_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_grounding(report))
+        return 0 if report["passed"] else 1
+
     mode = getattr(args, "mode", None)
     if mode == "gate":
         import json
@@ -1186,6 +1198,123 @@ def _character(args: argparse.Namespace) -> int:
     return 3 if args.action == "import" else exit_code(findings)
 
 
+
+def _audit_turn(args: argparse.Namespace) -> int:
+    """Render a reply with its citations, scores, and unsupported flags."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .grounding import ground_reply
+
+    repository = build_repository(Config.from_env())
+    try:
+        turn_id = str(args.turn)
+        retrieval = repository.get_turn_retrieval(turn_id)
+        trace = repository.get_turn_trace(turn_id)
+        conversation_id = (retrieval or {}).get("conversation_id") or (
+            trace or {}
+        ).get("conversation_id")
+        turn_number: Optional[int] = None
+        if ":" in turn_id:
+            try:
+                turn_number = int(turn_id.rsplit(":", 1)[1])
+            except ValueError:
+                turn_number = None
+        reply: Optional[str] = None
+        meta: Dict[str, Any] = {}
+        if conversation_id and turn_number is not None:
+            for message in repository.list_messages(str(conversation_id)):
+                if (
+                    message.get("role") == "assistant"
+                    and int(message.get("turn") or -1) == turn_number
+                ):
+                    reply = message.get("text")
+                    meta = message.get("meta") or {}
+                    break
+    finally:
+        repository.close()
+
+    if reply is None:
+        print("error: turn reply not found", file=sys.stderr)
+        return 2
+    if meta.get("grounding") is not None:
+        citations = meta.get("citations") or []
+        grounding = meta.get("grounding")
+    elif retrieval is not None:
+        grounded = ground_reply(str(reply), retrieval.get("candidates") or [])
+        citations = grounded["citations"]
+        grounding = grounded["grounding"]
+    else:
+        citations = []
+        grounding = None
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "turn_id": turn_id,
+                    "reply": reply,
+                    "citations": citations,
+                    "grounding": grounding,
+                    "prompt_hash": (trace or {}).get("prompt_hash"),
+                    "candidates": (retrieval or {}).get("candidates") or [],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    print(f"turn        {turn_id}")
+    print(f"prompt hash {(trace or {}).get('prompt_hash') or '-'}")
+    if grounding is not None:
+        print(f"decision    {grounding.get('decision_id') or '-'}")
+    print("reply")
+    for line in str(reply).splitlines() or [str(reply)]:
+        print("  " + line)
+    scores = {
+        str(citation.get("memory_id")): citation
+        for citation in citations
+    }
+    for sentence in (grounding or {}).get("sentences") or []:
+        flag = (
+            "skip"
+            if sentence.get("claim") is False
+            else ("OK" if sentence.get("supported") else "UNSUPPORTED")
+        )
+        print(
+            "  [{}] support={} {}".format(
+                flag,
+                sentence.get("support"),
+                sentence.get("text"),
+            )
+        )
+        for citation in sentence.get("citations") or []:
+            record = scores.get(str(citation["memory_id"])) or {}
+            components = record.get("components") or {}
+            print(
+                "        {} {} score={} trust={} {}".format(
+                    citation.get("role"),
+                    citation.get("memory_id"),
+                    record.get("score"),
+                    components.get("trust"),
+                    record.get("reason") or "",
+                )
+            )
+    if grounding is not None:
+        print(
+            "grounding   {} ({}/{} claims supported, rate {})".format(
+                grounding.get("status"),
+                grounding.get("supported"),
+                grounding.get("claims"),
+                grounding.get("support_rate"),
+            )
+        )
+    else:
+        print("grounding   unavailable (no retrieval snapshot)")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -1210,7 +1339,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("--current", default=None)
     bench_parser.add_argument(
         "--suite",
-        choices=["adversarial", "multilingual", "long-horizon"],
+        choices=["adversarial", "multilingual", "long-horizon", "grounding"],
         default=None,
     )
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
@@ -1467,6 +1596,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     import_parser.add_argument("--out", default="characters")
     import_parser.add_argument("--json", action="store_true")
 
+
+    audit_turn_parser = audit_sub.add_parser(
+        "turn", help="reply, citations, scores, and unsupported-claim flags"
+    )
+    audit_turn_parser.add_argument("--turn", required=True)
+    audit_turn_parser.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.command == "demo":
         return demo()
@@ -1655,6 +1791,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_traces(args)
         if args.action == "retrieval":
             return _audit_retrieval(args)
+        if args.action == "turn":
+            return _audit_turn(args)
         audit_parser.print_help()
         return 2
 

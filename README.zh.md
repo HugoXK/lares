@@ -390,6 +390,8 @@ python3 -m lares serve --port 8787
 | `lares trace show <conversation>:<turn>` | 读取单轮对话的脱敏链路追踪 |
 | `lares audit traces` | span 覆盖率、缺失 span、孤儿抽取与保留期滞后 |
 | `lares audit retrieval --turn <id>` | 单轮引用候选的精确评分明细 |
+| `lares audit turn --turn <id>` | 回复、引用、评分与无支撑声明标记 |
+| `lares bench --suite grounding` | 无支撑声明精确率门槛（>= 0.8） |
 
 `make help` 列出全部目标。`make ci` 运行 lint、测试、CompanionBench 和覆盖率门槛。
 

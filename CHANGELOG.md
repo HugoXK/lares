@@ -149,6 +149,17 @@ record.
   by the normal retention pass, and covered by DSAR erase/export and the shared
   InMemory/SQLite/Postgres repository contract. A snapshot write failure emits
   `lares_retrieval_dropped_total` and never fails a chat turn.
+- **Citations and grounding (P16 slice 2, #18)**: chat responses gain additive
+  `citations[]` (only prompt-selected relics, with the full score breakdown)
+  and `grounding` (sentence-level claims, `supported`, primary/supporting roles,
+  and a one-line reason). Deterministic token coverage supports a claim at
+  >= 60%; < 30% is unsupported; the 30–60% band accepts an injected judge and
+  rejects any judged id outside the candidate set. The attribution is stored in
+  the assistant message `meta` so it moves with the message through DSAR and
+  retention; `GET /v1/turns/{turnId}/retrieval` now also returns the reply and
+  grounding (recomputing for slice-1 turns). `lares audit turn` renders the
+  reply, citations, scores, and unsupported flags, and `lares bench --suite
+  grounding` gates unsupported-claim precision at >= 0.8.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must
