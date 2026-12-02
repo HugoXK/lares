@@ -715,8 +715,19 @@ class WebhookPayloadEraseTests(unittest.TestCase):
             repository.close()
 
     def _fresh_postgres(self):
+        import psycopg
+
         from lares.postgres import PostgresRepository
 
+        # The job runs every Postgres case against one shared database, so a row
+        # stubbed by an earlier case makes this case's seed a no-op and reads a
+        # correct 0 as a first-erase failure (job 143573832184, 2026-12-02).
+        # Each case therefore starts from an empty slice of the table.
+        with psycopg.connect(DSN) as connection:
+            connection.execute(
+                "DELETE FROM webhook_events "
+                "WHERE provider = 'stripe' AND event_id LIKE 'evt-g2-%'"
+            )
         repository = PostgresRepository(DSN)
         self._seed(repository)
         return repository
