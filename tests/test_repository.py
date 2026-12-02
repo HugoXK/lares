@@ -1,5 +1,7 @@
 import json
+import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -28,6 +30,44 @@ class RepositoryContract:
         )
         self.repo.delete_embeddings(["mem_1"])
         self.assertEqual(self.repo.get_embeddings(["mem_1"]), {})
+
+    def test_memory_pattern_roundtrip_and_normalisation(self):
+        first = self.repo.save_memory_pattern(
+            {"user_id": "keeper", "pattern": "  My   Address  "}
+        )
+        self.assertEqual(
+            (first["pattern"], first["tenant_id"], first["meta"]),
+            ("my address", "default", {}),
+        )
+        again = self.repo.save_memory_pattern(
+            {"user_id": "keeper", "pattern": "MY ADDRESS"}
+        )
+        self.assertEqual(again["id"], first["id"], "normalised create is idempotent")
+        self.assertEqual(
+            [row["id"] for row in self.repo.list_memory_patterns("default", "keeper")],
+            [first["id"]],
+        )
+        self.assertEqual(self.repo.list_memory_patterns("default", "someone"), [])
+        self.assertEqual(
+            self.repo.list_memory_patterns(user_id="keeper")[0]["pattern"], "my address"
+        )
+        self.assertTrue(self.repo.delete_memory_pattern(first["id"]))
+        self.assertFalse(self.repo.delete_memory_pattern(first["id"]))
+
+        warned = self.repo.save_memory_pattern({"user_id": "keeper", "pattern": "my"})
+        self.assertIn("common word", warned["warning"])
+        self.assertEqual(self.repo.list_memory_patterns(user_id="keeper")[0]["warning"],
+                         warned["warning"])
+
+    def test_memory_pattern_rejects_malformed_rows(self):
+        for record in (
+            {"pattern": "address"}, {"user_id": "keeper", "pattern": ""},
+            {"user_id": "keeper", "pattern": "   "},
+            {"user_id": "keeper", "pattern": "x" * 201},
+            {"user_id": "keeper", "pattern": "ok", "meta": []}, [],
+        ):
+            with self.assertRaises(BadRequest, msg=repr(record)):
+                self.repo.save_memory_pattern(record)
 
     def test_character_roundtrip(self):
         character = {
@@ -1037,7 +1077,7 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
         return int(row[0])
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 11)
+        self.assertEqual(self.repo.schema_version(), 12)
 
     def test_erase_succeeds_without_outbox_tables(self):
         # A database upgraded from before the outbox slice has schema v7 but
@@ -1609,12 +1649,8 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
     )
 
     def _tables(self, repo):
-        return {
-            row["name"]
-            for row in repo._fetchall(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        }
+        sql = "SELECT name FROM sqlite_master WHERE type = 'table'"
+        return {row["name"] for row in repo._fetchall(sql)}
 
     def test_v7_database_reaches_the_latest_version_through_migrate_alone(self):
         repo = SqliteRepository(":memory:")
@@ -1625,7 +1661,7 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
 
         repo.migrate()
 
-        self.assertEqual(repo.schema_version(), 11)
+        self.assertEqual(repo.schema_version(), 12)
         status = repo.schema_status()
         self.assertEqual(status["pending_steps"], 0)
         self.assertEqual(status["outbox_tables"], ["outbox", "outbox_consumers"])
@@ -1649,6 +1685,41 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
         status = repo.schema_status()
 
         self.assertEqual(status["schema_version"], 7)
-        self.assertEqual(status["latest_version"], 11)
-        self.assertEqual(status["pending_steps"], 4)
+        self.assertEqual(status["latest_version"], 12)
+        self.assertEqual(status["pending_steps"], 5)
         self.assertEqual(status["outbox_tables"], [])
+
+
+class PatternSchemaMigrationTests(unittest.TestCase):
+    """#20 S1: v12 adds the pattern table through the registry, not a bootstrap."""
+
+    V11 = (
+        "DROP TABLE IF EXISTS memory_patterns;"
+        "DELETE FROM schema_migrations WHERE version >= 12;"
+    )
+
+    def _tables(self, repo):
+        sql = "SELECT name FROM sqlite_master WHERE type = 'table'"
+        return {row["name"] for row in repo._fetchall(sql)}
+
+    def test_v11_database_upgrades_and_reopen_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repo = SqliteRepository(path)
+            repo._connection.executescript(self.V11)
+            self.assertEqual(repo.schema_version(), 11)
+            self.assertNotIn("memory_patterns", self._tables(repo))
+
+            repo.migrate()
+            self.assertEqual(
+                (repo.schema_version(), repo.pending_migrations()), (12, [])
+            )
+            self.assertIn("memory_patterns", self._tables(repo))
+            repo.close()
+
+            reopened = SqliteRepository(path)
+            self.addCleanup(reopened.close)
+            self.assertEqual(
+                (reopened.schema_version(), reopened.pending_migrations()), (12, [])
+            )
+            self.assertIn("memory_patterns", self._tables(reopened))

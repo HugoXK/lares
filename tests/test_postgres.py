@@ -106,7 +106,7 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
     def test_schema_version(self):
         # PostgresRepository inherits schema_version() but keeps its own
         # migration list; #105 only moved the SQLite outbox into v8.
-        self.assertEqual(self.repo.schema_version(), 11)
+        self.assertEqual(self.repo.schema_version(), 12)
 
     def test_a_takeover_loser_is_told_in_flight(self):
         # #235 review F2: the conditional UPDATE losing a race must not fall
