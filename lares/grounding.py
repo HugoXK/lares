@@ -422,10 +422,15 @@ def ground_reply(
         # sentence ("Bob prefers tea over coffee in Kyoto." from an Alice relic
         # plus a Bob relic) look supported (#281 review B1).
         clause_support: List[tuple] = []
+        unscorable: List[str] = []
         sentence_subject = _subject_head(scored_text)
         for clause in _clauses(scored_text):
             clause_tokens = set(tokens(clause))
-            if len(clause_tokens) < MIN_CLAIM_TOKENS:
+            if not clause_tokens:
+                # A residue clause with no scorable token cannot be certified
+                # either: dropping it is how "and dead." slipped past the
+                # per-clause floor (#281 review, seat 1). Fail closed.
+                unscorable.append(clause)
                 continue
             best_value = 0.0
             best_candidate: Optional[Mapping[str, Any]] = None
@@ -436,7 +441,7 @@ def ground_reply(
                 if value > best_value:
                     best_value, best_candidate = value, candidate
             clause_support.append((clause, best_value, best_candidate))
-        carried = bool(clause_support) and all(
+        carried = bool(clause_support) and not unscorable and all(
             value >= threshold for _, value, _ in clause_support
         )
 
@@ -445,13 +450,26 @@ def ground_reply(
         supporting: List[tuple] = []
         if carried:
             reason = "lexical coverage {:.3f}".format(coverage)
+        elif unscorable:
+            reason = (
+                "clause {!r} has no scorable token; sentence not certified"
+            ).format(unscorable[0])
         elif coverage >= threshold:
-            # Union coverage cleared the bar, but no single relic carried every
-            # clause; nothing can be cited, so say that explicitly.
+            # Union coverage cleared the bar, but at least one clause was not
+            # carried by a single relic; nothing can be cited, so say which
+            # clause fell short instead of crediting the whole sentence.
+            missed = next(
+                (
+                    clause
+                    for clause, value, _ in clause_support
+                    if value < threshold
+                ),
+                scored_text,
+            )
             reason = (
                 "lexical coverage {:.3f} spread across relics; "
-                "no single relic reached the {:.2f} floor"
-            ).format(coverage, threshold)
+                "no single relic reached the {:.2f} floor for clause {!r}"
+            ).format(coverage, threshold, missed)
         elif coverage >= ambiguous_floor and judge is not None:
             # The judge sees the scored clause, without the greeting that the
             # claim decision already peeled (#281 review F8).

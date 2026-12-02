@@ -418,3 +418,54 @@ class ReviewReworkTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertNotIn("Hi,", seen[0])
         self.assertTrue(seen[0].startswith("you prefer tea over coffee"))
+
+
+class ClauseResidueTests(unittest.TestCase):
+    """A short predicate clause must be scored, not dropped (#281 seat 1).
+
+    Dropping one-token clauses let "Mira is a doctor and dead." ride on the
+    relic "Mira is a doctor.": the residue never entered the arithmetic.
+    """
+
+    def _row(self, reply, relics):
+        result = ground_reply(reply, relics)
+        return result, result["grounding"]["sentences"][0]
+
+    def test_one_word_predicate_is_not_dropped(self):
+        result, row = self._row(
+            "Mira is a doctor and dead.",
+            [candidate("m0", "Mira is a doctor.")],
+        )
+        self.assertFalse(row["supported"])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_short_prepositional_clause_is_not_dropped(self):
+        result, row = self._row(
+            "Mira is a doctor and in Paris.",
+            [candidate("m0", "Mira is a doctor.")],
+        )
+        self.assertFalse(row["supported"])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_short_predicate_on_a_real_relic_is_not_dropped(self):
+        result, row = self._row(
+            "Bob moved to Kyoto and lied.",
+            [candidate("m0", "Bob moved to Kyoto.")],
+        )
+        self.assertFalse(row["supported"])
+        self.assertNotEqual(result["grounding"]["status"], "grounded")
+
+    def test_legitimate_two_clause_claim_still_cites_both_relics(self):
+        result, row = self._row(
+            "Bob prefers tea and moved to Kyoto.",
+            [
+                candidate("m0", "Bob prefers tea."),
+                candidate("m1", "Bob moved to Kyoto."),
+            ],
+        )
+        self.assertTrue(row["supported"])
+        self.assertEqual(
+            [citation["memory_id"] for citation in row["citations"]],
+            ["m0", "m1"],
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
