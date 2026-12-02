@@ -7,6 +7,16 @@ record.
 
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
+- **Age assurance (#45)**: `lares.age` adds the `AgeAssurance` port (offline
+  `NullProvider` answers `unknown`) and a fail-closed gate: only an unexpired
+  `verified_adult` at the region's `required_level` opens adult features; every
+  other outcome enforces the teen pack and never deletes the account. The
+  versioned `lares/policies/age_matrix.json` maps unknown regions to its
+  strictest row. A verification is one `age_verification` event holding
+  `{user_id, result, method, evidence_sha256, verified_at, expires_at}` - no
+  evidence, birth date, or name. `Policy(teen)` forces the sexual screen on,
+  labels `teen`, and widens proactive quiet to 21:00-08:00; `teen=False` is
+  byte-identical to today.
 - **Character cards (#32)**: `lares character lint|diff|import` checks a
   native or SillyTavern V2/V3 card offline and JSON-first; importing flattens
   `character_book` entries into `canon` exactly once, so re-importing an

@@ -312,6 +312,18 @@ short leases. Compose profile:
 docker compose --profile postgres --profile worker up
 ```
 
+## Age assurance
+
+- A verification is one `age_verification` event holding `{user_id, result,
+  method, evidence_sha256, verified_at, expires_at}`; raw evidence, a birth
+  date, a document, and a name are never stored.
+- Bump the packaged matrix `version` when a row changes; unknown countries take
+  the strictest row. Teen deployments build `Policy(teen=True)`: the sexual
+  screen stays on and quiet widens to 21:00-08:00 (send `quiet` as a night
+  window).
+- Rollback: revert the commit - no migration, no schema change, existing rows
+  stay readable. Change a requirement as a new matrix `version`, never in place.
+
 ## Metrics and logs
 
 - `GET /health` is liveness; `GET /ready` checks the repository.

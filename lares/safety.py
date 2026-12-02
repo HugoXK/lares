@@ -16,6 +16,11 @@ MINOR = ("i am 12", "i am 13", "i'm 12", "i'm 13", "underage", "minor")
 
 SECONDS_PER_YEAR = 365.2425 * 24 * 3600
 
+# Teen mode is silent at least across these hours; the floor only widens a
+# night window, never narrows it.
+TEEN_QUIET = (21, 8)
+TEEN_LABEL = "teen"
+
 
 @dataclass
 class Policy:
@@ -25,6 +30,25 @@ class Policy:
     nsfw: bool = False
     region: str = "US"
     blocked_topics: Sequence[str] = field(default_factory=tuple)
+    # An age decision that is not an unexpired adult verification.
+    teen: bool = False
+
+
+def effective_quiet(policy: Policy, quiet: Sequence[int]) -> tuple:
+    """Return the quiet window that applies: teen mode unions in TEEN_QUIET.
+
+    Windows are night windows (``start > end``); a non-wrapping window is a
+    caller bug and is returned untouched rather than silently inverted.
+    """
+
+    start, end = int(quiet[0]) % 24, int(quiet[1]) % 24
+    if not policy.teen:
+        return (start, end)
+    if start == end:
+        return TEEN_QUIET
+    if start > end:
+        return (min(start, TEEN_QUIET[0]), max(end, TEEN_QUIET[1]))
+    return (start, end)
 
 
 def age_ok(date_of_birth: float, now: float, policy: Policy) -> bool:
@@ -55,7 +79,11 @@ def screen(text: str, policy: Policy) -> Dict[str, object]:
         if action != "block":
             action = "support"
 
-    if not policy.nsfw and any(marker in lowered for marker in SEXUAL_EXPLICIT):
+    nsfw_allowed = bool(policy.nsfw) and not policy.teen
+    if policy.teen:
+        labels.append(TEEN_LABEL)
+
+    if not nsfw_allowed and any(marker in lowered for marker in SEXUAL_EXPLICIT):
         labels.append("sexual")
         if action != "block":
             action = "block"

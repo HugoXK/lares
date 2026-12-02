@@ -604,5 +604,29 @@ class AppTests(unittest.TestCase):
         self.assertIn("/v1/conversations/{conversationId}/messages", spec["paths"])
 
 
+class TeenQuietWiringTests(unittest.TestCase):
+    def test_a_teen_policy_widens_the_quiet_window_in_the_service_path(self):
+        from lares.safety import Policy
+
+        teen_app, _, _ = make_app(policy=Policy(teen=True))
+        adult_app, _, _ = make_app()
+        payload = {
+            "candidates": [
+                {
+                    "kind": "memory_callback",
+                    "relationship_gain": 0.9,
+                    "event_value": 0.8,
+                    "interruption_cost": 0.2,
+                    "cost": 0.1,
+                }
+            ],
+            "state": {"quiet": [22, 8], "sent_today": 0},
+        }
+        teen = teen_app.decide_proactive(payload, now=21.5 * 3600)
+        adult = adult_app.decide_proactive(payload, now=21.5 * 3600)
+        self.assertEqual(teen["selected"], [])
+        self.assertEqual(adult["selected"][0]["kind"], "memory_callback")
+
+
 if __name__ == "__main__":
     unittest.main()

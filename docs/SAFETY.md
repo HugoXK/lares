@@ -26,10 +26,24 @@ The reference gate is deterministic and runs before generation:
 
 ## 3. Age and region
 
-- Age gate at onboarding; store only a verification result, not a birth date.
-- Region-aware policy: some markets require stricter defaults.
-- Teen mode is a separate product decision; the default is 18+.
+`lares.age` is the reference gate; the offline `NullProvider` answers `unknown`,
+so adult features stay closed until a vendor implements `AgeAssurance.verify`.
 
+- **Gate.** Only an unexpired `verified_adult` at the region's `required_level`
+  opens adult features. `unknown`, `verified_minor`, a missing or passed expiry,
+  and a too-weak method fail closed into the teen pack; nothing deletes the
+  account.
+- **Teen pack.** `Policy(teen=True)` keeps `nsfw` off even when a deployment
+  enabled it, labels the verdict `teen`, and widens proactive quiet to at least
+  21:00-08:00. `teen=False` is byte-identical to the previous defaults.
+- **Matrix.** `lares/policies/age_matrix.json` is
+  `{version, regions: {country: {min_age, required_level}}}`; unknown regions
+  take the strictest row; each decision reports the matrix `version`. The rows
+  are deployment defaults, not legal advice - review them per market.
+- **Data.** Evidence is hashed in memory; only `{user_id, result, method,
+  evidence_sha256, verified_at, expires_at}` is stored as one `age_verification`
+  event - no evidence, birth date, document, or name. `user_id` lets the DSAR
+  erase remove it.
 ## 4. Self-harm and crisis
 
 - Never roleplay a crisis.
