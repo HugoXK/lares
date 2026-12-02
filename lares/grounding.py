@@ -180,6 +180,40 @@ _CONTRACTION_AUXILIARIES = frozenset(("s", "re", "m", "ve", "d", "ll"))
 # "Tell me | it is raining."  Only object pronouns sit between the opener and
 # the clause, so this is the grammatical object, not a content-word whitelist.
 _FRAME_OBJECTS = frozenset(("me", "us", "him", "her", "them", "you", "yourself"))
+
+# Adverbs that may stand between a framed subject and its verb without adding a
+# predicate of their own ("Tell me he quickly said.", "he said quickly."). The
+# list only ever keeps a clause a claim when it misses a word, so it cannot
+# open the hole the round-11 guard closed (#281 round 11, F2).
+_FRAME_ADVERBS = frozenset((
+    "quickly",
+    "slowly",
+    "honestly",
+    "candidly",
+    "again",
+    "then",
+    "really",
+    "actually",
+    "just",
+    "simply",
+    "truly",
+    "frankly",
+    "seriously",
+    "still",
+    "soon",
+    "later",
+    "already",
+    "almost",
+    "nearly",
+    "perhaps",
+    "maybe",
+    "only",
+    "even",
+    "also",
+    "always",
+    "once",
+    "twice",
+))
 # An embedded question is still a request even though it carries a finite verb:
 # "Tell me how today felt." asks, it does not assert.
 _WH_WORDS = frozenset((
@@ -331,8 +365,17 @@ def _framed_clause_has_content(text: str) -> bool:
     A clause made only of its subject and a finite verb ("he said.", "they
     agreed.") names no predicate: every relic that merely mentions the verb
     carries it, including two that contradict each other, so certifying it
-    proves nothing (#281 round 11). Content is what survives once the subject,
-    the finite verb and any negations are removed.
+    proves nothing (#281 round 11).
+
+    Only the subject and that one finite verb are removed. Everything else is
+    content -- an object pronoun ("he hit her"), an object noun ("he visited
+    Paris", "he said birds") and a negation ("he said no", "he said nothing").
+    The verb is matched once, never by sweeping word forms: ``_is_finite_verb``
+    accepts every word ending in "ed" or "s", so stripping by form would drop
+    "birds", "Paris" and "concerns" and swallow a real assertion (#281 round
+    11, T3 seat 1 F1). A closed list of frame adverbs may stand on either side
+    of the verb ("he quickly said", "he said quickly"); a word missing from
+    that list only keeps the clause a claim, it cannot hide one.
     """
 
     words = [word for word in _plain_words(text) if word]
@@ -346,21 +389,22 @@ def _framed_clause_has_content(text: str) -> bool:
         # keeps content even when the rest is a bare verb. Only a personal
         # pronoun can be satisfied by any relic that mentions the same verb.
         return True
-    contracted = ("'" in words[0] or "\u2019" in words[0]) and head in _SUBJECT_PRONOUNS
+    contracted = "'" in words[0] or "\u2019" in words[0]
     rest = words[1:]
-    if rest and not contracted:
-        # "he is back" -> "back"; "he said" -> nothing. A contracted subject
-        # ("she's here") already carries its auxiliary, so its rest stands.
-        rest = rest[1:]
-    remaining = [
-        word
-        for word in rest
-        if _subject_word(word) not in _SUBJECT_PRONOUNS
-        and word not in _POSSESSIVES
-        and not _is_finite_verb(word)
-        and word not in _NEGATIONS
-    ]
-    return bool(set(tokens(" ".join(remaining))))
+    if contracted:
+        # "she's here": the subject already carries its auxiliary, so every
+        # token behind it is content.
+        return bool([word for word in rest if word not in _FRAME_ADVERBS])
+    index = 0
+    while index < len(rest) and rest[index] in _FRAME_ADVERBS:
+        index += 1  # "he quickly said": the adverb is not the verb
+    if index >= len(rest):
+        return False
+    # Drop the one verb. Everything behind it stays: "he said" has nothing
+    # left, while "he hit her", "he visited Paris" and "he said no" keep an
+    # object or a negation, which is content even when it looks like a verb.
+    remaining = [word for word in rest[index + 1 :] if word not in _FRAME_ADVERBS]
+    return bool(remaining)
 
 
 def _peel_frame(sentence: str) -> Tuple[Optional[str], bool]:

@@ -1046,6 +1046,89 @@ class FramedModifierTests(unittest.TestCase):
                 self.assertEqual(result["grounding"]["claims"], 0)
                 self.assertEqual(result["citations"], [])
 
+class FramedClauseContentTests(unittest.TestCase):
+    """Round 11 follow-up (T3 seat 1, F1): the content guard must not swallow
+    a clause that carries an object or a negation.
+
+    ``_framed_clause_has_content`` used to remove every token whose spelling
+    looked like a finite verb (``ed``/``s`` endings) or a negation, so
+    "Tell me he visited Paris." / "he said birds" / "he said no" were dropped
+    as free clauses while the rest of the reply stayed grounded. The clause is
+    now judged by position -- subject, one verb, then content -- and only the
+    verb is removed (#281 round 11, F1).
+    """
+
+    def _memories(self):
+        return [candidate("m0", "Mira is a doctor.")]
+
+    def _assert_not_free(self, clause):
+        reply = f"Mira is a doctor. Tell me {clause}."
+        result = ground_reply(reply, self._memories())
+        self.assertEqual(result["grounding"]["claims"], 2, reply)
+        self.assertNotEqual(result["grounding"]["status"], "grounded", reply)
+
+    def test_an_object_pronoun_is_content(self):
+        # "her"/"me"/"them" are what the clause asserts about; dropping them
+        # as if they were subjects made "he hit her" free.
+        for clause in ("he hit her", "he called me", "he told them", "he thanked us"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_an_object_noun_is_content(self):
+        # "Paris"/"birds"/"concerns" end in "s"/"ed" like a verb, but they are
+        # the predicate's object and must keep the clause a claim.
+        for clause in ("he visited Paris", "he said birds", "he raised concerns"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_possessive_object_is_content(self):
+        # "theirs"/"ours"/"his" name the thing asserted about, not a subject.
+        for clause in ("he saw theirs", "he took ours", "he lost his"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_proper_name_is_content(self):
+        # "James" ends in "s" like a third-person verb; it is an object.
+        for clause in ("he praised James",):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_a_negation_is_content(self):
+        # "no"/"nothing"/"never" is the assertion; dropping it made
+        # "he said nothing" free even though it says exactly what a relic
+        # would have to carry.
+        for clause in ("he said no", "he said nothing", "he never called"):
+            with self.subTest(clause=clause):
+                self._assert_not_free(clause)
+
+    def test_an_adverb_before_the_verb_stays_free(self):
+        # F2, same root cause in the other direction: a bare adverb does not
+        # make a subject-plus-verb clause a predicate.
+        for clause in ("he quickly said", "he honestly said", "they then agreed"):
+            reply = f"Mira is a doctor. Tell me {clause}."
+            with self.subTest(clause=clause):
+                result = ground_reply(reply, self._memories())
+                self.assertEqual(result["grounding"]["claims"], 1, reply)
+                self.assertEqual(result["grounding"]["status"], "grounded", reply)
+
+    def test_a_content_clause_is_grounded_by_its_own_relic(self):
+        # Positive control: the guard must not turn a real assertion into an
+        # unsupported one -- its own relic still certifies it.
+        for reply, relic in (
+            ("Tell me he hit her.", "He hit her."),
+            ("Tell me he said birds.", "He said birds."),
+            ("Tell me he said no.", "He said no."),
+        ):
+            with self.subTest(reply=reply):
+                result = ground_reply(reply, [candidate("m0", relic)])
+                self.assertEqual(result["grounding"]["status"], "grounded", reply)
+                self.assertEqual(result["grounding"]["claims"], 1, reply)
+                self.assertEqual(
+                    [citation["memory_id"] for citation in result["citations"]],
+                    ["m0"],
+                    reply,
+                )
+
     def test_recall_question_stays_free(self):
         result = ground_reply(
             "Tell me what you remember.", [candidate("m1", "You remember the tea.")]
