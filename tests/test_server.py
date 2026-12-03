@@ -12,6 +12,7 @@ from lares.app import App
 from lares.config import Config
 from lares.observability import Metrics
 from lares.server import LaresServer
+from lares.service import PUBLIC_CITATION_FIELDS
 
 
 class ServerTests(unittest.TestCase):
@@ -99,6 +100,11 @@ class ServerTests(unittest.TestCase):
             {"text": "What drink do I like?"},
         )
         self.assertEqual(status, 200)
+        self.assertEqual(reply["grounding"]["status"], "grounded")
+        self.assertEqual(
+            reply["citations"][0]["memory_id"], reply["memories_used"][0]["id"]
+        )
+        self.assertEqual(set(reply["citations"][0]), set(PUBLIC_CITATION_FIELDS))
 
         key = f"{conversation['id']}:{reply['turn']}"
         status, retrieval = self._request(
@@ -182,6 +188,14 @@ class ServerTests(unittest.TestCase):
         self.assertIn("event: meta", body)
         self.assertIn("event: chunk", body)
         self.assertIn("event: done", body)
+        # Switch-level: tolerant status set + empty citations, not scope.
+        done = [
+            json.loads(line[len("data: "):])
+            for line in body.splitlines()
+            if line.startswith("data: ")
+        ][-1]
+        self.assertEqual(done["citations"], [])
+        self.assertIn(done["grounding"]["status"], {"no_claims", "unsupported"})
 
     def test_metrics_endpoint(self):
         self._request("GET", "/health")
