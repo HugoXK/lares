@@ -20,6 +20,7 @@ from lares.cli import main
 from lares.memory import Memory
 from lares.memorybench import (
     ABSTAIN_SCORE_FLOOR,
+    DEFAULT_K,
     DEFAULT_MIN_RECALL,
     MODEL,
     NOW,
@@ -293,6 +294,115 @@ class FormatTests(unittest.TestCase):
                                      + report["categories"]["abstention"]["n"]), text)
         self.assertIn("recall@5", text)
 
+
+class WorldPins(unittest.TestCase):
+    """R1's non-blocking findings on #296, pinned so they cannot regress (P21a-2).
+
+    Each test states the bug it prevents: a state-shared retrieval pool (F2),
+    a ``source_turn`` that names no real turn (F3), a floor comparison with the
+    wrong side at the boundary (F4), an absent set whose weakest cases were
+    accidental (F1), and a report key that stops matching its k (F5).
+    """
+
+    def test_a_scored_run_leaves_the_world_untouched(self):
+        # F2: each question must be scored against the same world. Retrieval
+        # touches ``last_accessed_at`` on the rows it selects, so a shared pool
+        # makes question N depend on question N-1; a copy per question keeps
+        # every score independent of the question order.
+        world = build_world()
+        before = [(memory.id, memory.last_accessed_at) for memory in world["memories"]]
+        first = evaluate(world)
+        after = [(memory.id, memory.last_accessed_at) for memory in world["memories"]]
+        self.assertEqual(before, after)
+        for memory in world["memories"]:
+            self.assertEqual(memory.last_accessed_at, memory.created_at)
+        second = evaluate(world)
+        self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
+
+    def test_each_memory_names_the_turn_that_spoke_it(self):
+        # F3: ``source_turn`` is only worth keeping if it lands on the turn the
+        # fact was spoken in. No chatter is emitted here, so turn i is fact i.
+        facts = memorybench._person_facts(memorybench._Rng(1))[:3]
+        with mock.patch.object(memorybench._Rng, "below", return_value=1):
+            memories, sessions, turns = memorybench._build_memories(
+                [("s07", facts)], memorybench._Rng(1)
+            )
+        self.assertEqual(turns, 3)
+        self.assertEqual(sessions, [{"id": "s07", "turns": 3}])
+        self.assertEqual(
+            [(memory.source_turn, memory.text) for memory in memories],
+            [(index + 1, fact["text"]) for index, fact in enumerate(facts)],
+        )
+
+    def test_every_session_names_increasing_real_turns_and_ends_on_its_last(self):
+        # F3 at the world level: the turn column is append-ordered, unique, and
+        # the last memory of a session sits on that session's last turn.
+        world = build_world()
+        per_session = {}
+        for memory in world["memories"]:
+            per_session.setdefault(memory.source_id, []).append(memory.source_turn)
+        for session in world["sessions"]:
+            turns = per_session.get(session["id"], [])
+            self.assertTrue(turns, session["id"])
+            self.assertTrue(
+                all(earlier < later for earlier, later in zip(turns, turns[1:])),
+                "%s: source turns must strictly increase, got %r" % (session["id"], turns),
+            )
+            self.assertEqual(turns[-1], session["turns"])
+            self.assertGreaterEqual(turns[0], 1)
+
+    def test_a_top_score_exactly_on_the_floor_counts_as_an_answer(self):
+        # F4: the implementation keeps a question silent only while the top
+        # score is strictly below the floor (``top_score < FLOOR``), so a score
+        # equal to the floor lands on the answer side and the absent case fails.
+        world = build_world()
+
+        def on_the_floor(memories, query, now, **kwargs):
+            memory = list(memories)[0]
+            return [memory], [{"memory_id": memory.id, "score": ABSTAIN_SCORE_FLOOR}]
+
+        with mock.patch.object(memorybench, "retrieve_with_candidates", on_the_floor):
+            block = memorybench._abstention(world, DEFAULT_K)
+        self.assertEqual(block["n"], len(world["questions"]["abstention"]))
+        for case in block["cases"]:
+            self.assertEqual(case["top_score"], ABSTAIN_SCORE_FLOOR)
+            self.assertFalse(case["passed"], case["question"])
+        self.assertEqual(block["accuracy"], 0.0)
+
+    def test_absent_questions_split_into_true_negations_and_two_trivial_ones(self):
+        # F1: an absent question is only a real probe when the subject exists and
+        # just this attribute is missing. Only four of the six PLACES get a coast
+        # fact, so two of the ten absent questions name a subject no turn ever
+        # mentions — trivial negations. The world is not changed (that would move
+        # the 0.56 separation); the weakness is declared here and in the module
+        # docstring, and the trivial keys are pinned for the default seed only
+        # (seed 7 shuffles a different pair, so this test is seed-specific).
+        world = build_world()
+        subjects = {memory.meta["key"][0] for memory in world["memories"]}
+        recorded = {tuple(memory.meta["key"]) for memory in world["memories"]}
+        true_negations, trivial = set(), set()
+        for question in world["questions"]["abstention"]:
+            key = tuple(question["key"])
+            self.assertNotIn(key, recorded, "an absent question must not be recorded")
+            if key[0] in subjects:
+                true_negations.add(key)
+            else:
+                trivial.add(key)
+        self.assertEqual(
+            true_negations,
+            {
+                ("Mira", "hometown"), ("Kaito", "hometown"), ("Rin", "hometown"),
+                ("Aya", "hometown"), ("Sena", "pet"), ("Toma", "pet"),
+                ("Nao", "pet"), ("Jun", "pet"),
+            },
+        )
+        self.assertEqual(trivial, {("Old Mill Road", "coast"), ("the glasshouse", "coast")})
+        for subject, attribute in trivial:
+            self.assertFalse(
+                any(subject in memory.text for memory in world["memories"]),
+                "%s/%s must be trivial: no turn ever names the subject" % (subject, attribute),
+            )
+        self.assertIn("four of the six", memorybench.__doc__)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
