@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, dsar
@@ -37,6 +37,13 @@ from .auth import (
 from .embeddings import EmbeddingProvider, build_provider
 from .errors import ApiError, Forbidden, LaresError
 from .extract import extract_memories
+from .grounding import (
+    AMBIGUOUS_FLOOR,
+    GROUNDING_POLICY,
+    GROUNDING_POLICY_VERSION,
+    SUPPORT_THRESHOLD,
+    ground_reply,
+)
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
@@ -109,6 +116,16 @@ POLICY_FALLBACK_REPLY = (
 )
 
 STREAM_ERROR_REPLY = "I lost my thread for a moment. Say that again?"
+
+# A chat response never carries the internal ranking row verbatim (#255).
+PUBLIC_CITATION_FIELDS = (
+    "memory_id",
+    "text",
+    "score",
+    "components",
+    "matched_terms",
+    "reason",
+)
 
 # Embedding calls are an enhancement: after repeated provider failures the
 # service opens a short circuit and falls back to keyword retrieval instead of
@@ -382,8 +399,13 @@ class App:
         *,
         k: int = 4,
         max_chars: int = 800,
+        candidates_out: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Any]:
-        """Retrieve with the hybrid keyword + vector score."""
+        """Retrieve with the hybrid keyword + vector score.
+
+        ``candidates_out`` receives the ranked rows for citations; it is an
+        out-parameter because the benchmark harness overrides this method.
+        """
 
         collector = current_collector()
         span_context = (
@@ -440,6 +462,8 @@ class App:
                         ],
                     }
                 )
+        if candidates_out is not None:
+            candidates_out.extend(candidates)
         return used
 
     def _record_retrieval(
@@ -498,6 +522,91 @@ class App:
             self.metrics.inc(
                 "lares_retrieval_dropped_total", labels={"reason": "write_failed"}
             )
+
+    def _attribution(
+        self,
+        reply: str,
+        candidates: Optional[List[Dict[str, Any]]],
+        prompt_ids: Set[str],
+        branch: str,
+    ) -> Dict[str, Any]:
+        """Cite the prompt-scoped relics behind a delivered reply (#255).
+
+        A row may be cited only if it was ``selected``, its id is one of the
+        memories the gateway saw, and it belongs to this branch — a boundary
+        guard, not a duplicate of retrieval. The payload is projected to the
+        public snapshot fields so internal ids never travel.
+        """
+
+        allowed = [
+            candidate
+            for candidate in candidates or []
+            if str(candidate.get("memory_id")) in prompt_ids
+            and candidate.get("selected")
+            and candidate.get("branch_id") == branch
+        ]
+        try:
+            grounded = ground_reply(reply, allowed)
+        except Exception:  # noqa: BLE001 - attribution never costs a turn
+            self.metrics.inc("lares_grounding_failed_total")
+            return self._unavailable_grounding()
+        citations = [
+            {field: citation.get(field) for field in PUBLIC_CITATION_FIELDS}
+            for citation in grounded["citations"]
+            if str(citation.get("memory_id")) in prompt_ids
+        ]
+        return {"citations": citations, "grounding": grounded["grounding"]}
+
+    def _fixed_record(
+        self, status: str, decision_id: Optional[str], input_hash: Optional[str]
+    ) -> Dict[str, Any]:
+        """A same-shaped record for a reply the scorer did not score (#291 B1)."""
+
+        return {
+            "citations": [],
+            "grounding": {
+                "decision_id": decision_id,
+                "input_hash": input_hash,
+                "policy": GROUNDING_POLICY,
+                "policy_version": GROUNDING_POLICY_VERSION,
+                "model": "none",
+                "threshold": SUPPORT_THRESHOLD,
+                "ambiguous_floor": AMBIGUOUS_FLOOR,
+                "status": status,
+                "claims": 0,
+                "supported": 0,
+                "unsupported": 0,
+                "support_rate": 0.0,
+                "sentences": [],
+            },
+        }
+
+    def _no_claims(self, reply: str) -> Dict[str, Any]:
+        """Attribution for a safety reply, which is never scored (#255, B1/F1).
+
+        The crisis template is fixed policy, not a claim about the user, so it
+        is never routed through the scorer: a failed auditor must not swallow
+        it. ``decision_id`` still binds the text and the empty candidate set.
+        """
+
+        input_hash = hashlib.sha256((reply or "").encode("utf-8")).hexdigest()
+        decision_id = hashlib.sha256(
+            json.dumps(
+                {
+                    "reply_hash": input_hash,
+                    "candidates": [],
+                    "policy": GROUNDING_POLICY,
+                    "version": GROUNDING_POLICY_VERSION,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        return self._fixed_record("no_claims", decision_id, input_hash)
+
+    def _unavailable_grounding(self) -> Dict[str, Any]:
+        """Same-shaped record for a scorer that failed (#291 review B1)."""
+
+        return self._fixed_record("unavailable", None, None)
 
     def _screen_reply(self, reply: str) -> Tuple[str, Dict[str, Any]]:
         """Enforce the output-side policy. Returns (delivered_text, verdict)."""
@@ -1288,14 +1397,17 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": context["turn"],
+                **self._no_claims(SUPPORT_REPLY),
             }
 
         extraction = self._contradiction_extraction(context, context["turn"])
+        candidates: List[Dict[str, Any]] = []
         used = self._retrieve_memories(
             context["character"]["id"],
             context["branch"],
             context["text"],
             now,
+            candidates_out=candidates,
         )
         with usage_context(
             tenant_id=current_tenant(),
@@ -1314,6 +1426,14 @@ class App:
 
         result = self._finalize_reply(
             context, reply, context["turn"], extraction=extraction
+        )
+        result.update(
+            self._attribution(
+                result["reply"],
+                candidates,
+                {str(memory.id) for memory in used},
+                context["branch"],
+            )
         )
         result["memories_used"] = [memory.to_dict() for memory in used]
         result["memory_written"] = [
@@ -1409,11 +1529,13 @@ class App:
 
         with capture_trace(trace):
             extraction = self._contradiction_extraction(context, context["turn"])
+            candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
                 context["character"]["id"],
                 context["branch"],
                 context["text"],
                 now,
+                candidates_out=candidates,
             )
 
         streamer = getattr(self.gateway, "stream_reply", None)
@@ -1448,6 +1570,7 @@ class App:
                 engine,
                 extraction=extraction,
                 trace=trace,
+                candidates=candidates,
             ),
         )
         return handle
@@ -1490,6 +1613,7 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": turn,
+                **self._no_claims(SUPPORT_REPLY),
             },
         }
 
@@ -1502,16 +1626,27 @@ class App:
         *,
         extraction: Optional[Dict[str, Any]] = None,
         trace: Optional[Any] = None,
+        candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Iterator[Dict[str, Any]]:
         if trace is None:
             yield from self._stream_events_inner(
-                context, used, streamer, engine, extraction=extraction
+                context,
+                used,
+                streamer,
+                engine,
+                extraction=extraction,
+                candidates=candidates,
             )
             return
         with capture_trace(trace):
             try:
                 yield from self._stream_events_inner(
-                    context, used, streamer, engine, extraction=extraction
+                    context,
+                    used,
+                    streamer,
+                    engine,
+                    extraction=extraction,
+                    candidates=candidates,
                 )
             except BaseException:
                 trace.status = "error"
@@ -1527,6 +1662,7 @@ class App:
         engine: str,
         *,
         extraction: Optional[Dict[str, Any]] = None,
+        candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> Iterator[Dict[str, Any]]:
         parts: List[str] = []
         stream_error: Optional[LaresError] = None
@@ -1596,6 +1732,14 @@ class App:
                     ]
                 else:
                     payload["memory_written"] = []
+                payload.update(
+                    self._attribution(
+                        payload["reply"],
+                        candidates,
+                        {str(memory.id) for memory in used},
+                        context["branch"],
+                    )
+                )
 
         if stream_error is None:
             yield {"event": "done", "payload": payload}
@@ -1657,11 +1801,13 @@ class App:
         )
         with capture_trace(trace):
             try:
+                candidates: List[Dict[str, Any]] = []
                 used = self._retrieve_memories(
                     character["id"],
                     conversation["branch_id"],
                     user_text,
                     self.now(),
+                    candidates_out=candidates,
                 )
                 with usage_context(
                     tenant_id=current_tenant(),
@@ -1714,6 +1860,12 @@ class App:
             "memories_used": [memory.to_dict() for memory in used],
             "turn": turn,
             "message_id": messages[assistant_index]["id"],
+            **self._attribution(
+                delivered,
+                candidates,
+                {str(memory.id) for memory in used},
+                conversation["branch_id"],
+            ),
         }
 
     def _append_message(

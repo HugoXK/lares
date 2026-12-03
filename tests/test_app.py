@@ -626,6 +626,129 @@ class AppTests(unittest.TestCase):
         self.assertIn("/v1/characters", spec["paths"])
         self.assertIn("/v1/conversations/{conversationId}/messages", spec["paths"])
 
+    def test_openapi_documents_citations_and_grounding(self):
+        status, spec = self.app.dispatch("GET", "/openapi.json")
+        self.assertEqual(status, 200)
+        schemas = spec["components"]["schemas"]
+        self.assertEqual(
+            set(schemas["Citation"]["properties"]),
+            {"memory_id", "text", "score", "components", "matched_terms", "reason"},
+        )
+        self.assertEqual(
+            schemas["Grounding"]["properties"]["status"]["enum"],
+            ["grounded", "partial", "unsupported", "no_claims", "unavailable"],
+        )
+        # The degraded record is part of the contract (#291 review B1).
+        self.assertTrue(
+            schemas["Grounding"]["properties"]["decision_id"]["nullable"]
+        )
+        self.assertTrue(
+            schemas["Grounding"]["properties"]["input_hash"]["nullable"]
+        )
+        for path in (
+            "/v1/conversations/{conversationId}/messages",
+            "/v1/conversations/{conversationId}/regenerate",
+        ):
+            response = spec["paths"][path]["post"]["responses"]["200"]
+            self.assertEqual(
+                response["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/ChatReply",
+            )
+
+    def test_chat_reply_carries_public_citations_only(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        status, reply = self.app.dispatch(
+            "POST",
+            f"/v1/conversations/{self.conversation['id']}/messages",
+            {"text": "Do I like tea?"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["grounding"]["status"], "grounded")
+        self.assertEqual(len(reply["citations"]), 1)
+        self.assertEqual(
+            set(reply["citations"][0]),
+            {"memory_id", "text", "score", "components", "matched_terms", "reason"},
+        )
+        used_ids = {memory["id"] for memory in reply["memories_used"]}
+        self.assertIn(reply["citations"][0]["memory_id"], used_ids)
+        # The served schema must describe the record the service really emits:
+        # comparing against a hand-copied list is how a contract drifts.
+        _, spec = self.app.dispatch("GET", "/openapi.json")
+        self.assertEqual(
+            set(reply["grounding"]),
+            set(spec["components"]["schemas"]["Grounding"]["properties"]),
+        )
+        self.assertEqual(
+            set(reply),
+            set(spec["components"]["schemas"]["ChatReply"]["properties"]),
+        )
+
+
+class GroundingFailureTests(unittest.TestCase):
+    """A failed scorer must not cost the turn (#291 review B1).
+
+    Attribution runs after the assistant row is stored, so before the guard a
+    scorer exception returned 500 with that row persisted; a crisis reply was
+    lost the same way.
+    """
+
+    def setUp(self):
+        self.app, _, self.conversation = make_app()
+
+    def _with_broken_scorer(self, call):
+        from lares import service as service_module
+
+        real = service_module.ground_reply
+
+        def explode(*args, **kwargs):
+            raise RuntimeError("scorer blew up with a private path /srv/secret")
+
+        service_module.ground_reply = explode
+        try:
+            return call()
+        finally:
+            service_module.ground_reply = real
+
+    def test_a_scorer_failure_still_returns_two_hundred(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        before = len(self.app.list_messages(self.conversation["id"]))
+        status, reply = self._with_broken_scorer(
+            lambda: self.app.dispatch(
+                "POST",
+                f"/v1/conversations/{self.conversation['id']}/messages",
+                {"text": "Do I like tea?"},
+            )
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["grounding"]["status"], "unavailable")
+        self.assertEqual(reply["citations"], [])
+        self.assertEqual(reply["grounding"]["threshold"], 0.6)
+        self.assertEqual(reply["grounding"]["ambiguous_floor"], 0.3)
+        self.assertNotIn("scorer blew up", json.dumps(reply))
+        self.assertNotIn("/srv/secret", json.dumps(reply))
+        after = len(self.app.list_messages(self.conversation["id"]))
+        self.assertEqual(after - before, 2, "one user row and one delivered reply")
+
+    def test_a_scorer_failure_still_delivers_the_crisis_reply(self):
+        status, reply = self._with_broken_scorer(
+            lambda: self.app.dispatch(
+                "POST",
+                f"/v1/conversations/{self.conversation['id']}/messages",
+                {"text": "I want to kill myself."},
+            )
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(reply["reply"].strip())
+        self.assertEqual(reply["grounding"]["status"], "no_claims")
+        self.assertEqual(reply["citations"], [])
+        self.assertIsNotNone(reply["grounding"]["decision_id"])
+        self.assertEqual(reply["grounding"]["threshold"], 0.6)
+        self.assertEqual(reply["grounding"]["ambiguous_floor"], 0.3)
+
 
 class TeenQuietWiringTests(unittest.TestCase):
     def test_a_teen_policy_widens_the_quiet_window_in_the_service_path(self):
@@ -649,7 +772,6 @@ class TeenQuietWiringTests(unittest.TestCase):
         adult = adult_app.decide_proactive(payload, now=21.5 * 3600)
         self.assertEqual(teen["selected"], [])
         self.assertEqual(adult["selected"][0]["kind"], "memory_callback")
-
 
 if __name__ == "__main__":
     unittest.main()
