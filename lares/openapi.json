@@ -519,7 +519,14 @@
         },
         "responses": {
           "200": {
-            "description": "Reply"
+            "description": "Reply",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatReply"
+                }
+              }
+            }
           },
           "403": {
             "description": "Policy blocked"
@@ -548,7 +555,14 @@
         ],
         "responses": {
           "200": {
-            "description": "Regenerated"
+            "description": "Regenerated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatReply"
+                }
+              }
+            }
           },
           "402": {
             "description": "Budget exhausted (quota_exceeded)"
@@ -1401,6 +1415,153 @@
           "user_id": {
             "type": "string"
           }
+        }
+      },
+      "Citation": {
+        "type": "object",
+        "required": ["memory_id", "text", "score"],
+        "description": "A prompt-selected relic supporting the reply; internal branch/source ids are never exposed.",
+        "properties": {
+          "memory_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "nullable": true
+          },
+          "score": {
+            "type": "number"
+          },
+          "components": {
+            "type": "object"
+          },
+          "matched_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "Grounding": {
+        "type": "object",
+        "required": ["decision_id", "input_hash", "policy", "policy_version", "model", "status", "claims", "supported", "unsupported", "support_rate", "threshold", "ambiguous_floor", "sentences"],
+        "properties": {
+          "decision_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "input_hash": {
+            "type": "string",
+            "nullable": true
+          },
+          "policy": {
+            "type": "string"
+          },
+          "policy_version": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["grounded", "partial", "unsupported", "no_claims", "unavailable"]
+          },
+          "claims": {
+            "type": "integer"
+          },
+          "supported": {
+            "type": "integer"
+          },
+          "unsupported": {
+            "type": "integer"
+          },
+          "support_rate": {
+            "type": "number"
+          },
+          "threshold": {
+            "type": "number"
+          },
+          "ambiguous_floor": {
+            "type": "number"
+          },
+          "sentences": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["text", "claim", "supported", "support", "citations", "reason"],
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "claim": {
+                  "type": "boolean"
+                },
+                "supported": {
+                  "type": "boolean",
+                  "nullable": true
+                },
+                "support": {
+                  "type": "number",
+                  "nullable": true
+                },
+                "citations": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["memory_id", "role", "support"],
+                    "properties": {
+                      "memory_id": {
+                        "type": "string"
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": ["primary", "supporting"]
+                      },
+                      "support": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ChatReply": {
+        "type": "object",
+        "description": "A reply with the relics it cites and the per-sentence grounding report.",
+        "required": ["reply", "engine", "citations", "grounding"],
+        "properties": {
+          "reply": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            }
+          },
+          "grounding": {
+            "$ref": "#/components/schemas/Grounding"
+          },
+          "memories_used": {"type": "array", "items": {"type": "object"}},
+          "memory_written": {"type": "array", "items": {"type": "object"}},
+          "critic": {"type": "object", "nullable": true},
+          "relationship": {"type": "object", "nullable": true},
+          "extraction": {"type": "object", "nullable": true},
+          "turn": {"type": "integer"}
         }
       }
     }
