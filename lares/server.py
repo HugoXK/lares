@@ -86,6 +86,39 @@ WEB_CSP = (
 DSAR_ENDPOINTS = "/v1/dsar/{user_id}/export and /v1/dsar/{user_id}/erase"
 PUBLIC_BIND_FLAG = "--allow-unauthenticated-public"
 
+# Grounding scores and citations are model-produced data. The service guard
+# degrades a record it cannot encode, but the encoder is the last line: one
+# value JSON rejects would otherwise kill the socket after the reply row was
+# already stored (client sees ``RemoteDisconnected``, #294 F3). Project it into
+# a type-and-length marker instead and keep the rest of the document.
+#
+# The marker carries no value content on purpose: a set or a custom object's
+# ``repr`` can hold a user's own words, and a response or a log line must never
+# echo a private relic back out.
+def _projection_size(value: Any) -> Optional[int]:
+    """``len(value)``, or ``None`` when the value cannot report one.
+
+    Only the *number* leaves this function. ``len`` itself can raise: a
+    ``__len__`` may throw, or return something Python rejects. That failure
+    must not become the next crash — the marker then just carries the type —
+    and it must not fall back to ``str``, which is the same trap twice (a
+    custom ``__str__`` can raise, and its text can hold a user's own words).
+    """
+
+    try:
+        return len(value)
+    except Exception:
+        return None
+
+
+def _project_unserializable(value: Any) -> str:
+    """A JSON ``default`` for values ``json.dumps`` cannot encode."""
+
+    size = _projection_size(value)
+    if size is None:
+        return "<unserializable:{}>".format(type(value).__name__)
+    return "<unserializable:{}:len={}>".format(type(value).__name__, size)
+
 
 def _is_loopback_address(address: str) -> bool:
     try:
@@ -650,7 +683,9 @@ class _Handler(BaseHTTPRequestHandler):
         extra_headers: Optional[Dict[str, str]] = None,
         json_headers: Optional[Dict[str, str]] = None,
     ) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(
+            payload, ensure_ascii=False, default=_project_unserializable
+        ).encode("utf-8")
         self.send_response(status)
         for header, value in (json_headers or JSON_HEADERS).items():
             self.send_header(header, value)
@@ -709,7 +744,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.app.clear_principal()
 
     def _sse(self, event: str, data: Dict[str, Any]) -> None:
-        frame = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        frame = (
+            f"event: {event}\ndata: "
+            + json.dumps(data, ensure_ascii=False, default=_project_unserializable)
+            + "\n\n"
+        )
         self.wfile.write(frame.encode("utf-8"))
         self.wfile.flush()
 
