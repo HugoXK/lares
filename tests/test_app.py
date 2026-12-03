@@ -761,7 +761,24 @@ class GroundingFailureTests(unittest.TestCase):
         after = len(self.app.list_messages(self.conversation["id"]))
         self.assertEqual(after - before, 2, "one user row and one delivered reply")
         # The degradation is counted where operators can see it (#291 A2).
-        self.assertIn("lares_grounding_failed_total 1", self.app.metrics.render())
+        # A whole-line match, not a substring: "…total 1" is a prefix of
+        # "…total 12", which is how an off-by-a-factor counter stayed green.
+        self.assertRegex(
+            self.app.metrics.render(), r"(?m)^lares_grounding_failed_total 1$"
+        )
+        # A second degradation must move the same counter to two (#295 F1).
+        status, reply = self._with_broken_scorer(
+            lambda: self.app.dispatch(
+                "POST",
+                f"/v1/conversations/{self.conversation['id']}/messages",
+                {"text": "Do I like coffee?"},
+            )
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["grounding"]["status"], "unavailable")
+        self.assertRegex(
+            self.app.metrics.render(), r"(?m)^lares_grounding_failed_total 2$"
+        )
 
     def test_a_scorer_failure_still_delivers_the_crisis_reply(self):
         status, reply = self._with_broken_scorer(
@@ -851,8 +868,55 @@ class GroundingContractTests(unittest.TestCase):
         finally:
             service_module.ground_reply = real
         self.assertTrue(seen)
+        self.assertEqual(seen[0][0], 2, "ground_reply is called as (reply, allowed)")
         self.assertEqual(seen[0][1], [], "no judge is configured, so none is passed")
         self.assertEqual(reply["grounding"]["model"], "none")
+
+    def test_the_scorer_never_sees_a_prompt_scoped_pair_it_should_not(self):
+        from lares import service as service_module
+
+        def candidate(memory_id, selected=True, branch_id="branch_1"):
+            return {
+                "memory_id": memory_id,
+                "text": "You prefer tea over coffee.",
+                "score": 0.9,
+                "components": {"trust": 0.8},
+                "matched_terms": ["tea"],
+                "reason": "lexical",
+                "selected": selected,
+                "branch_id": branch_id,
+            }
+
+        good = candidate("mem_tea")
+        outside_prompt = candidate("mem_elsewhere")
+        other_branch = candidate("mem_branch", branch_id="branch_2")
+        # ``ground_reply`` drops an unselected row by itself; the two rows above
+        # are the ones only the service filter can stop, so they are the ones
+        # the mutation in #295 F2 turns red.
+        unselected = candidate("mem_unselected", selected=False)
+        seen = []
+        real = service_module.ground_reply
+
+        def spy(*args, **kwargs):
+            seen.append((len(args), [row.get("memory_id") for row in args[1]]))
+            return real(*args, **kwargs)
+
+        service_module.ground_reply = spy
+        try:
+            record = self.app._attribution(
+                "I remember you prefer tea over coffee.",
+                [good, outside_prompt, other_branch, unselected],
+                {"mem_tea", "mem_branch", "mem_unselected"},
+                "branch_1",
+            )
+        finally:
+            service_module.ground_reply = real
+        self.assertTrue(seen)
+        self.assertEqual(seen[0][0], 2, "ground_reply is called as (reply, allowed)")
+        self.assertEqual(seen[0][1], ["mem_tea"], "no outside or wrong-branch row")
+        self.assertEqual(
+            [citation["memory_id"] for citation in record["citations"]], ["mem_tea"]
+        )
 
     def test_attribution_makes_no_model_call(self):
         gateway = CountingGateway()
