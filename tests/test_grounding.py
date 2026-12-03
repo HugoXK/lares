@@ -1369,3 +1369,51 @@ class FramedClauseContentTests(unittest.TestCase):
                 self.assertEqual(
                     [c["memory_id"] for c in carried["citations"]], ["m0", "m1"]
                 )
+
+
+class AbbreviationContinuationTests(unittest.TestCase):
+    """An abbreviation keeps its phrase, not its sentence (#289 regression).
+
+    ``fig`` and ``dr`` are in the abbreviation set, but the period still ended
+    the sentence whenever the next token was a number or a lowercase name:
+    "Fig. 3 shows the trend." split into "Fig." + "3 shows the trend.", so the
+    claim lost its support (``grounded`` -> ``partial``), and "No. 5 is
+    closed." degraded to ``unsupported`` with no citation at all. The reverse
+    direction -- "etc. Do you want some?" and "I said no. Then I left." must
+    still split -- stays covered by SentenceBoundaryOverMergeTests above.
+    """
+
+    def test_an_abbreviation_continues_into_its_number(self):
+        for text in (
+            "Fig. 3 shows the trend.",
+            "See fig. 3 for numbers.",
+            "No. 5 is closed.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(split_sentences(text), [text])
+
+    def test_a_title_continues_into_a_lowercase_name(self):
+        text = "Dr. mira moved to Lisbon."
+        self.assertEqual(split_sentences(text), [text])
+
+    def test_the_reply_is_grounded_again(self):
+        for text in (
+            "Fig. 3 shows the trend.",
+            "See fig. 3 for numbers.",
+            "No. 5 is closed.",
+            "Dr. mira moved to Lisbon.",
+        ):
+            with self.subTest(text=text):
+                result = ground_reply(text, [candidate("mem_1", text)])
+                self.assertEqual(result["grounding"]["claims"], 1)
+                self.assertEqual(result["grounding"]["status"], "grounded")
+                self.assertEqual(len(result["citations"]), 1)
+
+    def test_sentence_final_words_still_end_their_sentence(self):
+        for text, pieces in (
+            ("I said no. Then I left.", ["I said no.", "Then I left."]),
+            ("We have tea, coffee, etc. Do you want some?",
+             ["We have tea, coffee, etc.", "Do you want some?"]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(split_sentences(text), pieces)

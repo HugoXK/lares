@@ -124,13 +124,26 @@ def _period_closes_sentence(text: str, index: int) -> bool:
         word = text[cursor] + word
         cursor -= 1
     lowered = word.lower()
+    rest = text[index + 1:].lstrip()
+    follows = rest[:1]
     if lowered in _ABBREVIATIONS:
         # An ordinal ("1st", "2nd") is a sentence end, not a title: the
         # abbreviation set must not swallow it (#288 review B1/2).
         if cursor >= 0 and text[cursor].isdigit():
             return True
-        rest = text[index + 1:].lstrip()
-        return not rest[:1].isupper()
+        # An abbreviation is not a sentence end while the next token still
+        # belongs to its phrase: "Fig. 3" / "See fig. 3" (a number) and
+        # "Dr. mira" (a lowercase word). Splitting there turned one claim into
+        # a fragment plus a lowercase tail, and the claim lost its citation
+        # (the `#289` grounded -> unsupported regression).
+        if follows.isdigit() or (follows.isalpha() and follows.islower()):
+            return False
+        return not follows.isupper()
+    # A capitalised numbered title ("No. 5 is closed.") continues its phrase;
+    # the sentence-final word "no" ("I said no. Then I left.") still ends it,
+    # which is why "no" stays out of the unconditional set above.
+    if word == "No" and follows.isdigit():
+        return False
     abbreviation_shape = (
         (cursor >= 0 and text[cursor] == ".")
         or (after.isalpha() and text[index + 2:index + 3] == ".")
