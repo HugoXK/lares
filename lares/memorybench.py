@@ -12,6 +12,10 @@ categories are measured:
   that pair nor scores any returned memory at or above ``ABSTAIN_SCORE_FLOOR``:
   the reader must stay silent instead of borrowing a neighbouring fact.
 
+Only four of the six ``PLACES`` record a coast, so two of the ten absent
+questions name a subject no turn ever mentions: they are trivially absent
+rather than traps, and ``tests/test_memorybench.py`` pins their exact keys.
+
 Everything is deterministic and offline: the only randomness is an explicit
 splitmix64 step (not ``random``, whose sequence is not part of its contract),
 the clock is frozen, no socket is opened and no model is called — ``model`` is
