@@ -690,8 +690,8 @@ class GroundingFailureTests(unittest.TestCase):
     """A failed scorer must not cost the turn (#291 review B1).
 
     Attribution runs after the assistant row is stored, so before the guard a
-    scorer exception returned 500 with that row persisted; a crisis reply was
-    lost the same way.
+    scorer exception returned 500 with that row persisted; the crisis reply was
+    lost the same way, and the stream path failed with them.
     """
 
     def setUp(self):
@@ -748,6 +748,19 @@ class GroundingFailureTests(unittest.TestCase):
         self.assertIsNotNone(reply["grounding"]["decision_id"])
         self.assertEqual(reply["grounding"]["threshold"], 0.6)
         self.assertEqual(reply["grounding"]["ambiguous_floor"], 0.3)
+
+    def test_a_scorer_failure_does_not_break_the_stream(self):
+        def stream():
+            handle = self.app.stream_message(
+                self.conversation["id"], {"text": "Do I like tea?"}
+            )
+            return list(handle.events)
+
+        events = self._with_broken_scorer(stream)
+        done = [event for event in events if event["event"] == "done"][-1]
+        self.assertEqual(done["payload"]["grounding"]["status"], "unavailable")
+        self.assertEqual(done["payload"]["citations"], [])
+        self.assertEqual(len(self.app.list_messages(self.conversation["id"])), 2)
 
 
 class TeenQuietWiringTests(unittest.TestCase):

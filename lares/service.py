@@ -403,8 +403,8 @@ class App:
     ) -> List[Any]:
         """Retrieve with the hybrid keyword + vector score.
 
-        ``candidates_out`` receives the ranked rows for citations; it is an
-        out-parameter because the benchmark harness overrides this method.
+        ``candidates_out`` receives the ranked rows for citations; an
+        out-parameter keeps the benchmark harness's override in the path.
         """
 
         collector = current_collector()
@@ -533,9 +533,8 @@ class App:
         """Cite the prompt-scoped relics behind a delivered reply (#255).
 
         A row may be cited only if it was ``selected``, its id is one of the
-        memories the gateway saw, and it belongs to this branch — a boundary
-        guard, not a duplicate of retrieval. The payload is projected to the
-        public snapshot fields so internal ids never travel.
+        memories the gateway saw, and it belongs to this branch; the payload is
+        projected to the public snapshot fields.
         """
 
         allowed = [
@@ -584,9 +583,7 @@ class App:
     def _no_claims(self, reply: str) -> Dict[str, Any]:
         """Attribution for a safety reply, which is never scored (#255, B1/F1).
 
-        The crisis template is fixed policy, not a claim about the user, so it
-        is never routed through the scorer: a failed auditor must not swallow
-        it. ``decision_id`` still binds the text and the empty candidate set.
+        The crisis template is fixed policy, never routed through the scorer.
         """
 
         input_hash = hashlib.sha256((reply or "").encode("utf-8")).hexdigest()
