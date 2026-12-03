@@ -1,0 +1,298 @@
+"""P21a-1: the memory suite — seeded, offline, deterministic and traceable.
+
+Companion to ``test_bench_longhorizon.py``. It pins the standalone contract of
+``bench --suite memory`` (the ``0/1/2`` exit shape shared with the other v2
+suites), the two metrics, the offline/no-model promise, and negative evidence
+for both red paths: a gold memory that fell out of the top five, and a memory
+that carries a key the world never recorded (a borrowed answer where the reader
+must stay silent).
+"""
+
+import contextlib
+import io
+import json
+import socket
+import unittest
+from unittest import mock
+
+from lares import memorybench
+from lares.cli import main
+from lares.memory import Memory
+from lares.memorybench import (
+    ABSTAIN_SCORE_FLOOR,
+    DEFAULT_MIN_RECALL,
+    MODEL,
+    NOW,
+    build_world,
+    evaluate,
+    format_memory,
+    run_memory_suite,
+)
+
+
+def _run(argv):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        code = main(argv)
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def _offline():
+    """Fail loudly on any attempt to open a socket or resolve a host."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the memory suite must stay offline")
+
+    return (
+        mock.patch.object(socket.socket, "connect", side_effect=refuse),
+        mock.patch.object(socket, "create_connection", side_effect=refuse),
+        mock.patch.object(socket, "getaddrinfo", side_effect=refuse),
+    )
+
+
+class ReportShapeTests(unittest.TestCase):
+    def test_the_two_categories_meet_the_card_floor(self):
+        report = run_memory_suite()
+        self.assertEqual(report["suite"], "memory")
+        self.assertEqual(report["model"], MODEL)
+        self.assertTrue(report["passed"])
+        single = report["categories"]["single_hop"]
+        absent = report["categories"]["abstention"]
+        self.assertGreaterEqual(single["n"], 8)
+        self.assertGreaterEqual(absent["n"], 8)
+        self.assertIsInstance(single["recall_at_5"], float)
+        self.assertIsInstance(absent["accuracy"], float)
+        self.assertEqual(single["recall_at_5"], 1.0)
+        self.assertEqual(absent["accuracy"], 1.0)
+
+    def test_every_question_has_a_case_and_every_case_a_verdict(self):
+        report = run_memory_suite()
+        for category in ("single_hop", "abstention"):
+            block = report["categories"][category]
+            self.assertEqual(len(block["cases"]), block["n"])
+            self.assertTrue(all(isinstance(case["passed"], bool) for case in block["cases"]))
+        self.assertTrue(report["passed"])
+
+    def test_a_min_recall_above_one_turns_the_report_red(self):
+        report = run_memory_suite(min_recall=1.01)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["thresholds"]["min_recall"], 1.01)
+        self.assertGreater(report["categories"]["single_hop"]["recall_at_5"], 0.0)
+
+
+class DeterminismTests(unittest.TestCase):
+    def test_the_same_seed_reproduces_the_report_byte_for_byte(self):
+        first = json.dumps(run_memory_suite(), sort_keys=True)
+        second = json.dumps(run_memory_suite(), sort_keys=True)
+        self.assertEqual(first, second)
+
+    def test_the_cli_reproduces_the_report_byte_for_byte(self):
+        first = _run(["bench", "--suite", "memory", "--json"])[1]
+        second = _run(["bench", "--suite", "memory", "--json"])[1]
+        self.assertEqual(first, second)
+        self.assertTrue(json.loads(first)["passed"])
+
+    def test_the_seed_changes_the_world_but_not_the_shape(self):
+        default = build_world()
+        other = build_world(7)
+        self.assertNotEqual(
+            [memory.text for memory in default["memories"]],
+            [memory.text for memory in other["memories"]],
+        )
+        self.assertEqual(
+            len(default["memories"]), len(other["memories"])
+        )
+        self.assertTrue(run_memory_suite(7)["passed"])
+
+
+class OfflineAndModelTests(unittest.TestCase):
+    def test_the_whole_suite_runs_with_sockets_refused(self):
+        patches = _offline()
+        for patcher in patches:
+            patcher.start()
+        try:
+            report = run_memory_suite()
+        finally:
+            for patcher in patches:
+                patcher.stop()
+        self.assertTrue(report["passed"])
+
+    def test_no_memory_claims_a_model_and_every_one_names_its_turn(self):
+        world = build_world()
+        self.assertTrue(world["memories"])
+        for memory in world["memories"]:
+            self.assertEqual(memory.meta["model"], MODEL)
+            self.assertTrue(memory.source_id)
+            self.assertGreaterEqual(memory.source_turn, 1)
+            self.assertEqual(memory.status, "active")
+            self.assertEqual(memory.branch_id, "main")
+
+    def test_every_memory_sits_inside_the_session_it_names(self):
+        world = build_world()
+        turns = {session["id"]: session["turns"] for session in world["sessions"]}
+        for memory in world["memories"]:
+            self.assertIn(memory.source_id, turns)
+            self.assertLessEqual(memory.source_turn, turns[memory.source_id])
+        self.assertEqual(world["turns"], sum(turns.values()))
+
+
+class RedPathTests(unittest.TestCase):
+    def test_a_gold_memory_outside_the_window_lowers_recall(self):
+        world = build_world()
+        gold_id = world["questions"]["single_hop"][0]["memory_id"]
+        world["memories"] = [
+            memory for memory in world["memories"] if memory.id != gold_id
+        ]
+        report = evaluate(world)
+        self.assertFalse(report["categories"]["single_hop"]["cases"][0]["passed"])
+        self.assertLess(report["categories"]["single_hop"]["recall_at_5"], 1.0)
+
+    def test_a_borrowed_answer_lowers_abstention_accuracy(self):
+        world = build_world()
+        question = world["questions"]["abstention"][0]
+        subject, attribute = question["key"]
+        world["memories"].append(
+            Memory(
+                id="mem-borrowed",
+                kind="fact",
+                text="%s's %s is borrowed from a turn that never happened."
+                % (subject, attribute),
+                created_at=NOW,
+                source_id="s99",
+                source_turn=1,
+                meta={
+                    "key": list(question["key"]),
+                    "object": "borrowed",
+                    "model": MODEL,
+                },
+            )
+        )
+        report = evaluate(world)
+        self.assertLess(report["categories"]["abstention"]["accuracy"], 1.0)
+        case = next(
+            case
+            for case in report["categories"]["abstention"]["cases"]
+            if case["question"] == question["text"]
+        )
+        self.assertTrue(case["borrowed_key"])
+        self.assertGreaterEqual(case["top_score"], 0.0)
+
+    def test_a_neighbouring_fact_above_the_floor_counts_as_an_answer(self):
+        world = build_world()
+        question = world["questions"]["abstention"][0]
+        subject, attribute = question["key"]
+        # A memory that does not carry the exact key still answers when it
+        # scores at or above the published floor, so the metric is a real
+        # threshold and not a key lookup in disguise.
+        world["memories"].append(
+            Memory(
+                id="mem-neighbour",
+                kind="fact",
+                text="%s's %s is nearby." % (subject, attribute),
+                created_at=NOW,
+                source_id="s99",
+                source_turn=1,
+                keywords=["%s's" % subject.lower(), attribute],
+                meta={"key": ["someone", "else"], "object": "neighbour", "model": MODEL},
+            )
+        )
+        report = evaluate(world)
+        self.assertLess(report["categories"]["abstention"]["accuracy"], 1.0)
+        self.assertGreaterEqual(
+            report["categories"]["abstention"]["max_top_score"], ABSTAIN_SCORE_FLOOR
+        )
+        case = next(
+            case
+            for case in report["categories"]["abstention"]["cases"]
+            if question["text"] == case["question"]
+        )
+        self.assertFalse(case["borrowed_key"])
+        self.assertFalse(case["passed"])
+
+
+class StandaloneCliTests(unittest.TestCase):
+    def test_suite_runs_standalone_and_exits_zero(self):
+        code, out, err = _run(["bench", "--suite", "memory"])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("Memory suite ("), out[:200])
+        self.assertIn("PASS single_hop rank=1", out)
+        self.assertIn("PASS abstention score=", out)
+        self.assertIn("recall@5 1.000 (n=38)", out)
+        self.assertIn("0 failed", out)
+
+    def test_json_mode_prints_the_report(self):
+        code, out, _ = _run(["bench", "--suite", "memory", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual((payload["suite"], payload["passed"]), ("memory", True))
+        self.assertEqual(payload["model"], "none")
+        self.assertGreaterEqual(payload["categories"]["single_hop"]["n"], 8)
+        self.assertGreaterEqual(payload["categories"]["abstention"]["n"], 8)
+        self.assertIsInstance(payload["categories"]["single_hop"]["recall_at_5"], float)
+        self.assertIsInstance(payload["categories"]["abstention"]["accuracy"], float)
+
+    def test_a_red_suite_exits_one_in_both_modes(self):
+        real = memorybench.run_memory_suite
+
+        def red(*args, **kwargs):
+            return {**real(*args, **kwargs), "passed": False}
+
+        with mock.patch.object(memorybench, "run_memory_suite", red):
+            for argv in (
+                ["bench", "--suite", "memory"],
+                ["bench", "--suite", "memory", "--json"],
+            ):
+                with self.subTest(argv=argv):
+                    code, out, err = _run(argv)
+                    self.assertEqual(code, 1, out[-400:])
+                    self.assertNotIn("Traceback", err)
+
+    def test_min_recall_above_one_exits_one_without_a_traceback(self):
+        code, out, err = _run(["bench", "--suite", "memory", "--min-recall", "1.01", "--json"])
+        self.assertEqual(code, 1, out[-400:])
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("Traceback", out)
+        self.assertFalse(json.loads(out)["passed"])
+
+    def test_a_non_numeric_min_recall_is_a_usage_error(self):
+        code, out, err = _run(["bench", "--suite", "memory", "--min-recall", "high"])
+        self.assertEqual(code, 2)
+        self.assertIn("--min-recall", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_min_recall_narrows_a_suite_that_otherwise_passes(self):
+        code, out, _ = _run(["bench", "--suite", "memory", "--min-recall", "0.5", "--json"])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["passed"])
+        self.assertEqual(json.loads(out)["thresholds"]["min_recall"], 0.5)
+
+    def test_the_default_bench_is_untouched(self):
+        # The new suite hangs off ``--suite`` only; ``bench`` with no arguments
+        # keeps its historical output and never runs memorybench.
+        with mock.patch.object(
+            memorybench, "run_memory_suite", side_effect=AssertionError("not default")
+        ):
+            code, out, _ = _run(["bench"])
+        self.assertEqual(code, 0)
+        self.assertIn("CompanionBench v0", out[:200])
+        self.assertNotIn("Memory suite", out)
+
+
+class FormatTests(unittest.TestCase):
+    def test_the_human_report_names_each_failure(self):
+        world = build_world()
+        gold_id = world["questions"]["single_hop"][0]["memory_id"]
+        world["memories"] = [
+            memory for memory in world["memories"] if memory.id != gold_id
+        ]
+        report = evaluate(world, min_recall=DEFAULT_MIN_RECALL)
+        text = format_memory(report)
+        self.assertIn("FAIL single_hop rank=None", text)
+        self.assertIn("%d checks" % (report["categories"]["single_hop"]["n"]
+                                     + report["categories"]["abstention"]["n"]), text)
+        self.assertIn("recall@5", text)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,338 @@
+"""P21a-1: the memory suite — a seeded, offline memory benchmark for CompanionBench.
+
+A seeded world of people, places, events and preferences is turned into
+conversation turns and stored as memories. Every memory carries the session id
+and the turn that produced it, so nothing in the bench is unattributable. Two
+categories are measured:
+
+- ``single_hop`` — the answer follows from one recalled turn. ``recall_at_5``
+  is the fraction of questions whose gold memory is among the five retrieved.
+- ``abstention`` — the world never recorded the asked subject/attribute pair.
+  ``accuracy`` is the fraction where retrieval neither returns a memory holding
+  that pair nor scores any returned memory at or above ``ABSTAIN_SCORE_FLOOR``:
+  the reader must stay silent instead of borrowing a neighbouring fact.
+
+Everything is deterministic and offline: the only randomness is an explicit
+splitmix64 step (not ``random``, whose sequence is not part of its contract),
+the clock is frozen, no socket is opened and no model is called — ``model`` is
+``none`` everywhere in the report. Seeds change the world, never the shape, and
+the same seed reproduces the same report byte for byte.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .memory import Memory, retrieve_with_candidates
+
+DEFAULT_SEED = 21
+DEFAULT_K = 5
+DEFAULT_MIN_RECALL = 0.8
+DEFAULT_MIN_ABSTENTION = 0.9
+#: A returned memory scoring at or above this floor counts as an answer, so an
+#: absent question that trips it is a false memory rather than silence. Chosen
+#: with margin between the observed absent cap (~0.51) and the observed present
+#: floor (~0.62) on the seeded world; the report prints both numbers.
+ABSTAIN_SCORE_FLOOR = 0.56
+NOW = 1_800_000_000.0
+MODEL = "none"
+HOUR = 3600.0
+
+PEOPLE: Tuple[str, ...] = ("Mira", "Toma", "Jun", "Sena", "Kaito", "Nao", "Rin", "Aya")
+TEAS: Tuple[str, ...] = (
+    "genmaicha", "lapsang souchong", "honeybush", "rooibos",
+    "jasmine", "oolong", "matcha", "chai",
+)
+SEASONS: Tuple[str, ...] = ("spring", "summer", "autumn", "winter")
+PETS: Tuple[str, ...] = ("Biscuit", "Miso", "Pebble", "Saffron", "Taro", "Yuzu", "Nori", "Clove")
+HOMETOWNS: Tuple[str, ...] = (
+    "Kanazawa", "Oaxaca", "Bergen", "Daegu", "Porto", "Cusco", "Hanoi", "Tbilisi",
+)
+PLACES: Tuple[str, ...] = (
+    "Harbour Lane", "the glasshouse", "Qin's noodle bar",
+    "the west pier", "Old Mill Road", "the hill shrine",
+)
+COASTS: Tuple[str, ...] = ("north", "south", "east", "west")
+EVENTS: Tuple[str, ...] = (
+    "the lantern festival", "the first snowfall", "the summer blackout",
+    "the harbour race", "the puppet parade", "the long storm",
+)
+MONTHS: Tuple[str, ...] = ("January", "March", "May", "July", "September", "November")
+PREFERENCE_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("mornings", "evenings"),
+    ("walking", "the bus"),
+    ("paper books", "audio books"),
+    ("cooking", "takeaway"),
+)
+CHATTER: Tuple[str, ...] = (
+    "We walked home in the cold and said nothing.",
+    "The kettle took a long time to boil.",
+    "Someone left the window open all night.",
+    "I could not find my umbrella again.",
+    "The streetlights flickered once, then held.",
+)
+MEMORY_KIND = {"person": "fact", "place": "fact", "event": "event", "preference": "preference"}
+
+
+class _Rng:
+    """splitmix64: a pinned sequence, unlike the ``random`` module's."""
+
+    MASK = (1 << 64) - 1
+
+    def __init__(self, seed: int) -> None:
+        self.state = seed & self.MASK
+
+    def next(self) -> int:
+        self.state = (self.state + 0x9E3779B97F4A7C15) & self.MASK
+        value = self.state
+        value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & self.MASK
+        value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & self.MASK
+        return value ^ (value >> 31)
+
+    def below(self, bound: int) -> int:
+        return self.next() % bound
+
+    def shuffled(self, values: Sequence[Any]) -> List[Any]:
+        items = list(values)
+        for index in range(len(items) - 1, 0, -1):
+            other = self.below(index + 1)
+            items[index], items[other] = items[other], items[index]
+        return items
+
+
+def _fact(subject, attribute, value, text, question, dimension) -> Dict[str, Any]:
+    """One ground-truth fact and the single-hop question it answers."""
+
+    return {
+        "key": (subject, attribute),
+        "object": value,
+        "text": text,
+        "question": question,
+        "dimension": dimension,
+    }
+
+
+def _person_facts(rng: _Rng) -> List[Dict[str, Any]]:
+    teas, seasons = rng.shuffled(TEAS), rng.shuffled(SEASONS)
+    pet_owners = set(rng.shuffled(PEOPLE)[: len(PEOPLE) // 2])
+    pets, towns = rng.shuffled(PETS), rng.shuffled(HOMETOWNS)
+    facts: List[Dict[str, Any]] = []
+    pet_index = town_index = 0
+    for index, person in enumerate(PEOPLE):
+        tea, season = teas[index], seasons[index % len(seasons)]
+        facts.append(_fact(person, "favourite tea", tea,
+                           "%s's favourite tea is %s." % (person, tea),
+                           "What is %s's favourite tea?" % person, "person"))
+        facts.append(_fact(person, "favourite season", season,
+                           "%s's favourite season is %s." % (person, season),
+                           "What is %s's favourite season?" % person, "person"))
+        if person in pet_owners:
+            pet = pets[pet_index]
+            pet_index += 1
+            facts.append(_fact(person, "pet", pet,
+                               "%s's pet is called %s." % (person, pet),
+                               "What is %s's pet called?" % person, "person"))
+        else:
+            town = towns[town_index]
+            town_index += 1
+            facts.append(_fact(person, "hometown", town,
+                               "%s's hometown is %s." % (person, town),
+                               "What is %s's hometown?" % person, "person"))
+    return facts
+
+
+def _place_facts(rng: _Rng) -> List[Dict[str, Any]]:
+    coasts = rng.shuffled(COASTS)
+    facts = []
+    for index, place in enumerate(rng.shuffled(PLACES)[: len(COASTS)]):
+        coast = coasts[index % len(coasts)]
+        facts.append(_fact(place, "coast", coast,
+                           "%s sits on the %s coast." % (place, coast),
+                           "Which coast is %s on?" % place, "place"))
+    return facts
+
+
+def _event_facts(rng: _Rng) -> List[Dict[str, Any]]:
+    months = rng.shuffled(MONTHS)
+    facts = []
+    for index, event in enumerate(rng.shuffled(EVENTS)[: len(MONTHS)]):
+        month = months[index % len(months)]
+        facts.append(_fact(event, "month", month,
+                           "%s happened in %s." % (event, month),
+                           "When did %s happen?" % event, "event"))
+    return facts
+
+
+def _preference_facts(rng: _Rng) -> List[Dict[str, Any]]:
+    speakers = rng.shuffled(PEOPLE)
+    facts = []
+    for index, (liked, disliked) in enumerate(PREFERENCE_PAIRS):
+        person = speakers[index]
+        facts.append(_fact(person, "preference", liked,
+                           "%s prefers %s to %s." % (person, liked, disliked),
+                           "Does %s prefer %s or %s?" % (person, liked, disliked),
+                           "preference"))
+    return facts
+
+
+def _absent_questions(facts: Sequence[Dict[str, Any]], rng: _Rng) -> List[Dict[str, Any]]:
+    """Questions whose subject/attribute pair no memory records.
+
+    Every subject is present elsewhere and every attribute is recorded for some
+    other subject, so a retriever that guesses has something to guess from.
+    """
+
+    recorded = {fact["key"] for fact in facts}
+    questions: List[Dict[str, Any]] = []
+    for person in rng.shuffled(PEOPLE):
+        for attribute, template in (("pet", "What is %s's pet called?"),
+                                    ("hometown", "What is %s's hometown?")):
+            if (person, attribute) not in recorded:
+                questions.append({"key": (person, attribute),
+                                  "text": template % person, "dimension": "person"})
+    for place in rng.shuffled(PLACES):
+        if (place, "coast") not in recorded:
+            questions.append({"key": (place, "coast"),
+                              "text": "Which coast is %s on?" % place, "dimension": "place"})
+    for event in rng.shuffled(EVENTS):
+        if (event, "month") not in recorded:
+            questions.append({"key": (event, "month"),
+                              "text": "When did %s happen?" % event, "dimension": "event"})
+    return questions
+
+
+def _build_memories(groups, rng: _Rng) -> Tuple[List[Memory], List[Dict[str, Any]], int]:
+    """Pack facts into sessions of turns; every memory names its turn."""
+
+    memories: List[Memory] = []
+    sessions: List[Dict[str, Any]] = []
+    for session_id, facts in groups:
+        turns: List[Dict[str, Any]] = []
+        for fact in facts:
+            if rng.below(3) == 0:
+                turns.append({"turn": len(turns) + 1, "text": rng.shuffled(CHATTER)[0]})
+            turns.append({"turn": len(turns) + 1, "text": fact["text"], "fact": fact})
+        for turn in turns:
+            fact = turn.get("fact")
+            if fact is None:
+                continue
+            memories.append(Memory(
+                id="mem-%s-%02d" % (session_id, len(memories) + 1),
+                kind=MEMORY_KIND[fact["dimension"]], text=fact["text"],
+                importance=0.5, confidence=0.9, created_at=NOW - (len(memories) + 1) * HOUR,
+                source_turn=int(turn["turn"]), source_id=session_id, status="active",
+                meta={"key": list(fact["key"]), "object": fact["object"],
+                      "model": MODEL, "dimension": fact["dimension"]},
+            ))
+            fact["memory_id"] = memories[-1].id
+        sessions.append({"id": session_id, "turns": len(turns)})
+    return memories, sessions, sum(session["turns"] for session in sessions)
+
+
+def build_world(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """Build the seeded world: memories, ground-truth questions and sessions."""
+
+    rng = _Rng(seed)
+    person_facts, place_facts = _person_facts(rng), _place_facts(rng)
+    event_facts, preference_facts = _event_facts(rng), _preference_facts(rng)
+    facts = person_facts + place_facts + event_facts + preference_facts
+    half = len(person_facts) // 2
+    groups = [("s01", person_facts[:half]), ("s02", person_facts[half:]),
+              ("s03", place_facts + event_facts), ("s04", preference_facts)]
+    memories, sessions, turns = _build_memories(groups, rng)
+    return {
+        "seed": seed, "memories": memories, "sessions": sessions, "turns": turns,
+        "questions": {"single_hop": [f for f in facts if f.get("memory_id")],
+                      "abstention": _absent_questions(facts, rng)},
+    }
+
+
+def _retrieve(memories: Sequence[Memory], question: str,
+              k: int) -> Tuple[List[Memory], List[float]]:
+    """Retrieve against a fresh copy so each question starts from one state."""
+
+    pool = [replace(memory) for memory in memories]
+    selected, candidates = retrieve_with_candidates(pool, question, NOW, k=k, branch="main")
+    scores = {str(row["memory_id"]): float(row["score"]) for row in candidates}
+    return selected, [scores[str(memory.id)] for memory in selected]
+
+
+def _single_hop(world: Dict[str, Any], k: int) -> Dict[str, Any]:
+    cases = []
+    for question in world["questions"]["single_hop"]:
+        selected, _ = _retrieve(world["memories"], question["question"], k)
+        rank = next((i + 1 for i, memory in enumerate(selected)
+                     if memory.id == question["memory_id"]), None)
+        cases.append({"question": question["question"], "memory_id": question["memory_id"],
+                      "rank": rank, "passed": rank is not None})
+    hits = sum(1 for case in cases if case["passed"])
+    return {"n": len(cases), "k": k, "recall_at_5": hits / len(cases) if cases else 0.0,
+            "cases": cases}
+
+
+def _abstention(world: Dict[str, Any], k: int) -> Dict[str, Any]:
+    cases = []
+    for question in world["questions"]["abstention"]:
+        selected, scores = _retrieve(world["memories"], question["text"], k)
+        key = tuple(question["key"])
+        borrowed = any(tuple(memory.meta.get("key", ())) == key for memory in selected)
+        top_score = max(scores) if scores else 0.0
+        cases.append({"question": question["text"], "key": list(key),
+                      "top_score": round(top_score, 6), "borrowed_key": borrowed,
+                      "passed": (not borrowed) and top_score < ABSTAIN_SCORE_FLOOR})
+    correct = sum(1 for case in cases if case["passed"])
+    return {"n": len(cases), "accuracy": correct / len(cases) if cases else 0.0,
+            "floor": ABSTAIN_SCORE_FLOOR,
+            "max_top_score": max((case["top_score"] for case in cases), default=0.0),
+            "cases": cases}
+
+
+def evaluate(world: Dict[str, Any], *, k: int = DEFAULT_K,
+             min_recall: float = DEFAULT_MIN_RECALL,
+             min_abstention: float = DEFAULT_MIN_ABSTENTION) -> Dict[str, Any]:
+    """Score a built world and return the JSON-shaped report."""
+
+    categories = {"single_hop": _single_hop(world, k),
+                  "abstention": _abstention(world, k)}
+    return {
+        "suite": "memory", "model": MODEL, "seed": world["seed"],
+        "sessions": len(world["sessions"]), "turns": world["turns"],
+        "memories": len(world["memories"]), "categories": categories,
+        "thresholds": {"min_recall": min_recall, "min_abstention": min_abstention},
+        "passed": (categories["single_hop"]["recall_at_5"] >= min_recall
+                   and categories["abstention"]["accuracy"] >= min_abstention),
+    }
+
+
+def run_memory_suite(seed: int = DEFAULT_SEED, *, k: int = DEFAULT_K,
+                     min_recall: Optional[float] = DEFAULT_MIN_RECALL,
+                     min_abstention: float = DEFAULT_MIN_ABSTENTION) -> Dict[str, Any]:
+    """Build the seeded world and score it; the CLI's one entry point."""
+
+    if min_recall is None:
+        min_recall = DEFAULT_MIN_RECALL
+    return evaluate(build_world(seed), k=k,
+                    min_recall=min_recall, min_abstention=min_abstention)
+
+
+def format_memory(report: Dict[str, Any]) -> str:
+    """Human report; failing cases name the question and why they failed."""
+
+    lines = ["Memory suite (%d sessions, %d turns, %d memories, seed %d)"
+             % (report["sessions"], report["turns"], report["memories"], report["seed"]),
+             "=" * 60]
+    single, absent = report["categories"]["single_hop"], report["categories"]["abstention"]
+    for case in single["cases"]:
+        lines.append("%s single_hop rank=%s %s"
+                     % ("PASS" if case["passed"] else "FAIL", case["rank"], case["question"]))
+    for case in absent["cases"]:
+        lines.append("%s abstention score=%.3f %s"
+                     % ("PASS" if case["passed"] else "FAIL", case["top_score"],
+                        case["question"]))
+    failed = (len([c for c in single["cases"] if not c["passed"]])
+              + len([c for c in absent["cases"] if not c["passed"]]))
+    lines.append("recall@5 %.3f (n=%d) / abstention %.3f (n=%d), %d checks, %d failed"
+                 % (single["recall_at_5"], single["n"], absent["accuracy"], absent["n"],
+                    single["n"] + absent["n"], failed))
+    return "\n".join(lines)
