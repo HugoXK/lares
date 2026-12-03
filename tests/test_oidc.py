@@ -54,6 +54,15 @@ class OIDCTests(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 base = self.server.base_url
+                status = getattr(self.server, "discovery_status", 200)
+                if (
+                    self.path == "/.well-known/openid-configuration"
+                    and status != 200
+                ):
+                    self.send_response(status)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if self.path == "/jwks.json":
                     payload = jwks
                 elif self.path == "/.well-known/openid-configuration":
@@ -162,6 +171,60 @@ class OIDCTests(unittest.TestCase):
         )
         self.assertEqual(principal["mode"], "oidc")
         self.assertEqual(principal["tenant_id"], "acme")
+
+
+    def _discovery_verifier(self):
+        return OIDCVerifier(
+            OIDCConfig(
+                issuer=self.issuer,
+                audience=self.audience,
+                discovery_url=self.server.base_url
+                + "/.well-known/openid-configuration",
+            )
+        )
+
+    def test_discovery_failure_returns_stable_code_without_detail(self):
+        self.server.discovery_status = 500
+        with self.assertRaises(Unauthorized) as caught:
+            self._discovery_verifier()._resolve_jwks_url()
+        error = caught.exception
+        self.assertEqual(error.code, "oidc_discovery_failed")
+        self.assertEqual(error.message, "OIDC discovery failed")
+        body = json.dumps(error.to_payload())
+        for fragment in (
+            "Internal Server Error",
+            "HTTP Error",
+            "<urlopen error",
+            self.server.base_url,
+        ):
+            self.assertNotIn(fragment, body)
+
+    def test_discovery_failure_code_survives_verify(self):
+        # Regression: verify() used to re-wrap every exception, so a discovery
+        # failure surfaced as oidc_token_invalid and lost the stable code.
+        self.server.discovery_status = 500
+        with self.assertRaises(Unauthorized) as caught:
+            self._discovery_verifier().verify("not-a-jwt")
+        self.assertEqual(caught.exception.code, "oidc_discovery_failed")
+
+    def test_authenticate_surfaces_discovery_code(self):
+        self.server.discovery_status = 500
+        with self.assertRaises(Unauthorized) as caught:
+            authenticate(
+                {"Authorization": "Bearer not-a-jwt"},
+                oidc_verifier=self._discovery_verifier(),
+            )
+        error = caught.exception
+        self.assertEqual(error.status, 401)
+        self.assertEqual(error.code, "oidc_discovery_failed")
+        self.assertNotIn(self.server.base_url, json.dumps(error.to_payload()))
+
+    def test_invalid_token_uses_stable_code(self):
+        with self.assertRaises(Unauthorized) as caught:
+            self._verifier().verify("not-a-jwt")
+        error = caught.exception
+        self.assertEqual(error.code, "oidc_token_invalid")
+        self.assertEqual(error.message, "invalid OIDC token")
 
 
 if __name__ == "__main__":
