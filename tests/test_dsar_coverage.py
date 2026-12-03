@@ -1137,6 +1137,82 @@ class ExportTruncationTests(unittest.TestCase):
         self.assertIn("list_outbox_events", reason)
 
 
+class SessionlessEventExportTests(unittest.TestCase):
+    """Erase sweeps session-less events; the export must return them (#151)."""
+
+    def setUp(self):
+        self.repo = SqliteRepository(":memory:")
+        self.addCleanup(self.repo.close)
+        self.app = App(repository=self.repo)
+        _seed(self.repo, "1")
+
+    def _event(self, event_id, user="u-1", event_type="billing.coins"):
+        self.repo.append_event(
+            {
+                "id": event_id,
+                "session_id": None,
+                "type": event_type,
+                "payload": {"user_id": user, "amount": 4.99},
+                "created_at": 2.0,
+            }
+        )
+
+    def test_session_less_event_is_exported(self):
+        # Red on 408fa8d4: erase removes this row, export never returns it.
+        self._event("evt-billing-1")
+
+        payload = self.app.dsar_export("u-1")
+
+        rows = {row["id"]: row for row in payload["events"]}
+        self.assertIn("evt-billing-1", rows)
+        self.assertEqual(rows["evt-billing-1"]["type"], "billing.coins")
+        self.assertEqual(rows["evt-billing-1"]["payload"]["user_id"], "u-1")
+        self.assertFalse(payload["truncated"]["events"])
+
+    def test_other_users_session_less_event_is_not_exported(self):
+        # Guard, not witness: this already held before the fix and must keep
+        # holding. Widening the predicate to make it red would over-export.
+        self._event("evt-billing-2", user="u-2")
+
+        ids = [row["id"] for row in self.app.dsar_export("u-1")["events"]]
+
+        self.assertNotIn("evt-billing-2", ids)
+        self.assertEqual(ids, ["evt-1"])
+
+    def test_event_matching_both_attributes_appears_once(self):
+        self.repo.append_event(
+            {
+                "id": "evt-both-1",
+                "session_id": "conv-1",
+                "type": "billing.coins",
+                "payload": {"user_id": "u-1", "amount": 1.0},
+                "created_at": 2.0,
+            }
+        )
+
+        ids = [row["id"] for row in self.app.dsar_export("u-1")["events"]]
+
+        self.assertEqual(ids.count("evt-both-1"), 1)
+
+    # The cap case is not re-tested here: main measures ``truncated.events``
+    # on the owner-filtered window (``list_events(owner_id=...)``), so a full
+    # window of other users' rows no longer cuts the subject's rows out. The
+    # existing ``test_events_at_the_cap_are_reported`` pins that flag, and
+    # re-asserting the old cut-then-filter rule would encode the bug.
+
+    def test_erase_and_export_agree_on_session_less_rows(self):
+        self._event("evt-billing-3")
+
+        before = [row["id"] for row in self.app.dsar_export("u-1")["events"]]
+        self.assertIn("evt-billing-3", before)
+
+        erased = self.app.dsar_erase("u-1")["erased"]
+        after = [row["id"] for row in self.app.dsar_export("u-1")["events"]]
+
+        self.assertNotIn("evt-billing-3", after)
+        self.assertGreaterEqual(erased["events"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
