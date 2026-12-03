@@ -127,6 +127,35 @@ PUBLIC_CITATION_FIELDS = (
     "reason",
 )
 
+# A servable scorer record must carry every field of the Grounding schema.
+GROUNDING_RECORD_FIELDS = frozenset(
+    "decision_id input_hash policy policy_version model threshold "
+    "ambiguous_floor status claims supported unsupported support_rate "
+    "sentences".split()
+)
+GROUNDING_STATUSES = frozenset("grounded partial unsupported no_claims unavailable".split())
+
+
+def _servable_grounding(grounded: Any) -> bool:
+    """False when a scorer record cannot be served as the Grounding schema.
+
+    Raising and returning an unreadable shape are the same turn-level failure
+    once the reply is stored, so both degrade to ``unavailable`` (#291).
+    """
+
+    if not isinstance(grounded, dict):
+        return False
+    citations, grounding = grounded.get("citations"), grounded.get("grounding")
+    if not isinstance(citations, list) or not isinstance(grounding, dict):
+        return False
+    if any(not isinstance(citation, dict) for citation in citations):
+        return False
+    if not GROUNDING_RECORD_FIELDS.issubset(grounding):
+        return False
+    return grounding.get("status") in GROUNDING_STATUSES and isinstance(
+        grounding.get("sentences"), list
+    )
+
 # Embedding calls are an enhancement: after repeated provider failures the
 # service opens a short circuit and falls back to keyword retrieval instead of
 # paying the timeout on every turn.
@@ -547,6 +576,10 @@ class App:
         try:
             grounded = ground_reply(reply, allowed)
         except Exception:  # noqa: BLE001 - attribution never costs a turn
+            self.metrics.inc("lares_grounding_failed_total")
+            return self._unavailable_grounding()
+        if not _servable_grounding(grounded):
+            # A malformed record fails the turn exactly like a raise (#291).
             self.metrics.inc("lares_grounding_failed_total")
             return self._unavailable_grounding()
         citations = [
