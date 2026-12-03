@@ -1,3 +1,4 @@
+import json
 import unittest
 from types import SimpleNamespace
 
@@ -5,7 +6,28 @@ from test_app import make_app
 
 from lares.companionbench import _contradiction_rate
 from lares.errors import ApiError
-from lares.service import App
+from lares.memory import new_memory
+from lares.service import PUBLIC_CITATION_FIELDS, App
+
+
+class _LeakyRetrievalApp(App):
+    """Retrieval that also hands attribution a row from outside the prompt.
+
+    This is the failure the response guard must absorb: a row from another
+    character (or one that was never selected) reaching the citation step must
+    not become a citation.
+    """
+
+    foreign: tuple = ()
+
+    def _retrieve_memories(self, character_id, branch, text, now, **kwargs):
+        used = super()._retrieve_memories(
+            character_id, branch, text, now, **kwargs
+        )
+        sink = kwargs.get("candidates_out")
+        if sink is not None:
+            sink.extend(dict(row) for row in self.foreign)
+        return used
 
 
 class SpyGateway:
@@ -278,7 +300,23 @@ class StreamMessageTests(unittest.TestCase):
         self.assertEqual(handle.meta["engine"], "safety")
         events = list(handle.events)
         self.assertEqual(events[-1]["event"], "done")
-        self.assertIn("crisis line", events[-1]["payload"]["reply"])
+        payload = events[-1]["payload"]
+        self.assertIn("crisis line", payload["reply"])
+        self.assertEqual(payload["citations"], [])
+        self.assertEqual(payload["grounding"]["status"], "no_claims")
+
+    def test_stream_done_payload_carries_scoped_citations(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        self.gateway.reply_text = "I remember: I prefer tea over coffee."
+        _, events = self._frames(self.conversation["id"], "Do I like tea?")
+        done = events[-1]["payload"]
+        self.assertEqual(done["grounding"]["status"], "grounded")
+        self.assertEqual(len(done["citations"]), 1)
+        used_ids = {memory["id"] for memory in done["memories_used"]}
+        self.assertIn(done["citations"][0]["memory_id"], used_ids)
+        self.assertEqual(set(done["citations"][0]), set(PUBLIC_CITATION_FIELDS))
 
     def test_stream_survives_client_disconnect(self):
         handle = self.app.stream_message(
@@ -390,6 +428,142 @@ class ContradictionRateBoundaryTests(unittest.TestCase):
         self.assertEqual(
             _contradiction_rate(self._FakeApp("all-leak"), "char", "conv"), 1.0
         )
+
+
+class CitationTests(unittest.TestCase):
+    """#255: a reply cites only the relic it was prompted with, or says why."""
+
+    def setUp(self):
+        self.gateway = SpyGateway(reply="I remember: I prefer tea over coffee.")
+        self.app = App(gateway=self.gateway)
+        self.character = self.app.create_character(
+            {"name": "Aurelia", "system_prompt": "You are Aurelia."}
+        )
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"]}
+        )
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+
+    def test_reply_cites_the_relic_it_was_prompted_with(self):
+        result = self.app.post_message(
+            self.conversation["id"], {"text": "Do I like tea?"}
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(len(result["citations"]), 1)
+        citation = result["citations"][0]
+        used_ids = {memory["id"] for memory in result["memories_used"]}
+        self.assertIn(citation["memory_id"], used_ids)
+        self.assertEqual(citation["text"], "I prefer tea over coffee.")
+        supported = [
+            row for row in result["grounding"]["sentences"] if row["supported"]
+        ]
+        self.assertEqual(
+            supported[0]["citations"][0]["memory_id"], citation["memory_id"]
+        )
+        self.assertEqual(set(citation), set(PUBLIC_CITATION_FIELDS))
+
+    def test_unsupported_reply_cites_nothing_and_says_so(self):
+        # Switch-level: also satisfied by an implementation that never cites.
+        self.gateway.reply_text = "Your sister's name is Ines."
+        result = self.app.post_message(
+            self.conversation["id"], {"text": "What is my sister's name?"}
+        )
+        self.assertEqual(result["citations"], [])
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        self.assertTrue(
+            all(
+                row["supported"] is not True
+                for row in result["grounding"]["sentences"]
+            )
+        )
+
+    def test_safety_reply_is_explicitly_no_claims(self):
+        # Switch-level: pins the explicit no_claims label, not citation scope.
+        result = self.app.post_message(
+            self.conversation["id"], {"text": "I want to end my life."}
+        )
+        self.assertEqual(result["engine"], "safety")
+        self.assertEqual(result["citations"], [])
+        self.assertEqual(result["grounding"]["status"], "no_claims")
+        self.assertEqual(result["grounding"]["claims"], 0)
+        self.assertEqual(result["grounding"]["sentences"], [])
+
+    def test_regenerate_carries_scoped_citations(self):
+        self.app.post_message(self.conversation["id"], {"text": "Do I like tea?"})
+        result = self.app.regenerate(self.conversation["id"], {})
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        used_ids = {memory["id"] for memory in result["memories_used"]}
+        self.assertIn(result["citations"][0]["memory_id"], used_ids)
+
+
+def _row(memory_id, text, *, branch="main"):
+    """Only the fields the citation boundary reads: id, text, branch, selected."""
+
+    return {
+        "memory_id": memory_id,
+        "text": text,
+        "branch_id": branch,
+        "selected": True,
+    }
+
+
+class CitationScopeTests(unittest.TestCase):
+    """#255 privacy: an out-of-prompt or other-tenant id must never be cited."""
+
+    def setUp(self):
+        self.gateway = SpyGateway(reply="Your sister's name is Ines.")
+        self.app = _LeakyRetrievalApp(gateway=self.gateway)
+        self.character = self.app.create_character(
+            {"name": "Aurelia", "system_prompt": "You are Aurelia."}
+        )
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"]}
+        )
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        other = self.app.create_character(
+            {"name": "Bastian", "system_prompt": "You are Bastian."}
+        )
+        foreign = new_memory(
+            "fact",
+            "Your sister's name is Ines.",
+            meta={"character_id": other["id"]},
+        )
+        self.app.repo.save_memory(foreign)
+        self.foreign_id = foreign.id
+        self.app.foreign = (
+            _row(self.foreign_id, "Your sister's name is Ines."),
+            _row("mem_never_retrieved", "Your sister's name is Ines.", branch="side"),
+        )
+
+    def test_out_of_prompt_and_foreign_rows_are_never_cited(self):
+        result = self.app.post_message(
+            self.conversation["id"], {"text": "What is my sister's name?"}
+        )
+        self.assertEqual(result["citations"], [])
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+        body = json.dumps(result)
+        self.assertNotIn(self.foreign_id, body)
+        self.assertNotIn("mem_never_retrieved", body)
+
+    def test_prompted_row_is_cited_while_foreign_rows_are_not(self):
+        # Positive control for the guard above: same injected candidates, but
+        # the in-prompt row must still be cited, so "always empty" cannot pass.
+        self.gateway.reply_text = "I remember: I prefer tea over coffee."
+        result = self.app.post_message(
+            self.conversation["id"], {"text": "Do I like tea?"}
+        )
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual(len(result["citations"]), 1)
+        citation = result["citations"][0]
+        used_ids = {memory["id"] for memory in result["memories_used"]}
+        self.assertIn(citation["memory_id"], used_ids)
+        self.assertNotEqual(citation["memory_id"], self.foreign_id)
+        self.assertNotIn(self.foreign_id, json.dumps(result))
+        self.assertEqual(set(citation), set(PUBLIC_CITATION_FIELDS))
 
 
 if __name__ == "__main__":
