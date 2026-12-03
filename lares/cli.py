@@ -271,6 +271,25 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print(format_long_horizon(report))
         return 0 if report["passed"] else 1
 
+    if suite == "memory":
+        from .memorybench import format_memory, run_memory_suite
+
+        min_recall = getattr(args, "min_recall", None)
+        if min_recall is not None:
+            try:
+                min_recall = float(min_recall)
+            except ValueError:
+                print("error: --min-recall must be a number", file=sys.stderr)
+                return 2
+        report = run_memory_suite(min_recall=min_recall)
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_memory(report))
+        return 0 if report["passed"] else 1
+
     mode = getattr(args, "mode", None)
     if mode == "gate":
         import json
@@ -1210,12 +1229,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("--current", default=None)
     bench_parser.add_argument(
         "--suite",
-        choices=["adversarial", "multilingual", "long-horizon"],
+        choices=["adversarial", "multilingual", "long-horizon", "memory"],
         default=None,
     )
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
     bench_parser.add_argument("--fixtures", default=None)
     bench_parser.add_argument("--json", action="store_true")
+    bench_parser.add_argument(
+        "--min-recall", default=None, help="memory suite: minimum single-hop recall@5 (0..1)"
+    )
     bench_parser.add_argument("--threshold", default=None)
     bench_parser.add_argument("--min-kappa", default=None)
     bench_parser.add_argument(
