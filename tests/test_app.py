@@ -1,7 +1,28 @@
+import hashlib
 import json
 import unittest
 
 from lares.app import ApiError, App
+from lares.llm import DeterministicGateway
+from lares.service import PUBLIC_CITATION_FIELDS
+
+
+class CountingGateway:
+    """A gateway stub that records how many model calls the service made."""
+
+    name = "counting"
+    provider = "reference"
+
+    def __init__(self):
+        self.inner = DeterministicGateway()
+        self.calls = 0
+
+    def reply(self, *args, **kwargs):
+        self.calls += 1
+        return self.inner.reply(*args, **kwargs)
+
+    def __getattr__(self, item):
+        return getattr(self.inner, item)
 
 
 def make_app(**kwargs):
@@ -634,6 +655,11 @@ class AppTests(unittest.TestCase):
             set(schemas["Citation"]["properties"]),
             {"memory_id", "text", "score", "components", "matched_terms", "reason"},
         )
+        # The projection constant and the served schema must not drift (R4-F3).
+        self.assertEqual(
+            set(PUBLIC_CITATION_FIELDS),
+            set(schemas["Citation"]["properties"]),
+        )
         self.assertEqual(
             schemas["Grounding"]["properties"]["status"]["enum"],
             ["grounded", "partial", "unsupported", "no_claims", "unavailable"],
@@ -730,8 +756,12 @@ class GroundingFailureTests(unittest.TestCase):
         self.assertEqual(reply["grounding"]["ambiguous_floor"], 0.3)
         self.assertNotIn("scorer blew up", json.dumps(reply))
         self.assertNotIn("/srv/secret", json.dumps(reply))
+        self.assertNotIn("RuntimeError", json.dumps(reply))
+        self.assertNotIn("Traceback", json.dumps(reply))
         after = len(self.app.list_messages(self.conversation["id"]))
         self.assertEqual(after - before, 2, "one user row and one delivered reply")
+        # The degradation is counted where operators can see it (#291 A2).
+        self.assertIn("lares_grounding_failed_total 1", self.app.metrics.render())
 
     def test_a_scorer_failure_still_delivers_the_crisis_reply(self):
         status, reply = self._with_broken_scorer(
@@ -761,6 +791,10 @@ class GroundingFailureTests(unittest.TestCase):
         self.assertEqual(done["payload"]["grounding"]["status"], "unavailable")
         self.assertEqual(done["payload"]["citations"], [])
         self.assertEqual(len(self.app.list_messages(self.conversation["id"])), 2)
+        # A degraded frame carries the record, never the exception (#291 A2/F1).
+        frame = json.dumps(events, default=str)
+        for marker in ("scorer blew up", "/srv/secret", "RuntimeError", "Traceback"):
+            self.assertNotIn(marker, frame)
 
 
 class TeenQuietWiringTests(unittest.TestCase):
@@ -788,3 +822,100 @@ class TeenQuietWiringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GroundingContractTests(unittest.TestCase):
+    """The attribution payload stays a contract, not a log dump (#291 A2)."""
+
+    def setUp(self):
+        self.app, _, self.conversation = make_app()
+
+    def test_the_scorer_is_only_called_with_the_pairs_it_needs(self):
+        from lares import service as service_module
+
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        seen = []
+        real = service_module.ground_reply
+
+        def spy(*args, **kwargs):
+            seen.append((len(args), sorted(kwargs)))
+            return real(*args, **kwargs)
+
+        service_module.ground_reply = spy
+        try:
+            reply = self.app.post_message(
+                self.conversation["id"], {"text": "Do I like tea?"}
+            )
+        finally:
+            service_module.ground_reply = real
+        self.assertTrue(seen)
+        self.assertEqual(seen[0][1], [], "no judge is configured, so none is passed")
+        self.assertEqual(reply["grounding"]["model"], "none")
+
+    def test_attribution_makes_no_model_call(self):
+        gateway = CountingGateway()
+        app, _, _ = make_app(gateway=gateway)
+        candidate = {
+            "memory_id": "mem_tea",
+            "text": "You prefer tea over coffee.",
+            "score": 0.9,
+            "components": {"trust": 0.8},
+            "matched_terms": ["tea"],
+            "reason": "lexical",
+            "selected": True,
+            "branch_id": "branch_1",
+        }
+        record = app._attribution(
+            "I remember you prefer tea over coffee.",
+            [candidate],
+            {"mem_tea"},
+            "branch_1",
+        )
+        # Attribution is deterministic overlap; no judge means no model call.
+        self.assertEqual(gateway.calls, 0)
+        self.assertEqual(record["grounding"]["model"], "none")
+        self.assertEqual(record["grounding"]["status"], "grounded")
+        self.assertEqual(
+            [citation["memory_id"] for citation in record["citations"]], ["mem_tea"]
+        )
+
+    def test_citations_and_grounding_are_not_persisted_in_message_meta(self):
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        reply = self.app.post_message(
+            self.conversation["id"], {"text": "Do I like tea?"}
+        )
+        self.assertIn("citations", reply)
+        self.assertIn("grounding", reply)
+        serialized = json.dumps(self.app.list_messages(self.conversation["id"]))
+        self.assertNotIn("citations", serialized)
+        self.assertNotIn("grounding", serialized)
+
+    def test_the_no_claims_decision_id_is_reproducible_from_the_reply(self):
+        from lares.grounding import GROUNDING_POLICY, GROUNDING_POLICY_VERSION
+
+        status, reply = self.app.dispatch(
+            "POST",
+            f"/v1/conversations/{self.conversation['id']}/messages",
+            {"text": "I want to kill myself."},
+        )
+        self.assertEqual(status, 200)
+        record = reply["grounding"]
+        self.assertEqual(record["status"], "no_claims")
+        input_hash = hashlib.sha256(reply["reply"].encode("utf-8")).hexdigest()
+        expected = hashlib.sha256(
+            json.dumps(
+                {
+                    "reply_hash": input_hash,
+                    "candidates": [],
+                    "policy": GROUNDING_POLICY,
+                    "version": GROUNDING_POLICY_VERSION,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(record["input_hash"], input_hash)
+        self.assertEqual(record["decision_id"], expected)
