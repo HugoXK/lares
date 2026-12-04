@@ -128,6 +128,21 @@ python3 -m lares serve --port 8787
 # creates ./lares.db
 ```
 
+## Generated Python SDK
+
+`sdks/python` is generated from `lares/openapi.json` and checked in. The
+generator uses only the standard library; the client it emits does too.
+
+```bash
+python3 scripts/gen_sdk.py          # regenerate after a spec change
+python3 scripts/gen_sdk.py --check  # fail on missing, stale, or hand-edited files
+make sdk-check                      # the same check through make
+```
+
+CI's `sdk` job runs `--check` on Python 3.12, and `make ci` includes
+`sdk-check`, so a route added without regenerating fails the build. See
+[`SDK.md`](SDK.md) for client usage.
+
 ## Docker
 
 ```bash
