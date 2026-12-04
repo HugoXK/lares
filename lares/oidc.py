@@ -85,6 +85,12 @@ def _reject() -> Unauthorized:
 
 
 def _classify(address: Address) -> str:
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        # IPv4-mapped IPv6 is judged by its IPv4 meaning: the IPv6 flags never
+        # report link-local for ``::ffff:169.254.169.254``, so the metadata
+        # spelling would otherwise land in "private" and pass the opt-in rule.
+        address = mapped
     if address.is_link_local:
         return "link-local"
     if address.is_multicast:

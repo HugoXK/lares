@@ -319,6 +319,41 @@ class OIDCTests(unittest.TestCase):
         self._assert_rejected("http://100.64.0.1/jwks.json", allow=True)
         self._assert_rejected("file:///etc/passwd", allow=True)
 
+    def test_ipv4_mapped_addresses_follow_their_ipv4_rules(self):
+        # R3 F1: ::ffff:169.254.169.254 reports is_link_local=False and
+        # is_private=True, so the mapped spelling reached the opt-in http
+        # branch and was fetched. Unmapping first puts it on the IPv4 rules.
+        for url in (
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[::ffff:127.0.0.1]/jwks.json",
+            "https://[::ffff:10.1.2.3]/jwks.json",
+        ):
+            self._assert_rejected(url, allow=True)
+        # The mapped private forms keep the IPv4 flag semantics over plaintext.
+        _validate_endpoint("http://[::ffff:127.0.0.1]:8080/jwks.json", allow_insecure_http=True)
+        _validate_endpoint("http://[::ffff:10.0.0.5]/jwks.json", allow_insecure_http=True)
+        # A mapped public address stays public (93.184.216.34 == 5db8:d822).
+        _validate_endpoint("https://[::ffff:5db8:d822]/jwks.json", allow_insecure_http=False)
+
+        # A DNS answer in the mapped form takes the same path.
+        answers = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:169.254.169.254", 80, 0, 0)),
+        ]
+        with mock.patch("lares.oidc.socket.getaddrinfo", return_value=answers):
+            self._assert_rejected("http://mapped.example/jwks.json", allow=True)
+
+    def test_mapped_metadata_jwks_uri_is_never_fetched(self):
+        # End to end: flag on, hostile jwks_uri spelled ::ffff:169.254.169.254.
+        self.server.jwks_uri_override = (
+            "http://[::ffff:169.254.169.254]/latest/meta-data/iam/security-credentials/"
+        )
+        with self.assertRaises(Unauthorized) as caught:
+            self._discovery_verifier().verify(self._token())
+        self.assertEqual(caught.exception.code, ENDPOINT_REJECTED)
+        self.assertEqual(self.server.jwks_hits, 0)
+        self.assertNotIn("169.254", json.dumps(caught.exception.to_payload()))
+
     def test_default_rejects_loopback_http_jwks_uri(self):
         # Card acceptance 1: the hostile jwks_uri is never fetched.
         verifier = self._discovery_verifier(allow_insecure_http=False)
