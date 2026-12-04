@@ -846,6 +846,13 @@ Fixes #329
 Evidence-Bundle: scratch/evidence/329
 ```
 
+A bundle cannot pin the commit that adds it: the file would have to contain the
+hash of the commit that contains it. The contract is therefore **the bundle
+commit is bundle-only**: the job pins `HEAD^`, verifies the bundle against that
+commit, and refuses when anything other than the named bundle directory changed
+between `HEAD^` and `HEAD`. Commit the code first, then the bundle alone, and
+name the bundle directory in the body.
+
 The job is a no-op for every other PR - if none of the closed issues carries
 `audit:required`, it prints `evidence gate: pass` / `... skipped` and exits 0
 without looking for a bundle, which is why it can be required from day one.

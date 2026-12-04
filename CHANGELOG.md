@@ -5,6 +5,11 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Evidence bundles that can actually be committed (#329)**: a bundle cannot
+  name the commit that adds it, so the `evidence` job now pins `HEAD^` and
+  requires the head to change only the named bundle directory. Verified against
+  that parent commit; a head that changes code after the pin fails naming
+  `commit`.
 - **OpenAI-compatible chat (#52)**: `POST /v1/chat/completions` serves the
   same turn path as the native message endpoint (persona, history, retrieval,
   safety, grounding, citations, persistence) behind the OpenAI request and

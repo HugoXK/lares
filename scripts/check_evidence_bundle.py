@@ -74,6 +74,66 @@ def labels_of(number: int, repo: str) -> Optional[Set[str]]:
     return {name for name in names.split(",") if name} if names else set()
 
 
+def _git(*arguments: str, cwd: Optional[Path] = None) -> str:
+    """One git call, refusing to hide a failure behind empty output."""
+
+    result = subprocess.run(
+        ["git", *arguments],
+        capture_output=True,
+        text=True,
+        cwd=str(cwd or REPO_ROOT),
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise RuntimeError(detail[-1] if detail else f"git {' '.join(arguments)} failed")
+    return result.stdout.strip()
+
+
+def resolve_parent_commit(
+    path: str, head: str, *, cwd: Optional[Path] = None
+) -> Tuple[Optional[str], Optional[str]]:
+    """The commit a bundle-only head may pin, or the reason it may not.
+
+    A bundle cannot pin the commit that adds it: the file's content would have
+    to name the hash the content produces. The contract is that the head is a
+    *bundle-only* commit on top of the commit the evidence is about. Anything
+    else is refused, because then the signature would cover code the tree no
+    longer contains.
+    """
+
+    root = Path(_git("rev-parse", "--show-toplevel", cwd=cwd)).resolve()
+    try:
+        relative = (root / path).resolve().relative_to(root).as_posix()
+    except ValueError:
+        return None, f"evidence: commit: `{path}` is outside the checkout at {root}"
+    try:
+        head_sha = _git("rev-parse", "HEAD", cwd=cwd).lower()
+        parent = _git("rev-parse", "HEAD^", cwd=cwd).lower()
+    except RuntimeError as error:
+        return None, f"evidence: commit: {error}"
+    expected = (head or "").strip().lower()
+    if expected and head_sha != expected:
+        return None, (
+            f"evidence: commit: the checkout is {head_sha}, but the event head is "
+            f"{expected}"
+        )
+    changed = [
+        name
+        for name in _git("diff", "--name-only", parent, head_sha, cwd=cwd).splitlines()
+        if name
+    ]
+    prefix = relative.rstrip("/") + "/"
+    outside = [name for name in changed if not name.startswith(prefix)]
+    if outside:
+        return None, (
+            f"evidence: commit: the head also changes `{outside[0]}`, so it is not a "
+            f"bundle-only commit on {parent}; commit the code first, then the bundle"
+        )
+    return parent, None
+
+
 def verify(path: str, commit: str) -> Tuple[int, str]:
     """Run the real ``lares evidence verify`` and hand its output to the gate."""
 
@@ -96,6 +156,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="issue number known to carry audit:required (repeatable); skips the API",
     )
     parser.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""))
+    parser.add_argument(
+        "--parent-commit",
+        action="store_true",
+        help=(
+            "verify against HEAD's parent and require the head to change only the "
+            "named bundle directory; a bundle cannot pin the commit that adds it"
+        ),
+    )
     parser.add_argument("--body", default=None, help="PR body file (default: environment)")
     args = parser.parse_args(argv)
 
@@ -120,7 +188,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if LABEL in labels:
                 required.add(number)
 
-    result = verdict(body, required, lambda path: verify(path, args.commit))
+    def verify_for(bundle: str) -> Tuple[int, str]:
+        commit = args.commit
+        if args.parent_commit:
+            commit, error = resolve_parent_commit(bundle, args.commit)
+            if error:
+                return 1, error
+        return verify(bundle, commit)
+
+    result = verdict(body, required, verify_for)
     for line in render(result):
         print(line)
     return result.exit_code
