@@ -1,11 +1,17 @@
 import unittest
+from unittest import mock
 
+from lares import grounding as grounding_module
 from lares.grounding import (
     SUPPORT_THRESHOLD,
+    _default_cases,
     claim_remainder,
+    evaluate_grounding,
+    format_grounding,
     ground_reply,
     is_claim,
     residue_remainder,
+    run_grounding_suite,
     split_sentences,
 )
 
@@ -1417,3 +1423,373 @@ class AbbreviationContinuationTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(split_sentences(text), pieces)
+
+
+class GroundingSuiteTests(unittest.TestCase):
+    """The labelled set that gates unsupported-claim detection (P16 A3).
+
+    The fixtures are second-person replies over first-person relics, which is
+    the shape the engine actually stores: a claim is read back as "You prefer
+    tea over coffee." while the memory text came from the user's "I prefer tea
+    over coffee.". The subject guard is part of the decision, so a fixture
+    written as "The keeper ..." would pin the wrong boundary.
+    """
+
+    TEA = "I prefer tea over coffee."
+    CITY = "I moved to Kyoto last spring."
+    CAT = "I adopted a cat named Miso."
+
+    # Measured from `len(_default_cases())` on the commit that added the suite
+    # (23 cases over 9 families), not a number carried over from the #255 head.
+    # Bump it in the same commit as any case you add: a grown set with a stale
+    # constant must fail here rather than silently widen the gate's denominator.
+    EXPECTED_CASE_COUNT = 23
+
+    def test_default_case_count_is_the_measured_value(self):
+        self.assertEqual(len(_default_cases()), self.EXPECTED_CASE_COUNT)
+        families = {case["family"] for case in _default_cases()}
+        self.assertEqual(len(families), 9)
+
+    def _case(self, sentence, relics, expected, family=None):
+        case = {
+            "sentence": sentence,
+            "candidates": [
+                candidate("mem_%s" % name, text) for name, text in relics
+            ],
+            "expected_supported": expected,
+        }
+        if family is not None:
+            case["family"] = family
+        return case
+
+    def _defaults(self):
+        cases = {
+            case["sentence"]: case for case in _default_cases()
+        }
+        return cases
+
+    def test_evaluate_counts_the_four_outcomes(self):
+        cases = [
+            self._case("You prefer tea over coffee.", [("tea", self.TEA)], True),
+            self._case("You moved to Kyoto last spring.", [("city", self.CITY)], True),
+            self._case(
+                "You own three motorcycles in Osaka.",
+                [("tea", self.TEA), ("city", self.CITY)],
+                False,
+            ),
+            # A deliberate false positive: the relic carries the sentence, but
+            # the label says it should have been flagged. The metrics and the
+            # failure list are only exercised by a case that misses both ways.
+            self._case(
+                "You prefer tea over coffee.",
+                [("tea", self.TEA)],
+                False,
+                family="trap",
+            ),
+        ]
+        report = evaluate_grounding(cases)
+        self.assertEqual(report["cases"], 4)
+        self.assertEqual(report["supported"], 2)
+        self.assertEqual(report["unsupported"], 1)
+        self.assertEqual(report["false_positives"], 1)
+        self.assertEqual(report["false_negatives"], 0)
+        self.assertEqual(report["precision"], 0.5)
+        self.assertEqual(report["recall"], 1.0)
+        self.assertEqual(report["accuracy"], 0.75)
+        self.assertEqual(
+            report["failures"],
+            [
+                {
+                    "sentence": "You prefer tea over coffee.",
+                    "expected_supported": False,
+                    "predicted_supported": True,
+                    "reason": "lexical coverage 1.000",
+                    "family": "trap",
+                }
+            ],
+        )
+
+    def test_evaluate_counts_a_false_negative_and_names_its_reason(self):
+        cases = [
+            self._case(
+                "You adopted a cat named Miso in Kyoto.",
+                [("cat", self.CAT), ("city", self.CITY)],
+                True,
+            )
+        ]
+        report = evaluate_grounding(cases)
+        self.assertEqual(report["false_negatives"], 1)
+        self.assertEqual(report["recall"], 0.0)
+        self.assertEqual(report["precision"], 1.0)
+        self.assertEqual(report["accuracy"], 0.0)
+        self.assertEqual(len(report["failures"]), 1)
+        failure = report["failures"][0]
+        self.assertFalse(failure["predicted_supported"])
+        self.assertIn("no single relic carries", failure["reason"])
+
+    def test_evaluate_an_empty_set_is_neutral_not_a_division_error(self):
+        report = evaluate_grounding([])
+        self.assertEqual(report["cases"], 0)
+        self.assertEqual(report["precision"], 1.0)
+        self.assertEqual(report["recall"], 1.0)
+        self.assertEqual(report["accuracy"], 0.0)
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(report["known_gaps"], [])
+        self.assertEqual(report["unevaluated"], [])
+        self.assertEqual(report["families"], {})
+
+    def test_evaluate_reports_per_family_numbers_that_add_up(self):
+        cases = [
+            self._case(
+                "You prefer tea over coffee.", [("tea", self.TEA)], True,
+                family="single",
+            ),
+            self._case(
+                "You moved to Kyoto last spring.", [("city", self.CITY)], True,
+                family="single",
+            ),
+            self._case(
+                "You own three motorcycles in Osaka.",
+                [("tea", self.TEA)], False, family="absent",
+            ),
+        ]
+        report = evaluate_grounding(cases)
+        self.assertEqual(set(report["families"]), {"single", "absent"})
+        single = report["families"]["single"]
+        self.assertEqual(single["cases"], 2)
+        self.assertEqual(single["supported"], 2)
+        self.assertEqual(single["precision"], 1.0)
+        self.assertEqual(single["recall"], 1.0)
+        absent = report["families"]["absent"]
+        self.assertEqual(absent["cases"], 1)
+        self.assertEqual(absent["unsupported"], 1)
+        self.assertEqual(absent["false_positives"], 0)
+        self.assertEqual(
+            sum(row["cases"] for row in report["families"].values()),
+            report["cases"],
+        )
+
+    def test_a_case_without_a_family_is_grouped_as_unlabelled(self):
+        cases = [self._case("You prefer tea over coffee.", [("tea", self.TEA)], True)]
+        report = evaluate_grounding(cases)
+        self.assertEqual(set(report["families"]), {"unlabelled"})
+
+    def test_default_cases_are_labelled_and_cover_both_classes(self):
+        cases = _default_cases()
+        self.assertGreaterEqual(len(cases), 20)
+        labels = set()
+        families = set()
+        for case in cases:
+            self.assertEqual(
+                set(case) - {"family", "known_gap"},
+                {"sentence", "candidates", "expected_supported"},
+            )
+            self.assertTrue(case["sentence"])
+            self.assertTrue(case["candidates"])
+            self.assertIsInstance(case["expected_supported"], bool)
+            self.assertTrue(case["family"])
+            labels.add(case["expected_supported"])
+            families.add(case["family"])
+        self.assertEqual(labels, {True, False})
+        self.assertGreaterEqual(len(families), 4)
+        gaps = [case for case in cases if case.get("known_gap")]
+        self.assertEqual(len(gaps), 1)
+        self.assertEqual(gaps[0]["family"], "framing")
+        self.assertIn("claim_remainder", gaps[0]["known_gap"])
+
+    def test_default_cases_pin_the_stricter_boundaries(self):
+        defaults = self._defaults()
+        # A sentence that is only carried by two relics together is not
+        # supported: the per-clause rule must not fall back to the union.
+        self.assertFalse(
+            defaults["You adopted a cat named Miso in Kyoto."]["expected_supported"]
+        )
+        # A detail the relic does not state is an addition, not coverage.
+        self.assertFalse(
+            defaults[
+                "You adopted a cat named Miso from a shelter."
+            ]["expected_supported"]
+        )
+        # The reported-speech frame is content carried by the relic; the miss
+        # is the unpeeled "told", recorded as a known gap instead of a gold
+        # label. Relabelling it unsupported would certify the false negative.
+        framing = defaults["You told me that you prefer tea over coffee."]
+        self.assertTrue(framing["expected_supported"])
+        self.assertIn("claim_remainder", framing["known_gap"])
+        # A second clause hanging off a supported one still has to be carried.
+        self.assertFalse(
+            defaults["You moved to Kyoto last spring and you love it."][
+                "expected_supported"
+            ]
+        )
+        # A greeting is peeled, so it does not dilute the clause behind it.
+        self.assertTrue(
+            defaults["hi I remember: you prefer tea over coffee."][
+                "expected_supported"
+            ]
+        )
+        self.assertTrue(
+            defaults["Good morning I remember: you prefer tea over coffee."][
+                "expected_supported"
+            ]
+        )
+
+    def test_every_default_case_still_lands_on_its_label(self):
+        # The gate alone (precision >= 0.8) would hide one flipped case: 16/17
+        # is still 0.941. Each case is pinned on its own, so a rule that drifts
+        # turns this red and names the family, not only moves an aggregate.
+        for case in _default_cases():
+            with self.subTest(sentence=case["sentence"]):
+                report = evaluate_grounding([case])
+                gap = case.get("known_gap")
+                if gap:
+                    self.assertEqual(report["failures"], [])
+                    self.assertEqual(len(report["known_gaps"]), 1)
+                    self.assertIn(gap, report["known_gaps"][0]["known_gap"])
+                else:
+                    self.assertEqual(report["failures"], [])
+                    self.assertEqual(report["known_gaps"], [])
+        report = run_grounding_suite()
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(report["false_positives"], 0)
+        self.assertEqual(report["false_negatives"], len(report["known_gaps"]))
+        for family, row in report["families"].items():
+            if family == "framing":
+                self.assertEqual(row["false_negatives"], 1)
+            else:
+                self.assertEqual(row["accuracy"], 1.0, family)
+
+    def test_a_known_gap_keeps_the_recall_it_costs_visible(self):
+        case = self._case(
+            "You adopted a cat named Miso in Kyoto.",
+            [("cat", self.CAT), ("city", self.CITY)],
+            True,
+            family="spliced",
+        )
+        case["known_gap"] = "the union rule is gone"
+        report = evaluate_grounding([case])
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(len(report["known_gaps"]), 1)
+        self.assertEqual(report["known_gaps"][0]["known_gap"], "the union rule is gone")
+        self.assertEqual(report["false_negatives"], 1)
+        self.assertEqual(report["recall"], 0.0)
+        self.assertEqual(report["accuracy"], 0.0)
+
+    def test_a_known_gap_that_stops_missing_is_not_reported(self):
+        case = self._case("You prefer tea over coffee.", [("tea", self.TEA)], True)
+        case["known_gap"] = "fixed upstream"
+        report = evaluate_grounding([case])
+        self.assertEqual(report["known_gaps"], [])
+        self.assertEqual(report["failures"], [])
+
+    def test_a_non_claim_is_unevaluated_not_a_correct_negative(self):
+        # The defect being kept out of the gate: a case the engine does not
+        # treat as a claim was not decided, so it must not be scored as a
+        # correctly flagged negative.
+        report = evaluate_grounding([self._case("Thanks!", [], False)])
+        self.assertEqual(report["cases"], 0)
+        self.assertEqual(report["unsupported"], 0)
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(len(report["unevaluated"]), 1)
+        self.assertIn("not a factual claim", report["unevaluated"][0]["reason"])
+
+    def test_run_grounding_suite_gates_on_unsupported_precision(self):
+        report = run_grounding_suite()
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["gate"], "unsupported precision >= 0.8")
+        self.assertGreaterEqual(report["precision"], 0.8)
+        self.assertGreater(report["cases"], 0)
+        self.assertEqual(report["false_negatives"], 1)
+        self.assertEqual(report["recall"], round(6 / 7, 6))
+        self.assertEqual(
+            sum(row["cases"] for row in report["families"].values()),
+            report["cases"],
+        )
+
+    def test_run_grounding_suite_fails_when_precision_drops(self):
+        # One deliberate false positive is the whole set: the gate is on
+        # unsupported precision, so it has to fail even on a one-case run.
+        trap = self._case(
+            "You prefer tea over coffee.", [("tea", self.TEA)], False, family="trap"
+        )
+        with mock.patch.object(grounding_module, "_default_cases", lambda: [trap]):
+            report = run_grounding_suite()
+        self.assertEqual(report["false_positives"], 1)
+        self.assertEqual(report["precision"], 0.0)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["gate"], "unsupported precision >= 0.8")
+
+    def test_gate_fails_when_claim_detection_is_switched_off(self):
+        # The other direction: with `claim_remainder` disabled nothing is a
+        # claim, so no labelled case is decided. That must not read as a
+        # perfect run -- it would be a vacuous pass. (`threshold=0.0` does not
+        # switch the claim gate off: coverage is still checked per clause.)
+        labelled = len(_default_cases())
+        with mock.patch.object(grounding_module, "claim_remainder", lambda s: None):
+            report = run_grounding_suite()
+        self.assertEqual(report["cases"], 0)
+        self.assertEqual(len(report["unevaluated"]), labelled)
+        self.assertFalse(report["passed"])
+
+    def test_format_grounding_names_every_family(self):
+        text = format_grounding(run_grounding_suite())
+        self.assertIn("precision=", text)
+        self.assertIn("cases", text)
+        for family in run_grounding_suite()["families"]:
+            self.assertIn(family, text)
+        self.assertIn("result     PASS", text)
+
+    def test_format_grounding_marks_known_gaps_and_unevaluated_cases(self):
+        text = format_grounding(run_grounding_suite())
+        self.assertIn(
+            "KNOWN GAP  expected=True predicted=False [framing] "
+            "You told me that you prefer tea over coffee.",
+            text,
+        )
+        self.assertIn("claim_remainder", text)
+        report = evaluate_grounding([self._case("Thanks!", [], False)])
+        report["passed"] = False
+        text = format_grounding(report)
+        self.assertIn("UNEVALUATED [unlabelled] Thanks!", text)
+        self.assertIn("result     FAIL", text)
+
+    def test_the_module_entry_point_runs_the_suite(self):
+        import pathlib
+        import subprocess
+        import sys
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+        completed = subprocess.run(
+            [sys.executable, "-m", "lares.grounding"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("family     ", completed.stdout)
+        self.assertIn("result     PASS", completed.stdout)
+
+    def test_format_grounding_lists_every_miss(self):
+        report = evaluate_grounding(
+            [
+                self._case(
+                    "You prefer tea over coffee.",
+                    [("tea", self.TEA)],
+                    True,
+                )
+            ]
+        )
+        report["passed"] = False
+        text = format_grounding(report)
+        self.assertIn("result     FAIL", text)
+        self.assertNotIn("MISS", text)
+        report["failures"] = [
+            {
+                "sentence": "You own three motorcycles.",
+                "expected_supported": True,
+                "predicted_supported": False,
+                "reason": "no supporting relic above 0.60",
+                "family": "single",
+            }
+        ]
+        self.assertIn("MISS       expected=True predicted=False", format_grounding(report))
