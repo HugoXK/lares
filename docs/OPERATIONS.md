@@ -899,6 +899,30 @@ missing secret fails the gate naming `key` rather than passing it. The key is
 created with `gh secret set LARES_EVIDENCE_KEY` and held by whoever builds
 bundles; sharing it is what lets a reviewer verify a bundle at all.
 
+A bundle cannot attest to the commit that contains it: adding the bundle
+changes the commit it names. So the rule is one step wider and still
+fail-closed - the bundle names a **code** commit, and everything between that
+commit and the PR head must be the bundle itself:
+
+1. the `commit` field inside the bundle is the one `lares evidence verify
+   --commit` checks, so signature, config hash and the claim are all verified
+   against the same value;
+2. that commit must be an ancestor of the PR head;
+3. every path in `git diff --name-only <commit>..<head>` must live under the
+   bundle directory.
+
+CI must therefore check out the full history *and* the PR head:
+`actions/checkout` with `fetch-depth: 0` and
+`ref: ${{ github.event.pull_request.head.sha }}`. With the default depth the
+runner holds a single commit (the merge ref), the attested commit is not in its
+object database, and the gate fails closed on every legitimate bundle - which is
+how `#357` first shipped and what its review blocked.
+
+Step 3 is the one that matters: a stale bundle cannot be reused, because
+whatever changed after it is code, not evidence. The gate names `evidence`
+when it fails there and `commit` when the attested commit is not in this
+history or is not an ancestor.
+
 The job is a no-op for every other PR - if none of the closed issues carries
 `audit:required`, it prints `evidence gate: pass` / `... skipped` and exits 0
 without looking for a bundle, which is why it can be required from day one.
@@ -907,12 +931,14 @@ The decision itself is `lares.ci_gate.verdict(body, required_numbers, verify)`,
 a pure function: the script only reads the PR body (`PR_BODY`, `PR_BODY_FILE`,
 or `GITHUB_EVENT_PATH`), asks GitHub which closed issues carry the label
 (`gh issue view --json labels`, with the job's token), and shells out to
-`lares evidence verify --commit "$GITHUB_SHA"`. Nothing in the decision needs
+`lares evidence verify --commit <the bundle's own commit>`, then asks `git`
+whether that commit is an ancestor of `$GITHUB_SHA` and whether the diff is
+evidence only. Nothing in the decision needs
 the network, which is why `tests/test_ci_gate.py` covers it with fixtures only.
 
 Failure is always pointed: the headline is `evidence gate: fail (<field>)` and
 the field is what disagreed - `bundle` when the `Evidence-Bundle:` line is
-missing or names a directory that does not verify, otherwise the field
+missing, `evidence` when code changed after the attested commit, otherwise the field
 `lares evidence verify` named (`commit`, `config_hash`, `signature`, `key`, ...).
 If the labels cannot be read at all (no token, no `gh`), the gate fails naming
 `labels` rather than assuming it does not apply.

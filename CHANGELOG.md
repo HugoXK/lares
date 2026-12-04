@@ -133,6 +133,11 @@ record.
   transaction-mode pooler no longer gets server-side `PREPARE`, exhaustion
   raises `PoolTimeout` instead of hanging, and `lares db check` reports the
   mode.
+- **Evidence bundles in the tree (#329 follow-up)**: a bundle cannot attest
+  to the commit that contains it, so the gate now verifies the bundle's own
+  commit, requires it to be an ancestor of the PR head, and requires the
+  diff between them to be evidence only. Without this, `audit:required` was
+  unmergeable by construction.
 - **Evidence gate (#329)**: a PR closing an `audit:required` issue now has to
   name `Evidence-Bundle: <dir>` in its body and that bundle has to verify
   for the commit under test; `lares.ci_gate.verdict` is the pure decision and

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Collection, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 # ``Fixes #12``, ``Closes #12, #13``, ``Resolves #12`` - the forms the repo uses.
 _CLOSER = re.compile(
@@ -86,10 +86,31 @@ def field_of(stderr: str) -> str:
     return match.group(1).lower() if match else DEFAULT_FIELD
 
 
+def evidence_only(paths: Iterable[str], directory: str) -> Tuple[bool, List[str]]:
+    """True when every changed path lives under ``directory`` (#329).
+
+    A bundle cannot attest to the commit that contains it, so the rule is: the
+    bundle names one *code* commit, and everything between that commit and the
+    PR head must be the bundle itself. This function is that second half, and
+    it is the half that stops a stale bundle from being reused - if the diff
+    touches code, it says so.
+    """
+
+    root = directory.strip().strip("/")
+    if not root:
+        return False, sorted(paths)
+    prefix = root + "/"
+    offenders = sorted(
+        path for path in paths if path != root and not path.startswith(prefix)
+    )
+    return (not offenders), offenders
+
+
 def verdict(
     body: str,
     required_numbers: Collection[int],
     verify: Callable[[str], Tuple[int, str]],
+    ancestry: Optional[Callable[[str], Tuple[bool, str, str]]] = None,
 ) -> GateResult:
     """Decide whether this PR may merge.
 
@@ -136,6 +157,17 @@ def verdict(
                 f"`{path}` does not verify: {reason}"
             ),
         )
+    if ancestry is not None:
+        ok, field, reason = ancestry(path)
+        if not ok:
+            return GateResult(
+                ok=False,
+                required=True,
+                field=field,
+                message=(
+                    f"`{path}` verifies, but it does not attest to this PR's code: {reason}"
+                ),
+            )
     return GateResult(
         ok=True,
         required=True,
