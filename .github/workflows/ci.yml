@@ -51,6 +51,17 @@ jobs:
           python -m pip install ruff
           ruff check .
 
+  sdk:
+    name: sdk drift (py3.12)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Generated Python SDK is in sync
+        run: python3 scripts/gen_sdk.py --check
+
   coverage:
     name: coverage
     runs-on: ubuntu-24.04

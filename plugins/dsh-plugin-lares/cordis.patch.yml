@@ -1,3 +1,15 @@
-# Skeleton only. The real patch will be generated when the bridge is wired.
-# See README.md for the planned mapping.
-[]
+# Enable the Lares bridge in a dsh profile.
+#
+# `apiKey` must be a scoped token created by `lares token create`; keep it out
+# of this file by overriding the layer in your profile or home
+# `cordis.patch.yml`. The bridge never makes a request without a key.
+- insert:
+    - id: lares
+      name: dsh-plugin-lares
+      config:
+        baseUrl: http://127.0.0.1:8787
+        characterId: ''
+        apiKey: ''
+        topK: 6
+        promptBudgetTokens: 400
+        timeoutMs: 10000
