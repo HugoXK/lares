@@ -889,7 +889,7 @@ def _webhooks(args: argparse.Namespace) -> int:
                         len(report["endpoints"]), report["active_endpoints"]
                     )
                 )
-                print("deliveries  {}".format(len(report["deliveries"])))
+                print("deliveries  {}".format(report["deliveries"]))
                 print("dlq         {}".format(report["dlq_depth"]))
                 print("replays     {}".format(report["replay_count"]))
                 print("failures    {}".format(report["failures"]))
@@ -910,7 +910,7 @@ def _webhooks(args: argparse.Namespace) -> int:
                 since = parse_window(args.since)
                 if since is None:
                     raise BadRequest("--since needs a timestamp")
-                deliveries = replay_since(repository, since)["deliveries"]
+                deliveries = replay_since(repository, since)
         finally:
             repository.close()
     except (BadRequest, ValueError) as error:
@@ -962,7 +962,7 @@ def _audit_webhooks(args: argparse.Namespace) -> int:
             len(report["endpoints"]), report["active_endpoints"]
         )
     )
-    print("deliveries  {}".format(len(report["deliveries"])))
+    print("deliveries  {}".format(report["deliveries"]))
     print("dlq         {}".format(report["dlq_depth"]))
     print("replays     {}".format(report["replay_count"]))
     print("failures    {}".format(report["failures"]))

@@ -846,6 +846,11 @@ sqlite3 lares.db ".backup 'lares-backup.db'"
 
 For Postgres, use your managed backup/PITR. Test restore regularly.
 
+A backup carries what the database carries: outbound webhook signing secrets
+(`webhook_endpoints.secret`) are stored in the clear because signing needs the
+key, not a verifier (ADR 0005). Encrypt backups and treat a restore target with
+the same care as the token store.
+
 ## Data subject requests (DSAR)
 
 `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase` are

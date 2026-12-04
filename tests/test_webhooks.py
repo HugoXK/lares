@@ -30,6 +30,7 @@ from lares.webhooks import (
     EVENT_CATALOG,
     MAX_SNIPPET,
     WebhookUrlError,
+    _default_transport,
     deliver_webhook,
     delivery_key,
     enqueue_event_deliveries,
@@ -55,6 +56,13 @@ VECTOR = "f592bbf3951cfc94e560eecfb5d9dd4da6b0fff2e626235f8ab4b54860925d0b"
 
 
 class SignatureTests(unittest.TestCase):
+    def test_non_ascii_v1_is_a_failed_verification_not_a_raise(self):
+        # ``hmac.compare_digest`` raises TypeError on non-ASCII str; a crafted
+        # consumer header must be a 401, never a 500.
+        self.assertFalse(
+            verify_signature(SECRET, BODY, f"t={TS},v1=é{VECTOR}", now=TS)
+        )
+
     def test_header_matches_the_published_vector(self):
         self.assertEqual(
             signature_header(SECRET, BODY, timestamp=TS), f"t={TS},v1={VECTOR}"
@@ -141,9 +149,25 @@ class SsrfGuardTests(unittest.TestCase):
             "100.64.0.1",
             "[::1]",
             "0.0.0.0",
+            # The same addresses with an IPv6 spelling: mapped, compatible,
+            # NAT64 and 6to4 all reach the v4 address underneath.
+            "[::ffff:127.0.0.1]",
+            "[::ffff:169.254.169.254]",
+            "[::ffff:10.0.0.1]",
+            "[::127.0.0.1]",
+            "[64:ff9b::7f00:1]",
+            "[2002:7f00:1::]",
         ):
             with self.subTest(host=host), self.assertRaises(WebhookUrlError):
                 validate_endpoint(f"https://{host}/hook")
+
+    def test_unparseable_port_is_a_refused_target_not_a_crash(self):
+        for url in (
+            "https://hooks.example.com:99999/hook",
+            "https://hooks.example.com:abc/hook",
+        ):
+            with self.subTest(url=url), self.assertRaises(WebhookUrlError):
+                validate_endpoint(url)
 
     def test_host_resolving_to_private_range_is_refused(self):
         with self.assertRaises(WebhookUrlError):
@@ -547,6 +571,40 @@ def _verify_documented(secret, body, header):
     return hmac.compare_digest(expected, signature)
 
 
+class _Redirecting(http.server.BaseHTTPRequestHandler):
+    """Answers 302 on ``/start`` and records whether ``/target`` was hit."""
+
+    def do_POST(self):
+        self.server.hits.append(self.path)
+        self.send_response(302)
+        self.send_header("Location", "/target")
+        self.end_headers()
+
+    def do_GET(self):
+        self.server.hits.append(self.path)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"INTERNAL-SECRET-TOKEN")
+
+    def log_message(self, *args):
+        pass
+
+
+class TransportTests(unittest.TestCase):
+    def test_a_redirect_is_answered_not_followed(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Redirecting)
+        server.hits = []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:{}/start".format(server.server_address[1])
+        status, snippet = _default_transport(url, BODY, {}, 5.0)
+        self.assertEqual(status, 302)
+        self.assertEqual(server.hits, ["/start"])
+        self.assertNotIn("INTERNAL-SECRET-TOKEN", snippet)
+
+
 class _Receiver(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -766,7 +824,7 @@ class DeliveryEngineTests(unittest.TestCase):
             self.repo.get_webhook_delivery(delivery["id"])["status"], "dead_letter"
         )
 
-    def test_dns_rebinding_to_private_is_refused_at_send_time(self):
+    def test_private_answer_at_send_time_is_refused(self):
         self.repo.save_webhook_endpoint(
             {
                 "id": "whe_internal",

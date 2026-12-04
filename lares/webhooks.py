@@ -4,10 +4,15 @@ The signature is HMAC-SHA256 over ``f"{timestamp}.{body}"`` so a consumer can
 verify the exact bytes it received: the delivery is signed after serialisation,
 never before, and a mutated body fails verification.
 
-The SSRF guard is evaluated at send time as well as at registration, because an
-endpoint registered before the guard existed still points at whatever it points
-at. Only ``https`` is accepted, the host is resolved, and loopback, private,
-link-local, multicast, reserved and cloud-metadata addresses are refused.
+The SSRF guard runs on every send attempt, because an endpoint registered
+before the guard existed still points at whatever it points at. Only ``https``
+is accepted, the host is resolved, and loopback, private, link-local, multicast,
+reserved and cloud-metadata addresses are refused, including their IPv6
+spellings (IPv4-mapped, NAT64, 6to4). Redirects are not followed: a ``30x`` is
+answered as an error, because a redirect target is a second, unvalidated URL.
+What the guard cannot see is a name that resolves public for its own lookup and
+private for the socket's: the transport connects to the name, not to a pinned
+address (#345).
 
 Everything here is dependency-free: ``hmac``, ``ipaddress``, ``socket``.
 """
@@ -44,12 +49,23 @@ _BLOCKED_V4 = (
     ipaddress.ip_network("240.0.0.0/4"),
 )
 _BLOCKED_V6 = (
+    ipaddress.ip_network("::/96"),  # deprecated IPv4-compatible, unmapped
     ipaddress.ip_network("::/128"),
     ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("64:ff9b::/96"),  # NAT64: 64:ff9b::/96 == 0.0.0.0/0
+    ipaddress.ip_network("2002::/16"),  # 6to4: 2002:xxxx:xxxx::/48 wraps IPv4
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
     ipaddress.ip_network("ff00::/8"),
 )
+
+# The default opener follows 30x, and the Location it follows is a URL the
+# guard never saw. Same shape as ``oidc._NoRedirectHandler``: fail instead.
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Turn every ``30x`` into an ``HTTPError`` instead of chasing it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 MAX_SNIPPET = 256
 
@@ -101,13 +117,23 @@ def verify_signature(
     if tolerance >= 0 and abs(now - timestamp) > tolerance:
         return False
     expected = signature_header(secret, body, timestamp=timestamp).split("v1=")[1]
-    return any(hmac.compare_digest(expected, version) for version in versions)
+    try:
+        return any(hmac.compare_digest(expected, version) for version in versions)
+    except TypeError:
+        # ``compare_digest`` refuses non-ASCII ``str``; a crafted header is a
+        # failed verification, never an exception in the consumer's request.
+        return False
 
 
 def _blocked(address: ipaddress._BaseAddress) -> bool:
-    if address.version == 4:
-        return any(address in network for network in _BLOCKED_V4)
-    return any(address in network for network in _BLOCKED_V6)
+    if address.version == 6:
+        # ``::ffff:169.254.169.254`` is the metadata address with an IPv6
+        # spelling, and the v6 flags never report it as link-local.
+        mapped = getattr(address, "ipv4_mapped", None)
+        if mapped is not None:
+            return _blocked(mapped)
+        return any(address in network for network in _BLOCKED_V6)
+    return any(address in network for network in _BLOCKED_V4)
 
 
 def validate_endpoint(url: str, *, resolver: Optional[Callable] = None) -> str:
@@ -137,7 +163,13 @@ def validate_endpoint(url: str, *, resolver: Optional[Callable] = None) -> str:
 
     lookup = resolver or socket.getaddrinfo
     try:
-        infos = lookup(host, parsed.port or 443, type=socket.SOCK_STREAM)
+        port = parsed.port or 443
+    except ValueError as error:
+        # ``urlsplit.port`` raises on ``:99999`` / ``:abc``; an unparseable
+        # port is a refused target, not a crash the caller must catch.
+        raise WebhookUrlError(f"webhook host {host} has an invalid port: {error}")
+    try:
+        infos = lookup(host, port, type=socket.SOCK_STREAM)
     except OSError as error:
         raise WebhookUrlError(f"webhook host {host} does not resolve: {error}")
     addresses = {info[4][0] for info in infos}
@@ -270,8 +302,9 @@ def _default_transport(
     """stdlib HTTP POST; a transport error is a retryable ``None`` status."""
 
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             return response.status, response.read(MAX_SNIPPET).decode(
                 "utf-8", "replace"
             )
