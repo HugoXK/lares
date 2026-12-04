@@ -41,6 +41,7 @@ from .repository import (
     OUTBOX_FIELDS,
     MigrationLockBusy,
     SqliteRepository,
+    _assert_evidence,
     _idempotency_keys_for_user,
     _json_references_user,
     _normalize_outbox_event,
@@ -1040,7 +1041,11 @@ class PostgresRepository(SqliteRepository):
         return [self._message_from_row(row) for row in rows]
 
     # ---------------------------------------------------------------- memories
-    def save_memory(self, memory: Memory) -> None:
+    def save_memory(
+        self, memory: Memory, *, require_evidence: bool = False
+    ) -> None:
+        if require_evidence:
+            _assert_evidence(memory)
         self._upsert(
             "memories",
             (
@@ -1061,6 +1066,12 @@ class PostgresRepository(SqliteRepository):
                 "meta",
                 "character_id",
                 "user_id",
+                "event_time",
+                "valid_from",
+                "valid_to",
+                "superseded_by",
+                "temporal_confidence",
+                "tombstoned_at",
             ),
             "id",
             (
@@ -1081,7 +1092,34 @@ class PostgresRepository(SqliteRepository):
                 json.dumps(memory.meta, ensure_ascii=False),
                 memory.meta.get("character_id"),
                 memory.meta.get("user_id"),
+                None if memory.event_time is None else float(memory.event_time),
+                float(memory.valid_from),
+                None if memory.valid_to is None else float(memory.valid_to),
+                memory.superseded_by,
+                float(memory.temporal_confidence),
+                None if memory.tombstoned_at is None else float(memory.tombstoned_at),
             ),
+        )
+
+    def _replace_row(
+        self,
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Any],
+        conflict: str = "id",
+    ) -> None:
+        """Postgres has no ``INSERT OR REPLACE``; share the SQLite contract."""
+
+        self._upsert(table, columns, conflict, values)
+
+    def link_episode_memory(self, episode_id: str, memory_id: str) -> None:
+        """Link idempotently; all columns are the conflict target, so DO NOTHING."""
+
+        self._upsert(
+            "episode_memories",
+            ("episode_id", "memory_id"),
+            ("episode_id", "memory_id"),
+            (episode_id, memory_id),
         )
 
     # ------------------------------------------------------------ relationships
@@ -2174,6 +2212,27 @@ class PostgresRepository(SqliteRepository):
                 "DELETE FROM events WHERE type != 'dsar.erased' AND "
                 + event_owner_predicate("%s", "(payload::jsonb ->> 'user_id')"),
                 (user_id, user_id),
+            ),
+            (
+                "episode_memories",
+                "DELETE FROM episode_memories WHERE episode_id IN "
+                "(SELECT id FROM episodes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s))",
+                (user_id,),
+            ),
+            (
+                "episodes",
+                "DELETE FROM episodes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id,),
+            ),
+            (
+                "write_decisions",
+                "DELETE FROM write_decisions WHERE user_id = %s OR "
+                "conversation_id IN (SELECT id FROM conversations "
+                "WHERE user_id = %s) OR memory_id IN "
+                "(SELECT id FROM memories WHERE (meta::jsonb ->> 'user_id') = %s)",
+                (user_id, user_id, user_id),
             ),
             (
                 "messages",
