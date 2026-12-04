@@ -26,6 +26,12 @@ record.
   dispatch `version`; a dispatch may retry a tag only when `inputs.version`
   equals that ref, and `gh release create` uses `--verify-tag` on the ref name.
   `scripts/check_release_workflow.py` pins the boundary.
+- **Signed evidence bundles (#328)**: `lares evidence create` writes
+  `bundle.json`/`bundle.sig` pinning a feature, a commit, a config hash,
+  before/after metrics, the replay command and the known limitations;
+  `lares evidence verify` recomputes the canonical hash and the HMAC-SHA256
+  signature and names the field that disagrees. Stdlib only, no network,
+  and the key never enters the bundle.
 - **Decision audit trail (#73)**: `decision.recorded` events now cover all
   three P0 decision points — memory write, retrieval, and safety refusal — with
   the memory-write record naming the rows it wrote. Retrieval records the

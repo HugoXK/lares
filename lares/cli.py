@@ -1356,6 +1356,61 @@ def _memory_undo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_metrics(pairs):
+    """Turn ``name=before:after`` arguments into the bundle's metrics object."""
+
+    from .evidence import EvidenceError
+
+    metrics = {}
+    for pair in pairs:
+        name, separator, rest = pair.partition("=")
+        before, _, after = rest.partition(":")
+        if not name or not separator:
+            raise EvidenceError(
+                f"--metric expects name=before:after, got {pair!r}", field="metrics"
+            )
+        metrics[name.strip()] = {"before": before.strip(), "after": after.strip()}
+    return metrics
+
+
+def _evidence(args: argparse.Namespace) -> int:
+    """Create or verify a signed evidence bundle (#328)."""
+
+    from .evidence import (
+        EvidenceError,
+        build_bundle,
+        load_key,
+        verify_bundle,
+        write_bundle,
+    )
+
+    try:
+        if args.action == "create":
+            bundle = build_bundle(
+                feature=args.feature,
+                commit=args.commit,
+                metrics=_parse_metrics(args.metric),
+                replay=args.replay,
+                known_limitations="; ".join(args.limitation),
+                config=args.config,
+            )
+            paths = write_bundle(args.out, bundle, load_key())
+            print(
+                f"wrote {paths['bundle']} and {paths['signature']}: "
+                f"{bundle.feature} @ {bundle.commit}"
+            )
+            return 0
+        payload = verify_bundle(args.directory, commit=args.commit, config=args.config)
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(f"verified {payload['feature']} @ {payload['commit']}")
+        return 0
+    except EvidenceError as error:
+        print(f"evidence: {error}", file=sys.stderr)
+        return 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -1668,6 +1723,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     audit_decisions_parser.add_argument("--json", action="store_true")
 
+    evidence_parser = subparsers.add_parser(
+        "evidence",
+        help="signed evidence bundles: pin a feature, a commit, and before/after metrics",
+    )
+    evidence_sub = evidence_parser.add_subparsers(dest="action")
+    evidence_create = evidence_sub.add_parser(
+        "create", help="write bundle.json and bundle.sig into a directory"
+    )
+    evidence_create.add_argument("--feature", required=True)
+    evidence_create.add_argument("--commit", required=True, help="full 40-hex sha")
+    evidence_create.add_argument(
+        "--config", default=None, help="config file to hash into the bundle"
+    )
+    evidence_create.add_argument(
+        "--metric",
+        dest="metric",
+        action="append",
+        default=[],
+        help="before/after measurement as name=before:after (repeatable)",
+    )
+    evidence_create.add_argument(
+        "--replay", default="", help="the command a reader runs to reproduce it"
+    )
+    evidence_create.add_argument(
+        "--limitation",
+        dest="limitation",
+        action="append",
+        default=[],
+        help="a known limitation, repeatable",
+    )
+    evidence_create.add_argument("--out", required=True)
+    evidence_verify = evidence_sub.add_parser(
+        "verify", help="recompute the hash and check the signature"
+    )
+    evidence_verify.add_argument("directory")
+    evidence_verify.add_argument(
+        "--commit", default=None, help="expected commit (defaults to git HEAD)"
+    )
+    evidence_verify.add_argument(
+        "--config", default=None, help="recompute config_hash from this file"
+    )
+    evidence_verify.add_argument("--json", action="store_true")
+
     eval_parser = subparsers.add_parser(
         "eval",
         help="read the eval registry: suites, fixture hashes, thresholds, last run",
@@ -1702,6 +1800,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     import_parser.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.command == "evidence":
+        return _evidence(args)
+
     if args.command == "demo":
         return demo()
     if args.command == "ask":
