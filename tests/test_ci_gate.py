@@ -159,6 +159,14 @@ class WorkflowWiringTests(unittest.TestCase):
             "LARES_EVIDENCE_KEY: ${{ secrets.LARES_EVIDENCE_KEY }}", self.text
         )
 
+    def test_the_checkout_holds_the_objects_the_ancestry_check_needs(self):
+        # #357's first review: with the default depth the runner holds one
+        # commit, so every real bundle failed closed on "not in this checkout".
+        job = self.text.split("  evidence:\n", 1)[1]
+        checkout = job.split("actions/checkout", 1)[1].split("- uses:", 1)[0]
+        self.assertIn("fetch-depth: 0", checkout)
+        self.assertIn("ref: ${{ github.event.pull_request.head.sha }}", checkout)
+
     def test_the_job_can_read_issue_labels(self):
         self.assertIn("issues: read", self.text)
         self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", self.text)

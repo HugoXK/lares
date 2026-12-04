@@ -911,6 +911,13 @@ commit and the PR head must be the bundle itself:
 3. every path in `git diff --name-only <commit>..<head>` must live under the
    bundle directory.
 
+CI must therefore check out the full history *and* the PR head:
+`actions/checkout` with `fetch-depth: 0` and
+`ref: ${{ github.event.pull_request.head.sha }}`. With the default depth the
+runner holds a single commit (the merge ref), the attested commit is not in its
+object database, and the gate fails closed on every legitimate bundle - which is
+how `#357` first shipped and what its review blocked.
+
 Step 3 is the one that matters: a stale bundle cannot be reused, because
 whatever changed after it is code, not evidence. The gate names `evidence`
 when it fails there and `commit` when the attested commit is not in this
