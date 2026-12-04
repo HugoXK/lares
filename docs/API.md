@@ -132,6 +132,23 @@ JSON-RPC 2.0 on stdin/stdout. The server is process-bound to one tenant
 [`MCP.md`](MCP.md) for the protocol, tool schemas, resources, and audit command.
 
 
+## Python SDK
+
+The checked-in Python client in `sdks/python` is generated from this document,
+uses only the standard library, and covers every method below. See
+[`SDK.md`](SDK.md) for install, pagination, retries, streaming, and errors.
+
+```bash
+export PYTHONPATH="$PWD/sdks/python:$PYTHONPATH"
+```
+
+```python
+from lares_sdk import LaresClient
+
+client = LaresClient("http://127.0.0.1:8787", token="dev-secret")
+print(client.get_health()["status"])
+```
+
 ## Authentication
 
 Authentication is disabled when neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is

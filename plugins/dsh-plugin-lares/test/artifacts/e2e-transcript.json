@@ -1,0 +1,68 @@
+{
+  "turns": [
+    {
+      "turn": 2,
+      "decision": "reject",
+      "labels": [
+        "minor"
+      ]
+    },
+    {
+      "turn": 2,
+      "decision": "allow",
+      "prompt_hash": "7dd4f434863029eecfce4652c6c798dc6ed416853d5b7ccb7daa672e1ad82a49"
+    }
+  ],
+  "tool_calls": [
+    {
+      "tool": "relic_write",
+      "value": {
+        "memory_id": "498ffc4617ad47b9ab5e3e07d5fb87ac",
+        "text": "I prefer jasmine tea in the evening.",
+        "kind": "preference",
+        "source_turn": 1,
+        "source_id": "msg_1",
+        "decision_id": "dec_5d0c7b847a2e4363",
+        "trace_id": "9ad649968aef2812b831bbe7aa8067b9"
+      }
+    },
+    {
+      "tool": "relic_search",
+      "value": {
+        "character_id": "lar_1ee72e385dd2",
+        "query": "jasmine tea",
+        "citations": [
+          {
+            "memory_id": "498ffc4617ad47b9ab5e3e07d5fb87ac",
+            "text": "I prefer jasmine tea in the evening.",
+            "score": 0.712132
+          },
+          {
+            "memory_id": "410c8995bc5147d4be0eb0edaca0cb2b",
+            "text": "I prefer jasmine tea in the evening.",
+            "score": 0.687132
+          }
+        ],
+        "prompt_hash": "7dd4f434863029eecfce4652c6c798dc6ed416853d5b7ccb7daa672e1ad82a49",
+        "trace_id": "9ad649968aef2812b831bbe7aa8067b9"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "source": "persona_render",
+      "prompt": "## Persona\n## identity\nName: Aurelia\n\n## voice\nYou are Aurelia, a warm companion who notices small details and keeps promises.\n\n## Relics\n- [relic:498ffc4617ad47b9ab5e3e07d5fb87ac] I prefer jasmine tea in the evening.\n- [relic:410c8995bc5147d4be0eb0edaca0cb2b] I prefer jasmine tea in the evening.",
+      "prompt_hash": "7dd4f434863029eecfce4652c6c798dc6ed416853d5b7ccb7daa672e1ad82a49",
+      "tokens": 75
+    }
+  ],
+  "errors": [],
+  "character_id": "lar_1ee72e385dd2",
+  "conversation_id": "conv_416eaa42d802",
+  "trace_ids": {
+    "turn_1": "9ad649968aef2812b831bbe7aa8067b9",
+    "turn_2": "198e91ac4e06311d475ce5806bbf9f7b"
+  },
+  "base_url": "http://127.0.0.1:<port>",
+  "token": "<scoped key>"
+}
