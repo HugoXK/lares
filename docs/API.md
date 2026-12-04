@@ -54,6 +54,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |
 | POST | `/v1/memories/:id/unpin` | unpin a relic |
+| POST | `/v1/memories/bulk/preview` | preview a bulk patch/delete, sign a token |
 | GET | `/v1/relationships/:characterId` | affinity and level |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history; `character_id=` |
@@ -122,6 +123,36 @@ Every response may carry `X-Lares-Trace-Id`; a valid inbound 32-hex value
 becomes the request trace id (with a fresh span) and is echoed, and the turn
 trace inherits it. Invalid values are ignored. When `LARES_TRACE_ENABLED=0`
 the header is neither read nor emitted.
+
+### Bulk preview
+
+`POST /v1/memories/bulk/preview` names explicit ids (no filter language) and
+returns what a bulk patch or delete would change, without writing anything:
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/v1/memories/bulk/preview \
+  -H 'Content-Type: application/json' \
+  -d '{"operation":"patch","ids":["mem_a","mem_b"],"patch":{"pinned":true}}'
+```
+
+- `ids` are at most 400 entries; at most 200 matched relics are previewed and
+  the rest is reported with `"truncated": true`. Ids that are missing, not
+  `active`, or owned by a character the caller cannot see are listed in
+  `skipped` and never disclosed further.
+- `patch` accepts `text`, `importance` (0-1) and `pinned`; any other key is
+  `400 invalid_request`.
+- The response carries `operation`, `matched`, `samples` (at most 20), `diffs`
+  (at most 50, each with `before`/`after`), `skipped`, `patch`, and a signed
+  `token` that expires in 300 seconds. The token binds the operation, the
+  sorted ids, a SHA-256 of each row's canonical state, the tenant and the
+  principal; it carries ids and hashes, never relic text.
+- The preview writes nothing at all, not even an event row, so calling it twice
+  is free and cannot change what the second call shows.
+
+The peer call that applies such a token (`PATCH`/`DELETE /v1/memories/bulk`)
+ships in its own change; the token format above is what it verifies. Control
+tokens sign with the service's `auth_secret`, and a deployment without one
+answers `503 controls_unavailable` rather than running an unsigned preview.
 
 ## MCP (stdio)
 

@@ -10,6 +10,13 @@ import unittest
 from unittest.mock import patch
 
 from lares import cli
+from lares.auth import (
+    ControlTokenExpired,
+    ControlTokenInvalid,
+    authenticate,
+    sign_control,
+    verify_control,
+)
 from lares.controls import (
     UNDO_EXPIRED,
     UNDO_NOTHING,
@@ -24,6 +31,67 @@ from lares.controls import (
 )
 from lares.memory import Memory, new_memory, tombstone
 from lares.repository import InMemoryRepository, SqliteRepository
+
+
+class ControlTokenTests(unittest.TestCase):
+    """#358: the ``c1.`` token a bulk preview hands back, and nothing more."""
+
+    def test_a_signed_token_round_trips_its_payload(self):
+        token, expires_at = sign_control(
+            {"op": "patch", "ids": ["mem_a", "mem_b"]}, "secret", ttl=60, now=1000
+        )
+        self.assertTrue(token.startswith("c1."))
+        self.assertEqual(expires_at, 1060)
+        claims = verify_control(token, "secret", now=1001)
+        self.assertEqual(claims["op"], "patch")
+        self.assertEqual(claims["ids"], ["mem_a", "mem_b"])
+        self.assertEqual((claims["iat"], claims["exp"]), (1000, 1060))
+
+    def test_the_ttl_is_set_by_the_signer_not_the_payload(self):
+        token, expires_at = sign_control(
+            {"op": "delete", "exp": 9999999999}, "secret", ttl=30, now=1000
+        )
+        self.assertEqual(expires_at, 1030)
+        self.assertEqual(verify_control(token, "secret", now=1000)["exp"], 1030)
+
+    def test_a_tampered_body_fails_the_signature(self):
+        token, _ = sign_control({"op": "patch", "ids": ["mem_a"]}, "secret", now=1000)
+        prefix, body, signature = token.split(".")
+        forged = prefix + "." + body[:-2] + ("AA" if body[-2:] != "AA" else "BB") + "."
+        forged += signature
+        with self.assertRaises(ControlTokenInvalid) as caught:
+            verify_control(forged, "secret", now=1001)
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code), (400, "invalid_token")
+        )
+
+    def test_a_token_signed_with_another_secret_is_invalid(self):
+        token, _ = sign_control({"op": "patch"}, "secret", now=1000)
+        with self.assertRaises(ControlTokenInvalid):
+            verify_control(token, "another-secret", now=1000)
+
+    def test_an_expired_token_raises_its_own_error(self):
+        token, _ = sign_control({"op": "patch"}, "secret", ttl=30, now=1000)
+        with self.assertRaises(ControlTokenExpired) as caught:
+            verify_control(token, "secret", now=1031)
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code), (410, "preview_expired")
+        )
+        self.assertNotIsInstance(caught.exception, ControlTokenInvalid)
+
+    def test_a_malformed_token_is_invalid(self):
+        for bad in ("", "nope", "c1.only-two", "c1.a.b.c", "v1.a.b"):
+            with self.subTest(token=bad):
+                with self.assertRaises(ControlTokenInvalid):
+                    verify_control(bad, "secret", now=1000)
+
+    def test_a_control_token_never_authenticates(self):
+        token, _ = sign_control({"sub": "admin", "roles": ["admin"]}, "secret", now=1000)
+        with self.assertRaises(Exception) as caught:
+            authenticate(
+                {"Authorization": "Bearer " + token}, auth_secret="secret"
+            )
+        self.assertEqual(getattr(caught.exception, "status", None), 401)
 
 
 class PatternNormalizeTests(unittest.TestCase):

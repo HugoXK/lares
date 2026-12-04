@@ -1,9 +1,13 @@
 import hashlib
 import json
 import unittest
+from unittest import mock
 
+from lares import service
 from lares.app import ApiError, App
+from lares.auth import verify_control
 from lares.llm import DeterministicGateway
+from lares.memory import new_memory, tombstone
 from lares.service import PUBLIC_CITATION_FIELDS
 
 
@@ -983,3 +987,117 @@ class GroundingContractTests(unittest.TestCase):
         ).hexdigest()
         self.assertEqual(record["input_hash"], input_hash)
         self.assertEqual(record["decision_id"], expected)
+
+
+class BulkPreviewTests(unittest.TestCase):
+    """#358: preview a bulk patch/delete, sign a token, write nothing."""
+
+    def setUp(self):
+        self.app, self.character, self.conversation = make_app(
+            token="bulk-token", auth_secret="bulk-secret"
+        )
+        self.headers = {"Authorization": "Bearer bulk-token"}
+        self.ids = []
+        for index in range(3):
+            memory = new_memory(
+                "preference",
+                "relic %d" % index,
+                importance=0.4,
+                branch_id="main",
+                meta={"character_id": self.character["id"]},
+            )
+            self.app.repo.save_memory(memory)
+            self.ids.append(memory.id)
+
+    def _preview(self, app=None, **body):
+        return (app or self.app).dispatch(
+            "POST", "/v1/memories/bulk/preview", body, self.headers
+        )
+
+    def _snapshot(self):
+        return {
+            memory_id: self.app.repo.get_memory(memory_id).to_dict()
+            for memory_id in self.ids
+        }
+
+    def test_preview_returns_diffs_and_a_token_without_writing(self):
+        before = self._snapshot()
+        events = len(self.app.list_events())
+
+        status, body = self._preview(
+            operation="patch", ids=self.ids, patch={"pinned": True, "importance": 0.9}
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["operation"], "patch")
+        self.assertEqual(body["matched"], 3)
+        self.assertFalse(body["truncated"])
+        self.assertEqual(len(body["samples"]), 3)
+        self.assertEqual(len(body["diffs"]), 3)
+        self.assertTrue(all(diff["after"]["pinned"] for diff in body["diffs"]))
+        self.assertEqual(body["patch"], {"importance": 0.9, "pinned": True})
+        self.assertTrue(body["token"].startswith("c1."))
+        self.assertGreater(body["expires_at"], 0)
+        # Zero writes: not the rows, and not even an audit event.
+        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(len(self.app.list_events()), events)
+
+        claims = verify_control(body["token"], "bulk-secret")
+        self.assertEqual(claims["op"], "patch")
+        self.assertEqual(claims["ids"], self.ids)
+        self.assertEqual(claims["tid"], "default")
+        self.assertEqual(claims["sub"], "service")
+
+    def test_preview_delete_points_at_the_tombstone_without_writing(self):
+        before = self._snapshot()
+
+        status, body = self._preview(operation="delete", ids=self.ids[:2])
+
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [diff["after"]["status"] for diff in body["diffs"]],
+            ["tombstoned", "tombstoned"],
+        )
+        self.assertEqual(self._snapshot(), before)
+
+    def test_preview_skips_unknown_inactive_and_invisible_ids(self):
+        inactive = self.app.repo.get_memory(self.ids[2])
+        tombstone(inactive)
+        self.app.repo.save_memory(inactive)
+        foreign = new_memory(
+            "preference", "foreign", branch_id="main", meta={"character_id": "lar_missing"}
+        )
+        self.app.repo.save_memory(foreign)
+
+        status, body = self._preview(
+            operation="delete",
+            ids=[self.ids[0], "mem_missing", self.ids[2], foreign.id],
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["matched"], 1)
+        self.assertEqual(
+            body["skipped"], ["mem_missing", self.ids[2], foreign.id]
+        )
+
+    def test_preview_rejects_an_unknown_patch_key(self):
+        status, body = self._preview(
+            operation="patch", ids=self.ids, patch={"text": "x", "secret": "y"}
+        )
+        self.assertEqual((status, body["error"]["code"]), (400, "invalid_request"))
+
+    def test_preview_rejects_an_unknown_operation(self):
+        status, body = self._preview(operation="rewrite", ids=self.ids)
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "bad_request")
+
+    def test_preview_without_an_auth_secret_refuses_to_sign(self):
+        unsigned, _, _ = make_app(token="bulk-token")
+        status, body = self._preview(app=unsigned, operation="delete", ids=[])
+        self.assertEqual((status, body["error"]["code"]), (503, "controls_unavailable"))
+
+    def test_preview_caps_the_matched_set_and_says_it_truncated(self):
+        with mock.patch.object(service, "BULK_MAX_MEMORIES", 2):
+            status, body = self._preview(operation="delete", ids=self.ids)
+        self.assertEqual((status, body["matched"], body["truncated"]), (200, 2, True))
+        self.assertEqual(len(body["diffs"]), 2)

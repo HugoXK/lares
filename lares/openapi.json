@@ -1322,6 +1322,69 @@
         }
       }
     },
+    "/v1/memories/bulk/preview": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Preview a bulk patch or delete and sign a confirmation token",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "operation",
+                  "ids"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "patch",
+                      "delete"
+                    ]
+                  },
+                  "ids": {
+                    "type": "array",
+                    "maxItems": 400,
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "patch": {
+                    "type": "object",
+                    "properties": {
+                      "text": {
+                        "type": "string",
+                        "maxLength": 8000
+                      },
+                      "importance": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "pinned": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Matched rows, samples, diffs and a token that expires in 300s"
+          },
+          "400": {
+            "description": "Bad operation, ids or patch keys"
+          }
+        }
+      }
+    },
     "/v1/dsar/{userId}/export": {
       "get": {
         "tags": [

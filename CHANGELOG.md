@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Bulk preview (#358)**: `POST /v1/memories/bulk/preview` names explicit ids
+  (at most 400, at most 200 matched) and returns the per-row diff plus a `c1.`
+  HMAC token that expires in 300s, without writing anything — not even an
+  event. The token binds the operation, the sorted ids, a SHA-256 of each row's
+  canonical state, the tenant and the principal, and carries no relic text; it
+  passes the same character guard as the single-id routes. A deployment without
+  `auth_secret` gets `503 controls_unavailable` instead of an unsigned preview.
+  The execute half (`PATCH`/`DELETE /v1/memories/bulk` and `lares memory bulk`)
+  follows in its own change.
 - **OpenAI-compatible chat (#52)**: `POST /v1/chat/completions` serves the
   same turn path as the native message endpoint (persona, history, retrieval,
   safety, grounding, citations, persistence) behind the OpenAI request and
