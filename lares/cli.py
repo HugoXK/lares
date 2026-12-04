@@ -1205,6 +1205,45 @@ def _character(args: argparse.Namespace) -> int:
     return 3 if args.action == "import" else exit_code(findings)
 
 
+def _memory_undo(args: argparse.Namespace) -> int:
+    """Undo the most recent memory write inside the 24h window (#300)."""
+
+    from .config import Config
+    from .controls import UNDO_EXPIRED, UndoError, undo_last_write
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        result = undo_last_write(repository, character_id=args.character)
+    except UndoError as error:
+        if args.json:
+            print(json.dumps(error.to_dict(), sort_keys=True))
+        else:
+            print(f"error: {error.code}: {error.message}", file=sys.stderr)
+        return 3 if error.code == UNDO_EXPIRED else 2
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        changed = (
+            "removed {}".format(result["memory_id"])
+            if result["action"] == "delete"
+            else "restored {} ({})".format(
+                result["memory_id"], result["memory"]["status"]
+            )
+        )
+        print(
+            "undone: {} — written {:.0f}s ago, window {:.0f}s; trace {}".format(
+                changed,
+                result["age_seconds"],
+                result["window_seconds"],
+                result["trace"]["id"],
+            )
+        )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -1334,6 +1373,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     replay_parser = events_sub.add_parser("replay", help="re-deliver selected events")
     replay_parser.add_argument("ids", nargs="+")
     replay_parser.add_argument("--json", action="store_true")
+
+    # ``lares memory <sub>`` is one subcommand group (#300, card 1 of the P17
+    # controls series). Later cards only add their own subparser here.
+    memory_parser = subparsers.add_parser(
+        "memory",
+        help="memory controls (undo the last write)",
+        description=(
+            "Memory controls. `undo` reverses the most recent memory write while "
+            "it is still inside the 24h undo window."
+        ),
+    )
+    memory_sub = memory_parser.add_subparsers(dest="action")
+    memory_undo_parser = memory_sub.add_parser(
+        "undo",
+        help="reverse the last memory write inside the 24h window",
+        description=(
+            "Reverse the most recent write when it happened at most "
+            "UNDO_WINDOW_SECONDS (24h) ago: an overwrite gets its previous "
+            "fields back, a create is removed. Errors are explicit and leave "
+            "the data untouched: exit 2 `undo_nothing` when no undo record "
+            "exists, exit 3 `undo_expired` when the window has closed."
+        ),
+    )
+    memory_undo_parser.add_argument(
+        "--character", default=None, help="only consider this character's memories"
+    )
+    memory_undo_parser.add_argument("--json", action="store_true")
 
     usage_parser = subparsers.add_parser(
         "usage", help="report token and cost totals from the usage ledger"
@@ -1682,6 +1748,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "events":
         return _events(args)
+
+    if args.command == "memory":
+        if args.action == "undo":
+            return _memory_undo(args)
+        memory_parser.print_help()
+        return 2
 
     parser.print_help()
     return 0
