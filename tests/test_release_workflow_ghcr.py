@@ -1,0 +1,33 @@
+"""Release blockers that fire before a tag produces any artifact.
+
+The first `v0.1.0` run died twice: GHCR rejects an uppercase owner in the
+repository name, and the SBOM step wrote into a directory that did not exist.
+These are textual invariants because both failures happen before any Python
+code under test can be imported.
+"""
+from pathlib import Path
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+
+
+def test_ghcr_repository_name_is_lowercased() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    # GHCR rejects an uppercase owner; the image tag, attestation subject and
+    # signature must all name the same computed repository.
+    assert "ghcr.io/${{ github.repository }}" not in text
+    assert "ghcr.io/${GITHUB_REPOSITORY,,}" in text
+    assert "tags: ${{ steps.meta.outputs.name }}:${{ env.VERSION }}" in text
+    assert "subject-name: ${{ steps.meta.outputs.name }}" in text
+
+
+def test_sbom_directory_exists_before_cyclonedx_writes_it() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    index = text.index("cyclonedx-py environment")
+    assert "mkdir -p sbom" in text[:index]
+
+
+def test_dispatch_can_name_the_tag_it_publishes() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "VERSION: ${{ inputs.version || github.ref_name }}" in text
+    assert 'gh release create "${VERSION}"' in text
+    assert 'if [[ "${VERSION}" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]' in text
