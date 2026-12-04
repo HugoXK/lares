@@ -10,14 +10,26 @@
     },
     "./package.json": "./package.json"
   },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24",
+    "dsh": ">=0.2.1-0 <0.3.0"
+  },
+  "scripts": {
+    "test": "node --test test/e2e.test.mjs"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "*",
-    "@deepseek-ai/dsh": "*"
+    "@deepseek-ai/cordis": "~4.0.5",
+    "@deepseek-ai/dsh": ">=0.2.1-0 <0.3.0"
   },
   "license": "Apache-2.0",
   "private": true

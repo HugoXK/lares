@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean release-dry-run
+.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -19,6 +19,7 @@ help:
 	@echo "  make worker    run the durable job worker"
 	@echo "  make maintain  run memory maintenance (decay + consolidation)"
 	@echo "  make lint      run ruff if installed"
+	@echo "  make sdk-check  fail when the checked-in generated SDK is stale"
 	@echo "  make fmt       format with ruff if installed"
 	@echo "  make docker    build the container image"
 	@echo "  make docker-run  run via docker compose"
@@ -104,13 +105,18 @@ lint:
 fmt:
 	@command -v ruff >/dev/null 2>&1 && ruff format . || echo "ruff not installed; skipping"
 
+# The generated SDK is checked in. Regenerate with `python3 scripts/gen_sdk.py`
+# after changing the API; this target (and CI's `sdk` job) fail on drift.
+sdk-check:
+	python3 scripts/gen_sdk.py --check
+
 docker:
 	docker build -t lares:local .
 
 docker-run:
 	docker compose up --build
 
-ci: lint test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-gate bench-calibrate coverage
+ci: lint sdk-check test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-gate bench-calibrate coverage
 
 # #71: build the release artifacts locally and lint the release workflow. No
 # tag, no network: setuptools' PEP 517 hooks build straight from the tree, so

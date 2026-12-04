@@ -18,6 +18,32 @@ record.
   headers name the turn and citations; native streaming metadata gains the same
   two ids. No new dependency: the SDK example is dev-only and the suite skips
   cleanly when `openai` is absent.
+- **dsh plugin (#50)**: `plugins/dsh-plugin-lares` is wired against a real
+  `lares serve`: `relic_search` reads scored relics from `POST /v1/retrieve`,
+  `relic_write` uses the provenance-checked `POST /v1/characters/:id/memories`
+  (a missing `source_turn_id` is a `400`), and `persona_render` returns the
+  exact prompt plus its SHA-256. `ctx.systemPrompt` gains a stable
+  `lares.persona` section with a budgeted `## Relics` block truncated on relic
+  boundaries, and `agent/pre-step` screens each turn through
+  `POST /v1/safety/screen`, refusing blocked input and refreshing relics on
+  allow. Every call sends a deterministic `X-Lares-Trace-Id` derived from the
+  session and turn; the service accepts that header (a valid 32-hex value
+  becomes the request trace id with a fresh span, invalid values are ignored,
+  and `LARES_TRACE_ENABLED=0` neither reads nor emits it). The bridge maps
+  401/429/5xx to typed tool errors carrying only the key prefix, and
+  `test/e2e.test.mjs` starts the real service and commits its transcript.
+  `canon_check`, `ctx.jobs`, `llm/stream`, and session replay stay deferred.
+- **Generated Python SDK (#54)**: `scripts/gen_sdk.py` renders a stdlib-only
+  client and models package into `sdks/python` from the checked-in
+  `lares/openapi.json`, with a generated `OPERATIONS.md` name map and a
+  spec-version/SHA-256 header on every file. `python3 scripts/gen_sdk.py
+  --check` fails on a missing, stale, or hand-edited file; a new `sdk` CI job
+  and `make sdk-check` run it. The client covers every generated operation,
+  follows `next_cursor` with a hard page cap, retries only idempotent methods
+  with `Retry-After` and jittered backoff, carries typed errors with a
+  redacting repr, and parses SSE with `[DONE]`, multi-line data, and
+  `Last-Event-ID` resume. The TypeScript SDK, publishing, and
+  `Idempotency-Key` passthrough stay deferred.
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
 - **Ledger repair (#8, P06f)**: `lares db repair` is a dry run by default and
