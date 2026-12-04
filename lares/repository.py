@@ -2297,8 +2297,20 @@ class SqliteRepository:
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
 
     def __init__(
-        self, path: str = ":memory:", *, apply_migrations: bool = True
+        self,
+        path: str = ":memory:",
+        *,
+        apply_migrations: bool = True,
+        read_only: Optional[bool] = None,
     ) -> None:
+        # ``read_only`` defaults to the ``apply_migrations`` negation so every
+        # existing non-migrating caller (``db plan``) keeps its read-only view
+        # (#225). ``db repair --apply`` is the one caller that needs a writable
+        # connection that still does not migrate (#339 B1).
+        if read_only is None:
+            read_only = not apply_migrations
+        if apply_migrations and read_only:
+            raise ValueError("a migrating repository cannot be read-only")
         self.path = path
         self._lock = threading.RLock()
         self._connection = sqlite3.connect(
@@ -2317,7 +2329,7 @@ class SqliteRepository:
                         # is a persistent property of the file, so keep the one
                         # already on disk instead of failing startup (#226).
                         pass
-                else:
+                elif read_only:
                     # ``db plan`` reads a database without touching it (#225).
                     self._connection.execute("PRAGMA query_only=ON")
             self._connection.execute("PRAGMA foreign_keys=ON")

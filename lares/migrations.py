@@ -879,6 +879,9 @@ def schema_repair_plan(
 ) -> Dict[str, Any]:
     """What ``db repair`` would change; reads only.
 
+    ``drift`` is ledger damage this command may repair; ``pending`` is every
+    step above the recorded head, which only ``db migrate`` may apply.
+
     ``steps_map`` is the adapter's own recorded ladder (SQLite and Postgres
     hash different text), so the expected digest is the one that adapter will
     write, never a best-effort recomputation.
@@ -953,10 +956,26 @@ def schema_repair_plan(
             }
         )
 
+    # Steps this database never recorded and this command must not fabricate:
+    # recording a row without running its SQL would make ``db check`` claim a
+    # schema the database does not have. A lost head row and a database that
+    # simply has not been migrated look identical in the ledger, so both are
+    # reported as pending instead of drift (#339 B1).
+    pending = [
+        {
+            "version": version,
+            "kind": "pending_step",
+            "location": migration_location(version),
+        }
+        for version in range(highest + 1, SCHEMA_VERSION + 1)
+        if version in expected_steps
+    ]
+
     return {
         "current": highest,
         "latest_version": SCHEMA_VERSION,
         "drift": findings,
+        "pending": pending,
         "repairable": any(finding["repairable"] for finding in findings),
         "unrepairable": any(not finding["repairable"] for finding in findings),
     }

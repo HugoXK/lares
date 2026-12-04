@@ -242,13 +242,22 @@ the checksum column existed, so its digest is `NULL`). Drift prints one stderr
 line per row and never repairs or aborts. `db migrate` is idempotent and also
 runs at startup. Back up before a migration in production.
 
-`db repair` fixes exactly two things and never guesses: a *missing row* for a
-step below the highest recorded version, and a *stale checksum* when the stored
-digest is one this code shipped before (the frozen `HISTORICAL_CHECKSUMS`
+`db repair` never opens through the auto-migrating factory: the dry run opens
+the database read-only (`PRAGMA query_only=ON`) and refuses a path that does
+not exist instead of creating one, so a report can never alter the database it
+reports on. It fixes exactly two things and never guesses: a *missing row* for
+a step below the highest recorded version, and a *stale checksum* when the
+stored digest is one this code shipped before (the frozen `HISTORICAL_CHECKSUMS`
 table). Anything else — an unknown version, or a checksum that was never
-shipped — is reported with the file and line that owns the rule and exits `1`;
-the dry run exits `3` when drift exists so a monitoring gate can alert on it.
-`--apply` is opt-in and never rewrites the schema, only the ledger rows.
+shipped — is reported with the file and line that owns the rule and exits `1`.
+A step above the highest recorded version is reported as `pending_step` and is
+never repaired: recording a ledger row without running its SQL would make
+`db check` claim a schema the database does not have, so `db migrate` owns it
+(this also covers a lost highest row, which the ledger cannot tell apart from a
+step that was never applied). The dry run exits `3` when drift exists or a
+step is pending, so a monitoring gate can alert on it. `--apply` is opt-in,
+opens writable without migrating, and never rewrites the schema — only the
+ledger rows.
 
 SQLite is at version 8 (#105 moved the outbox tables into a versioned step).
 Postgres keeps its own forward-only migration list at version 7: its outbox

@@ -38,6 +38,64 @@ class RepairCliTests(unittest.TestCase):
             code = cli.main(["db", *argv])
         return code, out.getvalue(), err.getvalue()
 
+
+    def _run_in(self, env, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(
+            out
+        ), contextlib.redirect_stderr(err):
+            code = cli.main(["db", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_dry_run_refuses_an_absent_database_and_creates_no_file(self):
+        absent = os.path.join(os.path.dirname(self.path), "absent.db")
+        env = {"LARES_DATABASE_URL": "sqlite:///" + absent}
+
+        code, out, err = self._run_in(env, "repair", "--json")
+
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("does not exist", err)
+        self.assertFalse(os.path.exists(absent), "the dry run created a database")
+
+    def test_an_in_memory_database_is_refused_not_reported_clean(self):
+        code, out, err = self._run_in(
+            {"LARES_DATABASE_URL": "memory"}, "repair", "--json"
+        )
+
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("file-backed", err)
+
+    def test_a_dry_run_does_not_reapply_a_lost_head_row(self):
+        self._sql("DELETE FROM schema_migrations WHERE version = 13")
+
+        code, out, err = self._run("repair", "--json")
+
+        self.assertEqual(code, 3, (out, err))
+        self.assertEqual(self._versions(), list(range(1, 13)))
+        report = json.loads(out)
+        self.assertEqual([item["version"] for item in report["drift"]], [])
+        self.assertEqual([item["version"] for item in report["pending"]], [13])
+
+    def test_a_dry_run_does_not_migrate_an_older_ledger(self):
+        self._sql("DELETE FROM schema_migrations WHERE version >= 11")
+
+        code, out, err = self._run("repair", "--json")
+
+        self.assertEqual(code, 3, (out, err))
+        self.assertEqual(self._versions(), list(range(1, 11)))
+        report = json.loads(out)
+        self.assertEqual({item["version"] for item in report["pending"]}, {11, 12, 13})
+        self.assertEqual(report["drift"], [])
+
+    def test_apply_repairs_the_middle_row_without_migrating(self):
+        self._sql("DELETE FROM schema_migrations WHERE version IN (5, 13)")
+
+        code, out, err = self._run("repair", "--apply", "--json")
+
+        self.assertEqual(code, 3, (out, err))
+        self.assertIn(5, self._versions())
+        self.assertNotIn(13, self._versions(), "the apply path migrated")
+
     def _sql(self, statement, params=()):
         connection = sqlite3.connect(self.path)
         try:
@@ -153,6 +211,36 @@ class RepairFunctionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             apply_schema_repair(self.repo, plan)
         self.assertEqual(self.repo.recorded_migrations(), before)
+
+
+    def test_a_plan_reports_unrecorded_head_steps_as_pending(self):
+        connection = sqlite3.connect(self.path)
+        try:
+            connection.execute("DELETE FROM schema_migrations WHERE version = 13")
+            connection.commit()
+        finally:
+            connection.close()
+
+        plan = schema_repair_plan(self.repo)
+
+        self.assertEqual(plan["drift"], [])
+        self.assertEqual([item["version"] for item in plan["pending"]], [13])
+        self.assertFalse(plan["unrepairable"])
+
+    def test_apply_leaves_pending_head_steps_for_migrate(self):
+        connection = sqlite3.connect(self.path)
+        try:
+            connection.execute("DELETE FROM schema_migrations WHERE version = 13")
+            connection.commit()
+        finally:
+            connection.close()
+
+        try:
+            apply_schema_repair(self.repo)
+        except RuntimeError:  # pragma: no cover - a pending step is not drift
+            self.fail("a pending step must not refuse the repair")
+
+        self.assertNotIn(13, [int(row["version"]) for row in self.repo.recorded_migrations()])
 
     def test_a_clean_database_has_no_drift(self):
         plan = schema_repair_plan(self.repo)
