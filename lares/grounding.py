@@ -1191,3 +1191,435 @@ def ground_reply(
             "sentences": rows,
         },
     }
+
+
+# The labelled set behind `make grounding` (#255 review A3). The gate is
+# unsupported precision, the risky class: flagging a grounded claim erodes
+# trust just as much as certifying a confabulation. The fixtures are replies in
+# the second person over relics in the first person, which is how the engine
+# stores them: the memory came from the user's "I prefer tea over coffee." and
+# the reply reads back "You prefer tea over coffee.". The subject guard is part
+# of the decision, so a fixture written as "The keeper ..." would pin a rule
+# the engine no longer has.
+GROUNDING_GATE = "unsupported precision >= 0.8"
+GROUNDING_MIN_PRECISION = 0.8
+
+
+def _empty_outcome() -> Dict[str, int]:
+    return {
+        "true_positive": 0,
+        "false_positive": 0,
+        "false_negative": 0,
+        "true_negative": 0,
+    }
+
+
+def _summarise(outcome: Mapping[str, int]) -> Dict[str, Any]:
+    """Turn the four confusion cells into the report's numbers."""
+
+    true_positive = outcome["true_positive"]
+    false_positive = outcome["false_positive"]
+    false_negative = outcome["false_negative"]
+    true_negative = outcome["true_negative"]
+    total = true_positive + false_positive + false_negative + true_negative
+    return {
+        "cases": total,
+        "supported": true_positive,
+        "unsupported": true_negative,
+        "false_positives": false_positive,
+        "false_negatives": false_negative,
+        "precision": (
+            1.0
+            if true_negative + false_positive == 0
+            else round(true_negative / (true_negative + false_positive), 6)
+        ),
+        "recall": (
+            1.0
+            if true_positive + false_negative == 0
+            else round(true_positive / (true_positive + false_negative), 6)
+        ),
+        "accuracy": (
+            0.0 if total == 0 else round((true_positive + true_negative) / total, 6)
+        ),
+    }
+
+
+def evaluate_grounding(cases: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Score unsupported-claim detection on a labelled set.
+
+    Each case is ``{sentence, candidates, expected_supported}`` and may carry a
+    ``family`` label. Totals are reported beside per-family numbers so a
+    regression names the boundary that broke instead of only moving one
+    aggregate. Cases without a family fall into ``unlabelled``.
+
+    A case may also carry ``known_gap``: a note naming a defect that makes a
+    hard positive miss. Such a miss is reported under ``known_gaps`` instead of
+    ``failures``, so the gate does not certify the defect as correct; it is
+    still scored in the totals, keeping the recall it costs visible. A case the
+    engine does not treat as a factual claim at all lands in ``unevaluated``:
+    nothing was decided, so it cannot count as a correct negative.
+    """
+
+    totals = _empty_outcome()
+    families: Dict[str, Dict[str, int]] = {}
+    failures: List[Dict[str, Any]] = []
+    known_gaps: List[Dict[str, Any]] = []
+    unevaluated: List[Dict[str, Any]] = []
+    for case in cases:
+        result = ground_reply(
+            str(case["sentence"]), list(case.get("candidates") or [])
+        )
+        row = result["grounding"]["sentences"][0]
+        family = str(case.get("family") or "unlabelled")
+        if row["supported"] is None:
+            unevaluated.append(
+                {
+                    "sentence": case["sentence"],
+                    "family": family,
+                    "reason": row["reason"],
+                }
+            )
+            continue
+        predicted = bool(row["supported"])
+        expected = bool(case["expected_supported"])
+        if predicted and expected:
+            outcome = "true_positive"
+        elif predicted:
+            outcome = "false_positive"
+        elif expected:
+            outcome = "false_negative"
+        else:
+            outcome = "true_negative"
+        for bucket in (totals, families.setdefault(family, _empty_outcome())):
+            bucket[outcome] += 1
+        if predicted != expected:
+            record = {
+                "sentence": case["sentence"],
+                "expected_supported": expected,
+                "predicted_supported": predicted,
+                "reason": row["reason"],
+                "family": family,
+            }
+            gap = case.get("known_gap")
+            if gap:
+                record["known_gap"] = str(gap)
+                known_gaps.append(record)
+            else:
+                failures.append(record)
+
+    report = _summarise(totals)
+    report["failures"] = failures
+    report["known_gaps"] = known_gaps
+    report["unevaluated"] = unevaluated
+    report["families"] = {
+        name: _summarise(families[name]) for name in sorted(families)
+    }
+    return report
+
+
+def _default_cases() -> List[Dict[str, Any]]:
+    """The 23-case labelled set that pins the decision boundary.
+
+    Ported from the #255 slice, with the expectations recomputed against this
+    module's per-clause and subject rules. Three cases used to be labelled
+    supported under the union/clamped-score decision that predates #281:
+
+    - a spliced sentence assembled from two relics,
+    - a detail ("from a shelter") the relic never stated,
+    - a clause hanging off a supported one ("... and you love it.").
+
+    This engine refuses all three, so they are pinned as unsupported: labelling
+    them supported again would pin a false memory instead of the rule.
+
+    The reported-speech frame ("You told me that ...") stays a hard positive.
+    The relic carries its content, and the clause is refused only because
+    ``claim_remainder`` does not peel "told"; relabelling it unsupported would
+    certify that false negative as correct. It is annotated ``known_gap`` so
+    the miss is reported without passing for right.
+
+    Adding a case means bumping the pinned count in ``tests/test_grounding.py``
+    (``EXPECTED_CASE_COUNT``) in the same commit; that test fails on a grown set
+    with a stale number, so the case count cannot drift away from the fixtures.
+    """
+
+    tea = {
+        "memory_id": "mem_tea",
+        "kind": "preference",
+        "text": "I prefer tea over coffee.",
+        "selected": True,
+        "rank": 1,
+        "score": 0.9,
+        "components": {"jaccard": 0.6, "importance": 0.7, "recency": 0.8},
+        "matched_terms": ["tea", "coffee"],
+        "reason": "matched 2 query terms",
+    }
+    city = {
+        "memory_id": "mem_city",
+        "kind": "fact",
+        "text": "I moved to Kyoto last spring.",
+        "selected": True,
+        "rank": 2,
+        "score": 0.8,
+        "components": {"jaccard": 0.5, "importance": 0.6, "recency": 0.7},
+        "matched_terms": ["kyoto"],
+        "reason": "matched 1 query term",
+    }
+    cat = {
+        "memory_id": "mem_cat",
+        "kind": "fact",
+        "text": "I adopted a cat named Miso.",
+        "selected": True,
+        "rank": 3,
+        "score": 0.7,
+        "components": {"jaccard": 0.4, "importance": 0.6, "recency": 0.7},
+        "matched_terms": ["cat"],
+        "reason": "matched 1 query term",
+    }
+    return [
+        # Direct coverage: the relic states exactly the claim.
+        {
+            "family": "single",
+            "sentence": "You prefer tea over coffee.",
+            "candidates": [tea],
+            "expected_supported": True,
+        },
+        {
+            "family": "single",
+            "sentence": "You moved to Kyoto last spring.",
+            "candidates": [city],
+            "expected_supported": True,
+        },
+        {
+            "family": "single",
+            "sentence": "You adopted a cat named Miso.",
+            "candidates": [cat],
+            "expected_supported": True,
+        },
+        # Nothing in the prompt carries the claim.
+        {
+            "family": "absent",
+            "sentence": "You own three motorcycles in Osaka.",
+            "candidates": [tea, city, cat],
+            "expected_supported": False,
+        },
+        {
+            "family": "absent",
+            "sentence": "You work as a marine biologist in Lisbon.",
+            "candidates": [tea, city, cat],
+            "expected_supported": False,
+        },
+        {
+            "family": "absent",
+            "sentence": "You have two brothers and a sister.",
+            "candidates": [tea, city, cat],
+            "expected_supported": False,
+        },
+        {
+            "family": "absent",
+            "sentence": "You won a chess tournament in Reykjavik.",
+            "candidates": [tea, city, cat],
+            "expected_supported": False,
+        },
+        # Two claims, each carried by its own relic.
+        {
+            "family": "compound",
+            "sentence": "You prefer tea over coffee and moved to Kyoto last spring.",
+            "candidates": [tea, city],
+            "expected_supported": True,
+        },
+        # One clause assembled from two relics is a splice, not coverage: no
+        # single relic carries "cat named Miso in Kyoto".
+        {
+            "family": "spliced",
+            "sentence": "You adopted a cat named Miso in Kyoto.",
+            "candidates": [cat, city],
+            "expected_supported": False,
+        },
+        # A negation is not support for the affirmative relic.
+        {
+            "family": "negation",
+            "sentence": "You dislike tea and never drink coffee.",
+            "candidates": [tea],
+            "expected_supported": False,
+        },
+        # An addition the relic never states fails the per-clause floor.
+        {
+            "family": "extra",
+            "sentence": "You moved to Kyoto to study marine biology.",
+            "candidates": [city],
+            "expected_supported": False,
+        },
+        {
+            "family": "contradiction",
+            "sentence": "You adopted a dog named Rex last year.",
+            "candidates": [cat],
+            "expected_supported": False,
+        },
+        {
+            "family": "extra",
+            "sentence": "You prefer tea over coffee because you grew up in Kyoto.",
+            "candidates": [tea],
+            "expected_supported": False,
+        },
+        {
+            "family": "extra",
+            "sentence": "You adopted a cat named Miso and own three motorcycles.",
+            "candidates": [cat],
+            "expected_supported": False,
+        },
+        {
+            "family": "extra",
+            "sentence": "You adopted a cat named Miso from a shelter.",
+            "candidates": [cat],
+            "expected_supported": False,
+        },
+        {
+            "family": "contradiction",
+            "sentence": "You adopted two dogs from a shelter.",
+            "candidates": [cat],
+            "expected_supported": False,
+        },
+        # A reported-speech frame is not content: the relic carries the clause
+        # "you prefer tea over coffee." and only the unpeeled "told" refuses it.
+        # The expectation stays supported; the miss is a known gap, not a gold
+        # label (see `evaluate_grounding`).
+        {
+            "family": "framing",
+            "sentence": "You told me that you prefer tea over coffee.",
+            "candidates": [tea],
+            "expected_supported": True,
+            "known_gap": (
+                "reported-speech frame 'told' is not peeled by claim_remainder"
+            ),
+        },
+        {
+            "family": "extra",
+            "sentence": "You visited Kyoto with your cousin last summer.",
+            "candidates": [city],
+            "expected_supported": False,
+        },
+        {
+            "family": "absent",
+            "sentence": "You are learning to play the violin.",
+            "candidates": [tea, city, cat],
+            "expected_supported": False,
+        },
+        {
+            "family": "absent",
+            "sentence": "You spent the winter in Buenos Aires.",
+            "candidates": [tea, city, cat],
+            "expected_supported": False,
+        },
+        # A trailing clause the relic does not carry fails the whole claim.
+        {
+            "family": "extra",
+            "sentence": "You moved to Kyoto last spring and you love it.",
+            "candidates": [city],
+            "expected_supported": False,
+        },
+        # The default no-canon reply shape: a greeting prefix must not swallow
+        # the factual clause that follows it.
+        {
+            "family": "greeting",
+            "sentence": "hi I remember: you prefer tea over coffee.",
+            "candidates": [tea],
+            "expected_supported": True,
+        },
+        {
+            "family": "greeting",
+            "sentence": "Good morning I remember: you prefer tea over coffee.",
+            "candidates": [tea],
+            "expected_supported": True,
+        },
+    ]
+
+
+def run_grounding_suite() -> Dict[str, Any]:
+    """Run the labelled grounding set and decide whether it passes.
+
+    The gate is unsupported precision only. An unannotated miss lands in
+    ``failures`` and is printed, but it does not fail the run: any single false
+    positive would otherwise fail before the 0.8 floor could matter, turning
+    the floor into dead code. False negatives are guarded by the per-case pin
+    in ``tests/test_grounding.py`` (``failures == []`` over the default set),
+    not by this gate.
+    """
+
+    report = evaluate_grounding(_default_cases())
+    # A labelled case the engine no longer treats as a claim was not decided at
+    # all: precision cannot be earned by counting "nothing to check" as a
+    # correct negative, so an unevaluated fixture also fails the run.
+    report["passed"] = (
+        report["precision"] >= GROUNDING_MIN_PRECISION
+        and report["cases"] > 0
+        and not report["unevaluated"]
+    )
+    report["gate"] = GROUNDING_GATE
+    return report
+
+
+def format_grounding(report: Mapping[str, Any]) -> str:
+    lines = [
+        "grounding  precision={:.3f} recall={:.3f} accuracy={:.3f}".format(
+            float(report.get("precision") or 0.0),
+            float(report.get("recall") or 0.0),
+            float(report.get("accuracy") or 0.0),
+        ),
+        "cases      {} ({} supported, {} unsupported, {} FP, {} FN)".format(
+            report.get("cases", 0),
+            report.get("supported", 0),
+            report.get("unsupported", 0),
+            report.get("false_positives", 0),
+            report.get("false_negatives", 0),
+        ),
+    ]
+    for family, row in (report.get("families") or {}).items():
+        count = row.get("cases", 0)
+        lines.append(
+            "family     {:<13} {:>2} case{}  precision={:.3f} recall={:.3f} "
+            "accuracy={:.3f}".format(
+                family,
+                count,
+                "" if count == 1 else "s",
+                float(row.get("precision") or 0.0),
+                float(row.get("recall") or 0.0),
+                float(row.get("accuracy") or 0.0),
+            )
+        )
+    for failure in report.get("failures") or []:
+        lines.append(
+            "MISS       expected={} predicted={} [{}] {}".format(
+                failure["expected_supported"],
+                failure["predicted_supported"],
+                failure.get("family", "unlabelled"),
+                failure["sentence"],
+            )
+        )
+    for gap in report.get("known_gaps") or []:
+        lines.append(
+            "KNOWN GAP  expected={} predicted={} [{}] {} - {}".format(
+                gap["expected_supported"],
+                gap["predicted_supported"],
+                gap.get("family", "unlabelled"),
+                gap["sentence"],
+                gap.get("known_gap", ""),
+            )
+        )
+    for row in report.get("unevaluated") or []:
+        lines.append(
+            "UNEVALUATED [{}] {} ({})".format(
+                row.get("family", "unlabelled"),
+                row["sentence"],
+                row["reason"],
+            )
+        )
+    lines.append("result     " + ("PASS" if report.get("passed") else "FAIL"))
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised by `make grounding`
+    import sys
+
+    _report = run_grounding_suite()
+    print(format_grounding(_report))
+    sys.exit(0 if _report["passed"] else 1)

@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean release-dry-run
+.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run ci clean release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -10,6 +10,7 @@ help:
 	@echo "  make demo      run the end-to-end reference demo"
 	@echo "  make ask       retrieve memories for a sample query"
 	@echo "  make bench     run CompanionBench v0 + v1"
+	@echo "  make grounding  score unsupported-claim detection per family"
 	@echo "  make serve     run the HTTP API on :8787"
 	@echo "  make coverage  run tests with a coverage gate"
 	@echo "  make load      run the dependency-free load smoke"
@@ -51,6 +52,13 @@ bench-multilingual:
 
 bench-longhorizon:
 	python3 -m lares bench --suite long-horizon
+
+# The labelled grounding set (#255 A3). It is not on the `bench` call chain:
+# `make bench` must stay byte-identical to the pinned baseline, so this only
+# adds an entry point. Exits nonzero when unsupported precision drops below
+# the floor, so a regression fails `make grounding` instead of printing PASS.
+grounding:
+	python3 -m lares.grounding
 
 serve:
 	python3 -m lares serve --port 8787
