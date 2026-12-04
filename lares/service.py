@@ -19,6 +19,7 @@ import queue
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import (
     Any,
@@ -44,6 +45,7 @@ from .auth import (
     set_principal,
     sign_session,
 )
+from .config import _env_float, _env_int
 from .decision import DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
 from .errors import ApiError, Forbidden, LaresError
@@ -97,6 +99,7 @@ from .tracing import (
     new_trace_id,
     parse_traceparent,
     start_turn_trace,
+    turn_key,
 )
 from .usage import usage_context
 from .validation import (
@@ -290,6 +293,123 @@ class StreamHandle:
     payload: Dict[str, Any] = field(default_factory=dict)
 
 
+class StreamBuffer:
+    """A bounded, TTL'd per-turn ring buffer of SSE frames (P07b / #9).
+
+    The buffer is what makes ``Last-Event-ID`` resume possible without a table:
+    a live stream records every frame under ``<conversation>:<turn>`` and a
+    reconnect replays the frames after the client's last id. Entries expire by
+    age, per-turn frame count and total turn count; a range that fell out of
+    the window is reported as ``stream_gap`` instead of silently skipping.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_events: int = 256,
+        ttl: float = 300.0,
+        max_turns: int = 128,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_events = max(1, int(max_events))
+        self.ttl = max(0.0, float(ttl))
+        self.max_turns = max(1, int(max_turns))
+        self.clock = clock
+        self._entries: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def start(self, key: str, meta: Dict[str, Any]) -> None:
+        with self._lock:
+            self._purge()
+            self._entries.pop(key, None)
+            self._entries[key] = {
+                "meta": dict(meta),
+                "turn": int(meta.get("turn") or 0),
+                "frames": [],
+                "created": float(self.clock()),
+            }
+            while len(self._entries) > self.max_turns:
+                self._entries.popitem(last=False)
+
+    def append(self, key: str, event: str, data: Dict[str, Any]) -> Optional[str]:
+        """Record one frame and return its ``<turn>-<seq>`` id.
+
+        Returns ``None`` when the turn was already evicted (the stream still
+        flows; it just stops being resumable).
+        """
+
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            seq = len(entry["frames"]) + 1
+            entry["frames"].append(
+                {"seq": seq, "event": event, "data": dict(data)}
+            )
+            if len(entry["frames"]) > self.max_events:
+                del entry["frames"][: len(entry["frames"]) - self.max_events]
+            return f"{entry['turn']}-{seq}"
+
+    def resume(
+        self, key: str, last_seq: int
+    ) -> Tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
+        """``("replay", frames, meta)``, ``("gap", [], meta)`` or ``("missing", [], {})``.
+
+        ``gap`` means the turn is known but the frame after ``last_seq`` was
+        evicted, so the caller must tell the client to reconcile from the final
+        message rather than pretend the stream is contiguous.
+        """
+
+        with self._lock:
+            self._purge()
+            entry = self._entries.get(key)
+            if entry is None:
+                return "missing", [], {}
+            frames = entry["frames"]
+            first = frames[0]["seq"] if frames else 1
+            if last_seq < first - 1:
+                return "gap", [], dict(entry["meta"])
+            return (
+                "replay",
+                [dict(frame) for frame in frames if frame["seq"] > last_seq],
+                dict(entry["meta"]),
+            )
+
+    def _purge(self) -> None:
+        if self.ttl <= 0:
+            return
+        now = float(self.clock())
+        expired = [
+            key
+            for key, entry in self._entries.items()
+            if now - float(entry["created"]) > self.ttl
+        ]
+        for key in expired:
+            self._entries.pop(key, None)
+
+
+def parse_last_event_id(headers: Dict[str, str]) -> Optional[Tuple[int, int]]:
+    """``(turn, seq)`` from ``Last-Event-ID``, or ``None`` when absent.
+
+    A malformed header is a client error, never a silently ignored resume: the
+    alternative is replaying a stream the client did not ask for.
+    """
+
+    raw = headers.get("Last-Event-ID") or headers.get("last-event-id")
+    if raw is None or str(raw).strip() == "":
+        return None
+    turn_text, separator, seq_text = str(raw).strip().partition("-")
+    if not separator:
+        raise ApiError(400, "bad_request", "Last-Event-ID must be <turn>-<seq>")
+    try:
+        turn, seq = int(turn_text), int(seq_text)
+    except ValueError:
+        raise ApiError(400, "bad_request", "Last-Event-ID must be <turn>-<seq>")
+    if turn < 0 or seq < 0:
+        raise ApiError(400, "bad_request", "Last-Event-ID must be <turn>-<seq>")
+    return turn, seq
+
+
 def memory_write_inputs(
     memory: Memory, record: ExtractionRecord, tenant_id: str
 ) -> Dict[str, Any]:
@@ -341,6 +461,7 @@ class App:
         trace_sample_rate: float = 1.0,
         policy_version: Optional[str] = None,
         model_version: Optional[str] = None,
+        stream_buffer: Optional[StreamBuffer] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -386,6 +507,11 @@ class App:
         if attach_budget is not None:
             attach_budget(self.metrics)
 
+        self.stream_buffer = stream_buffer or StreamBuffer(
+            max_events=_env_int("LARES_STREAM_BUFFER_EVENTS", 256),
+            ttl=_env_float("LARES_STREAM_BUFFER_TTL", 300.0),
+            max_turns=_env_int("LARES_STREAM_BUFFER_TURNS", 128),
+        )
         self._extraction_queue: "queue.Queue[ExtractionRecord]" = queue.Queue()
         self._extraction_cond = threading.Condition()
         self._extraction_pending = 0
@@ -1605,6 +1731,11 @@ class App:
             }
         set_principal(principal)
         try:
+            resume = parse_last_event_id(headers or {})
+            if resume is not None:
+                return self._resume_stream(
+                    conversation_id, resume[0], resume[1], f"{resume[0]}-{resume[1]}"
+                )
             return self.stream_message(conversation_id, payload, now=now)
         except Exception:
             self.clear_principal()
@@ -1652,6 +1783,7 @@ class App:
                         },
                         events=self._support_stream(context),
                     )
+                    handle = self._record_stream(conversation_id, handle)
             trace.finish()
             return handle
 
@@ -1701,7 +1833,117 @@ class App:
                 candidates=candidates,
             ),
         )
-        return handle
+        return self._record_stream(conversation_id, handle)
+
+    def _record_stream(
+        self, conversation_id: str, handle: StreamHandle
+    ) -> StreamHandle:
+        """Record every yielded frame under the turn so a client can resume it."""
+
+        turn = handle.meta.get("turn")
+        if turn is None:  # pragma: no cover - every handle carries its turn
+            return handle
+        key = turn_key(conversation_id, int(turn))
+        self.stream_buffer.start(key, handle.meta)
+
+        inner = handle.events
+
+        def frames() -> Iterator[Dict[str, Any]]:
+            try:
+                for frame in inner:
+                    event = str(frame.get("event"))
+                    data: Dict[str, Any] = (
+                        {"text": frame.get("text")}
+                        if event == "chunk"
+                        else (frame.get("payload") or {})
+                    )
+                    recorded = dict(frame)
+                    recorded["id"] = self.stream_buffer.append(key, event, data)
+                    yield recorded
+            finally:
+                # A disconnected client closes this wrapper, not the inner
+                # generator; closing it here runs the turn's finalizer so the
+                # partial reply is still persisted (#9 wrapper, #51 billing).
+                close = getattr(inner, "close", None)
+                if close is not None:
+                    close()
+
+        return StreamHandle(meta=handle.meta, events=frames(), payload=handle.payload)
+
+    def _resume_stream(
+        self, conversation_id: str, turn: int, seq: int, last_event_id: str
+    ) -> StreamHandle:
+        """Replay a buffered turn after ``seq``, or emit one typed gap event."""
+
+        conversation = self._require_conversation(conversation_id)
+        key = turn_key(conversation_id, turn)
+        status, frames, meta = self.stream_buffer.resume(key, seq)
+        meta = dict(meta or {"turn": turn})
+        meta.setdefault("turn", turn)
+        meta.setdefault("engine", "reference")
+        meta.setdefault("critic", None)
+
+        if status in ("missing", "gap"):
+            message_id = self._final_message_id(conversation_id, turn)
+
+            def gap() -> Iterator[Dict[str, Any]]:
+                yield {
+                    "event": "stream_gap",
+                    "payload": {
+                        "turn": turn,
+                        "last_event_id": last_event_id,
+                        "reason": (
+                            "buffer_evicted" if status == "gap" else "buffer_missing"
+                        ),
+                        "message_id": message_id,
+                    },
+                }
+                yield {
+                    "event": "done",
+                    "payload": {"turn": turn, "message_id": message_id},
+                }
+
+            return StreamHandle(
+                meta=meta, events=gap(), payload={"resume": True, "gap": True}
+            )
+
+        def replay() -> Iterator[Dict[str, Any]]:
+            saw_done = False
+            for frame in frames:
+                event = str(frame["event"])
+                saw_done = saw_done or event == "done"
+                item: Dict[str, Any] = {
+                    "event": event,
+                    "id": f"{turn}-{int(frame['seq'])}",
+                }
+                if event == "chunk":
+                    item["text"] = (frame.get("data") or {}).get("text", "")
+                else:
+                    item["payload"] = frame.get("data") or {}
+                yield item
+            if not saw_done:
+                yield {
+                    "event": "done",
+                    "payload": {
+                        "turn": turn,
+                        "message_id": self._final_message_id(conversation_id, turn),
+                        "replayed": True,
+                    },
+                }
+
+        return StreamHandle(
+            meta=meta,
+            events=replay(),
+            payload={"resume": True, "turn": conversation["turn"]},
+        )
+
+    def _final_message_id(self, conversation_id: str, turn: int) -> Optional[str]:
+        for message in reversed(self.repo.list_messages(conversation_id)):
+            if int(message.get("turn") or 0) != int(turn):
+                continue
+            if message.get("role") == "assistant":
+                return str(message.get("id"))
+        return None
 
     def _support_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
         turn = context["turn"]

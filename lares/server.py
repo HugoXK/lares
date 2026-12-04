@@ -516,11 +516,14 @@ class _Handler(BaseHTTPRequestHandler):
         # path: "/v1/auth/session/" and "/v1//auth/session" hit the same handler.
         segments = [part for part in parsed.path.split("/") if part]
         cacheable = segments != ["v1", "auth", "session"]
+        resume_request = bool(
+            wants_stream and (self.headers.get("Last-Event-ID") or "")
+        )
         if (
             cacheable
             and idempotency_key
             and self.command in ("POST", "PATCH", "DELETE")
-            and not wants_stream
+            and not resume_request
         ):
             if len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH:
                 self._send_json(
@@ -603,7 +606,14 @@ class _Handler(BaseHTTPRequestHandler):
             and self.command == "POST"
             and parsed.path.endswith("/messages")
         ):
-            return self._dispatch_stream(parsed, body, request_id, origin)
+            return self._dispatch_stream(
+                parsed,
+                body,
+                request_id,
+                origin,
+                idempotency_key=idempotency_key,
+                reservation=reservation,
+            )
 
         status, payload = self.server.app.dispatch(
             self.command, self.path, body, dict(self.headers)
@@ -636,6 +646,9 @@ class _Handler(BaseHTTPRequestHandler):
         body: Optional[Dict[str, Any]],
         request_id: str,
         origin: Optional[str],
+        *,
+        idempotency_key: Optional[str] = None,
+        reservation: Optional[Dict[str, Any]] = None,
     ) -> int:
         from .errors import LaresError
 
@@ -669,7 +682,22 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return 500
 
-        self._send_stream(handle, request_id=request_id, origin=origin)
+        final_payload = self._send_stream(handle, request_id=request_id, origin=origin)
+        if (
+            reservation is not None
+            and reservation.get("outcome") == "owner"
+            and idempotency_key
+        ):
+            # A retry after the stream finished replays this JSON summary
+            # instead of running the turn twice (#235 state, #9).
+            self.server.app.repo.finish_idempotency(
+                idempotency_key,
+                reservation["owner"],
+                200,
+                final_payload or {"turn": handle.meta.get("turn")},
+                dict(JSON_HEADERS),
+                ttl=self.server.config.idempotency_ttl,
+            )
         return 200
 
     # ----------------------------------------------------------------- response
@@ -716,7 +744,7 @@ class _Handler(BaseHTTPRequestHandler):
         *,
         request_id: Optional[str] = None,
         origin: Optional[str] = None,
-    ) -> None:
+    ) -> Optional[Dict[str, Any]]:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -725,15 +753,27 @@ class _Handler(BaseHTTPRequestHandler):
         self._common_headers(request_id, origin, None)
         self.end_headers()
         self.close_connection = True
+        final: Optional[Dict[str, Any]] = None
 
         try:
-            self._sse("meta", handle.meta)
+            turn = handle.meta.get("turn")
+            resuming = bool((handle.payload or {}).get("resume"))
+            # A resumed stream has already delivered meta before the drop, so
+            # replay starts at the first buffered frame and never rewinds the
+            # client's last-event id to 0.
+            if not resuming:
+                self._sse("meta", handle.meta, event_id=[turn, 0])
             for frame in handle.events:
                 event = frame.get("event")
+                event_id = frame.get("id")
                 if event == "chunk":
-                    self._sse("chunk", {"text": frame.get("text")})
+                    self._sse("chunk", {"text": frame.get("text")}, event_id=event_id)
                 else:
-                    self._sse(str(event), frame.get("payload") or {})
+                    self._sse(
+                        str(event), frame.get("payload") or {}, event_id=event_id
+                    )
+                    if event == "done":
+                        final = frame.get("payload") or {}
         finally:
             # A client that vanishes mid-stream leaves the generator suspended
             # at a yield. Close it here so the partial attempt is billed instead
@@ -742,10 +782,24 @@ class _Handler(BaseHTTPRequestHandler):
             if close is not None:
                 close()
             self.server.app.clear_principal()
+        return final
 
-    def _sse(self, event: str, data: Dict[str, Any]) -> None:
+    def _sse(
+        self,
+        event: str,
+        data: Dict[str, Any],
+        *,
+        event_id: Optional[Any] = None,
+    ) -> None:
+        prefix = ""
+        if event_id is not None:
+            if isinstance(event_id, (list, tuple)):
+                prefix = "id: " + "-".join(str(part) for part in event_id) + "\n"
+            else:
+                prefix = f"id: {event_id}\n"
         frame = (
-            f"event: {event}\ndata: "
+            prefix
+            + f"event: {event}\ndata: "
             + json.dumps(data, ensure_ascii=False, default=_project_unserializable)
             + "\n\n"
         )
@@ -768,7 +822,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, Idempotency-Key, X-Request-Id, Traceparent, Tracestate",
+                "Authorization, Content-Type, Idempotency-Key, X-Request-Id, Traceparent, "
+                "Tracestate, Last-Event-ID",
             )
             self.send_header(
                 "Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS"
