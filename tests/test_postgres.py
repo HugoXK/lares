@@ -3,12 +3,20 @@ import os
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 
 import test_outbox
 from test_outbox import AdapterFailureContract, event
 from test_repository import RepositoryContract
 
-from lares.postgres import upsert_sql
+from lares.errors import BadRequest
+from lares.postgres import (
+    PoolTimeout,
+    PostgresRepository,
+    _ConnectionPool,
+    pool_settings,
+    upsert_sql,
+)
 from lares.repository import InMemoryRepository
 
 DSN = os.getenv("LARES_TEST_POSTGRES_DSN")
@@ -401,6 +409,176 @@ class PostgresClaimConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(first | second), self.ROWS)
         for rows in claimed:
             self.assertTrue(all(row["attempts"] == 1 for row in rows))
+
+
+class PoolSettingsTests(unittest.TestCase):
+    """The three knobs are validated once, and a bad value is refused (#57)."""
+
+    def test_defaults_are_five_session_connections_with_a_five_second_wait(self):
+        settings = pool_settings({})
+        self.assertEqual(settings.size, 5)
+        self.assertEqual(settings.timeout, 5.0)
+        self.assertEqual(settings.mode, "session")
+        self.assertIn("mode=session", settings.describe())
+
+    def test_each_knob_is_read_from_its_environment_variable(self):
+        settings = pool_settings(
+            {
+                "LARES_PG_POOL_SIZE": "9",
+                "LARES_PG_POOL_TIMEOUT": "0.25",
+                "LARES_PG_POOL_MODE": "TRANSACTION",
+            }
+        )
+        self.assertEqual((settings.size, settings.timeout, settings.mode), (9, 0.25, "transaction"))
+
+    def test_a_bad_size_is_refused_not_defaulted(self):
+        for raw in ("0", "-2", "many"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(BadRequest) as caught:
+                    pool_settings({"LARES_PG_POOL_SIZE": raw})
+                self.assertIn("LARES_PG_POOL_SIZE", str(caught.exception))
+
+    def test_a_bad_timeout_is_refused(self):
+        for raw in ("0", "-1", "soon"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(BadRequest):
+                    pool_settings({"LARES_PG_POOL_TIMEOUT": raw})
+
+    def test_an_unknown_mode_is_refused_so_it_cannot_silently_fall_back(self):
+        with self.assertRaises(BadRequest) as caught:
+            pool_settings({"LARES_PG_POOL_MODE": "statement"})
+        message = str(caught.exception)
+        self.assertIn("LARES_PG_POOL_MODE", message)
+        self.assertIn("session", message)
+        self.assertIn("transaction", message)
+
+
+class FakeConnection:
+    """Enough of a psycopg connection for the pool: close, cursor, transaction."""
+
+    def __init__(self):
+        self.closed = False
+        self.transactions = 0
+
+    def close(self):
+        self.closed = True
+
+    @contextmanager
+    def transaction(self):
+        self.transactions += 1
+        yield self
+
+    @contextmanager
+    def cursor(self):
+        yield self
+
+    def execute(self, *_args, **_kwargs):
+        return None
+
+    def commit(self):
+        return None
+
+
+class ConnectionPoolTests(unittest.TestCase):
+    def pool(self, size=2, timeout=0.05, connect=None):
+        created = []
+
+        def factory():
+            connection = FakeConnection()
+            created.append(connection)
+            return connection
+
+        return _ConnectionPool(connect or factory, size, timeout), created
+
+    def test_a_released_connection_is_reused_instead_of_opened_again(self):
+        pool, created = self.pool(size=1)
+        first = pool.acquire()
+        pool.release(first)
+        second = pool.acquire()
+        self.assertIs(first, second)
+        self.assertEqual(len(created), 1)
+
+    def test_exhaustion_raises_pool_timeout_naming_the_size_and_wait(self):
+        pool, _ = self.pool(size=1, timeout=0.02)
+        pool.acquire()
+        with self.assertRaises(PoolTimeout) as caught:
+            pool.acquire()
+        self.assertEqual(caught.exception.size, 1)
+        self.assertIn("all 1 connections are in use", str(caught.exception))
+        self.assertIn("LARES_PG_POOL_SIZE", str(caught.exception))
+
+    def test_a_concurrent_waiter_gets_the_connection_when_it_is_released(self):
+        pool, _ = self.pool(size=1, timeout=1.0)
+        held = pool.acquire()
+        handed = []
+
+        def wait():
+            connection = pool.acquire()
+            handed.append(connection)
+            pool.release(connection)
+
+        thread = threading.Thread(target=wait)
+        thread.start()
+        time.sleep(0.05)
+        pool.release(held)
+        thread.join(2.0)
+        self.assertEqual(handed, [held])
+
+    def test_stats_report_what_is_in_use(self):
+        pool, _ = self.pool(size=3)
+        connection = pool.acquire()
+        self.assertEqual(pool.stats()["in_use"], 1)
+        self.assertEqual(pool.stats()["created"], 1)
+        pool.release(connection)
+        self.assertEqual(pool.stats()["in_use"], 0)
+
+    def test_closing_the_pool_closes_idle_connections_and_refuses_new_ones(self):
+        pool, created = self.pool(size=2)
+        connection = pool.acquire()
+        pool.release(connection)
+        pool.close()
+        self.assertTrue(created[0].closed)
+        with self.assertRaises(RuntimeError):
+            pool.acquire()
+
+
+class LeaseTests(unittest.TestCase):
+    """A transaction pins one connection, so a pool of size one cannot deadlock."""
+
+    def repository(self, pool):
+        repository = object.__new__(PostgresRepository)
+        repository._lock = threading.RLock()
+        repository._local = threading.local()
+        repository._connections = pool
+        repository._transaction_depth = 0
+        return repository
+
+    def pool(self):
+        from lares.postgres import _ConnectionPool as Pool
+
+        return Pool(FakeConnection, 1, 0.05)
+
+    def test_nested_leases_inside_a_transaction_reuse_the_pinned_connection(self):
+        repository = self.repository(self.pool())
+        with repository._transaction_scope() as connection:
+            with repository._lease() as inner:
+                self.assertIs(inner, connection)
+        self.assertEqual(repository._connections.stats()["in_use"], 0)
+
+    def test_the_pin_is_released_when_the_block_raises(self):
+        repository = self.repository(self.pool())
+        with self.assertRaises(ValueError):
+            with repository._transaction_scope():
+                raise ValueError("boom")
+        self.assertEqual(repository._connections.stats()["in_use"], 0)
+        self.assertIsNone(getattr(repository._local, "connection", None))
+
+    def test_a_second_transaction_after_the_first_still_gets_a_connection(self):
+        repository = self.repository(self.pool())
+        for _ in range(3):
+            with repository._transaction_scope():
+                pass
+        self.assertEqual(repository._connections.stats()["in_use"], 0)
 
 
 if __name__ == "__main__":
