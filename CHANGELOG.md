@@ -125,6 +125,9 @@ record.
   dispatch `version`; a dispatch may retry a tag only when `inputs.version`
   equals that ref, and `gh release create` uses `--verify-tag` on the ref name.
   `scripts/check_release_workflow.py` pins the boundary.
+- **Evidence gate gets its key (#349 follow-up)**: the `evidence` job now
+  passes `LARES_EVIDENCE_KEY` from repository secrets; without it every PR
+  closing an `audit:required` issue failed on `key` before reaching a bundle.
 - **Evidence gate (#329)**: a PR closing an `audit:required` issue now has to
   name `Evidence-Bundle: <dir>` in its body and that bundle has to verify
   for the commit under test; `lares.ci_gate.verdict` is the pure decision and

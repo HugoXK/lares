@@ -196,4 +196,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_SHA: ${{ github.event.pull_request.head.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          # #349 shipped this job without the key, so every PR closing an
+          # `audit:required` issue failed on `key` before it reached the bundle.
+          LARES_EVIDENCE_KEY: ${{ secrets.LARES_EVIDENCE_KEY }}
         run: python scripts/check_evidence_bundle.py
