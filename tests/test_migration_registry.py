@@ -35,6 +35,7 @@ PINNED_DIGESTS = {
     11: "eb4b14031207bf20fb951f14132e4a9040e24ac2f3bb9351a2e1aa6e48fd8baa",
     12: "25ee39688a991a729f45552fda82b7f50dfc78ba2bf86b1512c5e482722a571f",
     13: "0f566af2e853be92f9e0da08a2d2167a5a5f8d27c9a687c67b83a055f8f7e542",
+    14: "c80f28143aeaa70fffa71ce6ce1757a8c262ec0cfbf274cc101530b27e3d4cb5",
 }
 
 # The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
@@ -52,12 +53,13 @@ PINNED_POSTGRES_DIGESTS = {
     11: "39d3e95ecfd9c243dd4a6fd0f68e03e837855b64ec22ec3709dd4281707e9e64",
     12: "68c8e698376753849838e7c9c8ee93361feacaa2096156bfbd72b96769a16266",
     13: "6796d19b22dfe0226f1c97e9505326aa84923fa4323f96c18cc5ce69402fba2b",
+    14: "88f6df264b1c61b9f1e7dc7d44ffcdcdb9b2570e891c3b2da3c51f0c0ae48395",
 }
 
 
 class RegistryShapeTests(unittest.TestCase):
     def test_versions_are_contiguous_and_named(self):
-        self.assertEqual([step.version for step in STEPS], list(range(1, 14)))
+        self.assertEqual([step.version for step in STEPS], list(range(1, 15)))
         self.assertTrue(all(step.name.strip() for step in STEPS))
         self.assertEqual(len({step.name for step in STEPS}), len(STEPS))
 
@@ -105,7 +107,7 @@ class RegistryShapeTests(unittest.TestCase):
     def test_postgres_ladder_skips_the_sqlite_only_steps(self):
         self.assertEqual(
             [step.version for step in STEPS if step.postgres_statements],
-            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13],
+            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14],
             "v1 (core schema) and v8 (outbox) have no Postgres step",
         )
 
@@ -118,12 +120,13 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 11, "name": "proactive preferences"},
                 {"version": 12, "name": "memory patterns"},
                 {"version": 13, "name": "scoped api keys"},
+                {"version": 14, "name": "webhook endpoints and deliveries"},
             ],
         )
         self.assertEqual(pending_migrations(()), [
             {"version": step.version, "name": step.name} for step in STEPS
         ])
-        self.assertEqual(pending_migrations(range(1, 14)), [])
+        self.assertEqual(pending_migrations(range(1, 15)), [])
 
     def test_pending_can_be_narrowed_to_one_adapter_ladder(self):
         self.assertEqual(
@@ -205,15 +208,15 @@ class LadderBehaviourTests(unittest.TestCase):
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-        self.assertEqual(versions, list(range(1, 14)))
-        self.assertEqual(repo.schema_version(), 13)
+        self.assertEqual(versions, list(range(1, 15)))
+        self.assertEqual(repo.schema_version(), 14)
         digests = [
             row["checksum"]
             for row in repo._fetchall(
                 "SELECT checksum FROM schema_migrations ORDER BY version"
             )
         ]
-        self.assertEqual(digests, [PINNED_DIGESTS[n] for n in range(1, 14)])
+        self.assertEqual(digests, [PINNED_DIGESTS[n] for n in range(1, 15)])
         first_dump = self._dump(repo)
 
         reopened = SqliteRepository(self.path)
@@ -227,7 +230,7 @@ class LadderBehaviourTests(unittest.TestCase):
                     "SELECT version FROM schema_migrations ORDER BY version"
                 )
             ],
-            list(range(1, 14)),
+            list(range(1, 15)),
             "no step re-runs and no row is duplicated on reopen",
         )
 

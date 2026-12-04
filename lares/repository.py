@@ -9,6 +9,7 @@ pattern, so swapping adapters does not change the service.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,7 @@ from typing import (
     Sequence,
     Tuple,
 )
+from urllib.parse import urlsplit
 
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
@@ -52,6 +54,7 @@ from .migrations import SCHEMA_V1 as SCHEMA_V1
 from .runtime import LarState
 from .tracing import merge_trace_records
 from .usage import model_price_changed, normalize_model_price
+from .webhooks import delivery_key
 
 # Bumped for #105: the outbox tables moved out of the unversioned bootstrap so
 # a restored or partially migrated database reaches them through ``_migrate()``
@@ -644,6 +647,103 @@ def _identified(record: Dict[str, Any], prefix: str) -> Dict[str, Any]:
     return value
 
 
+def _validate_webhook_url(url: str) -> str:
+    parsed = urlsplit(url or "")
+    if parsed.scheme != "https":
+        raise BadRequest("webhook endpoint URL must be https")
+    if not parsed.hostname:
+        raise BadRequest("webhook endpoint URL must have a host")
+    if parsed.username or parsed.password:
+        raise BadRequest("webhook endpoint URL must not embed credentials")
+    return url
+
+
+def _normalize_webhook_events(events: Any) -> List[str]:
+    if isinstance(events, str):
+        try:
+            events = json.loads(events)
+        except ValueError:
+            raise BadRequest("webhook events must be a JSON list")
+    if not isinstance(events, (list, tuple)) or not events:
+        raise BadRequest("webhook endpoint needs at least one event subscription")
+    normalized: List[str] = []
+    for event in events:
+        if not isinstance(event, str) or not event.strip():
+            raise BadRequest("webhook event subscriptions must be strings")
+        normalized.append(event.strip())
+    return normalized
+
+
+def _public_webhook_endpoint(endpoint: Dict[str, Any]) -> Dict[str, Any]:
+    value = copy.deepcopy(endpoint)
+    value.pop("secret", None)
+    return value
+
+
+def _webhook_delivery_status(status: str) -> str:
+    if status not in ("pending", "delivered", "dead_letter"):
+        raise BadRequest(f"unknown webhook delivery status {status!r}")
+    return status
+
+
+def _event_from_row(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if row is None:
+        return None
+    payload = row["payload"]
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            payload = {}
+    return {
+        "id": row["id"],
+        "session_id": row["session_id"],
+        "type": row["type"],
+        "payload": payload or {},
+        "created_at": row["created_at"],
+    }
+
+
+def _webhook_endpoint_from_row(
+    row: Dict[str, Any], *, include_secret: bool
+) -> Dict[str, Any]:
+    events = row["events"]
+    if isinstance(events, str):
+        try:
+            events = json.loads(events)
+        except ValueError:
+            events = []
+    value = {
+        "id": row["id"],
+        "tenant_id": row["tenant_id"],
+        "url": row["url"],
+        "secret_hash": row["secret_hash"],
+        "events": list(events or []),
+        "active": bool(row["active"]),
+        "created_at": row["created_at"],
+    }
+    if include_secret:
+        value["secret"] = row["secret"]
+    return value
+
+
+def _webhook_delivery_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "endpoint_id": row["endpoint_id"],
+        "event_id": row["event_id"],
+        "idempotency_key": row["idempotency_key"],
+        "attempt": int(row["attempt"]),
+        "status": row["status"],
+        "response_code": row["response_code"],
+        "response_snippet": row["response_snippet"] or "",
+        "next_attempt_at": row["next_attempt_at"],
+        "created_at": row["created_at"],
+        "delivered_at": row["delivered_at"],
+        "replay_count": int(row["replay_count"] or 0),
+    }
+
+
 def _normalize_usage_record(record: Dict[str, Any]) -> Dict[str, Any]:
     """Validate and stamp one ledger row.
 
@@ -827,7 +927,8 @@ class Repository(Protocol):
     def save_state(self, state: LarState) -> None: ...
     def get_state(self, lar_id: str) -> Optional[LarState]: ...
 
-    def append_event(self, event: Dict[str, Any]) -> None: ...
+    def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_event(self, event_id: str) -> Optional[Dict[str, Any]]: ...
     def list_events(
         self,
         session_id: Optional[str] = None,
@@ -995,6 +1096,36 @@ class Repository(Protocol):
         self, limit: int = 50, tenant_id: Optional[str] = None
     ) -> List[Dict[str, Any]]: ...
 
+    def save_webhook_endpoint(
+        self, endpoint: Dict[str, Any]
+    ) -> Dict[str, Any]: ...
+    def get_webhook_endpoint(
+        self, endpoint_id: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_webhook_endpoints(
+        self,
+        tenant_id: Optional[str] = None,
+        active: Optional[bool] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]: ...
+    def create_webhook_delivery(
+        self, delivery: Dict[str, Any]
+    ) -> Dict[str, Any]: ...
+    def get_webhook_delivery(
+        self, delivery_id: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_webhook_deliveries(
+        self,
+        tenant_id: Optional[str] = None,
+        status: Optional[str] = None,
+        endpoint_id: Optional[str] = None,
+        since: Optional[float] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]: ...
+    def update_webhook_delivery(
+        self, delivery_id: str, **fields: Any
+    ) -> Dict[str, Any]: ...
+
     def stats(self) -> Dict[str, int]: ...
     def hard_delete_user_data(
         self, user_id: str, marker: Optional[Dict[str, Any]] = None
@@ -1031,6 +1162,8 @@ class InMemoryRepository:
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self.embeddings: Dict[str, Dict[str, Any]] = {}
         self.webhook_events: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.webhook_endpoints: Dict[str, Dict[str, Any]] = {}
+        self.webhook_deliveries: Dict[str, Dict[str, Any]] = {}
         self.outbox: List[Dict[str, Any]] = []
         self.outbox_consumers: Dict[Tuple[str, str], float] = {}
         self.usage_records: List[Dict[str, Any]] = []
@@ -1190,9 +1323,11 @@ class InMemoryRepository:
         state = self.states.get(lar_id)
         return LarState.from_dict(state.to_dict()) if state else None
 
-    def append_event(self, event: Dict[str, Any]) -> None:
+    def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        value = _identified(event, "evt_")
         with self._list_lock:
-            self.events.append(_identified(event, "evt_"))
+            self.events.append(value)
+        return copy.deepcopy(value)
 
     def list_events(
         self,
@@ -1873,6 +2008,170 @@ class InMemoryRepository:
         values.sort(key=lambda event: float(event["created_at"]), reverse=True)
         return [copy.deepcopy(event) for event in values[:limit]]
 
+    # ------------------------------------------------------- outbound webhooks
+    def save_webhook_endpoint(
+        self, endpoint: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        endpoint_id = endpoint.get("id")
+        existing = self.webhook_endpoints.get(endpoint_id) if endpoint_id else None
+        if endpoint_id is None:
+            endpoint_id = "whe_" + uuid.uuid4().hex[:16]
+        url = _validate_webhook_url(
+            endpoint.get("url", existing.get("url") if existing else "")
+        )
+        secret = endpoint.get("secret", existing.get("secret") if existing else None)
+        if not secret:
+            raise BadRequest("webhook endpoint needs a signing secret")
+        events = _normalize_webhook_events(
+            endpoint.get("events", existing.get("events") if existing else None)
+        )
+        value = {
+            "id": endpoint_id,
+            "tenant_id": endpoint.get(
+                "tenant_id",
+                existing.get("tenant_id", "default") if existing else "default",
+            ),
+            "url": url,
+            "secret_hash": hashlib.sha256(secret.encode("utf-8")).hexdigest(),
+            "secret": secret,
+            "events": events,
+            "active": bool(
+                endpoint.get(
+                    "active", existing.get("active", True) if existing else True
+                )
+            ),
+            "created_at": float(
+                existing.get("created_at", time.time())
+                if existing
+                else endpoint.get("created_at", time.time())
+            ),
+        }
+        with self._list_lock:
+            self.webhook_endpoints[endpoint_id] = value
+        return _public_webhook_endpoint(value)
+
+    def get_webhook_endpoint(self, endpoint_id: str) -> Optional[Dict[str, Any]]:
+        endpoint = self.webhook_endpoints.get(endpoint_id)
+        return copy.deepcopy(endpoint) if endpoint is not None else None
+
+    def list_webhook_endpoints(
+        self,
+        tenant_id: Optional[str] = None,
+        active: Optional[bool] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            endpoint
+            for endpoint in self.webhook_endpoints.values()
+            if (tenant_id is None or endpoint["tenant_id"] == tenant_id)
+            and (active is None or bool(endpoint["active"]) is bool(active))
+        ]
+        values.sort(key=lambda endpoint: (endpoint["created_at"], endpoint["id"]))
+        return [_public_webhook_endpoint(row) for row in values[:limit]]
+
+    def create_webhook_delivery(
+        self, delivery: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        endpoint_id = delivery.get("endpoint_id")
+        event_id = delivery.get("event_id")
+        if not endpoint_id or not event_id:
+            raise BadRequest("webhook delivery needs an endpoint and an event")
+        key = delivery.get("idempotency_key") or delivery_key(endpoint_id, event_id)
+        for existing in self.webhook_deliveries.values():
+            if existing["idempotency_key"] == key:
+                return copy.deepcopy(existing)
+        created_at = float(delivery.get("created_at", time.time()))
+        value = {
+            "id": delivery.get("id") or ("whd_" + key[:24]),
+            "endpoint_id": endpoint_id,
+            "event_id": event_id,
+            "idempotency_key": key,
+            "attempt": int(delivery.get("attempt", 0)),
+            "status": _webhook_delivery_status(delivery.get("status", "pending")),
+            "response_code": delivery.get("response_code"),
+            "response_snippet": str(delivery.get("response_snippet") or ""),
+            "next_attempt_at": delivery.get("next_attempt_at", created_at),
+            "created_at": created_at,
+            "delivered_at": delivery.get("delivered_at"),
+            "replay_count": int(delivery.get("replay_count", 0)),
+        }
+        with self._list_lock:
+            existing_id = self.webhook_deliveries.get(value["id"])
+            if existing_id is not None:
+                raise BadRequest(f"webhook delivery {value['id']} already exists")
+            self.webhook_deliveries[value["id"]] = value
+        return copy.deepcopy(value)
+
+    def get_webhook_delivery(self, delivery_id: str) -> Optional[Dict[str, Any]]:
+        delivery = self.webhook_deliveries.get(delivery_id)
+        return copy.deepcopy(delivery) if delivery is not None else None
+
+    def list_webhook_deliveries(
+        self,
+        tenant_id: Optional[str] = None,
+        status: Optional[str] = None,
+        endpoint_id: Optional[str] = None,
+        since: Optional[float] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = []
+        for delivery in self.webhook_deliveries.values():
+            endpoint = self.webhook_endpoints.get(delivery["endpoint_id"]) or {}
+            if tenant_id is not None and endpoint.get("tenant_id") != tenant_id:
+                continue
+            if status is not None and delivery["status"] != status:
+                continue
+            if endpoint_id is not None and delivery["endpoint_id"] != endpoint_id:
+                continue
+            if since is not None and float(delivery["created_at"]) < float(since):
+                continue
+            values.append(delivery)
+        values.sort(key=lambda row: (row["created_at"], row["id"]))
+        return [copy.deepcopy(row) for row in values[:limit]]
+
+    def update_webhook_delivery(
+        self, delivery_id: str, **fields: Any
+    ) -> Dict[str, Any]:
+        allowed = {
+            "attempt",
+            "status",
+            "response_code",
+            "response_snippet",
+            "next_attempt_at",
+            "delivered_at",
+            "replay_count",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise BadRequest(f"unknown webhook delivery fields: {sorted(unknown)}")
+        with self._list_lock:
+            delivery = self.webhook_deliveries.get(delivery_id)
+            if delivery is None:
+                raise BadRequest(f"webhook delivery {delivery_id} not found")
+            value = copy.deepcopy(delivery)
+            for key, item in fields.items():
+                if key == "status":
+                    item = _webhook_delivery_status(item)
+                elif key in ("attempt", "replay_count"):
+                    item = int(item)
+                elif key == "response_code" and item is not None:
+                    item = int(item)
+                elif key in ("next_attempt_at", "delivered_at") and item is not None:
+                    item = float(item)
+                value[key] = item
+            self.webhook_deliveries[delivery_id] = value
+        return copy.deepcopy(value)
+
+    def get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
+        for event in self.events:
+            if event.get("id") == event_id:
+                return copy.deepcopy(event)
+        return None
+
     def stats(self) -> Dict[str, int]:
         return {
             "characters": len(self.characters),
@@ -2085,6 +2384,24 @@ class InMemoryRepository:
 
         session_ids = set(conversation_ids)
         with self._list_lock:
+            erased_event_ids = {
+                event.get("id")
+                for event in self.events
+                if event.get("type") != "dsar.erased"
+                and (
+                    event.get("session_id") in session_ids
+                    or (event.get("payload") or {}).get("user_id") == user_id
+                )
+            }
+            delivery_ids = [
+                delivery_id
+                for delivery_id, delivery in self.webhook_deliveries.copy().items()
+                if delivery.get("event_id") in erased_event_ids
+            ]
+            for delivery_id in delivery_ids:
+                del self.webhook_deliveries[delivery_id]
+            erased["webhook_deliveries"] = len(delivery_ids)
+
             removed = [
                 index
                 for index, event in enumerate(self.events)
@@ -2942,11 +3259,18 @@ class SqliteRepository:
             ),
         )
 
-    def append_event(self, event: Dict[str, Any]) -> None:
+    def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        value = _identified(event, "evt_")
         with self._lock:
-            self._insert_event(event)
+            self._insert_event(value)
             if not self._transaction_depth:
                 self._connection.commit()
+        return self.get_event(value["id"])  # type: ignore[return-value]
+
+    def get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
+        return _event_from_row(
+            self._fetchone("SELECT * FROM events WHERE id = ?", (event_id,))
+        )
 
     def list_events(
         self,
@@ -4222,6 +4546,223 @@ class SqliteRepository:
             for row in rows
         ]
 
+    # ------------------------------------------------------- outbound webhooks
+    def save_webhook_endpoint(
+        self, endpoint: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        endpoint_id = endpoint.get("id")
+        existing = self.get_webhook_endpoint(endpoint_id) if endpoint_id else None
+        if endpoint_id is None:
+            endpoint_id = "whe_" + uuid.uuid4().hex[:16]
+        url = _validate_webhook_url(
+            endpoint.get("url", existing.get("url") if existing else "")
+        )
+        secret = endpoint.get("secret", existing.get("secret") if existing else None)
+        if not secret:
+            raise BadRequest("webhook endpoint needs a signing secret")
+        events = _normalize_webhook_events(
+            endpoint.get("events", existing.get("events") if existing else None)
+        )
+        value = {
+            "id": endpoint_id,
+            "tenant_id": endpoint.get(
+                "tenant_id",
+                existing.get("tenant_id", "default") if existing else "default",
+            ),
+            "url": url,
+            "secret_hash": hashlib.sha256(secret.encode("utf-8")).hexdigest(),
+            "secret": secret,
+            "events": events,
+            "active": bool(
+                endpoint.get(
+                    "active", existing.get("active", True) if existing else True
+                )
+            ),
+            "created_at": float(
+                existing.get("created_at", time.time())
+                if existing
+                else endpoint.get("created_at", time.time())
+            ),
+        }
+        self._execute(
+            "INSERT INTO webhook_endpoints "
+            "(id, tenant_id, url, secret_hash, secret, events, active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET tenant_id = excluded.tenant_id, "
+            "url = excluded.url, secret_hash = excluded.secret_hash, "
+            "secret = excluded.secret, events = excluded.events, "
+            "active = excluded.active",
+            (
+                value["id"],
+                value["tenant_id"],
+                value["url"],
+                value["secret_hash"],
+                value["secret"],
+                json.dumps(value["events"], ensure_ascii=False),
+                1 if value["active"] else 0,
+                value["created_at"],
+            ),
+        )
+        return _public_webhook_endpoint(value)
+
+    def get_webhook_endpoint(self, endpoint_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM webhook_endpoints WHERE id = ?", (endpoint_id,)
+        )
+        return _webhook_endpoint_from_row(row, include_secret=True) if row else None
+
+    def list_webhook_endpoints(
+        self,
+        tenant_id: Optional[str] = None,
+        active: Optional[bool] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if active is not None:
+            clauses.append("active = ?")
+            params.append(1 if active else 0)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT * FROM webhook_endpoints"
+            + where
+            + " ORDER BY created_at ASC, id ASC LIMIT ?",
+            (*params, int(limit)),
+        )
+        return [
+            _webhook_endpoint_from_row(row, include_secret=False) for row in rows
+        ]
+
+    def create_webhook_delivery(
+        self, delivery: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        endpoint_id = delivery.get("endpoint_id")
+        event_id = delivery.get("event_id")
+        if not endpoint_id or not event_id:
+            raise BadRequest("webhook delivery needs an endpoint and an event")
+        key = delivery.get("idempotency_key") or delivery_key(endpoint_id, event_id)
+        existing = self._fetchone(
+            "SELECT * FROM webhook_deliveries WHERE idempotency_key = ?", (key,)
+        )
+        if existing is not None:
+            return _webhook_delivery_from_row(existing)
+        created_at = float(delivery.get("created_at", time.time()))
+        value = {
+            "id": delivery.get("id") or ("whd_" + key[:24]),
+            "endpoint_id": endpoint_id,
+            "event_id": event_id,
+            "idempotency_key": key,
+            "attempt": int(delivery.get("attempt", 0)),
+            "status": _webhook_delivery_status(delivery.get("status", "pending")),
+            "response_code": delivery.get("response_code"),
+            "response_snippet": str(delivery.get("response_snippet") or ""),
+            "next_attempt_at": delivery.get("next_attempt_at", created_at),
+            "created_at": created_at,
+            "delivered_at": delivery.get("delivered_at"),
+            "replay_count": int(delivery.get("replay_count", 0)),
+        }
+        self._execute(
+            "INSERT INTO webhook_deliveries "
+            "(id, endpoint_id, event_id, idempotency_key, attempt, status, "
+            "response_code, response_snippet, next_attempt_at, created_at, "
+            "delivered_at, replay_count) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(idempotency_key) DO NOTHING",
+            (
+                value["id"],
+                value["endpoint_id"],
+                value["event_id"],
+                value["idempotency_key"],
+                value["attempt"],
+                value["status"],
+                value["response_code"],
+                value["response_snippet"],
+                value["next_attempt_at"],
+                value["created_at"],
+                value["delivered_at"],
+                value["replay_count"],
+            ),
+        )
+        row = self._fetchone(
+            "SELECT * FROM webhook_deliveries WHERE idempotency_key = ?", (key,)
+        )
+        if row is None:
+            raise BadRequest("could not store webhook delivery")
+        return _webhook_delivery_from_row(row)
+
+    def get_webhook_delivery(self, delivery_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM webhook_deliveries WHERE id = ?", (delivery_id,)
+        )
+        return _webhook_delivery_from_row(row) if row else None
+
+    def list_webhook_deliveries(
+        self,
+        tenant_id: Optional[str] = None,
+        status: Optional[str] = None,
+        endpoint_id: Optional[str] = None,
+        since: Optional[float] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tenant_id is not None:
+            clauses.append("e.tenant_id = ?")
+            params.append(tenant_id)
+        if status is not None:
+            clauses.append("d.status = ?")
+            params.append(status)
+        if endpoint_id is not None:
+            clauses.append("d.endpoint_id = ?")
+            params.append(endpoint_id)
+        if since is not None:
+            clauses.append("d.created_at >= ?")
+            params.append(float(since))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT d.* FROM webhook_deliveries d "
+            "JOIN webhook_endpoints e ON e.id = d.endpoint_id"
+            + where
+            + " ORDER BY d.created_at ASC, d.id ASC LIMIT ?",
+            (*params, int(limit)),
+        )
+        return [_webhook_delivery_from_row(row) for row in rows]
+
+    def update_webhook_delivery(
+        self, delivery_id: str, **fields: Any
+    ) -> Dict[str, Any]:
+        allowed = {
+            "attempt",
+            "status",
+            "response_code",
+            "response_snippet",
+            "next_attempt_at",
+            "delivered_at",
+            "replay_count",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise BadRequest(f"unknown webhook delivery fields: {sorted(unknown)}")
+        if self.get_webhook_delivery(delivery_id) is None:
+            raise BadRequest(f"webhook delivery {delivery_id} not found")
+        if "status" in fields:
+            _webhook_delivery_status(fields["status"])
+        if not fields:
+            return self.get_webhook_delivery(delivery_id)  # type: ignore[return-value]
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        self._execute(
+            f"UPDATE webhook_deliveries SET {assignments} WHERE id = ?",
+            (*fields.values(), delivery_id),
+        )
+        return self.get_webhook_delivery(delivery_id)  # type: ignore[return-value]
+
     # ------------------------------------------------------------------- meta
     def stats(self) -> Dict[str, int]:
         def count(table: str) -> int:
@@ -4273,6 +4814,14 @@ class SqliteRepository:
                 "(SELECT id FROM memories "
                 "WHERE json_extract(meta, '$.user_id') = ?)",
                 (user_id,),
+            ),
+            (
+                "webhook_deliveries",
+                "DELETE FROM webhook_deliveries WHERE event_id IN "
+                "(SELECT id FROM events WHERE type != 'dsar.erased' AND "
+                + event_owner_predicate("?", "json_extract(payload, '$.user_id')")
+                + ")",
+                (user_id, user_id),
             ),
             (
                 "events",

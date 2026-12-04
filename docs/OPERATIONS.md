@@ -17,7 +17,8 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_HOST` | `127.0.0.1` | bind address |
 | `LARES_PORT` | `8787` | bind port |
 | `LARES_DATABASE_URL` | `sqlite:///lares.db` | `memory`, a path, `sqlite:///path`, or `postgresql://...` |
-| `LARES_TOKEN` | unset | static bearer token |
+| `LARES_TOKEN` | unset | static bearer token (also the MCP bearer token) |
+| `LARES_TENANT_ID` | unset | required tenant binding for `lares mcp serve`; never a tool argument |
 | `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens |
 | `LARES_LOG_LEVEL` | `INFO` | log level |
 | `LARES_LOG_JSON` | `true` | JSON logs |
@@ -49,6 +50,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MODEL_FALLBACK_API_KEY` | unset | secondary provider API key |
 | `LARES_MODEL_FALLBACK_NAME` | unset | secondary model id (defaults to primary) |
 | `LARES_STREAM_INCLUDE_USAGE` | `true` | ask streaming providers for the final usage chunk |
+| `LARES_OPENAI_MODELS` | `{}` | JSON object mapping OpenAI model names to character ids |
 | `LARES_USAGE_LEDGER` | `false` | record one usage/cost row per provider attempt |
 | `LARES_BUDGET_MODE` | `off` | `off`, `observe` (measure only), or `reject` (402 at the limit) |
 | `LARES_BUDGET_PERIOD` | `month` | window for spend: `day`, `month`, or `total` (UTC boundaries) |
@@ -80,6 +82,36 @@ disabled. `lares serve` then refuses to bind any non-loopback host: the DSAR
 endpoints (`/v1/dsar/{user_id}/export|erase`) accept an arbitrary `user_id` with
 no credentials, so a wildcard bind would be an unauthenticated export and erase
 of every user's data over the network. See [Binding](#binding).
+
+## MCP server (stdio)
+
+`lares mcp serve --stdio` speaks newline-delimited JSON-RPC 2.0 on stdin and
+stdout; stdout carries protocol frames only, so diagnostics go to stderr. It
+does not open a network port.
+
+```bash
+LARES_TENANT_ID=default LARES_DATABASE_URL=sqlite:///lares.db \
+LARES_TOKEN=dev-secret lares mcp serve --stdio
+```
+
+The process refuses to start without a non-empty `LARES_TENANT_ID`. When
+authentication is configured it also refuses without `LARES_TOKEN`, and the
+token must belong to the bound tenant; the static token can only bind
+`default`. An unauthenticated deployment (no `LARES_TOKEN`, no
+`LARES_AUTH_SECRET`) only permits `default`, because the fallback principal is
+the local admin.
+
+Run one process per tenant and pass a token scoped to that tenant. Do not wrap
+the command in a shell that prints a banner to stdout, and do not share one
+process between users: the principal (`sub`) is fixed at startup and recorded
+on every `mcp.tool.called` audit event. `memory_forget` requires
+`confirm=true`; a confirmed call writes a `decision.recorded` event with
+`action=memory_forget` and the returned `decision_id`.
+
+`lares audit mcp [--limit N] [--json]` reads those events and prints tool,
+tenant, user, latency, result count, outcome, and decision id. It is read-only
+and uses the configured repository, so point it at the same database as the
+MCP process.
 
 ## Local run
 
@@ -848,8 +880,9 @@ own migration list and reports version 7. Both paths are forward-only; there is
 no downgrade path.
 
 The outbox is an API surface in this release: nothing in the running service
-appends events to it yet, and webhook delivery moves onto it in P01b-2b, which
-is not released. Rows appear only from code that calls `append_outbox_event`.
+appends events to it yet, and outbound webhook delivery uses the durable job
+queue (`webhook_delivery`), not this table (#53). Rows appear only from code
+that calls `append_outbox_event`.
 If you do produce events, a `Dispatcher` with registered handlers must be
 running to deliver them — nothing consumes the table otherwise, so undelivered
 rows accumulate (and DSAR erase still removes the subject's rows and offsets).
@@ -860,7 +893,36 @@ different map. When no handlers are registered it refuses before claiming
 anything — exit 1, `no handlers registered; refusing to claim outbox events`,
 no row touched and no dead-letter movement — so it can never burn the queue
 into failures. The default registry is empty in this release for the reason
-above; P01b-2b registers webhook delivery there.
+above; outbound webhook delivery is registered on the job worker instead.
+
+## Outbound webhooks
+
+Schema v14 (#53) adds `webhook_endpoints` and `webhook_deliveries` on SQLite
+and Postgres; a v13 database upgrades forward through `migrate()` at startup
+and reopen is idempotent. Endpoints store a tenant URL, an event subscription
+list, and a `secret_hash` plus the signing secret; lists never return the
+secret. Each event fans out one delivery row per matching active endpoint, and
+the worker's `webhook_delivery` handler sends it.
+
+Retries use jittered exponential backoff (base 2s, cap 1h): 5xx, 429, and
+timeouts retry; every other 4xx dead-letters on the first attempt. Response
+snippets are truncated to 256 bytes and credentials are redacted before
+storage. The endpoint URL is re-validated on every attempt, so an endpoint
+registered before the SSRF guard that now resolves to loopback/private space
+is dead-lettered, not sent.
+
+Operate it with:
+
+```
+lares webhooks list --json
+lares audit webhooks --json
+lares webhooks replay --delivery <delivery-id>
+lares webhooks replay --since 2026-12-01T00:00:00Z
+```
+
+Replay keeps the delivery id and idempotency key, resets the attempt counter,
+and enqueues one fresh job. Delivery rows for a subject's events are removed by
+DSAR erase; endpoints are tenant configuration and are exempt.
 
 ## Runbook
 

@@ -308,6 +308,67 @@ POSTGRES_V13_API_KEYS = (
     "CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id)",
 )
 
+# #53: outbound webhook endpoints and their delivery ledger. ``secret_hash`` is
+# the published digest; ``secret`` is retained because an outbound signature
+# needs the key itself, not a one-way hash (documented deviation in #53).
+MIGRATION_V14_WEBHOOKS = """
+CREATE TABLE IF NOT EXISTS webhook_endpoints (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    url TEXT NOT NULL,
+    secret_hash TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    events TEXT NOT NULL DEFAULT '[]',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_tenant
+    ON webhook_endpoints(tenant_id, active);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id TEXT PRIMARY KEY,
+    endpoint_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    response_code INTEGER,
+    response_snippet TEXT NOT NULL DEFAULT '',
+    next_attempt_at REAL,
+    created_at REAL NOT NULL,
+    delivered_at REAL,
+    replay_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status
+    ON webhook_deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint
+    ON webhook_deliveries(endpoint_id, created_at);
+"""
+
+POSTGRES_V14_WEBHOOKS = (
+    "CREATE TABLE IF NOT EXISTS webhook_endpoints ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " url TEXT NOT NULL, secret_hash TEXT NOT NULL, secret TEXT NOT NULL,"
+    " events TEXT NOT NULL DEFAULT '[]',"
+    " active INTEGER NOT NULL DEFAULT 1,"
+    " created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_tenant "
+    "ON webhook_endpoints(tenant_id, active)",
+    "CREATE TABLE IF NOT EXISTS webhook_deliveries ("
+    " id TEXT PRIMARY KEY, endpoint_id TEXT NOT NULL, event_id TEXT NOT NULL,"
+    " idempotency_key TEXT NOT NULL UNIQUE,"
+    " attempt INTEGER NOT NULL DEFAULT 0,"
+    " status TEXT NOT NULL DEFAULT 'pending', response_code INTEGER,"
+    " response_snippet TEXT NOT NULL DEFAULT '',"
+    " next_attempt_at DOUBLE PRECISION,"
+    " created_at DOUBLE PRECISION NOT NULL,"
+    " delivered_at DOUBLE PRECISION,"
+    " replay_count INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status "
+    "ON webhook_deliveries(status, next_attempt_at)",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint "
+    "ON webhook_deliveries(endpoint_id, created_at)",
+)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -379,6 +440,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     11: POSTGRES_V11_PROACTIVE_PREFS,
     12: POSTGRES_V12_PATTERNS,
     13: POSTGRES_V13_API_KEYS,
+    14: POSTGRES_V14_WEBHOOKS,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -653,7 +715,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -724,6 +786,12 @@ STEPS: Tuple[Migration, ...] = (
         "scoped api keys",
         (MIGRATION_V13_API_KEYS,),
         POSTGRES_MIGRATION_STEPS[13],
+    ),
+    Migration(
+        14,
+        "webhook endpoints and deliveries",
+        (MIGRATION_V14_WEBHOOKS,),
+        POSTGRES_MIGRATION_STEPS[14],
     ),
 )
 

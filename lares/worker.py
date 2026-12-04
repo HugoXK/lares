@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Optional
 from .jobs import JobQueue
 from .scheduler import ProactiveScheduler
 from .service import App
+from .webhooks import process_delivery_job
 
 Handler = Callable[[Dict[str, Any]], Any]
 
@@ -34,6 +35,7 @@ class Worker:
             "proactive.tick": self._proactive_tick,
             "extraction.apply": self._extraction_apply,
             "maintenance.tick": self._maintenance_tick,
+            "webhook_delivery": self._webhook_delivery,
         }
 
     def _proactive_tick(self, job: Dict[str, Any]) -> Any:
@@ -41,6 +43,9 @@ class Worker:
 
     def _extraction_apply(self, job: Dict[str, Any]) -> Any:
         return self.app.apply_extraction_job(job.get("payload") or {})
+
+    def _webhook_delivery(self, job: Dict[str, Any]) -> Any:
+        return process_delivery_job(self.app.repo, job)
 
     def _maintenance_tick(self, job: Dict[str, Any]) -> Any:
         payload = job.get("payload") or {}

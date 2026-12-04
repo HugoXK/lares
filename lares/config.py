@@ -69,6 +69,26 @@ def _env_json_list(name: str) -> Tuple[str, ...]:
     return tuple(item for item in parsed if item.strip())
 
 
+def _env_str_map(name: str) -> Tuple[Tuple[str, str], ...]:
+    """Parse a JSON object of string -> string, e.g. OpenAI model names."""
+
+    raw = os.getenv(name)
+    if not raw or not raw.strip():
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{name} must be valid JSON: {error}")
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    result = []
+    for key, value in parsed.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name}[{key!r}] must be a character id string")
+        result.append((str(key), value.strip()))
+    return tuple(result)
+
+
 def _env_json_object(name: str) -> Dict[str, Tuple[str, ...]]:
     """Parse a JSON object of string -> list, e.g. tenant allowlists."""
 
@@ -167,6 +187,7 @@ class Config:
     otlp_timeout: float = 5.0
     otlp_headers: Tuple[Tuple[str, str], ...] = ()
     history_max_chars: int = 2400
+    openai_models: Tuple[Tuple[str, str], ...] = ()
     maintenance_interval: float = 6 * 3600
     consolidation_min_age_days: float = 14.0
     retention_days: float = 90.0
@@ -269,6 +290,7 @@ class Config:
             otlp_timeout=max(0.1, _env_float("LARES_OTLP_TIMEOUT", 5.0)),
             otlp_headers=_env_headers("LARES_OTLP_HEADERS"),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),
+            openai_models=_env_str_map("LARES_OPENAI_MODELS"),
             maintenance_interval=_env_float("LARES_MAINTENANCE_INTERVAL", 6 * 3600),
             consolidation_min_age_days=_env_float(
                 "LARES_CONSOLIDATION_MIN_AGE_DAYS", 14.0
