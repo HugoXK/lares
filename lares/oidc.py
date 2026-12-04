@@ -12,7 +12,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
-from .errors import Unauthorized
+from .errors import LaresError, Unauthorized
 
 
 @dataclass
@@ -50,7 +50,15 @@ class OIDCVerifier:
                 document = json.loads(response.read().decode("utf-8"))
             self._jwks_url = str(document["jwks_uri"])
         except Exception as error:
-            raise Unauthorized(f"OIDC discovery failed: {error}")
+            # urlopen *raises* HTTPError instead of returning a response, so the
+            # `with` above never closes it: one leaked socket per unauthenticated
+            # request while the provider answers 5xx (fd-exhaustion path).
+            close = getattr(error, "close", None)
+            if callable(close):
+                close()
+            raise Unauthorized(
+                "OIDC discovery failed", code="oidc_discovery_failed"
+            ) from error
         return self._jwks_url
 
     def _jwks_client(self) -> Any:
@@ -84,8 +92,12 @@ class OIDCVerifier:
                 issuer=self.config.issuer,
                 options={"require": ["exp", "iss", "aud", "sub"]},
             )
+        except LaresError:
+            raise
         except Exception as error:
-            raise Unauthorized(f"invalid OIDC token: {error}")
+            raise Unauthorized(
+                "invalid OIDC token", code="oidc_token_invalid"
+            ) from error
 
         tenant_id = str(
             payload.get(self.config.tenant_claim) or self.config.default_tenant
