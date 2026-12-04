@@ -1,6 +1,5 @@
 """The bundle-only head contract (#329 follow-up)."""
 
-import os
 import subprocess
 import sys
 import tempfile
@@ -11,6 +10,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 
 from check_evidence_bundle import resolve_parent_commit  # noqa: E402
+
 from lares.evidence import build_bundle, load_key, write_bundle  # noqa: E402
 
 KEY = "00112233445566778899aabbccddeeff"
@@ -71,7 +71,7 @@ class BundleOnlyHeadTests(unittest.TestCase):
         self.assertIn("code.py", error)
 
     def test_a_head_that_does_not_match_the_event_is_refused(self):
-        head = self.add_bundle()
+        self.add_bundle()
         commit, error = resolve_parent_commit("evidence/7", "f" * 40, cwd=self.root)
         self.assertIsNone(commit)
         self.assertIn("event head", error)
