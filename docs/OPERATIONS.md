@@ -226,6 +226,8 @@ a benchmark; use k6, Locust, or vegeta for capacity planning.
 
 ```bash
 lares db check
+lares db repair            # dry run: prints the plan, writes nothing
+lares db repair --apply    # writes only the repairable rows
 lares db migrate
 ```
 
@@ -239,6 +241,14 @@ digest differs, or the value is empty) or `unverified` (a row recorded before
 the checksum column existed, so its digest is `NULL`). Drift prints one stderr
 line per row and never repairs or aborts. `db migrate` is idempotent and also
 runs at startup. Back up before a migration in production.
+
+`db repair` fixes exactly two things and never guesses: a *missing row* for a
+step below the highest recorded version, and a *stale checksum* when the stored
+digest is one this code shipped before (the frozen `HISTORICAL_CHECKSUMS`
+table). Anything else — an unknown version, or a checksum that was never
+shipped — is reported with the file and line that owns the rule and exits `1`;
+the dry run exits `3` when drift exists so a monitoring gate can alert on it.
+`--apply` is opt-in and never rewrites the schema, only the ledger rows.
 
 SQLite is at version 8 (#105 moved the outbox tables into a versioned step).
 Postgres keeps its own forward-only migration list at version 7: its outbox

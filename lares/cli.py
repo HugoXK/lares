@@ -1431,11 +1431,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     db_parser.add_argument(
         "action",
-        choices=["check", "migrate", "plan"],
+        choices=["check", "migrate", "plan", "repair"],
         help=(
             "check: report schema facts; migrate: apply pending steps; "
-            "plan: list the pending steps and write nothing (exit 3 when any)"
+            "plan: list the pending steps and write nothing (exit 3 when any); "
+            "repair: report fixable drift and write nothing (exit 3 when any), "
+            "with --apply apply only the safe repairs"
         ),
+    )
+    db_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="with repair: apply the safe fixes instead of only reporting them",
     )
     db_parser.add_argument(
         "--json",
@@ -1753,6 +1760,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .repository import MigrationLockBusy, SqliteRepository
 
         config = Config.from_env()
+        if args.action == "repair":
+            from .migrations import (
+                MIGRATION_NAMES,
+                POSTGRES_MIGRATION_STEPS,
+                apply_schema_repair,
+                schema_repair_plan,
+            )
+
+            steps_map = (
+                POSTGRES_MIGRATION_STEPS if config.is_postgres else None
+            )
+            try:
+                repository = build_repository(config)
+            except (sqlite3.Error, OSError) as error:
+                print(f"error: cannot read the database: {error}", file=sys.stderr)
+                return 1
+            try:
+                try:
+                    plan = schema_repair_plan(repository, steps_map)
+                except sqlite3.Error as error:
+                    print(
+                        f"error: cannot read the schema ledger: {error}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if args.apply and plan["drift"] and not plan["unrepairable"]:
+                    result = apply_schema_repair(
+                        repository,
+                        plan,
+                        steps_map=steps_map,
+                        names=MIGRATION_NAMES,
+                    )
+                    plan = result["after"]
+                    plan["repaired"] = result["repaired"]
+                if args.json:
+                    print(json.dumps(plan, sort_keys=True))
+                else:
+                    if not plan["drift"]:
+                        print("no drift")
+                    for finding in plan["drift"]:
+                        line = (
+                            f"v{finding['version']} {finding['kind']} "
+                            f"{'fixable' if finding['repairable'] else 'UNREPAIRABLE'}"
+                            f" at {finding['location']}: {finding['detail']}"
+                        )
+                        print(line)
+                    if plan.get("repaired"):
+                        print(f"repaired {len(plan['repaired'])} finding(s)")
+            finally:
+                repository.close()
+            if plan["unrepairable"]:
+                return 1
+            if plan["drift"] and not args.apply:
+                return 3
+            return 0
         if args.action == "plan":
             try:
                 if config.is_postgres:

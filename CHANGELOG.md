@@ -7,6 +7,11 @@ record.
 
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
+- **Ledger repair (#8, P06f)**: `lares db repair` is a dry run by default and
+  exits `3` when drift exists; `--apply` writes only a missing row below the
+  highest recorded version or a checksum this code previously shipped.
+  Unknown versions and never-shipped digests are unrepairable and exit `1`
+  naming the owning line in `lares/migrations.py`.
 - **Age assurance (#45)**: `lares.age` adds the `AgeAssurance` port (offline
   `NullProvider` answers `unknown`) and a fail-closed gate: only an unexpired
   `verified_adult` at the region's `required_level` opens adult features; every
