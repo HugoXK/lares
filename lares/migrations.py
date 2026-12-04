@@ -825,3 +825,205 @@ def pending_migrations(
         if step.version not in recorded
     ]
 
+
+# ------------------------------------------------------------------ db repair
+# P06f (#8): two drift kinds are safe to repair without guessing:
+#
+# * ``missing_row`` -- a gap below the highest recorded version. The ladder is
+#   forward-only, so a later version cannot have run without this one; the row
+#   can be re-inserted with the digest of the text that is in the registry.
+# * ``stale_checksum`` -- the stored digest matches one this project shipped
+#   before (a formatting-only edit). Any other mismatch is unrepairable: it may
+#   be a hotfix someone ran by hand, and re-recording it would make
+#   ``db check`` lie about what the database actually ran.
+#
+# Add the previous digest to ``HISTORICAL_CHECKSUMS`` when a release reformats
+# already-shipped SQL; until then the map is empty on purpose.
+HISTORICAL_CHECKSUMS: Dict[int, Tuple[str, ...]] = {}
+
+
+def migration_location(version: int) -> str:
+    """``<file>:<line>`` of the ``Migration(<version>, ...)`` entry.
+
+    An unrepairable finding names this location so an operator can open the
+    exact step instead of searching the registry by number.
+    """
+
+    import inspect
+    import os
+
+    path = inspect.getsourcefile(Migration) or "lares/migrations.py"
+    label = f"{os.path.basename(os.path.dirname(path))}/{os.path.basename(path)}"
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:  # pragma: no cover - source always present
+        return f"{label}:?"
+    previous = ""
+    for number, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if stripped.startswith(f"Migration({int(version)},"):
+            return f"{label}:{number}"
+        # The multi-line form keeps the version on the line after ``Migration(``.
+        if previous.strip() == "Migration(" and stripped.startswith(
+            f"{int(version)},"
+        ):
+            return f"{label}:{number}"
+        previous = line
+    return f"{label}:?"
+
+
+def schema_repair_plan(
+    repository: Any,
+    steps_map: Optional[Dict[int, Tuple[str, ...]]] = None,
+) -> Dict[str, Any]:
+    """What ``db repair`` would change; reads only.
+
+    ``drift`` is ledger damage this command may repair; ``pending`` is every
+    step above the recorded head, which only ``db migrate`` may apply.
+
+    ``steps_map`` is the adapter's own recorded ladder (SQLite and Postgres
+    hash different text), so the expected digest is the one that adapter will
+    write, never a best-effort recomputation.
+    """
+
+    expected_steps = MIGRATION_STEPS if steps_map is None else steps_map
+    recorded_rows = repository.recorded_migrations()
+    recorded = {
+        int(row["version"]): row.get("checksum") for row in recorded_rows
+    }
+    findings: List[Dict[str, Any]] = []
+
+    for version in sorted(recorded):
+        if version > SCHEMA_VERSION or version not in expected_steps:
+            findings.append(
+                {
+                    "version": version,
+                    "kind": "unknown_version",
+                    "repairable": False,
+                    "detail": (
+                        f"schema_migrations records version {version}, which this "
+                        f"build (v{SCHEMA_VERSION}) does not know"
+                    ),
+                    "location": migration_location(version),
+                }
+            )
+
+    highest = max(recorded, default=0)
+    for version in range(1, highest + 1):
+        if version in recorded:
+            continue
+        repairable = version <= SCHEMA_VERSION and version in expected_steps
+        findings.append(
+            {
+                "version": version,
+                "kind": "missing_row",
+                "repairable": repairable,
+                "detail": (
+                    f"version {version} is below the recorded head v{highest} but "
+                    "has no schema_migrations row"
+                    if repairable
+                    else f"version {version} has no row and no registry step"
+                ),
+                "location": migration_location(version),
+            }
+        )
+
+    for version in sorted(recorded):
+        stored = recorded[version]
+        expected = expected_steps.get(version)
+        if stored is None or expected is None:
+            continue
+        current = migration_checksum(expected)
+        if stored == current:
+            continue
+        historical = HISTORICAL_CHECKSUMS.get(version, ())
+        repairable = stored in historical
+        findings.append(
+            {
+                "version": version,
+                "kind": "stale_checksum",
+                "repairable": repairable,
+                "detail": (
+                    f"version {version} recorded {stored!r}, expected {current!r}"
+                    + (
+                        " (matches a shipped baseline)"
+                        if repairable
+                        else " (not a shipped baseline; refusing to re-record it)"
+                    )
+                ),
+                "location": migration_location(version),
+            }
+        )
+
+    # Steps this database never recorded and this command must not fabricate:
+    # recording a row without running its SQL would make ``db check`` claim a
+    # schema the database does not have. A lost head row and a database that
+    # simply has not been migrated look identical in the ledger, so both are
+    # reported as pending instead of drift (#339 B1).
+    pending = [
+        {
+            "version": version,
+            "kind": "pending_step",
+            "location": migration_location(version),
+        }
+        for version in range(highest + 1, SCHEMA_VERSION + 1)
+        if version in expected_steps
+    ]
+
+    return {
+        "current": highest,
+        "latest_version": SCHEMA_VERSION,
+        "drift": findings,
+        "pending": pending,
+        "repairable": any(finding["repairable"] for finding in findings),
+        "unrepairable": any(not finding["repairable"] for finding in findings),
+    }
+
+
+def apply_schema_repair(
+    repository: Any,
+    plan: Optional[Dict[str, Any]] = None,
+    *,
+    now: Optional[float] = None,
+    steps_map: Optional[Dict[int, Tuple[str, ...]]] = None,
+    names: Optional[Dict[int, str]] = None,
+) -> Dict[str, Any]:
+    """Apply only the repairable findings; unrepairable ones are left alone.
+
+    The caller refuses the whole run when ``plan["unrepairable"]`` is true, so
+    this function never touches a database whose drift it does not understand.
+    """
+
+    import time as _time
+
+    if plan is None:
+        plan = schema_repair_plan(repository, steps_map)
+    if plan.get("unrepairable"):
+        raise RuntimeError("refusing to repair a database with unrepairable drift")
+    expected_steps = MIGRATION_STEPS if steps_map is None else steps_map
+    names_map = MIGRATION_NAMES if names is None else names
+    time_stamp = _time.time() if now is None else float(now)
+    repaired: List[Dict[str, Any]] = []
+    for finding in plan.get("drift", []):
+        version = int(finding["version"])
+        if not finding.get("repairable"):
+            continue
+        if finding["kind"] == "missing_row":
+            repository.record_migration_row(
+                version,
+                names_map.get(version, ""),
+                migration_checksum(expected_steps[version]),
+                time_stamp,
+            )
+        elif finding["kind"] == "stale_checksum":
+            repository.set_migration_checksum(
+                version, migration_checksum(expected_steps[version])
+            )
+        else:  # pragma: no cover - plan only emits the two kinds
+            continue
+        repaired.append({"version": version, "kind": finding["kind"]})
+    return {
+        "repaired": repaired,
+        "after": schema_repair_plan(repository, steps_map),
+    }

@@ -1491,11 +1491,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     db_parser.add_argument(
         "action",
-        choices=["check", "migrate", "plan"],
+        choices=["check", "migrate", "plan", "repair"],
         help=(
             "check: report schema facts; migrate: apply pending steps; "
-            "plan: list the pending steps and write nothing (exit 3 when any)"
+            "plan: list the pending steps and write nothing (exit 3 when any); "
+            "repair: report fixable drift and write nothing (exit 3 when any), "
+            "with --apply apply only the safe repairs"
         ),
+    )
+    db_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="with repair: apply the safe fixes instead of only reporting them",
     )
     db_parser.add_argument(
         "--json",
@@ -1864,6 +1871,117 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .repository import MigrationLockBusy, SqliteRepository
 
         config = Config.from_env()
+        if args.action == "repair":
+            from .migrations import (
+                MIGRATION_NAMES,
+                POSTGRES_MIGRATION_STEPS,
+                apply_schema_repair,
+                schema_repair_plan,
+            )
+
+            steps_map = (
+                POSTGRES_MIGRATION_STEPS if config.is_postgres else None
+            )
+            # #339 B1: never open through ``build_repository``. Its
+            # ``apply_migrations=True`` default migrates (and creates) the
+            # database before the plan reads it, so a dry run would repair the
+            # drift it is meant to report. The plan path is read-only; the
+            # ``--apply`` path is writable but runs no migration either.
+            if config.is_postgres:
+                from .postgres import PostgresRepository
+
+                try:
+                    repository = PostgresRepository(
+                        config.database_url, apply_migrations=False
+                    )
+                except (sqlite3.Error, OSError) as error:
+                    print(
+                        f"error: cannot read the database: {error}", file=sys.stderr
+                    )
+                    return 1
+            else:
+                if config.sqlite_path == ":memory:":
+                    print(
+                        "error: db repair needs a file-backed database; "
+                        "an in-memory database has no ledger to repair",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if not os.path.exists(config.sqlite_path):
+                    print(
+                        "error: database does not exist: "
+                        f"{config.sqlite_path} (db repair never creates one; "
+                        "run 'lares db migrate' to create it)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                try:
+                    repository = SqliteRepository(
+                        config.sqlite_path,
+                        apply_migrations=False,
+                        read_only=not args.apply,
+                    )
+                except (sqlite3.Error, OSError) as error:
+                    print(
+                        f"error: cannot read the database: {error}", file=sys.stderr
+                    )
+                    return 1
+            try:
+                try:
+                    plan = schema_repair_plan(repository, steps_map)
+                except sqlite3.Error as error:
+                    print(
+                        f"error: cannot read the schema ledger: {error}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if args.apply and plan["drift"] and not plan["unrepairable"]:
+                    result = apply_schema_repair(
+                        repository,
+                        plan,
+                        steps_map=steps_map,
+                        names=MIGRATION_NAMES,
+                    )
+                    plan = result["after"]
+                    plan["repaired"] = result["repaired"]
+                if args.json:
+                    print(json.dumps(plan, sort_keys=True))
+                else:
+                    repaired = plan.get("repaired") or []
+                    if not plan["drift"] and not repaired:
+                        print("no drift")
+                    for finding in plan["drift"]:
+                        line = (
+                            f"v{finding['version']} {finding['kind']} "
+                            f"{'fixable' if finding['repairable'] else 'UNREPAIRABLE'}"
+                            f" at {finding['location']}: {finding['detail']}"
+                        )
+                        print(line)
+                    for step in plan.get("pending", []):
+                        print(
+                            f"v{step['version']} pending_step at "
+                            f"{step['location']}: not recorded in schema_migrations; "
+                            "run 'lares db migrate' to apply it (restore the row by "
+                            "hand only if the step already ran)"
+                        )
+                    if repaired:
+                        # N1: the post-apply plan no longer shows what changed.
+                        print(
+                            "repaired "
+                            + ", ".join(
+                                f"v{item['version']} {item['kind']}"
+                                for item in repaired
+                            )
+                        )
+            finally:
+                repository.close()
+            if plan["unrepairable"]:
+                return 1
+            if plan["drift"] and not args.apply:
+                return 3
+            if plan.get("pending"):
+                return 3
+            return 0
         if args.action == "plan":
             try:
                 if config.is_postgres:

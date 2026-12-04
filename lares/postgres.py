@@ -621,6 +621,32 @@ class PostgresRepository(SqliteRepository):
             ),
         }
 
+    # P06f (#8): the same three-method repair contract as SQLite, with the
+    # Postgres placeholder and conflict syntax.
+    def recorded_migrations(self) -> List[Dict[str, Any]]:
+        return [
+            {"version": int(row["version"]), "checksum": row["checksum"]}
+            for row in self._fetchall(
+                "SELECT version, checksum FROM schema_migrations ORDER BY version"
+            )
+        ]
+
+    def record_migration_row(
+        self, version: int, name: str, checksum: str, applied_at: float
+    ) -> None:
+        del name  # the Postgres ledger records version, time and digest only.
+        self._execute(
+            "INSERT INTO schema_migrations (version, applied_at, checksum) "
+            "VALUES (%s, %s, %s) ON CONFLICT (version) DO NOTHING",
+            (int(version), float(applied_at), str(checksum)),
+        )
+
+    def set_migration_checksum(self, version: int, checksum: str) -> None:
+        self._execute_count(
+            "UPDATE schema_migrations SET checksum = %s WHERE version = %s",
+            (str(checksum), int(version)),
+        )
+
     def schema_status(self) -> Dict[str, Any]:
         """Schema facts ``lares db check`` reports (#105).
 
