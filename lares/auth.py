@@ -19,7 +19,7 @@ import time
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from . import apikeys
-from .errors import Forbidden, Unauthorized
+from .errors import Forbidden, LaresError, Unauthorized
 
 ROLES = ("member", "admin")
 
@@ -137,6 +137,105 @@ def verify_session(
     if expires <= int(time.time() if now is None else now):
         raise Unauthorized("session token expired")
 
+    return payload
+
+
+CONTROL_PREFIX = "c1."
+
+
+class ControlTokenInvalid(LaresError):
+    """A control token that is malformed, tampered with, or of unknown version.
+
+    Deliberately not :class:`Unauthorized`: a control token is never an
+    authentication credential (``authenticate`` accepts only ``v1.``,
+    ``lares_`` and OIDC tokens), so sending one as a bearer token gets a
+    ``401`` from the auth layer rather than this error.
+    """
+
+    default_status = 400
+    default_code = "invalid_token"
+
+
+class ControlTokenExpired(LaresError):
+    """A well-formed control token whose ``exp`` has passed."""
+
+    default_status = 410
+    default_code = "preview_expired"
+
+
+def sign_control(
+    payload: Dict[str, Any],
+    secret: str,
+    *,
+    ttl: int = 300,
+    now: Optional[float] = None,
+) -> Tuple[str, int]:
+    """Sign a short-lived control token: ``(token, expires_at)``.
+
+    The format is ``c1.<b64url(payload)>.<b64url(hmac-sha256)>``. ``iat`` and
+    ``exp`` are set here rather than by the caller, so a token cannot be minted
+    with a longer life than the route allows.
+    """
+
+    issued = int(time.time() if now is None else now)
+    body_payload = dict(payload)
+    body_payload["iat"] = issued
+    body_payload["exp"] = issued + max(1, int(ttl))
+    body = _b64encode(
+        json.dumps(body_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    signature = hmac.new(
+        secret.encode("utf-8"),
+        (CONTROL_PREFIX + body).encode("ascii"),
+        hashlib.sha256,
+    )
+    token = CONTROL_PREFIX + body + "." + _b64encode(signature.digest())
+    return token, body_payload["exp"]
+
+
+def verify_control(
+    token: str,
+    secret: str,
+    *,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Verify a control token and return its payload.
+
+    Raises :class:`ControlTokenInvalid` for anything that is not a valid,
+    correctly signed ``c1.`` token, and :class:`ControlTokenExpired` when the
+    signature is good but the window has closed.
+    """
+
+    if not isinstance(token, str) or not token.startswith(CONTROL_PREFIX):
+        raise ControlTokenInvalid("malformed control token")
+    try:
+        body, signature = token[len(CONTROL_PREFIX) :].split(".")
+    except ValueError:
+        raise ControlTokenInvalid("malformed control token")
+
+    expected = hmac.new(
+        secret.encode("utf-8"),
+        (CONTROL_PREFIX + body).encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    try:
+        provided = _b64decode(signature)
+    except Exception:
+        raise ControlTokenInvalid("malformed control token")
+
+    if not hmac.compare_digest(provided, expected):
+        raise ControlTokenInvalid("invalid control token signature")
+
+    try:
+        payload = json.loads(_b64decode(body).decode("utf-8"))
+    except Exception:
+        raise ControlTokenInvalid("malformed control payload")
+    if not isinstance(payload, dict):
+        raise ControlTokenInvalid("malformed control payload")
+
+    expires = int(payload.get("exp") or 0)
+    if expires <= int(time.time() if now is None else now):
+        raise ControlTokenExpired("preview token expired")
     return payload
 
 

@@ -43,11 +43,12 @@ from .auth import (
     require_role,
     reset_principal,
     set_principal,
+    sign_control,
     sign_session,
 )
 from .decision import DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
-from .errors import ApiError, Forbidden, LaresError
+from .errors import ApiError, BadRequest, Forbidden, LaresError
 from .extract import extract_memories
 from .grounding import (
     AMBIGUOUS_FLOOR,
@@ -111,7 +112,9 @@ from .validation import (
     MAX_USER_ID,
     ensure_allowed,
     optional_str,
+    require_dict,
     require_int,
+    require_list,
     require_number,
     require_str,
     validate_canon,
@@ -218,6 +221,18 @@ EMBEDDING_COOLDOWN = 60.0
 
 PLANS: Dict[str, float] = {"free": 0.0, "plus": 9.99, "pro": 19.99}
 
+# Bulk controls (#358). A bulk call names explicit ids, previews them, and only
+# then executes with a signed token that pins what the preview showed. The
+# numbers are the boundary the service enforces; the card fixes them so a
+# client can size one request without reading the implementation.
+BULK_MAX_IDS = 400
+BULK_MAX_MEMORIES = 200
+BULK_PREVIEW_SAMPLES = 20
+BULK_PREVIEW_DIFFS = 50
+BULK_CONFIRM_TTL = 300
+BULK_PATCH_FIELDS = ("text", "importance", "pinned")
+BULK_OPERATIONS = ("patch", "delete")
+
 # Prometheus label values must not carry user or tenant ids: the raw request
 # path yields one series per id (unbounded cardinality) and hands the id to any
 # scraper. This table mirrors the paths the HTTP handler serves on path parts:
@@ -246,6 +261,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "conversations", "{conversation_id}", "regenerate"),
     ("v1", "conversations", "{conversation_id}", "branch"),
     ("v1", "conversations", "{conversation_id}", "rollback"),
+    ("v1", "memories", "bulk", "preview"),
     ("v1", "memories", "{memory_id}"),
     ("v1", "memories", "{memory_id}", "pin"),
     ("v1", "memories", "{memory_id}", "unpin"),
@@ -3070,6 +3086,171 @@ class App:
         )
         return {"memory": memory.to_dict()}
 
+    # ----------------------------------------------------------- bulk controls
+    # #358: preview an explicit id list, then execute it with a token that pins
+    # what the preview showed. Every id passes the same character guard as the
+    # single-id routes, and the whole write happens after one pre-flight read.
+    def _bulk_secret(self) -> str:
+        if not self.auth_secret:
+            raise ApiError(
+                503,
+                "controls_unavailable",
+                "bulk controls need auth_secret: refusing to run an unsigned preview",
+            )
+        return str(self.auth_secret)
+
+    @staticmethod
+    def _bulk_state(memory: Memory) -> str:
+        """The canonical state a token pins: text, flags and provenance."""
+
+        state = {
+            "kind": memory.kind,
+            "text": memory.text,
+            "importance": float(memory.importance),
+            "status": memory.status,
+            "branch_id": memory.branch_id,
+            "source_turn": int(memory.source_turn or 0),
+            "source_id": memory.source_id,
+            "pinned": bool(memory.meta.get("pinned")),
+        }
+        return hashlib.sha256(
+            json.dumps(state, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    def _bulk_visible(self, memory: Memory) -> bool:
+        """The single-id guard, as a predicate: an invisible id is ``not_found``."""
+
+        character_id = memory.meta.get("character_id")
+        if not current_principal() or not character_id:
+            return True
+        try:
+            self._require_character(str(character_id))
+        except ApiError:
+            return False
+        return True
+
+    @staticmethod
+    def _bulk_ids(payload: Dict[str, Any]) -> List[str]:
+        raw = require_list(payload, "ids", max_items=BULK_MAX_IDS)
+        ids: List[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise BadRequest("ids must be non-empty strings")
+            if item not in ids:
+                ids.append(item)
+        if not ids:
+            raise BadRequest("ids must name at least one memory")
+        return ids
+
+    @staticmethod
+    def _bulk_patch(payload: Dict[str, Any]) -> Dict[str, Any]:
+        patch = require_dict(payload, "patch")
+        unknown = sorted(set(patch) - set(BULK_PATCH_FIELDS))
+        if unknown:
+            raise ApiError(
+                400,
+                "invalid_request",
+                "patch has unknown fields: " + ", ".join(unknown),
+            )
+        clean: Dict[str, Any] = {}
+        if "text" in patch:
+            clean["text"] = require_str(patch, "text", max_length=MAX_TEXT)
+        if "importance" in patch:
+            clean["importance"] = require_number(
+                patch, "importance", minimum=0.0, maximum=1.0
+            )
+        if "pinned" in patch:
+            pinned = patch["pinned"]
+            if not isinstance(pinned, bool):
+                raise ApiError(400, "invalid_request", "pinned must be a boolean")
+            clean["pinned"] = pinned
+        if not clean:
+            raise ApiError(
+                400, "invalid_request", "patch must name text, importance or pinned"
+            )
+        return clean
+
+    @staticmethod
+    def _bulk_diff(
+        memory: Memory, operation: str, patch: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        before = {
+            "text": memory.text,
+            "importance": float(memory.importance),
+            "pinned": bool(memory.meta.get("pinned")),
+            "status": memory.status,
+        }
+        if operation == "delete":
+            after = dict(before, status="tombstoned")
+        else:
+            after = dict(before)
+            for name in ("text", "importance", "pinned"):
+                if name in patch:
+                    after[name] = patch[name]
+        return {"id": memory.id, "before": before, "after": after}
+
+    def preview_bulk_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Preview a bulk patch or delete. Writes nothing, not even an event."""
+
+        secret = self._bulk_secret()
+        operation = str(payload.get("operation") or "")
+        if operation not in BULK_OPERATIONS:
+            raise BadRequest("operation must be patch or delete")
+        ids = self._bulk_ids(payload)
+        patch = self._bulk_patch(payload) if operation == "patch" else {}
+
+        matched: List[Memory] = []
+        skipped: List[str] = []
+        for memory_id in ids:
+            memory = self.repo.get_memory(memory_id)
+            if (
+                memory is None
+                or memory.status != "active"
+                or not self._bulk_visible(memory)
+            ):
+                skipped.append(memory_id)
+                continue
+            matched.append(memory)
+
+        truncated = len(matched) > BULK_MAX_MEMORIES
+        selected = matched[:BULK_MAX_MEMORIES]
+        principal = current_principal()
+        claims: Dict[str, Any] = {
+            "op": operation,
+            "ids": [memory.id for memory in selected],
+            "h": {memory.id: self._bulk_state(memory) for memory in selected},
+            "tid": current_tenant(),
+            "sub": str(principal.get("sub") or ""),
+        }
+        if patch:
+            claims["p"] = patch
+        token, expires_at = sign_control(
+            claims, secret, ttl=BULK_CONFIRM_TTL, now=self.now()
+        )
+        return {
+            "operation": operation,
+            "matched": len(selected),
+            "truncated": truncated,
+            "samples": [
+                {
+                    "id": memory.id,
+                    "kind": memory.kind,
+                    "text": memory.text,
+                    "status": memory.status,
+                    "branch_id": memory.branch_id,
+                }
+                for memory in selected[:BULK_PREVIEW_SAMPLES]
+            ],
+            "diffs": [
+                self._bulk_diff(memory, operation, patch)
+                for memory in selected[:BULK_PREVIEW_DIFFS]
+            ],
+            "patch": patch,
+            "skipped": skipped,
+            "token": token,
+            "expires_at": expires_at,
+        }
+
     # ------------------------------------------------------------- maintenance
     def run_maintenance(
         self,
@@ -4042,6 +4223,12 @@ class App:
                 and parts[3] == "rollback"
             ):
                 return 200, self.rollback_conversation(parts[2], body)
+
+            if (
+                method == "POST"
+                and parts == ["v1", "memories", "bulk", "preview"]
+            ):
+                return 200, self.preview_bulk_memories(body)
 
             if method == "PATCH" and len(parts) == 3 and parts[:2] == ["v1", "memories"]:
                 return 200, self.correct_memory(parts[2], body)
