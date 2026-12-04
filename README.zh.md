@@ -390,6 +390,8 @@ python3 -m lares serve --port 8787
 | `lares trace show <conversation>:<turn>` | 读取单轮对话的脱敏链路追踪 |
 | `lares audit traces` | span 覆盖率、缺失 span、孤儿抽取与保留期滞后 |
 | `lares audit retrieval --turn <id>` | 单轮引用候选的精确评分明细 |
+| `lares audit memory --user <id>` | 每一次记忆写入、删除、撤销与操作者 |
+| `lares bench --suite controls` | 主题遗忘精确率、撤销与规则匹配门槛 |
 
 `make help` 列出全部目标。`make ci` 运行 lint、测试、CompanionBench 和覆盖率门槛。
 
@@ -517,6 +519,13 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | DELETE | `/v1/memories/:id` | tombstone relic |
 | POST | `/v1/memories/:id/pin` | 置顶 relic；置顶后不衰减 |
 | POST | `/v1/memories/:id/unpin` | 取消置顶 |
+| POST | `/v1/memories/bulk/preview` | 预览按显式 id 的批量改写/删除，签发确认令牌 |
+| PATCH / DELETE | `/v1/memories/bulk` | 执行已确认的批量操作；删除返回撤销令牌 |
+| POST | `/v1/memories/forget-topic/preview` | 预览按主题聚类将要删除的 relics |
+| POST | `/v1/memories/forget-topic` | 只删除已确认的主题聚类 |
+| POST | `/v1/memories/undo` | 24 小时内撤销软删除 |
+| GET / POST | `/v1/memories/do-not-remember` | 列出或添加写入准入规则 |
+| DELETE | `/v1/memories/do-not-remember/:patternId` | 删除规则 |
 | GET | `/v1/relationships/:characterId` | 亲密度与等级 |
 | POST | `/v1/proactive/decide` | 运行主动策略 |
 | GET | `/v1/proactive` | 主动决策历史 |

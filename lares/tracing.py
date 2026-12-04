@@ -46,7 +46,9 @@ _API_KEY_RE = re.compile(
     r"\b(?:sk|pk|rk|api|tok)[-_][A-Za-z0-9]{8,}\b", re.IGNORECASE
 )
 _AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d[\d ()-]{8,}\d)(?!\d)")
+_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:\+?\d[\d ()-]{8,}\d)(?![A-Za-z0-9_])"
+)
 _EXTRA_REDACTIONS: Tuple["re.Pattern[str]", ...] = ()
 
 

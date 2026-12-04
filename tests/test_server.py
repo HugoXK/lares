@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from lares.app import App
+from lares.auth import sign_session
 from lares.config import Config
 from lares.observability import Metrics
 from lares.server import LaresServer
@@ -38,8 +39,8 @@ class ServerTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
 
-    def _request(self, method, path, body=None):
-        status, payload, _ = self._request_full(method, path, body)
+    def _request(self, method, path, body=None, headers=None):
+        status, payload, _ = self._request_full(method, path, body, headers)
         return status, payload
 
     def _request_full(self, method, path, body=None, headers=None):
@@ -305,6 +306,96 @@ class ServerTests(unittest.TestCase):
         status, payload, _ = self._request_full("GET", "/ready")
         self.assertEqual(status, 200)
         self.assertEqual(payload["status"], "ready")
+
+
+    def test_memory_control_routes_round_trip(self):
+        # Bulk controls refuse to sign without a secret, so this test turns
+        # session auth on for its own requests and carries a signed bearer.
+        self.server.app.auth_secret = "bulk-secret"
+        token, _ = sign_session("operator", "bulk-secret", roles=("admin",))
+        headers = {"Authorization": "Bearer " + token}
+        conversation = self._request(
+            "POST",
+            "/v1/conversations",
+            {"character_id": self.character["id"]},
+            headers,
+        )[1]
+        self._request(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "I prefer tea over coffee."},
+            headers,
+        )
+        patterns = self._request(
+            "GET", "/v1/memories/do-not-remember", headers=headers
+        )
+        self.assertEqual(patterns[0], 200)
+        self.assertEqual(patterns[1]["count"], 0)
+
+        created = self._request(
+            "POST",
+            "/v1/memories/do-not-remember",
+            {"pattern": "salary"},
+            headers,
+        )
+        self.assertEqual(created[0], 201)
+        self.assertEqual(created[1]["pattern"]["pattern"], "salary")
+
+        memories = self._request(
+            "GET", f"/v1/characters/{self.character['id']}/memories", headers=headers
+        )[1]["items"]
+        tea_id = next(
+            memory["id"] for memory in memories if "tea" in memory["text"]
+        )
+        preview = self._request(
+            "POST",
+            "/v1/memories/bulk/preview",
+            {
+                "operation": "patch",
+                "ids": [tea_id],
+                "patch": {"importance": 0.9},
+            },
+            headers,
+        )
+        self.assertEqual(preview[0], 200, preview[1])
+        self.assertEqual(preview[1]["matched"], 1)
+
+        applied = self._request(
+            "PATCH",
+            "/v1/memories/bulk",
+            {"token": preview[1]["token"]},
+            headers,
+        )
+        self.assertEqual(applied[0], 200, applied[1])
+        self.assertEqual(
+            applied[1]["results"], [{"id": tea_id, "status": "updated"}]
+        )
+
+        deleted = self._request(
+            "DELETE", f"/v1/memories/{tea_id}", headers=headers
+        )
+        self.assertEqual(deleted[0], 200)
+        stopped = self._request(
+            "POST",
+            "/v1/memories/undo",
+            {"undo_token": deleted[1]["undo_token"]},
+            headers,
+        )
+        self.assertEqual(stopped[0], 200)
+        self.assertEqual(stopped[1]["restored"], 1)
+
+        removed = self._request(
+            "DELETE",
+            f"/v1/memories/do-not-remember/{created[1]['pattern']['id']}",
+            headers=headers,
+        )
+        self.assertEqual(removed[0], 200)
+        self.assertEqual(
+            self._request(
+                "GET", "/v1/memories/do-not-remember", headers=headers
+            )[1]["count"],
+            0,
+        )
 
 
 class SessionCachingTests(unittest.TestCase):

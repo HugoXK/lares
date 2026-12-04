@@ -43,7 +43,9 @@ ERASE_COVERED: Dict[str, str] = {
     "webhook_deliveries": "webhook_deliveries",
     "write_decisions": "write_decisions",
     "episodes": "episodes",
-    "episode_memories": "episode_memories",}
+    "episode_memories": "episode_memories",
+    "memory_patterns": "patterns",
+}
 
 # table -> one-line reason it is not erased by the subject's erase.
 ERASE_EXEMPTIONS: Dict[str, str] = {
@@ -67,10 +69,6 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
     "model_prices": (
         "global effective-dated rate card keyed by model and version; no "
         "tenant, user, or subject content"
-    ),
-    "memory_patterns": (
-        "do-not-remember rules: storage slice S1 has no service writer and no "
-        "erase path; the service slice wires both (#20)"
     ),
     "api_keys": (
         "tenant-scoped credentials keyed by tenant_id, not by a subject: there "
@@ -100,6 +98,7 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "usage_records": "usage",
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",
+    "memory_patterns": "patterns",
 }
 
 # Every capped export section asks its adapter for at most this many rows;
@@ -158,10 +157,6 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "model_prices": (
         "global rate card; not the subject's record, so there is nothing to "
         "return for one subject"
-    ),
-    "memory_patterns": (
-        "control state, not conversation content; the service slice adds the "
-        "export section with create (#20)"
     ),
     "api_keys": (
         "prefix, scopes and timestamps belong to a tenant, not to a subject; "

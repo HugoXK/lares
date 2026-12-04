@@ -259,5 +259,46 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn("bench.noise", types)
 
 
+class TombstonePurgeTests(unittest.TestCase):
+    def test_expired_tombstone_is_hard_deleted_and_fresh_one_is_kept(self):
+        now = [1000.0]
+        app, character, conversation = make_app(clock=lambda: now[0])
+        app.post_message(conversation["id"], {"text": "I prefer tea."})
+        app.post_message(conversation["id"], {"text": "I adopted a cat named Miso."})
+        memories = app.repo.list_memories(character["id"])
+        expired = memories[0]
+        fresh = memories[1]
+        app.delete_memory(expired.id)
+        app.delete_memory(fresh.id)
+        # Move only the first tombstone past the window.
+        expired_row = app.repo.get_memory(expired.id)
+        expired_row.meta["deleted_at"] = now[0] - 25 * 3600
+        expired_row.meta["undo_expires_at"] = now[0] - 3600
+        app.repo.save_memory(expired_row)
+
+        report = app.run_maintenance(now=now[0], consolidate=False)
+        self.assertEqual(report["tombstones_purged"], 1)
+        self.assertIsNone(app.repo.get_memory(expired.id))
+        kept = app.repo.get_memory(fresh.id)
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept.status, "tombstoned")
+
+        # Within the window undo still works for the surviving row.
+        undone = app.undo_memories({"undo_token": kept.meta["undo_token"]})
+        self.assertEqual(undone["restored"], 1)
+        self.assertEqual(app.repo.get_memory(fresh.id).status, "active")
+
+    def test_legacy_tombstone_without_deleted_at_is_not_purged(self):
+        app, character, conversation = make_app()
+        app.post_message(conversation["id"], {"text": "I prefer tea."})
+        memory = app.repo.list_memories(character["id"])[0]
+        memory.status = "tombstoned"
+        memory.meta.pop("deleted_at", None)
+        app.repo.save_memory(memory)
+        report = app.run_maintenance(now=time.time() + 365 * 86400, consolidate=False)
+        self.assertEqual(report["tombstones_purged"], 0)
+        self.assertIsNotNone(app.repo.get_memory(memory.id))
+
+
 if __name__ == "__main__":
     unittest.main()
