@@ -858,6 +858,126 @@ def _usage_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _webhooks(args: argparse.Namespace) -> int:
+    """List endpoints or replay outbound deliveries without changing ids."""
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_report import parse_window
+    from .webhooks import (
+        replay_delivery,
+        replay_since,
+        webhook_audit,
+    )
+
+    if args.action not in {"list", "replay"}:
+        print("error: choose `list` or `replay`", file=sys.stderr)
+        return 2
+    try:
+        repository = build_repository(Config.from_env())
+        try:
+            if args.action == "list":
+                report = webhook_audit(
+                    repository, tenant_id=args.tenant, limit=args.limit
+                )
+                if args.json:
+                    print(json.dumps(report, ensure_ascii=False, indent=2))
+                    return 0
+                print(
+                    "endpoints   {} (active {})".format(
+                        len(report["endpoints"]), report["active_endpoints"]
+                    )
+                )
+                print("deliveries  {}".format(report["deliveries"]))
+                print("dlq         {}".format(report["dlq_depth"]))
+                print("replays     {}".format(report["replay_count"]))
+                print("failures    {}".format(report["failures"]))
+                for endpoint in report["endpoints"]:
+                    print(
+                        "  {} {} {}".format(
+                            endpoint["id"],
+                            "active" if endpoint["active"] else "paused",
+                            endpoint["url"],
+                        )
+                    )
+                return 0
+
+            if args.delivery:
+                replayed = replay_delivery(repository, args.delivery)
+                deliveries = [replayed["delivery"]]
+            else:
+                since = parse_window(args.since)
+                if since is None:
+                    raise BadRequest("--since needs a timestamp")
+                deliveries = replay_since(repository, since)
+        finally:
+            repository.close()
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "replayed": [delivery["id"] for delivery in deliveries],
+                    "deliveries": deliveries,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    for delivery in deliveries:
+        print(
+            "replayed {} (status {}, attempt {})".format(
+                delivery["id"], delivery["status"], delivery["attempt"]
+            )
+        )
+    if not deliveries:
+        print("no dead-lettered deliveries matched")
+    return 0
+
+
+def _audit_webhooks(args: argparse.Namespace) -> int:
+    """Operator view of webhook endpoints, failures, and replay pressure."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .webhooks import webhook_audit
+
+    repository = build_repository(Config.from_env())
+    try:
+        report = webhook_audit(
+            repository, tenant_id=args.tenant, limit=args.limit
+        )
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        "endpoints   {} (active {})".format(
+            len(report["endpoints"]), report["active_endpoints"]
+        )
+    )
+    print("deliveries  {}".format(report["deliveries"]))
+    print("dlq         {}".format(report["dlq_depth"]))
+    print("replays     {}".format(report["replay_count"]))
+    print("failures    {}".format(report["failures"]))
+    for failure in report["recent_failures"]:
+        print(
+            "  {} {} code={} {}".format(
+                failure["id"],
+                failure["status"],
+                failure["response_code"] or "-",
+                failure["response_snippet"],
+            )
+        )
+    return 0
+
+
 def _audit(args: argparse.Namespace) -> int:
     """Operator audit of spend, unbilled attempts, and estimate exposure."""
 
@@ -1176,6 +1296,7 @@ def _audit_retrieval(args: argparse.Namespace) -> int:
     return 0
 
 
+
 #: How many journal rows one ``audit decisions`` call scans when a filter is
 #: active. ``list_events`` has no offset, so the filters run in Python; the cap
 #: keeps the call bounded and the footer says when it was reached.
@@ -1266,6 +1387,47 @@ def _audit_decisions(args: argparse.Namespace) -> int:
             "note: scan cap reached; narrow the window with --since",
             file=sys.stderr,
         )
+    return 0
+
+
+def _mcp_serve(args: argparse.Namespace) -> int:
+    """Serve the MCP tool surface on stdio, bound to one tenant."""
+
+    from .config import Config
+    from .factory import build_app
+    from .mcp import MCPConfigError, serve_stdio
+
+    if not getattr(args, "stdio", False):
+        print("error: only --stdio is supported", file=sys.stderr)
+        return 2
+    config = Config.from_env()
+    app = build_app(config)
+    try:
+        return serve_stdio(
+            app,
+            tenant_id=os.environ.get("LARES_TENANT_ID"),
+            token=config.token,
+        )
+    except MCPConfigError as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    finally:
+        app.repo.close()
+
+
+def _audit_mcp(args: argparse.Namespace) -> int:
+    """Print the durable MCP tool-call journal."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .mcp import audit_mcp, render_mcp_audit
+
+    repository = build_repository(Config.from_env())
+    try:
+        report = audit_mcp(repository, limit=args.limit)
+    finally:
+        repository.close()
+    print(render_mcp_audit(report, as_json=args.json))
     return 0
 
 
@@ -1455,6 +1617,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--holdout", default=None, help="withhold this fraction of id-bearing bench cases"
     )
     bench_parser.add_argument("--seed", default=None, help="partition seed; required with --holdout")
+    mcp_parser = subparsers.add_parser(
+        "mcp", help="serve Lares memory and persona tools to an MCP client"
+    )
+    mcp_sub = mcp_parser.add_subparsers(dest="action")
+    mcp_serve_parser = mcp_sub.add_parser(
+        "serve", help="serve newline-delimited JSON-RPC 2.0 on stdin/stdout"
+    )
+    mcp_serve_parser.add_argument(
+        "--stdio",
+        action="store_true",
+        help="use stdio (the only transport this build ships)",
+    )
     serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
     serve_parser.add_argument(
         "--host",
@@ -1552,6 +1726,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     replay_parser = events_sub.add_parser("replay", help="re-deliver selected events")
     replay_parser.add_argument("ids", nargs="+")
     replay_parser.add_argument("--json", action="store_true")
+
+    webhooks_parser = subparsers.add_parser(
+        "webhooks",
+        help="inspect webhook endpoints and replay outbound deliveries",
+        description=(
+            "Outbound webhook operations. `list` shows endpoints and delivery "
+            "counts; `replay` re-sends a dead-lettered delivery (or every "
+            "dead letter since an ISO timestamp) under its original delivery id "
+            "and idempotency key."
+        ),
+    )
+    webhooks_sub = webhooks_parser.add_subparsers(dest="action")
+    webhooks_list_parser = webhooks_sub.add_parser(
+        "list", help="list endpoints, delivery status counts, and DLQ depth"
+    )
+    webhooks_list_parser.add_argument("--limit", type=int, default=100)
+    webhooks_list_parser.add_argument("--tenant", default=None)
+    webhooks_list_parser.add_argument("--json", action="store_true")
+    webhooks_replay_parser = webhooks_sub.add_parser(
+        "replay", help="re-send one delivery or every dead letter since a time"
+    )
+    target = webhooks_replay_parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--delivery", default=None, help="delivery id to re-send")
+    target.add_argument(
+        "--since",
+        default=None,
+        help="replay dead letters created at or after this ISO-8601/epoch time",
+    )
+    webhooks_replay_parser.add_argument("--json", action="store_true")
 
     # ``lares memory <sub>`` is one subcommand group (#300, card 1 of the P17
     # controls series). Later cards only add their own subparser here.
@@ -1712,6 +1915,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_retrieval_parser.add_argument("--turn", required=True)
     audit_retrieval_parser.add_argument("--json", action="store_true")
 
+
+
     audit_decisions_parser = audit_sub.add_parser(
         "decisions",
         help="the decision journal: one line per decision.recorded event",
@@ -1783,6 +1988,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     evidence_verify.add_argument("--json", action="store_true")
 
+    audit_mcp_parser = audit_sub.add_parser(
+        "mcp", help="tool, tenant, latency, and result count for MCP calls"
+    )
+    audit_mcp_parser.add_argument("--limit", type=int, default=100)
+    audit_mcp_parser.add_argument("--json", action="store_true")
+
+    audit_webhooks_parser = audit_sub.add_parser(
+        "webhooks", help="endpoints, delivery failures, DLQ depth, replay count"
+    )
+    audit_webhooks_parser.add_argument("--tenant", default=None)
+    audit_webhooks_parser.add_argument("--limit", type=int, default=100)
+    audit_webhooks_parser.add_argument("--json", action="store_true")
+
     eval_parser = subparsers.add_parser(
         "eval",
         help="read the eval registry: suites, fixture hashes, thresholds, last run",
@@ -1826,6 +2044,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return ask(" ".join(args.query))
     if args.command == "bench":
         return bench(args)
+    if args.command == "mcp":
+        if args.action == "serve":
+            return _mcp_serve(args)
+        mcp_parser.print_help()
+        return 2
+
     if args.command == "serve":
         from .config import Config
         from .server import serve
@@ -2111,6 +2335,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         trace_parser.print_help()
         return 2
 
+    if args.command == "webhooks":
+        return _webhooks(args)
+
     if args.command == "audit":
         if args.action == "usage":
             return _audit(args)
@@ -2118,8 +2345,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_traces(args)
         if args.action == "retrieval":
             return _audit_retrieval(args)
+
+
         if args.action == "decisions":
             return _audit_decisions(args)
+
+        if args.action == "mcp":
+            return _audit_mcp(args)
+
+        if args.action == "webhooks":
+            return _audit_webhooks(args)
         audit_parser.print_help()
         return 2
 

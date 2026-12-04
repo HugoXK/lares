@@ -180,6 +180,26 @@ def _seed(repo, tag: str):
             "created_at": 1.0,
         }
     )
+    # #53: a delivery row is subject data because it references the subject's
+    # event; the endpoint itself is tenant configuration and stays exempt.
+    repo.save_webhook_endpoint(
+        {
+            "id": "whe-" + tag,
+            "tenant_id": "default",
+            "url": "https://hooks.example.com/coverage",
+            "secret": "whsec_coverage",
+            "events": ["coverage.event"],
+            "active": True,
+            "created_at": 1.0,
+        }
+    )
+    repo.create_webhook_delivery(
+        {
+            "endpoint_id": "whe-" + tag,
+            "event_id": "evt-" + tag,
+            "created_at": 1.0,
+        }
+    )
     repo.append_proactive(
         {
             "id": "pro-" + tag,

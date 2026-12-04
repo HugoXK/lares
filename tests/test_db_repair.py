@@ -17,9 +17,13 @@ from lares.migrations import (
     migration_location,
     schema_repair_plan,
 )
-from lares.repository import SqliteRepository
+from lares.repository import SCHEMA_VERSION, SqliteRepository
 
 PG_DSN = os.getenv("LARES_TEST_POSTGRES_DSN") or os.getenv("LARES_TEST_POSTGRES")
+
+# The head step is whatever the registry ships; these tests only care about
+# the newest row, so they read it instead of pinning a number that moves.
+HEAD = SCHEMA_VERSION
 
 
 class RepairCliTests(unittest.TestCase):
@@ -66,35 +70,38 @@ class RepairCliTests(unittest.TestCase):
         self.assertIn("file-backed", err)
 
     def test_a_dry_run_does_not_reapply_a_lost_head_row(self):
-        self._sql("DELETE FROM schema_migrations WHERE version = 13")
+        self._sql(f"DELETE FROM schema_migrations WHERE version = {HEAD}")
 
         code, out, err = self._run("repair", "--json")
 
         self.assertEqual(code, 3, (out, err))
-        self.assertEqual(self._versions(), list(range(1, 13)))
+        self.assertEqual(self._versions(), list(range(1, HEAD)))
         report = json.loads(out)
         self.assertEqual([item["version"] for item in report["drift"]], [])
-        self.assertEqual([item["version"] for item in report["pending"]], [13])
+        self.assertEqual([item["version"] for item in report["pending"]], [HEAD])
 
     def test_a_dry_run_does_not_migrate_an_older_ledger(self):
-        self._sql("DELETE FROM schema_migrations WHERE version >= 11")
+        self._sql(f"DELETE FROM schema_migrations WHERE version >= {HEAD - 2}")
 
         code, out, err = self._run("repair", "--json")
 
         self.assertEqual(code, 3, (out, err))
-        self.assertEqual(self._versions(), list(range(1, 11)))
+        self.assertEqual(self._versions(), list(range(1, HEAD - 2)))
         report = json.loads(out)
-        self.assertEqual({item["version"] for item in report["pending"]}, {11, 12, 13})
+        self.assertEqual(
+            {item["version"] for item in report["pending"]},
+            set(range(HEAD - 2, HEAD + 1)),
+        )
         self.assertEqual(report["drift"], [])
 
     def test_apply_repairs_the_middle_row_without_migrating(self):
-        self._sql("DELETE FROM schema_migrations WHERE version IN (5, 13)")
+        self._sql(f"DELETE FROM schema_migrations WHERE version IN (5, {HEAD})")
 
         code, out, err = self._run("repair", "--apply", "--json")
 
         self.assertEqual(code, 3, (out, err))
         self.assertIn(5, self._versions())
-        self.assertNotIn(13, self._versions(), "the apply path migrated")
+        self.assertNotIn(HEAD, self._versions(), "the apply path migrated")
 
     def _sql(self, statement, params=()):
         connection = sqlite3.connect(self.path)
@@ -191,7 +198,7 @@ class RepairFunctionTests(unittest.TestCase):
         self.addCleanup(self.repo.close)
 
     def test_location_names_the_file_and_line(self):
-        location = migration_location(13)
+        location = migration_location(HEAD)
         self.assertRegex(location, r"lares/migrations\.py:\d+")
 
     def test_apply_refuses_a_plan_with_unrepairable_drift(self):
@@ -216,7 +223,9 @@ class RepairFunctionTests(unittest.TestCase):
     def test_a_plan_reports_unrecorded_head_steps_as_pending(self):
         connection = sqlite3.connect(self.path)
         try:
-            connection.execute("DELETE FROM schema_migrations WHERE version = 13")
+            connection.execute(
+                f"DELETE FROM schema_migrations WHERE version = {HEAD}"
+            )
             connection.commit()
         finally:
             connection.close()
@@ -224,13 +233,15 @@ class RepairFunctionTests(unittest.TestCase):
         plan = schema_repair_plan(self.repo)
 
         self.assertEqual(plan["drift"], [])
-        self.assertEqual([item["version"] for item in plan["pending"]], [13])
+        self.assertEqual([item["version"] for item in plan["pending"]], [HEAD])
         self.assertFalse(plan["unrepairable"])
 
     def test_apply_leaves_pending_head_steps_for_migrate(self):
         connection = sqlite3.connect(self.path)
         try:
-            connection.execute("DELETE FROM schema_migrations WHERE version = 13")
+            connection.execute(
+                f"DELETE FROM schema_migrations WHERE version = {HEAD}"
+            )
             connection.commit()
         finally:
             connection.close()
@@ -240,7 +251,9 @@ class RepairFunctionTests(unittest.TestCase):
         except RuntimeError:  # pragma: no cover - a pending step is not drift
             self.fail("a pending step must not refuse the repair")
 
-        self.assertNotIn(13, [int(row["version"]) for row in self.repo.recorded_migrations()])
+        self.assertNotIn(
+            HEAD, [int(row["version"]) for row in self.repo.recorded_migrations()]
+        )
 
     def test_a_clean_database_has_no_drift(self):
         plan = schema_repair_plan(self.repo)

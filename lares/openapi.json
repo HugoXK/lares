@@ -41,6 +41,9 @@
     },
     {
       "name": "moderation"
+    },
+    {
+      "name": "admin"
     }
   ],
   "security": [
@@ -49,6 +52,77 @@
     }
   ],
   "paths": {
+    "/v1/retrieve": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Retrieve scored relics",
+        "description": "Ranks the character's active relics for a query and returns scored items plus a public citation projection. Read-only: it writes no retrieval event and accepts a budget in tokens (4 characters per token).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrieveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Scored relics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrieveResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/safety/screen": {
+      "post": {
+        "tags": [
+          "safety"
+        ],
+        "summary": "Screen text against the active policy",
+        "description": "Runs the same baseline policy as the chat path. Read-only: it writes no moderation log. ``action`` is allow, support (self-harm: answer with resources), or block.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScreenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Policy verdict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScreenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
     "/health": {
       "get": {
         "tags": [
@@ -214,6 +288,42 @@
         }
       }
     },
+    "/v1/auth/me": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Current authenticated principal",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The principal behind the bearer token"
+          }
+        }
+      }
+    },
+    "/v1/admin/stats": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Repository statistics for operators",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Counts per repository section"
+          }
+        }
+      }
+    },
     "/v1/characters": {
       "get": {
         "tags": [
@@ -287,7 +397,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CharacterDetail"
+                }
+              }
+            }
           },
           "404": {
             "description": "Not found"
@@ -348,6 +465,111 @@
         "responses": {
           "200": {
             "description": "Page"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Write one relic with turn provenance",
+        "description": "``source_turn_id`` is required: a relic without a real turn would corrupt provenance, so a missing turn is a 400. Records one memory_write decision when the repository accepts the write.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "text",
+                  "source_turn_id"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "fact",
+                      "event",
+                      "preference",
+                      "promise",
+                      "relationship"
+                    ]
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "source_turn_id": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2147483647
+                      },
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    ],
+                    "description": "Required. Turn number, or <conversation>:<turn>, or a user-message id."
+                  },
+                  "source_id": {
+                    "type": "string",
+                    "description": "Optional message or span id."
+                  },
+                  "branch": {
+                    "type": "string",
+                    "default": "main"
+                  },
+                  "user_id": {
+                    "type": "string",
+                    "default": "keeper"
+                  },
+                  "importance": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0.5
+                  },
+                  "confidence": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0.8
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Written relic",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryWriteResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -1253,6 +1475,58 @@
           }
         }
       }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "OpenAI-compatible chat completion",
+        "description": "A facade over the native chat turn: persona, history, memory retrieval, safety screening, citations and persistence are the same. The conversation named by metadata.conversation_id is the history source; earlier messages entries are accepted for client compatibility but are not replayed. `model` must resolve through LARES_OPENAI_MODELS or the `lares:<character_id>` form.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatCompletionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A chat completion, or an SSE stream of chunks ending in [DONE]",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatCompletion"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, unknown model, missing conversation, mismatch, or blocked input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Conversation not found in this tenant"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1260,6 +1534,40 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer"
+      }
+    },
+    "parameters": {
+      "LaresTraceId": {
+        "name": "X-Lares-Trace-Id",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "description": "Correlation id. A valid 32-hex value becomes the request trace id (with a fresh span); invalid values are ignored. Echoed only when tracing is enabled."
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid body",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Character not found",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -1419,7 +1727,11 @@
       },
       "Citation": {
         "type": "object",
-        "required": ["memory_id", "text", "score"],
+        "required": [
+          "memory_id",
+          "text",
+          "score"
+        ],
         "description": "A prompt-selected relic supporting the reply; internal branch/source ids are never exposed.",
         "properties": {
           "memory_id": {
@@ -1448,7 +1760,21 @@
       },
       "Grounding": {
         "type": "object",
-        "required": ["decision_id", "input_hash", "policy", "policy_version", "model", "status", "claims", "supported", "unsupported", "support_rate", "threshold", "ambiguous_floor", "sentences"],
+        "required": [
+          "decision_id",
+          "input_hash",
+          "policy",
+          "policy_version",
+          "model",
+          "status",
+          "claims",
+          "supported",
+          "unsupported",
+          "support_rate",
+          "threshold",
+          "ambiguous_floor",
+          "sentences"
+        ],
         "properties": {
           "decision_id": {
             "type": "string",
@@ -1469,7 +1795,13 @@
           },
           "status": {
             "type": "string",
-            "enum": ["grounded", "partial", "unsupported", "no_claims", "unavailable"]
+            "enum": [
+              "grounded",
+              "partial",
+              "unsupported",
+              "no_claims",
+              "unavailable"
+            ]
           },
           "claims": {
             "type": "integer"
@@ -1493,7 +1825,14 @@
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["text", "claim", "supported", "support", "citations", "reason"],
+              "required": [
+                "text",
+                "claim",
+                "supported",
+                "support",
+                "citations",
+                "reason"
+              ],
               "properties": {
                 "text": {
                   "type": "string"
@@ -1513,14 +1852,21 @@
                   "type": "array",
                   "items": {
                     "type": "object",
-                    "required": ["memory_id", "role", "support"],
+                    "required": [
+                      "memory_id",
+                      "role",
+                      "support"
+                    ],
                     "properties": {
                       "memory_id": {
                         "type": "string"
                       },
                       "role": {
                         "type": "string",
-                        "enum": ["primary", "supporting"]
+                        "enum": [
+                          "primary",
+                          "supporting"
+                        ]
                       },
                       "support": {
                         "type": "number"
@@ -1539,7 +1885,12 @@
       "ChatReply": {
         "type": "object",
         "description": "A reply with the relics it cites and the per-sentence grounding report.",
-        "required": ["reply", "engine", "citations", "grounding"],
+        "required": [
+          "reply",
+          "engine",
+          "citations",
+          "grounding"
+        ],
         "properties": {
           "reply": {
             "type": "string"
@@ -1556,12 +1907,727 @@
           "grounding": {
             "$ref": "#/components/schemas/Grounding"
           },
-          "memories_used": {"type": "array", "items": {"type": "object"}},
-          "memory_written": {"type": "array", "items": {"type": "object"}},
-          "critic": {"type": "object", "nullable": true},
-          "relationship": {"type": "object", "nullable": true},
-          "extraction": {"type": "object", "nullable": true},
-          "turn": {"type": "integer"}
+          "memories_used": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "memory_written": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "critic": {
+            "type": "object",
+            "nullable": true
+          },
+          "relationship": {
+            "type": "object",
+            "nullable": true
+          },
+          "extraction": {
+            "type": "object",
+            "nullable": true
+          },
+          "turn": {
+            "type": "integer"
+          }
+        }
+      },
+      "RetrieveRequest": {
+        "type": "object",
+        "required": [
+          "character_id",
+          "query"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "character_id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "top_k": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 8
+          },
+          "budget_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20000,
+            "default": 800
+          },
+          "branch": {
+            "type": "string",
+            "default": "main"
+          }
+        }
+      },
+      "RetrieveItem": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "id",
+          "text",
+          "score",
+          "rank"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fact",
+              "event",
+              "preference",
+              "promise",
+              "relationship"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "branch_id": {
+            "type": "string"
+          },
+          "source_turn": {
+            "type": "integer",
+            "nullable": true
+          },
+          "source_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "status": {
+            "type": "string"
+          },
+          "score": {
+            "type": "number"
+          },
+          "components": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "matched_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          },
+          "rank": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "RetrieveResponse": {
+        "type": "object",
+        "required": [
+          "character_id",
+          "query",
+          "branch",
+          "top_k",
+          "budget_tokens",
+          "max_chars",
+          "items",
+          "relics",
+          "citations"
+        ],
+        "properties": {
+          "character_id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "top_k": {
+            "type": "integer"
+          },
+          "budget_tokens": {
+            "type": "integer"
+          },
+          "max_chars": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetrieveItem"
+            }
+          },
+          "relics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetrieveItem"
+            }
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetrieveCitation"
+            }
+          }
+        }
+      },
+      "MemoryWriteRequest": {
+        "type": "object",
+        "required": [
+          "kind",
+          "text",
+          "source_turn_id"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fact",
+              "event",
+              "preference",
+              "promise",
+              "relationship"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "source_turn_id": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ],
+            "description": "Required. Turn number, or <conversation>:<turn>, or a user-message id."
+          },
+          "source_id": {
+            "type": "string",
+            "description": "Optional message or span id."
+          },
+          "branch": {
+            "type": "string",
+            "default": "main"
+          },
+          "user_id": {
+            "type": "string",
+            "default": "keeper"
+          },
+          "importance": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.5
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.8
+          }
+        }
+      },
+      "MemoryWriteResponse": {
+        "type": "object",
+        "required": [
+          "memory",
+          "citation",
+          "decision",
+          "decision_id"
+        ],
+        "properties": {
+          "memory": {
+            "$ref": "#/components/schemas/Memory"
+          },
+          "citation": {
+            "$ref": "#/components/schemas/RetrieveCitation"
+          },
+          "decision": {
+            "type": "object",
+            "description": "The memory_write decision document.",
+            "required": [
+              "decision_id",
+              "actor",
+              "action",
+              "outcome"
+            ],
+            "properties": {
+              "decision_id": {
+                "type": "string"
+              },
+              "actor": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "outcome": {
+                "type": "string"
+              },
+              "trace_id": {
+                "type": "string"
+              }
+            }
+          },
+          "decision_id": {
+            "type": "string"
+          }
+        }
+      },
+      "ScreenRequest": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 8000
+          }
+        }
+      },
+      "ScreenResponse": {
+        "type": "object",
+        "required": [
+          "allowed",
+          "action",
+          "labels"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "support",
+              "block"
+            ]
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CharacterPersona": {
+        "type": "object",
+        "description": "The compiled persona served to the dsh plugin (#50) and MCP persona_render (#51).",
+        "required": [
+          "sections",
+          "system_prompt",
+          "issues"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "The card's short self-description."
+          },
+          "personality": {
+            "type": "string",
+            "description": "The card's personality trait line."
+          },
+          "system_prompt": {
+            "type": "string"
+          },
+          "greeting": {
+            "type": "string"
+          },
+          "canon": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sections": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "identity, personality, voice, canon, examples (empty sections are omitted)."
+          },
+          "rendered": {
+            "type": "string",
+            "description": "The compiled system prompt (sections joined) the dsh plugin uses as its prefix."
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CharacterDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "persona": {
+            "$ref": "#/components/schemas/CharacterPersona"
+          }
+        }
+      },
+      "ChatCompletionMessage": {
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "system",
+              "user",
+              "assistant"
+            ]
+          },
+          "content": {
+            "type": "string"
+          }
+        }
+      },
+      "ChatCompletionRequest": {
+        "type": "object",
+        "required": [
+          "model",
+          "messages",
+          "metadata"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "A LARES_OPENAI_MODELS key or lares:<character_id>."
+          },
+          "messages": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/ChatCompletionMessage"
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "required": [
+              "conversation_id"
+            ],
+            "properties": {
+              "conversation_id": {
+                "type": "string"
+              },
+              "character_id": {
+                "type": "string",
+                "description": "Explicit character id; wins over model mapping and is tenant-scoped."
+              }
+            }
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false
+          },
+          "stream_options": {
+            "type": "object",
+            "properties": {
+              "include_usage": {
+                "type": "boolean"
+              }
+            }
+          },
+          "n": {
+            "type": "integer",
+            "enum": [
+              1
+            ],
+            "default": 1
+          }
+        },
+        "additionalProperties": true
+      },
+      "ChatCompletionUsage": {
+        "type": "object",
+        "required": [
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "estimated"
+        ],
+        "properties": {
+          "prompt_tokens": {
+            "type": "integer"
+          },
+          "completion_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "True when the numbers were estimated from text because no metered ledger row existed."
+          }
+        }
+      },
+      "LaresCompletionMeta": {
+        "type": "object",
+        "required": [
+          "turn_id",
+          "citations",
+          "usage"
+        ],
+        "properties": {
+          "turn_id": {
+            "type": "string",
+            "description": "<conversation_id>:<turn>"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ChatCompletionUsage"
+          }
+        }
+      },
+      "ChatCompletionChoice": {
+        "type": "object",
+        "required": [
+          "index",
+          "message",
+          "finish_reason"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer"
+          },
+          "message": {
+            "type": "object",
+            "required": [
+              "role",
+              "content"
+            ],
+            "properties": {
+              "role": {
+                "type": "string",
+                "enum": [
+                  "assistant"
+                ]
+              },
+              "content": {
+                "type": "string"
+              }
+            }
+          },
+          "finish_reason": {
+            "type": "string",
+            "enum": [
+              "stop"
+            ]
+          }
+        }
+      },
+      "ChatCompletion": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage",
+          "lares"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string",
+            "enum": [
+              "chat.completion"
+            ]
+          },
+          "created": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatCompletionChoice"
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ChatCompletionUsage"
+          },
+          "lares": {
+            "$ref": "#/components/schemas/LaresCompletionMeta"
+          }
+        }
+      },
+      "ChatCompletionChunkChoice": {
+        "type": "object",
+        "required": [
+          "index",
+          "delta",
+          "finish_reason"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer"
+          },
+          "delta": {
+            "type": "object",
+            "properties": {
+              "role": {
+                "type": "string",
+                "enum": [
+                  "assistant"
+                ]
+              },
+              "content": {
+                "type": "string"
+              }
+            }
+          },
+          "finish_reason": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "stop",
+              null
+            ]
+          }
+        }
+      },
+      "ChatCompletionChunk": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string",
+            "enum": [
+              "chat.completion.chunk"
+            ]
+          },
+          "created": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatCompletionChunkChoice"
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ChatCompletionUsage"
+          },
+          "lares": {
+            "$ref": "#/components/schemas/LaresCompletionMeta"
+          }
+        }
+      },
+      "RetrieveCitation": {
+        "type": "object",
+        "description": "Public retrieve citation: the chat projection plus the relic's provenance (#51).",
+        "required": [
+          "memory_id",
+          "kind",
+          "text",
+          "status",
+          "branch_id",
+          "score"
+        ],
+        "properties": {
+          "memory_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "branch_id": {
+            "type": "string"
+          },
+          "source_turn": {
+            "type": "integer"
+          },
+          "source_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "rank": {
+            "type": "integer"
+          },
+          "score": {
+            "type": "number"
+          },
+          "components": {
+            "type": "object"
+          },
+          "matched_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
         }
       }
     }

@@ -34,7 +34,7 @@ from typing import (
 )
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, dsar
+from . import __version__, dsar, openai_compat
 from .auth import (
     ROLES,
     authenticate,
@@ -65,6 +65,7 @@ from .maintenance import (
 )
 from .memory import (
     DEFAULT_HALF_LIFE,
+    KINDS,
     Memory,
     WritePlan,
     fork,
@@ -98,8 +99,9 @@ from .tracing import (
     new_trace_id,
     parse_traceparent,
     start_turn_trace,
+    turn_key,
 )
-from .usage import usage_context
+from .usage import estimate_tokens, usage_context
 from .validation import (
     MAX_DESCRIPTION,
     MAX_NAME,
@@ -115,6 +117,7 @@ from .validation import (
     validate_canon,
     validate_card,
 )
+from .webhooks import enqueue_event_deliveries
 
 SUPPORT_REPLY = (
     "I'm really sorry you're feeling this way. I'm not able to help with this "
@@ -139,6 +142,24 @@ PUBLIC_CITATION_FIELDS = (
     "matched_terms",
     "reason",
 )
+
+# ``/v1/retrieve`` serves the same public projection plus the provenance MCP
+# clients rely on (#51): which relic, on which branch, from which user turn.
+# Chat citations stay on ``PUBLIC_CITATION_FIELDS`` so a reply never leaks more
+# than the grounding record; this route is a deliberate read-only superset.
+RETRIEVE_CITATION_FIELDS = PUBLIC_CITATION_FIELDS + (
+    "kind",
+    "status",
+    "branch_id",
+    "source_turn",
+    "source_id",
+    "rank",
+)
+
+# The token estimate the dsh plugin and ``/v1/retrieve`` share: four characters
+# per token. It is deliberately crude and deterministic; the route converts the
+# caller's token budget into the character budget ``retrieve`` already takes.
+CHARS_PER_TOKEN = 4
 
 # A servable scorer record must carry every field of the Grounding schema.
 GROUNDING_RECORD_FIELDS = frozenset(
@@ -211,10 +232,14 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("openapi.json",),
     ("v1", "auth", "session"),
     ("v1", "auth", "me"),
+    ("v1", "chat", "completions"),
     ("v1", "admin", "stats"),
+    ("v1", "retrieve"),
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
+    ("v1", "retrieve"),
+    ("v1", "safety", "screen"),
     ("v1", "conversations"),
     ("v1", "conversations", "{conversation_id}"),
     ("v1", "conversations", "{conversation_id}", "messages"),
@@ -394,6 +419,7 @@ class App:
         trace_sample_rate: float = 1.0,
         policy_version: Optional[str] = None,
         model_version: Optional[str] = None,
+        openai_models: Optional[Mapping[str, str]] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -426,6 +452,10 @@ class App:
         # the factory; a directly constructed App falls back to the same
         # single sources rather than to a copy of the literal.
         self.policy_version = str(policy_version or GROUNDING_POLICY_VERSION)
+        # Explicit model -> character mapping for the OpenAI-compatible
+        # endpoint (#52). Deliberately in-process and tenant-scoped at lookup:
+        # an operator-controlled table, never a client-supplied character id.
+        self.openai_models: Dict[str, str] = dict(openai_models or {})
         self.model_version = str(
             model_version
             or getattr(self.gateway, "model", None)
@@ -551,11 +581,14 @@ class App:
         k: int = 4,
         max_chars: int = 800,
         candidates_out: Optional[List[Dict[str, Any]]] = None,
+        record: bool = True,
     ) -> List[Any]:
         """Retrieve with the hybrid keyword + vector score.
 
         ``candidates_out`` receives the ranked rows for citations; an
         out-parameter keeps the benchmark harness's override in the path.
+        ``record=False`` skips the ``turn_retrievals`` snapshot for callers
+        that have no chat turn (the HTTP retrieval route).
         """
 
         collector = current_collector()
@@ -584,22 +617,23 @@ class App:
             )
             for memory in used:
                 self.repo.save_memory(memory)
-            self._record_retrieval(
-                text,
-                candidates,
-                candidate_count=len(pool),
-                dense=bool(query_embedding),
-            )
-            self._record_retrieval_decision(
-                character_id,
-                branch,
-                text,
-                k=k,
-                max_chars=max_chars,
-                candidate_count=len(pool),
-                selected=used,
-                collector=collector,
-            )
+            if record:
+                self._record_retrieval(
+                    text,
+                    candidates,
+                    candidate_count=len(pool),
+                    dense=bool(query_embedding),
+                )
+                self._record_retrieval_decision(
+                    character_id,
+                    branch,
+                    text,
+                    k=k,
+                    max_chars=max_chars,
+                    candidate_count=len(pool),
+                    selected=used,
+                    collector=collector,
+                )
             if span is not None:
                 span["attributes"].update(
                     {
@@ -683,6 +717,90 @@ class App:
             self.metrics.inc(
                 "lares_retrieval_dropped_total", labels={"reason": "write_failed"}
             )
+
+    def retrieve(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Rank a character's relics for a query (the dsh plugin's read path).
+
+        This is the same ranking chat uses: ``_retrieve_memories`` delegates to
+        ``memory.retrieve_with_candidates``. It deliberately does *not* persist
+        a ``turn_retrieval`` snapshot: an HTTP collector's turn id is
+        ``http:<span>``, not a chat turn, and a snapshot keyed by it would be a
+        row no turn can ever read. The trace span still records the selection.
+        """
+
+        character = self._require_character(
+            require_str(payload, "character_id", max_length=MAX_USER_ID)
+        )
+        query = require_str(payload, "query", max_length=MAX_TEXT)
+        top_k = require_int(
+            payload, "top_k", minimum=1, maximum=50, default=8
+        )
+        budget_tokens = require_int(
+            payload, "budget_tokens", minimum=1, maximum=20_000, default=800
+        )
+        branch = optional_str(payload, "branch", max_length=MAX_NAME) or "main"
+        max_chars = budget_tokens * CHARS_PER_TOKEN
+        candidates: List[Dict[str, Any]] = []
+        used = self._retrieve_memories(
+            character["id"],
+            branch,
+            query,
+            self.now(),
+            k=top_k,
+            max_chars=max_chars,
+            candidates_out=candidates,
+            record=False,
+        )
+        by_id = {memory.id: memory for memory in used}
+        selected = [
+            candidate
+            for candidate in candidates
+            if candidate.get("selected")
+            and str(candidate.get("memory_id")) in by_id
+        ]
+        items = []
+        for candidate in selected:
+            memory = by_id[str(candidate["memory_id"])]
+            items.append(
+                {
+                    **memory.to_dict(),
+                    "score": candidate.get("score"),
+                    "components": candidate.get("components"),
+                    "matched_terms": candidate.get("matched_terms"),
+                    "reason": candidate.get("reason"),
+                    "rank": candidate.get("rank"),
+                }
+            )
+        citations = []
+        for candidate in selected:
+            citation = {
+                field: candidate.get(field) for field in PUBLIC_CITATION_FIELDS
+            }
+            memory = by_id[str(candidate["memory_id"])]
+            citation.update(
+                {
+                    "kind": memory.kind,
+                    "status": memory.status,
+                    "branch_id": memory.branch_id,
+                    "source_turn": candidate.get("source_turn"),
+                    "source_id": candidate.get("source_id"),
+                    "rank": candidate.get("rank"),
+                }
+            )
+            citations.append(citation)
+        return {
+            "character_id": character["id"],
+            "query": query,
+            "branch": branch,
+            "top_k": top_k,
+            "budget_tokens": budget_tokens,
+            "max_chars": max_chars,
+            "items": items,
+            # ``relics`` is the same list under the name the MCP tools expose
+            # (#51); keeping both avoids two divergent read paths.
+            "relics": items,
+            "citations": citations,
+        }
 
     def _attribution(
         self,
@@ -1155,7 +1273,23 @@ class App:
         ]
 
     def get_character(self, character_id: str) -> Dict[str, Any]:
-        return self._character_summary(self._require_character(character_id))
+        character = self._require_character(character_id)
+        spec = PersonaSpec.from_card(character["card"])
+        detail = self._character_summary(character)
+        # One payload serves both readers: the dsh plugin composes its prompt
+        # prefix from ``rendered`` (#50), and MCP exposes the raw card fields
+        # plus the compiled prompt (#51).
+        detail["persona"] = {
+            "description": str(spec.identity.get("description") or ""),
+            "personality": str(spec.traits.get("personality") or ""),
+            "system_prompt": str(spec.voice.get("system_prompt") or ""),
+            "greeting": spec.greeting,
+            "canon": list(spec.canon),
+            "sections": spec.sections(),
+            "rendered": spec.render_system_prompt(),
+            "issues": spec.validate(),
+        }
+        return detail
 
     def _require_character(self, character_id: str) -> Dict[str, Any]:
         character = self.repo.get_character(
@@ -1792,6 +1926,8 @@ class App:
                     handle = StreamHandle(
                         meta={
                             "turn": context["turn"],
+                            "turn_id": turn_key(conversation_id, context["turn"]),
+                            "trace_id": trace.trace_id,
                             "engine": "safety",
                             "critic": None,
                         },
@@ -1831,6 +1967,8 @@ class App:
         )
         meta = {
             "turn": context["turn"],
+            "turn_id": turn_key(conversation_id, context["turn"]),
+            "trace_id": trace.trace_id,
             "engine": engine,
             "critic": None,
         }
@@ -2017,6 +2155,511 @@ class App:
         if stream_error is None:
             yield {"event": "done", "payload": payload}
 
+    # ------------------------------------------------------------------
+    # OpenAI-compatible chat completions (#52)
+    # ------------------------------------------------------------------
+    #
+    # The compat endpoint is a façade over ``post_message`` (non-streaming) and
+    # over the same prelude/retrieval/finalisation helpers as the native SSE
+    # path (streaming). It never re-implements persona assembly, screening,
+    # retrieval, citations, or persistence: a client switching between the two
+    # routes gets the same turn, differing only in wire format.
+
+    def _compat_character(
+        self, request: "openai_compat.ChatCompletionRequest"
+    ) -> Dict[str, Any]:
+        """Resolve an OpenAI ``model`` name to one of this tenant's characters."""
+
+        # An explicit metadata.character_id wins over the model mapping; the
+        # card offers both routes. Either way the id is resolved inside the
+        # caller's tenant, so a foreign id is the same answer as an absent one.
+        character_id = request.character_id
+        if character_id is None:
+            character_id = self.openai_models.get(request.model)
+            if character_id is None and request.model.startswith(
+                openai_compat.MODEL_PREFIX
+            ):
+                character_id = request.model[len(openai_compat.MODEL_PREFIX) :]
+            if not character_id:
+                raise openai_compat.unknown_model(request.model)
+        character = self.repo.get_character(
+            character_id, tenant_id=current_tenant()
+        )
+        if character is None:
+            # Same answer for "never existed" and "another tenant's": the
+            # compat surface must not confirm the existence of foreign ids.
+            if request.character_id is not None:
+                raise openai_compat.unknown_character(request.character_id)
+            raise openai_compat.unknown_model(request.model)
+        return character
+
+    def _compat_conversation(
+        self, request: "openai_compat.ChatCompletionRequest"
+    ) -> Dict[str, Any]:
+        try:
+            conversation = self._require_conversation(request.conversation_id)
+        except LaresError as error:
+            raise openai_compat.adapt_error(
+                error, param="metadata.conversation_id"
+            ) from None
+        return conversation
+
+    def _compat_target(
+        self, request: "openai_compat.ChatCompletionRequest"
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        # Conversation first: a foreign or missing conversation is a 404, and a
+        # caller must not be able to probe model names through it.
+        conversation = self._compat_conversation(request)
+        character = self._compat_character(request)
+        if conversation["character_id"] != character["id"]:
+            raise openai_compat.compat_error(
+                400,
+                "character_mismatch",
+                "the model resolves to a character that does not own "
+                "metadata.conversation_id",
+                param="model",
+            )
+        return conversation, character
+
+    def _compat_usage(
+        self, conversation_id: str, turn: int, prompt: str, reply: str
+    ) -> Dict[str, Any]:
+        """Prefer the provider's ledger; fall back to a labelled estimate."""
+
+        rows = self.repo.list_usage_records(
+            conversation_id=conversation_id, limit=200
+        )
+        rows = [row for row in rows if str(row.get("turn_id")) == str(turn)]
+        prompt_tokens = sum(int(row.get("prompt_tokens") or 0) for row in rows)
+        completion_tokens = sum(
+            int(row.get("completion_tokens") or 0) for row in rows
+        )
+        if rows and (prompt_tokens or completion_tokens):
+            return openai_compat.usage_payload(
+                prompt_tokens,
+                completion_tokens,
+                estimated=any(bool(row.get("estimated")) for row in rows),
+            )
+        return openai_compat.usage_payload(
+            estimate_tokens(prompt),
+            estimate_tokens(reply),
+            estimated=True,
+        )
+
+    def _compat_finalize(
+        self,
+        context: Dict[str, Any],
+        reply: str,
+        turn: int,
+        engine: Optional[str],
+        extraction: Optional[Dict[str, Any]],
+        candidates: List[Dict[str, Any]],
+        used: Sequence[Any],
+    ) -> Dict[str, Any]:
+        """Screen, store, extract, and attribute exactly as the native path does."""
+
+        payload = self._finalize_reply(
+            context, reply, turn, engine=engine, extraction=extraction
+        )
+        payload.update(
+            self._attribution(
+                payload["reply"],
+                candidates,
+                {str(memory.id) for memory in used},
+                context["branch"],
+            )
+        )
+        return payload
+
+    def chat_completions(
+        self, body: Dict[str, Any], *, now: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Non-streaming ``POST /v1/chat/completions``."""
+
+        request = openai_compat.parse_request(body)
+        if request.stream:
+            raise openai_compat.compat_error(
+                400,
+                "stream_requires_transport",
+                "stream=true is served by the HTTP transport",
+                param="stream",
+            )
+        conversation, _character = self._compat_target(request)
+        now = self.now() if now is None else now
+        try:
+            result = self.post_message(
+                conversation["id"], {"text": request.prompt}, now=now
+            )
+        except LaresError as error:
+            # The native route answers 403 for a blocked prompt; OpenAI
+            # clients expect a 400. Everything else keeps its status and code.
+            raise openai_compat.adapt_error(error, remap_policy=True) from None
+        turn = int(result["turn"])
+        usage = self._compat_usage(
+            conversation["id"], turn, request.prompt, result["reply"]
+        )
+        lares = {
+            "turn_id": turn_key(conversation["id"], turn),
+            "citations": result.get("citations") or [],
+            "usage": usage,
+        }
+        return openai_compat.completion_object(
+            completion_id=openai_compat.new_completion_id(),
+            created=int(self.now()),
+            model=request.model,
+            reply=result["reply"],
+            usage=usage,
+            lares=lares,
+        )
+
+    def open_chat_completions_stream(
+        self,
+        body: Dict[str, Any],
+        headers: Optional[Mapping[str, str]] = None,
+        *,
+        abort_check: Optional[Callable[[], bool]] = None,
+        now: Optional[float] = None,
+    ) -> "StreamHandle":
+        """Start a streaming compat turn and return its SSE frames."""
+
+        principal = authenticate(
+            dict(headers or {}),
+            static_token=self.token,
+            auth_secret=self.auth_secret,
+            oidc_verifier=self.oidc_verifier,
+        )
+        if principal is None:
+            principal = {
+                "sub": "local",
+                "mode": "local",
+                "tenant_id": "default",
+                "roles": ["admin"],
+            }
+        set_principal(principal)
+        try:
+            handle = self._open_chat_completions_stream(
+                body, abort_check=abort_check, now=now
+            )
+        except BaseException:
+            self.clear_principal()
+            raise
+        events = handle.events
+
+        def owned() -> Iterator[str]:
+            # The server also clears after writing; doing it here as well keeps
+            # direct callers (tests, embedded use) from leaking a principal
+            # into the next turn, and covers a generator closed mid-stream.
+            try:
+                yield from events
+            finally:
+                self.clear_principal()
+
+        handle.events = owned()
+        return handle
+
+    def _open_chat_completions_stream(
+        self,
+        body: Dict[str, Any],
+        *,
+        abort_check: Optional[Callable[[], bool]] = None,
+        now: Optional[float] = None,
+    ) -> "StreamHandle":
+        request = openai_compat.parse_request(body)
+        if not request.stream:
+            raise openai_compat.compat_error(
+                400,
+                "invalid_request",
+                "this transport requires stream=true",
+                param="stream",
+            )
+        conversation, character = self._compat_target(request)
+        now = self.now() if now is None else now
+        try:
+            context = self._chat_prelude(
+                conversation["id"], {"text": request.prompt}, now
+            )
+        except LaresError as error:
+            raise openai_compat.adapt_error(error, remap_policy=True) from None
+
+        turn = int(context["turn"])
+        conversation_id = conversation["id"]
+        trace = self._start_trace(context)
+        completion_id = openai_compat.new_completion_id()
+        created = int(now)
+        turn_id = turn_key(conversation_id, turn)
+        meta: Dict[str, Any] = {
+            "turn": turn,
+            "turn_id": turn_id,
+            "trace_id": trace.trace_id,
+            "completion_id": completion_id,
+            "model": request.model,
+            "created": created,
+        }
+
+        # A self-harm turn never reaches the model; the safety reply is stored
+        # by the shared support branch and streamed as one delta, exactly as
+        # the native path does.
+        if context["verdict"]["action"] == "support":
+            trace.set(
+                {
+                    "tenant_id": current_tenant(),
+                    "character_id": character["id"],
+                    "conversation_id": conversation_id,
+                    "turn": turn,
+                    "engine": "safety",
+                }
+            )
+            with capture_trace(trace):
+                with trace.span("safety.bypass", {"verdict": "support"}):
+                    result = self._post_message_body(context, now)
+            meta["engine"] = "safety"
+            usage = self._compat_usage(
+                conversation_id, turn, request.prompt, result["reply"]
+            )
+            lares = {
+                "turn_id": turn_id,
+                "citations": result.get("citations") or [],
+                "usage": usage,
+            }
+
+            def support_events() -> Iterator[str]:
+                with capture_trace(trace):
+                    try:
+                        yield openai_compat.sse(
+                            openai_compat.chunk_object(
+                                completion_id=completion_id,
+                                created=created,
+                                model=request.model,
+                                delta={"role": "assistant"},
+                            )
+                        )
+                        yield openai_compat.sse(
+                            openai_compat.chunk_object(
+                                completion_id=completion_id,
+                                created=created,
+                                model=request.model,
+                                delta={"content": result["reply"]},
+                            )
+                        )
+                        yield openai_compat.sse(
+                            openai_compat.chunk_object(
+                                completion_id=completion_id,
+                                created=created,
+                                model=request.model,
+                                delta={},
+                                finish_reason="stop",
+                                lares=lares,
+                            )
+                        )
+                        if request.include_usage:
+                            yield openai_compat.sse(
+                                openai_compat.usage_chunk(
+                                    completion_id=completion_id,
+                                    created=created,
+                                    model=request.model,
+                                    usage=usage,
+                                )
+                            )
+                        yield openai_compat.DONE_FRAME
+                    finally:
+                        self._finish_trace(trace)
+
+            return StreamHandle(meta=meta, events=support_events())
+
+        with capture_trace(trace):
+            extraction = self._contradiction_extraction(context, turn)
+            candidates: List[Dict[str, Any]] = []
+            used = self._retrieve_memories(
+                character["id"],
+                context["branch"],
+                context["text"],
+                now,
+                candidates_out=candidates,
+            )
+        engine = self._engine_name()
+        trace.set(
+            {
+                "tenant_id": current_tenant(),
+                "character_id": character["id"],
+                "conversation_id": conversation_id,
+                "turn": turn,
+                "engine": engine,
+            }
+        )
+        meta["engine"] = engine
+
+        # Generate the whole reply before the first byte reaches the client so
+        # the assembled text can be screened. This is the honest tradeoff of
+        # reusing the native safety contract: a blocked completion is a typed
+        # 400 instead of an apology mid-stream, at the cost of no incremental
+        # generation on the wire.
+        parts: List[str] = []
+        aborted = False
+        stream_error: Optional[LaresError] = None
+        with capture_trace(trace):
+            with usage_context(
+                tenant_id=current_tenant(),
+                user_id=context["user_id"],
+                character_id=character["id"],
+                conversation_id=conversation_id,
+                turn_id=str(turn),
+                trace_id=current_trace_id(),
+            ):
+                stream: Any = None
+                try:
+                    stream = self._compat_streamer(
+                        context["spec"], used, context["text"], context["history"]
+                    )
+                    for delta in stream:
+                        if abort_check is not None and abort_check():
+                            aborted = True
+                            break
+                        parts.append(delta)
+                except LaresError as error:
+                    stream_error = error
+                finally:
+                    close = getattr(stream, "close", None)
+                    if close is not None:
+                        close()
+
+        raw = "".join(parts)
+        if not raw.strip():
+            raw = STREAM_ERROR_REPLY
+
+        if aborted:
+            # The peer is gone before any delta was written. Persist what was
+            # generated so a reconnect sees the turn, mark the trace partial,
+            # and return no frames: the server drops the connection.
+            with capture_trace(trace):
+                self._compat_finalize(
+                    context, raw, turn, engine, extraction, candidates, used
+                )
+            trace.status = "error"
+            self._finish_trace(trace)
+            self.clear_principal()
+            return StreamHandle(meta={**meta, "aborted": True}, events=iter(()))
+
+        if stream_error is not None:
+            with capture_trace(trace):
+                self._compat_finalize(
+                    context, raw, turn, engine, extraction, candidates, used
+                )
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.adapt_error(stream_error)
+
+        delivered, verdict = self._screen_reply(raw)
+        if verdict["action"] == "block":
+            self.repo.append_moderation(
+                {
+                    "content_type": "message",
+                    "content_id": None,
+                    "action": "block",
+                    "labels": verdict["labels"],
+                    "reporter_id": context["user_id"],
+                    "reason": "output policy",
+                }
+            )
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.compat_error(
+                400,
+                "policy_blocked",
+                "reply blocked by policy",
+                extra={"labels": verdict["labels"]},
+            )
+
+        deltas = openai_compat.delta_parts(delivered)
+        state: Dict[str, Any] = {"attempted": False, "result": None}
+
+        def finalize_once() -> Dict[str, Any]:
+            if not state["attempted"]:
+                state["attempted"] = True
+                state["result"] = self._compat_finalize(
+                    context, raw, turn, engine, extraction, candidates, used
+                )
+            return state["result"]
+
+        def events() -> Iterator[str]:
+            with capture_trace(trace):
+                try:
+                    yield openai_compat.sse(
+                        openai_compat.chunk_object(
+                            completion_id=completion_id,
+                            created=created,
+                            model=request.model,
+                            delta={"role": "assistant"},
+                        )
+                    )
+                    for delta in deltas:
+                        yield openai_compat.sse(
+                            openai_compat.chunk_object(
+                                completion_id=completion_id,
+                                created=created,
+                                model=request.model,
+                                delta={"content": delta},
+                            )
+                        )
+                    result = finalize_once()
+                    usage = self._compat_usage(
+                        conversation_id, turn, request.prompt, result["reply"]
+                    )
+                    lares = {
+                        "turn_id": turn_id,
+                        "citations": result.get("citations") or [],
+                        "usage": usage,
+                    }
+                    yield openai_compat.sse(
+                        openai_compat.chunk_object(
+                            completion_id=completion_id,
+                            created=created,
+                            model=request.model,
+                            delta={},
+                            finish_reason="stop",
+                            lares=lares,
+                        )
+                    )
+                    if request.include_usage:
+                        yield openai_compat.sse(
+                            openai_compat.usage_chunk(
+                                completion_id=completion_id,
+                                created=created,
+                                model=request.model,
+                                usage=usage,
+                            )
+                        )
+                    yield openai_compat.DONE_FRAME
+                finally:
+                    try:
+                        # A client that left mid-stream still gets a complete
+                        # turn: finalise the delivery exactly once, here.
+                        if not state["attempted"]:
+                            finalize_once()
+                    finally:
+                        self._finish_trace(trace)
+
+        return StreamHandle(meta=meta, events=events())
+
+    def _compat_streamer(
+        self,
+        spec: PersonaSpec,
+        memories: Sequence[Any],
+        user_text: str,
+        history: Sequence[Dict[str, Any]],
+    ) -> Iterator[str]:
+        streamer = getattr(self.gateway, "stream_reply", None)
+        if streamer is not None:
+            return streamer(spec, memories, user_text, history=history)
+
+        def fallback() -> Iterator[str]:
+            reply = str(
+                self.gateway.reply(spec, memories, user_text, history=history)
+            )
+            for part in reply.split(" "):
+                yield part + " "
+
+        return fallback()
+
     def regenerate(
         self, conversation_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -2178,6 +2821,190 @@ class App:
             memory.to_dict()
             for memory in self.repo.list_memories(character_id, branch, include_all)
         ]
+
+    def create_memory(self, character_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Write one relic from an external agent, with turn provenance.
+
+        Two provenance forms are accepted: a stored turn number plus an
+        optional explicit ``source_id`` (#50), or a ``<conversation>:<turn>``
+        key / user-message id that is resolved against the tenant's stored
+        messages (#51). Either way a relic whose origin cannot be replayed is
+        rejected. The write is audited with the same ``decision.recorded``
+        event the extraction path emits.
+        """
+
+        character = self._require_character(character_id)
+        kind = ensure_allowed(
+            require_str(payload, "kind", max_length=MAX_NAME), KINDS, "kind"
+        )
+        text = require_str(payload, "text", max_length=MAX_TEXT)
+        branch_override = optional_str(payload, "branch", max_length=MAX_USER_ID)
+        user_id = optional_str(
+            payload, "user_id", max_length=MAX_USER_ID, default="keeper"
+        ) or "keeper"
+        importance = (
+            require_number(payload, "importance", minimum=0.0, maximum=1.0)
+            if payload.get("importance") is not None
+            else 0.5
+        )
+        confidence = (
+            require_number(payload, "confidence", minimum=0.0, maximum=1.0)
+            if payload.get("confidence") is not None
+            else 0.8
+        )
+        tenant_id = current_tenant()
+
+        raw_turn = payload.get("source_turn_id")
+        conversation_id: Optional[str] = None
+        if isinstance(raw_turn, bool) or raw_turn is None:
+            raise ApiError(400, "bad_request", "source_turn_id is required")
+        if isinstance(raw_turn, int):
+            source_turn_id = require_int(
+                payload, "source_turn_id", minimum=1, maximum=2**31 - 1
+            )
+            source_id = optional_str(payload, "source_id", max_length=MAX_USER_ID)
+            branch = branch_override or "main"
+            meta: Dict[str, Any] = {
+                "character_id": character["id"],
+                "user_id": user_id,
+            }
+        elif isinstance(raw_turn, str):
+            conversation, source_turn_id, source_id = self._resolve_source_turn(
+                character_id, raw_turn
+            )
+            conversation_id = str(conversation["id"])
+            user_id = str(conversation.get("user_id") or user_id)
+            branch = branch_override or str(conversation.get("branch_id") or "main")
+            meta = {
+                "character_id": character["id"],
+                "user_id": user_id,
+                "conversation_id": conversation_id,
+                "source": "api",
+            }
+        else:
+            raise ApiError(400, "bad_request", "source_turn_id is required")
+
+        memory = new_memory(
+            kind,
+            text,
+            importance=importance,
+            confidence=confidence,
+            created_at=self.now(),
+            branch_id=branch,
+            source_turn=source_turn_id,
+            source_id=source_id,
+            meta=meta,
+        )
+        self.repo.save_memory(memory)
+        self._embed_and_store([memory])
+        self._append_event(
+            "memory.written",
+            {
+                "ids": [memory.id],
+                "turn": source_turn_id,
+                "source_id": source_id,
+                "character_id": character["id"],
+            },
+            session_id=conversation_id,
+        )
+        decision = DecisionRecord.build(
+            tenant_id=tenant_id,
+            actor="api",
+            action="memory_write",
+            subject=memory.id,
+            inputs={
+                "script": "memory_write",
+                "tenant_id": tenant_id,
+                "character_id": character["id"],
+                "user_id": user_id,
+                "branch_id": branch,
+                "kind": kind,
+                "text": text,
+                "source_turn": source_turn_id,
+                "source_id": source_id,
+            },
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={},
+            outcome="written",
+            trace_id=current_trace_id() or new_request_id(),
+            created_at=self.now(),
+        )
+        decision_id = record_decision(self.repo, decision)
+        return {
+            "memory": memory.to_dict(),
+            "citation": {
+                "memory_id": memory.id,
+                "kind": memory.kind,
+                "text": memory.text,
+                "status": memory.status,
+                "branch_id": memory.branch_id,
+                "source_turn": source_turn_id,
+                "source_id": source_id,
+                "rank": 1,
+                "score": 1.0,
+                "components": {},
+                "matched_terms": [],
+                "reason": "written from turn provenance",
+            },
+            "decision": decision.to_document(),
+            "decision_id": decision_id,
+        }
+
+    def screen_text(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Run the baseline safety policy over text without writing anything.
+
+        ``agent/pre-step`` uses this instead of copying Lares' marker list into
+        the plugin, so a policy change lands in the service it already owns.
+        """
+
+        text = require_str(payload, "text", max_length=MAX_TEXT)
+        return screen(text, self.policy)
+    def _resolve_source_turn(
+        self, character_id: str, source_turn_id: str
+    ) -> Tuple[Dict[str, Any], int, str]:
+        """Resolve ``<conversation>:<turn>`` or a user message id.
+
+        Both forms must point at a real user message in this tenant and this
+        character. A made-up id is a client error, never an implicit write.
+        """
+
+        raw = source_turn_id.strip()
+        conversation_id, separator, turn_text = raw.rpartition(":")
+        if separator and turn_text.isdigit():
+            conversation = self.repo.get_conversation(
+                conversation_id, tenant_id=current_tenant()
+            )
+            if (
+                conversation is not None
+                and conversation.get("character_id") == character_id
+            ):
+                turn = int(turn_text)
+                for message in self.repo.list_messages(conversation_id):
+                    if (
+                        message.get("role") == "user"
+                        and int(message.get("turn") or 0) == turn
+                    ):
+                        return conversation, turn, str(message["id"])
+
+        for conversation in self.repo.list_conversations(
+            character_id, tenant_id=current_tenant()
+        ):
+            for message in self.repo.list_messages(conversation["id"]):
+                if (
+                    message.get("role") == "user"
+                    and str(message.get("id")) == raw
+                ):
+                    return (
+                        conversation,
+                        int(message.get("turn") or 0),
+                        str(message["id"]),
+                    )
+        raise ApiError(
+            400,
+            "bad_request",
+            "source_turn_id must identify a user turn of this character",
+        )
 
     def correct_memory(self, memory_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         old = self.repo.get_memory(memory_id)
@@ -2947,15 +3774,23 @@ class App:
         payload: Dict[str, Any],
         *,
         session_id: Optional[str] = None,
-    ) -> None:
-        self.repo.append_event(
+    ) -> Dict[str, Any]:
+        created_at = self.now()
+        stored = self.repo.append_event(
             {
                 "type": event_type,
                 "payload": payload,
                 "session_id": session_id,
-                "created_at": self.now(),
+                "created_at": created_at,
             }
         )
+        enqueue_event_deliveries(
+            self.repo,
+            stored,
+            tenant_id=current_tenant(),
+            now=created_at,
+        )
+        return stored
 
     # -------------------------------------------------------------------- meta
     def health(self) -> Dict[str, Any]:
@@ -3084,6 +3919,15 @@ class App:
                     "stats": self.repo.stats(),
                 }
 
+            if method == "POST" and parts == ["v1", "retrieve"]:
+                return 200, self.retrieve(body)
+
+            if method == "POST" and parts == ["v1", "safety", "screen"]:
+                return 200, self.screen_text(body)
+
+            if method == "POST" and parts == ["v1", "chat", "completions"]:
+                return 200, self.chat_completions(body)
+
             if method == "GET" and parts == ["v1", "characters"]:
                 items, next_cursor = paginate(
                     self.list_characters(),
@@ -3098,6 +3942,14 @@ class App:
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
                 return 200, self.get_character(parts[2])
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "characters"]
+                and parts[3] == "memories"
+            ):
+                return 201, self.create_memory(parts[2], body)
 
             if (
                 method == "GET"
@@ -3116,6 +3968,14 @@ class App:
                     sort_key="memories",
                 )
                 return 200, {"items": items, "next_cursor": next_cursor}
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "characters"]
+                and parts[3] == "memories"
+            ):
+                return 201, self.create_memory(parts[2], body)
 
             if method == "GET" and parts == ["v1", "conversations"]:
                 character_id = query.get("character_id", [None])[0]

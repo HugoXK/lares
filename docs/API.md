@@ -36,13 +36,17 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/admin/stats` | admin-only repository stats |
 | GET | `/v1/characters` | list Lares |
 | POST | `/v1/characters` | create a Lar (native card or `card`) |
-| GET | `/v1/characters/:id` | character summary |
+| GET | `/v1/characters/:id` | character summary + persona detail |
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
+| POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
+| POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
+| POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
 | POST | `/v1/conversations` | start a conversation |
 | GET | `/v1/conversations/:id` | conversation summary |
 | GET | `/v1/conversations/:id/messages` | message history |
 | POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction |
+| POST | `/v1/chat/completions` | OpenAI-compatible chat completion (streaming optional) |
 | POST | `/v1/conversations/:id/regenerate` | regenerate the last assistant reply |
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
 | POST | `/v1/conversations/:id/rollback` | rollback to a turn (tombstone) |
@@ -64,6 +68,69 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/dsar/:userId/erase` | hard-delete all stored data for a user (owner/admin) |
 | POST | `/v1/maintenance/run` | run one decay + consolidation pass (admin) |
 | POST | `/v1/maintenance/schedule` | enqueue maintenance on the job queue (admin) |
+
+
+## Memory writes and retrieval
+
+`POST /v1/characters/:id/memories` writes one explicit relic. Provenance is
+required and must resolve to a real user turn of the same character in the
+caller's tenant; a missing or foreign turn is `400` and writes nothing. Two
+forms are accepted: a stored turn number (`source_turn_id: 7`, optional
+`source_id`), or a reference that is resolved against stored messages
+(`"conv_...:1"` or a user-message id).
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/v1/characters/lar_.../memories \
+  -H 'Content-Type: application/json' \
+  -d '{"kind":"preference","text":"I prefer jasmine tea.","source_turn_id":1,"source_id":"msg_1"}'
+```
+
+The response is `201` with `{memory, citation, decision, decision_id}`: the
+`memory_write` decision document is the same audit record the extraction path
+emits, and `citation` is the public projection of the written relic.
+
+`POST /v1/retrieve` returns the same scored, tenant-scoped relics the chat path
+uses, plus a citation per relic. `branch` defaults to `main`.
+
+```bash
+curl -s -X POST http://127.0.0.1:8787/v1/retrieve \
+  -H 'Content-Type: application/json' \
+  -H 'X-Lares-Trace-Id: 0123456789abcdef0123456789abcdef' \
+  -d '{"character_id":"lar_...","query":"jasmine tea","top_k":4,"budget_tokens":200}'
+```
+
+- `top_k` is 1–50 (default 8) and `budget_tokens` is 1–20,000 (default 800),
+  converted at 4 characters per token. The budget is a cap, not a promise:
+  selection always keeps the first memory even when it alone exceeds
+  `max_chars`.
+- `items` carry the memory plus `score`, `components`, `matched_terms`,
+  `reason` and a 1-based `rank`. `relics` is the same list under the name the
+  MCP tools expose. `citations` is the stable public projection
+  (`memory_id`, `kind`, `text`, `status`, `branch_id`, `source_turn`,
+  `source_id`, `rank`, `score`, `components`, `matched_terms`, `reason`).
+- Retrieval here is read-only: it writes no `turn_retrievals` row, because an
+  HTTP call has no turn to attribute. The chat path still records its own.
+- `POST /v1/retrieve` and the write route are also the HTTP surface behind the
+  MCP tools; see [`MCP.md`](MCP.md).
+
+`POST /v1/safety/screen` runs the same baseline policy as the chat path and is
+read-only: it records no moderation log. `action` is `allow`, `support`
+(self-harm: answer with resources instead of roleplay) or `block`, and
+`allowed` is `action == "allow"`.
+
+Every response may carry `X-Lares-Trace-Id`; a valid inbound 32-hex value
+becomes the request trace id (with a fresh span) and is echoed, and the turn
+trace inherits it. Invalid values are ignored. When `LARES_TRACE_ENABLED=0`
+the header is neither read nor emitted.
+
+## MCP (stdio)
+
+`lares mcp serve --stdio` exposes `relic_search`, `relic_write`,
+`memory_forget`, and `persona_render` to an MCP client over newline-delimited
+JSON-RPC 2.0 on stdin/stdout. The server is process-bound to one tenant
+(`LARES_TENANT_ID`) and one authenticated principal; it opens no port. See
+[`MCP.md`](MCP.md) for the protocol, tool schemas, resources, and audit command.
+
 
 ## Authentication
 
@@ -157,14 +224,84 @@ curl -N -X POST \
   -d '{"text":"I prefer tea over coffee."}'
 ```
 
-Events: `meta` (turn, engine), `chunk` (token deltas from the model gateway),
-`error` (mid-stream failure; the turn is still persisted), and `done` (the
-final payload with `memories_used`, `extraction`, `critic`, `relationship`).
+Events: `meta` (turn, turn_id, trace_id, engine), `chunk` (token deltas from
+the model gateway), `error` (mid-stream failure; the turn is still persisted),
+and `done` (the final payload with `memories_used`, `extraction`, `critic`,
+`relationship`).
 The reference gateway chunks the deterministic reply; a configured
 OpenAI-compatible provider streams real tokens.
 
 Streaming requests are not idempotency-cached; send them without an
 `Idempotency-Key`.
+
+## OpenAI-compatible chat completions
+
+`POST /v1/chat/completions` accepts the OpenAI chat-completions request shape
+and answers with a completion object or an SSE stream. It is a façade over the
+native turn: persona assembly, the conversation's stored history, memory
+retrieval, safety screening, grounding and citations all come from the same
+code as `POST /v1/conversations/{id}/messages`.
+
+```bash
+LARES_OPENAI_MODELS='{"companion":"char_..."}' python3 -m lares serve
+
+curl -X POST http://127.0.0.1:8787/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"companion",
+       "messages":[{"role":"user","content":"What do you remember?"}],
+       "metadata":{"conversation_id":"conv_..."}}'
+```
+
+`model` resolves to a character through a key in `LARES_OPENAI_MODELS` (a JSON
+object of model name to character id) or the explicit `lares:<character_id>`
+form. An explicit `metadata.character_id` takes precedence over both; like
+every other route it is resolved inside the caller's tenant, and an unknown or
+foreign id is `400 unknown_model` with `param = "metadata.character_id"`.
+Anything else is `400` with `error.code = "unknown_model"` and
+`error.param = "model"`. Model-name mapping itself is never taken from client
+metadata.
+
+`metadata.conversation_id` is required: missing is `400 missing_conversation`,
+unknown or another tenant's is `404 not_found`. The
+conversation's character is authoritative; a `model` that resolves to a
+different character is `400 character_mismatch`.
+
+Earlier `messages` entries (and `system` messages) are accepted so stock
+clients work, but they are **not replayed**: the server-side conversation is
+the single history source and the character card owns the system prompt. Send
+the current user message as the last entry.
+
+The completion echoes `model`, uses `object: "chat.completion"`, and carries a
+non-standard `lares` member with `turn_id`, the same `citations` array as the
+native reply, and `usage`. `usage.estimated` is `true` when no metered ledger
+row exists and the counts were estimated from text. Response headers
+`X-Lares-Turn-Id` and `X-Lares-Trace-Id` identify the turn and its trace; both
+are also sent by the native message endpoint.
+
+With `"stream": true` the body is SSE: a `data:` chunk whose delta sets
+`role: "assistant"`, `data:` content deltas, one finish chunk with
+`finish_reason: "stop"` and the `lares` member, an optional usage-only chunk
+(`"choices": []`) when `stream_options.include_usage` is true, then
+`data: [DONE]`. Streaming is never idempotency-cached.
+
+The assembled reply is screened before the first delta is written, so
+generation is buffered. That buys a typed `400 policy_blocked` for a blocked
+completion (never an apology mid-stream) at the cost of incremental generation
+on the wire and of not being able to abort the provider after the first delta.
+A client that disconnects while the reply is still buffered is detected
+between chunks: the partial turn is finalised exactly once, the trace is marked
+`error`, and the connection is dropped.
+
+Rejected rather than silently dropped: `tools`, `functions`, `tool_choice`,
+`role: "tool"`/`"function"`, non-string `content`, `n != 1`, and
+`stream_options.include_usage` without `stream: true` (all `400`). A blocked
+prompt is `400 policy_blocked` here; the native route keeps its historical
+`403`. Errors include OpenAI's `type` and `param` members alongside `code` and
+`message`, for example:
+
+```json
+{"error": {"code": "unknown_model", "message": "...", "type": "invalid_request_error", "param": "model"}}
+```
 
 ## Memory extraction
 
@@ -220,6 +357,9 @@ curl -X POST http://127.0.0.1:8787/v1/billing/coins \
 | coin amount | 0.01–10,000 |
 | proactive candidates | 100 |
 | canon entries | 200 |
+| retrieval query | 8,000 chars |
+| retrieval `top_k` | 1–50 |
+| retrieval `budget_tokens` | 1–4,000 (4 chars per token) |
 
 Counts, lengths, types, and enum values are validated at the boundary and return
 `400` with a stable message.
@@ -235,6 +375,10 @@ Every response includes `X-Request-Id` (incoming or generated). Errors use:
 Status codes: `400` bad request, `401` unauthenticated, `403` policy blocked,
 `404` not found, `409` conflict, `413` body too large, `429` rate limited,
 `500` internal, `502` model provider error.
+
+Successful message and completion responses also carry `X-Lares-Turn-Id`
+(`<conversation_id>:<turn>`) and `X-Lares-Trace-Id`. Errors on the
+OpenAI-compatible route additionally carry `type` and `param` members.
 
 ## Example flow
 
@@ -361,3 +505,106 @@ Use them for request rate, error rate, latency, and saturation alerts.
 - Multi-tenancy: characters and conversations are tenant-scoped today; extend
   the same `tenant_id` scope to shared billing/moderation tables before a
   multi-tenant B2B launch.
+
+## Webhooks
+
+Lares emits every catalogued audit event to the tenant's active webhook
+endpoints. Endpoints must be `https`; the guard runs on every send attempt and
+refuses loopback, private, link-local, multicast, reserved and cloud-metadata
+targets, including IPv4-mapped and NAT64/6to4 IPv6 spellings, accepts only
+`https` on port 443 or 8443 (for literal and resolved hosts alike), and does
+not follow redirects. It resolves the name once per attempt, so a name that answers
+public for the guard's lookup and private for the socket's is a known gap
+([#345](https://github.com/HugoXK/lares/issues/345)). Endpoints receive at most
+one delivery row per
+`(endpoint, event)` pair. Delivery jobs live on the durable job queue as
+`webhook_delivery`; the worker retries 5xx/timeouts/429 with jittered
+exponential backoff and dead-letters other 4xx responses.
+
+### Signature
+
+Each request is `POST`ed with:
+
+```
+X-Lares-Signature: t=<unix-seconds>,v1=<hex>
+X-Lares-Delivery: <delivery id>
+X-Idempotency-Key: <stable key>
+Content-Type: application/json
+```
+
+The signed bytes are exactly:
+
+```
+<unix-seconds> + "." + <raw request body>
+```
+
+and `v1` is the lowercase hex HMAC-SHA256 of those bytes keyed by the endpoint
+signing secret. Implement verification without decoding the body first:
+
+```python
+timestamp, signature = parse_header(request.headers["X-Lares-Signature"])
+expected = hmac.new(
+    secret.encode("utf-8"),
+    f"{timestamp}.".encode("ascii") + raw_body,
+    hashlib.sha256,
+).hexdigest()
+if not hmac.compare_digest(expected, signature):
+    return 400
+if abs(now - timestamp) > 300:
+    return 400
+```
+
+Published vector: secret `whsec_test`, timestamp `1700000000`, body
+`{"hello":"world"}` (UTF-8, no trailing newline), header
+`t=1700000000,v1=f592bbf3951cfc94e560eecfb5d9dd4da6b0fff2e626235f8ab4b54860925d0b`.
+Changing any byte of the body changes the digest, so the receiver must verify
+before parsing JSON.
+
+### Event catalog
+
+| Event | Meaning |
+| --- | --- |
+| `age_verification` | Age verification completed or failed. |
+| `auth.session.issued` | An authenticated session token was issued. |
+| `billing.coins` | A coin purchase was recorded. |
+| `billing.subscribed` | A subscription was created or changed. |
+| `billing.webhook` | A provider billing webhook was processed. |
+| `budget.rejected` | A turn was rejected by a budget policy. |
+| `conversation.branched` | A conversation was branched. |
+| `conversation.rolled_back` | A conversation was rolled back to an earlier turn. |
+| `decision.recorded` | An explicit decision was recorded. |
+| `dsar.erased` | A data-subject erasure request completed. |
+| `extraction.applied` | An extraction plan was applied to memory. |
+| `maintenance.applied` | A scheduled maintenance run completed. |
+| `mcp.tool.called` | An MCP tool call was served. |
+| `memory.consolidated` | Memories were consolidated. |
+| `memory.corrected` | A memory was corrected and its predecessor superseded. |
+| `memory.pinned` | A memory was pinned. |
+| `memory.superseded` | A memory was superseded by a newer write. |
+| `memory.tombstoned` | A memory was tombstoned. |
+| `memory.undone` | A memory mutation was undone. |
+| `memory.unpinned` | A memory was unpinned. |
+| `memory.written` | Memories were written from a turn. |
+| `message.assistant` | An assistant message was generated. |
+| `message.regenerated` | An assistant message was regenerated. |
+| `message.user` | A user message was accepted. |
+
+Subscription patterns are `*`, an exact event name, or a prefix ending in
+`.*` (for example `memory.*`). Endpoints registered before the SSRF guard
+existed are still validated on every attempt, and a URL that stops resolving
+to a public address is dead-lettered instead of being sent.
+
+### Delivery and replay
+
+Delivery rows keep their `id` and `idempotency_key` across attempts, so a
+receiver can deduplicate retries and operator replays with one key. A
+dead-lettered row is re-queued with:
+
+```
+lares webhooks replay --delivery <delivery-id>
+lares webhooks replay --since 2026-12-01T00:00:00Z
+```
+
+Replay resets the attempt counter and keeps the same delivery id and
+idempotency key. `lares audit webhooks --json` reports the endpoint count,
+delivery counts by status, dead-letter depth, failures, and replay count.

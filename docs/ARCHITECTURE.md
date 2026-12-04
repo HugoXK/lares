@@ -71,17 +71,25 @@ App(repository=..., gateway=..., policy=..., token=..., auth_secret=...)
 
 | dsh seam | Lares use |
 | --- | --- |
-| `ctx.llm` | register a model adapter and a routing policy |
-| `ctx.systemPrompt` | inject `PersonaSpec` sections |
-| `ctx.tools` | `relic_search`, `relic_write`, `canon_check`, `hearth_schedule` |
-| `agent/inject()` | inject retrieved relics into the next admitted request |
-| `agent/pre-step` | reject or rewrite unsafe input |
-| `llm/stream` | mid-stream moderation and persona repair |
-| `ctx.jobs` | proactive scheduling and memory consolidation |
-| session log | provenance, replay, CompanionBench |
+| `ctx.llm` | not wired in the first slice; the host keeps model routing |
+| `ctx.systemPrompt` | `lares.persona`: the compiled `PersonaSpec` prefix + a budgeted relic block, ordered at `DEPLOYMENT_PERSONA_PREFIX` |
+| `ctx.tools` | `relic_search` (`POST /v1/retrieve`), `relic_write` (`POST /v1/characters/:id/memories`), `persona_render` |
+| `agent/pre-step` | `POST /v1/safety/screen`; a blocked turn returns `{kind: "reject"}`, an allowed turn refreshes relics |
+| `llm/stream` | deferred: mid-stream repair needs the streaming contract |
+| `ctx.jobs` | deferred: proactive scheduling stays on the service scheduler |
+| session log | deferred: provenance exists, replay/CompanionBench does not |
 
-The plugin is thin by design. dsh owns the loop; Lares owns the semantics. If the
-harness changes, the contracts survive.
+Deferred on purpose in this slice: `canon_check` (the critic endpoint it needs
+is not part of the frozen interface), `ctx.jobs`, `llm/stream`, session replay,
+and registry publishing. The plugin is thin by design. dsh owns the loop; Lares
+owns the semantics. If the harness changes, the contracts survive.
+
+The bridge speaks HTTP, not an in-process import: it uses a scoped bearer key,
+sends `X-Lares-Trace-Id` on every call, and maps 401/429/5xx to typed tool
+errors that carry only the key prefix. It never reimplements ranking, persona
+compilation, or the safety markers; those stay in `lares/memory.py`,
+`lares/persona.py`, and `lares/safety.py`. The executable contract is
+`plugins/dsh-plugin-lares/test/e2e.test.mjs`, which starts a real service.
 
 ## 4. Storage
 

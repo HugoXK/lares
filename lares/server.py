@@ -16,6 +16,8 @@ import json
 import logging
 import math
 import os
+import re
+import select
 import signal
 import socket
 import sys
@@ -39,6 +41,7 @@ from .observability import (
     new_request_id,
     request_id_var,
 )
+from .openai_compat import DONE_FRAME
 from .otlp import should_sample
 from .ratelimit import build_rate_limiter
 from .service import route_template
@@ -47,13 +50,19 @@ from .tracing import (
     TraceContext,
     bind_trace,
     capture_trace,
+    current_trace_id,
     format_traceparent,
     new_span_id,
     new_trace_id,
     parse_traceparent,
+    turn_key,
 )
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
+# An inbound correlation id from the dsh plugin (#50). It is a W3C-shaped trace
+# id, not a replacement for ``Traceparent``: when present and valid it *is* the
+# request trace id, and an unrelated ``Traceparent`` is not continued under it.
+INBOUND_TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # #235 review F4: an Idempotency-Key is stored once per request; bound it so an
 # unauthenticated caller cannot fill the table with multi-kilobyte keys.
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
@@ -297,11 +306,30 @@ class _Handler(BaseHTTPRequestHandler):
             )
             or 0.0
         )
-        context = incoming or TraceContext(
-            trace_id=new_trace_id(),
-            span_id=new_span_id(),
-            sampled=should_sample(rate),
-        )
+        inbound_trace_id = None
+        if trace_enabled:
+            raw_trace_id = (
+                self.headers.get("X-Lares-Trace-Id")
+                or self.headers.get("x-lares-trace-id")
+                or ""
+            ).strip()
+            if INBOUND_TRACE_ID_RE.match(raw_trace_id):
+                inbound_trace_id = raw_trace_id
+        if inbound_trace_id is not None:
+            # The caller owns this id for the whole call chain; start a fresh
+            # span and do not fuse it with an unrelated ``Traceparent``.
+            context = TraceContext(
+                trace_id=inbound_trace_id,
+                span_id=new_span_id(),
+                sampled=should_sample(rate),
+            )
+            incoming = None
+        else:
+            context = incoming or TraceContext(
+                trace_id=new_trace_id(),
+                span_id=new_span_id(),
+                sampled=should_sample(rate),
+            )
         path = urlparse(self.path).path
         trace_this_request = (
             trace_enabled and path != "/metrics" and self.command != "OPTIONS"
@@ -334,6 +362,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._response_traceparent = (
             format_traceparent(bound) if trace_enabled else None
         )
+        self._response_trace_id = inbound_trace_id if trace_enabled else None
         http_trace.set(
             {
                 "http.method": self.command,
@@ -515,6 +544,20 @@ class _Handler(BaseHTTPRequestHandler):
         # erase, so never cache this route. Compare parsed segments, not the raw
         # path: "/v1/auth/session/" and "/v1//auth/session" hit the same handler.
         segments = [part for part in parsed.path.split("/") if part]
+
+        # A streaming chat completion is an SSE response, so it must bypass the
+        # idempotency cache entirely: replaying buffered frames is not a stream
+        # and would hide a disconnect from the turn's finalisation.
+        if (
+            self.command == "POST"
+            and segments == ["v1", "chat", "completions"]
+            and isinstance(body, dict)
+            and body.get("stream") is True
+        ):
+            return self._dispatch_chat_completions_stream(
+                body, request_id, origin
+            )
+
         cacheable = segments != ["v1", "auth", "session"]
         if (
             cacheable
@@ -621,8 +664,48 @@ class _Handler(BaseHTTPRequestHandler):
                 ttl=self.server.config.idempotency_ttl,
             )
 
-        self._send_json(status, payload, request_id=request_id, origin=origin)
+        self._send_json(
+            status,
+            payload,
+            request_id=request_id,
+            origin=origin,
+            extra_headers=self._turn_headers(segments, payload),
+        )
         return status
+
+    def _turn_headers(
+        self, segments: list, payload: Any
+    ) -> Optional[Dict[str, str]]:
+        """Name the turn and trace a JSON response belongs to (#52).
+
+        Native message writes and compat completions both answer with the turn
+        they produced; clients (and the conformance tests) use these to join a
+        reply to its trace without a second lookup.
+        """
+
+        if not isinstance(payload, dict):
+            return None
+        turn_id = None
+        if (
+            self.command == "POST"
+            and segments == ["v1", "chat", "completions"]
+        ):
+            turn_id = (payload.get("lares") or {}).get("turn_id")
+        elif (
+            self.command == "POST"
+            and len(segments) == 4
+            and segments[:2] == ["v1", "conversations"]
+            and segments[3] == "messages"
+            and payload.get("turn") is not None
+        ):
+            turn_id = turn_key(segments[2], int(payload["turn"]))
+        if not turn_id:
+            return None
+        headers = {"X-Lares-Turn-Id": str(turn_id)}
+        trace_id = current_trace_id()
+        if trace_id:
+            headers["X-Lares-Trace-Id"] = trace_id
+        return headers
 
     @staticmethod
     def _idempotency_owner() -> str:
@@ -671,6 +754,114 @@ class _Handler(BaseHTTPRequestHandler):
 
         self._send_stream(handle, request_id=request_id, origin=origin)
         return 200
+
+    def _dispatch_chat_completions_stream(
+        self,
+        body: Dict[str, Any],
+        request_id: str,
+        origin: Optional[str],
+    ) -> int:
+        """Serve ``stream=true`` on ``POST /v1/chat/completions`` (#52)."""
+
+        from .errors import LaresError
+
+        try:
+            handle = self.server.app.open_chat_completions_stream(
+                body, dict(self.headers), abort_check=self._client_gone
+            )
+        except LaresError as error:
+            self._send_json(
+                error.status,
+                error.to_payload(),
+                request_id=request_id,
+                origin=origin,
+            )
+            return error.status
+        except Exception as error:  # pragma: no cover - defensive boundary
+            self._send_json(
+                500,
+                {"error": {"code": "internal_error", "message": str(error)}},
+                request_id=request_id,
+                origin=origin,
+            )
+            return 500
+
+        if handle.meta.get("aborted"):
+            # The peer vanished before the first delta. The service already
+            # finalised the partial turn and closed the trace; there is nobody
+            # left to answer, so drop the connection without a response.
+            self.close_connection = True
+            return 499
+
+        self._send_openai_stream(handle, request_id=request_id, origin=origin)
+        return 200
+
+    def _client_gone(self) -> bool:
+        """Cheap non-consuming probe for a peer that closed its write side.
+
+        Called between generated chunks while the reply is being buffered for
+        screening. Reading with ``MSG_PEEK`` never consumes a pipelined request,
+        so a keep-alive client that sends its next request early is not
+        mistaken for a disconnect.
+        """
+
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def _send_openai_stream(
+        self,
+        handle: Any,
+        *,
+        request_id: Optional[str] = None,
+        origin: Optional[str] = None,
+    ) -> None:
+        extra = {}
+        if handle.meta.get("turn_id"):
+            extra["X-Lares-Turn-Id"] = str(handle.meta["turn_id"])
+        if handle.meta.get("trace_id"):
+            extra["X-Lares-Trace-Id"] = str(handle.meta["trace_id"])
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self._common_headers(request_id, origin, extra)
+        self.end_headers()
+        self.close_connection = True
+
+        try:
+            for frame in handle.events:
+                self.wfile.write(frame.encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except LaresError as error:
+            # A failure after the headers cannot change the status; report it
+            # as an SSE error frame and close the stream cleanly.
+            try:
+                self.wfile.write(
+                    (
+                        "data: "
+                        + json.dumps(
+                            error.to_payload(), default=_project_unserializable
+                        )
+                        + "\n\n"
+                    ).encode("utf-8")
+                )
+                self.wfile.write(DONE_FRAME.encode("utf-8"))
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        finally:
+            close = getattr(handle.events, "close", None)
+            if close is not None:
+                close()
+            self.server.app.clear_principal()
 
     # ----------------------------------------------------------------- response
     def _send_json(
@@ -722,7 +913,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
-        self._common_headers(request_id, origin, None)
+        extra = {}
+        if handle.meta.get("turn_id"):
+            extra["X-Lares-Turn-Id"] = str(handle.meta["turn_id"])
+        if handle.meta.get("trace_id"):
+            extra["X-Lares-Trace-Id"] = str(handle.meta["trace_id"])
+        self._common_headers(request_id, origin, extra or None)
         self.end_headers()
         self.close_connection = True
 
@@ -763,12 +959,18 @@ class _Handler(BaseHTTPRequestHandler):
         traceparent = getattr(self, "_response_traceparent", None)
         if traceparent:
             self.send_header("Traceparent", traceparent)
+        trace_id = getattr(self, "_response_trace_id", None)
+        # Only a validated 32-hex id may reach a response header; the inbound
+        # value is already checked, this keeps the header sink defense in depth.
+        if isinstance(trace_id, str) and INBOUND_TRACE_ID_RE.match(trace_id):
+            self.send_header("X-Lares-Trace-Id", trace_id)
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, Idempotency-Key, X-Request-Id, Traceparent, Tracestate",
+                "Authorization, Content-Type, Idempotency-Key, X-Request-Id, "
+                "X-Lares-Trace-Id, Traceparent, Tracestate",
             )
             self.send_header(
                 "Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS"

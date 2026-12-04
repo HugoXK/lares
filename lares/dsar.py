@@ -12,6 +12,10 @@ side is missing. Data changes here are the reviewable unit.
 
 from typing import Any, Dict, Iterable, List, Optional
 
+# #53: a named constant so the webhook event catalog can discover this emitter
+# without a second literal in the delivery code.
+DSAR_EVENT_TYPE = "dsar.erased"
+
 # table -> key in ``hard_delete_user_data``'s ``erased`` result.
 ERASE_COVERED: Dict[str, str] = {
     "memories": "memories",
@@ -34,6 +38,9 @@ ERASE_COVERED: Dict[str, str] = {
     "turn_retrievals": "retrievals",
     "proactive_prefs": "proactive_prefs",
     "webhook_events": "webhook_events",
+    # #53: deliveries made for the subject's events are selected by the same
+    # event ownership predicate and deleted with those events.
+    "webhook_deliveries": "webhook_deliveries",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -67,6 +74,11 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "tenant-scoped credentials keyed by tenant_id, not by a subject: there "
         "is no user column to select on, and sweep must never silently disable "
         "a tenant's live keys. Revocation is an explicit admin action (#7 P05a-2)"
+    ),
+    "webhook_endpoints": (
+        "tenant-scoped delivery configuration (URL, subscriptions, signing key); "
+        "it has no user column, so it is not the subject's row. The deliveries "
+        "that reference a subject's events are erased with those events (#53)"
     ),
 }
 
@@ -154,6 +166,14 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "``key_hash`` is credential material and is never exported (exporting "
         "it would hand out a verifier). The table has no subject column (#7 P05a-2)"
     ),
+    "webhook_endpoints": (
+        "tenant-scoped delivery configuration, not a subject record; exporting "
+        "it would return the signing key to the envelope (#53)"
+    ),
+    "webhook_deliveries": (
+        "delivery bookkeeping for the subject's events; erase clears the rows, "
+        "but the envelope has no section for per-attempt delivery records (#53)"
+    ),
 }
 
 # Row-level export exemptions: a deliberate omission of *some rows* of a table
@@ -183,6 +203,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "proactive_prefs": (
         "proactive_prefs: erase clears the per-user controls; no list or export "
         "API exists yet, so there is no section to return (#38 P35a-3)"
+    ),
+    "webhook_deliveries": (
+        "webhook_deliveries: erase deletes the subject's deliveries with their "
+        "events; the envelope has no delivery-attempt section (#53)"
     ),
 }
 

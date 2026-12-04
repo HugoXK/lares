@@ -52,7 +52,7 @@ things most chat products cannot keep at once:
 The reference core is deliberately **dependency-free**: it runs on the Python
 standard library so the mechanics can be read, replayed, and ported. The product
 agent layer is designed around **DeepSeek Harness (`dsh`)** and its plugin
-ecosystem; the bridge skeleton lives in
+ecosystem; the bridge lives in
 [`plugins/dsh-plugin-lares`](plugins/dsh-plugin-lares).
 
 ## Table of contents
@@ -354,7 +354,7 @@ flowchart TB
 | Memory | SQLite + hybrid scoring | Postgres + pgvector + graph edges |
 | Proactivity | utility + quiet hours | scheduler + push + feedback loop |
 | Safety | deterministic baseline | classifier cascade + policy engine |
-| Agent | plugin skeleton | DeepSeek Harness (`dsh`) headless |
+| Agent | dsh plugin (`relic_search`, `relic_write`, `persona_render`) | DeepSeek Harness (`dsh`) headless |
 | Models | deterministic / OpenAI-compatible | DeepSeek + roleplay model via router |
 | Voice | none | cloud TTS/ASR (ElevenLabs/Azure/Volcano) |
 
@@ -466,6 +466,7 @@ keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 | `lares ask "<query>"` | show the relics and draft a query would receive |
 | `lares bench` | run CompanionBench v0 + v1; non-zero on regression |
 | `lares serve` | run the HTTP API (SQLite by default, loopback by default) |
+| `lares mcp serve --stdio` | serve Lares tools to an MCP client over stdio |
 | `lares schedule --once` | run one proactive scheduling pass |
 | `lares schedule --interval 300` | run the scheduler continuously |
 | `lares worker --interval 5` | process durable jobs (extraction, maintenance) |
@@ -480,6 +481,7 @@ keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 | `lares audit traces` | span coverage, missing spans, orphans, retention lag |
 | `lares audit retrieval --turn <id>` | exact score breakdown for one turn's citations |
 | `lares audit decisions` | the decision journal: one 13-field record per memory write, retrieval, and safety refusal |
+| `lares audit mcp` | tool, tenant, latency, and result count for MCP calls |
 
 `make help` lists every target. `make ci` runs lint, tests, CompanionBench, and
 the coverage gate.
@@ -535,6 +537,7 @@ set. A complete commented template lives in [`.env.example`](.env.example).
 | `LARES_MODEL_FALLBACK_API_KEY` | unset | secondary provider key |
 | `LARES_MODEL_FALLBACK_NAME` | unset | secondary model id |
 | `LARES_STREAM_INCLUDE_USAGE` | `true` | ask streaming providers for the final usage chunk |
+| `LARES_OPENAI_MODELS` | `{}` | JSON object mapping OpenAI model names to character ids |
 | `LARES_USAGE_LEDGER` | `false` | record one usage/cost row per provider attempt |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings endpoint |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
@@ -846,7 +849,7 @@ Docker image, and runs the repository contract against `postgres:16`.
 | `tests/` | 289 `unittest` tests with fakes |
 | `docs/` | design, architecture, API, memory, persona, operations, safety |
 | `examples/` | SillyTavern V2 sample card |
-| `plugins/dsh-plugin-lares/` | DeepSeek Harness bridge (skeleton) |
+| `plugins/dsh-plugin-lares/` | DeepSeek Harness bridge (three tools + prompt section) |
 | `scripts/load_test.py` | dependency-free load smoke |
 | `Dockerfile`, `docker-compose.yml` | container image + local stack |
 | `Makefile` | every local entry point |
@@ -862,6 +865,7 @@ Docker image, and runs the repository contract against `postgres:16`.
 | [`docs/PROACTIVITY.md`](docs/PROACTIVITY.md) | utility, quiet hours, caps, scheduler |
 | [`docs/SAFETY.md`](docs/SAFETY.md) | policy, cascade, age, DSAR, retention |
 | [`docs/API.md`](docs/API.md) | HTTP contract, auth, pagination, errors |
+| [`docs/MCP.md`](docs/MCP.md) | MCP stdio transport, tools, resources, audit |
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | configuration, Docker, Postgres, runbook |
 | [`docs/COMPANIONBENCH.md`](docs/COMPANIONBENCH.md) | checks, thresholds, judge port |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | phases, gates, budget, risks |

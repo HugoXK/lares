@@ -5,6 +5,19 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **OpenAI-compatible chat (#52)**: `POST /v1/chat/completions` serves the
+  same turn path as the native message endpoint (persona, history, retrieval,
+  safety, grounding, citations, persistence) behind the OpenAI request and
+  response shape, non-streaming or SSE. `model` resolves through
+  `LARES_OPENAI_MODELS`, `lares:<character_id>`, or an explicit
+  `metadata.character_id`, always tenant-scoped; `metadata.conversation_id` is
+  required. Unknown model, missing conversation,
+  character mismatch, tool calling, and blocked prompts are typed `400`s
+  instead of being dropped, and a blocked completion is refused before any
+  delta. Additive `lares` member and `X-Lares-Turn-Id`/`X-Lares-Trace-Id`
+  headers name the turn and citations; native streaming metadata gains the same
+  two ids. No new dependency: the SDK example is dev-only and the suite skips
+  cleanly when `openai` is absent.
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
 - **Ledger repair (#8, P06f)**: `lares db repair` is a dry run by default and
@@ -15,6 +28,58 @@ record.
   the recorded head is reported as pending for `db migrate`, never fabricated.
   Unknown versions and never-shipped digests are unrepairable and exit `1`
   naming the owning line in `lares/migrations.py`.
+
+- **Webhooks v2 (#53)**: schema v14 adds `webhook_endpoints` and
+  `webhook_deliveries` on every adapter. Events fan out through the durable
+  `webhook_delivery` job; 5xx/429/timeouts retry with jittered exponential
+  backoff and other 4xx dead-letter immediately. Replay
+  (`lares webhooks replay --delivery|--since`) keeps the delivery id and
+  idempotency key, `lares audit webhooks` reports failures and DLQ depth, and
+  every attempt re-validates the endpoint against the SSRF guard. The HMAC
+  signature algorithm, published vector, and complete event catalog are in
+  `docs/API.md`.
+
+- **MCP server (#51)**: `lares/mcp.py` serves `relic_search`, `relic_write`,
+  `memory_forget`, and `persona_render` over newline-delimited JSON-RPC 2.0 on
+  stdio, plus read-only `lares://character/{id}/card|timeline` resources. It is
+  stdlib-only and opens no socket. The process is bound to one tenant
+  (`LARES_TENANT_ID`) and one principal; `tenant_id`/`user_id` tool arguments
+  are refused, and an MCP process without a tenant binding will not start.
+  `memory_forget` requires `confirm=true`, writes a `decision.recorded` event,
+  and every call is recorded as `mcp.tool.called` for `lares audit mcp`. The
+  supporting HTTP routes are `POST /v1/retrieve` and
+  `POST /v1/characters/{id}/memories` with required turn provenance. Malformed
+  frames, `Content-Length` framing, unknown methods, invalid params, and
+  oversized lines return typed JSON-RPC errors without killing the process.
+  Streamable HTTP and prompts/completions are deferred.
+
+- **dsh plugin (#50)**: `plugins/dsh-plugin-lares` is wired against a real
+  `lares serve`: `relic_search` reads scored relics from `POST /v1/retrieve`,
+  `relic_write` uses the provenance-checked `POST /v1/characters/:id/memories`
+  (a missing `source_turn_id` is a `400`), and `persona_render` returns the
+  exact prompt plus its SHA-256. `ctx.systemPrompt` gains a stable
+  `lares.persona` section with a budgeted `## Relics` block truncated on relic
+  boundaries, and `agent/pre-step` screens each turn through
+  `POST /v1/safety/screen`, refusing blocked input and refreshing relics on
+  allow. Every call sends a deterministic `X-Lares-Trace-Id` derived from the
+  session and turn; the service now accepts that header (a valid 32-hex value
+  becomes the request trace id with a fresh span, invalid values are ignored,
+  and `LARES_TRACE_ENABLED=0` neither reads nor emits it). The bridge maps
+  401/429/5xx to typed tool errors carrying only the key prefix, and
+  `test/e2e.test.mjs` starts the real service and commits its transcript.
+  `canon_check`, `ctx.jobs`, `llm/stream`, and session replay stay deferred.
+
+- **Generated Python SDK (#54)**: `scripts/gen_sdk.py` renders a stdlib-only
+  client and models package into `sdks/python` from the checked-in
+  `lares/openapi.json`, with a generated `OPERATIONS.md` name map and a
+  spec-version/SHA-256 header on every file. `python3 scripts/gen_sdk.py
+  --check` fails on a missing, stale, or hand-edited file; a new `sdk` CI job
+  and `make sdk-check` run it. The client covers every generated operation,
+  follows `next_cursor` with a hard page cap, retries only idempotent methods
+  with `Retry-After` and jittered backoff, carries typed errors with a
+  redacting repr, and parses SSE with `[DONE]`, multi-line data, and
+  `Last-Event-ID` resume. The TypeScript SDK, publishing, and
+  `Idempotency-Key` passthrough stay deferred.
 - **Age assurance (#45)**: `lares.age` adds the `AgeAssurance` port (offline
   `NullProvider` answers `unknown`) and a fail-closed gate: only an unexpired
   `verified_adult` at the region's `required_level` opens adult features; every

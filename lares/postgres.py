@@ -354,7 +354,8 @@ POSTGRES_SCHEMA = [
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
-    "blocks, idempotency_keys, jobs, webhook_events, memory_embeddings, "
+    "blocks, idempotency_keys, jobs, webhook_events, webhook_endpoints, "
+    "webhook_deliveries, memory_embeddings, "
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases, turn_retrievals"
 )
@@ -873,19 +874,21 @@ class PostgresRepository(SqliteRepository):
         )
 
     # ------------------------------------------------------------------ events
-    def append_event(self, event: Dict[str, Any]) -> None:
+    def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        event_id = event.get("id") or ("evt_" + uuid.uuid4().hex[:16])
         self._upsert(
             "events",
             ("id", "session_id", "type", "payload", "created_at"),
             "id",
             (
-                event.get("id") or ("evt_" + uuid.uuid4().hex[:16]),
+                event_id,
                 event.get("session_id"),
                 event["type"],
                 json.dumps(event.get("payload", {}), ensure_ascii=False),
                 float(event.get("created_at", time.time())),
             ),
         )
+        return self.get_event(event_id)  # type: ignore[return-value]
 
     def list_events(
         self,
@@ -1912,6 +1915,14 @@ class PostgresRepository(SqliteRepository):
                 "DELETE FROM memory_embeddings WHERE memory_id IN "
                 "(SELECT id FROM memories WHERE (meta::jsonb ->> 'user_id') = %s)",
                 (user_id,),
+            ),
+            (
+                "webhook_deliveries",
+                "DELETE FROM webhook_deliveries WHERE event_id IN "
+                "(SELECT id FROM events WHERE type != 'dsar.erased' AND "
+                + event_owner_predicate("%s", "(payload::jsonb ->> 'user_id')")
+                + ")",
+                (user_id, user_id),
             ),
             (
                 "events",

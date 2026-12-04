@@ -38,6 +38,19 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, buffer.getvalue())
         self.assertIn("result: PASS", buffer.getvalue())
 
+    def test_webhook_operator_commands_do_not_crash(self):
+        for argv in (
+            ["webhooks", "list"],
+            ["audit", "webhooks"],
+            ["webhooks", "replay", "--since", "2026-01-01T00:00:00Z"],
+        ):
+            buffer = io.StringIO()
+            with self.subTest(argv=argv), patch.dict(
+                os.environ, {"LARES_DATABASE_URL": "memory"}, clear=False
+            ), contextlib.redirect_stdout(buffer):
+                code = cli.main(argv)
+            self.assertEqual(code, 0, buffer.getvalue())
+
     def test_db_check(self):
         buffer = io.StringIO()
         with patch.dict(
@@ -46,7 +59,7 @@ class CliTests(unittest.TestCase):
             code = cli.main(["db", "check"])
         self.assertEqual(code, 0)
         output = buffer.getvalue()
-        self.assertIn("'schema_version': 13", output)
+        self.assertIn("'schema_version': 14", output)
         self.assertIn("'pending_steps': 0", output)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
 
