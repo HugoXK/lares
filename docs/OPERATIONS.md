@@ -803,6 +803,41 @@ The `commit` check runs before the signature check on purpose: a bundle edited
 only in its `commit` field is more usefully reported as "built for a different
 tree" than as "bad signature".
 
+## The `audit:required` evidence gate
+
+A PR that closes an issue labelled `audit:required` must prove it: CI runs
+`scripts/check_evidence_bundle.py` in its own `evidence` job, and the PR body
+must carry one line naming the directory that holds a bundle:
+
+```
+Fixes #329
+Evidence-Bundle: scratch/evidence/329
+```
+
+The job is a no-op for every other PR - if none of the closed issues carries
+`audit:required`, it prints `evidence gate: pass` / `... skipped` and exits 0
+without looking for a bundle, which is why it can be required from day one.
+
+The decision itself is `lares.ci_gate.verdict(body, required_numbers, verify)`,
+a pure function: the script only reads the PR body (`PR_BODY`, `PR_BODY_FILE`,
+or `GITHUB_EVENT_PATH`), asks GitHub which closed issues carry the label
+(`gh issue view --json labels`, with the job's token), and shells out to
+`lares evidence verify --commit "$GITHUB_SHA"`. Nothing in the decision needs
+the network, which is why `tests/test_ci_gate.py` covers it with fixtures only.
+
+Failure is always pointed: the headline is `evidence gate: fail (<field>)` and
+the field is what disagreed - `bundle` when the `Evidence-Bundle:` line is
+missing or names a directory that does not verify, otherwise the field
+`lares evidence verify` named (`commit`, `config_hash`, `signature`, `key`, ...).
+If the labels cannot be read at all (no token, no `gh`), the gate fails naming
+`labels` rather than assuming it does not apply.
+
+Run it locally:
+
+```sh
+PR_BODY="$(cat body.md)" python3 scripts/check_evidence_bundle.py --required 329
+```
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the

@@ -34,6 +34,12 @@ record.
   dispatch `version`; a dispatch may retry a tag only when `inputs.version`
   equals that ref, and `gh release create` uses `--verify-tag` on the ref name.
   `scripts/check_release_workflow.py` pins the boundary.
+- **Evidence gate (#329)**: a PR closing an `audit:required` issue now has to
+  name `Evidence-Bundle: <dir>` in its body and that bundle has to verify
+  for the commit under test; `lares.ci_gate.verdict` is the pure decision and
+  `scripts/check_evidence_bundle.py` is the CI shell. It no-ops for PRs that
+  close no audited issue, and fails naming `bundle`/`commit`/`labels` when it
+  cannot pass them.
 - **Signed evidence bundles (#328)**: `lares evidence create` writes
   `bundle.json`/`bundle.sig` pinning a feature, a commit, a config hash,
   before/after metrics, the replay command and the known limitations;
