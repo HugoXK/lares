@@ -70,12 +70,19 @@ jobs:
             > releases.tsv
           published="$(awk -F'\t' '$2 == "false" { print $1 }' releases.tsv | paste -sd, - || true)"
           # The version rule and the slot guard are about when the tag was cut,
-          # not when its Release was published: publishing Friday's tag on a
-          # Monday must not turn the following Friday into a patch. The tag's
-          # commit time is the one instant that publishing cannot move.
+          # not when its Release was published, and not when its commit landed:
+          # the tag job tags a commit that may predate the Friday boundary, so a
+          # commit time would let the 13:00Z catch-up ship a second release.
           tag_date=""
           if [ -n "$tag" ]; then
-            tag_date="$(gh api "repos/$REPO/commits/$tag" --jq '.commit.committer.date')"
+            tag_ref="$(gh api "repos/$REPO/git/ref/tags/$tag")"
+            tag_type="$(jq -r '.object.type' <<<"$tag_ref")"
+            tag_obj="$(jq -r '.object.sha' <<<"$tag_ref")"
+            if [ "$tag_type" = "tag" ]; then
+              tag_date="$(gh api "repos/$REPO/git/tags/$tag_obj" --jq '.tagger.date')"
+            else
+              tag_date="$(gh api "repos/$REPO/commits/$tag" --jq '.commit.committer.date')"
+            fi
           fi
           abandoned="$(jq -r '.abandoned[]?.tag' docs/releases/abandoned.json 2>/dev/null | paste -sd, - || true)"
           python3 scripts/weekly_release.py \
