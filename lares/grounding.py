@@ -1215,13 +1215,24 @@ def _empty_outcome() -> Dict[str, int]:
 
 
 def _summarise(outcome: Mapping[str, int]) -> Dict[str, Any]:
-    """Turn the four confusion cells into the report's numbers."""
+    """Turn the four confusion cells into the report's numbers.
+
+    A class ratio is reported only when its class was actually counted:
+    ``precision`` needs at least one unsupported-side case (a true or a false
+    negative) and ``recall`` needs at least one supported-side case. With no
+    case in the class the ratio is ``None`` (printed as ``n/a``) rather than a
+    perfect ``1.0``: a suite that never exercises the negative class has not
+    measured precision, and a 1.0 there would certify a boundary nobody
+    tested. Accuracy stays a plain count.
+    """
 
     true_positive = outcome["true_positive"]
     false_positive = outcome["false_positive"]
     false_negative = outcome["false_negative"]
     true_negative = outcome["true_negative"]
     total = true_positive + false_positive + false_negative + true_negative
+    negative_side = true_negative + false_positive
+    positive_side = true_positive + false_negative
     return {
         "cases": total,
         "supported": true_positive,
@@ -1229,19 +1240,21 @@ def _summarise(outcome: Mapping[str, int]) -> Dict[str, Any]:
         "false_positives": false_positive,
         "false_negatives": false_negative,
         "precision": (
-            1.0
-            if true_negative + false_positive == 0
-            else round(true_negative / (true_negative + false_positive), 6)
+            None if negative_side == 0 else round(true_negative / negative_side, 6)
         ),
         "recall": (
-            1.0
-            if true_positive + false_negative == 0
-            else round(true_positive / (true_positive + false_negative), 6)
+            None if positive_side == 0 else round(true_positive / positive_side, 6)
         ),
         "accuracy": (
             0.0 if total == 0 else round((true_positive + true_negative) / total, 6)
         ),
     }
+
+
+def _format_ratio(value: Any) -> str:
+    """Print a class ratio, or ``n/a`` when the class was not measured."""
+
+    return "n/a" if value is None else "{:.3f}".format(float(value))
 
 
 def evaluate_grounding(cases: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -1255,9 +1268,21 @@ def evaluate_grounding(cases: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     A case may also carry ``known_gap``: a note naming a defect that makes a
     hard positive miss. Such a miss is reported under ``known_gaps`` instead of
     ``failures``, so the gate does not certify the defect as correct; it is
-    still scored in the totals, keeping the recall it costs visible. A case the
-    engine does not treat as a factual claim at all lands in ``unevaluated``:
-    nothing was decided, so it cannot count as a correct negative.
+    still scored in the totals, keeping the recall it costs visible. A
+    ``known_gap`` only ever excuses a hard positive miss: on a case labelled
+    ``expected_supported=False`` it would launder a false positive out of
+    ``failures`` while the gate still counted it, so that annotation is a
+    fixture error and raises ``ValueError``.
+
+    A case the engine does not treat as a factual claim at all lands in
+    ``unevaluated``: nothing was decided, so it cannot count as a correct
+    negative. Two malformed fixtures land there too rather than being scored by
+    whatever part of them parses: an empty or whitespace-only ``sentence``, and
+    a ``sentence`` that splits into more than one sentence. A fixture is one
+    sentence by contract, because ``ground_reply`` returns one row per sentence
+    and scoring only the first row would let a second, unsupported sentence
+    through unseen. Both shapes report a ``reason`` instead of raising, so one
+    bad fixture cannot abort a whole run.
     """
 
     totals = _empty_outcome()
@@ -1266,15 +1291,43 @@ def evaluate_grounding(cases: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     known_gaps: List[Dict[str, Any]] = []
     unevaluated: List[Dict[str, Any]] = []
     for case in cases:
-        result = ground_reply(
-            str(case["sentence"]), list(case.get("candidates") or [])
-        )
-        row = result["grounding"]["sentences"][0]
         family = str(case.get("family") or "unlabelled")
+        gap = case.get("known_gap")
+        if gap and not case.get("expected_supported"):
+            raise ValueError(
+                "case in family %r carries known_gap %r but is labelled "
+                "expected_supported=False: a known_gap excuses a hard positive "
+                "miss only, never a false positive" % (family, str(gap))
+            )
+        sentence = str(case.get("sentence") or "")
+        if not sentence.strip():
+            unevaluated.append(
+                {
+                    "sentence": sentence,
+                    "family": family,
+                    "reason": "case sentence is empty: nothing was decided",
+                }
+            )
+            continue
+        result = ground_reply(sentence, list(case.get("candidates") or []))
+        sentences = result["grounding"]["sentences"]
+        if len(sentences) != 1:
+            unevaluated.append(
+                {
+                    "sentence": sentence,
+                    "family": family,
+                    "reason": (
+                        "case sentence splits into %d sentences; a fixture must "
+                        "be exactly one" % len(sentences)
+                    ),
+                }
+            )
+            continue
+        row = sentences[0]
         if row["supported"] is None:
             unevaluated.append(
                 {
-                    "sentence": case["sentence"],
+                    "sentence": sentence,
                     "family": family,
                     "reason": row["reason"],
                 }
@@ -1294,13 +1347,12 @@ def evaluate_grounding(cases: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             bucket[outcome] += 1
         if predicted != expected:
             record = {
-                "sentence": case["sentence"],
+                "sentence": sentence,
                 "expected_supported": expected,
                 "predicted_supported": predicted,
                 "reason": row["reason"],
                 "family": family,
             }
-            gap = case.get("known_gap")
             if gap:
                 record["known_gap"] = str(gap)
                 known_gaps.append(record)
@@ -1542,15 +1594,20 @@ def run_grounding_suite() -> Dict[str, Any]:
     positive would otherwise fail before the 0.8 floor could matter, turning
     the floor into dead code. False negatives are guarded by the per-case pin
     in ``tests/test_grounding.py`` (``failures == []`` over the default set),
-    not by this gate.
+    not by this gate. A suite with no unsupported-side case reports precision
+    as ``None`` and fails here rather than passing on an unmeasured 1.0.
     """
 
     report = evaluate_grounding(_default_cases())
     # A labelled case the engine no longer treats as a claim was not decided at
     # all: precision cannot be earned by counting "nothing to check" as a
     # correct negative, so an unevaluated fixture also fails the run.
+    # A precision that was never measured (no unsupported-side case at all)
+    # cannot pass: `_summarise` reports it as None instead of a 1.0 that would
+    # certify an untested boundary, so the comparison has to refuse it too.
     report["passed"] = (
-        report["precision"] >= GROUNDING_MIN_PRECISION
+        report["precision"] is not None
+        and report["precision"] >= GROUNDING_MIN_PRECISION
         and report["cases"] > 0
         and not report["unevaluated"]
     )
@@ -1560,9 +1617,9 @@ def run_grounding_suite() -> Dict[str, Any]:
 
 def format_grounding(report: Mapping[str, Any]) -> str:
     lines = [
-        "grounding  precision={:.3f} recall={:.3f} accuracy={:.3f}".format(
-            float(report.get("precision") or 0.0),
-            float(report.get("recall") or 0.0),
+        "grounding  precision={} recall={} accuracy={:.3f}".format(
+            _format_ratio(report.get("precision")),
+            _format_ratio(report.get("recall")),
             float(report.get("accuracy") or 0.0),
         ),
         "cases      {} ({} supported, {} unsupported, {} FP, {} FN)".format(
@@ -1576,13 +1633,13 @@ def format_grounding(report: Mapping[str, Any]) -> str:
     for family, row in (report.get("families") or {}).items():
         count = row.get("cases", 0)
         lines.append(
-            "family     {:<13} {:>2} case{}  precision={:.3f} recall={:.3f} "
+            "family     {:<13} {:>2} case{}  precision={} recall={} "
             "accuracy={:.3f}".format(
                 family,
                 count,
                 "" if count == 1 else "s",
-                float(row.get("precision") or 0.0),
-                float(row.get("recall") or 0.0),
+                _format_ratio(row.get("precision")),
+                _format_ratio(row.get("recall")),
                 float(row.get("accuracy") or 0.0),
             )
         )
@@ -1613,6 +1670,10 @@ def format_grounding(report: Mapping[str, Any]) -> str:
                 row["reason"],
             )
         )
+    lines.append(
+        "note       a pass is a false positive gate (unsupported precision); "
+        "recall is what the per-family rows show, not a gate"
+    )
     lines.append("result     " + ("PASS" if report.get("passed") else "FAIL"))
     return "\n".join(lines)
 
