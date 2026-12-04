@@ -286,6 +286,20 @@ class Config:
         return bool(self.oidc_issuer and self.oidc_audience)
 
     @property
+    def policy_version(self) -> str:
+        """The grounding policy version this build evaluates against.
+
+        Single source: the module constant the grounding evaluator stamps on
+        its own records. Decision records read the version through here, so
+        there is no second copy of the literal to drift, and bumping the
+        policy is a change in :mod:`lares.grounding` only.
+        """
+
+        from .grounding import GROUNDING_POLICY_VERSION
+
+        return str(GROUNDING_POLICY_VERSION)
+
+    @property
     def is_postgres(self) -> bool:
         return self.database_url.startswith(("postgresql://", "postgres://"))
 

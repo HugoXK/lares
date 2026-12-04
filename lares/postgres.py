@@ -866,6 +866,7 @@ class PostgresRepository(SqliteRepository):
         session_id: Optional[str] = None,
         limit: int = 100,
         owner_id: Optional[str] = None,
+        event_type: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
@@ -873,21 +874,36 @@ class PostgresRepository(SqliteRepository):
             predicate = event_owner_predicate(
                 "?", "(payload::jsonb ->> 'user_id')"
             )
+            sql = f"SELECT * FROM events WHERE {predicate}"
+            params: List[Any] = [owner_id, owner_id]
+            if event_type is not None:
+                sql += " AND type = ?"
+                params.append(event_type)
             rows = self._fetchall(
-                f"SELECT * FROM events WHERE {predicate} "
-                "ORDER BY created_at DESC, id DESC LIMIT ?",
-                (owner_id, owner_id, int(limit)),
+                f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*params, int(limit)),
             )
         elif session_id is None:
-            rows = self._fetchall(
-                "SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT ?",
-                (int(limit),),
-            )
+            if event_type is None:
+                rows = self._fetchall(
+                    "SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (int(limit),),
+                )
+            else:
+                rows = self._fetchall(
+                    "SELECT * FROM events WHERE type = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (event_type, int(limit)),
+                )
         else:
+            sql = "SELECT * FROM events WHERE session_id = ?"
+            params = [session_id]
+            if event_type is not None:
+                sql += " AND type = ?"
+                params.append(event_type)
             rows = self._fetchall(
-                "SELECT * FROM events WHERE session_id = ? "
-                "ORDER BY created_at DESC, id DESC LIMIT ?",
-                (session_id, int(limit)),
+                f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*params, int(limit)),
             )
         return [
             {

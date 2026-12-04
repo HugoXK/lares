@@ -20,7 +20,17 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, dsar
@@ -34,6 +44,7 @@ from .auth import (
     set_principal,
     sign_session,
 )
+from .decision import DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
 from .errors import ApiError, Forbidden, LaresError
 from .extract import extract_memories
@@ -53,6 +64,7 @@ from .maintenance import (
 )
 from .memory import (
     DEFAULT_HALF_LIFE,
+    Memory,
     WritePlan,
     fork,
     new_memory,
@@ -65,7 +77,7 @@ from .memory import (
 from .memory import (
     score as memory_score,
 )
-from .observability import Metrics
+from .observability import Metrics, new_request_id
 from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
@@ -278,6 +290,30 @@ class StreamHandle:
     payload: Dict[str, Any] = field(default_factory=dict)
 
 
+def memory_write_inputs(
+    memory: Memory, record: ExtractionRecord, tenant_id: str
+) -> Dict[str, Any]:
+    """The canonical input document of one memory write.
+
+    Deliberately excludes identity and timestamps (``memory.id``,
+    ``created_at``), so two writes of the same content hash the same -- the
+    ``inputs_hash`` answers "were these the same inputs?", and the separate
+    ``decision_id`` answers "which decision was this?".
+    """
+
+    return {
+        "script": "memory_write",
+        "tenant_id": tenant_id,
+        "character_id": record.character_id,
+        "user_id": record.user_id,
+        "branch_id": memory.branch_id,
+        "kind": memory.kind,
+        "text": memory.text,
+        "source_turn": int(memory.source_turn),
+        "source_id": memory.source_id,
+    }
+
+
 class App:
     """Repository-backed Lares service."""
 
@@ -303,6 +339,8 @@ class App:
         trace_enabled: bool = True,
         trace_exporter: Optional[Any] = None,
         trace_sample_rate: float = 1.0,
+        policy_version: Optional[str] = None,
+        model_version: Optional[str] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -330,6 +368,17 @@ class App:
         self._embed_lock = threading.Lock()
         self._embed_failures = 0
         self._embed_open_until = 0.0
+        # Versions stamped on every ``decision.recorded`` event. They come from
+        # configuration (``Config.policy_version`` / ``Config.model_name``) via
+        # the factory; a directly constructed App falls back to the same
+        # single sources rather than to a copy of the literal.
+        self.policy_version = str(policy_version or GROUNDING_POLICY_VERSION)
+        self.model_version = str(
+            model_version
+            or getattr(self.gateway, "model", None)
+            or getattr(self.gateway, "name", None)
+            or type(self.gateway).__name__
+        )
         attach = getattr(self.gateway, "attach_metrics", None)
         if attach is not None:
             attach(self.metrics)
@@ -730,6 +779,7 @@ class App:
                     },
                     session_id=record.conversation_id,
                 )
+                self._record_decisions(plan.writes, record)
             if plan.superseded:
                 self._append_event(
                     "memory.superseded",
@@ -763,6 +813,34 @@ class App:
                     }
                 )
             return summary
+
+    def _record_decisions(
+        self, memories: Sequence[Memory], record: ExtractionRecord
+    ) -> None:
+        """Append one ``decision.recorded`` event per memory actually written.
+
+        This is the real write point for the audit trail: it runs after the
+        rows are saved, so a record cannot describe a write that did not
+        happen. It never raises -- a lost audit event must not turn a
+        successful memory write into an error (see ``decision.record_decision``).
+        """
+
+        tenant_id = record.tenant_id or current_tenant()
+        for memory in memories:
+            decision = DecisionRecord.build(
+                tenant_id=tenant_id,
+                actor="system",
+                action="memory_write",
+                subject=memory.id,
+                inputs=memory_write_inputs(memory, record, tenant_id),
+                policy_version=self.policy_version,
+                model_version=self.model_version,
+                scores={},
+                outcome="written",
+                trace_id=record.trace_id or new_request_id(),
+                created_at=self.now(),
+            )
+            record_decision(self.repo, decision, session_id=record.conversation_id)
 
     def _apply_extraction(self, record: ExtractionRecord) -> Dict[str, Any]:
         """Run the agent-path write pipeline for one settled turn.
@@ -2711,9 +2789,12 @@ class App:
 
     # ------------------------------------------------------------------- events
     def list_events(
-        self, session_id: Optional[str] = None, limit: int = 100
+        self,
+        session_id: Optional[str] = None,
+        limit: int = 100,
+        event_type: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        return self.repo.list_events(session_id, limit)
+        return self.repo.list_events(session_id, limit, event_type=event_type)
 
     def _append_event(
         self,

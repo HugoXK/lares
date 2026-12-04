@@ -106,4 +106,6 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         consolidation_min_age_days=config.consolidation_min_age_days,
         retention_days=config.retention_days,
         embedding_provider=build_provider(config),
+        policy_version=config.policy_version,
+        model_version=config.model_name,
     )
