@@ -438,6 +438,32 @@ least one row is red (the row names the turn and the fact, so a failure is
 readable without the full envelope), `2` on a usage or file error — `--cases`
 stays adversarial-only and is refused here.
 
+## Eval registry (P00c, #318)
+
+`lares eval registry` prints a read-only catalogue of the suites behind
+`bench gate`; `--json` is the machine-readable form. Each entry carries exactly
+eight keys: `suite`, `version`, `fixture_hash`, `metric`, `threshold`,
+`last_run_at`, `last_value`, `commit`.
+
+Nothing is measured, normalised or written. `threshold` is copied value for
+value from `benchmarks/thresholds.json` (a value the registry "tidied" would
+disagree with the gate that enforces it), `last_value` is the category score of
+`benchmarks/pinned-baseline.json` computed by the same `category_scores()` the
+gate compares, `commit` and `last_run_at` are quoted from the baseline's
+provenance line in `benchmarks/README.md` (day precision: the pinned baseline
+records no clock, so the registry does not invent a midnight timestamp), and
+`fixture_hash` is the raw SHA-256 of the fixture file's bytes. A suite whose
+cases are built in code is identified by the module that builds them, because
+that module is its fixture.
+
+The catalogue is exactly the gated suite set. A suite named in
+`thresholds.json` but missing from the pinned baseline is an error naming the
+suite (the gate refuses such a baseline too), and a standalone suite whose run
+is not recorded in the pinned baseline — `memory`, `bench calibrate` — is not
+listed yet, because `last_value: null` would look like a measurement instead of
+a gap. Exit codes: `0` printed the registry, `2` on an unreadable or
+inconsistent input (the message names the file and the remedy).
+
 ## Principles
 
 - Deterministic checks stay model-free and run in CI.
