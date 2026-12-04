@@ -17,6 +17,16 @@ record.
   min_age, matrix_version}` - no evidence, birth date, or name. `Policy(teen)` forces the sexual screen on,
   labels `teen`, and widens proactive quiet to 21:00-08:00; `teen=False` is
   byte-identical to today.
+- **Decision audit trail (#73)**: `decision.recorded` events now cover all
+  three P0 decision points — memory write, retrieval, and safety refusal — with
+  the memory-write record naming the rows it wrote. Retrieval records the
+  candidate count, selected count, and selected characters in `scores` and
+  `outcome="selected"`/`"empty"`; a policy refusal records
+  `outcome="blocked"` before the `403` is raised. Only `inputs_hash` is stored,
+  never the query or the refused text. `lares audit decisions [--tenant]
+  [--action] [--since] [--limit] [--turn] [--json]` reads them back one line
+  per record or as the full 13-field payload, with `--turn` binding through the
+  turn's trace id. No new table and no `SCHEMA_VERSION` bump.
 - **Character cards (#32)**: `lares character lint|diff|import` checks a
   native or SillyTavern V2/V3 card offline and JSON-first; importing flattens
   `character_book` entries into `canon` exactly once, so re-importing an

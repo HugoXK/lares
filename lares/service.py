@@ -26,6 +26,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Mapping,
     Optional,
     Sequence,
     Set,
@@ -314,6 +315,58 @@ def memory_write_inputs(
     }
 
 
+def retrieval_inputs(
+    character_id: str,
+    branch: str,
+    query: str,
+    *,
+    k: int,
+    max_chars: int,
+) -> Dict[str, Any]:
+    """The canonical input document of one retrieval decision.
+
+    The query is part of the hash and never part of the record: only
+    ``inputs_hash`` reaches the journal (``DecisionRecord.to_document``), so the
+    audit trail can prove "same query, same knobs" without keeping what the user
+    typed. The result set is excluded on purpose -- the selection belongs to
+    ``scores``/``outcome``, so two retrievals over the same inputs compare equal
+    even when a newly written memory changed the answer.
+    """
+
+    return {
+        "script": "retrieval",
+        "character_id": character_id,
+        "branch_id": branch,
+        "query": query,
+        "k": int(k),
+        "max_chars": int(max_chars),
+    }
+
+
+def safety_refusal_inputs(
+    conversation: Mapping[str, Any],
+    text: str,
+    verdict: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """The canonical input document of one policy refusal.
+
+    Labels are sorted so the same refusal hashes the same regardless of the
+    order ``screen`` emitted them in. The refused text is hashed, never stored:
+    the record must answer "was this refused, under which policy and version"
+    without keeping the content the policy exists to keep out.
+    """
+
+    return {
+        "script": "safety_refusal",
+        "tenant_id": str(conversation.get("tenant_id") or ""),
+        "conversation_id": conversation["id"],
+        "character_id": conversation["character_id"],
+        "user_id": conversation["user_id"],
+        "text": text,
+        "labels": sorted(str(label) for label in verdict.get("labels") or ()),
+    }
+
+
 class App:
     """Repository-backed Lares service."""
 
@@ -536,6 +589,16 @@ class App:
                 candidates,
                 candidate_count=len(pool),
                 dense=bool(query_embedding),
+            )
+            self._record_retrieval_decision(
+                character_id,
+                branch,
+                text,
+                k=k,
+                max_chars=max_chars,
+                candidate_count=len(pool),
+                selected=used,
+                collector=collector,
             )
             if span is not None:
                 span["attributes"].update(
@@ -841,6 +904,87 @@ class App:
                 created_at=self.now(),
             )
             record_decision(self.repo, decision, session_id=record.conversation_id)
+
+    def _record_retrieval_decision(
+        self,
+        character_id: str,
+        branch: str,
+        query: str,
+        *,
+        k: int,
+        max_chars: int,
+        candidate_count: int,
+        selected: Sequence[Any],
+        collector: Optional[Any],
+    ) -> None:
+        """Append one ``decision.recorded`` event for this memory retrieval.
+
+        Retrieval is consequential: it decides which memories the model is
+        allowed to see. Only the input hash is stored, never the query text
+        (see ``retrieval_inputs``), and the record binds to the live turn when
+        one exists, so ``lares audit decisions`` can rebuild a turn without
+        application logs. Never raises.
+        """
+
+        tenant_id = getattr(collector, "tenant_id", None) or current_tenant()
+        trace_id = getattr(collector, "trace_id", None) or new_request_id()
+        decision = DecisionRecord.build(
+            tenant_id=str(tenant_id or "default"),
+            actor="system",
+            action="retrieval",
+            subject=character_id,
+            inputs=retrieval_inputs(
+                character_id, branch, query, k=k, max_chars=max_chars
+            ),
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={
+                "candidate_count": float(candidate_count),
+                "selected_count": float(len(selected)),
+                "selected_chars": float(
+                    sum(len(memory.text) for memory in selected)
+                ),
+            },
+            outcome="selected" if selected else "empty",
+            trace_id=trace_id,
+            created_at=self.now(),
+        )
+        record_decision(
+            self.repo,
+            decision,
+            session_id=getattr(collector, "conversation_id", None),
+        )
+
+    def _record_safety_refusal(
+        self,
+        conversation: Mapping[str, Any],
+        text: str,
+        verdict: Mapping[str, Any],
+    ) -> None:
+        """Append one ``decision.recorded`` event for a policy-blocked message.
+
+        Called before the 403 leaves the service, so a blocked turn cannot exist
+        without its audit record. Only the input hash is stored, never the
+        refused text (see ``safety_refusal_inputs``). Never raises, exactly like
+        ``_record_decisions``: a lost audit event must not turn a refusal into a
+        different refusal.
+        """
+
+        conversation_id = str(conversation["id"])
+        decision = DecisionRecord.build(
+            tenant_id=str(conversation.get("tenant_id") or current_tenant()),
+            actor="system",
+            action="safety_refusal",
+            subject=conversation_id,
+            inputs=safety_refusal_inputs(conversation, text, verdict),
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={},
+            outcome="blocked",
+            trace_id=new_request_id(),
+            created_at=self.now(),
+        )
+        record_decision(self.repo, decision, session_id=conversation_id)
 
     def _apply_extraction(self, record: ExtractionRecord) -> Dict[str, Any]:
         """Run the agent-path write pipeline for one settled turn.
@@ -1261,6 +1405,7 @@ class App:
                     "reason": "policy",
                 }
             )
+            self._record_safety_refusal(conversation, text, verdict)
             raise ApiError(
                 403,
                 "policy_blocked",

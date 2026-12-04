@@ -1176,6 +1176,99 @@ def _audit_retrieval(args: argparse.Namespace) -> int:
     return 0
 
 
+#: How many journal rows one ``audit decisions`` call scans when a filter is
+#: active. ``list_events`` has no offset, so the filters run in Python; the cap
+#: keeps the call bounded and the footer says when it was reached.
+DECISION_SCAN_LIMIT = 5000
+
+
+def _audit_decisions(args: argparse.Namespace) -> int:
+    """Print the decision journal: one line per record, or the payloads.
+
+    A record answers "what was decided, on which inputs, under which policy and
+    model version" without application logs. ``--turn`` resolves the turn's
+    trace id through the stored trace row: a decision carries the trace id, not
+    the ``<conversation>:<turn>`` key.
+    """
+
+    from .config import Config
+    from .decision import DECISION_EVENT_TYPE
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_report import parse_window
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+
+    limit = max(0, int(getattr(args, "limit", 100)))
+    filters = (
+        args.tenant is not None
+        or args.decision_action is not None
+        or since is not None
+        or args.turn is not None
+    )
+    scan = max(limit, DECISION_SCAN_LIMIT) if filters else limit
+
+    repository = build_repository(Config.from_env())
+    try:
+        trace_id = None
+        if args.turn is not None:
+            trace = repository.get_turn_trace(args.turn)
+            if trace is None:
+                print("error: turn trace not found", file=sys.stderr)
+                return 2
+            trace_id = trace.get("trace_id")
+        events = repository.list_events(event_type=DECISION_EVENT_TYPE, limit=scan)
+    finally:
+        repository.close()
+
+    records: List[Dict[str, Any]] = []
+    for event in events:
+        payload = event.get("payload") or {}
+        if args.tenant is not None and payload.get("tenant_id") != args.tenant:
+            continue
+        if (
+            args.decision_action is not None
+            and payload.get("action") != args.decision_action
+        ):
+            continue
+        if trace_id is not None and payload.get("trace_id") != trace_id:
+            continue
+        if since is not None and float(payload.get("created_at") or 0.0) < since:
+            continue
+        records.append(payload)
+        if len(records) >= limit:
+            break
+
+    if args.json:
+        print(json.dumps(records, ensure_ascii=False, indent=2))
+        return 0
+    for payload in records:
+        scores = payload.get("scores") or {}
+        print(
+            "{}  {:<14} {:<10} {:<9} subject={} inputs={} trace={} scores={}".format(
+                _format_stamp(float(payload.get("created_at") or 0.0)),
+                payload.get("action", "-"),
+                payload.get("tenant_id", "-"),
+                payload.get("outcome", "-"),
+                payload.get("subject", "-"),
+                str(payload.get("inputs_hash") or "")[:12],
+                payload.get("trace_id") or "-",
+                ",".join(f"{key}={value:g}" for key, value in sorted(scores.items())) or "-",
+            )
+        )
+    print(f"decisions {len(records)} (scanned {len(events)})")
+    if filters and len(events) >= scan:
+        print(
+            "note: scan cap reached; narrow the window with --since",
+            file=sys.stderr,
+        )
+    return 0
+
+
 def _finding_line(item: Dict[str, str]) -> str:
     return (
         f"{item['severity']:<7} {item['code']:<34} {item['path']}: {item['message']}"
@@ -1552,6 +1645,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_retrieval_parser.add_argument("--turn", required=True)
     audit_retrieval_parser.add_argument("--json", action="store_true")
 
+    audit_decisions_parser = audit_sub.add_parser(
+        "decisions",
+        help="the decision journal: one line per decision.recorded event",
+    )
+    audit_decisions_parser.add_argument(
+        "--tenant", default=None, help="exact tenant id on the record"
+    )
+    audit_decisions_parser.add_argument(
+        "--action",
+        dest="decision_action",
+        default=None,
+        help="decision action (memory_write, retrieval, safety_refusal)",
+    )
+    audit_decisions_parser.add_argument(
+        "--since", default=None,
+        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+    )
+    audit_decisions_parser.add_argument("--limit", type=int, default=100)
+    audit_decisions_parser.add_argument(
+        "--turn", default=None, help="every decision of one turn (<conversation>:<n>)"
+    )
+    audit_decisions_parser.add_argument("--json", action="store_true")
+
     eval_parser = subparsers.add_parser(
         "eval",
         help="read the eval registry: suites, fixture hashes, thresholds, last run",
@@ -1773,6 +1889,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_traces(args)
         if args.action == "retrieval":
             return _audit_retrieval(args)
+        if args.action == "decisions":
+            return _audit_decisions(args)
         audit_parser.print_help()
         return 2
 

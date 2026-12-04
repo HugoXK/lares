@@ -696,6 +696,41 @@ Reads are tenant-scoped and return `404` for another tenant's turn. A snapshot
 write failure emits `lares_retrieval_dropped_total{reason="write_failed"}` and
 never fails the chat turn.
 
+### Decisions
+
+`decision.recorded` events are the audit trail the application logs are not: one
+13-field record per consequential action, appended to the existing `events`
+journal, so no table and no `SCHEMA_VERSION` bump are involved. Three actions
+are written today — `memory_write` (the write really happened; recorded after the
+rows are saved), `retrieval` (which memories the model was allowed to see), and
+`safety_refusal` (a message the policy blocked, recorded before the 403 leaves
+the service).
+
+Each record carries `tenant_id`, `actor`, `action`, `subject`, `inputs_hash`,
+`policy_version`, `model_version`, `scores`, `outcome`, `trace_id`,
+`created_at`, `decision_id`, and `version`. Inputs are hashed with the same
+canonical JSON as `ChatRequest.canonical()`, and **the input document itself is
+never stored**: a record proves "same query, same policy" without keeping the
+user's text, which is what makes it safe to keep for the audit window. Two
+equivalent decisions share an `inputs_hash` and get different `decision_id`s —
+provenance, not deduplication.
+
+```bash
+# One line per record: time, action, tenant, outcome, subject, inputs, trace.
+lares audit decisions
+lares audit decisions --action retrieval --since 2026-12-01
+lares audit decisions --tenant default --limit 50 --json
+# Every decision of one turn: binds through the turn's trace id, not the key.
+lares audit decisions --turn conv_abc:3
+```
+
+`--since` accepts the same forms as `audit usage`; `--json` prints the full
+13-field payloads. A filter runs over the newest `DECISION_SCAN_LIMIT` journal
+rows (5000) and the footer reports how many were scanned, so a capped scan is
+visible instead of silently truncating the answer. A lost audit append is
+counted (`decision_event_failures`) and logged, and never fails the action it
+describes.
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the
