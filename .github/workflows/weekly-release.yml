@@ -99,10 +99,12 @@ jobs:
           should="$(python3 -c 'import json;print(str(json.load(open("plan.json"))["shouldRelease"]).lower())')"
           version="$(python3 -c 'import json;print(json.load(open("plan.json"))["version"])')"
           reason="$(python3 -c 'import json;print(json.load(open("plan.json"))["reason"])')"
-          # An unpublished tag must stop the week red. A green run that quietly
-          # declines is how v0.5.1 and v0.6.0 were skipped: publish the tag, or
-          # record it in docs/releases/abandoned.json, and the next run advances.
-          if [ "${reason#unreleased-tag}" != "$reason" ]; then
+          # Every refusal but `slot-shipped` means the release state is wrong:
+          # an unpublished tag, a tree/tag mismatch, a malformed tag or an
+          # unreadable tag date. Each must stop the week red rather than pass
+          # green: a green run that quietly declines is how v0.5.1 and v0.6.0
+          # were skipped. `slot-shipped` is the one benign refusal.
+          if [ "$should" != "true" ] && [ "${reason#slot-shipped}" = "$reason" ]; then
             echo "::error::$reason"
             exit 1
           fi
