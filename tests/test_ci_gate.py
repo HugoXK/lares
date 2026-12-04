@@ -150,7 +150,15 @@ class WorkflowWiringTests(unittest.TestCase):
 
     def test_the_job_passes_the_pr_body_and_the_head_sha(self):
         self.assertIn("PR_BODY: ${{ github.event.pull_request.body }}", self.text)
-        self.assertIn("GITHUB_SHA: ${{ github.event.pull_request.head.sha }}", self.text)
+        # `GITHUB_SHA` cannot be overridden by a workflow, so the job used to
+        # pass the merge ref without saying so; #361's bundle named a commit the
+        # squash then rewrote.
+        self.assertIn("PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}", self.text)
+        self.assertNotIn("GITHUB_SHA:", self.text.split("  evidence:\n", 1)[1])
+
+    def test_the_run_line_hands_the_script_the_head_it_asserts(self):
+        job = self.text.split("  evidence:\n", 1)[1]
+        self.assertIn('--commit "$PR_HEAD_SHA"', job)
 
     def test_the_job_gets_the_evidence_key(self):
         # Without it `lares evidence verify` fails on `key` and the gate can
@@ -349,13 +357,15 @@ class AncestryCheckTests(unittest.TestCase):
         self.assertEqual(field, "evidence")
         self.assertIn("code.py", reason)
 
-    def test_a_head_this_checkout_lacks_is_compared_against_the_checkout(self):
-        # A `pull_request` runner is checked out at whatever the workflow asked
-        # for, which is not always the sha the event reports. Failing there
-        # would make every real bundle unmergeable (#357's first CI run did
-        # exactly that), so the checked-out commit is what git is asked about.
+    def test_a_head_this_checkout_lacks_fails_as_commit(self):
+        # It used to substitute the checked-out commit. That substitution let
+        # #361's bundle into `main` naming a commit the squash merge rewrote,
+        # and the gate still reported a pass. An unanswerable question is a
+        # failure.
         ok, field, reason = self.module.ancestry("evidence/57", "d" * 40)
-        self.assertTrue(ok, (field, reason))
+        self.assertFalse(ok)
+        self.assertEqual(field, "commit")
+        self.assertIn("not in this checkout", reason)
 
     def test_a_bundle_from_a_divergent_history_fails_as_commit(self):
         self.git("checkout", "-q", "--orphan", "other")
