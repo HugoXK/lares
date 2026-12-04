@@ -314,7 +314,7 @@ class PostgresChecksumTests(unittest.TestCase):
         self.assertEqual(indexes(repo), wanted)
 
         for statement in ("DROP INDEX idx_jobs_claim", "DROP INDEX idx_webhook_tenant"):
-            repo._connection.execute(statement)
+            repo._execute(statement)
         self.assertEqual(indexes(repo), set())
 
         repo.close()
