@@ -18,6 +18,7 @@ from lares.ci_gate import (
     body_from_event,
     bundle_path,
     closed_issues,
+    evidence_only,
     field_of,
     render,
     verdict,
@@ -230,6 +231,127 @@ class EndToEndTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn("fail (commit)", result.stdout)
+
+
+class EvidenceOnlyTests(unittest.TestCase):
+    def test_paths_under_the_bundle_directory_are_evidence(self):
+        ok, offenders = evidence_only(["evidence/57/bundle.json"], "evidence/57")
+        self.assertTrue(ok)
+        self.assertEqual(offenders, [])
+
+    def test_a_code_path_is_never_evidence(self):
+        ok, offenders = evidence_only(
+            ["evidence/57/bundle.json", "lares/postgres.py"], "evidence/57"
+        )
+        self.assertFalse(ok)
+        self.assertEqual(offenders, ["lares/postgres.py"])
+
+    def test_a_sibling_directory_with_the_same_prefix_is_not_inside(self):
+        ok, offenders = evidence_only(["evidence/570/x.json"], "evidence/57")
+        self.assertFalse(ok)
+        self.assertEqual(offenders, ["evidence/570/x.json"])
+
+    def test_an_empty_directory_refuses_everything(self):
+        ok, offenders = evidence_only(["a.py"], "  ")
+        self.assertFalse(ok)
+        self.assertEqual(offenders, ["a.py"])
+
+
+class AncestryVerdictTests(unittest.TestCase):
+    def test_a_passing_ancestry_check_leaves_the_gate_green(self):
+        result = verdict("Fixes #1\nEvidence-Bundle: ev\n", {1}, lambda p: (0, ""),
+                         ancestry=lambda p: (True, "", ""))
+        self.assertTrue(result.ok)
+        self.assertIn("verifies", result.message)
+
+    def test_code_after_the_bundle_is_reported_as_an_evidence_failure(self):
+        result = verdict(
+            "Fixes #1\nEvidence-Bundle: ev\n", {1}, lambda p: (0, ""),
+            ancestry=lambda p: (False, "evidence", "code changed after `abc`"),
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.field, "evidence")
+        self.assertIn("does not attest to this PR's code", result.message)
+
+    def test_a_stale_commit_is_reported_as_a_commit_failure(self):
+        result = verdict(
+            "Fixes #1\nEvidence-Bundle: ev\n", {1}, lambda p: (0, ""),
+            ancestry=lambda p: (False, "commit", "`abc` is not an ancestor"),
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.field, "commit")
+
+
+class AncestryCheckTests(unittest.TestCase):
+    """The rule that makes an in-tree bundle possible at all (#329)."""
+
+    KEY = "00112233445566778899aabbccddeeff"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.git("init", "-q")
+        self.git("config", "user.email", "gate@lares.invalid")
+        self.git("config", "user.name", "Gate Test")
+        (self.root / "code.py").write_text("x = 1\n")
+        self.git("add", "code.py")
+        self.git("commit", "-q", "-m", "code")
+        self.code_commit = self.git("rev-parse", "HEAD").stdout.strip()
+        self.module = self.load_module()
+        self.bundle = self.make_bundle("evidence/57", self.code_commit)
+        self.git("add", "evidence")
+        self.git("commit", "-q", "-m", "evidence")
+        self.head = self.git("rev-parse", "HEAD").stdout.strip()
+
+    def git(self, *args):
+        result = subprocess.run(["git", *args], cwd=str(self.root), capture_output=True,
+                                text=True, timeout=60, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def load_module(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "check_evidence_bundle", Path(__file__).resolve().parents[1] / "scripts"
+            / "check_evidence_bundle.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.REPO_ROOT = self.root
+        return module
+
+    def make_bundle(self, directory, commit):
+        document = build_bundle(feature="P00", commit=commit, metrics={}, replay="make bench",
+                                known_limitations="none")
+        write_bundle(str(self.root / directory), document, load_key(self.KEY))
+        return self.root / directory
+
+    def test_a_bundle_plus_evidence_only_commits_passes(self):
+        ok, field, reason = self.module.ancestry("evidence/57", self.head)
+        self.assertTrue(ok, (field, reason))
+
+    def test_code_after_the_bundle_fails_as_evidence(self):
+        (self.root / "code.py").write_text("x = 2\n")
+        self.git("commit", "-qam", "later code")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        ok, field, reason = self.module.ancestry("evidence/57", head)
+        self.assertFalse(ok)
+        self.assertEqual(field, "evidence")
+        self.assertIn("code.py", reason)
+
+    def test_a_bundle_for_another_history_fails_as_commit(self):
+        ok, field, reason = self.module.ancestry("evidence/57", "d" * 40)
+        self.assertFalse(ok)
+        self.assertEqual(field, "commit")
+
+    def test_a_bundle_without_a_commit_is_refused(self):
+        (self.root / "evidence/57/bundle.json").write_text("{}")
+        ok, field, reason = self.module.ancestry("evidence/57", self.head)
+        self.assertFalse(ok)
+        self.assertEqual(field, "commit")
+        self.assertIn("does not name a commit", reason)
 
 
 if __name__ == "__main__":  # pragma: no cover
