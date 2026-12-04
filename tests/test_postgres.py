@@ -168,6 +168,14 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
     def faulty_connection(self, real, fail_on):
         return _FaultyConnection(real, fail_on)
 
+    def install_faulty_connection(self, repo, fail_on):
+        # A pool has no single attribute to swap: change how new connections
+        # are made and drop the idle ones, so nothing predates the injection.
+        pool = repo._connections
+        make = pool._connect
+        pool.recycle(lambda: self.faulty_connection(make(), fail_on))
+        return lambda: pool.recycle(make)
+
     def count_rows(self, table):
         row = self.repo._fetchone(f"SELECT COUNT(*) AS n FROM {table}")
         return int((row or {})["n"])
@@ -234,15 +242,12 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
         self._seed_dsar_user("u1")
         before = self._table_counts()
 
-        real_connection = self.repo._connection
-        self.repo._connection = _FaultyConnection(
-            real_connection, "DELETE FROM messages"
-        )
+        restore = self.install_faulty_connection(self.repo, "DELETE FROM messages")
         try:
             with self.assertRaises(RuntimeError):
                 self.repo.hard_delete_user_data("u1", marker=self._marker("u1"))
         finally:
-            self.repo._connection = real_connection
+            restore()
 
         self.assertEqual(self._table_counts(), before)
         self.assertFalse(
@@ -361,10 +366,8 @@ class PostgresClaimConcurrencyTests(unittest.TestCase):
                 ).fetchall()
             ]
             self.assertEqual(len(held), 10)
-            repository._connection.execute("SET lock_timeout = '1500ms'")
-            self.addCleanup(
-                repository._connection.execute, "SET lock_timeout = 0"
-            )
+            repository._execute("SET lock_timeout = '1500ms'")
+            self.addCleanup(repository._execute, "SET lock_timeout = 0")
 
             claimed = repository.claim_outbox_events(
                 "c1", limit=25, now=500.0, lease_seconds=60.0

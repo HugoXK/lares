@@ -541,6 +541,23 @@ class _ConnectionPool:
         except Exception:  # pragma: no cover - a failing close is already lost
             pass
 
+    def recycle(self, connect: Any = None) -> None:
+        """Drop idle connections and optionally change how new ones are made.
+
+        This is what a credential rotation needs, and it is also how a test
+        replaces every connection with a failing proxy: the pool hands out
+        nothing that predates the call.
+        """
+
+        with self._lock:
+            if connect is not None:
+                self._connect = connect
+        while True:
+            try:
+                self._discard(self._idle.get_nowait())
+            except queue.Empty:
+                return
+
     def close(self) -> None:
         with self._lock:
             self._closed = True

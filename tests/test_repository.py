@@ -956,6 +956,23 @@ class RepositoryContract:
     def faulty_connection(self, real, fail_on):
         return None
 
+    def install_faulty_connection(self, repo, fail_on):
+        """Make every connection the repo hands out fail on ``fail_on``.
+
+        Returns a callable that puts the adapter back the way it was. The
+        SQLite adapter swaps one attribute; a pooled adapter has to change how
+        new connections are made and drop the idle ones, so the decision
+        belongs to the adapter and not to this test.
+        """
+
+        real = repo._connection
+        repo._connection = self.faulty_connection(real, fail_on)
+
+        def restore():
+            repo._connection = real
+
+        return restore
+
     def count_rows(self, table):
         raise NotImplementedError
 
@@ -976,22 +993,20 @@ class RepositoryContract:
                                        200, {"relationship": {"user_id": user_id}})
         before = {table: self.count_rows(table) for table in tables}
 
-        real = self.repo._connection
-        try:
-            for fail_on in ("DELETE FROM blocks", "DELETE FROM idempotency_keys"):
-                self.repo._connection = self.faulty_connection(real, fail_on)
+        for fail_on in ("DELETE FROM blocks", "DELETE FROM idempotency_keys"):
+            restore = self.install_faulty_connection(self.repo, fail_on)
+            try:
                 with self.assertRaises(RuntimeError):
                     self.repo.hard_delete_user_data(
                         "u2", marker=self._erase_marker("u2"))
-                self.repo._connection = real
-                self.assertEqual({t: self.count_rows(t) for t in tables}, before,
-                                 "partial erase after " + fail_on)
-                self.assertFalse([e for e in self.repo.list_events(limit=100)
-                                  if e["type"] == "dsar.erased"])
-                self.assertTrue(self.repo.is_blocked("u2", "enemy-u2"))
-                self.assertIsNotNone(self.repo.get_idempotency("k-u2"))
-        finally:
-            self.repo._connection = real
+            finally:
+                restore()
+            self.assertEqual({t: self.count_rows(t) for t in tables}, before,
+                             "partial erase after " + fail_on)
+            self.assertFalse([e for e in self.repo.list_events(limit=100)
+                              if e["type"] == "dsar.erased"])
+            self.assertTrue(self.repo.is_blocked("u2", "enemy-u2"))
+            self.assertIsNotNone(self.repo.get_idempotency("k-u2"))
 
         erased = self.repo.hard_delete_user_data(
             "u2", marker=self._erase_marker("u2"))
