@@ -1520,7 +1520,9 @@ class GroundingSuiteTests(unittest.TestCase):
         report = evaluate_grounding(cases)
         self.assertEqual(report["false_negatives"], 1)
         self.assertEqual(report["recall"], 0.0)
-        self.assertEqual(report["precision"], 1.0)
+        # One case, and it is a false negative: the negative class was never
+        # exercised, so precision is unmeasured rather than a perfect 1.0.
+        self.assertIsNone(report["precision"])
         self.assertEqual(report["accuracy"], 0.0)
         self.assertEqual(len(report["failures"]), 1)
         failure = report["failures"][0]
@@ -1528,10 +1530,13 @@ class GroundingSuiteTests(unittest.TestCase):
         self.assertIn("no single relic carries", failure["reason"])
 
     def test_evaluate_an_empty_set_is_neutral_not_a_division_error(self):
+        # Nothing decided means nothing measured: both class ratios are
+        # unmeasured, not a perfect 1.0 (a 1.0 here would be the same defect
+        # #311 fixes for a set with no unsupported case).
         report = evaluate_grounding([])
         self.assertEqual(report["cases"], 0)
-        self.assertEqual(report["precision"], 1.0)
-        self.assertEqual(report["recall"], 1.0)
+        self.assertIsNone(report["precision"])
+        self.assertIsNone(report["recall"])
         self.assertEqual(report["accuracy"], 0.0)
         self.assertEqual(report["failures"], [])
         self.assertEqual(report["known_gaps"], [])
@@ -1558,7 +1563,9 @@ class GroundingSuiteTests(unittest.TestCase):
         single = report["families"]["single"]
         self.assertEqual(single["cases"], 2)
         self.assertEqual(single["supported"], 2)
-        self.assertEqual(single["precision"], 1.0)
+        # This family has no unsupported-case row, so its precision is not
+        # measured either -- per-family rows must not paper over it.
+        self.assertIsNone(single["precision"])
         self.assertEqual(single["recall"], 1.0)
         absent = report["families"]["absent"]
         self.assertEqual(absent["cases"], 1)
@@ -1681,6 +1688,119 @@ class GroundingSuiteTests(unittest.TestCase):
         report = evaluate_grounding([case])
         self.assertEqual(report["known_gaps"], [])
         self.assertEqual(report["failures"], [])
+
+    def test_a_known_gap_on_an_expected_false_case_is_refused(self):
+        # `known_gap` only ever excuses a hard positive miss. Attached to a
+        # case labelled expected_supported=False it would launder a false
+        # positive out of `failures` while the gate still counted it, so the
+        # annotation is a fixture error and the run refuses it instead of
+        # scoring it either way.
+        case = self._case("You prefer tea over coffee.", [("tea", self.TEA)], False)
+        case["known_gap"] = "wishful annotation"
+        with self.assertRaises(ValueError) as raised:
+            evaluate_grounding([case])
+        self.assertIn("known_gap", str(raised.exception))
+        self.assertIn("expected_supported", str(raised.exception))
+
+    def test_a_multi_sentence_case_is_refused_not_half_scored(self):
+        # A fixture reply is one sentence by contract. Before #311 the
+        # evaluator scored `sentences[0]` alone, so the second sentence below
+        # was invisible: the unsupported label produced
+        # `cases=1, false_positives=1` on b9a7999 even though the reply as a
+        # whole is not grounded, and the supported label produced a "correct"
+        # true positive. Both shapes must be refused now.
+        sentence = "You prefer tea over coffee. You own three motorcycles."
+        for expected in (False, True):
+            with self.subTest(expected_supported=expected):
+                case = self._case(
+                    sentence, [("tea", self.TEA)], expected, family="multi"
+                )
+                report = evaluate_grounding([case])
+                self.assertEqual(report["cases"], 0)  # b9a7999: 1
+                self.assertEqual(report["false_positives"], 0)  # b9a7999: 1
+                self.assertEqual(report["supported"], 0)  # b9a7999: 1
+                self.assertEqual(report["failures"], [])
+                self.assertEqual(len(report["unevaluated"]), 1)
+                self.assertIn(
+                    "splits into 2 sentences",
+                    report["unevaluated"][0]["reason"],
+                )
+
+    def test_an_empty_sentence_is_unevaluated_not_an_index_error(self):
+        # `sentence=""` reached `sentences[0]` on an empty list and raised
+        # IndexError at lares/grounding.py:1272, turning a malformed fixture
+        # into a traceback instead of a reported row.
+        for sentence in ("", "   "):
+            with self.subTest(sentence=repr(sentence)):
+                report = evaluate_grounding([self._case(sentence, [], False)])
+                self.assertEqual(report["cases"], 0)
+                self.assertEqual(report["failures"], [])
+                self.assertEqual(len(report["unevaluated"]), 1)
+                self.assertIn("empty", report["unevaluated"][0]["reason"])
+
+    def test_the_unevaluated_gate_clause_is_isolated(self):
+        # One decided supported case, one decided unsupported case and one case
+        # the engine does not treat as a claim: `cases > 0` holds and precision
+        # is measured at 1.0 (a single true negative), so only the
+        # `and not report["unevaluated"]` clause can fail this run. Dropping
+        # that clause (lares/grounding.py:1555) turns this test red.
+        decided = self._case("You prefer tea over coffee.", [("tea", self.TEA)], True)
+        negative = self._case(
+            "You own three motorcycles in Osaka.", [("tea", self.TEA)], False
+        )
+        undecided = self._case("Thanks!", [], False)
+        with mock.patch.object(
+            grounding_module, "_default_cases", lambda: [decided, negative, undecided]
+        ):
+            report = run_grounding_suite()
+        self.assertEqual(report["cases"], 2)
+        self.assertEqual(report["unsupported"], 1)
+        self.assertEqual(len(report["unevaluated"]), 1)
+        self.assertEqual(report["precision"], 1.0)
+        self.assertFalse(report["passed"])
+
+    def test_precision_is_not_measured_without_an_unsupported_case(self):
+        # A suite made only of supported-class cases never exercises the
+        # negative class, so precision cannot be a measurement: reporting 1.0
+        # would certify a boundary nobody tested. It is reported as `None` and
+        # the run cannot pass on it.
+        only_supported = [
+            self._case("You prefer tea over coffee.", [("tea", self.TEA)], True)
+        ]
+        report = evaluate_grounding(only_supported)
+        self.assertEqual(report["cases"], 1)
+        self.assertEqual(report["unsupported"], 0)
+        self.assertIsNone(report["precision"])
+        with mock.patch.object(
+            grounding_module, "_default_cases", lambda: only_supported
+        ):
+            gate = run_grounding_suite()
+        self.assertIsNone(gate["precision"])
+        self.assertFalse(gate["passed"])
+        text = format_grounding(gate)
+        self.assertIn("precision=n/a", text)
+        self.assertNotIn("precision=1.000", text)
+
+    def test_the_cli_says_a_pass_is_a_false_positive_gate(self):
+        # `make grounding` exiting 0 is not recall evidence: the gate is
+        # unsupported precision, and the one known false negative is held by
+        # this file's `failures == []` pin, not by the exit code. The CLI
+        # output has to say so, or the green is read as covering both classes.
+        text = format_grounding(run_grounding_suite())
+        self.assertIn("false positive", text)
+        self.assertIn("recall", text.lower())
+        self.assertIn("not a gate", text)
+
+    def test_every_default_case_is_a_single_sentence(self):
+        # The shipped 23-case numbers stay meaningful only while every default
+        # fixture satisfies the one-sentence contract the evaluator now
+        # enforces; a multi-sentence fixture would be refused, not scored.
+        for case in _default_cases():
+            with self.subTest(sentence=case["sentence"]):
+                result = ground_reply(
+                    str(case["sentence"]), list(case.get("candidates") or [])
+                )
+                self.assertEqual(len(result["grounding"]["sentences"]), 1)
 
     def test_a_non_claim_is_unevaluated_not_a_correct_negative(self):
         # The defect being kept out of the gate: a case the engine does not
