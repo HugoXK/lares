@@ -813,6 +813,7 @@ class Repository(Protocol):
 
     def save_memory(self, memory: Memory) -> None: ...
     def get_memory(self, memory_id: str) -> Optional[Memory]: ...
+    def delete_memory(self, memory_id: str) -> bool: ...
     def list_memories(
         self,
         character_id: Optional[str] = None,
@@ -1133,6 +1134,9 @@ class InMemoryRepository:
     def get_memory(self, memory_id: str) -> Optional[Memory]:
         memory = self.memories.get(memory_id)
         return Memory.from_dict(memory.to_dict()) if memory else None
+
+    def delete_memory(self, memory_id: str) -> bool:
+        return self.memories.pop(memory_id, None) is not None
 
     def list_memories(
         self,
@@ -2787,6 +2791,11 @@ class SqliteRepository:
     def get_memory(self, memory_id: str) -> Optional[Memory]:
         row = self._fetchone("SELECT * FROM memories WHERE id = ?", (memory_id,))
         return self._memory_from_row(row) if row else None
+
+    def delete_memory(self, memory_id: str) -> bool:
+        return self._execute_count(
+            "DELETE FROM memories WHERE id = ?", (memory_id,)
+        ) > 0
 
     def list_memories(
         self,

@@ -1,13 +1,29 @@
-"""#20 controls S1: deterministic do-not-remember pattern primitives."""
+"""#20 controls: do-not-remember primitives and the #300 undo window."""
 
+import contextlib
+import copy
+import io
+import json
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
 
+from lares import cli
 from lares.controls import (
+    UNDO_EXPIRED,
+    UNDO_NOTHING,
+    UNDO_WINDOW_SECONDS,
+    UndoError,
     normalize_pattern,
     pattern_matches,
     pattern_tokens,
     pattern_warning,
+    undo_last_write,
+    write_memory,
 )
+from lares.memory import Memory, new_memory, tombstone
+from lares.repository import InMemoryRepository, SqliteRepository
 
 
 class PatternNormalizeTests(unittest.TestCase):
@@ -47,6 +63,174 @@ class PatternWarningTests(unittest.TestCase):
     def test_a_specific_pattern_has_no_warning(self):
         self.assertIsNone(pattern_warning("my address"))
         self.assertIsNone(pattern_warning("medication schedule"))
+
+
+class UndoWindowTests(unittest.TestCase):
+    """A write is reversible for 24h, decided from an injected clock."""
+
+    def setUp(self):
+        self.repo = InMemoryRepository()
+        self.seed = new_memory(
+            "fact",
+            "I adopted a cat named Miso.",
+            importance=0.7,
+            confidence=0.9,
+            meta={"character_id": "char_miso", "source": "seed"},
+        )
+        self.repo.save_memory(self.seed)
+        self.seed_state = self.repo.get_memory(self.seed.id).to_dict()
+
+    def _overwrite(self, at):
+        replaced = Memory.from_dict(copy.deepcopy(self.seed_state))
+        replaced.text = "I gave Miso away."
+        replaced.status = "superseded"
+        replaced.meta = {"character_id": "char_miso", "source": "overwrite"}
+        write_memory(self.repo, replaced, now=at)
+        return replaced
+
+    def test_window_is_a_named_24_hour_constant(self):
+        self.assertEqual(UNDO_WINDOW_SECONDS, 24 * 3600)
+
+    def test_restore_direction_puts_value_status_and_meta_back(self):
+        self._overwrite(1_000.0)
+
+        result = undo_last_write(self.repo, now=1_000.0 + 3_599)
+
+        self.assertEqual(result["action"], "restore")
+        restored = self.repo.get_memory(self.seed.id).to_dict()
+        self.assertEqual(restored, self.seed_state)
+        self.assertEqual(len(self.repo.list_memories(include_all=True)), 1)
+
+    def test_delete_direction_removes_a_created_record(self):
+        repo = InMemoryRepository()
+        memory = new_memory("fact", "A brand new fact.")
+
+        write_memory(repo, memory, now=2_000.0)
+        self.assertEqual(len(repo.list_memories(include_all=True)), 1)
+
+        result = undo_last_write(repo, now=2_001.0)
+
+        self.assertEqual(result["action"], "delete")
+        self.assertIsNone(repo.get_memory(memory.id))
+        self.assertEqual(repo.list_memories(include_all=True), [])
+
+    def test_undo_leaves_one_audit_trace_entry(self):
+        self._overwrite(1_000.0)
+
+        result = undo_last_write(self.repo, now=1_001.0)
+
+        event = self.repo.list_events(limit=10)[0]
+        self.assertEqual(event["id"], result["trace"]["id"])
+        self.assertEqual(event["type"], "memory.undone")
+        self.assertEqual(event["payload"]["memory_id"], self.seed.id)
+        self.assertEqual(event["payload"]["action"], "restore")
+
+    def test_23_59_59_after_the_write_is_inside_the_window(self):
+        self._overwrite(1_000.0)
+        undo_last_write(self.repo, now=1_000.0 + 86_399)
+        self.assertEqual(
+            self.repo.get_memory(self.seed.id).text, self.seed_state["text"]
+        )
+
+    def test_24_00_01_after_the_write_is_outside_and_changes_nothing(self):
+        replaced = self._overwrite(1_000.0)
+
+        with self.assertRaises(UndoError) as caught:
+            undo_last_write(self.repo, now=1_000.0 + 86_401)
+
+        self.assertEqual(caught.exception.code, UNDO_EXPIRED)
+        kept = self.repo.get_memory(self.seed.id)
+        self.assertEqual(kept.text, replaced.text)
+        self.assertEqual(self.repo.list_events(limit=5), [])
+
+    def test_nothing_to_undo_is_an_explicit_error_code(self):
+        empty = InMemoryRepository()
+        with self.assertRaises(UndoError) as caught:
+            undo_last_write(empty, now=10.0)
+        self.assertEqual(caught.exception.code, UNDO_NOTHING)
+        self.assertFalse(caught.exception.to_dict()["ok"])
+
+    def test_two_consecutive_undos_do_not_revert_the_same_write_twice(self):
+        self._overwrite(1_000.0)
+        undo_last_write(self.repo, now=1_001.0)
+        after_first = self.repo.get_memory(self.seed.id).to_dict()
+
+        with self.assertRaises(UndoError) as caught:
+            undo_last_write(self.repo, now=1_002.0)
+
+        self.assertEqual(caught.exception.code, UNDO_NOTHING)
+        self.assertEqual(self.repo.get_memory(self.seed.id).to_dict(), after_first)
+        undone = [
+            row
+            for row in self.repo.list_events(limit=10)
+            if row["type"] == "memory.undone"
+        ]
+        self.assertEqual(len(undone), 1)
+
+    def test_a_soft_delete_is_undone_by_restoring_its_previous_status(self):
+        write_memory(self.repo, self.seed, now=1_000.0)
+        tombstone(self.seed, now=3_000.0)
+        self.repo.save_memory(self.seed)
+
+        undo_last_write(self.repo, now=3_001.0)
+
+        restored = self.repo.get_memory(self.seed.id)
+        self.assertEqual(restored.status, "active")
+        self.assertEqual(restored.to_dict(), self.seed_state)
+
+
+class UndoPersistenceTests(unittest.TestCase):
+    def test_sqlite_round_trip_removes_a_created_record(self):
+        repository = SqliteRepository(":memory:")
+        try:
+            memory = new_memory("fact", "I adopted a cat named Miso.")
+            write_memory(repository, memory, now=5_000.0)
+
+            result = undo_last_write(repository, now=5_100.0)
+
+            self.assertEqual(result["action"], "delete")
+            self.assertIsNone(repository.get_memory(memory.id))
+            self.assertEqual(repository.list_events(limit=5)[0]["type"], "memory.undone")
+        finally:
+            repository.close()
+
+
+class MemoryUndoCliTests(unittest.TestCase):
+    def test_cli_undo_with_nothing_to_undo_is_an_explicit_error(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(
+            os.environ, {"LARES_DATABASE_URL": "memory"}, clear=False
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(["memory", "undo"])
+
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("undo_nothing", stderr.getvalue())
+
+    def test_cli_undo_removes_a_record_written_through_the_database(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "lares.db")
+            repository = SqliteRepository(path)
+            memory = new_memory("fact", "I adopted a cat named Miso.")
+            write_memory(repository, memory)
+            repository.close()
+
+            stdout = io.StringIO()
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            with patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(
+                stdout
+            ):
+                code = cli.main(["memory", "undo", "--json"])
+
+            self.assertEqual(code, 0, stdout.getvalue())
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["action"], "delete")
+            self.assertEqual(payload["memory_id"], memory.id)
+            repository = SqliteRepository(path)
+            try:
+                self.assertIsNone(repository.get_memory(memory.id))
+            finally:
+                repository.close()
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ scoring deterministic and dependency-free so it can be replayed.
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import time
@@ -16,6 +17,12 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 KINDS = ("fact", "event", "preference", "promise", "relationship")
 STATUSES = ("active", "superseded", "tombstoned")
+
+# The undo journal lives in the record's existing ``meta`` field (#300), so a
+# write can be reversed inside a bounded window without a new column: it keeps
+# the write instant and a snapshot of the record before that write (``None``
+# when the write created the record).
+UNDO_META_KEY = "undo"
 
 _WORD_RE = re.compile(r"[a-z0-9']+")
 _CJK_RE = re.compile(
@@ -705,13 +712,45 @@ def rollback(
     return changed
 
 
+def undo_snapshot(memory: Memory) -> Dict[str, Any]:
+    """Values :func:`restore_undo_snapshot` puts back, without the journal."""
+
+    snapshot = memory.to_dict()
+    snapshot.pop("id", None)
+    snapshot["meta"] = {
+        key: value for key, value in memory.meta.items() if key != UNDO_META_KEY
+    }
+    return snapshot
+
+
+def restore_undo_snapshot(memory: Memory, snapshot: Mapping[str, Any]) -> Memory:
+    """Put a snapshot back onto ``memory`` (the id is never rewritten)."""
+
+    for name, value in snapshot.items():
+        if name != "id" and name in Memory.__dataclass_fields__:
+            setattr(memory, name, copy.deepcopy(value))
+    return memory
+
+
 def tombstone(
     memory: Memory,
     *,
     reason: str = "user correction",
+    now: Optional[float] = None,
 ) -> Memory:
-    """Mark a memory as tombstoned without deleting its history."""
+    """Mark a memory as tombstoned without deleting its history.
 
+    The write is journaled so the undo window can restore it. Tombstoning an
+    already tombstoned record is a no-op: a repeated delete must not overwrite
+    the journal of the original write.
+    """
+
+    if memory.status == "tombstoned":
+        return memory
+    memory.meta[UNDO_META_KEY] = {
+        "written_at": time.time() if now is None else float(now),
+        "before": undo_snapshot(memory),
+    }
     memory.status = "tombstoned"
     memory.meta["tombstone_reason"] = reason
     return memory
