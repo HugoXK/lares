@@ -1039,6 +1039,7 @@ class InMemoryRepository:
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
         self.memory_patterns: Dict[str, Dict[str, Any]] = {}
+        self.api_keys: Dict[str, Dict[str, Any]] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
@@ -1057,6 +1058,53 @@ class InMemoryRepository:
         self, version: int, checksum: str
     ) -> None:  # pragma: no cover - unreachable without a ledger
         raise RuntimeError("the in-memory repository has no migration ledger")
+
+    # P05a (#7): API keys live in a dict here; the lifecycle methods mirror the
+    # SQL adapters so the same service and CLI code runs on all three.
+    def save_api_key(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = copy.deepcopy(record)
+        value.setdefault("tenant_id", "default")
+        value.setdefault("revoked_at", None)
+        value.setdefault("last_used_at", None)
+        value.setdefault("name", None)
+        value.setdefault("expires_at", None)
+        value.setdefault("created_by", None)
+        self.api_keys[str(value["id"])] = value
+        return value
+
+    def get_api_key_by_prefix(self, key_prefix: str) -> Optional[Dict[str, Any]]:
+        for record in self.api_keys.values():
+            if record.get("key_prefix") == str(key_prefix):
+                return copy.deepcopy(record)
+        return None
+
+    def list_api_keys(self, tenant_id: str) -> List[Dict[str, Any]]:
+        tenant = str(tenant_id or "default")
+        return [
+            copy.deepcopy(record)
+            for record in sorted(
+                self.api_keys.values(), key=lambda item: (item["created_at"], item["id"])
+            )
+            if record.get("tenant_id") == tenant
+        ]
+
+    def revoke_api_key(self, tenant_id: str, key_id: str, *, now: float) -> bool:
+        record = self.api_keys.get(str(key_id))
+        if (
+            record is None
+            or record.get("tenant_id") != str(tenant_id or "default")
+            or record.get("revoked_at") is not None
+        ):
+            return False
+        record["revoked_at"] = float(now)
+        return True
+
+    def touch_api_key(self, tenant_id: str, key_id: str, *, now: float) -> bool:
+        record = self.api_keys.get(str(key_id))
+        if record is None or record.get("revoked_at") is not None:
+            return False
+        record["last_used_at"] = float(now)
+        return True
 
     def pending_migrations(self) -> List[Dict[str, Any]]:
         """Every step is pending: this adapter applies no migrations (#225)."""
@@ -2489,6 +2537,43 @@ class SqliteRepository:
             "SELECT MAX(version) AS version FROM schema_migrations"
         )
         return int(row["version"] or 0) if row else 0
+
+    # P05a (#7): the key lifecycle over the v13 table + v14 metadata.
+    def save_api_key(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        from .store import create_key_record
+
+        return create_key_record(
+            self,
+            tenant_id=str(record.get("tenant_id") or "default"),
+            key_prefix=str(record["key_prefix"]),
+            key_hash=str(record["key_hash"]),
+            scopes=record.get("scopes") or [],
+            key_id=str(record["id"]),
+            now=float(record["created_at"]),
+            name=record.get("name"),
+            expires_at=record.get("expires_at"),
+            created_by=record.get("created_by"),
+        )
+
+    def get_api_key_by_prefix(self, key_prefix: str) -> Optional[Dict[str, Any]]:
+        from .store import lookup_by_prefix_any
+
+        return lookup_by_prefix_any(self, key_prefix)
+
+    def list_api_keys(self, tenant_id: str) -> List[Dict[str, Any]]:
+        from .store import list_key_records
+
+        return list_key_records(self, tenant_id=tenant_id)
+
+    def revoke_api_key(self, tenant_id: str, key_id: str, *, now: float) -> bool:
+        from .store import revoke_key
+
+        return revoke_key(self, tenant_id=tenant_id, key_id=key_id, now=now)
+
+    def touch_api_key(self, tenant_id: str, key_id: str, *, now: float) -> bool:
+        from .store import touch_last_used
+
+        return touch_last_used(self, tenant_id=tenant_id, key_id=key_id, now=now)
 
     # P06f (#8): ``db repair`` reads and repairs the ledger through these
     # three methods, so the SQL stays in the adapter that owns the dialect.

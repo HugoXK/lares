@@ -155,6 +155,7 @@ def authenticate(
     auth_secret: Optional[str] = None,
     oidc_verifier: Optional[Any] = None,
     api_key_store: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    api_key_resolver: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """Authenticate a request.
 
@@ -170,6 +171,7 @@ def authenticate(
         and not auth_secret
         and oidc_verifier is None
         and api_key_store is None
+        and api_key_resolver is None
     ):
         return None
 
@@ -185,10 +187,25 @@ def authenticate(
             "roles": ["admin"],
         }
 
-    if api_key_store is not None and token.startswith(apikeys.KEY_PREFIX):
-        principal = apikeys.authenticate_api_key(token, api_key_store)
-        if principal is not None:
-            return principal
+    if token.startswith(apikeys.KEY_PREFIX) and (
+        api_key_store is not None or api_key_resolver is not None
+    ):
+        # A resolver reads the row by prefix from the database on every request,
+        # so a revoke in another process is visible on the next call (#7).
+        record: Optional[Mapping[str, Any]] = None
+        if api_key_resolver is not None:
+            record = api_key_resolver(token)
+        else:
+            try:
+                prefix, _ = apikeys.parse_key(token)
+            except ValueError:
+                raise Unauthorized("malformed API key", code="invalid_key")
+            record = api_key_store.get(prefix)  # type: ignore[union-attr]
+        if record is None:
+            raise Unauthorized("unknown API key", code="invalid_key")
+        return apikeys.authenticate_api_key(
+            token, {str(record.get("key_prefix")): record}
+        )
 
     if token.startswith("v1.") and auth_secret:
         payload = verify_session(token, auth_secret)

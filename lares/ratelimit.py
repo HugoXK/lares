@@ -354,10 +354,12 @@ class RateLimiter:
             if policy and "burst" in policy
             else float(self.burst)
         )
+        # A tenant policy is the operator's override, so it wins over the
+        # route cost (#6: "a tenant policy can override cost, burst, window").
         amount = float(
-            cost
-            if cost is not None
-            else (policy.get("cost", 1.0) if policy else 1.0)
+            policy.get("cost", cost if cost is not None else 1.0)
+            if policy
+            else (cost if cost is not None else 1.0)
         )
         amount = max(0.0, amount)
 

@@ -139,6 +139,10 @@ API_KEY_COLUMNS = (
     "created_at",
     "revoked_at",
     "last_used_at",
+    # v14 metadata (P05a): nullable for rows minted before the step.
+    "name",
+    "expires_at",
+    "created_by",
 )
 _SELECT_RECORD = "SELECT " + ", ".join(API_KEY_COLUMNS) + " FROM api_keys"
 
@@ -182,12 +186,14 @@ def create_key_record(
     scopes: Iterable[str],
     now: Optional[float] = None,
     key_id: Optional[str] = None,
+    name: Optional[str] = None,
+    expires_at: Optional[float] = None,
+    created_by: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Insert one ``api_keys`` row and return it; the plaintext never enters.
 
-    ``mint_key`` also returns ``name`` and ``expires_at``; neither has a v13
-    column, so they stay in the caller's hands (P05a-3 owns expiry, and it
-    needs an additive column, not a reinterpretation of this one).
+    ``name``/``expires_at``/``created_by`` land in the v14 metadata columns;
+    every one is nullable so a row minted against v13 stays valid.
     """
 
     tenant = _tenant(tenant_id)
@@ -202,12 +208,16 @@ def create_key_record(
         str(key_hash),
         json.dumps(list(apikeys.normalize_scopes(scopes))),
         created,
+        str(name) if name is not None else None,
+        None if expires_at is None else float(expires_at),
+        str(created_by) if created_by is not None else None,
     )
     try:
         repository._execute(
             "INSERT INTO api_keys "
-            "(id, tenant_id, key_prefix, key_hash, scopes_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "(id, tenant_id, key_prefix, key_hash, scopes_json, created_at, "
+            "name, expires_at, created_by) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             values,
         )
     except Exception as exc:
@@ -272,3 +282,28 @@ def touch_last_used(
         ),
     )
     return changed > 0
+
+
+def lookup_by_prefix_any(
+    repository: Any, key_prefix: str
+) -> Optional[Dict[str, Any]]:
+    """The row for one prefix, without a tenant filter.
+
+    The prefix column is UNIQUE across tenants (v13), and the bearer token is
+    the only place the prefix appears, so the auth path cannot know the tenant
+    before it has read the row. Every accessor that *writes* stays
+    tenant-scoped.
+    """
+
+    row = repository._fetchone(
+        _SELECT_RECORD + " WHERE key_prefix = ?", (str(key_prefix),)
+    )
+    return None if row is None else _decode_api_key(row)
+
+
+def list_key_records(repository: Any, *, tenant_id: str) -> List[Dict[str, Any]]:
+    rows = repository._fetchall(
+        _SELECT_RECORD + " WHERE tenant_id = ? ORDER BY created_at, id",
+        (_tenant(tenant_id),),
+    )
+    return [_decode_api_key(row) for row in rows]

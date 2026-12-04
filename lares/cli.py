@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
+from .errors import ApiError
 from .memory import Memory, fork, new_memory, retrieve, rollback
 from .persona import PersonaSpec, score_reply
 from .proactive import Candidate, in_quiet_hours, select, utility
@@ -1356,6 +1357,116 @@ def _memory_undo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _apikey_command(args: argparse.Namespace) -> int:
+    """Admin-only key lifecycle; the plaintext is printed exactly once (#7)."""
+
+    from .auth import authenticate, set_principal
+    from .config import Config
+    from .factory import build_app
+
+    config = Config.from_env()
+    app = build_app(config)
+    try:
+        if config.token or config.auth_secret:
+            headers = (
+                {"Authorization": f"Bearer {config.token}"} if config.token else {}
+            )
+            # A ``lares_`` token in ``LARES_TOKEN`` is a scoped key, never a
+            # static admin token: keys must not become deployment credentials.
+            from . import apikeys as _apikeys
+
+            looks_like_key = str(config.token or "").startswith(_apikeys.KEY_PREFIX)
+            principal = authenticate(
+                headers,
+                static_token=None if looks_like_key else config.token,
+                auth_secret=config.auth_secret,
+                api_key_resolver=app._resolve_api_key,
+            )
+            if principal is None:
+                print("error: admin credentials are required", file=sys.stderr)
+                return 1
+            if "admin" not in (principal.get("roles") or []):
+                print("error: admin role is required", file=sys.stderr)
+                return 1
+        else:
+            principal = {
+                "sub": "cli",
+                "mode": "local",
+                "tenant_id": "default",
+                "roles": ["admin"],
+            }
+        set_principal(principal)
+
+        if args.action == "create":
+            try:
+                plaintext, record = app.create_api_key(
+                    str(args.tenant or "default"),
+                    args.name,
+                    args.scope,
+                    ttl=args.ttl,
+                )
+            except ApiError as error:
+                print(f"error: {error.message}", file=sys.stderr)
+                return 1
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "token": plaintext,
+                            "id": record["id"],
+                            "prefix": record["key_prefix"],
+                            "tenant_id": record["tenant_id"],
+                            "scopes": record["scopes"],
+                            "name": record.get("name"),
+                            "expires_at": record.get("expires_at"),
+                        },
+                        sort_keys=True,
+                    )
+                )
+            else:
+                print(f"created {record['id']} prefix {record['key_prefix']}")
+                print("token (shown once): " + plaintext)
+            return 0
+
+        if args.action == "list":
+            records = app.list_api_keys(args.tenant)
+            rows = [
+                {
+                    key: value
+                    for key, value in record.items()
+                    if key != "key_hash"
+                }
+                for record in records
+            ]
+            if args.json:
+                print(json.dumps(rows, sort_keys=True))
+            else:
+                for row in rows:
+                    state = "revoked" if row.get("revoked_at") else "active"
+                    print(
+                        f"{row['id']}  {row['key_prefix']}  {row.get('name') or '-'}  "
+                        f"{','.join(row.get('scopes') or [])}  {state}"
+                    )
+                if not rows:
+                    print("no keys")
+            return 0
+
+        if args.action == "revoke":
+            changed = app.revoke_api_key(str(args.key_id), args.tenant)
+            if args.json:
+                print(json.dumps({"revoked": changed, "id": args.key_id}))
+            else:
+                print(
+                    f"revoked {args.key_id}"
+                    if changed
+                    else f"not revoked: {args.key_id} is unknown or already revoked"
+                )
+            return 0 if changed else 1
+        return 2
+    finally:
+        app.repo.close()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -1449,6 +1560,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="print a single JSON document on stdout (check, plan)",
     )
+    apikey_parser = subparsers.add_parser(
+        "apikey", help="create, list, or revoke scoped API keys (admin-only)"
+    )
+    apikey_sub = apikey_parser.add_subparsers(dest="action", required=True)
+    apikey_create = apikey_sub.add_parser("create", help="mint a key; token shown once")
+    apikey_create.add_argument("--name", required=True)
+    apikey_create.add_argument("--json", action="store_true")
+    apikey_create.add_argument(
+        "--scope", action="append", required=True, help="repeatable: memory:read, chat:write, ..."
+    )
+    apikey_create.add_argument("--tenant", default=None)
+    apikey_create.add_argument("--ttl", type=float, default=None, help="seconds")
+    apikey_list = apikey_sub.add_parser("list", help="list keys for a tenant")
+    apikey_list.add_argument("--tenant", default=None)
+    apikey_list.add_argument("--json", action="store_true")
+    apikey_revoke = apikey_sub.add_parser("revoke", help="revoke one key by id")
+    apikey_revoke.add_argument("key_id")
+    apikey_revoke.add_argument("--tenant", default=None)
+    apikey_revoke.add_argument("--json", action="store_true")
+
     doctor_parser = subparsers.add_parser(
         "doctor", help="run the nine isolated health checks and exit 1 on any fail"
     )
@@ -1937,6 +2068,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "character":
         return _character(args)
+
+    if args.command == "apikey":
+        return _apikey_command(args)
 
     if args.command == "trace":
         if args.action == "show":

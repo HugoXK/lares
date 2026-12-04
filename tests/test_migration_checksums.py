@@ -73,7 +73,12 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[12]["checksum"],
             "0f566af2e853be92f9e0da08a2d2167a5a5f8d27c9a687c67b83a055f8f7e542",
         )
-        self.assertEqual(SCHEMA_VERSION, 13)
+        # v14 (#7 P05a): the metadata columns are additive; the same pin.
+        self.assertEqual(
+            rows[13]["checksum"],
+            "136a530919b387f240282be2ad5be7eb11c96b710a8abc5b04c35deebdf6df8c",
+        )
+        self.assertEqual(SCHEMA_VERSION, 14)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):
@@ -129,8 +134,8 @@ class ChecksumMigrationTests(unittest.TestCase):
         ), contextlib.redirect_stdout(buffer):
             self.assertEqual(cli.main(["db", "check"]), 0)
         report = buffer.getvalue()
-        self.assertIn("'schema_version': 13", report)
-        self.assertIn("'latest_version': 13", report)
+        self.assertIn("'schema_version': 14", report)
+        self.assertIn("'latest_version': 14", report)
         self.assertIn("'pending_steps': 0", report)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", report)
         self.assertIn("'checksum': 'drift'", report)
@@ -149,7 +154,7 @@ class ChecksumMigrationTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual(
             [row["checksum"] for row in repo.schema_status()["migrations"]],
-            ["unverified"] * 13,
+            ["unverified"] * 14,
         )
 
     def test_existing_checksum_column_is_not_re_added(self):
@@ -170,7 +175,7 @@ class ChecksumMigrationTests(unittest.TestCase):
         ]
         self.assertEqual(columns.count("checksum"), 1)
         verdicts = [row["checksum"] for row in repo.schema_status()["migrations"]]
-        self.assertEqual(verdicts, ["ok"] * 13)
+        self.assertEqual(verdicts, ["ok"] * 14)
 
     def test_empty_checksum_is_drift_not_unverified(self):
         SqliteRepository(self.path).close()

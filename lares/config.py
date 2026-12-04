@@ -104,6 +104,13 @@ def _env_headers(name: str) -> Tuple[Tuple[str, str], ...]:
     return tuple((str(key), str(value)) for key, value in parsed.items())
 
 
+def _rate_limit_mode() -> str:
+    value = (os.getenv("LARES_RATE_LIMIT_MODE") or "enforce").strip().lower()
+    if value not in ("enforce", "shadow"):
+        raise ValueError("LARES_RATE_LIMIT_MODE must be enforce or shadow")
+    return value
+
+
 @dataclass(frozen=True)
 class Config:
     host: str = "127.0.0.1"
@@ -115,6 +122,7 @@ class Config:
     log_json: bool = True
     rate_limit_per_minute: int = 120
     rate_limit_burst: int = 40
+    rate_limit_mode: str = "enforce"
     max_body_bytes: int = 1_000_000
     idempotency_ttl: int = 24 * 3600
     idempotency_lease: float = 60.0
@@ -204,6 +212,7 @@ class Config:
             log_json=_env_bool("LARES_LOG_JSON", True),
             rate_limit_per_minute=_env_int("LARES_RATE_LIMIT_PER_MINUTE", 120),
             rate_limit_burst=_env_int("LARES_RATE_LIMIT_BURST", 40),
+            rate_limit_mode=_rate_limit_mode(),
             max_body_bytes=_env_int("LARES_MAX_BODY_BYTES", 1_000_000),
             idempotency_ttl=_env_int("LARES_IDEMPOTENCY_TTL", 24 * 3600),
             idempotency_lease=_env_float("LARES_IDEMPOTENCY_LEASE", 60.0),

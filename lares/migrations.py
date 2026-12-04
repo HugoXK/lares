@@ -308,6 +308,22 @@ POSTGRES_V13_API_KEYS = (
     "CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id)",
 )
 
+# P05a (#7): key metadata the v13 table deliberately left out. ``name`` is the
+# operator's label, ``expires_at`` the optional expiry the auth path turns into
+# ``401 key_expired``, and ``created_by`` records which principal minted it.
+# Additive and nullable, so v13 rows stay valid until someone re-mints.
+MIGRATION_V14_API_KEY_METADATA = """
+ALTER TABLE api_keys ADD COLUMN name TEXT;
+ALTER TABLE api_keys ADD COLUMN expires_at REAL;
+ALTER TABLE api_keys ADD COLUMN created_by TEXT;
+"""
+
+POSTGRES_V14_API_KEY_METADATA = (
+    "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS name TEXT",
+    "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION",
+    "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS created_by TEXT",
+)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -379,6 +395,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     11: POSTGRES_V11_PROACTIVE_PREFS,
     12: POSTGRES_V12_PATTERNS,
     13: POSTGRES_V13_API_KEYS,
+    14: POSTGRES_V14_API_KEY_METADATA,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -653,7 +670,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -724,6 +741,12 @@ STEPS: Tuple[Migration, ...] = (
         "scoped api keys",
         (MIGRATION_V13_API_KEYS,),
         POSTGRES_MIGRATION_STEPS[13],
+    ),
+    Migration(
+        14,
+        "api key metadata",
+        (MIGRATION_V14_API_KEY_METADATA,),
+        POSTGRES_MIGRATION_STEPS[14],
     ),
 )
 

@@ -36,12 +36,14 @@ from typing import (
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, dsar
+from . import apikeys
 from .auth import (
     ROLES,
     authenticate,
     current_principal,
     current_tenant,
     require_role,
+    require_scope,
     reset_principal,
     set_principal,
     sign_session,
@@ -49,7 +51,7 @@ from .auth import (
 from .config import _env_float, _env_int
 from .decision import DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
-from .errors import ApiError, Forbidden, LaresError
+from .errors import ApiError, Forbidden, LaresError, Unauthorized
 from .extract import extract_memories
 from .grounding import (
     AMBIGUOUS_FLOOR,
@@ -565,6 +567,8 @@ class App:
             ttl=_env_float("LARES_STREAM_BUFFER_TTL", 300.0),
             max_turns=_env_int("LARES_STREAM_BUFFER_TURNS", 128),
         )
+        self._api_key_tenants: Dict[str, Tuple[Optional[str], float]] = {}
+        self._api_key_touched: Dict[str, float] = {}
         self._extraction_queue: "queue.Queue[ExtractionRecord]" = queue.Queue()
         self._extraction_cond = threading.Condition()
         self._extraction_pending = 0
@@ -1861,12 +1865,7 @@ class App:
     ) -> StreamHandle:
         """Authenticate and start a streaming reply."""
 
-        principal = authenticate(
-            headers or {},
-            static_token=self.token,
-            auth_secret=self.auth_secret,
-            oidc_verifier=self.oidc_verifier,
-        )
+        principal = self._authenticate(headers or {})
         if principal is None:
             principal = {
                 "sub": "local",
@@ -1876,6 +1875,8 @@ class App:
             }
         set_principal(principal)
         try:
+            if principal.get("mode") == "api_key":
+                require_scope("chat:write")
             resume = parse_last_event_id(headers or {})
             if resume is not None:
                 return self._resume_stream(
@@ -3230,6 +3231,157 @@ class App:
             files("lares").joinpath("openapi.json").read_text(encoding="utf-8")
         )
 
+    # ------------------------------------------------------------- api keys (#7)
+    def _resolve_api_key(self, token: str) -> Optional[Dict[str, Any]]:
+        """Read the key row by prefix; ``None`` when the prefix is unknown."""
+
+        try:
+            prefix, _ = apikeys.parse_key(token)
+        except ValueError:
+            raise Unauthorized("malformed API key", code="invalid_key")
+        record = self.repo.get_api_key_by_prefix(prefix)
+        if record is None:
+            return None
+        return record
+
+    def api_key_tenant(self, token: str) -> Optional[str]:
+        """The tenant behind an API key, for the rate limiter's tenant bucket.
+
+        This is a coarse hint with a short cache: authentication always reads
+        the row again, so a revoke is never hidden by this cache.
+        """
+
+        try:
+            prefix, _ = apikeys.parse_key(token)
+        except ValueError:
+            return None
+        now = self.now()
+        cached = self._api_key_tenants.get(prefix)
+        if cached is not None and now - cached[1] < 30.0:
+            return cached[0]
+        record = self.repo.get_api_key_by_prefix(prefix)
+        tenant = None if record is None else str(record.get("tenant_id") or "default")
+        self._api_key_tenants[prefix] = (tenant, now)
+        return tenant
+
+    def _authenticate(self, headers: Dict[str, str]) -> Optional[Dict[str, Any]]:
+        principal = authenticate(
+            headers,
+            static_token=self.token,
+            auth_secret=self.auth_secret,
+            oidc_verifier=self.oidc_verifier,
+            api_key_resolver=self._resolve_api_key,
+        )
+        if principal is not None and principal.get("mode") == "api_key":
+            self._remember_key_use(principal)
+        return principal
+
+    def _remember_key_use(self, principal: Dict[str, Any]) -> None:
+        """Update ``last_used_at`` at most once a minute per key (#7)."""
+
+        key_id = str(principal.get("key_id") or "")
+        if not key_id:
+            return
+        now = self.now()
+        if now - self._api_key_touched.get(key_id, 0.0) < 60.0:
+            return
+        self._api_key_touched[key_id] = now
+        try:
+            self.repo.touch_api_key(
+                str(principal.get("tenant_id") or "default"), key_id, now=now
+            )
+        except Exception:  # a usage stamp never fails the request it records
+            return
+
+    def create_api_key(
+        self,
+        tenant_id: str,
+        name: str,
+        scopes: Any,
+        *,
+        ttl: Optional[float] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Mint a key; admin-only and audited. The plaintext is returned once."""
+
+        require_role("admin")
+        name = str(name or "").strip()
+        if not name:
+            raise ApiError(400, "invalid_request", "name is required")
+        if len(name) > 64:
+            raise ApiError(400, "invalid_request", "name is at most 64 characters")
+        try:
+            scopes = list(apikeys.normalize_scopes(scopes))
+        except ValueError as error:
+            raise ApiError(400, "invalid_request", str(error))
+        if ttl is not None and float(ttl) <= 0:
+            raise ApiError(400, "invalid_request", "ttl must be positive")
+        plaintext, record = apikeys.mint_key(
+            tenant_id, name, scopes, ttl=ttl, now=self.now()
+        )
+        record["created_by"] = str(current_principal().get("sub") or "local")
+        stored = self.repo.save_api_key(record)
+        self._audit_key("created", stored)
+        return plaintext, stored
+
+    def list_api_keys(self, tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        require_role("admin")
+        return self.repo.list_api_keys(str(tenant_id or current_tenant()))
+
+    def revoke_api_key(self, key_id: str, tenant_id: Optional[str] = None) -> bool:
+        require_role("admin")
+        tenant = str(tenant_id or current_tenant())
+        changed = self.repo.revoke_api_key(tenant, str(key_id), now=self.now())
+        if changed:
+            record = {
+                "id": str(key_id),
+                "tenant_id": tenant,
+                "key_prefix": None,
+                "scopes": [],
+            }
+            stored = next(
+                (
+                    item
+                    for item in self.repo.list_api_keys(tenant)
+                    if str(item.get("id")) == str(key_id)
+                ),
+                record,
+            )
+            self._audit_key("revoked", stored)
+        return changed
+
+    def _audit_key(self, action: str, record: Dict[str, Any]) -> None:
+        event = apikeys.audit_event(action, record)
+        self._append_event(event["type"], event["payload"])
+
+    @staticmethod
+    def _enforce_api_key_scopes(method: str, parts: List[str]) -> None:
+        """Route guards for a key principal; a role principal is unaffected."""
+
+        if current_principal().get("mode") != "api_key":
+            return
+        resource = parts[1] if len(parts) > 1 else ""
+        if resource == "auth":
+            return
+        if parts and parts[0] in ("health", "ready", "openapi.json"):
+            return
+        if len(parts) == 4 and parts[:2] == ["v1", "characters"] and parts[3] == "memories":
+            require_scope("memory:read")
+            return
+        if resource == "memories":
+            require_scope(
+                "memory:read" if method in ("GET", "HEAD") else "memory:write"
+            )
+            return
+        if resource in ("conversations", "turns"):
+            if method in ("GET", "HEAD"):
+                require_scope("chat:read")
+            elif "messages" in parts:
+                require_scope("chat:write")
+            else:
+                require_scope("chat:read")
+            return
+        require_scope("admin")
+
     # ----------------------------------------------------------------- routing
     def dispatch(
         self,
@@ -3248,12 +3400,7 @@ class App:
         try:
             if parsed.path == "/v1/auth/session":
                 if headers.get("Authorization") or headers.get("authorization"):
-                    principal = authenticate(
-                        headers,
-                        static_token=self.token,
-                        auth_secret=self.auth_secret,
-                        oidc_verifier=self.oidc_verifier,
-                    )
+                    principal = self._authenticate(headers)
                 else:
                     principal = {
                         "sub": "anonymous",
@@ -3269,12 +3416,7 @@ class App:
                     "roles": ["member"],
                 }
             else:
-                principal = authenticate(
-                    headers,
-                    static_token=self.token,
-                    auth_secret=self.auth_secret,
-                    oidc_verifier=self.oidc_verifier,
-                )
+                principal = self._authenticate(headers)
                 if principal is None:
                     principal = {
                         "sub": "local",
@@ -3283,6 +3425,7 @@ class App:
                         "roles": ["admin"],
                     }
             principal_token = set_principal(principal)
+            self._enforce_api_key_scopes(method, parts)
 
             if method == "GET" and parts == ["health"]:
                 return 200, self.health()

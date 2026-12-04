@@ -621,6 +621,73 @@ class PostgresRepository(SqliteRepository):
             ),
         }
 
+    # P05a (#7): the key lifecycle over the v13 table + v14 metadata. The
+    # secret is verified by ``lares.apikeys``; these methods never see it.
+    @staticmethod
+    def _decode_key_row(row: Any) -> Dict[str, Any]:
+        value = dict(row)
+        value["scopes"] = json.loads(value.pop("scopes_json") or "[]")
+        return value
+
+    def save_api_key(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        self._execute(
+            "INSERT INTO api_keys (id, tenant_id, key_prefix, key_hash, "
+            "scopes_json, created_at, name, expires_at, created_by) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                str(record["id"]),
+                str(record.get("tenant_id") or "default"),
+                str(record["key_prefix"]),
+                str(record["key_hash"]),
+                json.dumps(list(record.get("scopes") or [])),
+                float(record["created_at"]),
+                record.get("name"),
+                record.get("expires_at"),
+                record.get("created_by"),
+            ),
+        )
+        stored = self.get_api_key_by_prefix(str(record["key_prefix"]))
+        if stored is None:  # pragma: no cover - insert just succeeded
+            raise RuntimeError(f"api_key {record['id']!r} vanished after insert")
+        return stored
+
+    def get_api_key_by_prefix(self, key_prefix: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT id, tenant_id, key_prefix, key_hash, scopes_json, "
+            "created_at, revoked_at, last_used_at, name, expires_at, created_by "
+            "FROM api_keys WHERE key_prefix = %s",
+            (str(key_prefix),),
+        )
+        return None if row is None else self._decode_key_row(row)
+
+    def list_api_keys(self, tenant_id: str) -> List[Dict[str, Any]]:
+        return [
+            self._decode_key_row(row)
+            for row in self._fetchall(
+                "SELECT id, tenant_id, key_prefix, key_hash, scopes_json, "
+                "created_at, revoked_at, last_used_at, name, expires_at, "
+                "created_by FROM api_keys WHERE tenant_id = %s "
+                "ORDER BY created_at, id",
+                (str(tenant_id or "default"),),
+            )
+        ]
+
+    def revoke_api_key(self, tenant_id: str, key_id: str, *, now: float) -> bool:
+        changed = self._execute_count(
+            "UPDATE api_keys SET revoked_at = %s "
+            "WHERE tenant_id = %s AND id = %s AND revoked_at IS NULL",
+            (float(now), str(tenant_id or "default"), str(key_id)),
+        )
+        return changed > 0
+
+    def touch_api_key(self, tenant_id: str, key_id: str, *, now: float) -> bool:
+        changed = self._execute_count(
+            "UPDATE api_keys SET last_used_at = %s "
+            "WHERE tenant_id = %s AND id = %s AND revoked_at IS NULL",
+            (float(now), str(tenant_id or "default"), str(key_id)),
+        )
+        return changed > 0
+
     # P06f (#8): the same three-method repair contract as SQLite, with the
     # Postgres placeholder and conflict syntax.
     def recorded_migrations(self) -> List[Dict[str, Any]]:

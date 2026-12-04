@@ -33,6 +33,9 @@ COLUMNS = [
     "created_at",
     "revoked_at",
     "last_used_at",
+    "name",
+    "expires_at",
+    "created_by",
 ]
 
 
@@ -60,8 +63,8 @@ class ApiKeySchemaTests(unittest.TestCase):
         self.repo = SqliteRepository(self.path)
         self.addCleanup(self.repo.close)
 
-    def test_v13_creates_the_pinned_table_and_indexes(self):
-        self.assertEqual(SCHEMA_VERSION, 13)
+    def test_v13_and_v14_create_the_pinned_table_and_indexes(self):
+        self.assertEqual(SCHEMA_VERSION, 14)
         columns = [
             row["name"]
             for row in self.repo._fetchall("PRAGMA table_info(api_keys)")
@@ -78,9 +81,10 @@ class ApiKeySchemaTests(unittest.TestCase):
                 "SELECT version, checksum FROM schema_migrations"
             )
         }
-        self.assertEqual(sorted(recorded), list(range(1, 14)))
+        self.assertEqual(sorted(recorded), list(range(1, 15)))
         self.assertEqual(len(recorded[13]), 64)
-        self.assertEqual(self.repo.schema_version(), 13)
+        self.assertEqual(len(recorded[14]), 64)
+        self.assertEqual(self.repo.schema_version(), 14)
 
     def test_a_duplicate_prefix_raises_the_adapter_neutral_conflict(self):
         _, first = make_record(self.repo, "acme", ["memory:read"])
@@ -126,12 +130,12 @@ class ApiKeySchemaTests(unittest.TestCase):
     def test_drop_then_reapply_rebuilds_the_table(self):
         plaintext, stored = make_record(self.repo, "acme", ["memory:read"])
         self.repo._execute("DROP TABLE api_keys")
-        self.repo._execute("DELETE FROM schema_migrations WHERE version = 13")
+        self.repo._execute("DELETE FROM schema_migrations WHERE version IN (13, 14)")
         self.repo.close()
 
         reopened = SqliteRepository(self.path)
         self.addCleanup(reopened.close)
-        self.assertEqual(reopened.schema_version(), 13)
+        self.assertEqual(reopened.schema_version(), 14)
         self.assertEqual(
             [row["name"] for row in reopened._fetchall("PRAGMA table_info(api_keys)")],
             COLUMNS,

@@ -468,15 +468,25 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return 413
 
-        key = bearer_token(dict(self.headers)) or (self.client_address[0] if self.client_address else "-")
-        allowed, retry_after = self.server.limiter.allow(key)
-        if not allowed:
+        decision = self._rate_limit_decision(parsed, wants_stream, request_id)
+        if not decision.allowed and self.server.config.rate_limit_mode != "shadow":
+            retry_after = max(1, math.ceil(decision.retry_after))
             self._send_json(
                 429,
-                {"error": {"code": "rate_limited", "message": "too many requests"}},
+                {
+                    "error": {
+                        "code": "rate_limited",
+                        "message": "too many requests",
+                        "bucket": decision.bucket,
+                        "limit": decision.limit,
+                        "remaining": decision.remaining,
+                        "cost": decision.cost,
+                        "retry_after": retry_after,
+                    }
+                },
                 request_id=request_id,
                 origin=origin,
-                extra_headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+                extra_headers={"Retry-After": str(retry_after)},
             )
             return 429
 
@@ -633,6 +643,61 @@ class _Handler(BaseHTTPRequestHandler):
 
         self._send_json(status, payload, request_id=request_id, origin=origin)
         return status
+
+    def _rate_limit_decision(
+        self, parsed: Any, wants_stream: bool, request_id: str
+    ) -> Any:
+        """Resolve the request's key type, cost and tenant, then debit one token.
+
+        ``LARES_RATE_LIMIT_MODE=shadow`` records the same decision and lets the
+        request through: the 429 body and metric are still produced from one
+        code path, so observe-only traffic is comparable with enforcement.
+        """
+
+        from .ratelimit import route_cost
+
+        token = bearer_token(dict(self.headers))
+        tenant = None
+        if token:
+            if token.startswith("lares_"):
+                key_type, identity = "api_key", token
+                resolver = getattr(self.server.app, "api_key_tenant", None)
+                if resolver is not None:
+                    tenant = resolver(token)
+            else:
+                key_type, identity = "bearer", token
+        else:
+            key_type = "ip"
+            identity = self.client_address[0] if self.client_address else "-"
+        cost = route_cost(self.command, parsed.path, wants_stream=wants_stream)
+        decision = self.server.limiter.decide(
+            identity, key_type=key_type, cost=cost, tenant=tenant
+        )
+        shadow = self.server.config.rate_limit_mode == "shadow"
+        self.server.metrics.inc(
+            "lares_rate_limit_decisions_total",
+            labels={
+                "allowed": "true" if decision.allowed else "false",
+                "key_type": decision.key_type,
+            },
+        )
+        access_logger.info(
+            "rate_limit",
+            extra={
+                "fields": {
+                    "request_id": request_id,
+                    "allowed": decision.allowed,
+                    "shadow": shadow,
+                    "key_type": decision.key_type,
+                    "bucket": decision.bucket,
+                    "limit": decision.limit,
+                    "remaining": decision.remaining,
+                    "cost": decision.cost,
+                    "tenant": tenant,
+                }
+            },
+        )
+        return decision
 
     @staticmethod
     def _idempotency_owner() -> str:
