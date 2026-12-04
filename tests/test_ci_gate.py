@@ -6,6 +6,10 @@ GitHub token and no git checkout - and the worker's acceptance runs exactly
 this module.
 """
 
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,6 +22,7 @@ from lares.ci_gate import (
     render,
     verdict,
 )
+from lares.evidence import build_bundle, load_key, write_bundle
 
 VALID = "Fixes #1\nEvidence-Bundle: scratch/ev\n"
 
@@ -149,6 +154,75 @@ class WorkflowWiringTests(unittest.TestCase):
     def test_the_job_can_read_issue_labels(self):
         self.assertIn("issues: read", self.text)
         self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", self.text)
+
+
+class EndToEndTests(unittest.TestCase):
+    """F1 on #349: the success path must run the real ``verify``, not a stub."""
+
+    REPO = Path(__file__).resolve().parents[1]
+    KEY = "00112233445566778899aabbccddeeff"
+    COMMIT = "c" * 40
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = os.path.join(self.tmp.name, "ev")
+        bundle = build_bundle(
+            feature="P00",
+            commit=self.COMMIT,
+            metrics={"recall@5": {"before": "0.72", "after": "0.91"}},
+            replay="make bench",
+            known_limitations="judge labels: 120 cases",
+        )
+        write_bundle(self.directory, bundle, load_key(self.KEY))
+
+    def run_gate(self, body, *extra):
+        env = dict(
+            os.environ,
+            PR_BODY=body,
+            GITHUB_SHA=self.COMMIT,
+            GITHUB_REPOSITORY="",
+            LARES_EVIDENCE_KEY=self.KEY,
+            PYTHONPATH=str(self.REPO),
+        )
+        env.pop("PR_BODY_FILE", None)
+        return subprocess.run(
+            [sys.executable, str(self.REPO / "scripts" / "check_evidence_bundle.py"), *extra],
+            cwd=str(self.REPO),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+            check=False,
+        )
+
+    def test_a_real_bundle_for_the_head_passes_the_gate(self):
+        body = f"Fixes #1\nEvidence-Bundle: {self.directory}\n"
+        result = self.run_gate(body, "--required", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("evidence gate: pass", result.stdout)
+
+    def test_a_real_bundle_for_another_commit_fails_naming_commit(self):
+        body = f"Fixes #1\nEvidence-Bundle: {self.directory}\n"
+        env = dict(
+            os.environ,
+            PR_BODY=body,
+            GITHUB_SHA="d" * 40,
+            GITHUB_REPOSITORY="",
+            LARES_EVIDENCE_KEY=self.KEY,
+            PYTHONPATH=str(self.REPO),
+        )
+        result = subprocess.run(
+            [sys.executable, str(self.REPO / "scripts" / "check_evidence_bundle.py"), "--required", "1"],
+            cwd=str(self.REPO),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=180,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("fail (commit)", result.stdout)
 
 
 if __name__ == "__main__":  # pragma: no cover
