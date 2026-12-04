@@ -7,6 +7,7 @@ this module.
 """
 
 import unittest
+from pathlib import Path
 
 from lares.ci_gate import (
     GateResult,
@@ -127,6 +128,27 @@ class EventPayloadTests(unittest.TestCase):
     def test_a_missing_body_is_empty(self):
         self.assertEqual(body_from_event({}), "")
         self.assertEqual(body_from_event({"pull_request": None}), "")
+
+
+class WorkflowWiringTests(unittest.TestCase):
+    """The decision is useless if the job does not pass it the three inputs."""
+
+    WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+
+    def setUp(self):
+        self.text = self.WORKFLOW.read_text(encoding="utf-8")
+
+    def test_the_evidence_job_runs_the_script(self):
+        self.assertIn("  evidence:\n", self.text)
+        self.assertIn("python scripts/check_evidence_bundle.py", self.text)
+
+    def test_the_job_passes_the_pr_body_and_the_head_sha(self):
+        self.assertIn("PR_BODY: ${{ github.event.pull_request.body }}", self.text)
+        self.assertIn("GITHUB_SHA: ${{ github.event.pull_request.head.sha }}", self.text)
+
+    def test_the_job_can_read_issue_labels(self):
+        self.assertIn("issues: read", self.text)
+        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", self.text)
 
 
 if __name__ == "__main__":  # pragma: no cover
