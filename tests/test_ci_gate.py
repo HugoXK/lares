@@ -349,10 +349,37 @@ class AncestryCheckTests(unittest.TestCase):
         self.assertEqual(field, "evidence")
         self.assertIn("code.py", reason)
 
-    def test_a_bundle_for_another_history_fails_as_commit(self):
+    def test_a_head_this_checkout_lacks_is_compared_against_the_checkout(self):
+        # A `pull_request` runner is checked out at whatever the workflow asked
+        # for, which is not always the sha the event reports. Failing there
+        # would make every real bundle unmergeable (#357's first CI run did
+        # exactly that), so the checked-out commit is what git is asked about.
         ok, field, reason = self.module.ancestry("evidence/57", "d" * 40)
+        self.assertTrue(ok, (field, reason))
+
+    def test_a_bundle_from_a_divergent_history_fails_as_commit(self):
+        self.git("checkout", "-q", "--orphan", "other")
+        self.git("rm", "-rq", "--cached", ".")
+        (self.root / "other.py").write_text("y = 1\n")
+        self.git("add", "other.py")
+        self.git("commit", "-q", "-m", "unrelated")
+        other = self.git("rev-parse", "HEAD").stdout.strip()
+        ok, field, reason = self.module.ancestry("evidence/57", other)
         self.assertFalse(ok)
         self.assertEqual(field, "commit")
+        self.assertIn("not an ancestor", reason)
+
+    def test_a_rename_out_of_the_code_into_the_bundle_is_not_evidence(self):
+        # Without `--no-renames` this diff is one line under evidence/57, and a
+        # deleted module would pass as evidence. The reviewer reproduced it on
+        # git 2.43; the flag is the difference between the two answers.
+        self.git("mv", "code.py", "evidence/57/code.py")
+        self.git("commit", "-qm", "move code into the bundle")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        ok, field, reason = self.module.ancestry("evidence/57", head)
+        self.assertFalse(ok)
+        self.assertEqual(field, "evidence")
+        self.assertIn("code.py", reason)
 
     def test_a_bundle_without_a_commit_is_refused(self):
         (self.root / "evidence/57/bundle.json").write_text("{}")
