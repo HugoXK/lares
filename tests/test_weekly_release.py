@@ -88,6 +88,16 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(result["version"], "0.2.0")
         self.assertEqual(result["bump"], "release")
 
+    def test_an_unreadable_tag_date_refuses_instead_of_guessing(self) -> None:
+        # #reviews: an empty date used to fall through the slot guard and turn
+        # a due minor into a patch. A tag whose week cannot be read must refuse.
+        result = wr.plan(
+            "0.2.0", "v0.2.0", "", FRIDAY, published_tags=["v0.2.0"]
+        )
+        self.assertFalse(result["shouldRelease"])
+        self.assertIn("unknown-tag-date", result["reason"])
+        self.assertEqual(result["version"], "")
+
     def test_a_tag_with_no_release_refuses_to_advance(self) -> None:
         result = wr.plan(
             "0.2.0", "v0.2.0", PREV_WEEK, FRIDAY, published_tags=["v0.1.0"]

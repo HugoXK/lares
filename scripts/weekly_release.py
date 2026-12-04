@@ -155,14 +155,24 @@ def plan(
             last_tag,
         )
 
+    # A tag with no readable commit time cannot be placed in a week. Guessing
+    # the week turns a due minor into a patch, and skipping the guard lets the
+    # 13:00Z catch-up ship a second release, so refuse instead.
+    last_at = _instant(last_tag_date)
+    if last_at is None:
+        return _refusal(
+            f"unknown-tag-date: {last_tag} has no readable commit time ({last_tag_date!r}); refusing to guess its week",
+            current,
+            last_tag,
+        )
+
     # One release a week: the 13:00Z catch-up must not ship a second one after
     # the 12:00Z slot already tagged. Without this the stateless version rule
     # would read the fresh tag as "same UTC week" and open a patch release.
     # A pre-release tag consumes nothing, so it does not fill the slot either:
     # `v0.2.0-alpha.1` published after Friday noon still lets Friday ship 0.2.0.
     boundary = latest_boundary(now)
-    last_at = _instant(last_tag_date)
-    if boundary is not None and last_at is not None and not last[3] and last_at >= boundary:
+    if boundary is not None and not last[3] and last_at >= boundary:
         return _refusal(
             f"slot-shipped: {last_tag} was tagged at {last_at.strftime('%Y-%m-%dT%H:%M:%SZ')}, at or after the {boundary.strftime('%Y-%m-%dT%H:%M:%SZ')} slot",
             current,

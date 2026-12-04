@@ -52,6 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install -e ".[dev]" "PyJWT[crypto]>=2.8" "setuptools>=84.2.1"
+          python -m ruff check .
           python -m unittest discover -s tests -q
           python3 tests/test_weekly_release.py
       - name: Plan
@@ -68,11 +69,12 @@ jobs:
             --jq '.[] | [.tag_name, (if .draft then "true" else "false" end), (.published_at // "")] | @tsv' \
             > releases.tsv
           published="$(awk -F'\t' '$2 == "false" { print $1 }' releases.tsv | paste -sd, - || true)"
+          # The version rule and the slot guard are about when the tag was cut,
+          # not when its Release was published: publishing Friday's tag on a
+          # Monday must not turn the following Friday into a patch. The tag's
+          # commit time is the one instant that publishing cannot move.
           tag_date=""
           if [ -n "$tag" ]; then
-            tag_date="$(awk -F'\t' -v t="$tag" '$1 == t && $2 == "false" { print $3 }' releases.tsv | head -1)"
-          fi
-          if [ -z "$tag_date" ] && [ -n "$tag" ]; then
             tag_date="$(gh api "repos/$REPO/commits/$tag" --jq '.commit.committer.date')"
           fi
           abandoned="$(jq -r '.abandoned[]?.tag' docs/releases/abandoned.json 2>/dev/null | paste -sd, - || true)"
@@ -90,6 +92,13 @@ jobs:
           should="$(python3 -c 'import json;print(str(json.load(open("plan.json"))["shouldRelease"]).lower())')"
           version="$(python3 -c 'import json;print(json.load(open("plan.json"))["version"])')"
           reason="$(python3 -c 'import json;print(json.load(open("plan.json"))["reason"])')"
+          # An unpublished tag must stop the week red. A green run that quietly
+          # declines is how v0.5.1 and v0.6.0 were skipped: publish the tag, or
+          # record it in docs/releases/abandoned.json, and the next run advances.
+          if [ "${reason#unreleased-tag}" != "$reason" ]; then
+            echo "::error::$reason"
+            exit 1
+          fi
           {
             echo "## Weekly release plan"
             echo
@@ -200,7 +209,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.should == 'true' && needs.plan.outputs.bump == 'none'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: write
       actions: write
@@ -220,6 +229,26 @@ jobs:
             echo "v$VERSION is already tagged; nothing to publish"
             exit 0
           fi
+          git config user.name 'HugoXK'
+          git config user.email 'ke.xu@zju.edu.cn'
+          # release.yml refuses to publish until CI on this commit is green, and
+          # a tag with no Release is a number the planner must then refuse. Wait
+          # for CI here, before the tag exists: a red tree stays red, not wedged.
+          for attempt in $(seq 1 60); do
+            state="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"' 2>/dev/null || true)"
+            case "$state" in
+              "completed success") break ;;
+              "completed failure"|"completed cancelled"|"completed timed_out"|"completed action_required")
+                echo "::error::CI on $GITHUB_SHA is $state; refusing to tag a red commit"
+                exit 1 ;;
+            esac
+            sleep 15
+          done
+          if [ "${state:-}" != "completed success" ]; then
+            echo "::error::CI on $GITHUB_SHA did not finish green within 15 minutes (last: ${state:-none})"
+            exit 1
+          fi
           git tag -a "v$VERSION" -m "release v$VERSION"
           git push origin "refs/tags/v$VERSION"
           gh workflow run release.yml --repo "$REPO" --ref "v$VERSION"
@@ -228,7 +257,7 @@ jobs:
     name: tag and start the release
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: write
       actions: write
@@ -244,9 +273,36 @@ jobs:
           set -euo pipefail
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)"
           echo "tree version: $VERSION"
+          # Only a release pull request moves a version file. Merging the cadence
+          # tooling also matches `on.push.paths`, and tagging there would cut a
+          # release on a Tuesday: one release a week is the rule (ADR 0030).
+          if ! git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" -- pyproject.toml lares/__init__.py | grep -q .; then
+            echo "this push did not change a version file; not a release merge"
+            exit 0
+          fi
           if gh api "repos/$REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
             echo "v$VERSION is already tagged; nothing to publish"
             exit 0
+          fi
+          git config user.name 'HugoXK'
+          git config user.email 'ke.xu@zju.edu.cn'
+          # release.yml refuses to publish until CI on this commit is green, and
+          # a tag with no Release is a number the planner must then refuse. Wait
+          # for CI here, before the tag exists: a red tree stays red, not wedged.
+          for attempt in $(seq 1 60); do
+            state="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"' 2>/dev/null || true)"
+            case "$state" in
+              "completed success") break ;;
+              "completed failure"|"completed cancelled"|"completed timed_out"|"completed action_required")
+                echo "::error::CI on $GITHUB_SHA is $state; refusing to tag a red commit"
+                exit 1 ;;
+            esac
+            sleep 15
+          done
+          if [ "${state:-}" != "completed success" ]; then
+            echo "::error::CI on $GITHUB_SHA did not finish green within 15 minutes (last: ${state:-none})"
+            exit 1
           fi
           git tag -a "v$VERSION" -m "release v$VERSION"
           git push origin "refs/tags/v$VERSION"
