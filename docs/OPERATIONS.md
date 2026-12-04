@@ -175,6 +175,38 @@ Set `LARES_DATABASE_URL=postgresql://lares:lares@postgres:5432/lares` on the
 Lares service when using the compose network. The repository contract tests run
 in CI against `postgres:16`.
 
+### Connection pool
+
+The Postgres adapter keeps a bounded pool (`lares/postgres.py`), stdlib only:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LARES_PG_POOL_SIZE` | `5` | maximum open connections in this process; at least 1 |
+| `LARES_PG_POOL_TIMEOUT` | `5` | seconds to wait for a free connection before raising `PoolTimeout` |
+| `LARES_PG_POOL_MODE` | `session` | `session` or `transaction`; anything else is refused |
+
+A value that does not parse, or a size below 1, is refused at construction with
+`BadRequest` naming the variable. The adapter does not fall back to a default,
+because a silent fallback to session mode is the failure the knob exists to
+prevent: psycopg would emit server-side `PREPARE` statements that a
+transaction-mode pooler cannot keep, and the error would surface much later as
+an unrelated `prepared statement does not exist`.
+
+```bash
+# A transaction-mode pooler (pgbouncer pool_mode=transaction) in front of Lares:
+LARES_PG_POOL_MODE=transaction LARES_PG_POOL_SIZE=8 lares serve
+```
+
+The resolved mode is printed once at startup and appears in `lares db check`
+under `pool` (`size`, `timeout`, `mode`, and live `in_use`/`created`), so a
+deployment cannot believe it is on a transaction pooler while the process
+opened session connections. Exhaustion raises `PoolTimeout` naming the size and
+the two variables instead of blocking forever.
+
+A single request never holds two connections: inside `transaction()` the thread
+pins one connection and every helper reuses it, so `LARES_PG_POOL_SIZE=1` still
+works (it is what the tests use).
+
 ## Binding
 
 The bind host resolves as **`--host` > `LARES_HOST` > `127.0.0.1`**. `--host`
