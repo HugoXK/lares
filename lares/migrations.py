@@ -370,6 +370,114 @@ POSTGRES_V14_WEBHOOKS = (
     "ON webhook_deliveries(endpoint_id, created_at)",
 )
 
+# #12 P10a: the temporal columns that let a relic carry the time it is *about*
+# (``event_time``) and the half-open window it is true in
+# (``valid_from`` <= t < ``valid_to``). ``valid_to`` is NULL while a relic is
+# still current; supersession closes the window instead of deleting the row, so
+# an ``as_of`` read can still answer "what did we believe last week?".
+# ``temporal_confidence`` is 0 for backfilled rows: a pre-v15 relic has a
+# window (its creation instant) but nobody ever asserted when it happened.
+MIGRATION_V15_MEMORIES = (
+    "ALTER TABLE memories ADD COLUMN event_time REAL",
+    "ALTER TABLE memories ADD COLUMN valid_from REAL",
+    "ALTER TABLE memories ADD COLUMN valid_to REAL",
+    "ALTER TABLE memories ADD COLUMN superseded_by TEXT",
+    "ALTER TABLE memories ADD COLUMN temporal_confidence REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE memories ADD COLUMN tombstoned_at REAL",
+    "UPDATE memories SET valid_from = COALESCE(event_time, created_at) "
+    "WHERE valid_from IS NULL",
+    # A pre-v15 supersession left only the pointer in ``meta`` and no window
+    # end; promote the pointer into the new column, then close the row at the
+    # successor's start. A historical read after both statements then sees
+    # only the newer one instead of both.
+    "UPDATE memories SET superseded_by = "
+    "json_extract(meta, '$.superseded_by') "
+    "WHERE superseded_by IS NULL AND status = 'superseded' "
+    "AND json_extract(meta, '$.superseded_by') IS NOT NULL",
+    "UPDATE memories SET valid_to = ("
+    "SELECT successor.valid_from FROM memories AS successor "
+    "WHERE successor.id = memories.superseded_by) "
+    "WHERE valid_to IS NULL AND superseded_by IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_memories_valid_window "
+    "ON memories(character_id, branch_id, valid_from, valid_to)",
+    "CREATE TABLE IF NOT EXISTS write_decisions ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " character_id TEXT, branch_id TEXT, memory_id TEXT,"
+    " conversation_id TEXT, user_id TEXT,"
+    " action TEXT NOT NULL, reason_code TEXT NOT NULL, text TEXT NOT NULL,"
+    " scores_json TEXT NOT NULL, supersedes TEXT,"
+    " source_turn INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_tenant "
+    "ON write_decisions(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_memory "
+    "ON write_decisions(memory_id)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_conversation "
+    "ON write_decisions(conversation_id)",
+    "CREATE TABLE IF NOT EXISTS episodes ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " conversation_id TEXT NOT NULL, character_id TEXT,"
+    " branch_id TEXT NOT NULL DEFAULT 'main', ordinal INTEGER NOT NULL,"
+    " started_at REAL NOT NULL, ended_at REAL NOT NULL,"
+    " turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL,"
+    " boundary_reason TEXT NOT NULL, meta TEXT NOT NULL,"
+    " UNIQUE(tenant_id, conversation_id, ordinal))",
+    "CREATE INDEX IF NOT EXISTS idx_episodes_conversation "
+    "ON episodes(tenant_id, conversation_id, ordinal)",
+    "CREATE TABLE IF NOT EXISTS episode_memories ("
+    " episode_id TEXT NOT NULL, memory_id TEXT NOT NULL,"
+    " PRIMARY KEY (episode_id, memory_id))",
+    "CREATE INDEX IF NOT EXISTS idx_episode_memories_memory "
+    "ON episode_memories(memory_id)",
+)
+
+POSTGRES_V15_MEMORIES = (
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS event_time DOUBLE PRECISION",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS valid_from DOUBLE PRECISION",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS valid_to DOUBLE PRECISION",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS superseded_by TEXT",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS temporal_confidence "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS tombstoned_at DOUBLE PRECISION",
+    "UPDATE memories SET valid_from = COALESCE(event_time, created_at) "
+    "WHERE valid_from IS NULL",
+    "UPDATE memories SET superseded_by = (meta::jsonb ->> 'superseded_by') "
+    "WHERE superseded_by IS NULL AND status = 'superseded' "
+    "AND (meta::jsonb ->> 'superseded_by') IS NOT NULL",
+    "UPDATE memories SET valid_to = successor.valid_from "
+    "FROM memories AS successor "
+    "WHERE memories.superseded_by = successor.id AND memories.valid_to IS NULL",
+    "CREATE INDEX IF NOT EXISTS idx_memories_valid_window "
+    "ON memories(character_id, branch_id, valid_from, valid_to)",
+    "CREATE TABLE IF NOT EXISTS write_decisions ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " character_id TEXT, branch_id TEXT, memory_id TEXT,"
+    " conversation_id TEXT, user_id TEXT,"
+    " action TEXT NOT NULL, reason_code TEXT NOT NULL, text TEXT NOT NULL,"
+    " scores_json TEXT NOT NULL, supersedes TEXT,"
+    " source_turn INTEGER NOT NULL DEFAULT 0,"
+    " created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_tenant "
+    "ON write_decisions(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_memory "
+    "ON write_decisions(memory_id)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_conversation "
+    "ON write_decisions(conversation_id)",
+    "CREATE TABLE IF NOT EXISTS episodes ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " conversation_id TEXT NOT NULL, character_id TEXT,"
+    " branch_id TEXT NOT NULL DEFAULT 'main', ordinal INTEGER NOT NULL,"
+    " started_at DOUBLE PRECISION NOT NULL, ended_at DOUBLE PRECISION NOT NULL,"
+    " turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL,"
+    " boundary_reason TEXT NOT NULL, meta TEXT NOT NULL,"
+    " UNIQUE(tenant_id, conversation_id, ordinal))",
+    "CREATE INDEX IF NOT EXISTS idx_episodes_conversation "
+    "ON episodes(tenant_id, conversation_id, ordinal)",
+    "CREATE TABLE IF NOT EXISTS episode_memories ("
+    " episode_id TEXT NOT NULL, memory_id TEXT NOT NULL,"
+    " PRIMARY KEY (episode_id, memory_id))",
+    "CREATE INDEX IF NOT EXISTS idx_episode_memories_memory "
+    "ON episode_memories(memory_id)",)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -442,6 +550,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     12: POSTGRES_V12_PATTERNS,
     13: POSTGRES_V13_API_KEYS,
     14: POSTGRES_V14_WEBHOOKS,
+    15: POSTGRES_V15_MEMORIES,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -695,6 +804,56 @@ def _sqlite_up_v10(conn: SqliteMigrationConnection) -> None:
     conn.execute(MIGRATION_V10_IDEMPOTENCY[-1])
 
 
+def _sqlite_up_v15(conn: SqliteMigrationConnection) -> None:
+    """Add only missing v15 columns, then always backfill and build tables.
+
+    A database can carry some of the six columns already (a replayed fixture,
+    or a hand-built test schema); replaying the step must then finish the rest
+    instead of failing on "duplicate column name".
+    """
+
+    names = ("event_time", "valid_from", "valid_to", "superseded_by",
+             "temporal_confidence", "tombstoned_at")
+    columns = _sqlite_columns(conn, "memories")
+    for name, statement in zip(names, MIGRATION_V15_MEMORIES[:6]):
+        if name not in columns:
+            conn.execute(statement)
+    for statement in MIGRATION_V15_MEMORIES[6:]:
+        conn.execute(statement)
+
+
+def _memory_timeline_exists(conn: Any) -> None:
+    """v15 post-check: the temporal column and the three new tables exist."""
+
+    if hasattr(conn, "executescript"):
+        names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        columns = _sqlite_columns(conn, "memories")
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+        conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'memories'"
+        )
+        columns = {row["column_name"] for row in conn.fetchall()}
+    missing = [
+        table
+        for table in ("write_decisions", "episodes", "episode_memories")
+        if table not in names
+    ]
+    if "valid_from" not in columns:
+        missing.append("memories.valid_from")
+    if missing:
+        raise RuntimeError(f"migration 15 post-check: missing {missing}")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -716,7 +875,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -793,6 +952,14 @@ STEPS: Tuple[Migration, ...] = (
         "webhook endpoints and deliveries",
         (MIGRATION_V14_WEBHOOKS,),
         POSTGRES_MIGRATION_STEPS[14],
+    ),
+    Migration(
+        15,
+        "memory timeline, write decisions, episodes",
+        MIGRATION_V15_MEMORIES,
+        POSTGRES_MIGRATION_STEPS[15],
+        sqlite_up=_sqlite_up_v15,
+        check_fn=_memory_timeline_exists,
     ),
 )
 

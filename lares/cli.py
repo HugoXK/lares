@@ -1233,6 +1233,99 @@ def _audit_traces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_writes(args: argparse.Namespace) -> int:
+    """Answer "why was this written / why was it dropped" from the table."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        rows = repository.list_write_decisions(
+            tenant_id=args.tenant,
+            action=args.decision_action,
+            memory_id=args.memory,
+            limit=args.limit,
+        )
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("no write decisions")
+        return 0
+    print(
+        f"{'created':>10}  {'action':<10} {'reason':<24} {'turn':>4}  {'memory':<20} text"
+    )
+    for row in rows:
+        print(
+            "{:>10.0f}  {:<10} {:<24} {:>4}  {:<20} {}".format(
+                float(row["created_at"]),
+                row["action"],
+                row["reason_code"],
+                int(row.get("source_turn") or 0),
+                str(row.get("memory_id") or "-"),
+                str(row.get("text") or "")[:70],
+            )
+        )
+    return 0
+
+
+def _episodes(args: argparse.Namespace) -> int:
+    """Print boundaries read back from ``episodes``, or rebuild them."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .service import App
+
+    if args.action not in ("list", "rebuild"):
+        print("usage: lares episodes list|rebuild --conversation <id>", file=sys.stderr)
+        return 2
+    repository = build_repository(Config.from_env())
+    try:
+        app = App(repository=repository)
+        if args.action == "rebuild":
+            kwargs: Dict[str, Any] = {}
+            if args.gap_seconds is not None:
+                kwargs["gap_seconds"] = args.gap_seconds
+            if args.max_turns is not None:
+                kwargs["max_turns"] = args.max_turns
+            built = app.rebuild_episodes(
+                args.conversation,
+                tenant_id=args.tenant,
+                character_id=args.character,
+                branch_id=args.branch,
+                **kwargs,
+            )
+            if not args.json:
+                print(
+                    f"rebuilt {len(built['episodes'])} episode(s), "
+                    f"linked {built['linked']} relic(s)"
+                )
+        rows = repository.list_episodes(args.conversation, args.tenant)
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("no episodes")
+        return 0
+    for row in rows:
+        print(
+            "{ordinal:>3}  turns {turn_start}-{turn_end}  {started_at:.0f}..{ended_at:.0f}  {boundary_reason}".format(
+                ordinal=int(row["ordinal"]),
+                turn_start=int(row["turn_start"]),
+                turn_end=int(row["turn_end"]),
+                started_at=float(row["started_at"]),
+                ended_at=float(row["ended_at"]),
+                boundary_reason=row["boundary_reason"],
+            )
+        )
+    return 0
+
+
 def _audit_retrieval(args: argparse.Namespace) -> int:
     """Print the exact retrieval snapshot behind one turn."""
 
@@ -2000,7 +2093,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_webhooks_parser.add_argument("--tenant", default=None)
     audit_webhooks_parser.add_argument("--limit", type=int, default=100)
     audit_webhooks_parser.add_argument("--json", action="store_true")
+    audit_writes_parser = audit_sub.add_parser(
+        "writes", help="why a relic was written, superseded, or dropped"
+    )
+    audit_writes_parser.add_argument("--tenant", default=None)
+    audit_writes_parser.add_argument(
+        "--decision",
+        dest="decision_action",
+        default=None,
+        choices=("written", "skipped", "superseded", "rejected"),
+    )
+    audit_writes_parser.add_argument("--memory", default=None)
+    audit_writes_parser.add_argument("--limit", type=int, default=200)
+    audit_writes_parser.add_argument("--json", action="store_true")
 
+    episodes_parser = subparsers.add_parser(
+        "episodes", help="read or rebuild deterministic episode boundaries"
+    )
+    episodes_sub = episodes_parser.add_subparsers(dest="action")
+    episodes_list_parser = episodes_sub.add_parser(
+        "list", help="episode boundaries for one conversation"
+    )
+    episodes_list_parser.add_argument("--conversation", required=True)
+    episodes_list_parser.add_argument("--tenant", default=None)
+    episodes_list_parser.add_argument("--json", action="store_true")
+    episodes_rebuild_parser = episodes_sub.add_parser(
+        "rebuild", help="recompute boundaries and relink relics"
+    )
+    episodes_rebuild_parser.add_argument("--conversation", required=True)
+    episodes_rebuild_parser.add_argument("--tenant", default=None)
+    episodes_rebuild_parser.add_argument("--character", default=None)
+    episodes_rebuild_parser.add_argument("--branch", default="main")
+    episodes_rebuild_parser.add_argument("--gap-seconds", type=float, default=None)
+    episodes_rebuild_parser.add_argument("--max-turns", type=int, default=None)
+    episodes_rebuild_parser.add_argument("--json", action="store_true")
     eval_parser = subparsers.add_parser(
         "eval",
         help="read the eval registry: suites, fixture hashes, thresholds, last run",
@@ -2355,8 +2481,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "webhooks":
             return _audit_webhooks(args)
+        if args.action == "writes":
+            return _audit_writes(args)
+
         audit_parser.print_help()
         return 2
+
+    if args.command == "episodes":
+        return _episodes(args)
 
     if args.command == "eval":
         if args.action == "registry":

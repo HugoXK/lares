@@ -365,6 +365,7 @@ def rank_candidates(
     query_embedding: Optional[Sequence[float]] = None,
     embeddings: Optional[Mapping[str, Sequence[float]]] = None,
     candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
+    as_of: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Rank the pool and record why each candidate was selected or dropped.
 
@@ -373,12 +374,31 @@ def rank_candidates(
     that would overflow ``max_chars`` once something is selected, and stop at
     ``k``. The returned rows are the inspection payload; selected memories are
     touched exactly as before.
+
+    With ``as_of`` the pool is read as the store saw it at that instant: a
+    relic is eligible when its validity window covers ``as_of`` (so a relic
+    superseded later is still eligible, and one created later is not), rather
+    than when its status is currently ``active``. A tombstone is a refusal, not
+    a window: a tombstoned relic is excluded at every instant, so a historical
+    read cannot resurrect what the user asked to delete. ``tombstoned_at``
+    records when it went, not how far recall reaches; ``include_all`` is the
+    explicit every-status read.
     """
 
     pool = [
         memory
         for memory in memories
-        if memory.status == "active"
+        if (
+            (
+                memory.status != "tombstoned"
+                and memory.is_valid_at(as_of)
+            )
+            if as_of is not None
+            else (
+                memory.status == "active"
+                and memory.valid_from <= now
+            )
+        )
         and (branch is None or memory.branch_id == branch)
     ]
     query_tokens = _token_set(query)
@@ -487,6 +507,7 @@ def retrieve_with_candidates(
     query_embedding: Optional[Sequence[float]] = None,
     embeddings: Optional[Mapping[str, Sequence[float]]] = None,
     candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
+    as_of: Optional[float] = None,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them."""
 
@@ -503,6 +524,7 @@ def retrieve_with_candidates(
         query_embedding=query_embedding,
         embeddings=embeddings,
         candidate_limit=candidate_limit,
+        as_of=as_of,
     )
     by_id = {memory.id: memory for memory in pool}
     selected = [
@@ -534,6 +556,20 @@ class Memory:
     keywords: List[str] = field(default_factory=list)
     parent_id: Optional[str] = None
     meta: Dict[str, Any] = field(default_factory=dict)
+    # P10a temporal window. ``event_time`` is when the claimed thing happened
+    # (None when the speaker did not say); ``valid_from``/``valid_to`` are the
+    # half-open interval this relic is believed true in. ``valid_to`` is None
+    # while the relic is current and is set exactly once, by supersession.
+    event_time: Optional[float] = None
+    valid_from: Optional[float] = None
+    valid_to: Optional[float] = None
+    superseded_by: Optional[str] = None
+    temporal_confidence: float = 0.0
+    # When the user deleted the relic. A tombstone is a refusal from an instant
+    # on, not a window: a historical read before it still answers what the store
+    # believed then, and every read at or after it must not return the row. NULL
+    # on active/superseded rows and on rows tombstoned before this column existed.
+    tombstoned_at: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -546,6 +582,29 @@ class Memory:
             self.last_accessed_at = self.created_at
         if not self.last_decayed_at:
             self.last_decayed_at = self.created_at
+        if self.valid_from is None:
+            # A backfilled (pre-v15) row has no event time; its creation
+            # instant is the honest start of the window, so nothing is
+            # fabricated. A row with an event time is true from then on.
+            self.valid_from = (
+                self.event_time
+                if self.event_time is not None
+                else self.created_at
+            )
+        if self.valid_to is not None and self.valid_to < self.valid_from:
+            raise ValueError(
+                "memory window ends before it starts: "
+                f"{self.valid_to!r} < {self.valid_from!r}"
+            )
+        if not 0.0 <= float(self.temporal_confidence) <= 1.0:
+            raise ValueError(
+                "temporal_confidence must be within [0, 1]: "
+                f"{self.temporal_confidence!r}"
+            )
+        if self.status == "superseded" and not self.superseded_by:
+            # ``meta`` carried the pointer before v15; keep reading it so an
+            # old row and a new one answer the same question.
+            self.superseded_by = self.meta.get("superseded_by")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -557,6 +616,30 @@ class Memory:
 
     def touch(self, now: float) -> None:
         self.last_accessed_at = now
+
+    def is_valid_at(self, instant: float) -> bool:
+        """True when ``instant`` falls inside this relic's validity window."""
+
+        if self.valid_from > instant:
+            return False
+        return self.valid_to is None or instant < self.valid_to
+
+    def close_window(self, *, at: float, superseded_by: str) -> None:
+        """End the window at ``at`` and point at the relic that replaced it."""
+
+        if at < self.valid_from:
+            raise ValueError(
+                "cannot end a memory window before it starts: "
+                f"{at!r} < {self.valid_from!r}"
+            )
+        if self.valid_to is not None and self.valid_to != at:
+            raise ValueError(
+                f"memory {self.id} is already closed at {self.valid_to!r}"
+            )
+        self.valid_to = at
+        self.superseded_by = superseded_by
+        self.status = "superseded"
+        self.meta["superseded_by"] = superseded_by
 
 
 def new_memory(kind: str, text: str, **kwargs: Any) -> Memory:
@@ -747,11 +830,13 @@ def tombstone(
 
     if memory.status == "tombstoned":
         return memory
+    deleted_at = time.time() if now is None else float(now)
     memory.meta[UNDO_META_KEY] = {
-        "written_at": time.time() if now is None else float(now),
+        "written_at": deleted_at,
         "before": undo_snapshot(memory),
     }
     memory.status = "tombstoned"
+    memory.tombstoned_at = deleted_at
     memory.meta["tombstone_reason"] = reason
     return memory
 
@@ -830,6 +915,25 @@ def _jaccard(left: Set[str], right: Set[str]) -> float:
 
 
 @dataclass
+class WriteDecision:
+    """One admission outcome, recorded so a write can be explained later.
+
+    ``action`` is ``written``, ``skipped``, ``superseded`` or ``rejected``;
+    ``reason_code`` is the machine-readable why; ``scores`` keeps the numbers
+    the decision was made on. A rejected candidate carries no ``memory_id`` --
+    nothing was stored, which is exactly the fact the log has to preserve.
+    """
+
+    action: str
+    reason_code: str
+    text: str
+    memory_id: Optional[str] = None
+    supersedes: Optional[str] = None
+    scores: Dict[str, float] = field(default_factory=dict)
+    source_turn: int = 0
+
+
+@dataclass
 class WritePlan:
     """The reconciliation outcome for a batch of memory candidates."""
 
@@ -837,6 +941,77 @@ class WritePlan:
     superseded: List[Memory] = field(default_factory=list)
     refreshed: List[Memory] = field(default_factory=list)
     skipped: List[Dict[str, Any]] = field(default_factory=list)
+    decisions: List[WriteDecision] = field(default_factory=list)
+
+
+_DECISION_ACTIONS = ("written", "skipped", "superseded", "rejected")
+_TRUSTED_CORRECTION_TIERS = ("user_authored", "user_confirmed")
+
+
+def _candidate_memory(
+    candidate: Mapping[str, Any],
+    *,
+    branch_id: str,
+    source_turn: int,
+    source_id: Optional[str],
+    created_at: float,
+    meta: Dict[str, Any],
+) -> Memory:
+    """Validate one candidate and build its pending relic.
+
+    Raises ``ValueError`` when the candidate cannot honestly become a memory;
+    the caller turns that into a ``rejected`` decision instead of failing the
+    turn. The extractor is a plug-in now, so its output is untrusted input.
+    """
+
+    kind = candidate.get("kind", "fact")
+    if kind not in KINDS:
+        raise ValueError(f"unknown_kind:{kind!r}")
+    text = candidate.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("empty_text")
+    importance = candidate.get("importance", 0.5)
+    confidence = candidate.get("confidence", 0.6)
+    temporal_confidence = candidate.get("temporal_confidence", 0.0)
+    try:
+        importance = float(importance)
+        confidence = float(confidence)
+        temporal_confidence = float(temporal_confidence)
+    except (TypeError, ValueError):
+        raise ValueError("score_not_numeric") from None
+    if not 0.0 <= importance <= 1.0 or not 0.0 <= confidence <= 1.0:
+        raise ValueError("score_out_of_range")
+    if not 0.0 <= temporal_confidence <= 1.0:
+        raise ValueError("temporal_confidence_out_of_range")
+    event_time = candidate.get("event_time")
+    if event_time is not None:
+        try:
+            event_time = float(event_time)
+        except (TypeError, ValueError):
+            raise ValueError("event_time_not_numeric") from None
+    candidate_meta = dict(meta)
+    for key in (
+        "evidence",
+        "trust_tier",
+        "explicit_correction",
+        "pinned",
+        "corrects_id",
+    ):
+        if key in candidate:
+            candidate_meta[key] = candidate[key]
+    return new_memory(
+        str(kind),
+        text.strip(),
+        importance=importance,
+        confidence=confidence,
+        created_at=created_at,
+        branch_id=branch_id,
+        source_turn=source_turn,
+        source_id=source_id,
+        meta=candidate_meta,
+        event_time=event_time,
+        temporal_confidence=temporal_confidence,
+    )
 
 
 def plan_writes(
@@ -853,17 +1028,26 @@ def plan_writes(
 
     Deterministic write pipeline per MEMORY.md §3:
 
+    - a candidate that cannot become a memory (unknown kind, blank text, a
+      score outside [0, 1]) is rejected and recorded, never partially written;
     - exact or near-duplicate of an active memory of the same kind is skipped
       and the existing memory's importance/confidence is refreshed;
     - a preference flip (``I like X`` later ``I hate X``) supersedes the old
-      relic instead of leaving both active;
+      relic instead of leaving both active, and the old relic's temporal
+      window is closed at the new relic's ``valid_from``;
+    - a pinned relic is never superseded by an automatic extraction; only an
+      explicit user correction (trust tier ``user_authored`` or
+      ``user_confirmed``) can replace it;
     - everything else is a new write.
 
-    Superseding is an append-only status change; nothing is deleted.
+    Superseding is an append-only status change; nothing is deleted. Every
+    candidate -- including a rejected one -- yields exactly one admission
+    decision in ``plan.decisions``.
     """
 
     base_meta = dict(meta or {})
     plan = WritePlan()
+    now = created_at if created_at is not None else time.time()
 
     pool: List[Memory] = [
         memory for memory in existing if memory.status == "active"
@@ -871,31 +1055,52 @@ def plan_writes(
     batch_ids: Set[int] = set()
 
     for candidate in candidates:
-        pending = new_memory(
-            str(candidate.get("kind", "fact")),
-            str(candidate.get("text", "")),
-            importance=float(candidate.get("importance", 0.5)),
-            confidence=float(candidate.get("confidence", 0.6)),
-            created_at=created_at if created_at is not None else time.time(),
-            branch_id=branch_id,
-            source_turn=source_turn,
-            source_id=source_id,
-            meta=dict(base_meta),
-        )
+        raw = dict(candidate)
+        try:
+            pending = _candidate_memory(
+                raw,
+                branch_id=branch_id,
+                source_turn=source_turn,
+                source_id=source_id,
+                created_at=now,
+                meta=base_meta,
+            )
+        except (TypeError, ValueError) as exc:
+            plan.decisions.append(
+                WriteDecision(
+                    action="rejected",
+                    reason_code=str(exc).split(":")[0] or "invalid_candidate",
+                    text=str(raw.get("text") or ""),
+                    scores={},
+                    source_turn=source_turn,
+                )
+            )
+            continue
 
         duplicate: Optional[Memory] = None
-        contradictions: List[Memory] = []
+        duplicate_overlap = 0.0
         for other in pool:
             if other.kind != pending.kind:
                 continue
             if _normalize(other.text) == _normalize(pending.text):
                 duplicate = other
+                duplicate_overlap = 1.0
                 break
             other_tokens = set(other.keywords) | _token_set(other.text)
-            if _jaccard(_token_set(pending.text), other_tokens) >= NEAR_DUP_THRESHOLD:
+            overlap = _jaccard(_token_set(pending.text), other_tokens)
+            if overlap >= NEAR_DUP_THRESHOLD:
                 duplicate = other
+                duplicate_overlap = overlap
                 break
 
+        contradictions: List[Memory] = []
+        if duplicate is None:
+            corrected = pending.meta.get("corrects_id")
+            if isinstance(corrected, str) and corrected:
+                for other in pool:
+                    if other.id == corrected:
+                        contradictions.append(other)
+                        break
         if duplicate is None and pending.kind == "preference":
             polarity = _polarity(pending.text)
             if polarity is not None:
@@ -918,20 +1123,139 @@ def plan_writes(
             plan.skipped.append(
                 {"text": pending.text, "reason": "duplicate"}
             )
+            plan.decisions.append(
+                WriteDecision(
+                    action="skipped",
+                    reason_code=(
+                        "duplicate_exact"
+                        if duplicate_overlap >= 1.0
+                        else "duplicate_near"
+                    ),
+                    text=pending.text,
+                    memory_id=duplicate.id,
+                    scores={"overlap": round(duplicate_overlap, 6)},
+                    source_turn=source_turn,
+                )
+            )
             continue
 
+        explicit_correction = bool(pending.meta.get("explicit_correction")) and (
+            str(pending.meta.get("trust_tier") or "") in _TRUSTED_CORRECTION_TIERS
+        )
+        closable = [
+            old
+            for old in contradictions
+            if not (old.meta.get("pinned") and not explicit_correction)
+        ]
+        # A contradiction may only close a window that can actually be closed.
+        # Two shapes cannot be closed: a candidate explicitly dated before the
+        # window of the relic it contradicts (closing there would end the old
+        # memory before it starts), and a relic another candidate in this same
+        # batch already closed at a different instant. Refusing here keeps the
+        # write path total instead of letting ``close_window`` raise out of it
+        # (that used to turn a batch of contradictions into an HTTP 500); the
+        # statement is kept as a rejected decision and the batch still lands
+        # its winning candidate.
+        close_at_by_id = {
+            id(old): max(pending.valid_from, old.valid_from) for old in closable
+        }
+        predated = [
+            old
+            for old in closable
+            if pending.event_time is not None and pending.valid_from < old.valid_from
+        ]
+        closed_elsewhere = [
+            old
+            for old in closable
+            if old.valid_to is not None
+            and old.valid_to != close_at_by_id[id(old)]
+        ]
+        if predated or closed_elsewhere:
+            scores: Dict[str, float] = {
+                "event_time": round(float(pending.valid_from), 6)
+            }
+            if predated:
+                scores["window_start"] = round(
+                    float(min(old.valid_from for old in predated)), 6
+                )
+            if closed_elsewhere:
+                scores["window_end"] = round(
+                    float(min(old.valid_to for old in closed_elsewhere)), 6
+                )
+                scores["closing_at"] = round(
+                    float(min(close_at_by_id[id(old)] for old in closed_elsewhere)),
+                    6,
+                )
+            plan.decisions.append(
+                WriteDecision(
+                    action="rejected",
+                    reason_code="event_time_before_window",
+                    text=pending.text,
+                    scores=scores,
+                    source_turn=source_turn,
+                )
+            )
+            continue
+        superseded_here: List[Memory] = []
+        kept_pinned: List[Memory] = []
         for old in contradictions:
+            if old.meta.get("pinned") and not explicit_correction:
+                kept_pinned.append(old)
+                continue
             if id(old) in batch_ids and old in plan.writes:
                 plan.writes.remove(old)
-            old.status = "superseded"
-            old.meta["superseded_by"] = pending.id
+            # An implicit ``now`` candidate can still contradict a relic whose
+            # window was dated in the future: that relic was never true, so its
+            # window closes at its own start instead of before it.
+            close_at = max(pending.valid_from, old.valid_from)
+            old.close_window(at=close_at, superseded_by=pending.id)
             old.meta["supersede_reason"] = "contradiction"
             pending.meta.setdefault("contradicts", []).append(old.id)
             if old not in plan.superseded:
                 plan.superseded.append(old)
+                superseded_here.append(old)
+            plan.decisions.append(
+                WriteDecision(
+                    action="superseded",
+                    reason_code=(
+                        "user_correction" if explicit_correction else "preference_flip"
+                    ),
+                    text=old.text,
+                    memory_id=old.id,
+                    supersedes=pending.id,
+                    scores={
+                        "valid_to": float(old.valid_to or 0.0),
+                        "clamped": close_at != pending.valid_from,
+                    },
+                    source_turn=source_turn,
+                )
+            )
 
         plan.writes.append(pending)
         pool.append(pending)
         batch_ids.add(id(pending))
+        if superseded_here:
+            reason_code = "user_correction" if explicit_correction else "contradiction"
+        elif kept_pinned:
+            reason_code = "pinned_retained"
+        else:
+            reason_code = "new"
+        plan.decisions.append(
+            WriteDecision(
+                action="written",
+                reason_code=reason_code,
+                text=pending.text,
+                memory_id=pending.id,
+                supersedes=(
+                    superseded_here[0].id if superseded_here else None
+                ),
+                scores={
+                    "importance": round(pending.importance, 6),
+                    "confidence": round(pending.confidence, 6),
+                    "temporal_confidence": round(pending.temporal_confidence, 6),
+                },
+                source_turn=source_turn,
+            )
+        )
 
     return plan

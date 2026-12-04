@@ -48,8 +48,15 @@ from .auth import (
 )
 from .decision import DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
+from .episodes import (
+    DEFAULT_GAP_SECONDS,
+    DEFAULT_MAX_TURNS,
+    build_episode_rows,
+    episode_for_turn,
+    episodes_enabled,
+)
 from .errors import ApiError, BadRequest, Forbidden, LaresError
-from .extract import extract_memories
+from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
     AMBIGUOUS_FLOOR,
     GROUNDING_POLICY,
@@ -68,6 +75,7 @@ from .memory import (
     DEFAULT_HALF_LIFE,
     KINDS,
     Memory,
+    WriteDecision,
     WritePlan,
     fork,
     new_memory,
@@ -321,6 +329,10 @@ class ExtractionRecord:
     tenant_id: Optional[str] = None
     sampled: bool = True
     parent_span_id: Optional[str] = None
+    # The instant of the turn itself. A contradiction write happens
+    # before retrieval within the same turn, so the relic's window must
+    # start at the turn instant or the reply would not see it.
+    created_at: Optional[float] = None
 
 
 @dataclass
@@ -436,7 +448,7 @@ class App:
         policy_version: Optional[str] = None,
         model_version: Optional[str] = None,
         openai_models: Optional[Mapping[str, str]] = None,
-    ) -> None:
+        extractor: Optional[Extractor] = None,    ) -> None:
         self.token = token
         self.auth_secret = auth_secret
         self.stripe_webhook_secret = stripe_webhook_secret
@@ -467,6 +479,7 @@ class App:
         # configuration (``Config.policy_version`` / ``Config.model_name``) via
         # the factory; a directly constructed App falls back to the same
         # single sources rather than to a copy of the literal.
+        self.extractor: Extractor = extractor or HeuristicExtractor()
         self.policy_version = str(policy_version or GROUNDING_POLICY_VERSION)
         # Explicit model -> character mapping for the OpenAI-compatible
         # endpoint (#52). Deliberately in-process and tenant-scoped at lookup:
@@ -630,6 +643,7 @@ class App:
                 branch=branch,
                 query_embedding=query_embedding,
                 embeddings=embeddings,
+                as_of=now,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -916,7 +930,7 @@ class App:
 
     # --------------------------------------------------------------- extraction
     def _extraction_record(
-        self, context: Dict[str, Any], turn: int
+        self, context: Dict[str, Any], turn: int, now: Optional[float] = None
     ) -> ExtractionRecord:
         parent = current_trace()
         return ExtractionRecord(
@@ -930,6 +944,7 @@ class App:
             trace_id=current_trace_id(),
             tenant_id=current_tenant(),
             sampled=parent.sampled if parent is not None else True,
+            created_at=self.now() if now is None else float(now),
             parent_span_id=(
                 current_collector().current_span_id()
                 if current_collector() is not None
@@ -940,13 +955,20 @@ class App:
     def _plan_extraction(self, record: ExtractionRecord) -> WritePlan:
         """Plan the write pipeline without applying it."""
 
+        candidates = self.extractor.extract(
+            record.text,
+            turn=record.turn,
+            source_id=record.source_id,
+        )
         return plan_writes(
             self.repo.list_memories(record.character_id, record.branch_id),
-            extract_memories(record.text),
+            candidates,
             branch_id=record.branch_id,
             source_turn=record.turn,
             source_id=record.source_id,
-            created_at=self.now(),
+            created_at=(
+                record.created_at if record.created_at is not None else self.now()
+            ),
             meta={
                 "character_id": record.character_id,
                 "user_id": record.user_id,
@@ -963,8 +985,38 @@ class App:
             else contextlib.nullcontext()
         )
         with span_context as span:
-            for memory in plan.refreshed + plan.superseded + plan.writes:
+            for memory in plan.refreshed + plan.superseded:
                 self.repo.save_memory(memory)
+            saved: List[Memory] = []
+            for memory in plan.writes:
+                # A relic the pipeline claims came from this turn must carry
+                # the span it was read from (P08a). An adapter that breaks the
+                # contract costs that candidate, never the chat turn.
+                reason = evidence_error((memory.meta or {}).get("evidence"))
+                if reason is not None:
+                    plan.decisions = [
+                        decision
+                        for decision in plan.decisions
+                        if not (
+                            decision.action == "written"
+                            and decision.memory_id == memory.id
+                        )
+                    ]
+                    plan.decisions.append(
+                        WriteDecision(
+                            action="rejected",
+                            reason_code=reason,
+                            text=memory.text,
+                            scores={},
+                            source_turn=record.turn,
+                        )
+                    )
+                    continue
+                self.repo.save_memory(memory, require_evidence=True)
+                saved.append(memory)
+            plan.writes[:] = saved
+            self._record_write_decisions(plan, record)
+            self._link_episode_memories(record, plan.writes)
             self._embed_and_store(plan.writes)
 
             if plan.writes:
@@ -1119,6 +1171,237 @@ class App:
             created_at=self.now(),
         )
         record_decision(self.repo, decision, session_id=conversation_id)
+    def _record_write_decisions(self, plan: Any, record: ExtractionRecord) -> None:
+        """Persist one durable admission decision per candidate.
+
+        The table is the answer to "why was this written / why was it
+        dropped"; it is written in the same call as the write itself, so a
+        decision row can never describe a write that did not happen (or a
+        rejection that was silently retried).
+        """
+
+        tenant_id = record.tenant_id or current_tenant()
+        created_at = self.now()
+        for decision in plan.decisions:
+            self.repo.save_write_decision(
+                {
+                    "tenant_id": tenant_id,
+                    "character_id": record.character_id,
+                    "branch_id": record.branch_id,
+                    "memory_id": decision.memory_id,
+                    "conversation_id": record.conversation_id,
+                    "user_id": record.user_id,
+                    "action": decision.action,
+                    "reason_code": decision.reason_code,
+                    "text": decision.text,
+                    "scores": decision.scores,
+                    "supersedes": decision.supersedes,
+                    "source_turn": record.turn,
+                    "created_at": created_at,
+                }
+            )
+
+    # --------------------------------------------------------------- episodes
+    def ensure_episode(
+        self,
+        conversation_id: str,
+        turn: int,
+        record: Optional[ExtractionRecord] = None,
+        *,
+        tenant_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        branch_id: str = "main",
+        gap_seconds: float = DEFAULT_GAP_SECONDS,
+        max_turns: int = DEFAULT_MAX_TURNS,
+    ) -> Optional[Dict[str, Any]]:
+        """Segment the conversation and return the episode holding ``turn``.
+
+        Rebuilding is idempotent: the same message stream yields the same
+        rows and the same deterministic ids, so a rebuild reuses them instead
+        of growing the table. A rebuild only runs when the stored boundaries
+        differ from the computed ones.
+        """
+
+        if not episodes_enabled():
+            return None
+        if record is not None:
+            tenant_id = tenant_id or record.tenant_id
+            character_id = character_id or record.character_id
+            branch_id = record.branch_id
+        tenant = tenant_id or current_tenant()
+        rows = self._rebuild_episodes(
+            conversation_id,
+            tenant_id=tenant,
+            character_id=character_id,
+            branch_id=branch_id,
+            gap_seconds=gap_seconds,
+            max_turns=max_turns,
+        )["episodes"]
+        return episode_for_turn(rows, int(turn))
+
+    def _rebuild_episodes(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: str,
+        character_id: Optional[str],
+        branch_id: str,
+        gap_seconds: float = DEFAULT_GAP_SECONDS,
+        max_turns: int = DEFAULT_MAX_TURNS,
+    ) -> Dict[str, Any]:
+        messages = self.repo.list_messages(conversation_id)
+        rows = build_episode_rows(
+            conversation_id,
+            messages,
+            tenant_id=tenant_id,
+            character_id=character_id,
+            branch_id=branch_id,
+            gap_seconds=gap_seconds,
+            max_turns=max_turns,
+        )
+        existing = self.repo.list_episodes(conversation_id, tenant_id)
+
+        def signature(row: Dict[str, Any]) -> tuple:
+            return (
+                int(row["ordinal"]),
+                int(row["turn_start"]),
+                int(row["turn_end"]),
+                str(row["boundary_reason"]),
+            )
+
+        if [signature(row) for row in existing] != [signature(row) for row in rows]:
+            self.repo.delete_episodes(conversation_id, tenant_id)
+            for row in rows:
+                self.repo.save_episode(row)
+            # ``delete_episodes`` cascades into ``episode_memories``. The live
+            # path rebuilds on every appended turn (the last ``turn_end`` grows),
+            # so re-link every relic whose source message falls in the rebuilt
+            # ranges here instead of leaving only the current turn's links.
+            self._relink_episode_memories(
+                rows,
+                messages,
+                character_id=character_id,
+                branch_id=branch_id,
+            )
+        else:
+            rows = existing
+        return {"episodes": rows, "messages": messages}
+
+    def _relink_episode_memories(
+        self,
+        episodes: Sequence[Dict[str, Any]],
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        character_id: Optional[str],
+        branch_id: str,
+    ) -> int:
+        """Re-link relics to the episode whose turn range holds their source.
+
+        ``memory.source_id`` is the only durable link between a relic and the
+        message it came from, so a relic without one stays unlinked rather than
+        being guessed into an episode.
+        """
+
+        message_ids = {str(message.get("id")): message for message in messages}
+        if not message_ids:
+            return 0
+        pools = self.repo.list_memories(character_id, branch_id, include_all=True)
+        linked = 0
+        for row in episodes:
+            for message_id, message in message_ids.items():
+                turn = int(message.get("turn") or 0)
+                if not (int(row["turn_start"]) <= turn <= int(row["turn_end"])):
+                    continue
+                for memory in pools:
+                    if memory.source_id == message_id:
+                        self.repo.link_episode_memory(row["id"], memory.id)
+                        linked += 1
+        return linked
+
+    def _link_episode_memories(
+        self, record: ExtractionRecord, memories: Sequence[Memory]
+    ) -> None:
+        if not memories or not episodes_enabled():
+            return
+        episode = self.ensure_episode(record.conversation_id, record.turn, record)
+        if episode is None:
+            return
+        for memory in memories:
+            self.repo.link_episode_memory(episode["id"], memory.id)
+
+    def rebuild_episodes(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        branch_id: str = "main",
+        gap_seconds: float = DEFAULT_GAP_SECONDS,
+        max_turns: int = DEFAULT_MAX_TURNS,
+    ) -> Dict[str, Any]:
+        """Rebuild boundaries and relink relics to their episode.
+
+        Relinking uses ``memory.source_id``: the message id a relic was
+        extracted from is the only durable link between a relic and a turn, so
+        a relic whose source message is not in this conversation stays
+        unlinked rather than being guessed into an episode.
+        """
+
+        built = self._rebuild_episodes(
+            conversation_id,
+            tenant_id=tenant_id or current_tenant(),
+            character_id=character_id,
+            branch_id=branch_id,
+            gap_seconds=gap_seconds,
+            max_turns=max_turns,
+        )
+        linked = self._relink_episode_memories(
+            built["episodes"],
+            built["messages"],
+            character_id=character_id,
+            branch_id=branch_id,
+        )
+        return {"episodes": built["episodes"], "linked": linked}
+
+    # ---------------------------------------------------------- as-of reads
+    def retrieve_as_of(
+        self,
+        character_id: str,
+        branch: str,
+        text: str,
+        as_of: float,
+        *,
+        k: int = 4,
+        max_chars: int = 800,
+    ) -> Dict[str, Any]:
+        """Read the store as it was at ``as_of`` and rank against it.
+
+        A relic superseded after ``as_of`` is still eligible; one created after
+        it is not. Nothing is touched: a historical view must not move
+        ``last_accessed_at``.
+        """
+
+        try:
+            instant = float(as_of)
+        except (TypeError, ValueError):
+            raise BadRequest("as_of must be a finite number")
+        if instant != instant or instant in (float("inf"), float("-inf")):
+            raise BadRequest("as_of must be a finite number")
+        pool = self.repo.list_memories(character_id, branch, as_of=instant)
+        selected, candidates = retrieve_with_candidates(
+            pool,
+            text,
+            instant,
+            k=k,
+            max_chars=max_chars,
+            branch=branch,
+            as_of=instant,
+        )
+        return {
+            "as_of": instant,
+            "memories": [memory.to_dict() for memory in selected],
+            "candidates": candidates,
+        }
 
     def _apply_extraction(self, record: ExtractionRecord) -> Dict[str, Any]:
         """Run the agent-path write pipeline for one settled turn.
@@ -1157,7 +1440,7 @@ class App:
                 self._finish_trace(linked)
 
     def _contradiction_extraction(
-        self, context: Dict[str, Any], turn: int
+        self, context: Dict[str, Any], turn: int, now: Optional[float] = None
     ) -> Optional[Dict[str, Any]]:
         """Pre-apply a contradiction flip so the reply sees the store's view.
 
@@ -1168,7 +1451,7 @@ class App:
 
         if self.async_extraction:
             return None
-        record = self._extraction_record(context, turn)
+        record = self._extraction_record(context, turn, now)
         plan = self._plan_extraction(record)
         if not plan.superseded:
             return None
@@ -1823,7 +2106,7 @@ class App:
                 **self._no_claims(SUPPORT_REPLY),
             }
 
-        extraction = self._contradiction_extraction(context, context["turn"])
+        extraction = self._contradiction_extraction(context, context["turn"], now)
         candidates: List[Dict[str, Any]] = []
         used = self._retrieve_memories(
             context["character"]["id"],
@@ -1953,7 +2236,7 @@ class App:
             return handle
 
         with capture_trace(trace):
-            extraction = self._contradiction_extraction(context, context["turn"])
+            extraction = self._contradiction_extraction(context, context["turn"], now)
             candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
                 context["character"]["id"],
