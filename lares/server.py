@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
@@ -48,6 +49,29 @@ from .tracing import (
 
 JSON_HEADERS = {"Content-Type": "application/json; charset=utf-8"}
 access_logger = logging.getLogger("lares.access")
+
+# The reference console is an allowlisted set of files, not a document root.
+# An exact-path allowlist makes traversal impossible and keeps `/v1/*` on the
+# service layer's bearer guard.
+WEB_ROOT = Path(__file__).with_name("web")
+WEB_ASSETS = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/assets/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/assets/styles.css": ("styles.css", "text/css; charset=utf-8"),
+}
+WEB_SECURITY_HEADERS = {
+    # No inline script/style and no network destination beyond this origin:
+    # the console cannot load a CDN, a font, or a telemetry pixel.
+    "Content-Security-Policy": (
+        "default-src 'self'; base-uri 'none'; form-action 'self'; "
+        "frame-ancestors 'none'; img-src 'self' data:; script-src 'self'; "
+        "style-src 'self'; connect-src 'self'"
+    ),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+}
 
 DSAR_ENDPOINTS = "/v1/dsar/{user_id}/export and /v1/dsar/{user_id}/erase"
 PUBLIC_BIND_FLAG = "--allow-unauthenticated-public"
@@ -225,6 +249,10 @@ class _Handler(BaseHTTPRequestHandler):
 
         if self.command == "OPTIONS":
             self._send_text(204, "", origin=origin)
+            return
+
+        if parsed.path in WEB_ASSETS and self.command in ("GET", "HEAD"):
+            self._serve_web(parsed.path, origin=origin)
             return
 
         timer = Timer(
@@ -477,6 +505,24 @@ class _Handler(BaseHTTPRequestHandler):
         self._common_headers(None, origin, None)
         self.end_headers()
         self.wfile.write(data)
+
+    def _serve_web(self, path: str, *, origin: Optional[str]) -> None:
+        """Serve one allowlisted console asset without authentication."""
+
+        name, content_type = WEB_ASSETS[path]
+        try:
+            data = (WEB_ROOT / name).read_bytes()
+        except OSError:
+            self._send_text(404, "asset unavailable\n", origin=origin)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self._common_headers(None, origin, WEB_SECURITY_HEADERS)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def _send_stream(
         self,

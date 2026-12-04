@@ -655,5 +655,210 @@ class MetricsLabelTests(unittest.TestCase):
         self.assertIn("unmatched", labels)
 
 
+class ReferenceConsoleTests(unittest.TestCase):
+    """The static console is public; every API route keeps its bearer guard."""
+
+    TOKEN = "console-token"
+
+    def setUp(self):
+        self.server = LaresServer(App(token=self.TOKEN), port=0)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def _request(self, method, path, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(method, path, headers=dict(headers or {}))
+        response = connection.getresponse()
+        raw = response.read()
+        response_headers = {key.lower(): value for key, value in response.getheaders()}
+        status = response.status
+        connection.close()
+        return status, raw.decode("utf-8"), response_headers
+
+    def test_console_and_assets_are_public(self):
+        status, body, headers = self._request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["content-type"])
+        self.assertIn("No Lares yet", body)
+        self.assertIn('id="gate-form"', body)
+        self.assertIn("Bearer token", body)
+        self.assertIn("default-src 'self'", headers["content-security-policy"])
+        self.assertEqual(headers["x-frame-options"], "DENY")
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertNotIn(self.TOKEN, body)
+
+        status, script, headers = self._request("GET", "/assets/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", headers["content-type"])
+        self.assertIn("Authorization", script)
+
+        status, styles, headers = self._request("GET", "/assets/styles.css")
+        self.assertEqual(status, 200)
+        self.assertIn("text/css", headers["content-type"])
+        self.assertTrue(styles)
+
+    def test_api_still_requires_the_bearer_token(self):
+        status, body, _ = self._request("GET", "/v1/characters")
+        self.assertEqual(status, 401)
+        self.assertIn("missing bearer token", body)
+
+        status, body, _ = self._request(
+            "GET",
+            "/v1/characters",
+            headers={"Authorization": f"Bearer {self.TOKEN}"},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("items", json.loads(body))
+
+    def test_asset_allowlist_rejects_traversal_and_unknown_paths(self):
+        for path in (
+            "/assets/../server.py",
+            "/assets/%2e%2e/server.py",
+            "/assets/",
+            "/server.py",
+        ):
+            status, body, _ = self._request("GET", path)
+            # Anonymous callers hit the bearer guard before routing; the point
+            # is that no path can escape the allowlist and return source text.
+            self.assertIn(status, (401, 404), path)
+            self.assertNotIn("WEB_ROOT", body)
+            self.assertNotIn("def _serve_web", body)
+
+            status, _, _ = self._request(
+                "GET", path, headers={"Authorization": f"Bearer {self.TOKEN}"}
+            )
+            self.assertEqual(status, 404, path)
+
+    def test_console_round_trip_fills_the_ribbon(self):
+        auth = {"Authorization": f"Bearer {self.TOKEN}"}
+
+        def call(method, path, payload=None):
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", self.port, timeout=5
+            )
+            body = None if payload is None else json.dumps(payload)
+            headers = dict(auth)
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            raw = response.read().decode("utf-8")
+            status = response.status
+            connection.close()
+            return status, json.loads(raw) if raw else None
+
+        status, who = call("GET", "/v1/auth/me")
+        self.assertEqual(status, 200)
+        self.assertIn("sub", who)
+
+        status, character = call(
+            "POST",
+            "/v1/characters",
+            {"name": "Aurelia", "greeting": "You're back."},
+        )
+        self.assertEqual(status, 201, character)
+
+        status, conversation = call(
+            "POST", "/v1/conversations", {"character_id": character["id"]}
+        )
+        self.assertEqual(status, 201, conversation)
+        status, reply = call(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "I prefer tea over coffee."},
+        )
+        self.assertEqual(status, 200, reply)
+        self.assertIn("reply", reply)
+
+        status, messages = call(
+            "GET", f"/v1/conversations/{conversation['id']}/messages?limit=100"
+        )
+        self.assertEqual(status, 200)
+        roles = {message["role"] for message in messages["items"]}
+        self.assertEqual(roles, {"user", "assistant"})
+        for message in messages["items"]:
+            for field in ("text", "turn", "created_at"):
+                self.assertIn(field, message)
+
+        status, memories = call(
+            "GET",
+            f"/v1/characters/{character['id']}/memories?status=all&limit=100",
+        )
+        self.assertEqual(status, 200)
+        written = [
+            memory
+            for memory in memories["items"]
+            if memory["source_turn"] == reply["turn"]
+        ]
+        self.assertTrue(written)
+        relic = written[0]
+        for field in (
+            "id",
+            "kind",
+            "text",
+            "importance",
+            "confidence",
+            "status",
+            "branch_id",
+            "source_turn",
+        ):
+            self.assertIn(field, relic)
+        self.assertEqual(relic["status"], "active")
+
+        status, body = call("DELETE", f"/v1/memories/{relic['id']}")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["memory"]["status"], "tombstoned")
+        self.assertIn("deleted_at", body["memory"]["meta"])
+
+        status, memories = call(
+            "GET",
+            f"/v1/characters/{character['id']}/memories?status=all&limit=100",
+        )
+        self.assertEqual(status, 200)
+        tombstone = next(
+            memory for memory in memories["items"] if memory["id"] == relic["id"]
+        )
+        self.assertEqual(tombstone["status"], "tombstoned")
+        self.assertIn("deleted_at", tombstone["meta"])
+
+    def test_console_makes_no_external_request(self):
+        for path in ("/", "/assets/app.js", "/assets/styles.css"):
+            status, body, _ = self._request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertNotIn("http://", body, path)
+            self.assertNotIn("https://", body, path)
+            self.assertNotIn("//cdn", body, path)
+
+    def test_console_uses_the_public_api_and_escapes_text(self):
+        _, script, _ = self._request("GET", "/assets/app.js")
+        for endpoint in (
+            "/v1/auth/me",
+            "/v1/characters",
+            "/v1/conversations",
+            "/messages",
+            "/memories?status=all",
+        ):
+            self.assertIn(endpoint, script)
+        self.assertIn("Authorization", script)
+        self.assertIn("textContent", script)
+        for unsafe in ("innerHTML", "outerHTML", "document.write", "eval(", "localStorage"):
+            self.assertNotIn(unsafe, script)
+
+    def test_forgotten_relics_render_as_tombstones(self):
+        _, body, _ = self._request("GET", "/")
+        self.assertIn("dated tombstones", body)
+        _, script, _ = self._request("GET", "/assets/app.js")
+        self.assertIn("tombstoned", script)
+        self.assertIn("dataset.memoryId", script)
+
+
 if __name__ == "__main__":
     unittest.main()

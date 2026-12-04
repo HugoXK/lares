@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="Lares reference console: a shelf of Lares, each room a grounded conversation with its relic ribbon.">
+  <link rel="icon" href="data:,">
+  <title>Lares · the Lararium</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#shelf-heading">Skip to the Lararium</a>
+
+  <header class="masthead">
+    <p class="wordmark">Lares</p>
+    <p class="tagline">A shelf of Lares. Open one to enter its room.</p>
+    <p id="status" class="status" role="status" aria-live="polite">Not connected</p>
+  </header>
+
+  <main id="app">
+  <section id="gate" class="gate" aria-labelledby="gate-title">
+    <h1 id="gate-title">Enter the Lararium</h1>
+    <p class="note">
+      A <strong>Lar</strong> is a character you keep. A <strong>relic</strong> is a
+      memory that character carries. This page is a client of the service: it never
+      embeds a token and never talks to another origin.
+    </p>
+    <form id="gate-form" class="stack" novalidate>
+      <label for="token">Bearer token</label>
+      <input id="token" name="token" type="password" autocomplete="off"
+             spellcheck="false" aria-describedby="token-help">
+      <p id="token-help" class="fine">
+        Kept in this tab's memory only. It is never written to the page, the URL,
+        or the access log.
+      </p>
+      <p id="gate-error" class="error" role="alert" hidden></p>
+      <button type="submit">Connect</button>
+    </form>
+    <button id="local-mode" type="button" class="link">
+      Continue on a token-free local server
+    </button>
+    <p class="fine">
+      A token-free local server accepts requests without credentials. A
+      token-protected server refuses them with 401.
+    </p>
+  </section>
+
+  <section id="console" class="console" hidden>
+    <section class="shelf" aria-labelledby="shelf-heading">
+      <h1 id="shelf-heading" tabindex="-1">Lararium</h1>
+      <p class="note">Your Lares, newest first.</p>
+      <ul id="shelf-list" class="shelf-list"></ul>
+      <p id="shelf-empty" class="empty" hidden>No Lares yet. Create the first one below.</p>
+
+      <form id="lar-form" class="stack">
+        <h2>Create a Lar</h2>
+        <label for="lar-name">Name</label>
+        <input id="lar-name" name="name" required maxlength="80" autocomplete="off">
+        <label for="lar-description">Description</label>
+        <textarea id="lar-description" name="description" rows="2" maxlength="400"></textarea>
+        <label for="lar-greeting">First words</label>
+        <input id="lar-greeting" name="greeting" maxlength="400" autocomplete="off">
+        <button type="submit">Create</button>
+        <p id="lar-error" class="error" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <section id="room" class="room" aria-labelledby="room-title" hidden>
+      <header class="room-head">
+        <h2 id="room-title" tabindex="-1">Room</h2>
+        <div class="room-tools">
+          <label class="visually-hidden" for="conversation-select">Conversation page</label>
+          <select id="conversation-select" hidden></select>
+          <button id="new-conversation" type="button">New page</button>
+        </div>
+      </header>
+      <ol id="transcript" class="transcript" aria-live="polite" aria-relevant="additions"></ol>
+      <form id="composer" class="composer">
+        <label for="draft">Write to <span id="draft-to">your Lar</span></label>
+        <textarea id="draft" name="text" rows="3" maxlength="2000" required></textarea>
+        <p class="fine">Drafts stay with their conversation for this tab.</p>
+        <button type="submit" id="send">Send</button>
+        <p id="room-error" class="error" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <aside id="ribbon" class="ribbon" aria-labelledby="ribbon-title" hidden>
+      <h2 id="ribbon-title" tabindex="-1">Relics</h2>
+      <p id="ribbon-for" class="note"></p>
+      <p class="fine">A relic is a memory. Forgotten relics stay as dated tombstones.</p>
+      <ul id="relic-list" class="relic-list"></ul>
+      <p id="ribbon-empty" class="empty" hidden>No relics from this turn yet.</p>
+    </aside>
+  </section>
+  </main>
+
+  <noscript>
+    <p class="error">This reference console needs JavaScript enabled.</p>
+  </noscript>
+</body>
+</html>

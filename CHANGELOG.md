@@ -5,6 +5,13 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Reference console (P62 slice 1, #66)**: `lares/web/` is served at `/` and
+  `/assets/*` by the existing Python server with an exact asset allowlist and a
+  same-origin CSP. Create a Lar, chat in its room with a per-conversation draft,
+  and open the relic ribbon under a reply; forgotten relics render as dated
+  tombstones. The page keeps the bearer token in tab memory, sends it only in
+  the `Authorization` header, never embeds it in HTML or the URL, and `/v1/*`
+  keeps its bearer guard. No Node or build step.
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
 - **Persistence**: `Repository` port with `InMemoryRepository`,

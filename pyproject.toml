@@ -55,7 +55,14 @@ ignore = ["E501"]
 quote-style = "double"
 
 [tool.setuptools.package-data]
-lares = ["py.typed", "openapi.json", "adversarial_cases.json"]
+lares = [
+    "py.typed",
+    "openapi.json",
+    "adversarial_cases.json",
+    "web/index.html",
+    "web/app.js",
+    "web/styles.css",
+]
 
 [tool.coverage.run]
 source = ["lares"]

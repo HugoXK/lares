@@ -65,6 +65,7 @@ ecosystem; the bridge skeleton lives in
 - [How it works](#how-it-works)
 - [Architecture](#architecture)
 - [Quick start](#quick-start)
+- [Reference console](#reference-console)
 - [Command line](#command-line)
 - [Configuration](#configuration)
 - [HTTP API](#http-api)
@@ -401,6 +402,21 @@ docker compose up --build
 
 The image runs as a non-root user, stores data in `/data`, and healthchecks
 `/health`.
+
+### Reference console
+
+`lares serve` also serves the reference console at `/` from `lares/web/` — no
+Node and no build step. Open `http://127.0.0.1:8787/`, enter the same bearer
+token, create a Lar, chat in its room with a per-conversation draft, and open
+the relic ribbon under any reply. Forgotten relics stay visible as dated
+tombstones.
+
+The page keeps the token in tab memory, sends it only in the `Authorization`
+header, and renders every server string as text. `/v1/*` keeps its bearer guard:
+on a token-protected server the "local server" path gets `401`, never an
+implicit session. The HTML, CSS, and JavaScript ship in the wheel, and the
+same-origin CSP forbids external scripts, styles, fonts, images, and
+connections.
 
 ### Postgres
 
@@ -822,6 +838,7 @@ Docker image, and runs the repository contract against `postgres:16`.
 | `lares/payments.py` | billing ledger + Stripe webhook verification |
 | `lares/config.py`, `lares/factory.py` | environment + composition root |
 | `lares/openapi.json` | OpenAPI 3 document |
+| `lares/web/` | dependency-free reference console (HTML/CSS/JS) |
 | `tests/` | 289 `unittest` tests with fakes |
 | `docs/` | design, architecture, API, memory, persona, operations, safety |
 | `examples/` | SillyTavern V2 sample card |
