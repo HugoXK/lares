@@ -731,6 +731,59 @@ visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
 
+## Evidence bundles
+
+A claim about a finished feature is only checkable if it pins what was measured
+and where. `lares evidence create` writes two files — `bundle.json` and
+`bundle.sig` — into a directory, and `lares evidence verify` recomputes the
+hash and the signature from what is on disk. Bundles are referenced from a PR
+by path and are **not** committed to the repo.
+
+```sh
+export LARES_EVIDENCE_KEY=<hex>            # or LARES_EVIDENCE_KEY_FILE=/path/to/key
+lares evidence create --feature P00 --commit "$(git rev-parse HEAD)" \
+  --metric 'recall@5=0.72:0.91' --replay 'make bench' \
+  --limitation 'judge labels are calibrated on 120 cases' --out /tmp/ev
+lares evidence verify /tmp/ev                # verified P00 @ <sha>
+```
+
+The payload carries `version`, `feature`, `commit`, `config_hash`, `metrics`,
+`replay`, `known_limitations` and `created_at`. The signature is
+`hmac-sha256:<hex>` over `lares.decision.canonical_json` of that payload — the
+same canonicalisation the decision journal uses, so a reader can recompute what
+was signed. Only the standard library is involved: no third-party signing
+stack, no network call, and the key never enters the bundle.
+
+`verify` checks in a fixed order and always names the field that disagreed:
+
+| failure | message names |
+| --- | --- |
+| directory absent or unreadable | `directory` |
+| `bundle.json` is not JSON | `bundle` |
+| a field is missing, or an unsigned field was added | that field |
+| `commit` differs from `git rev-parse HEAD` (or `--commit`) | `commit` |
+| there is no checkout and no `--commit` | `commit` (fails closed) |
+| `config_hash` differs from `--config` | `config_hash` |
+| the payload was edited after signing | `signature` |
+| no key is configured | `key` |
+
+Exit status is `1` on any failure and `0` on success, which is what a CI gate
+reads. `--json` prints the verified payload instead of the one-line summary.
+
+The tree binding fails closed: outside a git checkout with no `--commit` there
+is nothing to compare the bundle against, so `verify` exits `1` rather than
+printing `verified` for a check it never ran. `--signature-only` is the
+explicit opt-out for the case where the tree really is out of scope.
+
+Two limits are worth stating plainly. This is **integrity, not identity**: the
+MAC proves the payload was not edited after signing, and since signer and
+checker hold the same key, anyone who can verify can also sign — it stops
+tampering, not a dishonest signer. And the key must be at least 16 bytes, so a
+one-character `LARES_EVIDENCE_KEY` is refused instead of signing with it.
+The `commit` check runs before the signature check on purpose: a bundle edited
+only in its `commit` field is more usefully reported as "built for a different
+tree" than as "bad signature".
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the
