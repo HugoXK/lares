@@ -17,6 +17,15 @@ record.
   min_age, matrix_version}` - no evidence, birth date, or name. `Policy(teen)` forces the sexual screen on,
   labels `teen`, and widens proactive quiet to 21:00-08:00; `teen=False` is
   byte-identical to today.
+- **Release boundary (#331)**: `release` no longer needs `publish-pypi` — a refused upload could skip `gh release create` and freeze the release
+  planner on an `unreleased-tag` that never resolves. The workflow now
+  builds the Release from `build`/`attest`/`sign` alone and reports the PyPI
+  outcome in a `report-pypi` job's run summary, so a failure is visible and
+  not fatal. Stability is decided by the ref class (`GITHUB_REF_TYPE == tag`
+  and `GITHUB_REF` on `refs/tags/vX.Y.Z`) and never by `github.ref_name` or a
+  dispatch `version`; a dispatch may retry a tag only when `inputs.version`
+  equals that ref, and `gh release create` uses `--verify-tag` on the ref name.
+  `scripts/check_release_workflow.py` pins the boundary.
 - **Decision audit trail (#73)**: `decision.recorded` events now cover all
   three P0 decision points — memory write, retrieval, and safety refusal — with
   the memory-write record naming the rows it wrote. Retrieval records the

@@ -26,6 +26,35 @@ def run_checker(path):
     )
 
 
+def job_names(text):
+    """Every 2-space-indented job name in the workflow file."""
+
+    return re.findall(r"(?m)^  ([A-Za-z0-9_-]+):\s*$", text)
+
+
+def needs_map(text):
+    """Map each job name to the set of jobs its ``needs:`` list names."""
+
+    lines = text.splitlines()
+    starts = [
+        (index, match.group(1))
+        for index, line in enumerate(lines)
+        for match in [re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)]
+        if match
+    ]
+    bounds = [index for index, _ in starts] + [len(lines)]
+    result = {}
+    for position, (start, name) in enumerate(starts):
+        block = "\n".join(lines[start:bounds[position + 1]])
+        match = re.search(r"(?m)^\s+needs:\s*\[([^\]]*)\]", block)
+        result[name] = (
+            {item.strip() for item in match.group(1).split(",") if item.strip()}
+            if match
+            else set()
+        )
+    return result
+
+
 class ReleaseWorkflowInvariantTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -50,6 +79,222 @@ class ReleaseWorkflowInvariantTests(unittest.TestCase):
         match = re.search(r"(?m)^.*docker/login-action@\S+.*$", self.text)
         self.assertIsNotNone(match, "login action anchor is missing")
         return match.group(0)
+
+    def test_release_needs_excludes_pypi(self):
+        """PyPI is a report, not a gate: the Release must not wait for it.
+
+        The release planner reads GitHub Releases. When `release` needed
+        `publish-pypi`, one refused upload (an expired trusted publisher, an
+        index outage) skipped `gh release create` while the tag stayed, and the
+        planner never advanced again.
+        """
+
+        needs = needs_map(self.text)
+        self.assertEqual(needs["release"], {"build", "attest", "sign", "stable"})
+        self.assertNotIn("publish-pypi", needs["release"])
+
+    def test_every_needs_target_exists(self):
+        """A `needs:` naming a job that is not in the file blocks the run."""
+
+        names = set(job_names(self.text))
+        self.assertIn("release", names)
+        for job, targets in needs_map(self.text).items():
+            for target in sorted(targets - names):
+                self.fail(f"{job} needs {target}, which is not a job in this file")
+
+    def test_pypi_result_reported_without_gating_release(self):
+        """`publish-pypi` is depended on by a reporter, never by the Release."""
+
+        needs = needs_map(self.text)
+        dependants = {job for job, targets in needs.items() if "publish-pypi" in targets}
+        self.assertEqual(dependants, {"report-pypi"})
+        self.assertIn("publish-pypi", needs["report-pypi"])
+
+        # And the lint catches the regression that started all this: putting
+        # the upload back in front of the Release must fail, not pass quietly.
+        path = self.mutate(
+            "    needs: [build, attest, sign, stable]\n",
+            "    needs: [build, attest, sign, stable, publish-pypi]\n",
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("skips the GitHub Release", result.stderr)
+
+    def test_quoted_needs_entries_do_not_hide_the_upload(self):
+        """`needs: ['publish-pypi']` must fail the lint, not just the exact-set test.
+
+        YAML lets a job id be quoted. A checker that only strips whitespace
+        reads ``'publish-pypi'`` as a different id and exits 0, which is a pin
+        that decorates rather than guards.
+        """
+
+        for entry in ("'publish-pypi'", '"publish-pypi"'):
+            with self.subTest(entry=entry):
+                path = self.mutate(
+                    "    needs: [build, attest, sign, stable]\n",
+                    f"    needs: [build, attest, sign, stable, {entry}]\n",
+                )
+                result = run_checker(path)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("skips the GitHub Release", result.stderr)
+
+        # Quoted guards are still guards: the check must not reward a style.
+        path = self.mutate(
+            "    needs: [build, attest, sign, stable]\n",
+            "    needs: [ build , attest , sign , 'stable' , ]\n",
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_checker_fails_when_release_needs_reformat_hides_stable(self):
+        """Jobs, spacing and indentation are style; a dropped `stable` is not."""
+
+        path = self.mutate(
+            "    needs: [build, attest, sign, stable]\n",
+            "    needs:\n      - build\n      - attest\n      - sign\n",
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("stable", result.stdout + result.stderr)
+
+    def _stable_decision_line(self):
+        """The single `=~` line in the `stable` job that decides stability."""
+
+        block = self.text.split("\n  stable:\n", 1)[1].split("\n  publish-pypi:\n", 1)[0]
+        lines = [line.strip().removesuffix("; then").rstrip(";").rstrip() for line in block.splitlines() if "=~" in line]
+        self.assertEqual(len(lines), 1, lines)
+        return lines[0]
+
+    def test_stable_compares_the_full_tag_ref(self):
+        """`refs/heads/v0.2.0` and `refs/tags/v0.2.0` share a `ref_name` (#332)."""
+
+        guard = (
+            'if [[ "${GITHUB_REF_TYPE}" == "tag" && '
+            '"${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]'
+        )
+        decision_line = self._stable_decision_line()
+        self.assertEqual(decision_line, guard)
+
+        # (a) the short name is back: a branch named like a version is stable.
+        path = self.mutate(
+            guard,
+            'if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]',
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("GITHUB_REF", result.stdout + result.stderr)
+
+        # (b) the full ref is compared without the `refs/tags/` anchor, so a
+        # branch ref can match a tag-shaped suffix.
+        path = self.mutate(
+            '"${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$',
+            '"${GITHUB_REF}" =~ v[0-9]+\\.[0-9]+\\.[0-9]+$',
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("refs/tags/", result.stdout + result.stderr)
+
+        # (c) the dispatch input decides stability again: `version: v0.2.0`
+        # from any branch publishes a stable Release (#336 reopened #332).
+        path = self.mutate(
+            guard,
+            'if [[ "${VERSION}" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]',
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("VERSION", result.stdout + result.stderr)
+
+    def test_publish_pypi_gate_is_pinned(self):
+        """Deleting `publish-pypi`'s own `if:` must fail the lint (probe M4)."""
+
+        # The first occurrence is `publish-pypi`'s; `release` keeps its own.
+        path = self.mutate(
+            "    if: needs.stable.outputs.stable == 'true'\n", "", count=1
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("publish-pypi does not gate on stable", result.stdout + result.stderr)
+
+    def test_a_branch_shaped_ref_is_not_stable(self):
+        """`refs/heads/v0.2.0` must not satisfy the stable guard either."""
+
+        path = self.mutate(
+            '"${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$',
+            '"${GITHUB_REF}" =~ ^refs/heads/v[0-9]+\\.[0-9]+\\.[0-9]+$',
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("refs/tags/", result.stdout + result.stderr)
+
+    def test_a_dispatch_version_must_match_the_ref(self):
+        """`inputs.version` may retry a tag, not name an arbitrary one (#336)."""
+
+        guard = (
+            'if [[ -n "${REQUESTED_VERSION}" && '
+            '"${REQUESTED_VERSION}" != "${GITHUB_REF_NAME}" ]]; then\n'
+            '            echo "::error::inputs.version'
+        )
+        self.assertIn(guard, self.text)
+        path = self.mutate(
+            guard,
+            'if false; then\n            echo "::error::inputs.version',
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("inputs.version", result.stdout + result.stderr)
+
+    def test_release_is_named_after_the_ref_not_the_input(self):
+        """`gh release create "${VERSION}"` would create a tag that may not exist."""
+
+        path = self.mutate(
+            'gh release create "${GITHUB_REF_NAME}" --verify-tag',
+            'gh release create "${VERSION}" --verify-tag',
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("GITHUB_REF_NAME", result.stdout + result.stderr)
+
+    def test_report_pypi_always_is_pinned(self):
+        """Deleting `if: always()` must fail the lint, not stay 18/18 green."""
+
+        path = self.mutate("    if: always()\n", "")
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("report-pypi", result.stdout + result.stderr)
+
+    def test_gh_release_create_verifies_the_tag(self):
+        path = self.mutate('gh release create "${GITHUB_REF_NAME}" --verify-tag', 'gh release create "${GITHUB_REF_NAME}"')
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("--verify-tag", result.stdout + result.stderr)
+
+    def test_release_guard_ignores_a_step_level_if(self):
+        """A decoy step-level `if:` must not stand in for the job-level one."""
+
+        path = os.path.join(self.tmp.name, "release.yml")
+        text = self.text.replace(
+            "    needs: [build, attest, sign, stable]\n"
+            "    if: needs.stable.outputs.stable == 'true'\n",
+            "    needs: [build, attest, sign, stable]\n    if: always()\n",
+        )
+        text = text.replace(
+            "    steps:\n"
+            "      - uses: actions/download-artifact@"
+            "d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0\n"
+            "        with:\n"
+            "          path: artifacts/\n",
+            "    steps:\n"
+            "      - if: needs.stable.outputs.stable == 'true'\n"
+            "        uses: actions/download-artifact@"
+            "d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0\n"
+            "        with:\n"
+            "          path: artifacts/\n",
+        )
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("does not gate on stable", result.stdout + result.stderr)
 
     def test_checker_passes_on_the_committed_workflow(self):
         result = run_checker(WORKFLOW)
@@ -123,13 +368,104 @@ class ReleaseWorkflowInvariantTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("logs in to ghcr.io", result.stdout + result.stderr)
 
+    def test_release_is_guarded_by_the_stable_job(self):
+        """#332: an rc tag or a branch dispatch must not create a Release.
+
+        `needs` alone is not the guard: on a branch dispatch `stable` still runs
+        and emits `stable=false`, so the `if:` is load-bearing too. All three
+        removals must fail the lint, or the pin is hollow.
+        """
+
+        needs = needs_map(self.text)
+        self.assertIn("stable", needs["release"])
+        self.assertRegex(
+            self.text,
+            r"(?s)release:.*?needs: \[build, attest, sign, stable\]"
+            r".*?if: needs\.stable\.outputs\.stable == 'true'",
+        )
+
+        # (a) `stable` leaves `needs`.
+        path = self.mutate(
+            "    needs: [build, attest, sign, stable]\n",
+            "    needs: [build, attest, sign]\n",
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("stable", result.stdout + result.stderr)
+
+        # (b) the need stays, the `if:` goes. `stable` is still all over the
+        # file (the `stable` job, `publish-pypi`), so only a job-scoped
+        # assertion can catch this one.
+        path = self.mutate(
+            "    needs: [build, attest, sign, stable]\n"
+            "    if: needs.stable.outputs.stable == 'true'\n",
+            "    needs: [build, attest, sign, stable]\n",
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("does not gate on stable", result.stdout + result.stderr)
+
+        # (c) both removals together, the shape the blocking head had.
+        path = self.mutate(
+            "    needs: [build, attest, sign, stable]\n"
+            "    if: needs.stable.outputs.stable == 'true'\n",
+            "    needs: [build, attest, sign]\n",
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("stable", result.stdout + result.stderr)
+
+        # (d) a condition that is present but unconditional must still fail.
+        path = self.mutate(
+            "    needs: [build, attest, sign, stable]\n"
+            "    if: needs.stable.outputs.stable == 'true'\n",
+            "    needs: [build, attest, sign, stable]\n    if: always()\n",
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("does not gate on stable", result.stdout + result.stderr)
+
+    def test_checker_accepts_an_equivalently_spelled_release_gate(self):
+        """Quoting and `${{ }}` wrapping are style, not a weaker guard."""
+
+        path = self.mutate(
+            "    needs: [build, attest, sign, stable]\n"
+            "    if: needs.stable.outputs.stable == 'true'\n",
+            "    needs: [build, attest, sign, stable]\n"
+            '    if: ${{ needs.stable.outputs.stable == "true" }}\n',
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_checker_reads_needs_written_as_a_block_sequence(self):
+        """A reformat to `needs:` + `- job` lines must not hide `publish-pypi`."""
+
+        path = self.mutate(
+            "    needs: [build, attest, sign, stable]\n",
+            "    needs:\n      - build\n      - attest\n      - sign\n"
+            "      - stable\n      - publish-pypi\n",
+        )
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("skips the GitHub Release", result.stderr)
+
     def test_publish_is_guarded_by_a_stable_release_condition(self):
-        self.assertIn(r"^v[0-9]+\.[0-9]+\.[0-9]+$", self.text)
+        self.assertIn(r"^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$", self.text)
         self.assertIn("needs.stable.outputs.stable == 'true'", self.text)
         self.assertRegex(
             self.text,
             r"(?s)publish-pypi:.*?if: needs\.stable\.outputs\.stable == 'true'",
         )
+
+    def test_stable_job_decides_from_the_ref_not_a_name(self):
+        block = self.text.split("\n  stable:\n", 1)[1].split("\n  publish-pypi:\n", 1)[0]
+        self.assertIn("GITHUB_REF_TYPE", block)
+        self.assertIn('"tag"', block)
+        self.assertIn("${GITHUB_REF}", block)
+        for line in block.splitlines():
+            if "=~" in line:
+                self.assertNotIn("GITHUB_REF_NAME", line)
+                self.assertNotIn("VERSION", line)
 
     def test_ci_workflow_exposes_a_callable_interface(self):
         with open(CI_WORKFLOW, encoding="utf-8") as handle:
