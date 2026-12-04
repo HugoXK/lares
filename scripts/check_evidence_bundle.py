@@ -107,6 +107,12 @@ def git(*args: str) -> subprocess.CompletedProcess:
     )
 
 
+def checked_out_head() -> str:
+    """The commmit this job actually has, which is the only one git can answer about."""
+
+    return git("rev-parse", "HEAD").stdout.strip()
+
+
 def ancestry(path: str, head: str) -> Tuple[bool, str, str]:
     """Did this bundle attest to code the PR still has, and only that code?"""
 
@@ -124,13 +130,43 @@ def ancestry(path: str, head: str) -> Tuple[bool, str, str]:
         # best a bundle can do; it also keeps the gate usable outside a git
         # checkout, where ancestry cannot be asked at all.
         return True, "", ""
+    if git("rev-parse", "--verify", "--quiet", f"{head}^{{commit}}").returncode != 0:
+        # The event's sha can name an object this checkout does not have: a
+        # `pull_request` run is checked out at whatever the workflow asked for,
+        # and the merge ref is a different commit from the head. Comparing
+        # against the commit that is actually here is the honest question, and
+        # it is strictly narrower - the diff still has to be evidence only.
+        checked_out = checked_out_head()
+        if not checked_out:
+            return (
+                False,
+                "commit",
+                f"neither `{head}` nor the checked-out commit is available to git",
+            )
+        print(
+            f"evidence gate: `{head}` is not in this checkout; comparing against the "
+            f"checked-out commit `{checked_out}` instead",
+            file=sys.stderr,
+        )
+        head = checked_out
     if git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}").returncode != 0:
         return (
             False,
             "commit",
             f"`{commit}` is not in this checkout, so its ancestry cannot be checked",
         )
-    if git("merge-base", "--is-ancestor", commit, head).returncode != 0:
+    ancestor = git("merge-base", "--is-ancestor", commit, head)
+    if ancestor.returncode not in (0, 1):
+        # 1 means "no"; anything else means git could not answer, and calling
+        # that "not an ancestor" would hide a broken checkout behind a verdict.
+        detail = (ancestor.stderr or "").strip().splitlines()
+        return (
+            False,
+            "commit",
+            f"git could not compare `{commit}` with `{head}`: "
+            f"{detail[-1] if detail else f'exit {ancestor.returncode}'}",
+        )
+    if ancestor.returncode == 1:
         return False, "commit", f"`{commit}` is not an ancestor of the PR head `{head}`"
     changed = git("diff", "--name-only", f"{commit}..{head}").stdout.splitlines()
     ok, offenders = evidence_only(changed, path)
