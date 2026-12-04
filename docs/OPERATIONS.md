@@ -846,6 +846,12 @@ Fixes #329
 Evidence-Bundle: scratch/evidence/329
 ```
 
+The job needs `LARES_EVIDENCE_KEY` as a repository secret: the bundle is signed
+with HMAC, so verification without the key is impossible by construction, and a
+missing secret fails the gate naming `key` rather than passing it. The key is
+created with `gh secret set LARES_EVIDENCE_KEY` and held by whoever builds
+bundles; sharing it is what lets a reviewer verify a bundle at all.
+
 The job is a no-op for every other PR - if none of the closed issues carries
 `audit:required`, it prints `evidence gate: pass` / `... skipped` and exits 0
 without looking for a bundle, which is why it can be required from day one.

@@ -151,6 +151,13 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn("PR_BODY: ${{ github.event.pull_request.body }}", self.text)
         self.assertIn("GITHUB_SHA: ${{ github.event.pull_request.head.sha }}", self.text)
 
+    def test_the_job_gets_the_evidence_key(self):
+        # Without it `lares evidence verify` fails on `key` and the gate can
+        # never pass - #349 shipped exactly that bug.
+        self.assertIn(
+            "LARES_EVIDENCE_KEY: ${{ secrets.LARES_EVIDENCE_KEY }}", self.text
+        )
+
     def test_the_job_can_read_issue_labels(self):
         self.assertIn("issues: read", self.text)
         self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", self.text)
