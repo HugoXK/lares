@@ -11,8 +11,10 @@ and hard to notice:
 5. ``publish-pypi`` depends on the CI ``gate`` job, so a tag cannot publish
    without the tests;
 6. the GHCR write path: ``attest`` and ``sign`` carry ``packages: write`` and
-   ``sign`` logs in to ``ghcr.io`` before ``cosign sign``, so the attestation
-   and the signature are actually uploaded instead of failing at the registry;
+   each logs in to ``ghcr.io`` on its own runner before it pushes —
+   ``attest`` before ``push-to-registry``, ``sign`` before ``cosign sign`` —
+   so the attestation and the signature are actually uploaded instead of
+   failing at the registry;
 7. the release boundary: ``release`` needs ``build``/``attest``/``sign`` and
    ``stable`` and never ``publish-pypi``, and its own body carries
    ``if: needs.stable.outputs.stable == 'true'`` (the condition is what stops
@@ -279,6 +281,25 @@ def failures(text: str) -> List[str]:
         problems.append(
             "the sign job never logs in to ghcr.io, so cosign cannot upload the signature"
         )
+    # The attestation was unpinned: without a login on its own runner,
+    # ``push-to-registry`` dies with 'No credentials found for registry
+    # ghcr.io' after a successful build (#342, review of #343).
+    attest = job_block(text, "attest")
+    if attest and re.search(r"(?m)^\s+packages:\s*write\b", attest):
+        login = re.search(
+            r"(?m)^\s+- uses: docker/login-action@|docker login ghcr\.io", attest
+        )
+        push_at = attest.find("push-to-registry:")
+        if login is None:
+            problems.append(
+                "the attest job never logs in to ghcr.io, so push-to-registry "
+                "fails with 'No credentials found for registry ghcr.io'"
+            )
+        elif push_at >= 0 and login.start() > push_at:
+            problems.append(
+                "the attest job logs in to ghcr.io after it pushes the "
+                "attestation, so the push is still unauthenticated"
+            )
     publish = job_block(text, "publish-pypi")
     if not publish:
         problems.append("the publish-pypi job is missing")
