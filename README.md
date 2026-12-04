@@ -455,6 +455,7 @@ Retries, a secondary provider, and embeddings are configured separately; see
 | `lares audit retrieval --turn <id>` | exact score breakdown for one turn's citations |
 | `lares audit turn --turn <id>` | reply, citations, scores, and unsupported-claim flags |
 | `lares audit memory --user <id>` | every memory edit, deletion, undo, and actor |
+| `lares audit inbox --user <id>` | inbox transitions, states, and conversions |
 | `lares bench --suite grounding` | unsupported-claim precision gate (>= 0.8) |
 | `lares bench --suite controls` | forget-topic precision, undo, and pattern match gate |
 | `lares bench --suite inbox` | inbox dedupe, snooze, convert, and cursor gate |

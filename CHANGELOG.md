@@ -132,6 +132,7 @@ record.
   `character_unavailable` instead of stranding the item. The table is covered
   by DSAR export/erase on InMemory, SQLite, and Postgres, and `lares bench
   --suite inbox` gates dedupe, snooze, convert, ordering, and cursors.
+  `lares audit inbox --user` lists the transition ledger.
 - **Auth**: static bearer token and HMAC-signed session tokens.
 - **Security (#19)**: session issuance is principal-bound — anonymous sessions
   are fixed to the `default` tenant/`anonymous` subject, member sessions must

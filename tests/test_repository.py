@@ -87,6 +87,128 @@ class RepositoryContract:
                 {"user_id": "u1", "pattern": "x" * 201}
             )
 
+    def test_inbox_contract(self):
+        base = {
+            "tenant_id": "t1",
+            "user_id": "u1",
+            "character_id": "lar_1",
+            "decision_id": "pro_1",
+            "kind": "check_in",
+            "title": "Hello",
+            "body": "A check-in",
+            "memory_ids": ["mem_1", "mem_2"],
+            "created_at": 1.0,
+        }
+        first = self.repo.save_inbox_item(base)
+        self.assertTrue(first["id"].startswith("ibx_"))
+        self.assertEqual(first["state"], "unread")
+        self.assertEqual(first["memory_ids"], ["mem_1", "mem_2"])
+
+        # Same (tenant, user, decision) updates content and keeps lifecycle.
+        self.repo.update_inbox_item(
+            first["id"], "t1", {"state": "read", "read_at": 2.0}
+        )
+        again = self.repo.save_inbox_item(
+            {**base, "title": "Updated", "body": "Updated body"}
+        )
+        self.assertEqual(again["id"], first["id"])
+        self.assertEqual(again["title"], "Updated")
+        self.assertEqual(again["state"], "read")
+        self.assertEqual(again["read_at"], 2.0)
+
+        # Another tenant is a separate item, and reads are tenant-scoped.
+        other = self.repo.save_inbox_item({**base, "tenant_id": "t2"})
+        self.assertNotEqual(other["id"], first["id"])
+        self.assertIsNone(self.repo.get_inbox_item(first["id"], tenant_id="t2"))
+        self.assertEqual(
+            self.repo.count_inbox_items(tenant_id="t2", user_id="u1"), 1
+        )
+
+        for index in range(2, 5):
+            self.repo.save_inbox_item(
+                {**base, "decision_id": f"pro_{index}", "created_at": float(index)}
+            )
+        page_one = self.repo.list_inbox_items(
+            tenant_id="t1", user_id="u1", limit=2
+        )
+        self.assertEqual([row["created_at"] for row in page_one["items"]], [4.0, 3.0])
+        self.assertTrue(page_one["next_cursor"])
+        page_two = self.repo.list_inbox_items(
+            tenant_id="t1",
+            user_id="u1",
+            cursor=page_one["next_cursor"],
+            limit=2,
+        )
+        self.assertEqual([row["created_at"] for row in page_two["items"]], [2.0, 1.0])
+        self.assertIsNone(page_two["next_cursor"])
+
+        # Snooze release is one bounded update and preserves the item.
+        snoozed = self.repo.update_inbox_item(
+            first["id"],
+            "t1",
+            {"state": "snoozed", "snoozed_until": 10.0},
+        )
+        self.assertEqual(snoozed["state"], "snoozed")
+        self.assertEqual(self.repo.release_snoozed_inbox_items("t1", "u1", 9.0), 0)
+        self.assertEqual(self.repo.release_snoozed_inbox_items("t1", "u1", 10.0), 1)
+        released = self.repo.get_inbox_item(first["id"], tenant_id="t1")
+        self.assertEqual(released["state"], "unread")
+        self.assertIsNone(released["snoozed_until"])
+        self.assertEqual(
+            self.repo.count_inbox_items(
+                tenant_id="t1", user_id="u1", state="unread"
+            ),
+            4,
+        )
+
+        with self.assertRaises(BadRequest):
+            self.repo.update_inbox_item(first["id"], "t1", {"body": "no"})
+        self.assertIsNone(
+            self.repo.update_inbox_item("missing", "t1", {"state": "read"})
+        )
+
+    def test_inbox_conversion_contract(self):
+        item = self.repo.save_inbox_item(
+            {
+                "tenant_id": "t1",
+                "user_id": "u1",
+                "character_id": "lar_1",
+                "decision_id": "pro_convert",
+                "kind": "check_in",
+                "title": "Convert me",
+                "created_at": 1.0,
+            }
+        )
+        conversation = {
+            "id": "conv_inbox",
+            "character_id": "lar_1",
+            "user_id": "u1",
+            "branch_id": "main",
+            "parent_id": None,
+            "turn": 0,
+            "created_at": 2.0,
+            "tenant_id": "t1",
+        }
+        first = self.repo.convert_inbox_item(
+            item["id"], "t1", conversation, 2.0
+        )
+        self.assertTrue(first["created"])
+        self.assertEqual(first["item"]["state"], "converted")
+        self.assertEqual(
+            first["item"]["converted_conversation_id"], "conv_inbox"
+        )
+        self.assertIsNotNone(self.repo.get_conversation("conv_inbox"))
+
+        second = self.repo.convert_inbox_item(
+            item["id"],
+            "t1",
+            {**conversation, "id": "conv_should_not_exist"},
+            3.0,
+        )
+        self.assertFalse(second["created"])
+        self.assertEqual(second["conversation"]["id"], "conv_inbox")
+        self.assertIsNone(self.repo.get_conversation("conv_should_not_exist"))
+
     def test_hard_delete_memory_removes_embedding(self):
         memory = new_memory(
             "fact", "forget me", meta={"character_id": "lar_1", "user_id": "u"}

@@ -1044,6 +1044,143 @@ def _audit_turn(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_inbox(args: argparse.Namespace) -> int:
+    """List inbox transitions and conversions for one user, newest first."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        events = repository.list_events(
+            owner_id=str(args.user), limit=max(0, int(args.limit))
+        )
+    finally:
+        repository.close()
+    rows = [
+        event
+        for event in events
+        if str(event.get("type") or "").startswith("inbox.")
+    ]
+
+    def item_ids(event_type: str) -> set:
+        return {
+            str((event.get("payload") or {}).get("item_id"))
+            for event in rows
+            if event.get("type") == event_type
+            and (event.get("payload") or {}).get("item_id")
+        }
+
+    items = {
+        str((event.get("payload") or {}).get("item_id"))
+        for event in rows
+        if (event.get("payload") or {}).get("item_id")
+    }
+    created = item_ids("inbox.item_created")
+    opens = item_ids("inbox.read")
+    conversions = item_ids("inbox.converted")
+    dismissals = item_ids("inbox.dismissed")
+    snoozes = item_ids("inbox.snoozed")
+    denominator = len(items)
+
+    def rate(part: set) -> float:
+        return len(part) / denominator if denominator else 0.0
+
+    created_at_by_item = {}
+    for event in rows:
+        if event.get("type") != "inbox.item_created":
+            continue
+        payload = event.get("payload") or {}
+        item_id = payload.get("item_id")
+        if not item_id:
+            continue
+        created_at_by_item[item_id] = min(
+            float(event.get("created_at") or 0.0),
+            created_at_by_item.get(item_id, float("inf")),
+        )
+    latencies = []
+    for event in rows:
+        if event.get("type") != "inbox.read":
+            continue
+        payload = event.get("payload") or {}
+        item_id = payload.get("item_id")
+        if item_id in created_at_by_item:
+            delta = float(event.get("created_at") or 0.0) - created_at_by_item[item_id]
+            latencies.append(max(0.0, delta))
+    latencies.sort()
+
+    def percentile(values, fraction: float) -> float:
+        if not values:
+            return 0.0
+        index = min(len(values) - 1, max(0, int(round((len(values) - 1) * fraction))))
+        return values[index]
+
+    deliveries = [
+        event
+        for event in rows
+        if event.get("type") == "inbox.item_created"
+        and (event.get("payload") or {}).get("item_id")
+    ]
+    duplicates = (
+        (len(deliveries) - len(created)) / len(deliveries) if deliveries else 0.0
+    )
+    metrics = {
+        "events": len(rows),
+        "items": denominator,
+        "open_rate": rate(opens),
+        "convert_rate": rate(conversions),
+        "dismiss_rate": rate(dismissals),
+        "snooze_rate": rate(snoozes),
+        "time_to_open_p50": percentile(latencies, 0.50),
+        "time_to_open_p95": percentile(latencies, 0.95),
+        "duplicate_rate": duplicates,
+    }
+
+    if args.json:
+        print(
+            json.dumps(
+                {"user": str(args.user), "metrics": metrics, "events": rows},
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    print(f"user        {args.user}")
+    print(f"events      {len(rows)}")
+    print(
+        "metrics     open={open_rate:.3f} convert={convert_rate:.3f} "
+        "dismiss={dismiss_rate:.3f} snooze={snooze_rate:.3f}".format(**metrics)
+    )
+    if latencies:
+        print(
+            "latency     time_to_open_p50={:.1f}s p95={:.1f}s".format(
+                metrics["time_to_open_p50"], metrics["time_to_open_p95"]
+            )
+        )
+    else:
+        print("latency     time_to_open unavailable")
+    print(
+        "duplicates  {:.3f} ({} deliveries / {} items)".format(
+            metrics["duplicate_rate"], len(deliveries), denominator
+        )
+    )
+    for event in rows:
+        payload = event.get("payload") or {}
+        line = "{}  {:<24} item={} state={} action={}".format(
+            int(event.get("created_at") or 0),
+            event.get("type"),
+            payload.get("item_id") or "-",
+            payload.get("state") or "-",
+            payload.get("action") or "-",
+        )
+        if payload.get("conversation_id"):
+            line += " conversation={}".format(payload["conversation_id"])
+        line += " decision={}".format(payload.get("decision_id") or "-")
+        print(line)
+    return 0
+
+
 def _audit_memory(args: argparse.Namespace) -> int:
     """List memory activity recorded for one user, newest first."""
 
@@ -1330,6 +1467,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_memory_parser.add_argument("--limit", type=int, default=200)
     audit_memory_parser.add_argument("--json", action="store_true")
 
+    audit_inbox_parser = audit_sub.add_parser(
+        "inbox", help="inbox transitions and conversions for a user"
+    )
+    audit_inbox_parser.add_argument("--user", required=True)
+    audit_inbox_parser.add_argument("--limit", type=int, default=200)
+    audit_inbox_parser.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.command == "demo":
         return demo()
@@ -1458,6 +1602,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_turn(args)
         if args.action == "memory":
             return _audit_memory(args)
+        if args.action == "inbox":
+            return _audit_inbox(args)
         audit_parser.print_help()
         return 2
 

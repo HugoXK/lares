@@ -3367,7 +3367,8 @@ class App:
             try:
                 self._require_character(character_id)
             except ApiError:
-                # A removed character must not strand an actionable item.
+                # A removed character must not strand an actionable item: mark
+                # it and keep it readable/dismissible instead of hiding it.
                 if item.get("state") != "character_unavailable":
                     updated = self.repo.update_inbox_item(
                         item["id"],
@@ -3375,12 +3376,16 @@ class App:
                         {"state": "character_unavailable", "snoozed_until": None},
                     )
                     item = updated or item
-                raise ApiError(
-                    409,
-                    "character_unavailable",
-                    "the inbox item's character is no longer available",
-                )
         return item
+
+    @staticmethod
+    def _require_convertible(item: Dict[str, Any]) -> None:
+        if item.get("state") == "character_unavailable":
+            raise ApiError(
+                409,
+                "character_unavailable",
+                "the inbox item's character is no longer available",
+            )
 
     def _append_inbox_event(
         self,
@@ -3404,6 +3409,7 @@ class App:
                 "input_hash": inbox_input_hash(item),
                 "state": item.get("state"),
                 "character_id": item.get("character_id"),
+                "conversation_id": item.get("converted_conversation_id"),
                 "policy": "inbox-lifecycle",
                 "policy_version": "1",
                 "action": action,
@@ -3486,7 +3492,12 @@ class App:
                 "item": public_inbox_item(item, now=self.now()),
                 "changed": False,
             }
-        if item.get("state") not in ("unread", "read", "snoozed"):
+        if item.get("state") not in (
+            "unread",
+            "read",
+            "snoozed",
+            "character_unavailable",
+        ):
             raise ApiError(
                 409, "invalid_state", "inbox item cannot be dismissed"
             )
@@ -3515,6 +3526,7 @@ class App:
     ) -> Dict[str, Any]:
         payload = payload or {}
         item = self._inbox_item(item_id)
+        self._require_convertible(item)
         if item.get("state") not in ("unread", "read", "snoozed"):
             raise ApiError(409, "invalid_state", "inbox item cannot be snoozed")
         now = self.now()
@@ -3557,6 +3569,7 @@ class App:
 
     def convert_inbox_item(self, item_id: str) -> Dict[str, Any]:
         item = self._inbox_item(item_id)
+        self._require_convertible(item)
         if item.get("state") == "converted" and item.get(
             "converted_conversation_id"
         ):

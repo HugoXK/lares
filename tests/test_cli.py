@@ -78,6 +78,25 @@ class TraceCliTests(unittest.TestCase):
         )
         app.post_message(conversation["id"], {"text": "I prefer tea."})
         app.post_message(conversation["id"], {"text": "Do I like tea?"})
+        decision = app.decide_proactive(
+            {
+                "candidates": [
+                    {
+                        "kind": "check_in",
+                        "relationship_gain": 0.9,
+                        "event_value": 0.9,
+                        "interruption_cost": 0.1,
+                        "cost": 0.1,
+                    }
+                ],
+                "state": {"quiet": [0, 0], "sent_today": 0},
+                "character_id": character["id"],
+                "user_id": conversation["user_id"],
+            },
+            now=12 * 3600,
+        )
+        app.read_inbox_item(decision["inbox_item"]["id"])
+        app.convert_inbox_item(decision["inbox_item"]["id"])
         self.turn_id = turn_key(conversation["id"], 1)
         self.reply_turn_id = turn_key(conversation["id"], 2)
         repository.save_turn_retrieval(
@@ -241,6 +260,37 @@ class TraceCliTests(unittest.TestCase):
         self.assertIn("user        keeper", output)
         self.assertIn("memory.written", output)
 
+    def test_audit_inbox_lists_transitions_and_conversions(self):
+        code, output = self._run(["audit", "inbox", "--user", "keeper", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(output)
+        events = payload["events"]
+        metrics = payload["metrics"]
+        types = [event["type"] for event in events]
+        self.assertTrue(events)
+        self.assertTrue(all(event.startswith("inbox.") for event in types))
+        self.assertIn("inbox.item_created", types)
+        self.assertIn("inbox.read", types)
+        self.assertIn("inbox.converted", types)
+        self.assertEqual(metrics["items"], 1)
+        self.assertEqual(metrics["open_rate"], 1.0)
+        self.assertEqual(metrics["convert_rate"], 1.0)
+        self.assertEqual(metrics["duplicate_rate"], 0.0)
+        for event in events:
+            self.assertEqual(event["payload"]["policy"], "inbox-lifecycle")
+            self.assertTrue(event["payload"]["decision_id"])
+            self.assertTrue(event["payload"]["input_hash"])
+
+    def test_audit_inbox_text_renders_state_and_conversation(self):
+        code, output = self._run(["audit", "inbox", "--user", "keeper"])
+        self.assertEqual(code, 0)
+        self.assertIn("user        keeper", output)
+        self.assertIn("metrics     open=1.000 convert=1.000", output)
+        self.assertIn("duplicates  0.000", output)
+        self.assertIn("inbox.converted", output)
+        self.assertIn("state=converted", output)
+        self.assertIn("conversation=conv_", output)
+
     def test_bench_controls_passes_the_gate(self):
         code, output = self._run(["bench", "--suite", "controls"])
         self.assertEqual(code, 0)
@@ -254,6 +304,25 @@ class TraceCliTests(unittest.TestCase):
         self.assertTrue(report["passed"])
         self.assertEqual(report["undo_rate"], 1.0)
         self.assertEqual(report["pattern_accuracy"], 1.0)
+
+    def test_bench_inbox_passes_the_lifecycle_gate(self):
+        code, output = self._run(["bench", "--suite", "inbox"])
+        self.assertEqual(code, 0)
+        self.assertIn("inbox", output)
+        self.assertIn("dedupe=1.000", output)
+        self.assertIn("result     PASS", output)
+
+    def test_bench_inbox_json_reports_components(self):
+        code, output = self._run(["bench", "--suite", "inbox", "--json"])
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertEqual(report["result"], "PASS")
+        self.assertEqual(report["failed"], 0)
+        self.assertEqual(report["pass_rate"], 1.0)
+        self.assertEqual(
+            {case["group"] for case in report["details"]},
+            {"dedupe", "snooze", "cursor", "order", "convert", "dismiss"},
+        )
 
 
 class OutboxDispatchCliTests(unittest.TestCase):

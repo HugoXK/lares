@@ -3041,35 +3041,21 @@ class SqliteRepository:
 
     def save_inbox_item(self, record: Dict[str, Any]) -> Dict[str, Any]:
         value = normalize_item(record)
+        # One atomic upsert closes the redelivery race: a concurrent writer can
+        # never see "missing" twice and then collide on the unique key. State
+        # and timestamps are intentionally absent from DO UPDATE so a
+        # redelivery cannot un-read or re-open the user's item.
         with self._lock:
-            row = self._fetchone(
-                "SELECT * FROM inbox_items WHERE tenant_id = ? "
-                "AND user_id = ? AND decision_id = ?",
-                (value["tenant_id"], value["user_id"], value["decision_id"]),
-            )
-            if row is not None:
-                value["id"] = row["id"]
-                self._execute(
-                    "UPDATE inbox_items SET kind = ?, title = ?, body = ?, "
-                    "memory_ids_json = ? WHERE id = ?",
-                    (
-                        value["kind"],
-                        value["title"],
-                        value["body"],
-                        json.dumps(value["memory_ids"], ensure_ascii=False),
-                        value["id"],
-                    ),
-                )
-                row = self._fetchone(
-                    "SELECT * FROM inbox_items WHERE id = ?", (value["id"],)
-                )
-                return self._inbox_item_row(row)
             self._execute(
                 "INSERT INTO inbox_items "
                 "(id, tenant_id, user_id, character_id, decision_id, kind, "
                 "title, body, memory_ids_json, state, created_at, read_at, "
                 "snoozed_until, converted_conversation_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (tenant_id, user_id, decision_id) DO UPDATE SET "
+                "kind = excluded.kind, title = excluded.title, "
+                "body = excluded.body, "
+                "memory_ids_json = excluded.memory_ids_json",
                 (
                     value["id"],
                     value["tenant_id"],
@@ -3087,7 +3073,12 @@ class SqliteRepository:
                     value["converted_conversation_id"],
                 ),
             )
-        return copy.deepcopy(value)
+            row = self._fetchone(
+                "SELECT * FROM inbox_items WHERE tenant_id = ? "
+                "AND user_id = ? AND decision_id = ?",
+                (value["tenant_id"], value["user_id"], value["decision_id"]),
+            )
+        return self._inbox_item_row(row)
 
     def get_inbox_item(
         self, item_id: str, tenant_id: Optional[str] = None

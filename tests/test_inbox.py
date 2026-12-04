@@ -1,3 +1,7 @@
+import os
+import sqlite3
+import tempfile
+import threading
 import unittest
 
 from lares.app import App
@@ -180,6 +184,50 @@ class InboxAppTests(unittest.TestCase):
     def setUp(self):
         self.clock = Clock(1000.0)
         self.app, self.character = make_app(self.clock)
+
+    def test_cursor_is_stable_when_a_newer_item_arrives(self):
+        older = decide(
+            self.app, self.character["id"], now=12 * 3600
+        )["inbox_item"]["id"]
+        middle = decide(
+            self.app, self.character["id"], now=12 * 3600 + 1
+        )["inbox_item"]["id"]
+        newest = decide(
+            self.app, self.character["id"], now=12 * 3600 + 2
+        )["inbox_item"]["id"]
+
+        first = self.app.dispatch("GET", "/v1/inbox?limit=2")[1]
+        self.assertEqual(
+            [item["id"] for item in first["items"]], [newest, middle]
+        )
+
+        # A concurrent insert is newer than the cursor, so it cannot shift or
+        # duplicate the older page: keyset pagination, not offset.
+        decide(self.app, self.character["id"], now=12 * 3600 + 3)
+        second = self.app.dispatch(
+            "GET", f"/v1/inbox?limit=2&cursor={first['next_cursor']}"
+        )[1]
+        self.assertEqual([item["id"] for item in second["items"]], [older])
+        self.assertIsNone(second["next_cursor"])
+
+    def test_each_converted_item_owns_exactly_one_conversation(self):
+        items = [
+            decide(self.app, self.character["id"])["inbox_item"]["id"]
+            for _ in range(3)
+        ]
+        conversations = set()
+        for item_id in items:
+            first = self.app.convert_inbox_item(item_id)
+            second = self.app.convert_inbox_item(item_id)
+            self.assertEqual(
+                first["conversation"]["id"], second["conversation"]["id"]
+            )
+            conversations.add(first["conversation"]["id"])
+        self.assertEqual(len(conversations), len(items))
+        self.assertEqual(
+            len(self.app.list_conversations(self.character["id"])),
+            len(items),
+        )
 
     def test_invalid_item_payload_does_not_write_a_decision(self):
         for extra in (
@@ -425,14 +473,32 @@ class InboxAppTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(payload["error"]["code"], "bad_request")
 
-    def test_character_removal_is_explicit(self):
+    def test_character_removal_is_explicit_but_still_clearable(self):
         item = decide(self.app, self.character["id"])["inbox_item"]
         self.app.repo.characters.pop(self.character["id"])
+
         status, payload = self.app.dispatch("GET", f"/v1/inbox/{item['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["item"]["state"], "character_unavailable")
+        self.assertEqual(
+            self.app.repo.get_inbox_item(item["id"])["state"],
+            "character_unavailable",
+        )
+
+        status, payload = self.app.dispatch(
+            "POST", f"/v1/inbox/{item['id']}/convert"
+        )
         self.assertEqual(status, 409)
         self.assertEqual(payload["error"]["code"], "character_unavailable")
-        stored = self.app.repo.get_inbox_item(item["id"])
-        self.assertEqual(stored["state"], "character_unavailable")
+        with self.assertRaises(ApiError) as caught:
+            self.app.snooze_inbox_item(item["id"], {"seconds": 60})
+        self.assertEqual(caught.exception.code, "character_unavailable")
+
+        status, payload = self.app.dispatch(
+            "POST", f"/v1/inbox/{item['id']}/dismiss"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["item"]["state"], "dismissed")
 
     def test_dsar_export_and_erase_include_inbox(self):
         decide(self.app, self.character["id"])
@@ -541,6 +607,48 @@ class InboxAuthorizationTests(unittest.TestCase):
 
 
 class InboxPersistenceTests(unittest.TestCase):
+    def test_existing_database_gets_the_inbox_table_on_open(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "lares.db")
+        repo = SqliteRepository(path)
+        repo.close()
+        connection = sqlite3.connect(path)
+        try:
+            connection.execute("DROP TABLE inbox_items")
+            connection.commit()
+            names = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+        finally:
+            connection.close()
+        self.assertNotIn("inbox_items", names)
+
+        reopened = SqliteRepository(path)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.schema_version(), 8)
+        item = reopened.save_inbox_item(
+            {
+                "tenant_id": "default",
+                "user_id": "keeper",
+                "character_id": "chr_1",
+                "decision_id": "pro_upgrade",
+                "kind": "check_in",
+                "title": "Hello after upgrade",
+                "created_at": 1.0,
+            }
+        )
+        self.assertEqual(item["state"], "unread")
+        self.assertEqual(
+            reopened.list_inbox_items(
+                tenant_id="default", user_id="keeper"
+            )["items"][0]["id"],
+            item["id"],
+        )
+
     def test_sqlite_round_trip_release_and_convert(self):
         clock = Clock(1000.0)
         repo = SqliteRepository(":memory:")
@@ -566,6 +674,99 @@ class InboxPersistenceTests(unittest.TestCase):
         )
         self.assertIsNotNone(
             repo.get_conversation(converted["conversation"]["id"])
+        )
+
+    def test_concurrent_redelivery_keeps_one_item(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        base = {
+            "tenant_id": "default",
+            "user_id": "keeper",
+            "character_id": "chr_1",
+            "decision_id": "pro_race",
+            "kind": "check_in",
+            "title": "Hello",
+            "created_at": 1.0,
+        }
+        ids, errors = [], []
+
+        def deliver(index):
+            try:
+                ids.append(
+                    repo.save_inbox_item(
+                        {**base, "title": f"delivery {index}"}
+                    )["id"]
+                )
+            except Exception as error:  # pragma: no cover - surfaced below
+                errors.append(error)
+
+        threads = [
+            threading.Thread(target=deliver, args=(index,)) for index in range(8)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(ids)), 1)
+        self.assertEqual(
+            repo.count_inbox_items(tenant_id="default", user_id="keeper"), 1
+        )
+
+    def test_concurrent_conversion_creates_one_conversation(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        item = repo.save_inbox_item(
+            {
+                "tenant_id": "default",
+                "user_id": "keeper",
+                "character_id": "chr_1",
+                "decision_id": "pro_convert_race",
+                "kind": "check_in",
+                "title": "Hello",
+                "created_at": 1.0,
+            }
+        )
+        results, errors = [], []
+
+        def convert(index):
+            try:
+                results.append(
+                    repo.convert_inbox_item(
+                        item["id"],
+                        "default",
+                        {
+                            "id": f"conv_{index}",
+                            "character_id": "chr_1",
+                            "user_id": "keeper",
+                            "branch_id": "main",
+                            "parent_id": None,
+                            "turn": 0,
+                            "created_at": 2.0,
+                            "tenant_id": "default",
+                        },
+                        2.0,
+                    )
+                )
+            except Exception as error:  # pragma: no cover - surfaced below
+                errors.append(error)
+
+        threads = [
+            threading.Thread(target=convert, args=(index,)) for index in range(6)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 6)
+        self.assertEqual(sum(1 for result in results if result["created"]), 1)
+        conversation_ids = {
+            result["conversation"]["id"] for result in results
+        }
+        self.assertEqual(len(conversation_ids), 1)
+        self.assertEqual(
+            len(repo.list_conversations(character_id="chr_1")), 1
         )
 
     def test_sqlite_dedupe_key_includes_tenant(self):

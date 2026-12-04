@@ -372,6 +372,7 @@ python3 -m lares serve --port 8787
 | `lares audit retrieval --turn <id>` | 单轮引用候选的精确评分明细 |
 | `lares audit turn --turn <id>` | 回复、引用、评分与无支撑声明标记 |
 | `lares audit memory --user <id>` | 每一次记忆写入、删除、撤销与操作者 |
+| `lares audit inbox --user <id>` | 收件箱状态转换、状态与转换记录 |
 | `lares bench --suite grounding` | 无支撑声明精确率门槛（>= 0.8） |
 | `lares bench --suite controls` | 主题遗忘精确率、撤销与规则匹配门槛 |
 | `lares bench --suite inbox` | 收件箱去重、稍后提醒、转换与会话分页门槛 |

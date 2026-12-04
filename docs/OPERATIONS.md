@@ -616,8 +616,8 @@ The lifecycle is `unread -> read -> dismissed|snoozed|converted`. `read` and
 before the next list. `convert` creates exactly one conversation, stores its id
 on the item, and repeating the call returns the same conversation with
 `created=false`. A character that disappeared before conversion marks the item
-`character_unavailable` and returns `409`, so the inbox never shows an action
-that cannot be completed.
+`character_unavailable`; `GET` still returns it, conversion/snooze return
+`409`, and the user can dismiss it to clear the inbox.
 
 `GET /v1/inbox` is owner/admin-scoped and pages newest-first by `(created_at,
 id)`; the cursor is opaque and a malformed cursor is a `400`, not a scan. The
@@ -631,6 +631,7 @@ section and erase removes the subject's items.
 curl -s "$BASE_URL/v1/inbox?state=unread" -H "Authorization: Bearer $TOKEN"
 curl -s -X POST "$BASE_URL/v1/inbox/$ITEM_ID/convert" \
   -H "Authorization: Bearer $TOKEN"
+lares audit inbox --user u1
 lares bench --suite inbox
 ```
 
