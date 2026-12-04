@@ -194,7 +194,8 @@ a mock.
 
 - The TypeScript SDK and its drift check.
 - PyPI publishing and release automation.
-- `Idempotency-Key` client passthrough: the server does not read that header
-  yet, so the SDK does not send it.
+- `Idempotency-Key` client passthrough: the HTTP server already binds a
+  request key to its method, path and body and replays the stored non-streaming
+  response, but the generated client does not send the header yet.
 - A generated one-call streaming method. `iter_chat()` is present and tested.
 - GraphQL.

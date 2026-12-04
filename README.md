@@ -866,6 +866,7 @@ Docker image, and runs the repository contract against `postgres:16`.
 | [`docs/SAFETY.md`](docs/SAFETY.md) | policy, cascade, age, DSAR, retention |
 | [`docs/API.md`](docs/API.md) | HTTP contract, auth, pagination, errors |
 | [`docs/MCP.md`](docs/MCP.md) | MCP stdio transport, tools, resources, audit |
+| [`docs/SDK.md`](docs/SDK.md) | Python SDK: install, auth, streaming, errors, drift check |
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | configuration, Docker, Postgres, runbook |
 | [`docs/COMPANIONBENCH.md`](docs/COMPANIONBENCH.md) | checks, thresholds, judge port |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | phases, gates, budget, risks |

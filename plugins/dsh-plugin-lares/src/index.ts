@@ -357,8 +357,12 @@ export function apply(ctx: any, config: LaresConfig = {}): void {
         .then((payload) => {
           const compiled = payload?.persona ?? {};
           persona = {
+            // ``rendered`` is the compiled card prompt (identity, personality,
+            // voice, canon); ``system_prompt`` is only the raw voice field, so
+            // it stays as the fallback for servers that predate the split.
             systemPrompt: String(
-              compiled.system_prompt ||
+              compiled.rendered ||
+                compiled.system_prompt ||
                 `Name: ${payload?.name || "the character"}`,
             ),
             sections: compiled.sections ?? {},

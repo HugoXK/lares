@@ -292,6 +292,11 @@ test("persona_render composes the persona and relics under the budget", async ()
   assert.match(rendered.persona.system_prompt, /You are Aurelia/);
   assert.ok(rendered.relics.length >= 1);
   assert.match(rendered.prompt, /## Persona/);
+  assert.match(
+    rendered.prompt,
+    /## identity\nName: Aurelia/,
+    "the prompt must be the server's compiled card, not the raw voice field",
+  );
   assert.match(rendered.prompt, /## Relics/);
   assert.ok(
     rendered.prompt.includes(`[relic:${writtenMemoryId}]`),
