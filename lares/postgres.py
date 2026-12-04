@@ -13,11 +13,14 @@ so it behaves the same as the SQLite reference.
 from __future__ import annotations
 
 import json
+import os
+import queue
 import sys
 import threading
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
 
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
@@ -398,6 +401,181 @@ def upsert_sql(
     return statement + f"DO UPDATE SET {updates}"
 
 
+# --------------------------------------------------------------- connection pool
+# #57 P54: one long-lived connection is not safe behind a transaction-mode
+# pooler - it pins the backend to whatever database the pooler picked, and a
+# process that grows a second worker has no ceiling. The pool is stdlib only so
+# the core keeps its zero-dependency promise.
+POOL_SIZE_ENV = "LARES_PG_POOL_SIZE"
+POOL_TIMEOUT_ENV = "LARES_PG_POOL_TIMEOUT"
+POOL_MODE_ENV = "LARES_PG_POOL_MODE"
+DEFAULT_POOL_SIZE = 5
+DEFAULT_POOL_TIMEOUT = 5.0
+POOL_MODES = ("session", "transaction")
+
+
+class PoolTimeout(RuntimeError):
+    """No connection became available within ``LARES_PG_POOL_TIMEOUT``."""
+
+    def __init__(self, size: int, timeout: float) -> None:
+        super().__init__(
+            f"postgres pool exhausted: all {size} connections are in use after "
+            f"{timeout:g}s ({POOL_SIZE_ENV}/{POOL_TIMEOUT_ENV}); raise the size or "
+            f"shorten the leases"
+        )
+        self.size = size
+        self.timeout = timeout
+
+
+@dataclass(frozen=True)
+class PoolSettings:
+    """What the pool will do, resolved from the environment and validated once."""
+
+    size: int = DEFAULT_POOL_SIZE
+    timeout: float = DEFAULT_POOL_TIMEOUT
+    mode: str = "session"
+
+    def describe(self) -> str:
+        return (
+            f"postgres pool: size={self.size} timeout={self.timeout:g}s mode={self.mode}"
+        )
+
+
+def pool_settings(environ: Optional[Mapping[str, str]] = None) -> PoolSettings:
+    """Read and validate the three knobs; a bad value is refused, never defaulted."""
+
+    env = os.environ if environ is None else environ
+
+    raw_size = str(env.get(POOL_SIZE_ENV, DEFAULT_POOL_SIZE)).strip()
+    try:
+        size = int(raw_size)
+    except ValueError:
+        raise BadRequest(f"{POOL_SIZE_ENV} must be an integer, got {raw_size!r}") from None
+    if size < 1:
+        raise BadRequest(f"{POOL_SIZE_ENV} must be at least 1, got {size}")
+
+    raw_timeout = str(env.get(POOL_TIMEOUT_ENV, DEFAULT_POOL_TIMEOUT)).strip()
+    try:
+        timeout = float(raw_timeout)
+    except ValueError:
+        raise BadRequest(
+            f"{POOL_TIMEOUT_ENV} must be a number of seconds, got {raw_timeout!r}"
+        ) from None
+    if timeout <= 0:
+        raise BadRequest(f"{POOL_TIMEOUT_ENV} must be greater than 0, got {timeout:g}")
+
+    mode = str(env.get(POOL_MODE_ENV, "session")).strip().lower() or "session"
+    if mode not in POOL_MODES:
+        raise BadRequest(
+            f"{POOL_MODE_ENV} must be one of {', '.join(POOL_MODES)}, got {mode!r}"
+        )
+    return PoolSettings(size=size, timeout=timeout, mode=mode)
+
+
+class _ConnectionPool:
+    """A bounded, blocking pool of connections that are always returned.
+
+    ``acquire`` blocks at most ``timeout`` seconds and then raises
+    ``PoolTimeout`` naming the size, so the failure says what to change instead
+    of looking like a hang. ``release`` never raises: a connection whose
+    ``close`` fails is dropped, because losing a connection must not take down
+    the request that was only trying to give it back.
+    """
+
+    def __init__(self, connect: Any, size: int, timeout: float) -> None:
+        self._connect = connect
+        self._size = size
+        self._timeout = timeout
+        self._idle: "queue.LifoQueue[Any]" = queue.LifoQueue()
+        self._lock = threading.Lock()
+        self._created = 0
+        self._in_use = 0
+        self._closed = False
+
+    def acquire(self) -> Any:
+        deadline = time.monotonic() + self._timeout
+        while True:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("the postgres pool is closed")
+            try:
+                connection = self._idle.get_nowait()
+            except queue.Empty:
+                with self._lock:
+                    room = self._created < self._size
+                    if room:
+                        self._created += 1
+                if room:
+                    try:
+                        connection = self._connect()
+                    except BaseException:
+                        with self._lock:
+                            self._created -= 1
+                        raise
+                    with self._lock:
+                        self._in_use += 1
+                    return connection
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PoolTimeout(self._size, self._timeout) from None
+                try:
+                    connection = self._idle.get(timeout=remaining)
+                except queue.Empty:
+                    raise PoolTimeout(self._size, self._timeout) from None
+            with self._lock:
+                self._in_use += 1
+            return connection
+
+    def release(self, connection: Any) -> None:
+        with self._lock:
+            self._in_use = max(0, self._in_use - 1)
+            closed = self._closed
+        if closed:
+            self._discard(connection)
+            return
+        self._idle.put(connection)
+
+    def _discard(self, connection: Any) -> None:
+        try:
+            connection.close()
+        except Exception:  # pragma: no cover - a failing close is already lost
+            pass
+
+    def recycle(self, connect: Any = None) -> None:
+        """Drop idle connections and optionally change how new ones are made.
+
+        This is what a credential rotation needs, and it is also how a test
+        replaces every connection with a failing proxy: the pool hands out
+        nothing that predates the call.
+        """
+
+        with self._lock:
+            if connect is not None:
+                self._connect = connect
+        while True:
+            try:
+                self._discard(self._idle.get_nowait())
+            except queue.Empty:
+                return
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+        while True:
+            try:
+                self._discard(self._idle.get_nowait())
+            except queue.Empty:
+                return
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "size": self._size,
+                "created": self._created,
+                "in_use": self._in_use,
+            }
+
+
 class PostgresRepository(SqliteRepository):
     """Durable Postgres adapter sharing the SQLite contract."""
 
@@ -415,15 +593,76 @@ class PostgresRepository(SqliteRepository):
         self.path = dsn
         self._lock = threading.RLock()
         self._transaction_depth = 0
-        self._connection = psycopg.connect(
-            dsn, row_factory=dict_row, autocommit=True
+        self._local = threading.local()
+        self.pool = pool_settings()
+        options: Dict[str, Any] = {"row_factory": dict_row, "autocommit": True}
+        if self.pool.mode == "transaction":
+            # A transaction-mode pooler cannot keep a server-side PREPARE, so
+            # psycopg must never emit one (#57).
+            options["prepare_threshold"] = None
+
+        def connect() -> Any:
+            return psycopg.connect(dsn, **options)
+
+        self._connections = _ConnectionPool(
+            connect, self.pool.size, self.pool.timeout
         )
+        print(self.pool.describe(), file=sys.stderr)
         # #224 review: one drift line per version per open, not per migrate.
         self._reported_drift: set[int] = set()
         if apply_migrations:
             self._migrate()
 
     # ------------------------------------------------------------- connection
+    @contextmanager
+    def _lease(self) -> Iterator[Any]:
+        """One connection, released even when the body raises.
+
+        Inside a transaction the thread already holds a connection and the
+        lease reuses it: acquiring a second one would deadlock a pool of size
+        one, which is exactly the size the tests use.
+        """
+
+        pinned = getattr(self._local, "connection", None)
+        if pinned is not None:
+            yield pinned
+            return
+        connection = self._connections.acquire()
+        try:
+            yield connection
+        finally:
+            self._connections.release(connection)
+
+    @contextmanager
+    def _transaction_scope(self) -> Iterator[Any]:
+        """A transaction block that pins its connection for the whole block."""
+
+        pinned = getattr(self._local, "connection", None)
+        if pinned is not None:
+            with pinned.transaction():
+                yield pinned
+            return
+        with self._lease() as connection:
+            self._local.connection = connection
+            try:
+                with connection.transaction():
+                    yield connection
+            finally:
+                self._local.connection = None
+
+    def pool_status(self) -> Dict[str, Any]:
+        """Facts ``lares db check`` reports about this process's pool (#57)."""
+
+        return {
+            "size": self.pool.size,
+            "timeout": self.pool.timeout,
+            "mode": self.pool.mode,
+            **self._connections.stats(),
+        }
+
+    def close(self) -> None:
+        self._connections.close()
+
     def _migrate(self) -> None:
         """Apply the Postgres steps while holding the advisory lock (#226)."""
 
@@ -467,7 +706,7 @@ class PostgresRepository(SqliteRepository):
         # SQLite adapter: a broken registry runs no SQL at all.
         registry = steps()
         with self._lock:
-            with self._connection.cursor() as cursor:
+            with self._lease() as connection, connection.cursor() as cursor:
                 for statement in POSTGRES_SCHEMA:
                     cursor.execute(statement)
                 self._ensure_checksum_column(cursor)
@@ -545,29 +784,29 @@ class PostgresRepository(SqliteRepository):
 
     def reset(self) -> None:
         with self._lock:
-            with self._connection.cursor() as cursor:
+            with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(f"TRUNCATE {TRUNCATE_TABLES}")
 
     def _execute(self, sql: str, params: Sequence[Any] = ()) -> None:
         with self._lock:
-            with self._connection.cursor() as cursor:
+            with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
 
     def _execute_count(self, sql: str, params: Sequence[Any] = ()) -> int:
         with self._lock:
-            with self._connection.cursor() as cursor:
+            with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
                 return max(0, cursor.rowcount)
 
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[Dict[str, Any]]:
         with self._lock:
-            with self._connection.cursor() as cursor:
+            with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
                 return cursor.fetchone()
 
     def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> List[Dict[str, Any]]:
         with self._lock:
-            with self._connection.cursor() as cursor:
+            with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
                 return list(cursor.fetchall())
 
@@ -673,6 +912,10 @@ class PostgresRepository(SqliteRepository):
             "outbox_tables": [
                 name for name in ("outbox", "outbox_consumers") if name in names
             ],
+            # #57: the mode is reported here as well as logged at startup, so a
+            # deployment cannot believe it is on a transaction pooler while the
+            # process opened session connections.
+            "pool": self.pool_status(),
             # #224: one verdict per recorded step; every key above is unchanged.
             "migrations": [
                 {
@@ -695,7 +938,7 @@ class PostgresRepository(SqliteRepository):
         if self._transaction_depth:
             raise RuntimeError("nested repository transactions are not supported")
         with self._lock:
-            with self._connection.transaction():
+            with self._transaction_scope():
                 self._transaction_depth = 1
                 try:
                     yield self
@@ -961,7 +1204,7 @@ class PostgresRepository(SqliteRepository):
             if self._transaction_depth:
                 self._outbox_upsert(stored)
             else:
-                with self._connection.transaction():
+                with self._transaction_scope():
                     self._outbox_upsert(stored)
         return stored
 
@@ -1532,7 +1775,7 @@ class PostgresRepository(SqliteRepository):
         # psycopg nests ``connection.transaction()`` as a savepoint, so this is
         # also safe when a caller already holds an outer transaction.
         with self._lock:
-            with self._connection.transaction():
+            with self._transaction_scope():
                 row = self._fetchone(
                     "SELECT * FROM turn_traces WHERE turn_id = ? FOR UPDATE",
                     (value["turn_id"],),
@@ -1582,13 +1825,14 @@ class PostgresRepository(SqliteRepository):
 
     def prune_turn_traces(self, before: float) -> int:
         with self._lock:
-            with self._connection.cursor() as cursor:
-                cursor.execute(
-                    "DELETE FROM turn_traces WHERE created_at < %s",
-                    (float(before),),
-                )
-                removed = max(0, cursor.rowcount)
-            self._connection.commit()
+            with self._lease() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "DELETE FROM turn_traces WHERE created_at < %s",
+                        (float(before),),
+                    )
+                    removed = max(0, cursor.rowcount)
+                connection.commit()
         return removed
 
     def _turn_retrieval_row(self, row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1701,13 +1945,14 @@ class PostgresRepository(SqliteRepository):
 
     def prune_turn_retrievals(self, before: float) -> int:
         with self._lock:
-            with self._connection.cursor() as cursor:
-                cursor.execute(
-                    "DELETE FROM turn_retrievals WHERE created_at < %s",
-                    (float(before),),
-                )
-                removed = max(0, cursor.rowcount)
-            self._connection.commit()
+            with self._lease() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "DELETE FROM turn_retrievals WHERE created_at < %s",
+                        (float(before),),
+                    )
+                    removed = max(0, cursor.rowcount)
+                connection.commit()
         return removed
 
     # ------------------------------------------------------------- moderation
@@ -1821,7 +2066,7 @@ class PostgresRepository(SqliteRepository):
         payload: Dict[str, Any],
     ) -> bool:
         with self._lock:
-            with self._connection.cursor() as cursor:
+            with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(
                     "INSERT INTO webhook_events "
                     "(id, provider, event_id, tenant_id, type, payload, status, created_at) "
@@ -1973,8 +2218,8 @@ class PostgresRepository(SqliteRepository):
 
         erased: Dict[str, int] = {}
         with self._lock:
-            with self._connection.transaction():
-                with self._connection.cursor() as cursor:
+            with self._transaction_scope() as connection:
+                with connection.cursor() as cursor:
                     cursor.execute(
                         "SELECT id FROM conversations WHERE user_id = %s",
                         (user_id,),

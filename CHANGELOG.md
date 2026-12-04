@@ -128,6 +128,11 @@ record.
 - **Evidence gate gets its key (#349 follow-up)**: the `evidence` job now
   passes `LARES_EVIDENCE_KEY` from repository secrets; without it every PR
   closing an `audit:required` issue failed on `key` before reaching a bundle.
+- **Bounded Postgres pool (#57)**: one connection became a stdlib pool with
+  `LARES_PG_POOL_SIZE`/`LARES_PG_POOL_TIMEOUT`/`LARES_PG_POOL_MODE`; a
+  transaction-mode pooler no longer gets server-side `PREPARE`, exhaustion
+  raises `PoolTimeout` instead of hanging, and `lares db check` reports the
+  mode.
 - **Evidence gate (#329)**: a PR closing an `audit:required` issue now has to
   name `Evidence-Bundle: <dir>` in its body and that bundle has to verify
   for the commit under test; `lares.ci_gate.verdict` is the pure decision and
