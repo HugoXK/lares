@@ -42,14 +42,14 @@ class ChecksumMigrationTests(unittest.TestCase):
         )
         self.assertEqual(
             [int(row["version"]) for row in rows],
-            list(range(1, 14)),
+            list(range(1, 15)),
         )
         self.assertEqual({len(row["checksum"]) for row in rows}, {64})
         self.assertEqual(
             [row["checksum"] for row in rows],
             [
                 migration_checksum(MIGRATION_STEPS[n])
-                for n in range(1, 14)
+                for n in range(1, 15)
             ],
         )
         # #242 F2: that comparison is constant-vs-constant, so it stays green

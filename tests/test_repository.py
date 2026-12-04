@@ -1686,7 +1686,7 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
 
         self.assertEqual(status["schema_version"], 7)
         self.assertEqual(status["latest_version"], 14)
-        self.assertEqual(status["pending_steps"], 6)
+        self.assertEqual(status["pending_steps"], 7)
         self.assertEqual(status["outbox_tables"], [])
 
 

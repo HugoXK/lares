@@ -822,7 +822,8 @@ class _Handler(BaseHTTPRequestHandler):
 
         try:
             turn = handle.meta.get("turn")
-            resuming = bool((handle.payload or {}).get("resume"))
+            payload = getattr(handle, "payload", None) or {}
+            resuming = bool(payload.get("resume"))
             # A resumed stream has already delivered meta before the drop, so
             # replay starts at the first buffered frame and never rewinds the
             # client's last-event id to 0.

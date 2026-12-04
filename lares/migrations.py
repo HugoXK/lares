@@ -649,6 +649,25 @@ def _sqlite_up_v10(conn: SqliteMigrationConnection) -> None:
     conn.execute(MIGRATION_V10_IDEMPOTENCY[-1])
 
 
+def _sqlite_up_v14(conn: SqliteMigrationConnection) -> None:
+    """Add only the v14 metadata columns that are missing (P05a, #7).
+
+    SQLite has no ``ADD COLUMN IF NOT EXISTS``; a lost ledger row, a restored
+    database, or a fixture that already carries the table would otherwise fail
+    with ``duplicate column name``. Replaying the step is safe and idempotent.
+    """
+
+    columns = _sqlite_columns(conn, "api_keys")
+    statements = [
+        part.strip()
+        for part in MIGRATION_V14_API_KEY_METADATA.split(";")
+        if part.strip()
+    ]
+    for name, statement in zip(("name", "expires_at", "created_by"), statements):
+        if name not in columns:
+            conn.execute(statement)
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -747,6 +766,7 @@ STEPS: Tuple[Migration, ...] = (
         "api key metadata",
         (MIGRATION_V14_API_KEY_METADATA,),
         POSTGRES_MIGRATION_STEPS[14],
+        sqlite_up=_sqlite_up_v14,
     ),
 )
 
