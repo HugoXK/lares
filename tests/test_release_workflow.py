@@ -7,6 +7,7 @@ the check that guards it.
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,17 @@ class ReleaseWorkflowInvariantTests(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(self.text.replace(old, new, count))
         return path
+
+    def login_action(self):
+        """The whole ghcr login `uses:` line, whatever its pin looks like.
+
+        Anchored on the workflow itself instead of a literal tag, so
+        re-pinning the action to a new commit sha (or back to a tag)
+        cannot silently invalidate these mutation tests.
+        """
+        match = re.search(r"(?m)^.*docker/login-action@\S+.*$", self.text)
+        self.assertIsNotNone(match, "login action anchor is missing")
+        return match.group(0)
 
     def test_checker_passes_on_the_committed_workflow(self):
         result = run_checker(WORKFLOW)
@@ -88,19 +100,21 @@ class ReleaseWorkflowInvariantTests(unittest.TestCase):
         self.assertIn("packages: write", result.stdout + result.stderr)
 
     def test_checker_fails_when_sign_loses_registry_write(self):
+        login = self.login_action()
         path = self.mutate(
             "      contents: read\n      packages: write\n      id-token: write\n"
-            "    steps:\n      - uses: docker/login-action@v3",
+            f"    steps:\n{login}",
             "      contents: read\n      packages: read\n      id-token: write\n"
-            "    steps:\n      - uses: docker/login-action@v3",
+            f"    steps:\n{login}",
         )
         result = run_checker(path)
         self.assertEqual(result.returncode, 1)
         self.assertIn("sign job", result.stdout + result.stderr)
 
     def test_checker_fails_when_sign_never_logs_in_to_ghcr(self):
+        login = self.login_action()
         path = self.mutate(
-            "      - uses: docker/login-action@v3\n        with:\n"
+            f"{login}\n        with:\n"
             "          registry: ghcr.io\n          username: ${{ github.actor }}\n"
             "          password: ${{ secrets.GITHUB_TOKEN }}\n",
             "",
