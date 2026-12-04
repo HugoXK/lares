@@ -149,8 +149,17 @@ jobs:
     steps:
       - id: check
         name: Refuse pre-releases
+        env:
+          # A dispatch may retry a tag, not rename one: `inputs.version` is only
+          # accepted when it is the ref's own name, so `VERSION` can never make
+          # a branch look like a tag.
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ -n "${REQUESTED_VERSION}" && "${REQUESTED_VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "::error::inputs.version '${REQUESTED_VERSION}' does not match the ref '${GITHUB_REF_NAME}'; a dispatch retries a tag, it cannot name an arbitrary one"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "stable=true" >> "$GITHUB_OUTPUT"
           else
             echo "stable=false" >> "$GITHUB_OUTPUT"
@@ -173,9 +182,32 @@ jobs:
       - name: Publish (OIDC, no API token)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
 
+  report-pypi:
+    name: Report the PyPI outcome
+    needs: [publish-pypi]
+    # Runs even when the upload failed or was skipped, because that is exactly
+    # the case this job exists to make visible.
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Write the PyPI outcome to the run summary
+        run: |
+          {
+            echo "## PyPI publish: ${{ needs.publish-pypi.result }}"
+            echo
+            echo "The GitHub Release is created by the release job, which does"
+            echo "not wait for PyPI. A refused or failed upload is reported here"
+            echo "and never skips the Release the release planner reads."
+          } >> "$GITHUB_STEP_SUMMARY"
+
   release:
     name: Attach artifacts to the release
-    needs: [build, attest, sign, publish-pypi]
+    # PyPI is a report, not a gate: the planner reads GitHub Releases, so a
+    # refused upload must be visible without skipping the Release itself.
+    needs: [build, attest, sign, stable]
+    if: needs.stable.outputs.stable == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -186,4 +218,4 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${VERSION}" --repo "${GITHUB_REPOSITORY}" --generate-notes artifacts/dist/* artifacts/sbom/* artifacts/release-assets/*
+        run: gh release create "${GITHUB_REF_NAME}" --verify-tag --repo "${GITHUB_REPOSITORY}" --generate-notes artifacts/dist/* artifacts/sbom/* artifacts/release-assets/*

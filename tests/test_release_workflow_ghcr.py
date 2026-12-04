@@ -26,8 +26,15 @@ def test_sbom_directory_exists_before_cyclonedx_writes_it() -> None:
     assert "mkdir -p sbom" in text[:index]
 
 
-def test_dispatch_can_name_the_tag_it_publishes() -> None:
+def test_a_dispatch_may_retry_a_tag_not_name_one() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
+    # `VERSION` still names the image; it must not decide stability, and the
+    # input is accepted only when it is the ref's own name.
     assert "VERSION: ${{ inputs.version || github.ref_name }}" in text
-    assert 'gh release create "${VERSION}"' in text
-    assert 'if [[ "${VERSION}" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]' in text
+    assert 'gh release create "${GITHUB_REF_NAME}" --verify-tag' in text
+    assert (
+        'if [[ "${GITHUB_REF_TYPE}" == "tag" && '
+        '"${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]'
+    ) in text
+    assert '"${REQUESTED_VERSION}" != "${GITHUB_REF_NAME}"' in text
+    assert 'if [[ "${VERSION}" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]' not in text
