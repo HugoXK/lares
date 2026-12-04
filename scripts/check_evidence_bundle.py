@@ -108,7 +108,7 @@ def git(*args: str) -> subprocess.CompletedProcess:
 
 
 def checked_out_head() -> str:
-    """The commmit this job actually has, which is the only one git can answer about."""
+    """The commit this job actually has, which is the only one git can answer about."""
 
     return git("rev-parse", "HEAD").stdout.strip()
 
@@ -168,7 +168,11 @@ def ancestry(path: str, head: str) -> Tuple[bool, str, str]:
         )
     if ancestor.returncode == 1:
         return False, "commit", f"`{commit}` is not an ancestor of the PR head `{head}`"
-    changed = git("diff", "--name-only", f"{commit}..{head}").stdout.splitlines()
+    # Rename detection would report a file moved *out* of the code and *into*
+    # the bundle by its destination only, so `evidence_only` would see one
+    # evidence path and call a deleted module evidence. `--no-renames` reports
+    # both sides, which is the question being asked.
+    changed = git("diff", "--name-only", "--no-renames", f"{commit}..{head}").stdout.splitlines()
     ok, offenders = evidence_only(changed, path)
     if not ok:
         shown = ", ".join(offenders[:5]) + (" ..." if len(offenders) > 5 else "")

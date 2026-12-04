@@ -369,6 +369,18 @@ class AncestryCheckTests(unittest.TestCase):
         self.assertEqual(field, "commit")
         self.assertIn("not an ancestor", reason)
 
+    def test_a_rename_out_of_the_code_into_the_bundle_is_not_evidence(self):
+        # Without `--no-renames` this diff is one line under evidence/57, and a
+        # deleted module would pass as evidence. The reviewer reproduced it on
+        # git 2.43; the flag is the difference between the two answers.
+        self.git("mv", "code.py", "evidence/57/code.py")
+        self.git("commit", "-qm", "move code into the bundle")
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        ok, field, reason = self.module.ancestry("evidence/57", head)
+        self.assertFalse(ok)
+        self.assertEqual(field, "evidence")
+        self.assertIn("code.py", reason)
+
     def test_a_bundle_without_a_commit_is_refused(self):
         (self.root / "evidence/57/bundle.json").write_text("{}")
         ok, field, reason = self.module.ancestry("evidence/57", self.head)
