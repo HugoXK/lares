@@ -1,0 +1,133 @@
+"""The ``audit:required`` evidence gate (#329).
+
+The gate is a pure decision over a PR body, the required issue numbers, and a
+``verify`` callable. These tests supply all three, so they need no network, no
+GitHub token and no git checkout - and the worker's acceptance runs exactly
+this module.
+"""
+
+import unittest
+
+from lares.ci_gate import (
+    GateResult,
+    body_from_event,
+    bundle_path,
+    closed_issues,
+    field_of,
+    render,
+    verdict,
+)
+
+VALID = "Fixes #1\nEvidence-Bundle: scratch/ev\n"
+
+
+def refuse(field="commit", detail="the bundle was built for aaa, but the tree is bbb"):
+    def verify(path):
+        return 1, f"evidence: {field}: {detail}\n"
+
+    return verify
+
+
+class ClosedIssuesTests(unittest.TestCase):
+    def test_the_four_closer_spellings_are_recognised(self):
+        body = "Fixes #1\nCloses #2\nResolved #3\nclose #4\n"
+        self.assertEqual(closed_issues(body), [1, 2, 3, 4])
+
+    def test_a_comma_or_space_list_counts_every_number(self):
+        self.assertEqual(closed_issues("Fixes #1, #2 #3\n"), [1, 2, 3])
+
+    def test_references_are_not_closers(self):
+        self.assertEqual(closed_issues("Refs #329\nPart of #73\n"), [])
+
+    def test_a_number_appears_once(self):
+        self.assertEqual(closed_issues("Fixes #7\nCloses #7\n"), [7])
+
+    def test_an_empty_body_closes_nothing(self):
+        self.assertEqual(closed_issues(""), [])
+
+
+class BundlePathTests(unittest.TestCase):
+    def test_the_line_is_read_verbatim(self):
+        self.assertEqual(bundle_path("x\nEvidence-Bundle: /tmp/ev\ny"), "/tmp/ev")
+
+    def test_backticks_and_spaces_are_stripped(self):
+        self.assertEqual(bundle_path("Evidence-Bundle: `scratch/ev`  \n"), "scratch/ev")
+
+    def test_the_name_is_case_insensitive(self):
+        self.assertEqual(bundle_path("evidence-bundle: ev\n"), "ev")
+
+    def test_no_line_means_none(self):
+        self.assertIsNone(bundle_path("Fixes #1\n"))
+
+
+class FieldTests(unittest.TestCase):
+    def test_the_field_verify_named_is_reused(self):
+        self.assertEqual(field_of("evidence: signature: nope\n"), "signature")
+
+    def test_an_unrecognised_failure_falls_back_to_bundle(self):
+        self.assertEqual(field_of("boom\n"), "bundle")
+        self.assertEqual(field_of(""), "bundle")
+
+
+class VerdictTests(unittest.TestCase):
+    def assert_failure(self, result, field):
+        self.assertIsInstance(result, GateResult)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.field, field)
+
+    def test_no_required_issue_is_a_pass_without_looking_for_a_bundle(self):
+        def verify(path):  # pragma: no cover - must not be called
+            raise AssertionError("verify must not run for an irrelevant PR")
+
+        result = verdict("Fixes #1\n", {2}, verify)
+        self.assertTrue(result.ok)
+        self.assertFalse(result.required)
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("skipped", result.message)
+
+    def test_a_required_issue_with_a_verifying_bundle_passes(self):
+        result = verdict(VALID, {1}, lambda path: (0, ""))
+        self.assertTrue(result.ok)
+        self.assertTrue(result.required)
+        self.assertIn("scratch/ev", result.message)
+        self.assertIn("#1", result.message)
+
+    def test_a_required_issue_without_the_line_fails_naming_bundle(self):
+        self.assert_failure(verdict("Fixes #1\n", {1}, lambda path: (0, "")), "bundle")
+        self.assertIn("Evidence-Bundle", verdict("Fixes #1\n", {1}, lambda p: (0, "")).message)
+
+    def test_a_bundle_that_does_not_verify_fails_naming_the_field(self):
+        result = verdict(VALID, {1}, refuse())
+        self.assert_failure(result, "commit")
+        self.assertIn("does not verify", result.message)
+        self.assertIn("the tree is bbb", result.message)
+
+    def test_only_the_labels_that_are_closed_count(self):
+        # #1 is closed but not audited: no bundle needed.
+        self.assertTrue(verdict("Fixes #1\n", {2}, lambda p: (1, "nope")).ok)
+
+    def test_a_closed_number_without_the_label_does_not_arm_the_gate(self):
+        result = verdict("Fixes #1\n", set(), lambda p: (1, "nope"))
+        self.assertTrue(result.ok)
+
+    def test_a_non_ascii_body_does_not_crash_the_parser(self):
+        self.assertEqual(closed_issues("Fixes #1 — ünïcode\n"), [1])
+
+    def test_render_names_the_field_in_the_headline(self):
+        headline, message = render(verdict(VALID, {1}, refuse("signature")))
+        self.assertIn("fail (signature)", headline)
+        self.assertIn("does not verify", message)
+
+
+class EventPayloadTests(unittest.TestCase):
+    def test_the_body_comes_out_of_the_pull_request(self):
+        self.assertEqual(body_from_event({"pull_request": {"body": "Fixes #1"}}), "Fixes #1")
+
+    def test_a_missing_body_is_empty(self):
+        self.assertEqual(body_from_event({}), "")
+        self.assertEqual(body_from_event({"pull_request": None}), "")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()
