@@ -5,7 +5,7 @@ from unittest import mock
 
 from lares import service
 from lares.app import ApiError, App
-from lares.auth import verify_control
+from lares.auth import sign_control, verify_control
 from lares.controls import UNDO_WINDOW_SECONDS
 from lares.llm import DeterministicGateway
 from lares.memory import new_memory, tombstone
@@ -1131,6 +1131,42 @@ class MemoryControlsTests(unittest.TestCase):
         remaining_ids = {memory["id"] for memory in self._memories()}
         self.assertIn(excluded_id, remaining_ids)
         self.assertNotIn(confirmed_id, remaining_ids)
+
+    def test_forget_topic_conflicts_when_a_pin_is_missing(self):
+        # #362 seat A F1: an id the preview never attested must be a conflict,
+        # never a delete. The bulk path already fails closed on a missing pin;
+        # forget-topic used to fall through to the delete branch instead.
+        self.app.post_message(
+            self.conversation["id"], {"text": "I feed Miso every morning."}
+        )
+        preview = self.app.preview_forget_topic(
+            {"topic": "Miso", "selector": {"character_id": self.character["id"]}}
+        )
+        self.assertEqual(preview["matched"], 2)
+        claims = verify_control(
+            preview["confirmation_token"],
+            self.app._bulk_secret(),
+            now=self.app.now(),
+        )
+        omitted = claims["ids"][0]
+        del claims["expected"][omitted]
+        token, _ = sign_control(
+            claims, self.app._bulk_secret(), ttl=300, now=self.app.now()
+        )
+        result = self.app.forget_topic(
+            {
+                "topic": "Miso",
+                "selector": {"character_id": self.character["id"]},
+                "confirmation_token": token,
+            }
+        )
+        statuses = {row["id"]: row["status"] for row in result["results"]}
+        self.assertEqual(statuses[omitted], "conflict")
+        self.assertEqual(result["conflict"], 1)
+        self.assertEqual(result["applied"], 1)
+        remaining = {memory["id"]: memory for memory in self._memories()}
+        self.assertIn(omitted, remaining)
+        self.assertEqual(remaining[omitted]["status"], "active")
 
     def test_do_not_remember_blocks_admission_with_reason(self):
         created = self.app.create_do_not_remember({"pattern": "salary"})

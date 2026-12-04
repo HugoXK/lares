@@ -3955,7 +3955,10 @@ class App:
                 results.append({"id": memory_id, "status": "not_found"})
                 continue
             state = self._bulk_state(memory)
-            if state != expected.get(memory_id, state):
+            # Fail closed: an id the preview did not attest is a conflict, not
+            # a delete. `expected.get(id, state)` would compare equal by
+            # construction and let an unpinned row through (#362 seat A F1).
+            if memory_id not in expected or state != expected[memory_id]:
                 counts["conflict"] += 1
                 results.append({"id": memory_id, "status": "conflict"})
                 continue
