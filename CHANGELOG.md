@@ -287,6 +287,16 @@ record.
   nested `languages` block with its own kappa/CI/counts, so a pooled number
   cannot hide a weak language; `--min-kappa` failures name
   `dimension/language`. Single-language output is unchanged.
+- **Eval registry (P00c, #318)**: `lares eval registry [--json]` (new `eval`
+  group) lists every gated suite with exactly `suite`, `version`,
+  `fixture_hash`, `metric`, `threshold`, `last_run_at`, `last_value`, `commit`.
+  It is a read-only view: the threshold is copied from
+  `benchmarks/thresholds.json`, the last value is the pinned baseline's
+  `category_scores()` result (the gate's own math), commit/date are quoted from
+  `benchmarks/README.md`, and `fixture_hash` is the raw SHA-256 of the fixture
+  bytes (a code-defined suite is hashed at its defining module). Gated suites
+  missing from the baseline are refused by name; unrecorded standalone suites
+  are not listed rather than shown as `null`.
 - **Signed bench reports (P64j, #181)**: `LARES_BENCH_SIGNING_KEY` makes
   `bench all` sign the envelope with `hmac-sha256:<64 hex>` over the same
   canonical JSON the content hash covers; `bench verify` and `bench gate` reject

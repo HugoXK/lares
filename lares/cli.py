@@ -883,6 +883,25 @@ def _audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _eval_registry(args: argparse.Namespace) -> int:
+    """Print the read-only eval registry; a broken input is a loud error."""
+
+    from .eval_registry import EvalRegistryError, build_registry, format_registry
+
+    try:
+        entries = build_registry()
+    except EvalRegistryError as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    if args.json:
+        import json
+
+        print(json.dumps(entries, indent=2, sort_keys=True))
+    else:
+        print(format_registry(entries))
+    return 0
+
+
 _DOCTOR_CLOCK_WARN_SECONDS = 2.0
 _DOCTOR_CLOCK_FAIL_SECONDS = 30.0
 _DOCTOR_DISK_WARN_BYTES = 1024 ** 3
@@ -1533,6 +1552,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_retrieval_parser.add_argument("--turn", required=True)
     audit_retrieval_parser.add_argument("--json", action="store_true")
 
+    eval_parser = subparsers.add_parser(
+        "eval",
+        help="read the eval registry: suites, fixture hashes, thresholds, last run",
+    )
+    eval_sub = eval_parser.add_subparsers(dest="action")
+    eval_registry_parser = eval_sub.add_parser(
+        "registry",
+        help="one entry per gated suite: fixture hash, threshold, last value",
+    )
+    eval_registry_parser.add_argument("--json", action="store_true")
+
     character_parser = subparsers.add_parser(
         "character", help="lint, diff, or import a character card offline"
     )
@@ -1744,6 +1774,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.action == "retrieval":
             return _audit_retrieval(args)
         audit_parser.print_help()
+        return 2
+
+    if args.command == "eval":
+        if args.action == "registry":
+            return _eval_registry(args)
+        eval_parser.print_help()
         return 2
 
     if args.command == "events":
