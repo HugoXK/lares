@@ -115,6 +115,11 @@ jobs:
       - id: meta
         name: Lowercase the image name
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      # `push-to-registry` talks to GHCR from this runner; a login in another
+      # job does not carry over, and without one the action fails with
+      # 'No credentials found for registry ghcr.io'.
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
       - name: Attest the image digest
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2.4.0
         with:
