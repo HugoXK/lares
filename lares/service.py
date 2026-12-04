@@ -136,11 +136,29 @@ GROUNDING_RECORD_FIELDS = frozenset(
 GROUNDING_STATUSES = frozenset("grounded partial unsupported no_claims unavailable".split())
 
 
+def _json_servable(payload: Any) -> bool:
+    """True when the transport can encode the payload as strict JSON.
+
+    ``json.dumps`` raises on a set, bytes, a custom object or NaN. That raise
+    happens after the reply row is stored, inside the HTTP writer, so the client
+    saw a dropped connection instead of a response (#294 F3). A record carrying
+    such a value is not servable, no matter how well-shaped its fields are.
+    """
+
+    try:
+        json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _servable_grounding(grounded: Any) -> bool:
     """False when a scorer record cannot be served as the Grounding schema.
 
     Raising and returning an unreadable shape are the same turn-level failure
-    once the reply is stored, so both degrade to ``unavailable`` (#291).
+    once the reply is stored, so both degrade to ``unavailable`` (#291). A
+    well-shaped record carrying a value JSON cannot encode is the same failure
+    at the transport boundary (#294 F3).
     """
 
     if not isinstance(grounded, dict):
@@ -152,9 +170,11 @@ def _servable_grounding(grounded: Any) -> bool:
         return False
     if not GROUNDING_RECORD_FIELDS.issubset(grounding):
         return False
-    return grounding.get("status") in GROUNDING_STATUSES and isinstance(
-        grounding.get("sentences"), list
-    )
+    if grounding.get("status") not in GROUNDING_STATUSES:
+        return False
+    if not isinstance(grounding.get("sentences"), list):
+        return False
+    return _json_servable({"citations": citations, "grounding": grounding})
 
 # Embedding calls are an enhancement: after repeated provider failures the
 # service opens a short circuit and falls back to keyword retrieval instead of
