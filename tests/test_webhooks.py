@@ -169,6 +169,23 @@ class SsrfGuardTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(WebhookUrlError):
                 validate_endpoint(url)
 
+    def test_only_the_two_documented_ports_are_allowed_on_every_branch(self):
+        # The literal branch used to return before the port was ever read, so
+        # ``:22`` and ``:0`` slipped past on a literal only.
+        for url in (
+            "https://93.184.216.34:22/hook",
+            "https://93.184.216.34:0/hook",
+            "https://93.184.216.34:99999/hook",
+            "https://[2606:4700::1111]:22/hook",
+            "https://[2606:4700::1111]:99999/hook",
+        ):
+            with self.subTest(url=url), self.assertRaises(WebhookUrlError):
+                validate_endpoint(url)
+        self.assertEqual(
+            validate_endpoint("https://93.184.216.34:8443/hook"),
+            "https://93.184.216.34:8443/hook",
+        )
+
     def test_host_resolving_to_private_range_is_refused(self):
         with self.assertRaises(WebhookUrlError):
             validate_endpoint(

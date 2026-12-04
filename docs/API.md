@@ -511,8 +511,9 @@ Use them for request rate, error rate, latency, and saturation alerts.
 Lares emits every catalogued audit event to the tenant's active webhook
 endpoints. Endpoints must be `https`; the guard runs on every send attempt and
 refuses loopback, private, link-local, multicast, reserved and cloud-metadata
-targets, including IPv4-mapped and NAT64/6to4 IPv6 spellings, and it does not
-follow redirects. It resolves the name once per attempt, so a name that answers
+targets, including IPv4-mapped and NAT64/6to4 IPv6 spellings, accepts only
+`https` on port 443 or 8443 (for literal and resolved hosts alike), and does
+not follow redirects. It resolves the name once per attempt, so a name that answers
 public for the guard's lookup and private for the socket's is a known gap
 ([#345](https://github.com/HugoXK/lares/issues/345)). Endpoints receive at most
 one delivery row per

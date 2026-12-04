@@ -8,7 +8,8 @@ The SSRF guard runs on every send attempt, because an endpoint registered
 before the guard existed still points at whatever it points at. Only ``https``
 is accepted, the host is resolved, and loopback, private, link-local, multicast,
 reserved and cloud-metadata addresses are refused, including their IPv6
-spellings (IPv4-mapped, NAT64, 6to4). Redirects are not followed: a ``30x`` is
+spellings (IPv4-mapped, NAT64, 6to4); only port 443 and 8443 are allowed, for
+literal and resolved hosts alike. Redirects are not followed: a ``30x`` is
 answered as an error, because a redirect target is a second, unvalidated URL.
 What the guard cannot see is a name that resolves public for its own lookup and
 private for the socket's: the transport connects to the name, not to a pinned
@@ -66,6 +67,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+# Outbound delivery is a webhook, not a port scanner: two ports, documented.
+_ALLOWED_PORTS = frozenset({443, 8443})
 
 MAX_SNIPPET = 256
 
@@ -152,6 +156,16 @@ def validate_endpoint(url: str, *, resolver: Optional[Callable] = None) -> str:
 
     host = parsed.hostname
     try:
+        port = 443 if parsed.port is None else parsed.port
+    except ValueError as error:
+        # ``urlsplit.port`` raises on ``:99999`` / ``:abc``; an unparseable
+        # port is a refused target, not a crash the caller must catch.
+        raise WebhookUrlError(f"webhook host {host} has an invalid port: {error}")
+    if port not in _ALLOWED_PORTS:
+        raise WebhookUrlError(
+            f"webhook host {host} uses port {port}; only 443 and 8443 are allowed"
+        )
+    try:
         literal = ipaddress.ip_address(host)
     except ValueError:
         literal = None
@@ -162,12 +176,6 @@ def validate_endpoint(url: str, *, resolver: Optional[Callable] = None) -> str:
         return url
 
     lookup = resolver or socket.getaddrinfo
-    try:
-        port = parsed.port or 443
-    except ValueError as error:
-        # ``urlsplit.port`` raises on ``:99999`` / ``:abc``; an unparseable
-        # port is a refused target, not a crash the caller must catch.
-        raise WebhookUrlError(f"webhook host {host} has an invalid port: {error}")
     try:
         infos = lookup(host, port, type=socket.SOCK_STREAM)
     except OSError as error:

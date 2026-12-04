@@ -914,7 +914,14 @@ timeouts retry; every other 4xx dead-letters on the first attempt. Response
 snippets are truncated to 256 bytes and credentials are redacted before
 storage. The endpoint URL is re-validated on every attempt, so an endpoint
 registered before the SSRF guard that now resolves to loopback/private space
-is dead-lettered, not sent.
+is dead-lettered, not sent. Only `https` on port 443 or 8443 is accepted, and a
+`30x` is answered as an error rather than followed.
+
+Rotating an endpoint's secret takes effect immediately: `save_webhook_endpoint`
+overwrites `secret` and `secret_hash` in place, so a receiver that has not
+switched to the new secret starts failing verification on the next delivery.
+There is no grace window — rotate by registering the new secret with the
+consumer first, then saving it here.
 
 Operate it with:
 

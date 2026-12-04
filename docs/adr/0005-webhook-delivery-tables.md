@@ -36,8 +36,9 @@ constraints ADR 0001 records for every numbered step.
    erase the ledger of what was already delivered to it.
 4. **The signing secret is stored in the clear, deliberately.** Outbound
    signing needs the key, not a verifier, so `secret` sits beside an unsalted
-   `secret_hash` used for lookup and dedupe. The migration comment names the
-   deviation; `public_endpoint()` and `webhook_audit()` never project either
+   `secret_hash`, which exists so the same secret cannot be stored twice: it is
+   written beside the secret and is not read on the send path, which signs with
+   `secret` itself. The migration comment names the deviation; `public_endpoint()` and `webhook_audit()` never project either
    column, no `/v1` route serves them, and `dsar.py` refuses to export the table
    with that reason. The consequence is recorded where it matters: a database
    or backup copy exposes the secrets it holds, so backups of a Postgres
@@ -49,8 +50,10 @@ constraints ADR 0001 records for every numbered step.
 
 ## Consequences
 
-- A read of `webhook_deliveries` for a tenant is bounded by index on
-  `(tenant_id, status, created_at)`, which the step creates.
+- A read of `webhook_deliveries` reaches the tenant through its endpoint:
+  `webhook_deliveries` carries no `tenant_id`, and the step creates
+  `(status, next_attempt_at)` and `(endpoint_id, created_at)` instead. Tenant
+  filtering is a JOIN on `webhook_endpoints` (`repository.list_webhook_deliveries`).
 - Downgrade is a restore from backup; there is no down migration, matching
   ADR 0001.
 - Postgres keeps its own object names (`webhook_endpoints`,
