@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import socket
 import threading
 import time
 import unittest
@@ -79,6 +80,18 @@ class OIDCTests(unittest.TestCase):
                 elif self.path == "/jwks.json":
                     with self.server.counter_lock:
                         self.server.jwks_hits += 1
+                elif self.path == "/redirected-jwks.json":
+                    with self.server.counter_lock:
+                        self.server.redirect_sink_hits += 1
+                if (
+                    self.path == "/.well-known/openid-configuration"
+                    and self.server.discovery_redirect_to
+                ):
+                    self.send_response(302)
+                    self.send_header("Location", self.server.discovery_redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 status = self.server.discovery_status
                 if (
                     self.path == "/.well-known/openid-configuration"
@@ -88,7 +101,7 @@ class OIDCTests(unittest.TestCase):
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if self.path == "/jwks.json":
+                if self.path == "/jwks.json" or self.path == "/redirected-jwks.json":
                     payload = jwks
                 elif self.path == "/.well-known/openid-configuration":
                     jwks_uri = self.server.jwks_uri_override
@@ -117,6 +130,8 @@ class OIDCTests(unittest.TestCase):
         self.server.discovery_status = 200
         self.server.discovery_delay = 0.0
         self.server.jwks_uri_override = None
+        self.server.discovery_redirect_to = None
+        self.server.redirect_sink_hits = 0
         self.thread = threading.Thread(
             target=self.server.serve_forever, daemon=True
         )
@@ -377,6 +392,72 @@ class OIDCTests(unittest.TestCase):
         )
         self.assertNotIn("/jwks.json", message)
         self.assertNotIn("/.well-known", message)
+
+    def test_configured_loopback_http_jwks_url_is_rejected(self):
+        # R1: a *configured* jwks_url goes through the same endpoint rules as a
+        # discovered one. Flag off, hostile URL, zero JWKS fetches.
+        verifier = self._verifier(allow_insecure_http=False)
+        with self.assertRaises(Unauthorized) as caught:
+            verifier.verify(self._token())
+        error = caught.exception
+        self.assertEqual(error.status, 401)
+        self.assertEqual(error.code, ENDPOINT_REJECTED)
+        self.assertEqual(self.server.jwks_hits, 0)
+        self.assertEqual(self.server.discovery_hits, 0)
+        body = json.dumps(error.to_payload())
+        self.assertNotIn("127.0.0.1", body)
+        self.assertNotIn(self.server.base_url, body)
+
+    def test_configured_insecure_http_warns_once(self):
+        # The configured path used to skip the check and therefore the warning.
+        verifier = self._verifier(allow_insecure_http=True)
+        with self.assertLogs("lares.oidc", level="WARNING") as logs:
+            verifier._resolve_jwks_url()
+            verifier._resolve_jwks_url()
+        self.assertEqual(len(logs.records), 1)
+        message = logs.records[0].getMessage()
+        self.assertIn(
+            f"http://127.0.0.1:{self.server.server_address[1]}", message
+        )
+        self.assertNotIn("/jwks.json", message)
+
+    def test_flag_does_not_relax_https_to_private_addresses(self):
+        # R2: the escape hatch relaxes plaintext http only. https to loopback,
+        # RFC1918, ULA and multicast stays refused with the flag on.
+        for url in (
+            "https://127.0.0.1/jwks.json",
+            "https://[::1]/jwks.json",
+            "https://10.1.2.3/jwks.json",
+            "https://[fd00::5]/jwks.json",
+            "https://224.0.0.1/jwks.json",
+            "https://[ff02::1]/jwks.json",
+        ):
+            self._assert_rejected(url, allow=True)
+
+        # Every resolved address must be public: one loopback answer poisons it.
+        answers = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        ]
+        with mock.patch("lares.oidc.socket.getaddrinfo", return_value=answers):
+            self._assert_rejected("https://mixed.example/jwks.json", allow=True)
+            self._assert_rejected("http://mixed.example/jwks.json", allow=True)
+
+    def test_discovery_redirect_is_not_followed(self):
+        # A 30x target is a second URL the endpoint rules never saw; the fetch
+        # must fail instead of chasing it (a link-local hop is the real risk).
+        self.server.discovery_redirect_to = (
+            self.server.base_url + "/redirected-jwks.json"
+        )
+        verifier = self._discovery_verifier(allow_insecure_http=False)
+        with self.assertRaises(Unauthorized) as caught:
+            verifier.verify("not-a-jwt")
+        error = caught.exception
+        self.assertEqual(error.code, DISCOVERY_FAILED)
+        self.assertEqual(error.message, "OIDC discovery failed")
+        self.assertEqual(self.server.redirect_sink_hits, 0)
+        self.assertEqual(self.server.jwks_hits, 0)
+        self.assertNotIn(self.server.base_url, json.dumps(error.to_payload()))
 
     # -- discovery negative cache and single-flight --------------------------
 

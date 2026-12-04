@@ -22,7 +22,9 @@ Residual risk: the host is resolved once, when the URL is accepted, and
 ``urllib`` resolves it again when it connects. A DNS server that answers
 differently on the second lookup (rebinding) can still redirect the fetch;
 pinning the address needs a custom transport. That is why the strict rules stay
-the default and the plaintext allowance is opt-in.
+the default and the plaintext allowance is opt-in. Discovery documents are
+fetched without following redirects: a ``30x`` answer is a discovery failure, so
+the provider cannot bounce the fetch onto an address the rules above refuse.
 """
 
 from __future__ import annotations
@@ -85,6 +87,9 @@ def _reject() -> Unauthorized:
 def _classify(address: Address) -> str:
     if address.is_link_local:
         return "link-local"
+    if address.is_multicast:
+        # ``is_global`` is True for multicast in CPython; the rules refuse it.
+        return "not-routable"
     if address.is_loopback:
         return "loopback"
     if address.is_private:
@@ -165,7 +170,9 @@ def _validate_endpoint(
             raise _reject()
         if classes - _PRIVATE_CLASSES:
             raise _reject()
-    elif classes - {"public"} and not allow_insecure_http:
+    elif classes - {"public"}:
+        # The escape hatch relaxes plaintext ``http`` only; ``https`` to a
+        # loopback/private/ULA address stays refused whatever the flag says.
         raise _reject()
     return parsed
 
@@ -192,10 +199,23 @@ def _check_discovery_url(url: str) -> None:
         raise _reject()
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Turn every ``30x`` into an ``HTTPError`` instead of following it.
+
+    Same shape as PyJWT's private handler: a redirect target is a second,
+    unvalidated URL, so the fetch must fail rather than chase it.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class OIDCVerifier:
     def __init__(self, config: OIDCConfig) -> None:
         self.config = config
-        self._jwks_url = config.jwks_url
+        # Left empty on purpose: a configured ``jwks_url`` goes through the same
+        # endpoint rules as a discovered one, on first use.
+        self._jwks_url: Optional[str] = None
         self._client: Optional[Any] = None
         self._condition = threading.Condition()
         self._discovering = False
@@ -229,10 +249,11 @@ class OIDCVerifier:
             or self.config.issuer.rstrip("/") + "/.well-known/openid-configuration"
         )
         _check_discovery_url(discovery)
+        # No redirects: ``urlopen`` follows a 30x to an address the endpoint
+        # rules never saw. The handler makes the opener raise on it instead.
+        opener = urllib.request.build_opener(_NoRedirectHandler)
         try:
-            with urllib.request.urlopen(
-                discovery, timeout=self.config.timeout
-            ) as response:
+            with opener.open(discovery, timeout=self.config.timeout) as response:
                 document = json.loads(response.read().decode("utf-8"))
         except LaresError:
             raise
