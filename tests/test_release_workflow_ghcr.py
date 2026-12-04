@@ -38,3 +38,12 @@ def test_a_dispatch_may_retry_a_tag_not_name_one() -> None:
     ) in text
     assert '"${REQUESTED_VERSION}" != "${GITHUB_REF_NAME}"' in text
     assert 'if [[ "${VERSION}" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]' not in text
+
+def test_image_attestation_logs_in_before_pushing_to_the_registry() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    job = text.index("  attest:")
+    attest = text.index("Attest the image digest")
+    login = text.index("Log in to GHCR", job)
+    assert job < login < attest
+    assert "docker login ghcr.io" in text[login:attest]
+    assert "push-to-registry: true" in text[attest:]
