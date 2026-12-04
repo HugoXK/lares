@@ -7,6 +7,15 @@ on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: tag to publish, e.g. v0.1.0 (defaults to the ref name)
+        required: false
+        type: string
+
+env:
+  # A dispatch retries a tag whose publish run failed; a tag push uses the tag.
+  VERSION: ${{ inputs.version || github.ref_name }}
 
 permissions:
   contents: read
@@ -36,7 +45,9 @@ jobs:
       - name: Build sdist and wheel
         run: python -m build --sdist --wheel --outdir dist
       - name: CycloneDX SBOM
-        run: cyclonedx-py environment --output-file sbom/lares.cdx.json
+        run: |
+          mkdir -p sbom
+          cyclonedx-py environment --output-file sbom/lares.cdx.json
       - name: Release assets from the tree
         run: |
           mkdir -p release-assets
@@ -70,13 +81,16 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - id: meta
+        name: Lowercase the image name
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          tags: ${{ steps.meta.outputs.name }}:${{ env.VERSION }}
           provenance: mode=max
           sbom: true
 
@@ -98,10 +112,13 @@ jobs:
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2.4.0
         with:
           subject-path: dist/*
+      - id: meta
+        name: Lowercase the image name
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - name: Attest the image digest
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2.4.0
         with:
-          subject-name: ghcr.io/${{ github.repository }}
+          subject-name: ${{ steps.meta.outputs.name }}
           subject-digest: ${{ needs.image.outputs.digest }}
           push-to-registry: true
 
@@ -121,7 +138,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3.9.1
       - name: Keyless signature (OIDC, no long-lived key)
-        run: cosign sign --yes ghcr.io/${{ github.repository }}@${{ needs.image.outputs.digest }}
+        run: cosign sign --yes ghcr.io/${GITHUB_REPOSITORY,,}@${{ needs.image.outputs.digest }}
 
   stable:
     name: Stable release guard
@@ -133,7 +150,7 @@ jobs:
       - id: check
         name: Refuse pre-releases
         run: |
-          if [[ "${{ github.ref_name }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "stable=true" >> "$GITHUB_OUTPUT"
           else
             echo "stable=false" >> "$GITHUB_OUTPUT"
@@ -169,4 +186,4 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --generate-notes artifacts/dist/* artifacts/sbom/* artifacts/release-assets/*
+        run: gh release create "${VERSION}" --repo "${GITHUB_REPOSITORY}" --generate-notes artifacts/dist/* artifacts/sbom/* artifacts/release-assets/*
