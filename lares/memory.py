@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 KINDS = ("fact", "event", "preference", "promise", "relationship")
 STATUSES = ("active", "superseded", "tombstoned")
+SCOPES = ("user_profile", "character", "conversation", "world")
 
 # The undo journal lives in the record's existing ``meta`` field (#300), so a
 # write can be reversed inside a bounded window without a new column: it keeps
@@ -56,6 +57,42 @@ DEFAULT_TRUST_TIER = "extracted"
 # cannot turn one chat turn into an unbounded write.
 MAX_RETRIEVAL_CANDIDATES = 200
 MAX_CANDIDATE_TEXT = 2000
+
+
+def memory_scope(memory: "Memory") -> str:
+    """Resolve a relic's scope from its explicit tag or its provenance.
+
+    Scope is derived, not a new column: a relic imported with
+    ``meta["scope"]`` keeps that scope, conversation-owned relics are
+    ``conversation``, explicit world relics are ``world``, and everything else
+    belongs to the character. This keeps existing rows readable without a
+    migration and makes the bulk filters honest about what they select.
+    """
+
+    declared = str(memory.meta.get("scope") or "").strip().lower()
+    if declared in SCOPES:
+        return declared
+    if memory.meta.get("conversation_id"):
+        return "conversation"
+    if memory.meta.get("world") or memory.meta.get("world_id"):
+        return "world"
+    return "character"
+
+
+def memory_scope_id(memory: "Memory") -> Optional[str]:
+    """The owner id for the relic's scope, when it has one."""
+
+    scope = memory_scope(memory)
+    if scope == "conversation":
+        return (
+            memory.meta.get("scope_id")
+            or memory.meta.get("conversation_id")
+        )
+    if scope == "world":
+        return str(memory.meta.get("scope_id") or memory.meta.get("world_id") or "world")
+    if scope == "user_profile":
+        return memory.meta.get("scope_id") or memory.meta.get("user_id")
+    return memory.meta.get("scope_id") or memory.meta.get("character_id")
 
 
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -607,7 +644,10 @@ class Memory:
             self.superseded_by = self.meta.get("superseded_by")
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["scope"] = memory_scope(self)
+        data["scope_id"] = memory_scope_id(self)
+        return data
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Memory":

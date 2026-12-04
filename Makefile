@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean release-dry-run
+.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -11,6 +11,7 @@ help:
 	@echo "  make ask       retrieve memories for a sample query"
 	@echo "  make bench     run CompanionBench v0 + v1"
 	@echo "  make grounding  score unsupported-claim detection per family"
+	@echo "  make bench-controls  memory-controls precision/undo gate"
 	@echo "  make serve     run the HTTP API on :8787"
 	@echo "  make coverage  run tests with a coverage gate"
 	@echo "  make load      run the dependency-free load smoke"
@@ -116,7 +117,7 @@ docker:
 docker-run:
 	docker compose up --build
 
-ci: lint sdk-check test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-gate bench-calibrate coverage
+ci: lint sdk-check test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
 
 # #71: build the release artifacts locally and lint the release workflow. No
 # tag, no network: setuptools' PEP 517 hooks build straight from the tree, so
@@ -132,6 +133,10 @@ clean:
 
 # `bench gate` reads thresholds from the CLI, so the data file is the source of
 # truth and the string is derived, never hand-written twice.
+bench-controls:
+	python3 -m lares bench --suite controls
+
+
 bench-gate:
 	python3 -m lares bench gate --baseline benchmarks/pinned-baseline.json \
 		--threshold "$$(python3 -c 'import json;d=json.load(open("benchmarks/thresholds.json"));print(",".join("%s=%s"%(k,v) for k,v in sorted(d.items())))')"

@@ -282,6 +282,29 @@ MAX_RETRIEVAL_CANDIDATES = 200
 MAX_RETRIEVAL_PAYLOAD_BYTES = 512 * 1024
 RETRIEVAL_DROP_REASONS = ("budget", "top_k", "window")
 
+# P17 memory controls. Do-not-remember rules are per tenant/user configuration,
+# not audit history, so they live in their own additive table. ``pattern`` is
+# the normalized rule; ``warning`` records the broadness advice shown when the
+# rule was created. The unique key makes create idempotent without a read-then-
+# write race.
+PATTERN_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_patterns (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    warning TEXT,
+    created_at REAL NOT NULL,
+    meta TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_patterns_unique
+    ON memory_patterns(tenant_id, user_id, pattern);
+CREATE INDEX IF NOT EXISTS idx_memory_patterns_user
+    ON memory_patterns(tenant_id, user_id, created_at);
+"""
+
+MAX_PATTERN_ROW_LENGTH = 200
+
 
 def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
     """Validate one provenance row.
@@ -1045,8 +1068,6 @@ class Repository(Protocol):
         Implementations return copies, not the stored objects.
         """
 
-
-
     def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]: ...
     def list_write_decisions(
         self,
@@ -1066,6 +1087,15 @@ class Repository(Protocol):
     ) -> int: ...
     def link_episode_memory(self, episode_id: str, memory_id: str) -> None: ...
     def list_episode_memories(self, episode_id: str) -> List[str]: ...
+
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def delete_memory_pattern(self, pattern_id: str) -> bool: ...
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None: ...
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
@@ -1135,12 +1165,6 @@ class Repository(Protocol):
         self, *, tenant_id: str, user_id: str
     ) -> Optional[Dict[str, Any]]: ...
     def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
-
-    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
-    def list_memory_patterns(self, tenant_id: Optional[str] = None,
-                             user_id: Optional[str] = None,
-                             limit: int = 1000) -> List[Dict[str, Any]]: ...
-    def delete_memory_pattern(self, pattern_id: str) -> bool: ...
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -1438,9 +1462,6 @@ class InMemoryRepository:
         memory = self.memories.get(memory_id)
         return Memory.from_dict(memory.to_dict()) if memory else None
 
-    def delete_memory(self, memory_id: str) -> bool:
-        return self.memories.pop(memory_id, None) is not None
-
     def list_memories(
         self,
         character_id: Optional[str] = None,
@@ -1544,6 +1565,14 @@ class InMemoryRepository:
 
     def list_episode_memories(self, episode_id: str) -> List[str]:
         return sorted(self.episode_memories.get(episode_id, set()))
+
+    def delete_memory(self, memory_id: str) -> bool:
+        """Hard delete one relic and its derived embedding. DSAR/undo purge."""
+
+        with self._list_lock:
+            removed = self.memories.pop(str(memory_id), None) is not None
+            self.embeddings.pop(str(memory_id), None)
+            return removed
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
         key = (relationship["character_id"], relationship["user_id"])
@@ -2640,6 +2669,16 @@ class InMemoryRepository:
                 del self.proactive[index]
             erased["proactive"] = len(removed)
 
+        with self._list_lock:
+            pattern_ids = [
+                pattern_id
+                for pattern_id, row in self.memory_patterns.items()
+                if row.get("user_id") == user_id
+            ]
+            for pattern_id in pattern_ids:
+                del self.memory_patterns[pattern_id]
+        erased["patterns"] = len(pattern_ids)
+
         surviving_ids = set(self.memories.copy())
         embedding_ids = [
             memory_id
@@ -2926,6 +2965,7 @@ class SqliteRepository:
                 self._connection.executescript(USAGE_SCHEMA)
                 self._connection.executescript(TRACE_SCHEMA)
                 self._connection.executescript(RETRIEVAL_SCHEMA)
+                self._connection.executescript(PATTERN_SCHEMA)
                 self._ensure_column(
                     "usage_records", "currency", "TEXT NOT NULL DEFAULT 'usd'"
                 )
@@ -3445,11 +3485,6 @@ class SqliteRepository:
         row = self._fetchone("SELECT * FROM memories WHERE id = ?", (memory_id,))
         return self._memory_from_row(row) if row else None
 
-    def delete_memory(self, memory_id: str) -> bool:
-        return self._execute_count(
-            "DELETE FROM memories WHERE id = ?", (memory_id,)
-        ) > 0
-
     def list_memories(
         self,
         character_id: Optional[str] = None,
@@ -3623,6 +3658,20 @@ class SqliteRepository:
             (episode_id,),
         )
         return [str(row["memory_id"]) for row in rows]
+    def delete_memory(self, memory_id: str) -> bool:
+        memory_id = str(memory_id)
+        with self._lock:
+            row = self._fetchone(
+                "SELECT id FROM memories WHERE id = ?", (memory_id,)
+            )
+            if row is None:
+                return False
+            self._execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            self._execute(
+                "DELETE FROM memory_embeddings WHERE memory_id = ?",
+                (memory_id,),
+            )
+            return True
 
     # ------------------------------------------------------------ relationships
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
@@ -5240,6 +5289,11 @@ class SqliteRepository:
                 "DELETE FROM turn_retrievals WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id, user_id),
+            ),
+            (
+                "patterns",
+                "DELETE FROM memory_patterns WHERE user_id = ?",
+                (user_id,),
             ),
             (
                 "embeddings",

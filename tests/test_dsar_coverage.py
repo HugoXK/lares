@@ -401,6 +401,15 @@ def _seed(repo, tag: str):
             "payload": {"user_id": user},
         }
     )
+    repo.save_memory_pattern(
+        {
+            "tenant_id": "default",
+            "user_id": user,
+            "pattern": "private topic " + tag,
+            "created_at": 1.0,
+            "meta": {"source": "coverage"},
+        }
+    )
     return user, character, conversation, memory
 
 
@@ -428,6 +437,7 @@ def _assert_erased(test, repo, ids) -> None:
             # ``outbox_offset_recorded`` rather than through a second counter.
 
     test.assertEqual(repo.get_embeddings([memory]), {})
+    test.assertEqual(repo.list_memory_patterns(user_id=user), [])
     test.assertEqual(repo.list_messages(conversation), [])
     test.assertEqual(
         [item for item in repo.list_conversations() if item["user_id"] == user],
@@ -999,6 +1009,7 @@ TRUNCATED_SECTIONS = {
     "usage": False,
     "traces": False,
     "retrievals": False,
+    "patterns": False,
 }
 
 

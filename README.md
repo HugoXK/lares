@@ -482,6 +482,8 @@ keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 | `lares audit retrieval --turn <id>` | exact score breakdown for one turn's citations |
 | `lares audit decisions` | the decision journal: one 13-field record per memory write, retrieval, and safety refusal |
 | `lares audit mcp` | tool, tenant, latency, and result count for MCP calls |
+| `lares audit memory --user <id>` | every memory edit, deletion, undo, and actor |
+| `lares bench --suite controls` | forget-topic precision, undo, and pattern match gate |
 
 `make help` lists every target. `make ci` runs lint, tests, CompanionBench, and
 the coverage gate.
@@ -631,6 +633,13 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic; pinned relics never decay |
 | POST | `/v1/memories/:id/unpin` | unpin a relic |
+| POST | `/v1/memories/bulk/preview` | preview a bulk patch/delete of explicit ids, sign a token |
+| PATCH / DELETE | `/v1/memories/bulk` | apply a confirmed bulk patch/delete; delete returns an undo token |
+| POST | `/v1/memories/forget-topic/preview` | preview the relics a topic cluster would delete |
+| POST | `/v1/memories/forget-topic` | delete only the confirmed topic cluster |
+| POST | `/v1/memories/undo` | restore a soft delete inside the 24-hour window |
+| GET / POST | `/v1/memories/do-not-remember` | list or add write-admission rules |
+| DELETE | `/v1/memories/do-not-remember/:patternId` | remove a rule |
 | GET | `/v1/relationships/:characterId` | affinity and level |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history |

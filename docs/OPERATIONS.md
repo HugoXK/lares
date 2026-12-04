@@ -949,6 +949,87 @@ Run it locally:
 PR_BODY="$(cat body.md)" python3 scripts/check_evidence_bundle.py --required 329
 ```
 
+## Memory controls (P17)
+
+Users need to correct memory in bulk, forget a topic, and stop a fact from being
+written in the first place. Every destructive path previews first and executes
+against a signed, short-lived token so the confirmed set cannot drift.
+
+### Bulk patch and delete
+
+`POST /v1/memories/bulk/preview` names explicit ids (no filter language: at
+most 400 ids, at most 200 matched) and returns the matched count, bounded
+samples/diffs, and a confirmation token (`BULK_CONFIRM_TTL=300s`). The token
+pins the exact ids and a content hash per row, so nothing can widen the set
+after the user saw it and a relic written between preview and confirmation is
+not swept in. `PATCH`/`DELETE /v1/memories/bulk` take only that token and apply
+the whole set in one repository transaction: a row whose state moved is `409
+preview_stale` with `ids` naming it and zero writes, a missing or invisible id
+is `not_found` and skipped, and replaying a delete token converges on
+`not_found`. The response is per-id `results` in the token's id order plus
+`token_consumed` and `decision_id`.
+
+Delete tombstones with `deleted_at`, `deleted_by`, the exact `previous_meta`,
+and one `undo_token` for the whole batch. `POST /v1/memories/undo` restores
+every row carrying that token within 24 hours and reports expired ids
+separately (`410 undo_expired`). Hard delete is not a user-facing bulk option:
+DSAR erase and retention are the only hard-delete paths.
+
+Patch fields are `text`, `importance`, and `pinned`. A patch that changes text
+re-embeds the relic; every patch bumps `revision` and records `updated_by`.
+Bulk events are attributed to the relic owner and carry the acting principal in
+`actor`, so the subject's activity feed and DSAR erase both see them.
+
+The CLI calls the same service path: `lares memory bulk --patch FILE` or
+`--delete --ids 1,2,3` previews and prints the token (exit 2), and
+`--confirm TOKEN` applies it (exit 0; `3` preview stale, `4` invalid token).
+
+### Forget topic
+
+`POST /v1/memories/forget-topic/preview` scores active relics against the topic
+with token Jaccard plus containment, and dense cosine when stored embeddings
+exist. The score is the maximum component; `FORGET_TOPIC_THRESHOLD=0.34` and the
+candidate pool is capped at 200. The preview returns each match's component
+breakdown and signs the exact id list. A caller can pass `exclude_ids` for a
+per-item opt-out; the exclusions are part of the signed request hash, so the
+execute call must repeat them. Execute deletes only the confirmed ids, so a
+newly written relic about the same topic survives until the next preview.
+
+### Do not remember
+
+`POST /v1/memories/do-not-remember` stores a normalized token pattern for the
+caller (200 characters / 16 content tokens). Rules are checked at **write
+admission**, before reconciliation: a blocked candidate is neither written nor
+allowed to supersede an existing preference. The reply still succeeds. The
+`memory.rejected` audit event carries the rule ids and SHA-256 hashes of the
+blocked text, never the text itself, and increments
+`lares_memory_rejected_total{reason="do_not_remember"}`. Patterns are matched on
+token boundaries, so `tea` does not match `teapot`. Broad rules (common words,
+very short tokens, or no searchable words) are accepted with a warning rather
+than silently ignored.
+
+```bash
+# Preview, then apply a patch of explicit ids.
+TOKEN_JSON="$(curl -s -X POST "$BASE_URL/v1/memories/bulk/preview" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"operation":"patch","ids":["mem_a","mem_b"],"patch":{"pinned":true}}')"
+CONFIRM="$(printf '%s' "$TOKEN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
+curl -s -X PATCH "$BASE_URL/v1/memories/bulk" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"token\":\"$CONFIRM\"}"
+
+# Audit one subject's memory edits.
+lares audit memory --user u1
+lares audit memory --user u1 --json
+
+# Labelled-set gate: topic precision, undo, and pattern accuracy.
+lares bench --suite controls
+```
+
+`memory_patterns` is a tenant/user row with a unique `(tenant_id, user_id,
+pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
+subject's rules and DSAR export includes a `patterns` section.
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the

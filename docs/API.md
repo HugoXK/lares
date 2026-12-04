@@ -55,6 +55,14 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |
 | POST | `/v1/memories/:id/unpin` | unpin a relic |
 | POST | `/v1/memories/bulk/preview` | preview a bulk patch/delete, sign a token |
+| PATCH | `/v1/memories/bulk` | apply a previewed bulk patch with its token |
+| DELETE | `/v1/memories/bulk` | apply a previewed bulk delete; returns a 24h undo token |
+| POST | `/v1/memories/forget-topic/preview` | cluster relics around a topic, sign a token |
+| POST | `/v1/memories/forget-topic` | tombstone exactly the confirmed ids |
+| POST | `/v1/memories/undo` | restore a tombstone set inside the 24h window |
+| GET | `/v1/memories/do-not-remember` | list do-not-remember admission rules |
+| POST | `/v1/memories/do-not-remember` | add an admission rule |
+| DELETE | `/v1/memories/do-not-remember/:patternId` | remove an admission rule |
 | GET | `/v1/relationships/:characterId` | affinity and level |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history; `character_id=` |
@@ -144,15 +152,71 @@ curl -s -X POST http://127.0.0.1:8787/v1/memories/bulk/preview \
 - The response carries `operation`, `matched`, `samples` (at most 20), `diffs`
   (at most 50, each with `before`/`after`), `skipped`, `patch`, and a signed
   `token` that expires in 300 seconds. The token binds the operation, the
-  sorted ids, a SHA-256 of each row's canonical state, the tenant and the
+  id list, a SHA-256 of each row's canonical state, the tenant and the
   principal; it carries ids and hashes, never relic text.
 - The preview writes nothing at all, not even an event row, so calling it twice
   is free and cannot change what the second call shows.
 
-The peer call that applies such a token (`PATCH`/`DELETE /v1/memories/bulk`)
-ships in its own change; the token format above is what it verifies. Control
-tokens sign with the service's `auth_secret`, and a deployment without one
-answers `503 controls_unavailable` rather than running an unsigned preview.
+Control tokens sign with the service's `auth_secret`, and a deployment without
+one answers `503 controls_unavailable` rather than running an unsigned preview.
+
+### Bulk apply
+
+`PATCH /v1/memories/bulk` and `DELETE /v1/memories/bulk` take only the token
+(`{"token":"c1.…"}`): the preview already resolved and pinned the id list, so
+nothing can widen the set after the user saw it.
+
+- The token must have been minted for the same operation, tenant and principal;
+  otherwise `400 invalid_token` (another operation) or `403 invalid_token`.
+  An expired token is `410 preview_expired`.
+- Every id is re-read before the first write. One row that is no longer
+  `active` or whose canonical state hash moved aborts the whole call with
+  `409 preview_stale` and `ids` naming the stale rows: no row is written.
+- Ids that are missing or invisible are reported as `not_found` and skipped.
+  Replaying a delete token converges on `not_found` for rows already gone.
+- The write happens in one repository transaction. A patch sets `text`,
+  `importance` and/or `pinned` and bumps `revision`; a delete tombstones each
+  row and returns an `undo_token`.
+- Response: `operation`, `results` (`updated` or `deleted`/`not_found`, in the
+  token's id order), `token_consumed`, `decision_id`, and for a delete
+  `undo_token`/`undo_expires_at`. Each row's owner gets one
+  `memory.bulk_updated` or `memory.bulk_deleted` event naming the actor, the
+  ids, and the decision.
+
+### Forget a topic
+
+`POST /v1/memories/forget-topic/preview` clusters a character's active relics
+around `topic` (lexical plus embedding match, `threshold` in `(0,1]`) and
+returns `matched`, `missing_ids`, `excluded_ids`, up to 20 `samples`, up to 50
+`diffs`, and a signed `confirmation_token` bound to the request hash and to a
+per-row state hash. `exclude_ids` keeps named relics out of the plan;
+`exclude_ids` is part of the request hash, so an exclusion cannot be dropped at
+execute time.
+
+`POST /v1/memories/forget-topic` requires that token and tombstones only the
+confirmed ids. A relic written after the preview is never swept in; a confirmed
+relic whose state moved is reported as `conflict` and left alone. The response
+carries `applied`, `results`, `undo_token` and `decision_id`.
+
+### Undo
+
+`POST /v1/memories/undo` with an `undo_token` restores every tombstone carrying
+it, exactly as it was (`previous_meta`), while it is inside the 24-hour window.
+Past the window, or with no matching tombstone, the answer is `410
+undo_expired` with `expired_ids` and a `memory.undo_failed` event; a replay of a
+token that was already undone is also `410`. A successful undo emits
+`memory.undo` with `restored_ids` and the `decision_id`.
+
+### Do not remember
+
+`POST /v1/memories/do-not-remember` adds an admission rule (`pattern`,
+optional `reason`). Matching write candidates are rejected before they become
+relics: the turn still answers, the memory is not stored, and the rejection is
+audited as `memory.rejected` with `reason: "do_not_remember"` and only text
+hashes, never the text. `GET` lists the rules (pattern, id, warning for a
+pattern that is too broad) and `DELETE /v1/memories/do-not-remember/:patternId`
+removes one; adding and removing both emit a decision-bearing event. Erasing a
+user's data also erases their rules.
 
 ## MCP (stdio)
 
@@ -625,6 +689,14 @@ before parsing JSON.
 | `extraction.applied` | An extraction plan was applied to memory. |
 | `maintenance.applied` | A scheduled maintenance run completed. |
 | `mcp.tool.called` | An MCP tool call was served. |
+| `memory.bulk_deleted` | A confirmed bulk delete tombstoned (or purged) memories. |
+| `memory.bulk_updated` | A signed bulk token updated memories. |
+| `memory.forget_topic_previewed` | A forget-topic preview issued a confirmation token. |
+| `memory.pattern_added` | A do-not-remember rule was added. |
+| `memory.pattern_removed` | A do-not-remember rule was removed. |
+| `memory.rejected` | A write candidate was rejected by an admission rule. |
+| `memory.undo` | A tombstoned memory was restored inside the undo window. |
+| `memory.undo_failed` | An undo was refused, for example after the window expired. |
 | `memory.consolidated` | Memories were consolidated. |
 | `memory.corrected` | A memory was corrected and its predecessor superseded. |
 | `memory.pinned` | A memory was pinned. |
