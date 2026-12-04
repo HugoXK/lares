@@ -14,15 +14,14 @@ touching the wall clock inside SQL.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import threading
-import json
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Tuple
-
 
 # P04b (#6): one decision's cost by route, cheapest to most expensive. The
 # order is the contract: chat costs more than a stream, which costs more than a

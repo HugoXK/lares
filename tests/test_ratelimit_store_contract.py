@@ -47,14 +47,15 @@ class StoreContract:
         return self.store.take(key, cost, RATE, burst, now)
 
     def test_fresh_bucket_starts_full(self):
-        self.assertEqual(self.take("k", burst=2.0), (True, 0.0))
+        self.assertEqual(self.take("k", burst=2.0), (True, 0.0, 1.0))
 
     def test_exhaustion_denies_with_a_positive_retry_after(self):
         self.assertTrue(self.take("k", burst=2.0)[0])
         self.assertTrue(self.take("k", burst=2.0)[0])
-        allowed, retry_after = self.take("k", burst=2.0)
+        allowed, retry_after, remaining = self.take("k", burst=2.0)
         self.assertFalse(allowed)
         self.assertGreater(retry_after, 0.0)
+        self.assertGreaterEqual(remaining, 0.0)
 
     def test_refill_is_a_function_of_elapsed_time(self):
         self.assertTrue(self.take("k", burst=1.0)[0])
@@ -64,9 +65,10 @@ class StoreContract:
         self.assertFalse(self.take("k", burst=1.0, now=60.0)[0])
 
     def test_cost_larger_than_burst_is_never_allowed(self):
-        allowed, retry_after = self.take("k", cost=5.0, burst=2.0)
+        allowed, retry_after, remaining = self.take("k", cost=5.0, burst=2.0)
         self.assertFalse(allowed)
         self.assertGreater(retry_after, 0.0)
+        self.assertEqual(remaining, 2.0)
 
     def test_keys_are_independent(self):
         self.assertTrue(self.take("a", burst=1.0)[0])
@@ -118,7 +120,10 @@ class InMemoryParityTests(unittest.TestCase):
             clock.value = now
             expected = limiter.allow("k")
             actual = store.take("k", 1.0, limiter.rate_per_second, 2.0, now)
-            self.assertEqual(actual, expected, f"diverged at now={now}")
+            # #6 adds ``remaining`` as the third value for the 429 body; the
+            # decision itself (allowed, retry_after) must stay byte-identical.
+            self.assertEqual(actual[:2], expected, f"diverged at now={now}")
+            self.assertGreaterEqual(actual[2], 0.0)
 
     def test_default_limiter_delegates_to_the_memory_store(self):
         limiter = RateLimiter(rate_per_minute=60, burst=1, clock=lambda: 0.0)
@@ -144,9 +149,10 @@ class GlobalLimitTests(unittest.TestCase):
                 [first.take("k", 1, RATE, 2, 1000.0)[0] for _ in range(2)],
                 [True, True],
             )
-            allowed, retry_after = second.take("k", 1, RATE, 2, 1000.0)
+            allowed, retry_after, remaining = second.take("k", 1, RATE, 2, 1000.0)
             self.assertFalse(allowed)
             self.assertGreater(retry_after, 0.0)
+            self.assertEqual(remaining, 0.0)
 
 
 class OneStatementTests(unittest.TestCase):
@@ -223,8 +229,12 @@ class SchemaVersionTests(unittest.TestCase):
             repo = SqliteRepository(path)
             repo.add_block("u-1", "lar_keep")
             repo._connection.commit()
+            # A v8 database has neither the v9 bucket tables nor the v13
+            # ``api_keys`` table; dropping only the buckets would leave the
+            # v14 column-add running against an already-v14 table.
             repo._connection.executescript(
-                "DROP TABLE rate_limit_buckets; DROP TABLE concurrency_leases;"
+                "DROP TABLE rate_limit_buckets; DROP TABLE concurrency_leases; "
+                "DROP TABLE api_keys;"
             )
             repo._connection.execute(
                 "DELETE FROM schema_migrations WHERE version >= 9"

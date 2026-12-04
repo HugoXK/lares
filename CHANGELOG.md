@@ -7,6 +7,34 @@ record.
 
 - **Core**: dependency-free persona compiler, causal memory, branch
   fork/rollback, proactive utility, safety gates, and persistent Lar state.
+- **Turn provenance (#5, P03a)**: every chat turn keeps a redacted local trace
+  (`turn_traces`) with `prompt.assemble`/`model.call` spans, W3C `traceparent`
+  in and out, and the turn id `<conversation>:<turn>`. `GET
+  /v1/turns/:id/trace` and `lares trace show <id> --json` return the same
+  document; with no OTLP collector configured nothing is exported and the local
+  chain is still written.
+- **Per-route rate costs (#6, P04b)**: chat costs 5 tokens, stream 4, memory
+  read 3, health 1; a tenant policy from `LARES_RATE_LIMIT_POLICIES` overrides
+  cost, burst and window. Bucket keys carry their type (IP, bearer, API key,
+  tenant) and a tenant bucket aggregates its keys, checked first. `429` bodies
+  carry `bucket`, `limit`, `remaining`, `cost`, `retry_after`; decision and
+  metric record `LARES_RATE_LIMIT_MODE=shadow` without blocking.
+- **Scoped API keys (#7, P05a)**: schema v14 adds `name`, `expires_at` and
+  `created_by` to `api_keys`. `lares apikey create|list|revoke` mints
+  `lares_<prefix>_<secret>` (shown once, stored as a scrypt hash), admin-only
+  and audited; authentication reads the row by prefix on every request, so a
+  revoke from another process is a `401 key_revoked` immediately. `memory:read`
+  reads memories and is refused on chat; expired keys are `401 key_expired`.
+- **Ledger repair (#8, P06f)**: `lares db repair` is a dry run by default and
+  exits `3` when drift exists; `--apply` writes only a missing row below the
+  highest recorded version or a checksum this code previously shipped.
+  Unknown versions and never-shipped digests are unrepairable and exit `1`
+  naming the owning line in `lares/migrations.py`.
+- **Resumable SSE (#9, P07b)**: stream frames carry `id: <turn>-<seq>` and a
+  reconnect with `Last-Event-ID: <turn>-<seq>` replays from the next sequence
+  without creating a second turn. Evicted or expired buffers yield one
+  `stream_gap` frame with the stored `message_id` before `done`; buffer size,
+  TTL and retained turns are `LARES_STREAM_BUFFER_*`.
 - **Age assurance (#45)**: `lares.age` adds the `AgeAssurance` port (offline
   `NullProvider` answers `unknown`) and a fail-closed gate: only an unexpired
   `verified_adult` at the region's `required_level` opens adult features; every

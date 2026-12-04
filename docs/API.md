@@ -99,6 +99,13 @@ curl -s -X POST http://127.0.0.1:8787/v1/auth/session \
   -d '{"user_id":"u1","tenant_id":"acme","roles":["member"]}'
 ```
 
+Scoped API key (integrations, `lares apikey create`): a `lares_<prefix>_<secret>`
+token is sent the same way. The row is read on every request, so a revoke takes
+effect on the next call. A key carries `tenant_id` and `scopes`; `memory:read`
+serves memory reads and returns `403` on chat, while unknown, expired and
+revoked keys answer `401 invalid_key`, `401 key_expired`, `401 key_revoked`.
+Plaintext is never stored, logged or returned again.
+
 The token is `v1.<base64url(payload)>.<base64url(hmac)>` and is stateless. It
 carries `tenant_id` and `roles` (for example `["member"]` or `["admin"]`). In
 production, call this endpoint from your trusted backend after a real identity
@@ -235,6 +242,17 @@ Every response includes `X-Request-Id` (incoming or generated). Errors use:
 Status codes: `400` bad request, `401` unauthenticated, `403` policy blocked,
 `404` not found, `409` conflict, `413` body too large, `429` rate limited,
 `500` internal, `502` model provider error.
+
+A `429` adds the rate-limit decision to the envelope and mirrors `retry_after`
+in the `Retry-After` header:
+
+```json
+{"error": {"code": "rate_limited", "message": "too many requests",
+  "bucket": "…", "limit": 120, "remaining": 0, "cost": 5, "retry_after": 3}}
+```
+
+Route costs: chat `5`, stream `4`, memory read `3`, health `1`, other `1`; a
+tenant policy from `LARES_RATE_LIMIT_POLICIES` can override them.
 
 ## Example flow
 

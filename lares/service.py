@@ -35,11 +35,11 @@ from typing import (
 )
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, dsar
-from . import apikeys
+from . import __version__, apikeys, dsar
 from .auth import (
     ROLES,
     authenticate,
+    bearer_token,
     current_principal,
     current_tenant,
     require_role,
@@ -3265,12 +3265,21 @@ class App:
         return tenant
 
     def _authenticate(self, headers: Dict[str, str]) -> Optional[Dict[str, Any]]:
+        # A deployment that configures no credential at all keeps the
+        # historical local mode: no token means "local principal", not a 401.
+        # Only pass the key resolver when a credential exists or the caller
+        # actually presented a bearer token, otherwise every anonymous request
+        # would be treated as having authentication configured.
+        token = bearer_token(headers)
+        configured = bool(
+            self.token or self.auth_secret or self.oidc_verifier is not None
+        )
         principal = authenticate(
             headers,
             static_token=self.token,
             auth_secret=self.auth_secret,
             oidc_verifier=self.oidc_verifier,
-            api_key_resolver=self._resolve_api_key,
+            api_key_resolver=self._resolve_api_key if (configured or token) else None,
         )
         if principal is not None and principal.get("mode") == "api_key":
             self._remember_key_use(principal)

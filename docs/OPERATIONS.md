@@ -195,6 +195,19 @@ addresses are normalised to their IPv4 form before the bind.
   one.
 - Characters and conversations are tenant-scoped; cross-tenant reads return
   `404`.
+- API keys (scoped, for integrations): `lares apikey create --name ci
+  --scope memory:read --tenant acme` prints the plaintext once and stores only
+  a scrypt hash plus its 12-hex prefix; `lares apikey list` and `lares apikey
+  revoke <id>` complete the lifecycle. Every request reads the key row by
+  prefix, so a revoke in another process is a `401 key_revoked` on the next
+  call. A key is never a static admin token: `LARES_TOKEN` that starts with
+  `lares_` is treated as a key, and a key cannot mint another key.
+  `memory:read` reads memories (`GET /v1/characters/:id/memories`) and is
+  refused with `403` on chat; `chat:read` reads conversations but not admin
+  routes; `admin` satisfies every scope. Unknown, expired and revoked keys are
+  distinct `401 invalid_key`, `401 key_expired`, `401 key_revoked`. Audit
+  events `api_key.created|revoked` carry id, prefix, tenant and scopes, never
+  the plaintext, and `last_used_at` is stamped at most once a minute.
 
 > **Upgrade note (#19) — release blocker.** Deployments upgrading across the
 > principal-bound session fix MUST rotate `LARES_AUTH_SECRET` (and any
@@ -206,9 +219,38 @@ Rotate secrets by restarting with the new value; old session tokens expire.
 
 ## Rate limits and idempotency
 
-- The in-process token bucket is per bearer token or client IP.
+- One token bucket per key identity: client IP, bearer token, API key (by its
+  digest, never its plaintext) and tenant. A tenant bucket aggregates every API
+  key of that tenant and is checked first, so one tenant cannot drain the
+  others' capacity.
+- Route costs are fixed: a chat turn costs 5 tokens, a streamed turn 4, a
+  memory read 3, health/ready 1, every other route 1. `LARES_RATE_LIMIT_POLICIES`
+  is a JSON object per tenant and can override `cost`, `burst` and
+  `rate_per_minute`; the tenant policy wins over the route cost.
+- `LARES_RATE_LIMIT_STORE=memory` (default) keeps buckets in the process.
+  `database` stores them in `rate_limit_buckets` (schema v9) so every replica
+  debits one row; the debit is a single conditional `UPDATE ... RETURNING`.
+- Every `429` carries the error envelope plus `bucket`, `limit`, `remaining`,
+  `cost` and `retry_after`, and the matching `Retry-After` header. The
+  decision is logged with the request id.
+- `LARES_RATE_LIMIT_MODE=shadow` computes and records the same decision and
+  metric (`lares_rate_limit_decisions_total{allowed,key_type}`) but never
+  returns `429`. Ship shadow first and compare, then switch to `enforce`.
 - Payment writes should always send `Idempotency-Key`.
-- For multiple instances, move both to Redis before scaling horizontally.
+
+## Streaming resume (#9)
+
+Streamed chat replies (`POST /v1/conversations/:id/messages` with
+`Accept: text/event-stream`) carry `id: <turn>-<seq>` on every frame, starting
+with `meta` as `<turn>-0`. A client that reconnects with `Last-Event-ID:
+<turn>-<seq>` gets every later frame replayed from the in-memory buffer without
+creating a second turn; the `message_id` in the gap frame addresses the stored
+reply. Buffers hold `LARES_STREAM_BUFFER_EVENTS` frames per turn (256),
+`LARES_STREAM_BUFFER_TTL` seconds (300) and `LARES_STREAM_BUFFER_TURNS` turns
+(128). If a range is evicted or expired the server sends one
+`{type: "stream_gap", reason: "buffer_evicted"|"buffer_missing", message_id}`
+before `done` instead of silently skipping frames. `Last-Event-ID` is a
+header-only mechanism; a malformed value is a `400 bad_request`.
 
 ## Load smoke
 
@@ -226,6 +268,8 @@ a benchmark; use k6, Locust, or vegeta for capacity planning.
 
 ```bash
 lares db check
+lares db repair            # dry run: prints the plan, writes nothing
+lares db repair --apply    # writes only the repairable rows
 lares db migrate
 ```
 
@@ -240,7 +284,15 @@ the checksum column existed, so its digest is `NULL`). Drift prints one stderr
 line per row and never repairs or aborts. `db migrate` is idempotent and also
 runs at startup. Back up before a migration in production.
 
-SQLite is at version 8 (#105 moved the outbox tables into a versioned step).
+`db repair` fixes exactly two things and never guesses: a *missing row* for a
+step below the highest recorded version, and a *stale checksum* when the stored
+digest is one this code shipped before (the frozen `HISTORICAL_CHECKSUMS`
+table). Anything else — an unknown version, or a checksum that was never
+shipped — is reported with the file and line that owns the rule and exits `1`;
+the dry run exits `3` when drift exists so a monitoring gate can alert on it.
+`--apply` is opt-in and never rewrites the schema, only the ledger rows.
+
+SQLite is at version 14 (#7 P05a added the `api_keys` metadata step).
 Postgres keeps its own forward-only migration list at version 7: its outbox
 tables arrive through idempotent `CREATE TABLE IF NOT EXISTS` DDL replayed on
 connect, not through a versioned step, so `db check` on Postgres reports

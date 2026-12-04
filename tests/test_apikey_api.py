@@ -21,7 +21,6 @@ from lares.errors import Forbidden
 from lares.repository import SqliteRepository
 from lares.service import App
 
-
 ADMIN = {
     "sub": "root",
     "mode": "local",

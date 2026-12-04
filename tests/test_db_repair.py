@@ -12,7 +12,6 @@ from unittest.mock import patch
 from lares import cli
 from lares.migrations import (
     MIGRATION_STEPS,
-    SCHEMA_VERSION,
     apply_schema_repair,
     migration_checksum,
     migration_location,

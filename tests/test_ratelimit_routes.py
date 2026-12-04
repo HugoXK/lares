@@ -13,7 +13,6 @@ import threading
 import unittest
 
 from lares.config import Config
-from lares.observability import Metrics
 from lares.ratelimit import (
     ROUTE_COSTS,
     RateLimiter,

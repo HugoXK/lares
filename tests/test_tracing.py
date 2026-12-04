@@ -1,7 +1,12 @@
 """P03 slice 1: trace context, redaction, bounded local provenance."""
 
+import contextlib
+import io
 import json
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 from lares.config import Config
 from lares.errors import ApiError
@@ -313,6 +318,53 @@ class ServiceProvenanceTests(unittest.TestCase):
 
         rendered = json.dumps(trace)
         self.assertNotIn("jane@example.com", rendered)
+
+    def test_the_route_and_the_cli_print_the_same_trace_json(self):
+        """#5 acceptance: provenance is the same bytes from API and CLI."""
+
+        from lares import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            app = build_app(
+                Config(
+                    database_url="sqlite:///" + path,
+                    usage_ledger=True,
+                    model_retries=0,
+                )
+            )
+            self.addCleanup(app.repo.close)
+            character = app.create_character(
+                {"name": "Aurelia", "system_prompt": "You are Aurelia."}
+            )
+            conversation = app.create_conversation(
+                {"character_id": character["id"], "user_id": "u1"}
+            )
+            app.post_message(conversation["id"], {"text": "I prefer tea."})
+            key = turn_key(conversation["id"], 1)
+
+            status, payload = app.dispatch("GET", f"/v1/turns/{key}/trace")
+            self.assertEqual(status, 200, payload)
+
+            buffer = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {"LARES_DATABASE_URL": "sqlite:///" + path}
+            ), contextlib.redirect_stdout(buffer):
+                code = cli.main(["trace", "show", key, "--json"])
+            self.assertEqual(code, 0, buffer.getvalue())
+            self.assertEqual(json.loads(buffer.getvalue()), payload)
+
+    def test_a_deployment_without_a_collector_still_records_local_provenance(self):
+        """#5 degradation: no OTLP collector means no export, never no trace."""
+
+        app, character, conversation = self._app(otlp_endpoint=None)
+        app.post_message(conversation["id"], {"text": "I prefer tea."})
+        trace = app.get_turn_trace(turn_key(conversation["id"], 1))
+        self.assertEqual(trace["status"], "ok")
+        names = span_names(trace)
+        self.assertIn("prompt.assemble", names)
+        self.assertTrue(any(name.startswith("model.") for name in names))
+        self.assertIsNone(app.trace_exporter)
 
     def test_digit_heavy_conversation_id_survives_into_the_trace(self):
         # End-to-end form of the regression: the whole chain must stay complete
