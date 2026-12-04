@@ -55,6 +55,30 @@ def needs_map(text):
     return result
 
 
+def job_block(text, name):
+    """One 2-space-indented job block, or ``""`` when the job is absent.
+
+    The login helper used to scan the whole file, so adding a login in another
+    job silently re-pointed the mutation tests at the wrong job. Scoping is
+    the fix; the same helper lives in ``scripts/check_release_workflow.py``
+    and both are deliberately tiny.
+    """
+
+    lines = text.splitlines()
+    starts = [
+        (index, match.group(1))
+        for index, line in enumerate(lines)
+        for match in [re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)]
+        if match
+    ]
+    for position, (start, job) in enumerate(starts):
+        if job != name:
+            continue
+        end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
+        return "\n".join(lines[start:end])
+    return ""
+
+
 class ReleaseWorkflowInvariantTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -69,15 +93,19 @@ class ReleaseWorkflowInvariantTests(unittest.TestCase):
             handle.write(self.text.replace(old, new, count))
         return path
 
-    def login_action(self):
-        """The whole ghcr login `uses:` line, whatever its pin looks like.
+    def login_action(self, job="sign"):
+        """The ghcr login `uses:` line of one job, whatever its pin looks like.
 
         Anchored on the workflow itself instead of a literal tag, so
-        re-pinning the action to a new commit sha (or back to a tag)
-        cannot silently invalidate these mutation tests.
+        re-pinning the action to a new commit sha (or back to a tag) cannot
+        silently invalidate these mutation tests. Scoped to one job: the
+        ``attest`` job grew its own login for #342, and a file-wide first
+        match would have pointed the sign mutations at the wrong job.
         """
-        match = re.search(r"(?m)^.*docker/login-action@\S+.*$", self.text)
-        self.assertIsNotNone(match, "login action anchor is missing")
+        block = job_block(self.text, job)
+        self.assertNotEqual(block, "", f"the {job} job is missing")
+        match = re.search(r"(?m)^.*docker/login-action@\S+.*$", block)
+        self.assertIsNotNone(match, f"login action anchor is missing in {job}")
         return match.group(0)
 
     def test_release_needs_excludes_pypi(self):
@@ -367,6 +395,52 @@ class ReleaseWorkflowInvariantTests(unittest.TestCase):
         result = run_checker(path)
         self.assertEqual(result.returncode, 1)
         self.assertIn("logs in to ghcr.io", result.stdout + result.stderr)
+
+    def test_the_attest_job_logs_in_before_pushing_to_the_registry(self):
+        """#342: `push-to-registry` authenticates from its own runner.
+
+        The login in `image`/`sign` is another job on another runner, so
+        without this step the attestation dies after the build with
+        'No credentials found for registry ghcr.io'. The step is a ``run:``
+        line, not ``docker/login-action``, so it is matched inside the
+        ``attest`` block — a file-wide search would be satisfied by the
+        ``image`` job's login.
+        """
+
+        block = job_block(self.text, "attest")
+        self.assertNotEqual(block, "", "the attest job is missing")
+        self.assertIn("Log in to GHCR", block)
+        self.assertIn("docker login ghcr.io", block)
+        self.assertLess(
+            block.index("Log in to GHCR"),
+            block.index("push-to-registry: true"),
+            "the attest job must log in before it pushes",
+        )
+
+        # Dropping the step must fail the lint, not just this test: the
+        # regression #343 merged without a pin.
+        start = block.index("      # `push-to-registry`")
+        end = block.index("      - name: Attest the image digest")
+        path = os.path.join(self.tmp.name, "release.yml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(self.text.replace(block, block[:start] + block[end:]))
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("attest job never logs in", result.stderr)
+
+    def test_the_attest_login_must_precede_the_push(self):
+        """A login placed after the push authenticates nothing."""
+
+        block = job_block(self.text, "attest")
+        start = block.index("      # `push-to-registry`")
+        end = block.index("      - name: Attest the image digest")
+        moved = block[:start] + block[end:] + "\n" + block[start:end].rstrip("\n")
+        path = os.path.join(self.tmp.name, "release.yml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(self.text.replace(block, moved))
+        result = run_checker(path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("after it pushes", result.stderr)
 
     def test_release_is_guarded_by_the_stable_job(self):
         """#332: an rc tag or a branch dispatch must not create a Release.
