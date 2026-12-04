@@ -297,6 +297,21 @@ class WebhookStoreContract:
         self.assertNotIn("secret", listed[0])
         self.assertEqual(self.repo.list_webhook_endpoints(tenant_id="other"), [])
 
+    def test_two_endpoints_may_share_a_secret_because_the_hash_is_not_unique(self):
+        # ADR 0006: ``secret_hash`` is a display digest, not a dedupe key. No
+        # UNIQUE constraint backs it and nothing looks an endpoint up by it, so
+        # a second endpoint holding the same secret must be accepted.
+        first = self.repo.save_webhook_endpoint(self._endpoint(id="whe_1"))
+        second = self.repo.save_webhook_endpoint(
+            self._endpoint(id="whe_2", url="https://hooks.example.com/other")
+        )
+        self.assertEqual(first["secret_hash"], second["secret_hash"])
+        self.assertEqual(self.repo.get_webhook_endpoint("whe_2")["secret"], SECRET)
+        self.assertEqual(
+            sorted(row["id"] for row in self.repo.list_webhook_endpoints()),
+            ["whe_1", "whe_2"],
+        )
+
     def test_endpoint_update_rotates_the_secret_in_place(self):
         self.repo.save_webhook_endpoint(self._endpoint())
         updated = self.repo.save_webhook_endpoint(

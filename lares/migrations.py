@@ -309,8 +309,9 @@ POSTGRES_V13_API_KEYS = (
 )
 
 # #53: outbound webhook endpoints and their delivery ledger. ``secret_hash`` is
-# the published digest; ``secret`` is retained because an outbound signature
-# needs the key itself, not a one-way hash (documented deviation in #53).
+# a display/audit digest of ``secret``; nothing reads it on the send path and no
+# uniqueness is enforced on it (ADR 0006). ``secret`` is retained because an
+# outbound signature needs the key itself, not a one-way hash.
 MIGRATION_V14_WEBHOOKS = """
 CREATE TABLE IF NOT EXISTS webhook_endpoints (
     id TEXT PRIMARY KEY,

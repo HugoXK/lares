@@ -1,6 +1,8 @@
-# ADR 0005 — webhook endpoints and deliveries get their own numbered step
+# ADR 0006 — webhook endpoints and deliveries get their own numbered step
 
 - Status: accepted (lares#53, interface pack; schema step v14)
+- Number: first written as ADR 0005, renumbered to 0006 before merge — `#334`
+  owns 0005 (`docs/adr/0005-temporal-memory-and-episodes.md`)
 - Date: 2026-12-04
 - Deciders: Lares Dev 3 (implementer), Lares Dev Lead (owner)
 - Reviewed by: both T3 seats on lares#340 (advisory — reviewers record
@@ -36,9 +38,11 @@ constraints ADR 0001 records for every numbered step.
    erase the ledger of what was already delivered to it.
 4. **The signing secret is stored in the clear, deliberately.** Outbound
    signing needs the key, not a verifier, so `secret` sits beside an unsalted
-   `secret_hash`, which exists so the same secret cannot be stored twice: it is
-   written beside the secret and is not read on the send path, which signs with
-   `secret` itself. The migration comment names the deviation; `public_endpoint()` and `webhook_audit()` never project either
+   `secret_hash`. `secret_hash` is a digest of the stored secret, kept beside
+   it for display and audit only: it is written on save, it is never read on
+   the send path (which signs with `secret` itself), and **no uniqueness is
+   enforced** — the column declares no `UNIQUE` constraint and nothing looks an
+   endpoint up by it, so two endpoints may hold the same secret. The migration comment names the deviation; `public_endpoint()` and `webhook_audit()` never project either
    column, no `/v1` route serves them, and `dsar.py` refuses to export the table
    with that reason. The consequence is recorded where it matters: a database
    or backup copy exposes the secrets it holds, so backups of a Postgres
