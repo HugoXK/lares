@@ -22,6 +22,7 @@ from lares.oidc import (
     DISCOVERY_FAILED,
     ENDPOINT_REJECTED,
     INSECURE_HTTP_ENV,
+    TOKEN_INVALID,
     OIDCConfig,
     OIDCVerifier,
     _validate_endpoint,
@@ -83,6 +84,12 @@ class OIDCTests(unittest.TestCase):
                 elif self.path == "/redirected-jwks.json":
                     with self.server.counter_lock:
                         self.server.redirect_sink_hits += 1
+                if self.path == "/jwks.json" and self.server.jwks_redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", self.server.jwks_redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if (
                     self.path == "/.well-known/openid-configuration"
                     and self.server.discovery_redirect_to
@@ -131,6 +138,7 @@ class OIDCTests(unittest.TestCase):
         self.server.discovery_delay = 0.0
         self.server.jwks_uri_override = None
         self.server.discovery_redirect_to = None
+        self.server.jwks_redirect_to = None
         self.server.redirect_sink_hits = 0
         self.thread = threading.Thread(
             target=self.server.serve_forever, daemon=True
@@ -493,6 +501,35 @@ class OIDCTests(unittest.TestCase):
         self.assertEqual(self.server.redirect_sink_hits, 0)
         self.assertEqual(self.server.jwks_hits, 0)
         self.assertNotIn(self.server.base_url, json.dumps(error.to_payload()))
+
+
+    def test_jwks_redirect_is_not_followed(self):
+        # The resolver validates exactly one JWKS URL. A 30x answer is a second,
+        # unvalidated address, so fetching keys must fail instead of chasing it.
+        # This pins the refusal PyJWT's own fetch already implements, because a
+        # dependency bump that starts following redirects would reopen the hop.
+        self.server.jwks_redirect_to = (
+            self.server.base_url + "/redirected-jwks.json"
+        )
+        verifier = self._verifier()
+        # A kid the endpoint does not offer, so the verifier has to fetch keys
+        # before it can reject the token: the fetch is what must stay put.
+        token = jwt.encode(
+            {
+                "iss": self.issuer,
+                "aud": self.audience,
+                "sub": "u1",
+                "exp": int(time.time()) + 60,
+            },
+            self.private_key,
+            algorithm="RS256",
+            headers={"kid": "key-2"},
+        )
+        with self.assertRaises(Unauthorized) as caught:
+            verifier.verify(token)
+        self.assertEqual(caught.exception.code, TOKEN_INVALID)
+        self.assertEqual(self.server.jwks_hits, 1)
+        self.assertEqual(self.server.redirect_sink_hits, 0)
 
     # -- discovery negative cache and single-flight --------------------------
 
