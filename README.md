@@ -514,6 +514,7 @@ set. A complete commented template lives in [`.env.example`](.env.example).
 | `LARES_OIDC_AUDIENCE` | unset | expected `aud` |
 | `LARES_OIDC_JWKS_URL` | unset | JWKS endpoint (or use discovery) |
 | `LARES_OIDC_DISCOVERY_URL` | unset | OIDC discovery document |
+| `LARES_OIDC_INSECURE_HTTP` | `false` | allow plaintext `http` JWKS endpoints that resolve only to loopback or private addresses (local development); link-local, public, `file:` and `data:` stay rejected |
 | `LARES_OIDC_TENANT_CLAIM` | `tenant_id` | claim used for tenancy |
 | `LARES_OIDC_ROLES_CLAIM` | `roles` | claim used for RBAC |
 | `LARES_STRIPE_WEBHOOK_SECRET` | unset | verify Stripe webhook signatures |
