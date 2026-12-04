@@ -40,6 +40,7 @@ BUNDLE_FILE = "bundle.json"
 SIGNATURE_FILE = "bundle.sig"
 KEY_ENV = "LARES_EVIDENCE_KEY"
 KEY_FILE_ENV = "LARES_EVIDENCE_KEY_FILE"
+MIN_KEY_BYTES = 16
 
 # The payload is every field except the signature. Kept as a tuple so a future
 # field has to be added here deliberately: a field that is silently excluded
@@ -158,8 +159,13 @@ def load_key(explicit: Optional[str] = None) -> bytes:
         # A plain passphrase is accepted too: HMAC takes bytes, and refusing it
         # would only push operators towards keeping the hex key in a file.
         key = material.encode("utf-8")
-    if not key:
-        raise EvidenceError("the evidence key is empty", field="key")
+    # A one-byte key is a typo, not a secret: HMAC accepts any length, so the
+    # floor has to live here rather than in the crypto.
+    if len(key) < MIN_KEY_BYTES:
+        raise EvidenceError(
+            f"the evidence key is {len(key)} bytes; {MIN_KEY_BYTES} is the floor",
+            field="key",
+        )
     return key
 
 
@@ -272,8 +278,14 @@ def verify_bundle(
     key: Optional[bytes] = None,
     commit: Optional[str] = None,
     config: Optional[str] = None,
+    signature_only: bool = False,
 ) -> Dict[str, Any]:
     """Recompute and check a bundle; raise ``EvidenceError`` naming the field.
+
+    The commit binding fails closed: outside a git checkout with no ``--commit``
+    there is nothing to compare against, and reporting success would be a gate
+    claiming a check it never ran. ``signature_only=True`` is the explicit way
+    to say the tree is out of scope.
 
     The checks run in a fixed order on purpose: the field that disagrees is the
     one worth telling the reader about, and a signature failure caused by an
@@ -286,6 +298,13 @@ def verify_bundle(
     # Only the working directory can say which tree this is: the bundle's own
     # directory is arbitrary and may sit inside a different checkout.
     expected = commit or git_head()
+    if expected is None and not signature_only:
+        raise EvidenceError(
+            "no commit to check against: this is not a git checkout, so the "
+            "bundle's tree binding cannot be verified. Pass --commit <sha>, or "
+            "--signature-only when the tree is genuinely out of scope",
+            field="commit",
+        )
     if expected:
         expected = expected.strip().lower()
         if payload["commit"] != expected:
@@ -302,7 +321,15 @@ def verify_bundle(
                 field="config_hash",
             )
     expected_signature = signature_for(payload, key if key is not None else load_key())
-    if not hmac.compare_digest(signature, expected_signature):
+    try:
+        matches = hmac.compare_digest(signature, expected_signature)
+    except TypeError as error:
+        # compare_digest refuses non-ASCII str; a damaged signature file must
+        # surface as an evidence failure, not as a traceback out of hmac.
+        raise EvidenceError(
+            f"the signature is not ASCII text: {error}", field="signature"
+        ) from error
+    if not matches:
         raise EvidenceError(
             "the signature does not match the payload: the bundle was edited after signing",
             field="signature",

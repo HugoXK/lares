@@ -1400,7 +1400,12 @@ def _evidence(args: argparse.Namespace) -> int:
                 f"{bundle.feature} @ {bundle.commit}"
             )
             return 0
-        payload = verify_bundle(args.directory, commit=args.commit, config=args.config)
+        payload = verify_bundle(
+            args.directory,
+            commit=args.commit,
+            config=args.config,
+            signature_only=args.signature_only,
+        )
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
@@ -1763,6 +1768,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     evidence_verify.add_argument(
         "--config", default=None, help="recompute config_hash from this file"
+    )
+    evidence_verify.add_argument(
+        "--signature-only",
+        action="store_true",
+        help="check the signature but not the tree binding (explicit opt-out)",
     )
     evidence_verify.add_argument("--json", action="store_true")
 

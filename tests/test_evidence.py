@@ -9,8 +9,10 @@ field that disagreed, not with a generic "invalid".
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from lares.cli import main
@@ -163,6 +165,30 @@ class EvidenceBundleTests(unittest.TestCase):
             )
 
 
+    def test_a_short_key_is_refused_as_a_key(self):
+        with mock.patch.dict(os.environ, {KEY_ENV: "x"}):
+            with self.assertRaises(EvidenceError) as caught:
+                load_key()
+        self.assertEqual(caught.exception.field, "key")
+        self.assertIn("floor", str(caught.exception))
+
+    def test_a_non_ascii_signature_is_an_evidence_error(self):
+        """``compare_digest`` raises TypeError on str; that must not escape."""
+
+        self.write()
+        with open(self.path(SIGNATURE_FILE), "w", encoding="utf-8") as handle:
+            handle.write("hmac-sha256:édeadbeef\n")
+        with self.assertRaises(EvidenceError) as caught:
+            verify_bundle(self.directory, commit=COMMIT)
+        self.assertEqual(caught.exception.field, "signature")
+        self.assertIn("not ASCII", str(caught.exception))
+
+    def test_signature_only_is_never_inferred_from_the_call_site(self):
+        self.write()
+        payload = verify_bundle(self.directory, commit=COMMIT)
+        self.assertEqual(payload["commit"], COMMIT)
+
+
 class EvidenceCliTests(unittest.TestCase):
     """The card's acceptance runs the CLI, so the CLI is what gets tested."""
 
@@ -225,6 +251,55 @@ class EvidenceCliTests(unittest.TestCase):
     def test_verify_json_prints_the_payload(self):
         self.run_cli("evidence", "create", "--feature", "P00", "--commit", COMMIT, "--out", self.out)
         self.assertEqual(self.run_cli("evidence", "verify", self.out, "--commit", COMMIT, "--json"), 0)
+
+
+class EvidenceOutsideACheckoutTests(unittest.TestCase):
+    """No git checkout must be a failure, not a silently skipped check.
+
+    The reviewer's finding on #338: outside a checkout ``git_head()`` is None,
+    the commit comparison was skipped, and ``verify`` still printed ``verified``
+    and exited 0 - a gate reporting a check it never ran.
+    """
+
+    REPO = Path(__file__).resolve().parents[1]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = os.path.join(self.tmp.name, "ev")
+        self.elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        os.mkdir(self.elsewhere)
+        patcher = mock.patch.dict(os.environ, {KEY_ENV: KEY})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertEqual(
+            main(["evidence", "create", "--feature", "P00", "--commit", COMMIT, "--out", self.out]),
+            0,
+        )
+
+    def run_verify(self, *extra):
+        env = dict(os.environ, PYTHONPATH=str(self.REPO))
+        return subprocess.run(
+            [sys.executable, "-m", "lares", "evidence", "verify", self.out, *extra],
+            cwd=self.elsewhere,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+            check=False,
+        )
+
+    def test_verify_without_a_checkout_or_a_commit_fails_closed(self):
+        result = self.run_verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("commit:", result.stderr)
+        self.assertIn("no commit to check against", result.stderr)
+        self.assertNotIn("verified", result.stdout)
+
+    def test_signature_only_is_an_explicit_opt_out(self):
+        result = self.run_verify("--signature-only")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("verified P00 @", result.stdout)
 
 
 class EvidenceGitTests(unittest.TestCase):
