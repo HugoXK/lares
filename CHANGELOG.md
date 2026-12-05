@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Snapshot prune (#393)**: `lares backup prune --out DIR` reclaims
+  content-addressed blobs no manifest names any more, plus temporaries from a
+  crashed snapshot, and deletes nothing unless `--prune` (or
+  `LARES_BACKUP_PRUNE=1`) is passed; `--dry-run` lists and removes none. Grace
+  is measured on each file's own mtime, a missing or broken `snapshot.json`
+  fails closed with zero deletions, and deletion holds the same lock `snapshot`
+  publishes under with a re-check on every candidate right before it is
+  unlinked, so a blob a concurrent snapshot re-promoted survives the sweep.
 - **Currency-safe ledger aggregation (#4)**: a ledger row already carries the
   currency of the price card that billed it; `usage_totals`, `lares usage
   report`, and `lares audit usage` now key every bucket by

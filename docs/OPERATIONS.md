@@ -343,6 +343,31 @@ The default rate limit will produce `429`; set
 `LARES_RATE_LIMIT_PER_MINUTE=0` for a capacity-oriented run. This is a smoke, not
 a benchmark; use k6, Locust, or vegeta for capacity planning.
 
+## Snapshot backups
+
+```bash
+lares backup snapshot --database ./lares.db --out /var/backups/lares
+lares backup prune --out /var/backups/lares            # report only
+lares backup prune --out /var/backups/lares --prune    # delete
+```
+
+A snapshot writes `snapshot.json` and one content-addressed data file
+(`snapshot-<sha256>.db`), so the same bytes always land on the same name and a
+repeated snapshot costs no new disk. `snapshot.json` is the sole authority.
+
+Pruning is **off by default**; `--prune` or `LARES_BACKUP_PRUNE=1` is required,
+and `--dry-run` lists the exact paths it would remove and removes none. A
+report-only run (and `--dry-run`) never takes or removes the sweep lock, so it
+cannot change the directory at all. A prune refuses to run blind: a missing,
+unparsable, or dangling manifest exits non-zero and deletes nothing.
+
+Grace is measured on each file's own mtime, not on a timestamp remembered at
+promote time, so a blob promoted moments ago is untouchable for the full window
+even when it is already unreferenced. Deletion holds the same lock `snapshot`
+publishes under, and each candidate is re-checked immediately before it is
+unlinked — the manifest is read again and the file measured again — so a blob a
+concurrent snapshot re-promoted after the stat pass is kept.
+
 ## Database checks and migrations
 
 ```bash
