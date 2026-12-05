@@ -405,8 +405,20 @@ lares worker --interval 5 --lease 300 --retry-delay 60
 ```
 
 Handlers: `proactive.tick` and `extraction.apply`. Jobs have `pending`,
-`running`, `done`, and `failed` states, an attempt counter, a lease, and a
-retry delay. Run one worker per queue; with multiple workers use Postgres and
+`running`, `done`, and `dead` states, an attempt counter, a lease, and a
+retry delay. `dead` is terminal: the job exhausted `max_attempts`, and it keeps
+its payload, its `last_error`, the full `attempt_errors` list, and `dead_at`.
+Inspect and replay them deliberately:
+
+```
+lares jobs dead [--tenant <id>] [--limit 50] [--json]
+lares jobs replay --dead [--tenant <id>] [--limit 50]
+```
+
+`replay` refuses to run without `--dead`: a verb that silently accepted live
+jobs would let one mistyped command reset a queue that is working. A replay
+resets `attempts` to `0` and keeps `attempt_errors`, so the history that
+justified the replay survives it. Run one worker per queue; with multiple workers use Postgres and
 short leases.
 
 `v16` adds a declared `priority` (default `0`) and **bounded aging**: a pending
