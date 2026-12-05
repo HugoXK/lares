@@ -286,6 +286,18 @@ class ServeAuthTests(unittest.TestCase):
         status, payload = self.request("GET", "/v1/admin/stats")
         self.assertEqual(status, 401, payload)
 
+    def test_the_unrecognised_switch_value_never_reaches_the_log(self):
+        # The switch fails closed, but the value that failed is not echoed: a
+        # typo can be a credential pasted into the wrong variable, and CodeQL
+        # flagged the old line as clear-text logging of sensitive data (#415).
+        with self.assertLogs("lares.service", level="WARNING") as captured:
+            self.assertTrue(api_keys_required("garbage-credential-shaped-value"))
+        messages = [record.getMessage() for record in captured.records]
+        self.assertTrue(any("unrecognised boolean" in message for message in messages))
+        self.assertFalse(
+            any("garbage-credential-shaped-value" in message for message in messages)
+        )
+
     def test_startup_announces_that_the_empty_table_is_closed(self):
         repo = SqliteRepository(":memory:")
         self.addCleanup(repo.close)
