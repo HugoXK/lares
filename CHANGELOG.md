@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Queue metrics at scrape time (#58)**: `/metrics` gained
+  `lares_queue_depth{state="..."}` and
+  `lares_queue_depth{priority="<n>",state="pending"}`, recomputed from the jobs
+  table on every scrape. Depth is deliberately not a counter: a counter that
+  increments on enqueue drifts the first time a process dies holding a lease,
+  and a drained priority level now loses its series instead of reporting a
+  final, stale `0`. A repository failure increments
+  `lares_queue_metrics_failed_total` and the endpoint still answers `200`.
+  Tenant ids are not labels, because `/metrics` is unauthenticated.
 - **Job priority and bounded aging (#58, schema `v16`)**: `jobs.priority`
   (default `0`) orders claims ahead of FIFO, and a pending job's effective
   priority grows by one point per `LARES_QUEUE_AGING_SECONDS` waited, capped at

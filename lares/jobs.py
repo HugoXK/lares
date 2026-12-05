@@ -7,8 +7,9 @@ a small, typed API for enqueue/claim/complete/fail/recover.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
+from .observability import Metrics, series
 from .repository import Repository
 
 
@@ -75,3 +76,49 @@ class JobQueue:
         self, *, limit: int = 50, status: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         return self.repository.list_jobs(limit, status)
+
+
+#: Scrape-time gauge family: current queue depth by state, and by priority for
+#: the pending backlog only. Deliberately not a counter — see
+#: :func:`emit_queue_metrics`.
+QUEUE_DEPTH = "lares_queue_depth"
+
+
+def queue_depth_series(stats: Mapping[str, int]) -> Dict[str, float]:
+    """Turn ``job_stats()`` into the gauge series for :data:`QUEUE_DEPTH`.
+
+    ``job_stats()`` is the one place that decides what "backlog" means, so this
+    function only renames its keys: a plain state key becomes
+    ``{state="pending"}``, and the ``priority:<n>`` keys become
+    ``{priority="<n>",state="pending"}`` because they count pending rows only.
+
+    ``tenant:<id>`` keys are dropped on purpose. Tenants are user-supplied and
+    unbounded, so emitting one series per tenant lets any caller mint metric
+    cardinality — the per-tenant view belongs in ``lares audit jobs``, which
+    takes a ``--tenant`` argument instead of a scrape.
+    """
+
+    members: Dict[str, float] = {}
+    for key, value in stats.items():
+        kind, separator, label = key.partition(":")
+        if separator:
+            if kind == "priority" and label:
+                members[
+                    series(QUEUE_DEPTH, {"priority": label, "state": "pending"})
+                ] = float(value)
+            continue
+        members[series(QUEUE_DEPTH, {"state": key})] = float(value)
+    return members
+
+
+def emit_queue_metrics(metrics: Metrics, repository: Repository) -> None:
+    """Publish queue depth as it is *right now*, at scrape time.
+
+    Depth is a property of the table at the instant someone asks, so it is
+    computed here and installed as a whole family. Incrementing a counter on
+    enqueue and decrementing on claim would drift the first time a process dies
+    with a job leased, which is exactly the case the number exists to show.
+    """
+
+    metrics.replace_family(QUEUE_DEPTH, queue_depth_series(repository.job_stats()))
+
