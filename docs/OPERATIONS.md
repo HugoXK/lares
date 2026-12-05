@@ -481,6 +481,23 @@ docker compose --profile postgres --profile worker up
     usage chunk;
   - `lares_usage_ledger_failures_total` — best-effort writes that did not land;
     alert on any sustained increase, since the turn itself still succeeds.
+- Queue series (`#58`, computed from the jobs table at each scrape):
+  - `lares_queue_depth{state="..."}` — rows per state (`pending`, `running`,
+    `done`, and `dead` once dead letters are present). Only `pending` is
+    backlog; a `running` job is being worked and a `done` one is history, so
+    summing all four is not a queue length;
+  - `lares_queue_depth{priority="<n>",state="pending"}` — pending depth per
+    priority level. A level that drains loses its series entirely rather than
+    reporting a final `0`, so a missing series means "nothing waiting" and a
+    stale `0` cannot be mistaken for a live queue;
+  - `lares_queue_metrics_failed_total` — scrapes that could not read the
+    repository. `/metrics` answers `200` regardless: a database hiccup must not
+    take down the collector's view of the whole process. Alert on a sustained
+    increase, because while it rises the queue series are the previous scrape.
+  - Tenant identity is **not** a label here either, for the same reason as the
+    usage ledger: `/metrics` is unauthenticated and `tenant_id` is caller-chosen,
+    so per-tenant depth is asked for with `lares jobs dead --tenant <id>` (or
+    `lares jobs replay --dead --tenant <id>`), never enumerated by a scrape.
 - Budget series (only with a configured limit):
   - `lares_budget_rejections_total` — turns refused with `402 quota_exceeded`,
     labelled `scope` (`tenant` or `character`);

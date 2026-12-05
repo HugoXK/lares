@@ -34,6 +34,7 @@ from .auth import bearer_token
 from .config import Config
 from .errors import LaresError
 from .factory import build_app
+from .jobs import emit_queue_metrics
 from .observability import (
     Metrics,
     Timer,
@@ -395,6 +396,7 @@ class _Handler(BaseHTTPRequestHandler):
 
         if parsed.path == "/metrics":
             self._http_status = 200
+            self._refresh_queue_metrics()
             self._send_text(200, self.server.metrics.render(), origin=origin)
             return
 
@@ -884,6 +886,28 @@ class _Handler(BaseHTTPRequestHandler):
         self._common_headers(request_id, origin, extra_headers)
         self.end_headers()
         self.wfile.write(data)
+
+    def _refresh_queue_metrics(self) -> None:
+        """Recompute the queue gauges before rendering a scrape.
+
+        A scrape is a request for the present, but most metrics here are pushed
+        at the moment something happens. Depth is not: nobody writes it when a
+        job merely sits there, so it is read from the repository here instead.
+
+        Failure is counted, not raised: a database hiccup must not turn
+        ``/metrics`` into a 500 that takes the collector's view of the whole
+        process with it, and the counter makes the miss visible rather than
+        silently freezing the last family (``replace_family`` would otherwise
+        leave the previous scrape looking current).
+        """
+
+        repository = getattr(self.server.app, "repo", None)
+        if repository is None:
+            return
+        try:
+            emit_queue_metrics(self.server.metrics, repository)
+        except Exception:  # noqa: BLE001 - see the docstring
+            self.server.metrics.inc("lares_queue_metrics_failed_total")
 
     def _send_text(
         self,

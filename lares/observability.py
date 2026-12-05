@@ -52,6 +52,17 @@ def log_event(logger: logging.Logger, message: str, **fields: Any) -> None:
     logger.info(message, extra={"fields": fields})
 
 
+def series(name: str, labels: Optional[Mapping[str, Any]] = None) -> str:
+    """The exposition spelling of one series: ``name{key="value"}``.
+
+    Public because a caller that builds a whole family at once (the queue
+    gauges) has to produce the same strings ``inc``/``gauge`` will look up —
+    composing labels by hand is how a metric ends up in a second dialect.
+    """
+
+    return name + _label_string(labels)
+
+
 def _label_string(labels: Optional[Mapping[str, Any]]) -> str:
     if not labels:
         return ""
@@ -99,6 +110,23 @@ class Metrics:
         series = name + _label_string(labels)
         with self._lock:
             self._gauges[series] = value
+
+    def replace_family(self, name: str, members: Mapping[str, float]) -> None:
+        """Install ``members`` as the complete set of gauges named ``name``.
+
+        A gauge is last-write-wins, so a scrape-time family needs a way to say
+        "this series no longer exists": without the drop, a priority level that
+        drained keeps reporting its final depth forever, and an operator reads
+        a stalled queue that is actually empty.
+        """
+
+        with self._lock:
+            for existing in [
+                key for key in self._gauges if _base_name(key) == name
+            ]:
+                if existing not in members:
+                    del self._gauges[existing]
+            self._gauges.update(members)
 
     def observe(
         self,
