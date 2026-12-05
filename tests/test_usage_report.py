@@ -11,6 +11,7 @@ from lares.repository import InMemoryRepository, SqliteRepository
 from lares.usage_report import (
     build_usage_audit,
     build_usage_report,
+    format_usage_audit,
     format_usage_report,
     format_window,
     parse_window,
@@ -162,17 +163,44 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(groups["c1"]["records"], 2)
         self.assertEqual(groups["unknown"]["records"], 1)
 
-    def test_currency_is_reported_and_mixed_is_flagged(self):
+    def test_rows_are_per_currency_and_the_total_is_never_summed(self):
         _record(
             self.repo, model="eur-model", cost=100, created_at=12.0,
             currency="eur",
         )
         report = build_usage_report(self.repo, tenant="a", group_by="model")
-        groups = {row["group"]: row for row in report["rows"]}
-        self.assertEqual(groups["eur-model"]["currency"], "eur")
-        self.assertEqual(groups["deepseek-chat"]["currency"], "usd")
+        self.assertEqual(
+            {row["currency"] for row in report["rows"]}, {"usd", "eur"}
+        )
         self.assertEqual(report["totals"]["currency"], "mixed")
-        self.assertIn("currency=mixed", format_usage_report(report))
+        self.assertEqual(report["totals"]["currencies"], ["eur", "usd"])
+        self.assertIsNone(report["totals"]["cost_micros"])
+        self.assertIsNone(report["totals"]["cost"])
+        self.assertEqual(
+            report["totals_by_currency"]["usd"]["cost_micros"], 850
+        )
+        self.assertEqual(
+            report["totals_by_currency"]["eur"]["cost_micros"], 100
+        )
+        text = format_usage_report(report)
+        self.assertNotIn("currency=mixed", text)
+        self.assertNotIn("0.000950", text)
+        self.assertEqual(text.count("TOTAL"), 2)
+
+    def test_same_model_in_two_currencies_is_two_rows(self):
+        _record(self.repo, cost=500, created_at=12.0)
+        _record(self.repo, cost=700, created_at=13.0, currency="gbp")
+        report = build_usage_report(self.repo, tenant="a", group_by="model")
+        usd = [
+            row for row in report["rows"]
+            if row["currency"] == "usd" and row["group"] == "deepseek-chat"
+        ]
+        gbp = [
+            row for row in report["rows"]
+            if row["currency"] == "gbp" and row["group"] == "deepseek-chat"
+        ]
+        self.assertEqual([row["cost_micros"] for row in usd], [1350])
+        self.assertEqual([row["cost_micros"] for row in gbp], [700])
 
     def test_window_is_inclusive_for_a_date_end(self):
         late = _stamp(2026, 11, 30, 23, 59, 59)
@@ -234,6 +262,26 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(audit["tenants"], [])
         self.assertEqual(audit["totals"]["records"], 0)
         self.assertEqual(audit["totals"]["cost"], 0.0)
+
+    def test_audit_rows_are_per_tenant_and_currency(self):
+        repo = InMemoryRepository()
+        _record(repo, tenant="a", cost=850)
+        _record(repo, tenant="a", cost=120, currency="gbp", created_at=11.0)
+        audit = build_usage_audit(repo)
+        rows = {(row["tenant"], row["currency"]): row for row in audit["tenants"]}
+        self.assertEqual(sorted(rows), [("a", "gbp"), ("a", "usd")])
+        self.assertEqual(rows[("a", "usd")]["cost_micros"], 850)
+        self.assertEqual(rows[("a", "gbp")]["cost_micros"], 120)
+        self.assertEqual(rows[("a", "gbp")]["currency"], "gbp")
+        self.assertIsNone(audit["totals"]["cost_micros"])
+        self.assertEqual(sorted(audit["totals_by_currency"]), ["gbp", "usd"])
+        self.assertEqual(
+            audit["totals_by_currency"]["usd"]["cost_micros"], 850
+        )
+        self.assertEqual(
+            audit["totals_by_currency"]["gbp"]["cost_micros"], 120
+        )
+        self.assertEqual(format_usage_audit(audit).count("TOTAL"), 2)
 
 
 class CliTests(unittest.TestCase):

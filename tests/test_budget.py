@@ -1,8 +1,10 @@
 import datetime as dt
 import http.client
 import json
+import os
 import threading
 import unittest
+from unittest import mock
 
 from lares.budget import BUDGET_MODES, BUDGET_PERIODS, BudgetGuard, period_window
 from lares.errors import QuotaExceeded
@@ -16,7 +18,10 @@ NOW = 1_800_000_000.0
 PRICE_VERSION = PriceBook().version
 
 
-def seed_spend(repo, cost, *, tenant="default", character=None, created_at=NOW):
+def seed_spend(
+    repo, cost, *, tenant="default", character=None, created_at=NOW,
+    currency="usd",
+):
     repo.append_usage_record(
         {
             "tenant_id": tenant,
@@ -26,6 +31,7 @@ def seed_spend(repo, cost, *, tenant="default", character=None, created_at=NOW):
             "model": "deepseek-chat",
             "cost_micros": cost,
             "price_version": PRICE_VERSION,
+            "currency": currency,
             "created_at": created_at,
         }
     )
@@ -63,10 +69,17 @@ class CountingRepository(InMemoryRepository):
         super().__init__()
         self.spend_calls = 0
 
-    def usage_spend(self, tenant_id, character_id=None, since=None, until=None):
+    def usage_spend(
+        self, tenant_id, character_id=None, since=None, until=None,
+        currency=None,
+    ):
         self.spend_calls += 1
         return super().usage_spend(
-            tenant_id, character_id=character_id, since=since, until=until
+            tenant_id,
+            character_id=character_id,
+            since=since,
+            until=until,
+            currency=currency,
         )
 
 
@@ -212,6 +225,27 @@ class BudgetGuardTests(unittest.TestCase):
 
         # Another character has its own window and is still allowed.
         self.check(guard, character_id="chr_2")
+
+    def test_budget_never_counts_one_currency_against_another(self):
+        seed_spend(self.repo, 900, currency="usd")
+        seed_spend(self.repo, 5000, currency="gbp", created_at=NOW + 1)
+
+        # 900 usd is under the 1000 usd limit even though the ledger also holds
+        # 5000 gbp; the gbp row must not push the usd budget over.
+        self.check(self.guard(currency="usd"))
+
+        gbp = self.guard(currency="gbp")
+        with self.assertRaises(QuotaExceeded) as raised:
+            self.check(gbp)
+        self.assertEqual(raised.exception.extra["spent_micros"], 5000)
+        self.assertEqual(raised.exception.extra["currency"], "gbp")
+
+    def test_budget_currency_defaults_to_usd(self):
+        seed_spend(self.repo, 999)
+        self.check(self.guard())
+        self.assertEqual(self.guard().currency, "usd")
+        with self.assertRaises(ValueError):
+            self.guard(currency="euros")
 
     def test_observe_mode_allows_and_counts(self):
         seed_spend(self.repo, 1000)
@@ -481,6 +515,26 @@ class BudgetServerTests(unittest.TestCase):
         self.assertEqual(body["error"]["code"], "quota_exceeded")
         self.assertEqual(body["error"]["scope"], "tenant")
         self.assertEqual(app.list_messages(conversation["id"]), [])
+
+
+class BudgetCurrencyConfigTests(unittest.TestCase):
+    def test_currency_defaults_to_usd(self):
+        from lares.config import Config
+
+        self.assertEqual(Config().budget_currency, "usd")
+
+    def test_env_names_the_currency_a_budget_is_denominated_in(self):
+        from lares.config import Config
+
+        with mock.patch.dict(os.environ, {"LARES_BUDGET_CURRENCY": "GBP"}):
+            self.assertEqual(Config.from_env().budget_currency, "gbp")
+
+    def test_an_invalid_currency_fails_at_startup(self):
+        from lares.config import Config
+
+        with mock.patch.dict(os.environ, {"LARES_BUDGET_CURRENCY": "euros"}):
+            with self.assertRaises(ValueError):
+                Config.from_env()
 
 
 if __name__ == "__main__":

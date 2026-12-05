@@ -5,6 +5,17 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Currency-safe ledger aggregation (#4)**: a ledger row already carries the
+  currency of the price card that billed it; `usage_totals`, `lares usage
+  report`, and `lares audit usage` now key every bucket by
+  `(group, currency)` instead of adding across currencies. A window holding
+  more than one currency reports `totals.cost = null` plus `totals_by_currency`
+  and prints one TOTAL line per currency — previously 1 USD + 2 GBP rendered
+  as `3.0 mixed`. `usage_spend` gained a `currency` filter, and `BudgetGuard`
+  is denominated by `LARES_BUDGET_CURRENCY` (default `usd`), so a gbp row can
+  no longer be spent against a usd limit. Single-currency ledgers keep the
+  same output; the in-memory, SQLite, and Postgres adapters share one
+  per-currency contract test.
 - **Queue audit and claim-wait latency (#58)**: `lares audit jobs [--tenant]
   [--json]` prints depth per state, pending depth per priority, the oldest
   pending wait, and the dead-letter count. `Repository.job_aging()` returns

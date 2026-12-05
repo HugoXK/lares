@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .errors import QuotaExceeded
 from .observability import log_event
-from .usage import PriceBook
+from .usage import CURRENCY_PATTERN, PriceBook
 
 LOGGER = logging.getLogger("lares.budget")
 
@@ -73,6 +73,7 @@ class BudgetGuard:
         tenant_limit_micros: int = 0,
         character_limit_micros: int = 0,
         cache_seconds: float = 2.0,
+        currency: str = "usd",
         clock: Any = time.time,
         price_book: Optional[PriceBook] = None,
         metrics: Optional[Any] = None,
@@ -81,16 +82,25 @@ class BudgetGuard:
             raise ValueError("budget mode must be off, observe, or reject")
         if period not in BUDGET_PERIODS:
             raise ValueError("budget period must be day, month, or total")
+        code = str(currency or "usd").strip().lower()
+        if not CURRENCY_PATTERN.match(code):
+            raise ValueError("budget currency must be a three-letter ISO code")
         self.repository = repository
         self.mode = mode
         self.period = period
+        # A limit is a number in one currency. Summing the ledger across
+        # currencies would compare 1 USD + 2 GBP against a USD cap, so the
+        # guard only ever reads rows in its own currency.
+        self.currency = code
         self.tenant_limit_micros = max(0, int(tenant_limit_micros))
         self.character_limit_micros = max(0, int(character_limit_micros))
         self.cache_seconds = max(0.0, float(cache_seconds))
         self.metrics = metrics
         self._clock = clock
         self._price_book = price_book or PriceBook()
-        self._cache: Dict[Tuple[str, str, str, Optional[float]], Tuple[float, int]] = {}
+        self._cache: Dict[
+            Tuple[str, str, str, Optional[float], str], Tuple[float, int]
+        ] = {}
         self._lock = threading.Lock()
 
     @property
@@ -137,6 +147,7 @@ class BudgetGuard:
                         "scope": scope,
                         "limit_micros": limit,
                         "spent_micros": spent,
+                        "currency": self.currency,
                         "period": self.period,
                         "since": since,
                         "character_id": scope_id,
@@ -149,6 +160,7 @@ class BudgetGuard:
                 "scope": scope,
                 "limit_micros": limit,
                 "spent_micros": spent,
+                "currency": self.currency,
                 "period": self.period,
                 "reset_at": reset_at,
                 "decision_id": decision_id,
@@ -168,6 +180,7 @@ class BudgetGuard:
                     scope=scope,
                     spent_micros=spent,
                     limit_micros=limit,
+                    currency=self.currency,
                     period=self.period,
                 )
                 continue
@@ -197,6 +210,7 @@ class BudgetGuard:
                 scope=scope,
                 spent_micros=spent,
                 limit_micros=limit,
+                currency=self.currency,
                 period=self.period,
             )
             raise QuotaExceeded(
@@ -221,9 +235,10 @@ class BudgetGuard:
             return
         tenant_id = str(record.get("tenant_id") or "default")
         character_id = record.get("character_id")
+        currency = str(record.get("currency") or "usd")
         with self._lock:
             for key, (expiry, spent) in list(self._cache.items()):
-                if key[0] != tenant_id:
+                if key[0] != tenant_id or key[4] != currency:
                     continue
                 if key[1] == "tenant" or (
                     key[1] == "character" and key[2] == character_id
@@ -237,7 +252,7 @@ class BudgetGuard:
         scope_id: Optional[str],
         since: Optional[float],
     ) -> int:
-        key = (tenant_id, scope, scope_id or "", since)
+        key = (tenant_id, scope, scope_id or "", since, self.currency)
         monotonic = time.monotonic()
         with self._lock:
             cached = self._cache.get(key)
@@ -248,6 +263,7 @@ class BudgetGuard:
                 tenant_id,
                 character_id=scope_id if scope == "character" else None,
                 since=since,
+                currency=self.currency,
             )
         )
         with self._lock:
@@ -301,6 +317,7 @@ class BudgetGuard:
             "model": "budget",
             "cost_micros": 0,
             "price_version": self._price_book.version,
+            "currency": self.currency,
             "estimated": 0,
             "status": "rejected",
             "error_class": "quota_exceeded",
@@ -328,6 +345,7 @@ class BudgetGuard:
                         "scope": scope,
                         "limit_micros": limit,
                         "spent_micros": spent,
+                        "currency": self.currency,
                         "period": self.period,
                         "reset_at": reset_at,
                         "decision_id": decision_id,

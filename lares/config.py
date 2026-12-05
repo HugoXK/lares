@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -169,6 +170,7 @@ class Config:
     budget_tenant_micros: int = 0
     budget_character_micros: int = 0
     budget_cache_seconds: float = 2.0
+    budget_currency: str = "usd"
     embedding_base_url: Optional[str] = None
     embedding_api_key: Optional[str] = None
     embedding_model: Optional[str] = None
@@ -208,6 +210,15 @@ class Config:
         if budget_period not in ("day", "month", "total"):
             raise ValueError(
                 "LARES_BUDGET_PERIOD must be day, month, or total"
+            )
+        # A budget limit is a number in one currency; a typo here would make
+        # the guard count the wrong rows, so it fails at startup.
+        budget_currency = (
+            os.getenv("LARES_BUDGET_CURRENCY", "usd").strip().lower()
+        )
+        if not re.match(r"^[a-z]{3}$", budget_currency):
+            raise ValueError(
+                "LARES_BUDGET_CURRENCY must be a three-letter ISO code"
             )
         # #69: an unknown fixture mode must fail here, at startup, not on the
         # first chat call -- a typo that silently reverted to `off` would let a
@@ -273,6 +284,7 @@ class Config:
             budget_cache_seconds=max(
                 0.0, _env_float("LARES_BUDGET_CACHE_SECONDS", 2.0)
             ),
+            budget_currency=budget_currency,
             async_extraction=_env_bool("LARES_ASYNC_EXTRACTION", False),
             trace_enabled=_env_bool("LARES_TRACE_ENABLED", True),
             trace_sample_rate=min(

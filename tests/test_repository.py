@@ -494,6 +494,39 @@ class RepositoryContract:
         self.assertEqual(row["status"], "rejected")
         self.assertEqual(row["cost_micros"], 0)
 
+    def test_usage_aggregation_is_per_currency(self):
+        for model, cost, currency, created_at in (
+            ("alpha", 500, "usd", 10.0),
+            ("alpha", 700, "gbp", 11.0),
+            ("alpha", 300, "usd", 12.0),
+            ("beta", 100, "gbp", 13.0),
+        ):
+            self.repo.append_usage_record(
+                {
+                    "tenant_id": "a",
+                    "provider": "test",
+                    "model": model,
+                    "cost_micros": cost,
+                    "price_version": "test-v1",
+                    "currency": currency,
+                    "created_at": created_at,
+                }
+            )
+
+        rows = self.repo.usage_totals("a", group_by="model")
+        buckets = {(row["group"], row["currency"]): row for row in rows}
+        self.assertEqual(
+            sorted(buckets),
+            [("alpha", "gbp"), ("alpha", "usd"), ("beta", "gbp")],
+        )
+        self.assertNotIn("mixed", {row["currency"] for row in rows})
+        self.assertEqual(buckets[("alpha", "usd")]["cost_micros"], 800)
+        self.assertEqual(buckets[("alpha", "usd")]["records"], 2)
+        self.assertEqual(buckets[("alpha", "gbp")]["cost_micros"], 700)
+        # A spend figure is only meaningful inside one currency.
+        self.assertEqual(self.repo.usage_spend("a", currency="usd"), 800)
+        self.assertEqual(self.repo.usage_spend("a", currency="gbp"), 800)
+
     def test_moderation_and_blocks(self):
         self.repo.append_moderation(
             {
