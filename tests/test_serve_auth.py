@@ -298,6 +298,26 @@ class ServeAuthTests(unittest.TestCase):
             any("garbage-credential-shaped-value" in message for message in messages)
         )
 
+    def test_the_closed_posture_is_announced_once_not_per_request(self):
+        # Every refused request reaches `_announce_required_api_keys`; without
+        # the guard the ERROR would repeat for the life of the process. One
+        # announcement per app is the contract, and it is what makes the log a
+        # startup signal rather than noise.
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        app = App(repository=repo)
+        app.require_api_keys = True
+        with self.assertLogs("lares.service", level="ERROR") as captured:
+            for _ in range(3):
+                status, _payload = app.dispatch("GET", "/v1/admin/stats")
+                self.assertEqual(status, 401)
+        messages = [
+            record.getMessage()
+            for record in captured.records
+            if "api_keys is empty" in record.getMessage()
+        ]
+        self.assertEqual(len(messages), 1, messages)
+
     def test_startup_announces_that_the_empty_table_is_closed(self):
         repo = SqliteRepository(":memory:")
         self.addCleanup(repo.close)
