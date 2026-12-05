@@ -26,7 +26,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .app import App
@@ -67,6 +67,11 @@ INBOUND_TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # #235 review F4: an Idempotency-Key is stored once per request; bound it so an
 # unauthenticated caller cannot fill the table with multi-kilobyte keys.
 MAX_IDEMPOTENCY_KEY_LENGTH = 255
+# #380: `/metrics` answers before `_dispatch`, so it takes no credential. One
+# second of snapshot equals Prometheus' default scrape interval, so a normal
+# collector still sees fresh numbers while a tight `curl` loop cannot turn a
+# scrape into unbounded aggregate queries.
+QUEUE_METRICS_TTL = 1.0
 access_logger = logging.getLogger("lares.access")
 
 WEB_DIR = Path(__file__).resolve().with_name("web")
@@ -912,8 +917,9 @@ class _Handler(BaseHTTPRequestHandler):
         repository = getattr(self.server.app, "repo", None)
         if repository is None:
             return
+        reads = self.server.queue_reads(repository)
         try:
-            emit_queue_metrics(self.server.metrics, repository)
+            emit_queue_metrics(self.server.metrics, reads)
         except Exception:  # noqa: BLE001 - see the docstring
             self.server.metrics.inc("lares_queue_metrics_failed_total")
 
@@ -1061,9 +1067,62 @@ class _Handler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
 
+class _CachedQueueReads:
+    """One queue snapshot per second, whatever the scrape rate is.
+
+    ``/metrics`` is answered before ``_dispatch`` runs, so it takes no
+    credential, and a scrape's only expensive work is the two aggregate reads
+    below (``job_stats`` and ``job_aging``). Left uncached, a plain ``curl``
+    loop turns an unauthenticated endpoint into unbounded SQLite work.
+
+    Only these reads are cached: counters written by real requests keep
+    counting, so a scrape still reflects traffic immediately. Depth and age can
+    be up to ``ttl`` stale, which is inside Prometheus' own scrape interval and
+    is the trade this exists to make.
+    """
+
+    def __init__(self, repository: Any, ttl: float = QUEUE_METRICS_TTL) -> None:
+        self._repository = repository
+        self._ttl = ttl
+        self._snapshot: Optional[Tuple[float, Dict[str, Any], Dict[str, Any]]] = None
+
+    def _current(self) -> Tuple[float, Dict[str, Any], Dict[str, Any]]:
+        now = time.monotonic()
+        snapshot = self._snapshot
+        if snapshot is not None and now - snapshot[0] < self._ttl:
+            return snapshot
+        # Both reads happen on a miss, so one scrape is one snapshot even
+        # though ``emit_queue_metrics`` asks for them separately.
+        fresh = (now, self._repository.job_stats(), self._repository.job_aging())
+        self._snapshot = fresh
+        return fresh
+
+    def matches(self, repository: Any) -> bool:
+        return self._repository is repository
+
+    def job_stats(self) -> Dict[str, Any]:
+        return self._current()[1]
+
+    def job_aging(self) -> Dict[str, Any]:
+        return self._current()[2]
+
+
 class LaresServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def queue_reads(self, repository: Any) -> "_CachedQueueReads":
+        """The snapshot cache these scrapes read through.
+
+        Rebuilt when the repository differs, so a server that swaps its app
+        (tests do) cannot serve numbers from the previous database.
+        """
+
+        reads = self._queue_reads
+        if reads is None or not reads.matches(repository):
+            reads = _CachedQueueReads(repository)
+            self._queue_reads = reads
+        return reads
 
     def __init__(
         self,
@@ -1078,6 +1137,10 @@ class LaresServer(ThreadingHTTPServer):
         self.config = config or Config()
         self.verbose = verbose
         self.metrics = getattr(app, "metrics", None) or Metrics()
+        # #380: one queue snapshot per second, shared by every scrape this
+        # server answers. Kept per-server rather than module-global so two
+        # servers in one process (and two tests) never share a snapshot.
+        self._queue_reads: Optional[_CachedQueueReads] = None
         self.trace_exporter = getattr(app, "trace_exporter", None)
         # #234: with ``LARES_RATE_LIMIT_STORE`` unset this is the same
         # in-process limiter as before; ``database`` puts the buckets in the
