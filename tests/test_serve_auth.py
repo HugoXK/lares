@@ -8,14 +8,17 @@ revoked key wins over an expired one, and only an authorised request moves
 
 import http.client
 import json
+import os
 import re
 import threading
 import unittest
+from unittest import mock
 
 from lares import apikeys
 from lares.app import App
 from lares.repository import SqliteRepository
 from lares.server import LaresServer
+from lares.service import api_keys_required
 from lares.store import create_key_record, revoke_key
 
 SECRET_RE = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -248,6 +251,84 @@ class ServeAuthTests(unittest.TestCase):
     def used_events_after_refusal(self, token):
         self.assertEqual(self.chat(token)[0], 403)
         return len(self.used_events())
+
+    # ------------------------------------------------- require-api-keys (#392)
+    def test_require_switch_refuses_an_empty_table_on_the_request_path(self):
+        self.app.require_api_keys = True
+        status, payload = self.request("GET", "/v1/admin/stats")
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"]["code"], "unauthorized")
+        self.assertIn("LARES_REQUIRE_API_KEYS", payload["error"]["message"])
+
+    def test_require_switch_keeps_a_valid_presented_key_working(self):
+        self.app.require_api_keys = True
+        token, _ = self.mint("memory:read")
+        status, payload = self.memories(token)
+        self.assertEqual(status, 200, payload)
+
+    def test_the_default_off_values_keep_local_admin(self):
+        for value in (None, "", "0", "false", "no", "off"):
+            with self.subTest(value=value), mock.patch.dict(
+                os.environ, {}, clear=False
+            ):
+                os.environ.pop("LARES_REQUIRE_API_KEYS", None)
+                if value is not None:
+                    os.environ["LARES_REQUIRE_API_KEYS"] = value
+                self.assertFalse(api_keys_required())
+        self.app.require_api_keys = False
+        self.assertEqual(self.memories()[0], 200)
+
+    def test_the_switch_parser_fails_closed_for_on_and_garbage(self):
+        for value in ("1", "true", "yes", "on", "garbage", "2", " "):
+            with self.subTest(value=value):
+                self.assertTrue(api_keys_required(value))
+        self.app.require_api_keys = api_keys_required("garbage")
+        status, payload = self.request("GET", "/v1/admin/stats")
+        self.assertEqual(status, 401, payload)
+
+    def test_the_unrecognised_switch_value_never_reaches_the_log(self):
+        # The switch fails closed, but the value that failed is not echoed: a
+        # typo can be a credential pasted into the wrong variable, and CodeQL
+        # flagged the old line as clear-text logging of sensitive data (#415).
+        with self.assertLogs("lares.service", level="WARNING") as captured:
+            self.assertTrue(api_keys_required("garbage-credential-shaped-value"))
+        messages = [record.getMessage() for record in captured.records]
+        self.assertTrue(any("unrecognised boolean" in message for message in messages))
+        self.assertFalse(
+            any("garbage-credential-shaped-value" in message for message in messages)
+        )
+
+    def test_the_closed_posture_is_announced_once_not_per_request(self):
+        # Every refused request reaches `_announce_required_api_keys`; without
+        # the guard the ERROR would repeat for the life of the process. One
+        # announcement per app is the contract, and it is what makes the log a
+        # startup signal rather than noise.
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        app = App(repository=repo)
+        app.require_api_keys = True
+        with self.assertLogs("lares.service", level="ERROR") as captured:
+            for _ in range(3):
+                status, _payload = app.dispatch("GET", "/v1/admin/stats")
+                self.assertEqual(status, 401)
+        messages = [
+            record.getMessage()
+            for record in captured.records
+            if "api_keys is empty" in record.getMessage()
+        ]
+        self.assertEqual(len(messages), 1, messages)
+
+    def test_startup_announces_that_the_empty_table_is_closed(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        app = App(repository=repo)
+        app.require_api_keys = True
+        with self.assertLogs("lares.service", level="ERROR") as captured:
+            status, payload = app.dispatch("GET", "/v1/admin/stats")
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"]["code"], "unauthorized")
+        messages = [record.getMessage() for record in captured.records]
+        self.assertTrue(any("api_keys is empty" in message for message in messages))
 
 
 if __name__ == "__main__":  # pragma: no cover
