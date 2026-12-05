@@ -56,6 +56,8 @@ DEFAULT_SHED_COOLDOWN = 60.0
 DEFAULT_SHED_LATENCY = 2.5
 DEFAULT_SHED_FRACTION = 0.5
 LATENCY_WINDOW = 64
+# Consecutive at-or-above samples that close the gate: one outlier must not.
+HOT_SAMPLES = 3
 
 
 class AdmissionConfigError(ValueError):
@@ -236,14 +238,15 @@ class AdmissionController:
 class SaturationGate:
     """One rung: while turn latency is high, admit fewer turns.
 
-    A turn at or above ``shed_latency`` closes the gate; the ceiling drops to
-    ``shed_fraction`` of the configured cap, so further turns are shed earlier
-    and the work already in flight can drain. The gate reopens only after the
-    *newest* observation has stayed below the threshold for ``cooldown``
-    seconds of injected-clock time — not after a number of samples, and not
-    after a p95 window ages a spike out. Any at-or-above sample restarts that
-    timer, which is what stops it flapping at the boundary. The latency window
-    is retained only for reporting; it never delays the promised reopen.
+    ``HOT_SAMPLES`` consecutive turns at or above ``shed_latency`` close the
+    gate; one outlier cannot. The ceiling then drops to ``shed_fraction`` of
+    the configured cap, so further turns are shed earlier and the work already
+    in flight can drain. The gate reopens only after the *newest* observation
+    has stayed below the threshold for ``cooldown`` seconds of injected-clock
+    time — not after a number of samples, and not after a p95 window ages a
+    spike out. Any at-or-above sample restarts that timer, which is what stops
+    it flapping at the boundary. The latency window is retained only for
+    reporting; it never delays the promised reopen.
 
     ``shed_latency = 0`` disables the rung: the gate stays ``ok`` and admission
     keeps the full cap.
@@ -263,6 +266,7 @@ class SaturationGate:
         self._phase = OK
         self._changed_at = self._clock()
         self._below_since: Optional[float] = None
+        self._hot_streak = 0
         self._latencies: Deque[float] = deque(maxlen=LATENCY_WINDOW)
         self._publish()
 
@@ -283,6 +287,7 @@ class SaturationGate:
         self._phase = phase
         self._changed_at = self._clock()
         self._below_since = None
+        self._hot_streak = 0
         self._publish()
 
     def _p95(self) -> Optional[float]:
@@ -302,27 +307,33 @@ class SaturationGate:
     def observe(self, latency: float) -> str:
         """Record one turn's latency and return the phase we are now in.
 
-        The newest observation decides whether the current sample is cool:
-        only a fresh at-or-above sample restarts the cooldown, and a sample
-        below the threshold starts (or continues) it. Recovery is therefore
-        governed by the injected clock, independent of how many samples
-        arrive — a quiet tenant reopens after ``cooldown`` seconds, not after
-        enough fast turns to age a spike out of the reporting window.
+        Entry needs ``HOT_SAMPLES`` consecutive at-or-above samples, so one
+        cold start or one large prompt cannot stop every model turn for a
+        whole cooldown. Once the gate is shut, the newest observation decides
+        whether the current sample is cool: only a fresh at-or-above sample
+        restarts the cooldown, and a sample below the threshold starts (or
+        continues) it. Recovery is therefore governed by the injected clock,
+        independent of how many samples arrive — a quiet tenant reopens after
+        ``cooldown`` seconds, not after enough fast turns to age a spike out of
+        the reporting window.
         """
 
         with self._lock:
             now = self._clock()
             sample = max(0.0, float(latency))
             self._latencies.append(sample)
-            if self.config.shed_latency > 0 and sample >= self.config.shed_latency:
+            hot = self.config.shed_latency > 0 and sample >= self.config.shed_latency
+            self._hot_streak = self._hot_streak + 1 if hot else 0
+            if self._phase == OK:
+                if hot and self._hot_streak >= HOT_SAMPLES:
+                    self._set_phase(SHEDDING)
+                return self._phase
+            if hot:
                 # Renewed heat restarts the cooldown. ``_set_phase`` returns
                 # early when the phase is already SHEDDING, so the stale
                 # streak has to be cleared here or the gate would reopen on a
                 # clock that started before the last hot sample.
                 self._below_since = None
-                self._set_phase(SHEDDING)
-                return self._phase
-            if self._phase == OK:
                 return self._phase
             if self._below_since is None:
                 self._below_since = now

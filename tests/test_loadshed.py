@@ -112,14 +112,16 @@ class SaturationGateTests(unittest.TestCase):
         self.assertEqual(self.gate.phase(), OK)
         self.assertIsNone(self.gate.ceiling())
 
-        self.assertEqual(self.gate.observe(latency=9.0), SHEDDING)
+        for _ in range(3):
+            self.assertEqual(self.gate.observe(latency=9.0), SHEDDING if _ == 2 else OK)
 
         self.assertEqual(self.gate.phase(), SHEDDING)
         self.assertEqual(self.gate.ceiling(), 4)
         self.assertEqual(self.gate.snapshot()["latency_threshold"], 2.0)
 
     def test_the_gate_reopens_only_after_the_cooldown(self):
-        self.gate.observe(latency=9.0)
+        for _ in range(3):
+            self.gate.observe(latency=9.0)
         self.now[0] = 10.0
         # Let the latency window forget the hot sample, then cool down.
         for _ in range(70):
@@ -135,16 +137,18 @@ class SaturationGateTests(unittest.TestCase):
         self.assertIsNone(self.gate.ceiling())
 
     def test_a_hot_sample_reopens_the_gate_after_it_recovered(self):
-        self.gate.observe(latency=9.0)
+        for _ in range(3):
+            self.gate.observe(latency=9.0)
         self.now[0] = 1.0
         for _ in range(70):
             self.gate.observe(latency=0.1)
         self.now[0] = 60.0
         self.gate.observe(latency=0.1)
         self.assertEqual(self.gate.phase(), OK)
-        # One hot sample is inside the p95 window's noise; sustained heat is not.
-        for _ in range(10):
-            self.gate.observe(latency=9.0)
+        # One hot sample is an outlier; three consecutive are sustained heat.
+        for _ in range(2):
+            self.assertEqual(self.gate.observe(latency=9.0), OK)
+        self.assertEqual(self.gate.observe(latency=9.0), SHEDDING)
         self.assertEqual(self.gate.phase(), SHEDDING, "sustained heat closes it again")
 
     def test_zero_disables_saturation_shedding(self):
@@ -158,7 +162,8 @@ class SaturationGateTests(unittest.TestCase):
         self.assertIsNone(gate.ceiling())
 
     def test_remaining_counts_down_the_cooldown(self):
-        self.gate.observe(latency=9.0)
+        for _ in range(3):
+            self.gate.observe(latency=9.0)
         self.assertEqual(self.gate.remaining(), 30.0)
         # While the window is still hot no cooling streak is running, so the
         # advice stays a full cooldown instead of counting down a clock the
@@ -234,12 +239,14 @@ class DispatchSheddingTests(unittest.TestCase):
             clock=lambda: self.now[0],
             metrics=self.app.metrics,
         )
-        # One turn at real latency is enough to close the gate: ceiling 4 -> 2.
-        # The threshold sits three orders of magnitude below what a dispatched
-        # turn costs, so the assertion rides the recorded latency instead of
-        # the clock's resolution (a 1 ms threshold flaked on a fast machine).
-        status, _payload = self._post()
-        self.assertEqual(status, 200)
+        # Three turns at real latency are the sustained heat that closes the
+        # gate: ceiling 4 -> 2. The threshold sits three orders of magnitude
+        # below what a dispatched turn costs, so the assertion rides the
+        # recorded latency instead of the clock's resolution (a 1 ms threshold
+        # flaked on a fast machine).
+        for _ in range(3):
+            status, _payload = self._post()
+            self.assertEqual(status, 200)
         self.assertGreaterEqual(
             self.app.loadshed.gate.snapshot()["p95_latency"], 0.000001
         )
@@ -260,7 +267,8 @@ class DispatchSheddingTests(unittest.TestCase):
         self.assertLessEqual(payload["error"]["retry_after"], 30)
 
     def test_health_reports_the_shed_phase(self):
-        self.app.loadshed.record(9.0)
+        for _ in range(3):
+            self.app.loadshed.record(9.0)
         status, health = self.app.dispatch("GET", "/health")
         self.assertEqual(status, 200)
         self.assertEqual(health["degraded"], SHEDDING)
@@ -270,7 +278,8 @@ class DispatchSheddingTests(unittest.TestCase):
         # The header itself is asserted in HttpSheddingHeaderTests, where there
         # is a real response to read; this one only pins the vocabulary the
         # header and /health use.
-        self.app.loadshed.record(9.0)
+        for _ in range(3):
+            self.app.loadshed.record(9.0)
         self.assertEqual(self.app.loadshed.phase(), SHEDDING)
         names = {candidate for candidate in PHASES}
         self.assertEqual(names, {OK, SHEDDING})
@@ -316,10 +325,6 @@ class DispatchSheddingTests(unittest.TestCase):
         self.assertEqual(self.app.loadshed.admission.snapshot()["in_flight"], 0)
 
 
-if __name__ == "__main__":  # pragma: no cover
-    unittest.main()
-
-
 class HttpSheddingHeaderTests(unittest.TestCase):
     """The 429 a browser or proxy sees, not just the tuple the app returns."""
 
@@ -349,7 +354,8 @@ class HttpSheddingHeaderTests(unittest.TestCase):
             ),
             metrics=self.app.metrics,
         )
-        self.app.loadshed.record(9.0)
+        for _ in range(3):
+            self.app.loadshed.record(9.0)
         self.server = LaresServer(self.app, port=0)
         self.thread = threading.Thread(
             target=self.server.serve_forever, daemon=True
@@ -672,9 +678,24 @@ class SaturationGateCooldownTests(unittest.TestCase):
         )
 
     def _spike_then_cool(self) -> None:
+        # Entry needs three consecutive hot samples; the first two are the
+        # outlier guard, the third closes the gate.
+        self.assertEqual(self.gate.observe(200.0), OK)
+        self.assertEqual(self.gate.observe(200.0), OK)
         self.assertEqual(self.gate.observe(200.0), SHEDDING)
         # The first sub-threshold sample starts the cooling streak at t=0.
         self.assertEqual(self.gate.observe(1.0), SHEDDING)
+
+    def test_two_hot_samples_among_fast_turns_do_not_close_the_gate(self):
+        for _ in range(200):
+            self.assertEqual(self.gate.observe(0.05), OK)
+        self.assertEqual(self.gate.observe(200.0), OK)
+        self.assertEqual(self.gate.observe(0.05), OK)
+        self.assertEqual(self.gate.observe(200.0), OK)
+        self.assertIsNone(self.gate.ceiling(), "a single cold start must not shed the service")
+        # Two more consecutive samples complete the three-sample streak.
+        self.assertEqual(self.gate.observe(200.0), OK)
+        self.assertEqual(self.gate.observe(200.0), SHEDDING)
 
     def test_one_spike_reopens_after_cooldown_not_after_n_samples(self):
         self._spike_then_cool()
@@ -755,3 +776,7 @@ class TenantCapReportingTests(unittest.TestCase):
         )
         self.assertEqual(controller.snapshot()["tenant_cap"], 4)
         self.assertEqual(controller.snapshot(ceiling=2)["tenant_cap"], 1)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

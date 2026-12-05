@@ -47,10 +47,11 @@ record.
   counted once per flight rather than once per waiter.
 - **Admission control and saturation shedding (#60)**: turns behind a global
   in-flight cap with a per-tenant share get an immediate `429 overloaded`
-  instead of queueing, and a latency gate narrows the cap while the service is
-  slow, restoring it only after the newest sample has stayed below threshold
-  for the configured cooldown — time on the service clock rather than a sample
-  count, and renewed heat restarts that cooldown. Every route that spends a
+  instead of queueing, and three consecutive slow turns narrow the cap while
+  the service is saturated, restoring it only after the newest sample has
+  stayed below threshold for the configured cooldown — time on the service
+  clock rather than a sample count, and renewed heat restarts that cooldown.
+  One outlier cannot shed every model turn. Every route that spends a
   model turn passes admission: native message and regenerate, the native
   stream, and both arms of `POST /v1/chat/completions`; reads, `/health`,
   `/ready` and `/metrics` stay available. The refusal is the documented error

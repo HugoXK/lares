@@ -80,7 +80,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAX_INFLIGHT` | `32` | global cap on turns running at once; the rest get `429 overloaded` |
 | `LARES_TENANT_SHARE` | `0.5` | one tenant's fraction of the cap |
 | `LARES_SHED_LATENCY` | `2.5` | turn latency (seconds) at or above which the gate sheds; `0` disables |
-| `LARES_SHED_COOLDOWN` | `60` | seconds the newest sample must stay below the threshold before the cap is restored |
+| `LARES_SHED_COOLDOWN` | `60` | seconds the newest sample must stay below the threshold before the cap is restored; entry needs three consecutive at-or-above samples |
 | `LARES_SHED_FRACTION` | `0.5` | fraction of the cap admitted while shedding |
 
 When neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is set, authentication is
@@ -303,13 +303,14 @@ halves answer the same question on the same path — the model turn:
 - a global in-flight cap (`LARES_MAX_INFLIGHT`) with a per-tenant share
   (`LARES_TENANT_SHARE`); a turn that cannot take a slot is refused at once,
   because one that waits for a slot has already failed slowly;
-- a saturation gate: a turn at or above `LARES_SHED_LATENCY` narrows the cap
-  to `LARES_SHED_FRACTION` of itself, and it is restored only after the newest
-  observation has stayed below the threshold for `LARES_SHED_COOLDOWN` seconds
-  on the service clock. The cooldown is time, not sample count: a quiet tenant
-  reopens once the seconds pass, however few turns it records. Any at-or-above
-  sample restarts that cooldown, so a gate cannot reopen on a clock that
-  started before the last slow turn.
+- a saturation gate: three consecutive turns at or above `LARES_SHED_LATENCY`
+  narrow the cap to `LARES_SHED_FRACTION` of itself, so one cold start or one
+  large prompt is an outlier rather than an outage. It is restored only after
+  the newest observation has stayed below the threshold for
+  `LARES_SHED_COOLDOWN` seconds on the service clock. The cooldown is time,
+  not sample count: a quiet tenant reopens once the seconds pass, however few
+  turns it records. Any at-or-above sample restarts that cooldown, so a gate
+  cannot reopen on a clock that started before the last slow turn.
 
 Every route that spends a model turn passes admission: `POST
 /v1/conversations/{id}/messages`, `.../regenerate`, the native stream
