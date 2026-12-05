@@ -5,12 +5,35 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
+from lares import repository
 from lares.errors import BadRequest
 from lares.memory import new_memory
-from lares.repository import InMemoryRepository, SqliteRepository
+from lares.repository import (
+    InMemoryRepository,
+    SqliteRepository,
+    aging_sql_params,
+)
 from lares.runtime import LarState
 
+
+class AgingSqlParamsTests(unittest.TestCase):
+    """The SQL boundary is where #371 lived, so pin its tuple directly."""
+
+    def test_a_disabled_knob_carries_the_zero_in_the_cap(self):
+        # MIN(0.0, ...) is exactly 0.0 for every row; a huge divisor would only
+        # be *approximately* zero and could still order two jobs by a float
+        # epsilon nobody asked for.
+        now = 12.5
+        with mock.patch.object(repository, "QUEUE_AGING_SECONDS", 0.0):
+            self.assertEqual(aging_sql_params(now), (now, 0.0, now, 1.0))
+
+    def test_an_enabled_knob_binds_the_configured_seconds_and_cap(self):
+        now = 12.5
+        with mock.patch.object(repository, "QUEUE_AGING_SECONDS", 300.0), \
+                mock.patch.object(repository, "QUEUE_AGING_CAP", 10.0):
+            self.assertEqual(aging_sql_params(now), (now, 10.0, now, 300.0))
 
 class RepositoryContract:
     def make_repo(self):
@@ -668,6 +691,28 @@ class RepositoryContract:
         claimed = self.repo.claim_job(900.0)
         self.assertEqual(claimed["id"], old["id"])
         self.assertEqual(self.repo.claim_job(900.0)["id"], fresh["id"])
+
+    def test_disabling_aging_keeps_the_declared_priority_on_every_adapter(self):
+        # #371: the SQL adapters bound `QUEUE_AGING_SECONDS or 1.0`, so zero
+        # became a one-second divisor and every waiting job collected the full
+        # cap — the documented "non-positive disables aging" inverted into
+        # "zero is the harshest aging". Same fixture the aging test uses, with
+        # the knob off: the fresh priority-4 job must win because nothing aged.
+        # Waits under the cap: with the old one-second divisor every waiting
+        # job saturated at +10 and priority decided, which *looks* like "aging
+        # is off". The divergence needs a wait the bug can count: 5 seconds of
+        # waiting must not beat a four-point priority gap when the knob is off.
+        self.repo.enqueue_job(
+            {"type": "old", "payload": {}, "available_at": 1000.0,
+             "created_at": 1000.0}
+        )
+        fresh = self.repo.enqueue_job(
+            {"type": "fresh", "payload": {}, "available_at": 1005.0,
+             "created_at": 1005.0, "priority": 4}
+        )
+        with mock.patch.object(repository, "QUEUE_AGING_SECONDS", 0.0):
+            claimed = self.repo.claim_job(1005.0)
+        self.assertEqual(claimed["id"], fresh["id"])
 
     def test_job_stats_depth_is_pending_only_on_every_adapter(self):
         # Two priority-3 jobs: one is claimed, one stays pending, so the depth

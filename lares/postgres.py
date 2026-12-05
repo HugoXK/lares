@@ -39,8 +39,6 @@ from .repository import (
     _USAGE_GROUP_BY_HELP,
     MIGRATION_LOCK_KEY,
     OUTBOX_FIELDS,
-    QUEUE_AGING_CAP,
-    QUEUE_AGING_SECONDS,
     MigrationLockBusy,
     SqliteRepository,
     _assert_evidence,
@@ -51,6 +49,7 @@ from .repository import (
     _normalize_turn_trace,
     _normalize_usage_record,
     _usage_bucket,
+    aging_sql_params,
     migration_checksum,
     migration_checksum_verdict,
     migration_lock_wait,
@@ -2132,7 +2131,7 @@ class PostgresRepository(SqliteRepository):
                 "AND available_at <= ? "
                 "ORDER BY (priority + LEAST(?, GREATEST(0.0, (? - created_at) / ?))) "
                 "DESC, available_at ASC, created_at ASC LIMIT 1",
-                (now, QUEUE_AGING_CAP, now, QUEUE_AGING_SECONDS or 1.0),
+                aging_sql_params(now),
             )
             if row is None:
                 return None

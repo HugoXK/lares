@@ -222,6 +222,23 @@ def effective_priority(
     return base + min(float(cap), waited / float(aging))
 
 
+def aging_sql_params(now: float) -> tuple[float, float, float, float]:
+    """The SQL spelling of :func:`effective_priority`, as ``claim_job`` binds it.
+
+    ``QUEUE_AGING_SECONDS or 1.0`` was the first spelling and it turned the
+    documented "non-positive disables aging" into the *harshest* aging: zero
+    became a one-second divisor, so every waiting job collected the full cap.
+    A disabled knob must mean exactly zero bonus, so the boundary value is
+    carried in the cap (``MIN(0.0, ...)`` is 0.0) and the divisor is left at a
+    harmless 1.0. Returning the tuple keeps SQLite and Postgres on one
+    arithmetic instead of two.
+    """
+
+    if QUEUE_AGING_SECONDS <= 0:
+        return (now, 0.0, now, 1.0)
+    return (now, QUEUE_AGING_CAP, now, QUEUE_AGING_SECONDS)
+
+
 class MigrationLockBusy(RuntimeError):
     """Another process holds the migration lock beyond the wait (#226)."""
 
@@ -2216,7 +2233,14 @@ class InMemoryRepository:
             ),
             key=lambda job: (
                 -effective_priority(
-                    job.get("priority", 0), job.get("created_at"), now
+                    job.get("priority", 0),
+                    job.get("created_at"),
+                    now,
+                    # Read at claim time, not at import time: a test (or a
+                    # process) that turns aging off must move all three
+                    # adapters, not only the two that speak SQL.
+                    aging=QUEUE_AGING_SECONDS,
+                    cap=QUEUE_AGING_CAP,
                 ),
                 float(job["available_at"]),
                 float(job["created_at"]),
@@ -4958,7 +4982,7 @@ class SqliteRepository:
                 "AND available_at <= ? "
                 "ORDER BY (priority + MIN(?, MAX(0.0, (? - created_at) / ?))) "
                 "DESC, available_at ASC, created_at ASC LIMIT 1",
-                (now, QUEUE_AGING_CAP, now, QUEUE_AGING_SECONDS or 1.0),
+                aging_sql_params(now),
             )
             if row is None:
                 return None
