@@ -215,6 +215,19 @@ def _env_positive_int(name: str, default: int) -> int:
         return default
     return max(1, value)
 
+#: ``LARES_QUEUE_DRR`` turns persisted tenant deficits on or off. On by default
+#: *only* once the schema carries ``queue_tenants`` (v17): the flag is a
+#: fallback to the shipped rotation, not an override of the schema, so a
+#: database that never migrated keeps claiming exactly as before.
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+QUEUE_DRR = _env_flag("LARES_QUEUE_DRR", True)
+
 
 QUEUE_BATCH = _env_positive_int("LARES_QUEUE_BATCH", 10)
 
@@ -1319,6 +1332,7 @@ class Repository(Protocol):
         lease: float = 300,
         skip_tenants: Sequence[str] = (),
     ) -> Optional[Dict[str, Any]]: ...
+    def credit_queue_tenants(self, now: float, amount: float = 1.0) -> int: ...
     def complete_job(self, job_id: str) -> None: ...
     def fail_job(self, job_id: str, error: str, retry_at: float) -> None: ...
     def replay_dead_jobs(
@@ -1415,6 +1429,9 @@ class InMemoryRepository:
         self.blocks: set = set()
         self.idempotency: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
+        # tenant -> {"deficit": float, "updated_at": float}; the persisted
+        # balance v17 keeps in queue_tenants, in the adapter that has no SQL.
+        self.tenant_deficits: Dict[str, Dict[str, float]] = {}
         self.embeddings: Dict[str, Dict[str, Any]] = {}
         self.webhook_events: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.webhook_endpoints: Dict[str, Dict[str, Any]] = {}
@@ -2288,6 +2305,9 @@ class InMemoryRepository:
                     # adapters, not only the two that speak SQL.
                     aging=QUEUE_AGING_SECONDS,
                     cap=QUEUE_AGING_CAP,
+                )
+                - self._tenant_deficit(
+                    str(job.get("tenant_id") or "default")
                 ),
                 float(job["available_at"]),
                 float(job["created_at"]),
@@ -2296,11 +2316,46 @@ class InMemoryRepository:
         if not candidates:
             return None
         job = candidates[0]
+        if QUEUE_DRR:
+            tenant = str(job.get("tenant_id") or "default")
+            self.tenant_deficits[tenant] = {
+                "deficit": self._tenant_deficit(tenant) - 1.0,
+                "updated_at": now,
+            }
         job["status"] = "running"
         job["locked_at"] = now
         job["attempts"] = int(job["attempts"]) + 1
         job["updated_at"] = now
         return copy.deepcopy(job)
+
+    def _tenant_deficit(self, tenant: str) -> float:
+        """Balance for one tenant; 0 when DRR is off or the row is new."""
+
+        if not QUEUE_DRR:
+            return 0.0
+        return float(self.tenant_deficits.get(tenant, {}).get("deficit", 0.0))
+
+    def credit_queue_tenants(self, now: float, amount: float = 1.0) -> int:
+        """Hand one rotation's credit to every tenant with pending work.
+
+        The balance is clamped at 0: credits are a debt the queue owes a
+        tenant, never a reserve it can bank against future tenants.
+        """
+
+        if not QUEUE_DRR:
+            return 0
+        pending = {
+            str(job.get("tenant_id") or "default")
+            for job in self.jobs.values()
+            if job["status"] == "pending"
+        }
+        for tenant in pending:
+            current = self.tenant_deficits.get(tenant, {}).get("deficit", 0.0)
+            self.tenant_deficits[tenant] = {
+                "deficit": min(0.0, float(current) + amount),
+                "updated_at": now,
+            }
+        return len(pending)
 
     def complete_job(self, job_id: str) -> None:
         job = self.jobs.get(job_id)
@@ -3146,6 +3201,9 @@ class SqliteRepository:
         self._connection.row_factory = sqlite3.Row
         # #224 review: one drift line per version per open, not per migrate.
         self._reported_drift: set[int] = set()
+        # v17 probe, resolved on first claim: a database that never migrated
+        # has no queue_tenants and must claim exactly as it did before DRR.
+        self._drr_ready: Optional[bool] = None
         with self._lock:
             if path != ":memory:":
                 if apply_migrations:
@@ -5115,9 +5173,11 @@ class SqliteRepository:
             # COALESCE(NULLIF(...)) because the worker treats a missing or empty
             # tenant as "default" while a row can still carry "": without this
             # the empty-tenant backlog is never matched by the skip and the
-            # rotation is bypassed for it (#58 review, F2).
+            # rotation is bypassed for it (#58 review, F2). ``jobs.`` is
+            # qualified because DRR joins ``queue_tenants``, which has a
+            # ``tenant_id`` column too.
             filter_sql = (
-                " AND COALESCE(NULLIF(tenant_id, ''), 'default') NOT IN ("
+                " AND COALESCE(NULLIF(jobs.tenant_id, ''), 'default') NOT IN ("
                 + ", ".join("?" for _ in skipped)
                 + ")"
             )
@@ -5126,12 +5186,19 @@ class SqliteRepository:
         # aging ones; appending them at the end shifts every binding.
         aging = aging_sql_params(now)
         parameters = (aging[0], *skipped, *aging[1:])
+        drr = self._drr_enabled()
+        table = "jobs LEFT JOIN queue_tenants ON queue_tenants.tenant_id = " \
+            "COALESCE(NULLIF(jobs.tenant_id, ''), 'default')" if drr else "jobs"
+        deficit_sql = (
+            " + COALESCE(queue_tenants.deficit, 0.0)" if drr else ""
+        )
         with self._lock:
             row = self._fetchone(
-                "SELECT * FROM jobs WHERE status = 'pending' "
-                "AND available_at <= ?" + filter_sql + " "
-                "ORDER BY (priority + MIN(?, MAX(0.0, (? - created_at) / ?))) "
-                "DESC, available_at ASC, created_at ASC LIMIT 1",
+                "SELECT jobs.* FROM " + table + " WHERE jobs.status = 'pending' "
+                "AND jobs.available_at <= ?" + filter_sql + " "
+                "ORDER BY (jobs.priority + MIN(?, MAX(0.0, (? - "
+                "jobs.created_at) / ?))" + deficit_sql + ") "
+                "DESC, jobs.available_at ASC, jobs.created_at ASC LIMIT 1",
                 parameters,
             )
             if row is None:
@@ -5141,10 +5208,69 @@ class SqliteRepository:
                 "attempts = attempts + 1, updated_at = ? WHERE id = ?",
                 (now, now, row["id"]),
             )
+            if drr:
+                tenant = str(row["tenant_id"] or "default")
+                self._execute(
+                    "INSERT INTO queue_tenants (tenant_id, deficit, updated_at) "
+                    "VALUES (?, -1.0, ?) ON CONFLICT(tenant_id) DO UPDATE SET "
+                    "deficit = queue_tenants.deficit - 1.0, "
+                    "updated_at = excluded.updated_at",
+                    (tenant, now),
+                )
             updated = self._fetchone(
                 "SELECT * FROM jobs WHERE id = ?", (row["id"],)
             )
             return self._job_from_row(updated) if updated else None
+
+    def _drr_enabled(self) -> bool:
+        """Whether this database can order by tenant deficits yet.
+
+        The probe costs one ``schema_migrations`` read and is cached: a
+        database opened before v17 must not join a table it does not have, and
+        a test that migrates after opening is the reason the cache is per
+        instance rather than per module.
+        """
+
+        if not QUEUE_DRR:
+            return False
+        if self._drr_ready is None:
+            self._drr_ready = self.schema_version() >= 17
+        return self._drr_ready
+
+    def credit_queue_tenants(self, now: float, amount: float = 1.0) -> int:
+        """Add one rotation's credit to every tenant with pending work.
+
+        Two statements because a tenant that has never claimed has no row yet:
+        the insert creates it at 0, the update raises existing rows toward 0
+        and never above it. Deficits are a debt, not a bank.
+        """
+
+        if not self._drr_enabled():
+            return 0
+        with self._lock:
+            self._execute(
+                "INSERT INTO queue_tenants (tenant_id, deficit, updated_at) "
+                "SELECT COALESCE(NULLIF(tenant_id, ''), 'default'), 0.0, ? "
+                "FROM jobs WHERE status = 'pending' GROUP BY 1 "
+                "ON CONFLICT(tenant_id) DO NOTHING",
+                (now,),
+            )
+            credited = self._execute_count(
+                "UPDATE queue_tenants SET "
+                "deficit = MIN(0.0, deficit + ?), updated_at = ? "
+                "WHERE tenant_id IN (SELECT COALESCE(NULLIF(tenant_id, ''), "
+                "'default') FROM jobs WHERE status = 'pending')",
+                (float(amount), now),
+            )
+            # A tenant with nothing pending keeps no balance: a stale -1 would
+            # be charged against work it queues next week, and the table would
+            # grow one dead row per tenant that ever ran a job.
+            self._execute(
+                "DELETE FROM queue_tenants WHERE tenant_id NOT IN "
+                "(SELECT COALESCE(NULLIF(tenant_id, ''), 'default') FROM jobs "
+                "WHERE status = 'pending')"
+            )
+            return credited
 
     def complete_job(self, job_id: str) -> None:
         self._execute(

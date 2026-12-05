@@ -76,6 +76,11 @@ class Worker:
         served: List[str] = []
         claims = 0
         limit = max(0, int(max_jobs))
+        # Each rotation hands every tenant with pending work one credit, and
+        # each claim spends one (#58 slice 4b). Crediting here, at the rotation
+        # boundary, is what makes the balance a debt across ticks instead of a
+        # score that resets with the process.
+        self.app.repo.credit_queue_tenants(now=current)
         while claims < limit:
             job = self.queue.claim(
                 lease=self.lease, now=current, skip_tenants=tuple(served)
@@ -86,6 +91,7 @@ class Worker:
                 # even an empty batch finds nothing.
                 if served:
                     served.clear()
+                    self.app.repo.credit_queue_tenants(now=current)
                     continue
                 break
             claims += 1
@@ -94,6 +100,7 @@ class Worker:
                 served.append(tenant)
             if len(served) >= batch:
                 served.clear()
+                self.app.repo.credit_queue_tenants(now=current)
             # How long this job waited before someone picked it up. Recorded
             # here because the wait is only knowable at the claim: a gauge
             # would keep the last job's wait and hide the distribution, and the

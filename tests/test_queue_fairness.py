@@ -36,14 +36,17 @@ class WorkerFairnessTests(unittest.TestCase):
         self.assertEqual(served[1], "chat")
 
     def test_the_counter_case_shows_the_order_without_fairness(self):
-        # batch 1 disables the rotation: every claim starts a new batch, so the
-        # bulk tenant keeps winning. This is what the test above measures.
+        # batch 1 disables the rotation: every claim starts a new batch. DRR
+        # also has to be off, or the persisted deficit would supply the
+        # fairness the rotation is not providing and this would stop being a
+        # counter-case at all.
         app = _app_with(["bulk", "bulk", "bulk", "chat"])
         served = []
         worker = Worker(app, handlers={
             "noop": lambda job: served.append(job["tenant_id"]),
         })
-        with mock.patch("lares.worker.QUEUE_BATCH", 1):
+        with mock.patch("lares.worker.QUEUE_BATCH", 1), \
+                mock.patch("lares.repository.QUEUE_DRR", False):
             worker.tick(max_jobs=4)
         self.assertEqual(served, ["bulk", "bulk", "bulk", "chat"])
 

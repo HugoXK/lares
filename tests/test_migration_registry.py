@@ -1,6 +1,7 @@
 """#232: one ordered registry drives both migration ladders."""
 
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -192,6 +193,34 @@ class RegistryShapeTests(unittest.TestCase):
             validate_steps((STEPS[0], STEPS[1], STEPS[1]))
         with self.assertRaises(RuntimeError):
             validate_steps((STEPS[1], STEPS[0]))
+
+
+class PostgresTruncateCoverageTests(unittest.TestCase):
+    """``reset()`` truncates a hand-written list; the list had drifted.
+
+    ``queue_tenants`` was the table that made this visible: the Postgres
+    contract tests share one database, so a balance left behind by one test
+    reordered another test's claims. Every table the migration ladder creates
+    is now required to be truncated, except ``schema_migrations`` itself —
+    truncating that would make the tables and the recorded version disagree.
+    """
+
+    def test_every_migrated_table_is_truncated_by_reset(self):
+        from lares.postgres import TRUNCATE_TABLES
+
+        sql = "\n".join(
+            " ".join(step) if isinstance(step, (list, tuple)) else str(step)
+            for step in POSTGRES_MIGRATION_STEPS.values()
+        )
+        created = {
+            name.lower()
+            for name in re.findall(
+                r"CREATE TABLE (?:IF NOT EXISTS )?(\w+)", sql, re.IGNORECASE
+            )
+        }
+        truncated = {name.strip() for name in TRUNCATE_TABLES.split(",")}
+        self.assertEqual(created - truncated, set())
+        self.assertNotIn("schema_migrations", truncated)
 
 
 class LadderBehaviourTests(unittest.TestCase):

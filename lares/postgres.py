@@ -378,7 +378,9 @@ TRUNCATE_TABLES = (
     "blocks, idempotency_keys, jobs, webhook_events, webhook_endpoints, "
     "webhook_deliveries, memory_embeddings, "
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
-    "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns"
+    "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
+    "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
+    "queue_tenants"
 )
 
 
@@ -613,6 +615,7 @@ class PostgresRepository(SqliteRepository):
         self._transaction_depth = 0
         self._local = threading.local()
         self.pool = pool_settings()
+        self._drr_ready: Optional[bool] = None
         options: Dict[str, Any] = {"row_factory": dict_row, "autocommit": True}
         if self.pool.mode == "transaction":
             # A transaction-mode pooler cannot keep a server-side PREPARE, so
@@ -2157,20 +2160,25 @@ class PostgresRepository(SqliteRepository):
         if skipped:
             # Same COALESCE as SQLite: an empty tenant is the default tenant
             # everywhere else in the code, so the skip has to read it that way
-            # (#58 review, F2).
+            # (#58 review, F2). Qualified for the DRR join below.
             filter_sql = (
-                " AND COALESCE(NULLIF(tenant_id, ''), 'default') NOT IN ("
+                " AND COALESCE(NULLIF(jobs.tenant_id, ''), 'default') NOT IN ("
                 + ", ".join("?" for _ in skipped)
                 + ")"
             )
         aging = aging_sql_params(now)
         parameters = (aging[0], *skipped, *aging[1:])
+        drr = self._drr_enabled()
+        table = "jobs LEFT JOIN queue_tenants ON queue_tenants.tenant_id = " \
+            "COALESCE(NULLIF(jobs.tenant_id, ''), 'default')" if drr else "jobs"
+        deficit_sql = " + COALESCE(queue_tenants.deficit, 0.0)" if drr else ""
         with self._lock:
             row = self._fetchone(
-                "SELECT * FROM jobs WHERE status = 'pending' "
-                "AND available_at <= ?" + filter_sql + " "
-                "ORDER BY (priority + LEAST(?, GREATEST(0.0, (? - created_at) / ?))) "
-                "DESC, available_at ASC, created_at ASC LIMIT 1",
+                "SELECT jobs.* FROM " + table + " WHERE jobs.status = 'pending' "
+                "AND jobs.available_at <= ?" + filter_sql + " "
+                "ORDER BY (jobs.priority + LEAST(?, GREATEST(0.0, (? - "
+                "jobs.created_at) / ?))" + deficit_sql + ") "
+                "DESC, jobs.available_at ASC, jobs.created_at ASC LIMIT 1",
                 parameters,
             )
             if row is None:
@@ -2180,8 +2188,44 @@ class PostgresRepository(SqliteRepository):
                 "attempts = attempts + 1, updated_at = ? WHERE id = ?",
                 (now, now, row["id"]),
             )
+            if drr:
+                tenant = str(row["tenant_id"] or "default")
+                self._execute(
+                    "INSERT INTO queue_tenants (tenant_id, deficit, updated_at) "
+                    "VALUES (?, -1.0, ?) ON CONFLICT (tenant_id) DO UPDATE SET "
+                    "deficit = queue_tenants.deficit - 1.0, "
+                    "updated_at = EXCLUDED.updated_at",
+                    (tenant, now),
+                )
             updated = self._fetchone("SELECT * FROM jobs WHERE id = ?", (row["id"],))
             return self._job_from_row(updated) if updated else None
+
+    def credit_queue_tenants(self, now: float, amount: float = 1.0) -> int:
+        """Same credits as SQLite, in Postgres's upsert dialect."""
+
+        if not self._drr_enabled():
+            return 0
+        with self._lock:
+            self._execute(
+                "INSERT INTO queue_tenants (tenant_id, deficit, updated_at) "
+                "SELECT COALESCE(NULLIF(tenant_id, ''), 'default'), 0.0, ? "
+                "FROM jobs WHERE status = 'pending' GROUP BY 1 "
+                "ON CONFLICT (tenant_id) DO NOTHING",
+                (now,),
+            )
+            credited = self._execute_count(
+                "UPDATE queue_tenants SET "
+                "deficit = LEAST(0.0, deficit + ?), updated_at = ? "
+                "WHERE tenant_id IN (SELECT COALESCE(NULLIF(tenant_id, ''), "
+                "'default') FROM jobs WHERE status = 'pending')",
+                (float(amount), now),
+            )
+            self._execute(
+                "DELETE FROM queue_tenants WHERE tenant_id NOT IN "
+                "(SELECT COALESCE(NULLIF(tenant_id, ''), 'default') FROM jobs "
+                "WHERE status = 'pending')"
+            )
+            return credited
 
     # --------------------------------------------------------------- webhooks
     def record_webhook_event(

@@ -792,6 +792,28 @@ class RepositoryContract:
         self.assertEqual(stats["done"], 1)
         self.assertNotIn("priority:0", stats)
 
+    def test_a_claim_spends_a_persisted_tenant_credit(self):
+        # The contract for DRR: without any skip list, the adapter that just
+        # served a tenant ranks it behind a tenant that has not been served,
+        # and the balance is in the database rather than in the caller.
+        with mock.patch.object(repository, "QUEUE_AGING_SECONDS", 0.0):
+            for index, tenant in enumerate(["bulk", "bulk", "bulk", "chat"]):
+                self.repo.enqueue_job(
+                    {
+                        "type": "noop",
+                        "payload": {"n": index},
+                        "available_at": 0.0,
+                        "created_at": float(index) / 1000.0,
+                        "tenant_id": tenant,
+                    }
+                )
+            first = self.repo.claim_job(10.0)
+            second = self.repo.claim_job(10.0)
+        self.assertEqual(
+            [first["tenant_id"], second["tenant_id"]], ["bulk", "chat"]
+        )
+        self.assertGreaterEqual(self.repo.credit_queue_tenants(now=11.0), 1)
+
     def test_skip_tenants_is_honoured_by_every_adapter(self):
         # The tenant filter belongs to the claim query: a batch that skipped a
         # tenant after choosing it would return nothing while other tenants'
