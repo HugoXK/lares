@@ -5,6 +5,16 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Job priority and bounded aging (#58, schema `v16`)**: `jobs.priority`
+  (default `0`) orders claims ahead of FIFO, and a pending job's effective
+  priority grows by one point per `LARES_QUEUE_AGING_SECONDS` waited, capped at
+  `LARES_QUEUE_AGING_CAP`. The cap is the point: unbounded aging would let any
+  backlog outrank a fresh urgent job. A row written before `v16` claims at
+  priority `0`, so a queue with no priorities behaves exactly as before. `v16`
+  also adds `dead_at`, `last_error`, and `attempt_errors` for dead letters, and
+  `job_stats()` reports `priority:<n>` and `tenant:<id>` depths. Both the
+  in-memory and SQLite adapters apply the same arithmetic, and the contract
+  tests run the same fixture against both.
 - **Bulk preview (#358)**: `POST /v1/memories/bulk/preview` names explicit ids
   (at most 400, at most 200 matched) and returns the per-row diff plus a `c1.`
   HMAC token that expires in 300s, without writing anything — not even an

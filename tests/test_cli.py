@@ -59,7 +59,7 @@ class CliTests(unittest.TestCase):
             code = cli.main(["db", "check"])
         self.assertEqual(code, 0)
         output = buffer.getvalue()
-        self.assertIn("'schema_version': 15", output)
+        self.assertIn("'schema_version': 16", output)
         self.assertIn("'pending_steps': 0", output)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
 
