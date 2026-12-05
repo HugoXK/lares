@@ -16,6 +16,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import logging
 import queue
 import threading
 import time
@@ -35,7 +36,7 @@ from typing import (
 )
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, dsar, openai_compat
+from . import __version__, apikeys, dsar, openai_compat
 from .auth import (
     ROLES,
     ControlTokenExpired,
@@ -43,6 +44,7 @@ from .auth import (
     current_principal,
     current_tenant,
     require_role,
+    require_scope,
     reset_principal,
     set_principal,
     sign_control,
@@ -124,6 +126,7 @@ from .proactive import utility as candidate_utility
 from .repository import InMemoryRepository, Repository
 from .runtime import LarState, interact
 from .safety import Policy, effective_quiet, screen
+from .store import API_KEY_COLUMNS, touch_last_used
 from .tracing import (
     TraceCollector,
     capture_trace,
@@ -470,6 +473,101 @@ def safety_refusal_inputs(
     }
 
 
+LOGGER = logging.getLogger("lares.service")
+
+#: How long an empty ``api_keys`` table is remembered before the server probes
+#: again (#283). Authentication has to switch on when the first key is minted,
+#: without paying a count query on every request of a deployment that never
+#: mints one. The cache is only ever used for a request that presents no key:
+#: a ``lares_`` token always probes, so its first use is fail-closed.
+API_KEY_ENABLE_POLL_SECONDS = 5.0
+
+#: What an API key may reach (#283), as ``(method, path pattern, scope)``.
+#: A key principal is not the local admin: a route missing from this table is
+#: refused instead of silently inherited, and ``*`` matches one path segment.
+API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
+    ("GET", ("v1", "characters", "*", "memories"), "memory:read"),
+    ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
+    ("POST", ("v1", "chat", "completions"), "chat:write"),
+    ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
+    # Reading your own principal needs no scope: it is how a caller checks
+    # which key it is holding and what that key may do.
+    ("GET", ("v1", "auth", "me"), ""),
+)
+
+
+def api_key_route_scope(
+    method: str, parts: Sequence[str]
+) -> Tuple[bool, Optional[str]]:
+    """``(route is allowed, scope it needs)`` for one request (#283)."""
+
+    for allowed_method, pattern, scope in API_KEY_ROUTE_SCOPES:
+        if method != allowed_method or len(parts) != len(pattern):
+            continue
+        if all(want == "*" or want == part for want, part in zip(pattern, parts)):
+            return True, (scope or None)
+    return False, None
+
+
+def _bearer_token(headers: Mapping[str, str]) -> Optional[str]:
+    """The bearer credential a request presents, or ``None`` (#283).
+
+    String-only: this decides how a request is treated, never whether the
+    token is valid.
+    """
+
+    for name, value in headers.items():
+        if str(name).lower() != "authorization":
+            continue
+        token = str(value).strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        return token or None
+    return None
+
+
+def _presents_api_key(headers: Mapping[str, str]) -> bool:
+    """Whether the request presents a ``lares_`` key rather than no credential."""
+
+    token = _bearer_token(headers)
+    return token is not None and token.startswith(apikeys.KEY_PREFIX)
+
+
+class _ApiKeyIndex(Mapping[str, Mapping[str, Any]]):
+    """``key_prefix -> row`` over ``api_keys`` (#283).
+
+    The token carries a prefix and no tenant, and prefixes are globally
+    UNIQUE, so the lookup is by prefix alone; the row's own ``tenant_id`` is
+    what the principal gets. The digest and the revocation stamp travel with
+    the row because ``apikeys.principal_for`` decides both.
+    """
+
+    def __init__(self, repository: Any) -> None:
+        self._repository = repository
+
+    def __getitem__(self, prefix: str) -> Mapping[str, Any]:
+        row = self._repository._fetchone(
+            "SELECT "
+            + ", ".join(API_KEY_COLUMNS)
+            + " FROM api_keys WHERE key_prefix = ?",
+            (str(prefix),),
+        )
+        if row is None:
+            raise KeyError(prefix)
+        record = {name: row[name] for name in API_KEY_COLUMNS}
+        record["scopes"] = json.loads(record.pop("scopes_json") or "[]")
+        return record
+
+    def __iter__(self) -> Iterator[str]:
+        rows = self._repository._fetchall("SELECT key_prefix FROM api_keys")
+        return iter([row["key_prefix"] for row in rows])
+
+    def __len__(self) -> int:
+        row = self._repository._fetchone("SELECT COUNT(*) AS n FROM api_keys")
+        return int(row["n"] or 0) if row is not None else 0
+
+
+
 class App:
     """Repository-backed Lares service."""
 
@@ -507,6 +605,14 @@ class App:
         self.stripe_webhook_secret = stripe_webhook_secret
         self.webhook_tolerance = max(0, int(webhook_tolerance))
         self.oidc_verifier = oidc_verifier
+        #: An embedder or a test may hand over the ``prefix -> row`` mapping
+        #: directly. ``None`` reads the ``api_keys`` table, and keeps bearer-key
+        #: authentication off while that table is empty, so a deployment that
+        #: never minted a key keeps the local-principal behaviour (#283).
+        self.api_key_store: Optional[Mapping[str, Mapping[str, Any]]] = None
+        self._api_key_enabled = False
+        self._api_key_probe_at = 0.0
+        self._api_key_warned = False
         self.policy = policy or Policy()
         self.repo: Repository = repository or InMemoryRepository()
         self.gateway: ModelGateway = gateway or DeterministicGateway()
@@ -2303,12 +2409,7 @@ class App:
     ) -> StreamHandle:
         """Authenticate and start a streaming reply."""
 
-        principal = authenticate(
-            headers or {},
-            static_token=self.token,
-            auth_secret=self.auth_secret,
-            oidc_verifier=self.oidc_verifier,
-        )
+        principal = self._authenticate(headers or {})
         if principal is None:
             principal = {
                 "sub": "local",
@@ -2318,6 +2419,9 @@ class App:
             }
         set_principal(principal)
         try:
+            self._authorise_key(
+                "POST", ["v1", "conversations", conversation_id, "stream"]
+            )
             return self.stream_message(conversation_id, payload, now=now)
         except Exception:
             self.clear_principal()
@@ -2325,6 +2429,112 @@ class App:
 
     def clear_principal(self) -> None:
         set_principal({})
+
+    # ---------------------------------------------------------- api key auth
+    def _api_key_index(
+        self, headers: Optional[Mapping[str, str]] = None
+    ) -> Optional[Mapping[str, Mapping[str, Any]]]:
+        """The key table as a mapping, or ``None`` while no key exists (#283).
+
+        Two rules keep switching authentication on safe:
+
+        * a request that presents a ``lares_`` token never trusts the negative
+          cache: its first use probes the table at once, so the first key
+          minted after a cold start takes effect on the very next request
+          instead of up to five seconds later;
+        * an empty table keeps the documented local-compat behaviour (the
+          request is served as the local admin) and is announced once, at
+          warning level; once a key exists, dropping every row leaves
+          ``_api_key_enabled`` true for the life of the process, so a deleted
+          key answers ``401 invalid_key`` rather than falling back.
+
+        Deleting every key row and restarting therefore returns the service to
+        that local-admin mode, announced by the same warning; a deployment
+        that must never serve unauthenticated requests runs with a static
+        token.
+        """
+
+        if headers is None:
+            headers = {}
+        if self.api_key_store is not None:
+            return self.api_key_store
+        if getattr(self.repo, "_fetchone", None) is None:
+            # The in-memory adapter stores no keys; nothing to authenticate.
+            return None
+        if self._api_key_enabled:
+            return _ApiKeyIndex(self.repo)
+        presents_key = _presents_api_key(headers)
+        if not presents_key:
+            now = time.time()
+            if now - self._api_key_probe_at < API_KEY_ENABLE_POLL_SECONDS:
+                return None
+            self._api_key_probe_at = now
+        row = self.repo._fetchone("SELECT COUNT(*) AS n FROM api_keys")
+        if row is None or not int(row["n"] or 0):
+            self._announce_local_admin()
+            return None
+        self._api_key_enabled = True
+        return _ApiKeyIndex(self.repo)
+
+    def _announce_local_admin(self) -> None:
+        """Say once that an empty ``api_keys`` table means local admin (#283)."""
+
+        if self._api_key_warned:
+            return
+        self._api_key_warned = True
+        LOGGER.warning(
+            "api_keys is empty: requests without a bearer token are served as "
+            "the local admin. Mint a key (`lares keys create`) or run with a "
+            "static token to require authentication."
+        )
+
+    def _authenticate(
+        self, headers: Mapping[str, str]
+    ) -> Optional[Dict[str, Any]]:
+        """The one authentication call: static, session, OIDC, and keys."""
+
+        return authenticate(
+            dict(headers),
+            static_token=self.token,
+            auth_secret=self.auth_secret,
+            oidc_verifier=self.oidc_verifier,
+            api_key_store=self._api_key_index(dict(headers)),
+        )
+
+    def _authorise_key(self, method: str, parts: Sequence[str]) -> None:
+        """Enforce the key's scopes, then record the use (#283).
+
+        A non-key principal (static token, session, local admin) is untouched:
+        scopes only exist for API keys. ``last_used_at`` and the audit event
+        are written here, so a 403 leaves both alone.
+        """
+
+        principal = current_principal()
+        if principal.get("mode") != "api_key":
+            return
+        allowed, scope = api_key_route_scope(method, parts)
+        if not allowed:
+            raise Forbidden("this route is not available to API keys")
+        if scope:
+            require_scope(scope)
+        self._record_key_use(principal)
+
+    def _record_key_use(self, principal: Mapping[str, Any]) -> None:
+        """Stamp the successful use; the event carries identity, no secret."""
+
+        record = {
+            "id": principal.get("key_id"),
+            "key_prefix": principal.get("key_prefix"),
+            "tenant_id": str(principal.get("tenant_id") or "default"),
+            "scopes": list(principal.get("scopes") or ()),
+            "name": None,
+        }
+        touch_last_used(
+            self.repo,
+            tenant_id=record["tenant_id"],
+            key_id=str(record["id"]),
+        )
+        self.repo.append_event(apikeys.audit_event("used", record))
 
     def stream_message(
         self,
@@ -2756,12 +2966,7 @@ class App:
     ) -> "StreamHandle":
         """Start a streaming compat turn and return its SSE frames."""
 
-        principal = authenticate(
-            dict(headers or {}),
-            static_token=self.token,
-            auth_secret=self.auth_secret,
-            oidc_verifier=self.oidc_verifier,
-        )
+        principal = self._authenticate(headers or {})
         if principal is None:
             principal = {
                 "sub": "local",
@@ -2771,6 +2976,7 @@ class App:
             }
         set_principal(principal)
         try:
+            self._authorise_key("POST", ["v1", "chat", "completions"])
             handle = self._open_chat_completions_stream(
                 body, abort_check=abort_check, now=now
             )
@@ -5257,12 +5463,7 @@ class App:
         try:
             if parsed.path == "/v1/auth/session":
                 if headers.get("Authorization") or headers.get("authorization"):
-                    principal = authenticate(
-                        headers,
-                        static_token=self.token,
-                        auth_secret=self.auth_secret,
-                        oidc_verifier=self.oidc_verifier,
-                    )
+                    principal = self._authenticate(headers)
                 else:
                     principal = {
                         "sub": "anonymous",
@@ -5278,12 +5479,7 @@ class App:
                     "roles": ["member"],
                 }
             else:
-                principal = authenticate(
-                    headers,
-                    static_token=self.token,
-                    auth_secret=self.auth_secret,
-                    oidc_verifier=self.oidc_verifier,
-                )
+                principal = self._authenticate(headers)
                 if principal is None:
                     principal = {
                         "sub": "local",
@@ -5292,6 +5488,9 @@ class App:
                         "roles": ["admin"],
                     }
             principal_token = set_principal(principal)
+            # A key is bound by its scopes before any route handler runs, and
+            # only an authorised call moves ``last_used_at`` (#283).
+            self._authorise_key(method, parts)
 
             if method == "GET" and parts == ["health"]:
                 return 200, self.health()
