@@ -22,7 +22,9 @@ record.
   member may not own another subject's writes. Start a conversation under the
   principal instead (or keep using the static operator token, which is
   privileged); there is no data migration for `conversation.user_id`. See
-  `docs/OPERATIONS.md`, "Do not remember".
+  `docs/OPERATIONS.md`, "Do not remember". An API key is a tenant credential, not a per-user one:
+it may name any subject in its own tenant, so key holders hold the tenant's
+scope (ADR 0003, addendum 2).
 
 - **Evidence gate now fails closed when the runner has no key (#351)**: the
   `audit:required` gate used to exit 0 with `evidence gate: skip (key)` on a

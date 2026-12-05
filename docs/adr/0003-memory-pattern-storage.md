@@ -66,3 +66,17 @@ hash, never the candidate text — as `suppressed` beside `ids` on the existing
 No migration: the v12 table and its unique index are reused verbatim. Row-level
 `user_id` values written before this addendum are unchanged, and a rule created
 under the old body-trusting path keeps the subject it was stored with.
+
+## Addendum 2 — the service-credential scope (lares#356 review)
+
+`admin` and the service modes `static` and `api_key` may name the subject they
+act for, because their `sub` is `service` or `apikey:<id>` and cannot own a rule.
+That makes an API key a **tenant** credential, not a per-user one: any valid key
+in a tenant may write a rule for any subject in that tenant, so a key must not be
+handed out as if it were a member credential, and revoking a member does not
+reduce what a key can do. `session` and OIDC principals are the only ones refused
+(`403 subject_mismatch`) for naming another subject.
+
+The turn-path admission point and the upgrade note for conversations that still
+carry `user_id=keeper` are documented in `docs/OPERATIONS.md`, "Do not
+remember".
