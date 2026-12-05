@@ -78,9 +78,9 @@ class ApiKeySchemaTests(unittest.TestCase):
                 "SELECT version, checksum FROM schema_migrations"
             )
         }
-        self.assertEqual(sorted(recorded), list(range(1, 17)))
+        self.assertEqual(sorted(recorded), list(range(1, 18)))
         self.assertEqual(len(recorded[13]), 64)
-        self.assertEqual(self.repo.schema_version(), 16)
+        self.assertEqual(self.repo.schema_version(), 17)
 
     def test_a_duplicate_prefix_raises_the_adapter_neutral_conflict(self):
         _, first = make_record(self.repo, "acme", ["memory:read"])
@@ -131,7 +131,7 @@ class ApiKeySchemaTests(unittest.TestCase):
 
         reopened = SqliteRepository(self.path)
         self.addCleanup(reopened.close)
-        self.assertEqual(reopened.schema_version(), 16)
+        self.assertEqual(reopened.schema_version(), 17)
         self.assertEqual(
             [row["name"] for row in reopened._fetchall("PRAGMA table_info(api_keys)")],
             COLUMNS,

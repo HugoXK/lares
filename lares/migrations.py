@@ -489,6 +489,17 @@ MIGRATION_V16_JOBS = (
     "ON jobs(status, tenant_id, available_at)",
 )
 
+#: v17: per-tenant deficit counters for claim fairness (#58). ``deficit`` is
+#: credits, not a queue: a tenant gains one per rotation and loses one per
+#: claim, so it accumulates a claim on future turns instead of restarting each
+#: tick. A tenant with no row is treated as 0 and created on its first claim.
+MIGRATION_V17_QUEUE_TENANTS = (
+    "CREATE TABLE IF NOT EXISTS queue_tenants ("
+    "tenant_id TEXT PRIMARY KEY, "
+    "deficit REAL NOT NULL DEFAULT 0, "
+    "updated_at REAL NOT NULL DEFAULT 0)"
+)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -562,6 +573,12 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     13: POSTGRES_V13_API_KEYS,
     14: POSTGRES_V14_WEBHOOKS,
     15: POSTGRES_V15_MEMORIES,
+    17: (
+        "CREATE TABLE IF NOT EXISTS queue_tenants ("
+        "tenant_id TEXT PRIMARY KEY, "
+        "deficit DOUBLE PRECISION NOT NULL DEFAULT 0, "
+        "updated_at DOUBLE PRECISION NOT NULL DEFAULT 0)",
+    ),
     16: (
         "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS "
         "priority INTEGER NOT NULL DEFAULT 0",
@@ -893,6 +910,40 @@ def _memory_timeline_exists(conn: Any) -> None:
         raise RuntimeError(f"migration 15 post-check: missing {missing}")
 
 
+def _queue_tenants_exists(conn: Any) -> None:
+    """v17 post-check: the deficit table exists with its three columns.
+
+    The step is one ``CREATE TABLE IF NOT EXISTS``, so a database that already
+    had a table by that name would look migrated while missing columns the
+    claim path writes to; the check reads the shape, not just the name.
+    """
+
+    if hasattr(conn, "executescript"):
+        names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        columns = _sqlite_columns(conn, "queue_tenants") if "queue_tenants" in names else set()
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+        conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'queue_tenants'"
+        )
+        columns = {row["column_name"] for row in conn.fetchall()}
+    missing = [] if "queue_tenants" in names else ["queue_tenants"]
+    for column in ("tenant_id", "deficit", "updated_at"):
+        if column not in columns:
+            missing.append(f"queue_tenants.{column}")
+    if missing:
+        raise RuntimeError(f"migration 17 post-check: missing {missing}")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -914,7 +965,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1006,6 +1057,13 @@ STEPS: Tuple[Migration, ...] = (
         MIGRATION_V16_JOBS,
         POSTGRES_MIGRATION_STEPS[16],
         sqlite_up=_sqlite_up_v16,
+    ),
+    Migration(
+        17,
+        "queue tenant deficits",
+        (MIGRATION_V17_QUEUE_TENANTS,),
+        POSTGRES_MIGRATION_STEPS[17],
+        check_fn=_queue_tenants_exists,
     ),
 )
 
