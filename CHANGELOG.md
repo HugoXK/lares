@@ -13,7 +13,9 @@ record.
   bundle is good: with neither `LARES_EVIDENCE_KEY` nor
   `LARES_EVIDENCE_KEY_FILE` set it prints `evidence gate: skip (key)`, names the
   bundle it refused to read and the issues left unverified, and exits 0. Skip is
-  a third outcome, never rendered as a pass; `--require-key` keeps the strict
+  a third outcome, never rendered as a pass, and under GitHub Actions it is also
+  emitted as a `::warning` annotation so a green job cannot hide it;
+  `--require-key` keeps the strict
   behaviour for the release check; and with a key present every existing
   failure - missing bundle, stale bundle, bad signature, non-ancestor commit -
   still fails closed.

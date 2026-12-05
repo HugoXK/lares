@@ -13,11 +13,19 @@ from __future__ import annotations
 import importlib.util
 import io
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# Imported from the library, not from the script under test: the script's
+# re-export is new in this PR, and a test that reads it cannot even load against
+# the base tree - it errors instead of proving the old behaviour was wrong.
+from lares.evidence import KEY_ENV, KEY_FILE_ENV  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check_evidence_bundle.py"
@@ -48,15 +56,22 @@ class EvidenceGateSkipTest(unittest.TestCase):
         environment = {
             key: value
             for key, value in os.environ.items()
-            if key not in (self.module.KEY_ENV, self.module.KEY_FILE_ENV)
+            if key not in (KEY_ENV, KEY_FILE_ENV)
         }
         environment.update(env or {})
         out = io.StringIO()
         with mock.patch.dict(os.environ, environment, clear=True):
             with redirect_stdout(out):
-                code = self.module.main(
-                    ["--required", "57", "--commit", "a" * 40, *extra]
-                )
+                try:
+                    code = self.module.main(
+                        ["--required", "57", "--commit", "a" * 40, *extra]
+                    )
+                except SystemExit as exc:
+                    # argparse refuses an unknown flag - which is what
+                    # `--require-key` is on the base tree. Recorded as a return
+                    # code so the base tree fails on an assertion, never on a
+                    # structural error that proves nothing about behaviour.
+                    code = exc.code if isinstance(exc.code, int) else 2
         return code, out.getvalue()
 
     def test_no_key_skips_instead_of_failing(self):
@@ -76,7 +91,7 @@ class EvidenceGateSkipTest(unittest.TestCase):
     def test_a_key_plus_a_missing_bundle_still_fails(self):
         # The whole safety argument: if this ever returns 0, "skip when
         # unkeyed" has become "pass when unkeyed".
-        code, out = self.run_gate("--body", self.body(), env={self.module.KEY_ENV: KEY})
+        code, out = self.run_gate("--body", self.body(), env={KEY_ENV: KEY})
         self.assertEqual(code, 1, out)
         self.assertIn("evidence gate: fail", out)
 
@@ -86,14 +101,25 @@ class EvidenceGateSkipTest(unittest.TestCase):
         self.assertNotIn("skip", out)
         self.assertIn("key", out)
 
+    def test_in_actions_the_skip_is_an_annotation_not_just_stdout(self):
+        # Review finding: the job stayed green with the only trace in the log.
+        code, out = self.run_gate("--body", self.body(), env={"GITHUB_ACTIONS": "true"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("::warning title=evidence gate skipped (key)::", out)
+
+    def test_outside_actions_no_annotation_is_printed(self):
+        code, out = self.run_gate("--body", self.body())
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("::warning", out)
+
     def test_a_key_file_counts_as_present(self):
         # The file form is the one an operator uses outside CI, so a runner that
         # sets only the path must not be told it has no key.
-        self.assertTrue(self.module.KEY_FILE_ENV)
+        self.assertTrue(KEY_FILE_ENV)
         key_file = self.tmp / "key.hex"
         key_file.write_text(KEY + "\n", encoding="utf-8")
         code, out = self.run_gate(
-            "--body", self.body(), env={self.module.KEY_FILE_ENV: str(key_file)}
+            "--body", self.body(), env={KEY_FILE_ENV: str(key_file)}
         )
         self.assertNotIn("skip", out)
         self.assertEqual(code, 1, out)

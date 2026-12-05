@@ -1153,7 +1153,9 @@ to make a missing key a failure instead, as the release check does.
 
 and exits 0. A skip is a separate outcome from a pass, not a quieter one: it
 names the bundle it refused to read and the issues left unverified, so a merged
-PR that was never verified reads as exactly that in its CI log. `--require-key`
+PR that was never verified reads as exactly that in its CI log. In GitHub Actions
+it is also emitted as a `::warning` annotation, because a green `evidence` job is
+otherwise indistinguishable from a verified one in the checks list. `--require-key`
 restores the strict behaviour (`fail (key)`) and is what the release check uses -
 a release must not be signed off by a runner that has no key. Everything else
 stays fail-closed: with a key present, a missing, stale, unsigned or

@@ -193,6 +193,18 @@ def operator_key_present() -> bool:
     )
 
 
+def annotation(text: str) -> str:
+    """The skip as a GitHub annotation, so a green job cannot hide it.
+
+    The step's stdout is the only other surface, and a green `evidence` job
+    reads as "verified" to anyone looking at the checks list. GitHub escapes
+    ``%``, CR and LF in annotations; anything else is passed through.
+    """
+
+    one_line = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return f"::warning title=evidence gate skipped (key)::{one_line}"
+
+
 def skip_line(body: str, required: Set[int]) -> str:
     """The third outcome: the gate cannot run here, so it does not decide."""
 
@@ -206,6 +218,15 @@ def skip_line(body: str, required: Set[int]) -> str:
         f"not evidence of verification. Pass --require-key to make a missing key "
         f"a failure instead, as the release check does."
     )
+
+
+def skip_output(body: str, required: Set[int]) -> str:
+    """What a skip prints: the decision, plus an annotation when in Actions."""
+
+    text = skip_line(body, required)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return f"{text}\n{annotation(text)}"
+    return text
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -252,7 +273,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # pass/fail, and "this runner cannot verify anything" stops being reported
     # as a red gate on every PR that closes an audit:required card (#351).
     if required and not args.require_key and not operator_key_present():
-        print(skip_line(body, required))
+        print(skip_output(body, required))
         return 0
 
     result = verdict(
