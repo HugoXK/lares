@@ -527,6 +527,27 @@ class RepositoryContract:
         self.assertEqual(self.repo.usage_spend("a", currency="usd"), 800)
         self.assertEqual(self.repo.usage_spend("a", currency="gbp"), 800)
 
+    def test_usage_spend_reads_a_currency_code_in_any_case(self):
+        # seat 1 F1: "USD" is the same currency as "usd". Returning 0 for the
+        # capitalised spelling silently reports an unbilled tenant.
+        for currency, cost in (("usd", 500), ("gbp", 700)):
+            self.repo.append_usage_record(
+                {
+                    "tenant_id": "a",
+                    "provider": "test",
+                    "model": "alpha",
+                    "cost_micros": cost,
+                    "price_version": "test-v1",
+                    "currency": currency,
+                    "created_at": 10.0,
+                }
+            )
+
+        self.assertEqual(self.repo.usage_spend("a", currency="USD"), 500)
+        self.assertEqual(self.repo.usage_spend("a", currency="Usd"), 500)
+        self.assertEqual(self.repo.usage_spend("a", currency="GBP"), 700)
+        self.assertEqual(self.repo.usage_spend("a", currency=" eur "), 0)
+
     def test_moderation_and_blocks(self):
         self.repo.append_moderation(
             {

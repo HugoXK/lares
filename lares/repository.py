@@ -54,7 +54,11 @@ from .migrations import (
 from .migrations import SCHEMA_V1 as SCHEMA_V1
 from .runtime import LarState
 from .tracing import merge_trace_records
-from .usage import model_price_changed, normalize_model_price
+from .usage import (
+    model_price_changed,
+    normalize_currency,
+    normalize_model_price,
+)
 from .webhooks import delivery_key
 
 # Bumped for #105: the outbox tables moved out of the unversioned bootstrap so
@@ -1801,6 +1805,10 @@ class InMemoryRepository:
         until: Optional[float] = None,
         currency: Optional[str] = None,
     ) -> int:
+        # A currency is a case-insensitive code: "USD" and "usd" are one
+        # currency, and a caller that spells it in capitals must not silently
+        # read zero. The ledger itself is written normalized.
+        wanted = normalize_currency(currency)
         return sum(
             int(item.get("cost_micros") or 0)
             for item in self.list_usage_records(
@@ -1811,8 +1819,8 @@ class InMemoryRepository:
             )
             if (character_id is None or item.get("character_id") == character_id)
             and (
-                currency is None
-                or str(item.get("currency") or "usd") == str(currency)
+                wanted is None
+                or normalize_currency(item.get("currency") or "usd") == wanted
             )
         )
 
@@ -4463,7 +4471,7 @@ class SqliteRepository:
             params.append(character_id)
         if currency is not None:
             clauses.append("currency = ?")
-            params.append(str(currency))
+            params.append(normalize_currency(currency))
         if since is not None:
             clauses.append("created_at >= ?")
             params.append(float(since))

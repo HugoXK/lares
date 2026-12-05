@@ -54,6 +54,7 @@ from .repository import (
     migration_checksum_verdict,
     migration_lock_wait,
     model_price_changed,
+    normalize_currency,
     normalize_model_price,
 )
 from .tracing import merge_trace_records
@@ -1744,7 +1745,7 @@ class PostgresRepository(SqliteRepository):
             params.append(character_id)
         if currency is not None:
             clauses.append("currency = %s")
-            params.append(str(currency))
+            params.append(normalize_currency(currency))
         if since is not None:
             clauses.append("created_at >= %s")
             params.append(float(since))

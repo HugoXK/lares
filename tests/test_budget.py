@@ -294,6 +294,37 @@ class BudgetGuardTests(unittest.TestCase):
         # The cached spend made the decision; no second ledger read.
         self.assertEqual(counting.spend_calls, 1)
 
+    def test_record_with_an_upper_case_currency_still_updates_the_cache(self):
+        # seat 2 F2: the ledger writes lowercase, but a hand-built record with
+        # "USD" must still evict/update the "usd" cache entry; missing it
+        # undercounts the tenant for up to cache_seconds.
+        counting = CountingRepository()
+        seed_spend(counting, 900)
+        guard = BudgetGuard(
+            counting,
+            mode="reject",
+            period="total",
+            tenant_limit_micros=1000,
+            cache_seconds=60.0,
+            clock=lambda: NOW,
+        )
+
+        self.check(guard)
+        self.assertEqual(counting.spend_calls, 1)
+
+        guard.record(
+            {
+                "tenant_id": "default",
+                "character_id": "chr_1",
+                "cost_micros": 200,
+                "currency": "USD",
+                "status": "ok",
+            }
+        )
+        with self.assertRaises(QuotaExceeded):
+            self.check(guard)
+        self.assertEqual(counting.spend_calls, 1)
+
     def test_rejection_stays_auditable_when_the_ledger_write_fails(self):
         class BrokenRepository:
             def usage_spend(self, *args, **kwargs):

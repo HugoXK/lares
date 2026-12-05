@@ -201,14 +201,13 @@ def build_stripe_export(
         for bucket in buckets:
             period = str(bucket.get("group") or "")
             currency = str(bucket.get("currency") or EXPORT_CURRENCY)
-            if currency == "mixed":
-                raise BadRequest(
-                    f"tenant {tenant_id!r} period {period!r} mixes currencies; "
-                    "a Stripe meter bills one currency, so convert or split the "
-                    "ledger before exporting"
-                )
             cost_micros = int(bucket.get("cost_micros") or 0)
-            if cost_micros > 0:
+            records = int(bucket.get("records") or 0)
+            # A bucket with rows belongs in the declared currency even when it
+            # is worth nothing: a zero-cost gbp row still appears in `rows`, so
+            # an export that declared usd would disagree with its own rows.
+            # Gating on cost let exactly that document through.
+            if records > 0:
                 currencies.add(currency)
             row: Dict[str, Any] = {
                 "tenant": tenant_id,
@@ -216,7 +215,7 @@ def build_stripe_export(
                 "currency": currency,
                 "cost_micros": cost_micros,
                 "cost": _units(cost_micros),
-                "records": int(bucket.get("records") or 0),
+                "records": records,
                 "estimated_records": int(bucket.get("estimated_records") or 0),
                 "unbilled_records": int(bucket.get("unbilled_records") or 0),
                 "customer_id": None,

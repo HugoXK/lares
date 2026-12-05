@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .errors import QuotaExceeded
 from .observability import log_event
-from .usage import CURRENCY_PATTERN, PriceBook
+from .usage import CURRENCY_PATTERN, PriceBook, normalize_currency
 
 LOGGER = logging.getLogger("lares.budget")
 
@@ -235,7 +235,9 @@ class BudgetGuard:
             return
         tenant_id = str(record.get("tenant_id") or "default")
         character_id = record.get("character_id")
-        currency = str(record.get("currency") or "usd")
+        # The ledger normalizes on write, but a hand-built record can arrive in
+        # any case; a "USD" here must evict the "usd" entry, not miss it.
+        currency = normalize_currency(record.get("currency") or "usd")
         with self._lock:
             for key, (expiry, spent) in list(self._cache.items()):
                 if key[0] != tenant_id or key[4] != currency:

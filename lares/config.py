@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
+
+from .usage import CURRENCY_PATTERN
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -216,7 +217,9 @@ class Config:
         budget_currency = (
             os.getenv("LARES_BUDGET_CURRENCY", "usd").strip().lower()
         )
-        if not re.match(r"^[a-z]{3}$", budget_currency):
+        # One definition of "a currency code" lives in usage.py; a second
+        # regex here would drift from it.
+        if not CURRENCY_PATTERN.match(budget_currency):
             raise ValueError(
                 "LARES_BUDGET_CURRENCY must be a three-letter ISO code"
             )

@@ -59,6 +59,14 @@ DEFAULT_PRICE_BOOK: Dict[str, ModelPrice] = {
 CURRENCY_PATTERN = re.compile(r"^[a-z]{3}$")
 
 
+def normalize_currency(value: Optional[Any]) -> Optional[str]:
+    """Lowercase a currency code so ``USD`` and ``usd`` mean one currency."""
+
+    if value is None:
+        return None
+    return str(value).strip().lower()
+
+
 @dataclass(frozen=True)
 class PriceEntry:
     """One effective-dated price card for a model."""
