@@ -2351,9 +2351,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     import_parser.add_argument("--out", default="characters")
     import_parser.add_argument("--json", action="store_true")
 
+    replay_parser = subparsers.add_parser(
+        "replay", help="replay judge fixtures deterministically"
+    )
+    replay_parser.add_argument("--fixtures", required=True, help="JSONL case file")
+    replay_parser.add_argument("--strict", action="store_true", help="exit 1 on a mismatch")
+
     args = parser.parse_args(argv)
     if args.command == "evidence":
         return _evidence(args)
+
+    if args.command == "replay":
+        from .replay import replay_fixtures
+
+        return replay_fixtures(args.fixtures, strict=args.strict)
 
     if args.command == "demo":
         return demo()
