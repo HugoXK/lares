@@ -667,7 +667,11 @@ class PruneProcessTests(_SnapshotFixture):
             out = sys.argv[1]
             lock = os.path.join(out, ".snapshot.lock")
             descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.write(descriptor, f"{os.getpid()} {time.time():.3f}\\n".encode())
+            # A live writer whose lock *looks* stale is exactly the interleaving
+            # this test is about. Stamping the lock with the wall clock made the
+            # test depend on the child and the parent reading the same second;
+            # an hour-old stamp asks the takeover question deterministically.
+            os.write(descriptor, f"{os.getpid()} {time.time() - 3600:.3f}\\n".encode())
             os.close(descriptor)
             temporary = os.path.join(out, "snapshot-tmp-live-writer")
             with open(temporary, "w", encoding="utf-8") as handle:
@@ -689,7 +693,9 @@ class PruneProcessTests(_SnapshotFixture):
 
         from lares.backup import prune
 
-        # stale_lock_seconds=0 forces the takeover the finding describes.
+        # stale_lock_seconds=0 keeps the takeover true whatever the two
+        # processes read off the wall clock, so this test asserts the safety
+        # property (a live writer loses nothing) and not the clock comparison.
         report = prune(self.out, delete=True, stale_lock_seconds=0)
 
         self.assertFalse(report.get("locked"))
