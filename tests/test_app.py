@@ -901,7 +901,7 @@ class MemoryControlsTests(unittest.TestCase):
         self.assertTrue(applied["token_replay_safe"])
         self.assertNotIn("undo_token", applied)
         for memory_id in ids:
-            memory = self.app.repo.get_memory(memory_id)
+            memory = self.app.repo.get_memory(memory_id, tenant_id=None)
             self.assertEqual(memory.importance, 0.95)
             self.assertTrue(memory.meta["pinned"])
             self.assertEqual(memory.meta["revision"], 1)
@@ -909,7 +909,7 @@ class MemoryControlsTests(unittest.TestCase):
         untouched = [memory_id for memory_id in before if memory_id not in ids]
         for memory_id in untouched:
             self.assertEqual(
-                self.app.repo.get_memory(memory_id).to_dict(), before[memory_id]
+                self.app.repo.get_memory(memory_id, tenant_id=None).to_dict(), before[memory_id]
             )
 
     def test_a_replayed_patch_token_is_a_conflict_and_writes_nothing(self):
@@ -937,10 +937,10 @@ class MemoryControlsTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before, "no row was written")
         for memory_id in (ids[0], ids[2]):
             self.assertNotEqual(
-                self.app.repo.get_memory(memory_id).importance, 0.9
+                self.app.repo.get_memory(memory_id, tenant_id=None).importance, 0.9
             )
         self.assertEqual(
-            self.app.repo.get_memory(ids[1]).status, "superseded"
+            self.app.repo.get_memory(ids[1], tenant_id=None).status, "superseded"
         )
         texts = [memory["text"] for memory in self._memories()]
         self.assertIn("I actually prefer cocoa.", texts)
@@ -1006,7 +1006,7 @@ class MemoryControlsTests(unittest.TestCase):
 
         # The failed row is untouched: still tombstoned, still carrying the
         # token, and never visible in a half-restored state.
-        failed = self.app.repo.get_memory(ids[1])
+        failed = self.app.repo.get_memory(ids[1], tenant_id=None)
         self.assertEqual(failed.status, "tombstoned")
         self.assertEqual(failed.meta["undo_token"], undo_token)
         self.assertEqual(failed.meta["previous_status"], "active")
@@ -1014,7 +1014,7 @@ class MemoryControlsTests(unittest.TestCase):
             if memory_id == ids[1]:
                 continue
             self.assertEqual(
-                self.app.repo.get_memory(memory_id).to_dict(), before[memory_id]
+                self.app.repo.get_memory(memory_id, tenant_id=None).to_dict(), before[memory_id]
             )
 
         # Replaying the same token restores only the row that failed.
@@ -1047,7 +1047,7 @@ class MemoryControlsTests(unittest.TestCase):
             ["failed"] * len(ids),
         )
         for memory_id in ids:
-            row = self.app.repo.get_memory(memory_id)
+            row = self.app.repo.get_memory(memory_id, tenant_id=None)
             self.assertEqual(row.status, "tombstoned")
             self.assertEqual(row.meta["undo_token"], undo_token)
 
@@ -1134,7 +1134,7 @@ class MemoryControlsTests(unittest.TestCase):
         self.assertEqual(
             body["results"], [{"id": foreign.id, "status": "not_found"}]
         )
-        self.assertEqual(self.app.repo.get_memory(foreign.id).status, "active")
+        self.assertEqual(self.app.repo.get_memory(foreign.id, tenant_id=None).status, "active")
 
     def test_undo_after_window_fails_with_audit_record(self):
         now = [1000.0]
@@ -1500,7 +1500,7 @@ class BulkPreviewTests(unittest.TestCase):
 
     def _snapshot(self):
         return {
-            memory_id: self.app.repo.get_memory(memory_id).to_dict()
+            memory_id: self.app.repo.get_memory(memory_id, tenant_id=None).to_dict()
             for memory_id in self.ids
         }
 
@@ -1545,7 +1545,7 @@ class BulkPreviewTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
 
     def test_preview_skips_unknown_inactive_and_invisible_ids(self):
-        inactive = self.app.repo.get_memory(self.ids[2])
+        inactive = self.app.repo.get_memory(self.ids[2], tenant_id=None)
         tombstone(inactive)
         self.app.repo.save_memory(inactive)
         foreign = new_memory(

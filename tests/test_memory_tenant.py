@@ -12,8 +12,10 @@ from __future__ import annotations
 import unittest
 from typing import Optional
 
+from lares.auth import current_tenant, reset_principal, set_principal
 from lares.memory import Memory, new_memory
-from lares.repository import SqliteRepository
+from lares.repository import SqliteRepository, memory_tenant
+from lares.service import App
 
 
 class MemoryTenantTest(unittest.TestCase):
@@ -42,11 +44,20 @@ class MemoryTenantTest(unittest.TestCase):
         self.repo.save_memory(memory)
         return memory
 
-    def test_tenant_predicate_is_missing(self):
-        # A declared tenant is a claim, not the row's label. Before the fix the
-        # reader had no tenant predicate at all, so it answered for any caller.
+    def _tenant_of(self, memory: Memory) -> str:
+        return memory_tenant(
+            memory,
+            lambda character_id: (
+                self.repo.get_character(character_id) or {}
+            ).get("tenant_id"),
+        )
+
+    def test_cross_tenant_read_returns_none(self):
+        # A declared tenant is a claim, not the row's label.
         self.assertIsNone(self.repo.get_memory(self.alpha.id, tenant_id="beta"))
         self.assertIsNone(self.repo.get_memory(self.beta.id, tenant_id="alpha"))
+        # An empty claim matches no owner: fail closed, never fall open.
+        self.assertIsNone(self.repo.get_memory(self.alpha.id, tenant_id=""))
 
     def test_same_tenant_read_works(self):
         shown = self.repo.get_memory(self.alpha.id, tenant_id="alpha")
@@ -61,19 +72,70 @@ class MemoryTenantTest(unittest.TestCase):
         # The tier the writer recorded is the character's tenant, not the
         # reader's claim; ``default`` is the same fallback ``auth.py`` uses.
         self.assertEqual(
-            self.repo._memory_tenant(self.alpha),
+            self._tenant_of(self.alpha),
             self.repo.get_character("chr_alpha")["tenant_id"],
         )
-        self.assertEqual(self.repo._memory_tenant(self.beta), "beta")
+        self.assertEqual(self._tenant_of(self.beta), "beta")
 
         plain = self._memory("no character path")
         dangling = self._memory("dangling path", "chr_missing")
-        self.assertEqual(self.repo._memory_tenant(plain), "default")
-        self.assertEqual(self.repo._memory_tenant(dangling), "default")
+        self.assertEqual(self._tenant_of(plain), "default")
+        self.assertEqual(self._tenant_of(dangling), "default")
 
         # A default-fallback row answers a default claim, not a foreign one.
         self.assertIsNotNone(self.repo.get_memory(plain.id, tenant_id="default"))
         self.assertIsNone(self.repo.get_memory(plain.id, tenant_id="beta"))
+
+
+class MemoryTenantServiceTest(unittest.TestCase):
+    """The service must hand the repository a tenant, not read unfiltered."""
+
+    def setUp(self) -> None:
+        self.app = App(token="dev", auth_secret="secret")
+        self.addCleanup(self.app.repo.close)
+        self.app.repo.save_character(
+            {
+                "id": "chr_alpha",
+                "name": "alpha",
+                "card": {},
+                "created_at": 1.0,
+                "tenant_id": "alpha",
+            }
+        )
+        self.alpha = new_memory(
+            "fact", "alpha fact", created_at=2.0, meta={"character_id": "chr_alpha"}
+        )
+        self.pathless = new_memory("fact", "pathless fact", created_at=2.0)
+        self.app.repo.save_memory(self.alpha)
+        self.app.repo.save_memory(self.pathless)
+
+    def _principal(self, tenant_id: str) -> None:
+        token = set_principal({"tenant_id": tenant_id})
+        self.addCleanup(reset_principal, token)
+
+    def test_cross_tenant_single_item_read_is_not_found(self):
+        self._principal("beta")
+        # Straight at the repository: the row's stored path decides.
+        self.assertIsNone(
+            self.app.repo.get_memory(self.alpha.id, tenant_id=current_tenant())
+        )
+        # A pathless row belongs to ``default``; beta reads it by id in the
+        # bulk preview, and must not find it there either.
+        preview = self.app.preview_bulk_memories(
+            {"operation": "delete", "ids": [self.pathless.id]}
+        )
+        self.assertEqual(preview["matched"], 0)
+
+    def test_same_tenant_read_works(self):
+        self._principal("default")
+        shown = self.app.repo.get_memory(
+            self.pathless.id, tenant_id=current_tenant()
+        )
+        self.assertIsNotNone(shown)
+        preview = self.app.preview_bulk_memories(
+            {"operation": "delete", "ids": [self.pathless.id]}
+        )
+        self.assertEqual(preview["matched"], 1)
 
 
 if __name__ == "__main__":
