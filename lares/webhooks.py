@@ -11,27 +11,29 @@ reserved and cloud-metadata addresses are refused, including their IPv6
 spellings (IPv4-mapped, NAT64, 6to4); only port 443 and 8443 are allowed, for
 literal and resolved hosts alike. Redirects are not followed: a ``30x`` is
 answered as an error, because a redirect target is a second, unvalidated URL.
-What the guard cannot see is a name that resolves public for its own lookup and
-private for the socket's: the transport connects to the name, not to a pinned
-address (#345).
+The name is resolved once per attempted delivery. Every answer in the set is
+checked, and the transport connects to that numeric address with ``Host`` and
+TLS SNI still set to the name, so a resolver that answers public for the guard
+and private for the socket cannot redirect the connection (#345).
 
-Everything here is dependency-free: ``hmac``, ``ipaddress``, ``socket``.
+Everything here uses the standard library only.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import random
 import re
 import socket
+import ssl
 import time
-import urllib.error
-import urllib.request
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 SIGNATURE_HEADER = "X-Lares-Signature"
 
@@ -59,14 +61,6 @@ _BLOCKED_V6 = (
     ipaddress.ip_network("fe80::/10"),
     ipaddress.ip_network("ff00::/8"),
 )
-
-# The default opener follows 30x, and the Location it follows is a URL the
-# guard never saw. Same shape as ``oidc._NoRedirectHandler``: fail instead.
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Turn every ``30x`` into an ``HTTPError`` instead of chasing it."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 # Outbound delivery is a webhook, not a port scanner: two ports, documented.
 _ALLOWED_PORTS = frozenset({443, 8443})
@@ -140,11 +134,19 @@ def _blocked(address: ipaddress._BaseAddress) -> bool:
     return any(address in network for network in _BLOCKED_V4)
 
 
-def validate_endpoint(url: str, *, resolver: Optional[Callable] = None) -> str:
-    """Refuse anything the send path must never connect to.
+@dataclass(frozen=True)
+class ResolvedEndpoint:
+    """A URL whose host has been resolved and checked once (#345)."""
 
-    ``resolver`` is injectable so the tests do not need DNS.
-    """
+    url: str
+    host: str
+    port: int
+    address: str
+    addresses: Tuple[str, ...]
+
+
+def _endpoint_parts(url: str) -> Tuple[str, int]:
+    """The scheme/host/port/destination checks every branch shares."""
 
     parsed = urlsplit(url or "")
     if parsed.scheme != "https":
@@ -153,7 +155,6 @@ def validate_endpoint(url: str, *, resolver: Optional[Callable] = None) -> str:
         raise WebhookUrlError("webhook URL must have a host")
     if parsed.username or parsed.password:
         raise WebhookUrlError("webhook URLs must not embed credentials")
-
     host = parsed.hostname
     try:
         port = 443 if parsed.port is None else parsed.port
@@ -165,6 +166,22 @@ def validate_endpoint(url: str, *, resolver: Optional[Callable] = None) -> str:
         raise WebhookUrlError(
             f"webhook host {host} uses port {port}; only 443 and 8443 are allowed"
         )
+    return host, port
+
+
+def resolve_endpoint(
+    url: str,
+    *,
+    resolver: Optional[Callable] = None,
+    pinned: Optional[str] = None,
+) -> ResolvedEndpoint:
+    """Resolve ``url`` once, validate every answer, and pin one address.
+
+    ``pinned`` is re-checked so a retry cannot connect where policy now
+    refuses; a changed endpoint host drops the pin and resolves again.
+    """
+
+    host, port = _endpoint_parts(url)
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
@@ -173,24 +190,42 @@ def validate_endpoint(url: str, *, resolver: Optional[Callable] = None) -> str:
     if literal is not None:
         if _blocked(literal):
             raise WebhookUrlError(f"webhook host {host} is not public")
-        return url
+        address = str(literal)
+        return ResolvedEndpoint(url, host, port, address, (address,))
+
+    if pinned is not None:
+        try:
+            address = ipaddress.ip_address(pinned)
+        except ValueError:
+            raise WebhookUrlError(f"pinned webhook address {pinned!r} is not an IP")
+        if _blocked(address):
+            raise WebhookUrlError(f"webhook host {host} pins to {pinned}")
+        return ResolvedEndpoint(url, host, port, str(address), (str(address),))
 
     lookup = resolver or socket.getaddrinfo
     try:
         infos = lookup(host, port, type=socket.SOCK_STREAM)
     except OSError as error:
         raise WebhookUrlError(f"webhook host {host} does not resolve: {error}")
-    addresses = {info[4][0] for info in infos}
+    addresses = tuple(sorted({str(info[4][0]) for info in infos}))
     if not addresses:
         raise WebhookUrlError(f"webhook host {host} does not resolve")
-    for address in addresses:
+    checked: List[str] = []
+    for value in addresses:
         try:
-            parsed_address = ipaddress.ip_address(address)
+            parsed_address = ipaddress.ip_address(value)
         except ValueError:
-            raise WebhookUrlError(f"webhook host {host} resolved to {address}")
+            raise WebhookUrlError(f"webhook host {host} resolved to {value}")
         if _blocked(parsed_address):
-            raise WebhookUrlError(f"webhook host {host} resolves to {address}")
-    return url
+            raise WebhookUrlError(f"webhook host {host} resolves to {value}")
+        checked.append(str(parsed_address))
+    return ResolvedEndpoint(url, host, port, checked[0], tuple(checked))
+
+
+def validate_endpoint(url: str, *, resolver: Optional[Callable] = None) -> str:
+    """Backward-compatible guard: return ``url`` when every answer is public."""
+
+    return resolve_endpoint(url, resolver=resolver).url
 
 
 def retry_delay(
@@ -312,22 +347,70 @@ def _delivery_body(event: Dict[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
-def _default_transport(
-    url: str, body: bytes, headers: Dict[str, str], timeout: float
-) -> Tuple[Optional[int], str]:
-    """stdlib HTTP POST; a transport error is a retryable ``None`` status."""
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP to a fixed numeric address while ``Host`` stays the URL's name."""
 
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirectHandler)
+    def __init__(self, host: str, port: int, *, pinned: str, timeout: float):
+        super().__init__(host, port, timeout=timeout)
+        self._pinned = pinned
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._pinned, self.port), self.timeout, self.source_address
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS to a fixed numeric address; TLS SNI/certificate use the name."""
+
+    def __init__(self, host: str, port: int, *, pinned: str, timeout: float):
+        super().__init__(host, port, timeout=timeout)
+        self._pinned = pinned
+
+    def connect(self) -> None:
+        sock = socket.create_connection(
+            (self._pinned, self.port), self.timeout, self.source_address
+        )
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _default_transport(
+    url: str,
+    body: bytes,
+    headers: Dict[str, str],
+    timeout: float,
+    pinned: Optional[str] = None,
+) -> Tuple[Optional[int], str]:
+    """POST via ``http.client`` without redirects or a second DNS lookup.
+
+    The connection goes to ``pinned``; ``Host`` and TLS SNI stay the URL name,
+    so virtual hosting and certificate verification still work (#345).
+    """
+
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+    if parsed.scheme == "https":
+        connection: http.client.HTTPConnection = (
+            _PinnedHTTPSConnection(host, port, pinned=pinned, timeout=timeout)
+            if pinned
+            else http.client.HTTPSConnection(host, port, timeout=timeout)
+        )
+    else:
+        connection = (
+            _PinnedHTTPConnection(host, port, pinned=pinned, timeout=timeout)
+            if pinned
+            else http.client.HTTPConnection(host, port, timeout=timeout)
+        )
     try:
-        with opener.open(request, timeout=timeout) as response:
-            return response.status, response.read(MAX_SNIPPET).decode(
-                "utf-8", "replace"
-            )
-    except urllib.error.HTTPError as error:
-        return error.code, error.read(MAX_SNIPPET).decode("utf-8", "replace")
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        connection.request("POST", path, body=body, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read(MAX_SNIPPET).decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException, ssl.SSLError, TimeoutError) as error:
         return None, str(error)
+    finally:
+        connection.close()
 
 
 def enqueue_event_deliveries(
@@ -385,8 +468,15 @@ def deliver_webhook(
     timeout: float = DEFAULT_TIMEOUT,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     jitter: Optional[Callable[[], float]] = None,
+    pinned_address: Optional[str] = None,
+    pinned_host: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Attempt one delivery, updating its durable row for every outcome."""
+    """Attempt one delivery, updating its durable row for every outcome.
+
+    The host is resolved once here (unless a retry hands back the address it
+    already pinned), every answer is checked, and the transport receives the
+    numeric address. A second DNS answer can therefore never move the socket.
+    """
 
     timestamp = time.time() if now is None else float(now)
     delivery = repo.get_webhook_delivery(delivery_id)
@@ -437,8 +527,12 @@ def deliver_webhook(
     body = _delivery_body(event)
     # The guard runs on every attempt: a DNS answer that changed after
     # registration must not turn a stored endpoint into an SSRF primitive.
+    # A retry of this delivery reuses the address the first attempt pinned;
+    # only a changed endpoint host forces a fresh resolution.
     try:
-        validate_endpoint(endpoint["url"], resolver=resolver)
+        endpoint_host = urlsplit(endpoint["url"]).hostname
+        pin = pinned_address if endpoint_host == pinned_host else None
+        resolved = resolve_endpoint(endpoint["url"], resolver=resolver, pinned=pin)
     except WebhookUrlError as error:
         stored = repo.update_webhook_delivery(
             delivery_id,
@@ -467,7 +561,9 @@ def deliver_webhook(
     }
     send = transport or _default_transport
     try:
-        status, text = send(endpoint["url"], body, headers, timeout)
+        status, text = send(
+            endpoint["url"], body, headers, timeout, resolved.address
+        )
     except Exception as error:  # a transport is arbitrary user-supplied code
         status, text = None, str(error)
 
@@ -525,6 +621,9 @@ def deliver_webhook(
         "attempt": attempt,
         "delay": delay,
         "error": error,
+        # Pinned for the next attempt of this same delivery (#345).
+        "pinned_address": resolved.address,
+        "pinned_host": resolved.host,
     }
 
 
@@ -560,6 +659,8 @@ def process_delivery_job(
         now=now,
         max_attempts=max_attempts,
         jitter=jitter,
+        pinned_address=payload.get("pinned_address"),
+        pinned_host=payload.get("pinned_host"),
     )
     if result["outcome"] == "retry":
         repo.enqueue_job(
@@ -568,6 +669,8 @@ def process_delivery_job(
                 "payload": {
                     "delivery_id": delivery_id,
                     "max_attempts": max_attempts,
+                    "pinned_address": result.get("pinned_address"),
+                    "pinned_host": result.get("pinned_host"),
                 },
                 "tenant_id": job.get("tenant_id", "default"),
                 "max_attempts": max_attempts,

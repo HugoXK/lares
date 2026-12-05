@@ -193,7 +193,9 @@ over-rates, warning text the substring safety gate blocks), so the printed kappa
 measures the judge against a construction, not against human opinion.
 `memory_recall` rows also carry the judge inputs (`probe`, `expected`,
 `reply`) so a label can be re-derived without the generator; the calibration
-parser ignores those extra fields.
+parser ignores those extra fields. `validate_corpus` refuses duplicate ids,
+unknown dimensions, out-of-vocabulary labels and thin dimensions, and
+`label_balance` reports the per-label counts and disagreement share.
 
 **Read the number for what it is.** Because the same construction rules produce
 both the reference label and the judge under test, a kappa on this corpus is

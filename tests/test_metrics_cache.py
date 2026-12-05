@@ -85,6 +85,31 @@ class MetricsCacheTests(unittest.TestCase):
         self.assertIn('lares_queue_depth{priority="4",state="pending"} 1', body)
         self.assertEqual(self.counting.job_stats_calls, 2)
 
+    def test_a_concurrent_miss_is_one_aggregate_read(self):
+        # The cache protects a sequential loop; the lock must also protect a
+        # burst, or N requests make N aggregate reads in the same second.
+        entered, release, calls = threading.Event(), threading.Event(), []
+
+        class Slow(CountingRepository):
+            def job_stats(self):
+                calls.append(1)
+                entered.set()
+                release.wait(2)
+                return super().job_stats()
+
+        reads = self.server.queue_reads(Slow(self.counting._inner))
+        first = threading.Thread(target=reads.job_stats)
+        first.start()
+        self.assertTrue(entered.wait(2))
+        second = threading.Thread(target=reads.job_stats)
+        second.start()
+        time.sleep(0.1)
+        self.assertEqual(len(calls), 1)
+        release.set()
+        first.join(2)
+        second.join(2)
+        self.assertEqual(len(calls), 1)
+
     def test_a_failing_repository_still_answers_200_and_counts_the_miss(self):
         # The cache must not turn the failure path into a stale 200 that looks
         # fresh: the counter is what makes the miss visible.
