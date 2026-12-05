@@ -870,12 +870,59 @@ def _outbox_tables_exist(conn: Any) -> None:
         raise RuntimeError(f"migration 8 post-check: missing table(s) {missing}")
 
 
+# #58 / P55: queue v2. The jobs table gains a priority class, a dead-letter
+# state, and the error history that makes a dead letter replayable. Additive
+# and forward-only: the existing state machine and available_at/locked_at
+# semantics are untouched, so a v15 database keeps its in-flight jobs.
+MIGRATION_V16_JOBS = (
+    "ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE jobs ADD COLUMN dead_at REAL",
+    "ALTER TABLE jobs ADD COLUMN last_error TEXT",
+    "ALTER TABLE jobs ADD COLUMN attempt_errors TEXT NOT NULL DEFAULT '[]'",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_priority "
+    "ON jobs(status, priority, available_at)",
+)
+POSTGRES_V16_JOBS = (
+    "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS dead_at DOUBLE PRECISION",
+    "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS last_error TEXT",
+    "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS attempt_errors TEXT NOT NULL DEFAULT '[]'",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_priority "
+    "ON jobs(status, priority, available_at)",
+)
+
+
+def _sqlite_up_v16(conn: SqliteMigrationConnection) -> None:
+    """Add only the missing v16 columns, then the claim index.
+
+    A hand-built or replayed fixture can carry some of the four columns; the
+    guard keeps a replay from failing on "duplicate column name" instead of
+    finishing the migration.
+    """
+
+    names = ("priority", "dead_at", "last_error", "attempt_errors")
+    columns = _sqlite_columns(conn, "jobs")
+    for name, statement in zip(names, MIGRATION_V16_JOBS[:4]):
+        if name not in columns:
+            conn.execute(statement)
+    conn.execute(MIGRATION_V16_JOBS[4])
+
+
+def _jobs_v16_exists(conn: Any) -> None:
+    """v16 post-check: every new column and the claim index exist."""
+
+    required = {"priority", "dead_at", "last_error", "attempt_errors"}
+    missing = required - _sqlite_columns(conn, "jobs")
+    if missing:
+        raise RuntimeError(f"migration 16 post-check: missing column(s) {sorted(missing)}")
+
+
 # The head the registry must reach. It is a literal, deliberately: a registry
 # that lost its last step would otherwise validate against its own length and
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -960,6 +1007,14 @@ STEPS: Tuple[Migration, ...] = (
         POSTGRES_MIGRATION_STEPS[15],
         sqlite_up=_sqlite_up_v15,
         check_fn=_memory_timeline_exists,
+    ),
+    Migration(
+        16,
+        "job priority and dead letters",
+        MIGRATION_V16_JOBS,
+        POSTGRES_V16_JOBS,
+        sqlite_up=_sqlite_up_v16,
+        check_fn=_jobs_v16_exists,
     ),
 )
 

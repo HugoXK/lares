@@ -49,11 +49,13 @@ from .repository import (
     _normalize_turn_trace,
     _normalize_usage_record,
     _usage_bucket,
+    fair_claim_order,
     migration_checksum,
     migration_checksum_verdict,
     migration_lock_wait,
     model_price_changed,
     normalize_model_price,
+    queue_aging_weight,
 )
 from .tracing import merge_trace_records
 
@@ -2103,11 +2105,62 @@ class PostgresRepository(SqliteRepository):
                 "error",
                 "created_at",
                 "updated_at",
+                "priority",
+                "dead_at",
+                "last_error",
+                "attempt_errors",
             ),
             "id",
             self._job_params(value),
         )
         return value
+
+    def claim_jobs(
+        self, now: float, lease: float = 300, *, batch: int = 1,
+        aging: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """Claim a batch under ``FOR UPDATE SKIP LOCKED``.
+
+        The row lock is what makes several worker processes safe: a second
+        worker skips rows the first one already locked instead of waiting, and
+        the status guard keeps a lost race from double-claiming.
+        """
+
+        size = max(0, int(batch))
+        if not size:
+            return []
+        weight = queue_aging_weight() if aging is None else aging
+        claimed: List[Dict[str, Any]] = []
+        with self._lock:
+            with self._lease() as connection, connection.cursor() as cursor:
+                with connection.transaction():
+                    cursor.execute(
+                        "SELECT * FROM jobs WHERE status = 'pending' "
+                        "AND available_at <= %s "
+                        "ORDER BY priority DESC, available_at ASC, created_at ASC "
+                        "LIMIT %s FOR UPDATE SKIP LOCKED",
+                        (now, size * 4),
+                    )
+                    rows = list(cursor.fetchall())
+                    order = fair_claim_order(
+                        [self._job_from_row(row) for row in rows], now, weight
+                    )[:size]
+                    for job in order:
+                        cursor.execute(
+                            "UPDATE jobs SET status = 'running', locked_at = %s, "
+                            "attempts = attempts + 1, updated_at = %s "
+                            "WHERE id = %s AND status = 'pending'",
+                            (now, now, job["id"]),
+                        )
+                        if cursor.rowcount:
+                            cursor.execute(
+                                "SELECT * FROM jobs WHERE id = %s", (job["id"],)
+                            )
+                            updated = cursor.fetchone()
+                            if updated is not None:
+                                claimed.append(self._job_from_row(updated))
+                connection.commit()
+        return claimed
 
     # --------------------------------------------------------------- webhooks
     def record_webhook_event(

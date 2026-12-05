@@ -5,6 +5,30 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Data plane (#58, #59, #60, #64, #65)**: five same-area slices land
+  together. Queue v2 adds `priority`/`dead_at`/`last_error`/`attempt_errors` to
+  `jobs` (migration v16, forward-only and additive), orders claims by priority
+  plus an aging credit (`LARES_QUEUE_AGE_WEIGHT`, default 1.0 per minute), claims
+  batches (`LARES_QUEUE_BATCH`, default 10) with a tenant round robin so a small
+  tenant is never behind a large backlog, and turns an exhausted job into a dead
+  letter — `lares jobs replay [--tenant]` returns it to `pending` exactly once,
+  `lares audit jobs` explains the depth. The in-process cache keys embeddings by
+  `sha256(model_version || text)` and retrieval by
+  `sha256(character || branch || query || k || budget || revision)` under a
+  tenant, folds concurrent misses through a single flight, and is invalidated
+  per tenant on every memory write (`LARES_CACHE_*`). Admission control sheds
+  only the turn path (429 `overloaded` with `Retry-After`), keeps `/health`,
+  `/ready`, `/metrics` and reads unserved, and walks `full -> no_rerank ->
+  no_graph` with a cooldown (`LARES_MAX_INFLIGHT`, `LARES_TENANT_SHARE`,
+  `LARES_SHED_*`), surfacing the rung in `/health` and
+  `x-lares-degraded`. `lares backup snapshot|verify|drill` snapshots SQLite
+  through `Connection.backup`, records a hashed manifest with per-table counts
+  and content hashes, restores into a scratch target to prove it works, and
+  writes a DR report; the Postgres path uses `pg_dump` and records the WAL LSN.
+  `lares chaos run` injects model timeouts, database failures and clock skew
+  behind `LARES_CHAOS=1`, requires every scenario to prove it was exercised,
+  and `lares serve` refuses to start with the flag set. `lares audit cache`
+  reports hit rate per layer.
 - **Bulk preview (#358)**: `POST /v1/memories/bulk/preview` names explicit ids
   (at most 400, at most 200 matched) and returns the per-row diff plus a `c1.`
   HMAC token that expires in 300s, without writing anything — not even an

@@ -1,0 +1,57 @@
+name: chaos
+
+on:
+  schedule:
+    # Nightly, off the hour so the Postgres service is not competing with the
+    # main CI fleet's top-of-hour jobs.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chaos:
+    name: chaos (postgres)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: lares
+          POSTGRES_PASSWORD: lares
+          POSTGRES_DB: lares
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      LARES_CHAOS: "1"
+      LARES_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+      LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+      # Both `chaos run` and `audit chaos --run` resolve the artifact here.
+      LARES_CHAOS_REPORT: chaos-report.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e ".[postgres]"
+      - name: Chaos scenarios
+        run: python -m unittest discover -s tests/chaos -v
+      - name: Run chaos suite and publish the artifact
+        run: python -m lares chaos run --seed 0 --json
+      - name: Print the last report
+        if: always()
+        run: python -m lares audit chaos --run
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always()
+        with:
+          name: chaos-report
+          path: chaos-report.json
+          if-no-files-found: warn

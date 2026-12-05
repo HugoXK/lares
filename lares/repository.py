@@ -130,6 +130,114 @@ OUTBOX_FIELDS = (
     "published_at", "last_error",
 )
 
+# #58 / P55: queue v2. A priority is an integer so a caller can keep its own
+# scale; the four names below are the conventional labels the CLI accepts.
+JOB_PRIORITIES = {"bulk": 0, "normal": 1, "high": 2, "interactive": 3}
+DEFAULT_JOB_PRIORITY = 1
+
+
+def normalize_job_priority(value: Any) -> int:
+    """Accept a priority name, an int, or ``None`` (normal)."""
+
+    if value is None:
+        return DEFAULT_JOB_PRIORITY
+    if isinstance(value, str):
+        key = value.strip().lower()
+        if key in JOB_PRIORITIES:
+            return JOB_PRIORITIES[key]
+        try:
+            return int(key)
+        except ValueError as error:
+            raise ValueError(
+                f"unknown job priority {value!r}; use one of "
+                f"{', '.join(sorted(JOB_PRIORITIES))}, or an integer"
+            ) from error
+    return int(value)
+
+
+def queue_aging_weight() -> float:
+    """Points a job earns per minute spent waiting, from
+    ``LARES_QUEUE_AGE_WEIGHT``.
+
+    The default of 1.0 means one priority class per minute: a normal job that
+    waited two minutes outranks a high job that just arrived, which is what
+    keeps a wide bulk backfill from starving a small tenant.
+    """
+
+    raw = os.getenv("LARES_QUEUE_AGE_WEIGHT")
+    if raw is None or not raw.strip():
+        return 1.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 1.0
+
+
+def job_urgency(job: Dict[str, Any], now: float, aging: float = 1.0) -> float:
+    """Higher is claimed first: priority plus the aging credit.
+
+    The card calls this "priority minus an aging term": the term is subtracted
+    from the *rank* a job must beat, so an old job's effective priority rises as
+    it waits. With the default weight of 1.0 a bulk job that waited two minutes
+    outranks a high-priority job that just arrived, which is exactly what stops
+    a steady stream of urgent work from starving it.
+    """
+
+    priority = float(job.get("priority") or 0)
+    created_at = job.get("created_at")
+    if created_at is None:
+        created_at = now
+    waited_minutes = max(0.0, float(now) - float(created_at)) / 60.0
+    return priority + aging * waited_minutes
+
+
+def fair_claim_order(
+    jobs: Sequence[Dict[str, Any]], now: float, aging: float = 1.0
+) -> List[Dict[str, Any]]:
+    """Order claimable jobs by urgency, then round-robin across tenants.
+
+    Sorting by urgency alone lets one tenant with a deep bulk backlog push a
+    second tenant's interactive job out of every batch (head-of-line blocking).
+    After ordering inside a tenant, the final pass takes one job per tenant per
+    round, so a tenant with a single waiting job is reached in the first round
+    regardless of how many jobs the big tenant queued.
+    """
+
+    by_tenant: Dict[str, List[Dict[str, Any]]] = {}
+    for job in sorted(
+        jobs,
+        key=lambda item: (
+            -job_urgency(item, now, aging),
+            str(item.get("tenant_id") or "default"),
+            float(item.get("available_at") or 0.0),
+            float(item.get("created_at") or 0.0),
+            str(item.get("id") or ""),
+        ),
+    ):
+        by_tenant.setdefault(str(job.get("tenant_id") or "default"), []).append(job)
+    ordered: List[Dict[str, Any]] = []
+    while by_tenant:
+        for tenant in sorted(by_tenant):
+            queue = by_tenant[tenant]
+            if not queue:
+                del by_tenant[tenant]
+                continue
+            ordered.append(queue.pop(0))
+            if not queue:
+                del by_tenant[tenant]
+    return ordered
+
+
+def _job_row_value(row: Any, name: str, default: Any = None) -> Any:
+    """Read a column from a sqlite3.Row or a dict, tolerating a v15 database."""
+
+    try:
+        value = row[name]
+    except (KeyError, IndexError):
+        return default
+    return default if value is None else value
+
+
 # P02 ledger. Additive bootstrap for the same reason as the outbox: the
 # checksummed migration engine is #8, and #105 owns the schema-version bump.
 USAGE_SCHEMA = """
@@ -1246,9 +1354,18 @@ class Repository(Protocol):
     def claim_job(
         self, now: float, lease: float = 300
     ) -> Optional[Dict[str, Any]]: ...
+    def claim_jobs(
+        self, now: float, lease: float = 300, *, batch: int = 1,
+        aging: Optional[float] = None,
+    ) -> List[Dict[str, Any]]: ...
     def complete_job(self, job_id: str) -> None: ...
     def fail_job(self, job_id: str, error: str, retry_at: float) -> None: ...
     def recover_stale_jobs(self, now: float, lease: float = 300) -> int: ...
+    def replay_dead_jobs(
+        self, *, tenant_id: Optional[str] = None, limit: int = 100,
+        now: Optional[float] = None,
+    ) -> int: ...
+    def oldest_pending_age(self, now: float) -> float: ...
     def job_stats(self) -> Dict[str, int]: ...
     def list_jobs(
         self, limit: int = 50, status: Optional[str] = None
@@ -2154,10 +2271,15 @@ class InMemoryRepository:
         value.setdefault("status", "pending")
         value.setdefault("attempts", 0)
         value.setdefault("max_attempts", 3)
+        value.setdefault("priority", DEFAULT_JOB_PRIORITY)
         value.setdefault("available_at", now)
         value.setdefault("created_at", now)
         value.setdefault("locked_at", None)
         value.setdefault("error", None)
+        value.setdefault("dead_at", None)
+        value.setdefault("last_error", None)
+        value.setdefault("attempt_errors", [])
+        value["priority"] = normalize_job_priority(value["priority"])
         value["updated_at"] = now
         with self._list_lock:
             self.jobs[value["id"]] = value
@@ -2166,22 +2288,34 @@ class InMemoryRepository:
     def claim_job(
         self, now: float, lease: float = 300
     ) -> Optional[Dict[str, Any]]:
-        candidates = sorted(
-            (
+        claimed = self.claim_jobs(now, lease, batch=1)
+        return claimed[0] if claimed else None
+
+    def claim_jobs(
+        self, now: float, lease: float = 300, *, batch: int = 1,
+        aging: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        size = max(0, int(batch))
+        if not size:
+            return []
+        with self._list_lock:
+            candidates = [
                 job
-                for job in list(self.jobs.values())
-                if job["status"] == "pending" and float(job["available_at"]) <= now
-            ),
-            key=lambda job: (float(job["available_at"]), float(job["created_at"])),
-        )
-        if not candidates:
-            return None
-        job = candidates[0]
-        job["status"] = "running"
-        job["locked_at"] = now
-        job["attempts"] = int(job["attempts"]) + 1
-        job["updated_at"] = now
-        return copy.deepcopy(job)
+                for job in self.jobs.values()
+                if job["status"] == "pending"
+                and float(job["available_at"]) <= now
+            ]
+            order = fair_claim_order(
+                candidates, now, queue_aging_weight() if aging is None else aging
+            )[:size]
+            claimed = []
+            for job in order:
+                job["status"] = "running"
+                job["locked_at"] = now
+                job["attempts"] = int(job["attempts"]) + 1
+                job["updated_at"] = now
+                claimed.append(copy.deepcopy(job))
+            return claimed
 
     def complete_job(self, job_id: str) -> None:
         job = self.jobs.get(job_id)
@@ -2195,11 +2329,20 @@ class InMemoryRepository:
         job = self.jobs.get(job_id)
         if job is None:
             return
+        now = time.time()
         job["error"] = error
+        job["last_error"] = error
         job["locked_at"] = None
-        job["updated_at"] = time.time()
+        job["updated_at"] = now
+        history = list(job.get("attempt_errors") or [])
+        history.append(
+            {"attempt": int(job["attempts"]), "error": str(error), "at": now}
+        )
+        job["attempt_errors"] = history
         if int(job["attempts"]) >= int(job["max_attempts"]):
-            job["status"] = "failed"
+            # #58: exhausted retries become a dead letter, not a silent failure.
+            job["status"] = "dead"
+            job["dead_at"] = now
         else:
             job["status"] = "pending"
             job["available_at"] = retry_at
@@ -2217,6 +2360,42 @@ class InMemoryRepository:
                 job["updated_at"] = now
                 recovered += 1
         return recovered
+
+    def replay_dead_jobs(
+        self, *, tenant_id: Optional[str] = None, limit: int = 100,
+        now: Optional[float] = None,
+    ) -> int:
+        size = max(0, int(limit))
+        if not size:
+            return 0
+        current = time.time() if now is None else now
+        replayed = 0
+        for job in self.jobs.values():
+            if replayed >= size:
+                break
+            if job["status"] != "dead":
+                continue
+            if tenant_id is not None and str(job["tenant_id"]) != tenant_id:
+                continue
+            job["status"] = "pending"
+            job["attempts"] = 0
+            job["error"] = None
+            job["dead_at"] = None
+            job["available_at"] = current
+            job["locked_at"] = None
+            job["updated_at"] = current
+            replayed += 1
+        return replayed
+
+    def oldest_pending_age(self, now: float) -> float:
+        created = [
+            float(job["created_at"])
+            for job in self.jobs.values()
+            if job["status"] == "pending"
+        ]
+        if not created:
+            return 0.0
+        return max(0.0, float(now) - min(created))
 
     def job_stats(self) -> Dict[str, int]:
         stats: Dict[str, int] = {}
@@ -4823,6 +5002,11 @@ class SqliteRepository:
     # ------------------------------------------------------------------- jobs
     @staticmethod
     def _job_from_row(row: Any) -> Dict[str, Any]:
+        raw_history = _job_row_value(row, "attempt_errors", "[]")
+        try:
+            history = json.loads(raw_history or "[]")
+        except (TypeError, ValueError):
+            history = []
         return {
             "id": row["id"],
             "tenant_id": row["tenant_id"],
@@ -4831,9 +5015,13 @@ class SqliteRepository:
             "status": row["status"],
             "attempts": int(row["attempts"]),
             "max_attempts": int(row["max_attempts"]),
+            "priority": int(_job_row_value(row, "priority", DEFAULT_JOB_PRIORITY)),
             "available_at": row["available_at"],
             "locked_at": row["locked_at"],
             "error": row["error"],
+            "dead_at": _job_row_value(row, "dead_at"),
+            "last_error": _job_row_value(row, "last_error", row["error"]),
+            "attempt_errors": history if isinstance(history, list) else [],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -4843,8 +5031,9 @@ class SqliteRepository:
         self._execute(
             "INSERT OR REPLACE INTO jobs "
             "(id, tenant_id, type, payload, status, attempts, max_attempts, "
-            "available_at, locked_at, error, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "available_at, locked_at, error, created_at, updated_at, "
+            "priority, dead_at, last_error, attempt_errors) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             self._job_params(value),
         )
         return value
@@ -4857,10 +5046,15 @@ class SqliteRepository:
         value.setdefault("status", "pending")
         value.setdefault("attempts", 0)
         value.setdefault("max_attempts", 3)
+        value.setdefault("priority", DEFAULT_JOB_PRIORITY)
         value.setdefault("available_at", now)
         value.setdefault("created_at", now)
         value.setdefault("locked_at", None)
         value.setdefault("error", None)
+        value.setdefault("dead_at", None)
+        value.setdefault("last_error", None)
+        value.setdefault("attempt_errors", [])
+        value["priority"] = normalize_job_priority(value["priority"])
         value["updated_at"] = now
         return value
 
@@ -4878,28 +5072,55 @@ class SqliteRepository:
             value["error"],
             float(value["created_at"]),
             float(value["updated_at"]),
+            int(value["priority"]),
+            value["dead_at"],
+            value["last_error"],
+            json.dumps(value.get("attempt_errors") or [], ensure_ascii=False),
         )
 
     def claim_job(
         self, now: float, lease: float = 300
     ) -> Optional[Dict[str, Any]]:
+        claimed = self.claim_jobs(now, lease, batch=1)
+        return claimed[0] if claimed else None
+
+    def claim_jobs(
+        self, now: float, lease: float = 300, *, batch: int = 1,
+        aging: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        size = max(0, int(batch))
+        if not size:
+            return []
         with self._lock:
-            row = self._fetchone(
+            rows = self._fetchall(
                 "SELECT * FROM jobs WHERE status = 'pending' "
-                "AND available_at <= ? ORDER BY available_at ASC, created_at ASC LIMIT 1",
+                "AND available_at <= ?",
                 (now,),
             )
-            if row is None:
-                return None
-            self._execute(
-                "UPDATE jobs SET status = 'running', locked_at = ?, "
-                "attempts = attempts + 1, updated_at = ? WHERE id = ?",
-                (now, now, row["id"]),
-            )
-            updated = self._fetchone(
-                "SELECT * FROM jobs WHERE id = ?", (row["id"],)
-            )
-            return self._job_from_row(updated) if updated else None
+            order = fair_claim_order(
+                [self._job_from_row(row) for row in rows],
+                now,
+                queue_aging_weight() if aging is None else aging,
+            )[:size]
+            claimed: List[Dict[str, Any]] = []
+            for job in order:
+                # The status guard is what makes a claim idempotent when two
+                # workers race: only the worker whose UPDATE sees 'pending'
+                # owns the job, the loser simply skips it.
+                changed = self._execute_count(
+                    "UPDATE jobs SET status = 'running', locked_at = ?, "
+                    "attempts = attempts + 1, updated_at = ? "
+                    "WHERE id = ? AND status = 'pending'",
+                    (now, now, job["id"]),
+                )
+                if not changed:
+                    continue
+                updated = self._fetchone(
+                    "SELECT * FROM jobs WHERE id = ?", (job["id"],)
+                )
+                if updated is not None:
+                    claimed.append(self._job_from_row(updated))
+            return claimed
 
     def complete_job(self, job_id: str) -> None:
         self._execute(
@@ -4915,17 +5136,37 @@ class SqliteRepository:
             )
             if row is None:
                 return
+            now = time.time()
+            raw_history = _job_row_value(row, "attempt_errors", "[]")
+            try:
+                history = json.loads(raw_history or "[]")
+            except (TypeError, ValueError):
+                history = []
+            if not isinstance(history, list):
+                history = []
+            history.append(
+                {
+                    "attempt": int(row["attempts"]),
+                    "error": str(error),
+                    "at": now,
+                }
+            )
+            encoded = json.dumps(history, ensure_ascii=False)
             if int(row["attempts"]) >= int(row["max_attempts"]):
+                # #58: exhausted retries become a dead letter that an operator
+                # can inspect and replay, not a silent 'failed' row.
                 self._execute(
-                    "UPDATE jobs SET status = 'failed', error = ?, "
+                    "UPDATE jobs SET status = 'dead', error = ?, "
+                    "last_error = ?, dead_at = ?, attempt_errors = ?, "
                     "locked_at = NULL, updated_at = ? WHERE id = ?",
-                    (error, time.time(), job_id),
+                    (str(error), str(error), now, encoded, now, job_id),
                 )
             else:
                 self._execute(
                     "UPDATE jobs SET status = 'pending', error = ?, "
-                    "available_at = ?, locked_at = NULL, updated_at = ? WHERE id = ?",
-                    (error, retry_at, time.time(), job_id),
+                    "last_error = ?, attempt_errors = ?, available_at = ?, "
+                    "locked_at = NULL, updated_at = ? WHERE id = ?",
+                    (str(error), str(error), encoded, retry_at, now, job_id),
                 )
 
     def recover_stale_jobs(self, now: float, lease: float = 300) -> int:
@@ -4943,6 +5184,36 @@ class SqliteRepository:
                 (now, cutoff),
             )
             return int(row["n"] or 0) if row else 0
+
+    def replay_dead_jobs(
+        self, *, tenant_id: Optional[str] = None, limit: int = 100,
+        now: Optional[float] = None,
+    ) -> int:
+        size = max(0, int(limit))
+        if not size:
+            return 0
+        current = time.time() if now is None else now
+        sql = (
+            "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, "
+            "dead_at = NULL, available_at = ?, locked_at = NULL, updated_at = ? "
+            "WHERE id IN (SELECT id FROM jobs WHERE status = 'dead'"
+        )
+        params: List[Any] = [current, current]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += " ORDER BY dead_at ASC, created_at ASC LIMIT ?)"
+        params.append(size)
+        with self._lock:
+            return self._execute_count(sql, tuple(params))
+
+    def oldest_pending_age(self, now: float) -> float:
+        row = self._fetchone(
+            "SELECT MIN(created_at) AS oldest FROM jobs WHERE status = 'pending'"
+        )
+        if row is None or row["oldest"] is None:
+            return 0.0
+        return max(0.0, float(now) - float(row["oldest"]))
 
     def job_stats(self) -> Dict[str, int]:
         rows = self._fetchall(

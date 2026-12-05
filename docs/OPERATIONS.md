@@ -283,6 +283,28 @@ addresses are normalised to their IPv4 form before the bind.
 
 Rotate secrets by restarting with the new value; old session tokens expire.
 
+## Load shedding and degradation
+
+One global in-flight budget (`LARES_MAX_INFLIGHT`, default 32) and a per-tenant
+share (`LARES_TENANT_SHARE`, default 0.5) guard only the model-turn path;
+`/health`, `/ready`, `/metrics` and every read route are never shed. Over
+budget returns `429 {"code": "overloaded"}` with `Retry-After: 1` and the slot is
+released in a `finally`, including on a model exception. The degradation ladder
+walks `full -> no_rerank -> no_graph` when turn latency (`LARES_SHED_LATENCY`,
+default 2.5s) or the oldest pending job (`LARES_SHED_QUEUE_AGE`, default 120s)
+stays hot, and steps back one rung only after `LARES_SHED_COOLDOWN` (default
+60s) below threshold. The current rung is in `/health` as `degraded` and in
+every response header as `x-lares-degraded`; `/metrics` exposes
+`lares_degraded{phase}` and `lares_shed_total{reason}`.
+
+The in-process cache (`LARES_CACHE_ENTRIES` 512, `LARES_CACHE_TTL` 300s,
+`LARES_CACHE_EMBEDDINGS`/`LARES_CACHE_RETRIEVAL`) is tenant-scoped and
+invalidated on every memory write in this process. A retrieval key includes a
+one-minute `as_of` bucket, so a relic whose window opens can be missed for at
+most that minute; cross-process invalidation ships with the shared tier, and a
+second process may serve a stale retrieval until its TTL expires.
+`lares audit cache` prints hit rate and size per layer.
+
 ## Rate limits and idempotency
 
 - The in-process token bucket is per bearer token or client IP.
@@ -405,13 +427,45 @@ lares worker --interval 5 --lease 300 --retry-delay 60
 ```
 
 Handlers: `proactive.tick` and `extraction.apply`. Jobs have `pending`,
-`running`, `done`, and `failed` states, an attempt counter, a lease, and a
-retry delay. Run one worker per queue; with multiple workers use Postgres and
-short leases. Compose profile:
+`running`, `done`, `dead`, and `failed` states, an attempt counter, a lease,
+and a retry delay. Run one worker per queue; with multiple workers use Postgres
+and short leases. Compose profile:
 
 ```bash
 docker compose --profile postgres --profile worker up
 ```
+
+### Queue v2: priorities, fairness, dead letters
+
+Claims order by `priority` plus an aging credit, so a steady stream of urgent
+jobs cannot starve a low-priority one: with `LARES_QUEUE_AGE_WEIGHT=1.0` (the
+default, points per minute) a `bulk` job that waited two minutes outranks a
+fresh `high` job. Enqueue a priority by name (`bulk`, `normal`, `high`,
+`interactive`) or by integer through `JobQueue.enqueue(priority=...)`; the
+schema (`priority`, `dead_at`, `last_error`, `attempt_errors`) arrives in
+migration v16 and keeps every existing column semantics.
+
+Claims run in batches of `LARES_QUEUE_BATCH` (default 10) and take one job per
+tenant per round, so a tenant with a single waiting job is reached in the first
+round of a batch even when another tenant has a hundred queued. Postgres claims
+under `FOR UPDATE SKIP LOCKED`; SQLite keeps its single writer and guards every
+update with `status = 'pending'`, so a lost race skips instead of double
+claiming.
+
+When `attempts` reaches `max_attempts` the job moves to `dead`, not `failed`:
+`last_error` names the final error and `attempt_errors` is the JSON history of
+every attempt. Inspect and replay:
+
+```bash
+lares audit jobs --json
+lares jobs replay --tenant acme --limit 50
+```
+
+Replay returns a dead letter to `pending` with a fresh attempt counter, keeps
+the error history for the record, and is idempotent — a second replay reports
+`replayed 0`. `lares jobs stats` prints depth and the oldest pending age, the
+same number `/metrics` exposes as `lares_jobs{status="..."}` and
+`lares_jobs_oldest_pending_age_seconds`.
 
 ## Age assurance
 
@@ -1032,12 +1086,27 @@ subject's rules and DSAR export includes a `patterns` section.
 
 ## Data and backups
 
-SQLite with WAL is the local store. Back up by stopping writes or using the
-SQLite backup API, then copy the database plus `-wal` and `-shm` files.
+SQLite with WAL is the local store. The dependency-free path takes a consistent
+snapshot through `sqlite3.Connection.backup` (never a file copy of a live
+database), checks `PRAGMA integrity_check`, and writes a manifest with the
+schema version, per-table row counts, a content hash, and its own hash:
 
 ```bash
-sqlite3 lares.db ".backup 'lares-backup.db'"
+lares backup snapshot --database lares.db --out backups/2026-12-05
+lares backup verify --snapshot backups/2026-12-05     # restores into a scratch target
+lares backup drill --snapshot backups/2026-12-05 --report backups/drill.json
 ```
+
+`verify` fails with the table name and both row counts on a truncated restore,
+and names the edited table when a row was changed after the snapshot. `drill`
+verifies twice — the second time with `LARES_TOKEN`/`LARES_AUTH_SECRET` removed
+— and writes the DR report even when the snapshot is bad. For Postgres the
+snapshot shells out to `pg_dump --format=custom` and records
+`pg_current_wal_lsn()`; that is a logical dump, not a physical PITR base backup,
+so pair it with `pg_basebackup` + WAL archiving (see
+[RUNBOOK-BACKUP.md](RUNBOOK-BACKUP.md) for the exact procedure, RTO/RPO targets,
+and key locations).
+
 
 For Postgres, use your managed backup/PITR. Test restore regularly.
 

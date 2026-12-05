@@ -28,7 +28,7 @@ class JobQueueContract:
         self.queue.complete(claimed)
         self.assertEqual(self.queue.stats().get("done"), 1)
 
-    def test_fail_retries_then_fails(self):
+    def test_fail_retries_then_dead_letters(self):
         self.queue.enqueue("x", {}, max_attempts=2, now=100)
 
         claimed = self.queue.claim(now=100)
@@ -37,7 +37,10 @@ class JobQueueContract:
 
         claimed = self.queue.claim(now=111)
         self.queue.fail(claimed, "boom", retry_delay=10, now=111)
-        self.assertEqual(self.queue.stats().get("failed"), 1)
+        # #58: an exhausted job is a dead letter an operator can replay, not a
+        # terminal 'failed' row that only a database client can find.
+        self.assertEqual(self.queue.stats().get("dead"), 1)
+        self.assertEqual(self.queue.stats().get("failed", 0), 0)
 
     def test_recover_stale_job(self):
         self.queue.enqueue("x", {}, now=100)

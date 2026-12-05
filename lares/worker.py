@@ -7,8 +7,9 @@ path.
 
 from __future__ import annotations
 
+import os
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .jobs import JobQueue
 from .scheduler import ProactiveScheduler
@@ -60,6 +61,42 @@ class Worker:
             )
         return report
 
+    def _run(self, job: Dict[str, Any], current: float) -> bool:
+        """Run one claimed job; return False when it failed and will retry."""
+
+        handler = self.handlers.get(job["type"])
+        if handler is None:
+            self.queue.fail(
+                job,
+                f"unknown job type: {job['type']}",
+                retry_delay=self.retry_delay,
+                now=current,
+            )
+            return False
+        try:
+            handler(job)
+        except Exception as error:  # handler failures are retried
+            self.queue.fail(
+                job,
+                str(error),
+                retry_delay=self.retry_delay,
+                now=current,
+            )
+            return False
+        self.queue.complete(job)
+        return True
+    @staticmethod
+    def _batch_size() -> int:
+        """How many jobs one claim takes, from ``LARES_QUEUE_BATCH``."""
+
+        raw = os.getenv("LARES_QUEUE_BATCH")
+        if raw is None or not raw.strip():
+            return 10
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            return 10
+
     def tick(
         self, *, max_jobs: int = 100, now: Optional[float] = None
     ) -> Dict[str, Any]:
@@ -67,34 +104,23 @@ class Worker:
         recovered = self.queue.recover(lease=self.lease, now=current)
         processed = 0
         failed = 0
+        remaining = max(0, int(max_jobs))
+        batch_size = self._batch_size()
 
-        for _ in range(max(0, int(max_jobs))):
-            job = self.queue.claim(lease=self.lease, now=current)
-            if job is None:
+        while remaining > 0:
+            jobs: List[Dict[str, Any]] = self.queue.claim_batch(
+                batch=min(batch_size, remaining),
+                lease=self.lease,
+                now=current,
+            )
+            if not jobs:
                 break
-            handler = self.handlers.get(job["type"])
-            if handler is None:
-                self.queue.fail(
-                    job,
-                    f"unknown job type: {job['type']}",
-                    retry_delay=self.retry_delay,
-                    now=current,
-                )
-                failed += 1
-                continue
-            try:
-                handler(job)
-            except Exception as error:  # handler failures are retried
-                self.queue.fail(
-                    job,
-                    str(error),
-                    retry_delay=self.retry_delay,
-                    now=current,
-                )
-                failed += 1
-            else:
-                self.queue.complete(job)
-                processed += 1
+            for job in jobs:
+                remaining -= 1
+                if self._run(job, current):
+                    processed += 1
+                else:
+                    failed += 1
 
         return {
             "recovered": recovered,

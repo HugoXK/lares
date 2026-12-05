@@ -1825,6 +1825,203 @@ def _audit_memory(args: argparse.Namespace) -> int:
     return 0
 
 
+def _jobs(args: argparse.Namespace) -> int:
+    """Inspect the durable queue or replay its dead letters."""
+
+    from .config import Config
+    from .factory import build_app
+    from .jobs import JobQueue
+
+    app = build_app(Config.from_env())
+    try:
+        queue = JobQueue(app.repo)
+        if args.action == "replay":
+            replayed = queue.replay_dead(
+                tenant_id=args.tenant, limit=max(0, int(args.limit))
+            )
+            report: Dict[str, Any] = {
+                "replayed": replayed,
+                "stats": queue.stats(),
+            }
+        else:
+            report = {
+                "stats": queue.stats(),
+                "oldest_pending_age": round(queue.oldest_pending_age(), 3),
+                "jobs": queue.list(limit=max(0, int(args.limit))),
+            }
+    finally:
+        app.repo.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    stats = report["stats"]
+    if args.action == "replay":
+        print(f"replayed {report['replayed']} dead letter(s)")
+    for status in ("pending", "running", "done", "dead", "failed"):
+        if status in stats:
+            print(f"{status:<8} {stats[status]}")
+    if args.action == "stats":
+        print(f"oldest pending age {report['oldest_pending_age']}s")
+    return 0
+
+
+def _audit_jobs(args: argparse.Namespace) -> int:
+    """Explain why the queue looks the way it does, dead letters included."""
+
+    from .config import Config
+    from .factory import build_app
+    from .jobs import JobQueue
+
+    app = build_app(Config.from_env())
+    try:
+        queue = JobQueue(app.repo)
+        dead = queue.list(limit=max(0, int(args.limit)), status="dead")
+        report = {
+            "stats": queue.stats(),
+            "oldest_pending_age": round(queue.oldest_pending_age(), 3),
+            "dead": dead,
+        }
+    finally:
+        app.repo.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    stats = report["stats"]
+    print(f"pending          {stats.get('pending', 0)}")
+    print(f"running          {stats.get('running', 0)}")
+    print(f"dead             {stats.get('dead', 0)}")
+    print(f"oldest_pending   {report['oldest_pending_age']}s")
+    for job in dead:
+        print(
+            "dead  {:<20} tenant={} attempts={} last_error={}".format(
+                job.get("type"),
+                job.get("tenant_id"),
+                job.get("attempts"),
+                job.get("last_error") or "-",
+            )
+        )
+    return 0
+
+
+def _audit_cache(args: argparse.Namespace) -> int:
+    """Report hit rate and size of the in-process embedding/retrieval cache."""
+
+    from .config import Config
+    from .factory import build_app
+
+    app = build_app(Config.from_env())
+    try:
+        report = app.cache.stats()
+    finally:
+        app.repo.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    for layer, stats in sorted(report.items()):
+        print(
+            "{:<10} hits={} misses={} hit_rate={} size={}".format(
+                layer,
+                stats.get("hits", 0),
+                stats.get("misses", 0),
+                stats.get("hit_rate", 0.0),
+                stats.get("size", 0),
+            )
+        )
+    return 0
+
+
+def _backup(args: argparse.Namespace) -> int:
+    """Snapshot, verify, or drill a database backup."""
+
+    from .backup import BackupError, drill, snapshot, verify
+
+    try:
+        if args.action == "snapshot":
+            report = snapshot(args.database, args.out)
+        elif args.action == "verify":
+            report = verify(args.snapshot)
+        elif args.action == "drill":
+            report = drill(args.snapshot, args.report)
+        else:
+            print("usage: lares backup {snapshot,verify,drill}", file=sys.stderr)
+            return 2
+    except BackupError as error:
+        result = getattr(error, "result", None)
+        print(f"backup failed: {error}", file=sys.stderr)
+        if result is not None and args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        return 1
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(f"ok               {report.get('ok', True)}")
+        for key in ("path", "snapshot", "schema_version", "created_at", "wal_lsn"):
+            if key in report:
+                print(f"{key:<16} {report[key]}")
+    return 0 if report.get("ok", True) else 1
+
+
+def _chaos(args: argparse.Namespace) -> int:
+    """Run the fault-injection scenarios outside the unit-test runner."""
+
+    from .chaos import (
+        chaos_enabled,
+        default_report_path,
+        render_report,
+        run,
+        write_report,
+    )
+
+    if not chaos_enabled():
+        print(
+            "error: chaos runs only with LARES_CHAOS=1 set; fault injection is "
+            "for test processes, never for a serving process",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        report = run(
+            scenarios=args.scenario or None,
+            seed=int(args.seed),
+            timeout=float(args.timeout),
+        )
+    except (RuntimeError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    target = args.report or default_report_path()
+    write_report(report, target)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(render_report(report))
+        print(f"report written to {target}")
+    return 0 if report["summary"]["verdict"] == "pass" else 1
+
+
+def _audit_chaos(args: argparse.Namespace) -> int:
+    """Print the last chaos drill report without re-running the faults."""
+
+    from .chaos import default_report_path, load_report, render_report
+
+    if not args.run:
+        print(
+            "error: `audit chaos` reads a report and requires --run to record "
+            "that you meant it; run `LARES_CHAOS=1 lares chaos run` first",
+            file=sys.stderr,
+        )
+        return 2
+    report = load_report(default_report_path())
+    if report is None:
+        print(
+            "error: no chaos report found; run `LARES_CHAOS=1 lares chaos run` "
+            f"(default {default_report_path()})",
+            file=sys.stderr,
+        )
+        return 2
+    print(render_report(report))
+    return 0 if report["summary"]["verdict"] == "pass" else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -1938,6 +2135,52 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="print one JSON document instead of one line per check",
     )
+    jobs_parser = subparsers.add_parser(
+        "jobs", help="inspect the durable job queue or replay its dead letters"
+    )
+    jobs_sub = jobs_parser.add_subparsers(dest="action")
+    jobs_stats_parser = jobs_sub.add_parser("stats", help="queue depth and oldest pending age")
+    jobs_stats_parser.add_argument("--limit", type=int, default=50)
+    jobs_stats_parser.add_argument("--json", action="store_true")
+    jobs_replay_parser = jobs_sub.add_parser(
+        "replay", help="return dead letters to the pending state"
+    )
+    jobs_replay_parser.add_argument("--tenant", default=None)
+    jobs_replay_parser.add_argument("--limit", type=int, default=100)
+    jobs_replay_parser.add_argument("--json", action="store_true")
+    backup_parser = subparsers.add_parser(
+        "backup", help="snapshot, verify, or drill a database backup"
+    )
+    backup_sub = backup_parser.add_subparsers(dest="action")
+    backup_snapshot = backup_sub.add_parser(
+        "snapshot", help="write a consistent snapshot plus its manifest"
+    )
+    backup_snapshot.add_argument("--database", required=True)
+    backup_snapshot.add_argument("--out", required=True)
+    backup_snapshot.add_argument("--json", action="store_true")
+    backup_verify = backup_sub.add_parser(
+        "verify", help="restore a snapshot into a scratch target and compare"
+    )
+    backup_verify.add_argument("--snapshot", required=True)
+    backup_verify.add_argument("--json", action="store_true")
+    backup_drill = backup_sub.add_parser(
+        "drill", help="run a DR drill and write its report"
+    )
+    backup_drill.add_argument("--snapshot", required=True)
+    backup_drill.add_argument("--report", required=True)
+    backup_drill.add_argument("--json", action="store_true")
+    chaos_parser = subparsers.add_parser(
+        "chaos", help="run the fault-injection scenarios"
+    )
+    chaos_sub = chaos_parser.add_subparsers(dest="action")
+    chaos_run_parser = chaos_sub.add_parser("run", help="run every scenario once")
+    chaos_run_parser.add_argument(
+        "--scenario", action="append", default=[], help="limit the run to one scenario name"
+    )
+    chaos_run_parser.add_argument("--seed", type=int, default=0)
+    chaos_run_parser.add_argument("--timeout", type=float, default=60.0)
+    chaos_run_parser.add_argument("--report", default=None)
+    chaos_run_parser.add_argument("--json", action="store_true")
     worker_parser = subparsers.add_parser("worker", help="run the durable job worker")
     worker_parser.add_argument("--once", action="store_true")
     worker_parser.add_argument("--interval", type=float, default=5.0)
@@ -2201,6 +2444,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 
+    audit_jobs_parser = audit_sub.add_parser(
+        "jobs", help="queue depth, oldest pending age, and dead letters"
+    )
+    audit_jobs_parser.add_argument("--limit", type=int, default=50)
+    audit_jobs_parser.add_argument("--json", action="store_true")
+    audit_cache_parser = audit_sub.add_parser(
+        "cache", help="in-process cache hit rate and size"
+    )
+    audit_cache_parser.add_argument("--json", action="store_true")
+    audit_chaos_parser = audit_sub.add_parser(
+        "chaos", help="print the last chaos drill report"
+    )
+    audit_chaos_parser.add_argument(
+        "--run", action="store_true", help="confirm reading the on-disk report"
+    )
     audit_decisions_parser = audit_sub.add_parser(
         "decisions",
         help="the decision journal: one line per decision.recorded event",
@@ -2368,9 +2626,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     if args.command == "serve":
+        from .chaos import ensure_chaos_disabled_for_serve
         from .config import Config
         from .server import serve
 
+        # Fault injection is a test-process marker; serving under it would let
+        # every request fail by design.
+        try:
+            ensure_chaos_disabled_for_serve()
+        except RuntimeError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
         config = Config.from_env()
         # ``--host`` has no default so an absent flag falls through to
         # ``LARES_HOST``. An explicit empty flag still falls back to the
@@ -2655,7 +2921,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "webhooks":
         return _webhooks(args)
 
+    if args.command == "jobs":
+        return _jobs(args)
+
+    if args.command == "backup":
+        return _backup(args)
+
+    if args.command == "chaos":
+        if args.action == "run":
+            return _chaos(args)
+        chaos_parser.print_help()
+        return 2
+
     if args.command == "audit":
+        if args.action == "jobs":
+            return _audit_jobs(args)
+        if args.action == "cache":
+            return _audit_cache(args)
+        if args.action == "chaos":
+            return _audit_chaos(args)
         if args.action == "usage":
             return _audit(args)
         if args.action == "traces":

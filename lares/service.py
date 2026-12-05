@@ -48,6 +48,14 @@ from .auth import (
     sign_session,
     verify_control,
 )
+from .cache import (
+    EMBEDDINGS,
+    RETRIEVAL,
+    Cache,
+    CacheKey,
+    embedding_digest,
+    retrieval_digest,
+)
 from .controls import (
     FORGET_TOPIC_MAX_CANDIDATES,
     FORGET_TOPIC_POLICY,
@@ -87,6 +95,7 @@ from .grounding import (
     ground_reply,
 )
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
+from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
 )
@@ -510,6 +519,16 @@ class App:
         self.trace_sample_rate = min(
             1.0, max(0.0, float(trace_sample_rate))
         )
+        self.cache = Cache(metrics=self.metrics)
+        # Admission control and the degradation ladder (#60). Owned by the App
+        # because the ladder has to see the same clock the turns are timed
+        # with; a fresh controller per request could never converge.
+        self.loadshed = LoadShedder(metrics=self.metrics, clock=self._clock)
+        # Set while the retrieval path persists recency: that write is not a
+        # memory change, and bumping the revision for it would make every
+        # cached ranking invalidate itself the moment it is served.
+        self._cache_suppress_invalidation = False
+        self._bind_cache_invalidation()
         self._embed_lock = threading.Lock()
         self._embed_failures = 0
         self._embed_open_until = 0.0
@@ -551,6 +570,38 @@ class App:
             return str(name)
         return type(self.gateway).__name__
 
+    def _bind_cache_invalidation(self) -> None:
+        """Bump a tenant's retrieval revision on every memory write.
+
+        The repository is the one choke point every write path already goes
+        through, so wrapping ``save_memory``/``delete_memory`` keeps fifteen
+        call sites from each having to remember. Cache bookkeeping can never
+        fail a write: the revision bump is best-effort and the write always
+        runs. The retrieval path's recency-only save is exempted by
+        ``_cache_suppress_invalidation``.
+        """
+
+        for name in ("save_memory", "delete_memory"):
+            original = getattr(self.repo, name, None)
+            if original is None or getattr(original, "__lares_cache_wrapped__", False):
+                continue
+            setattr(self.repo, name, self._invalidating_write(original))
+
+    def _invalidating_write(self, original: Any) -> Any:
+        service = self
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            if not service._cache_suppress_invalidation:
+                try:
+                    service.cache.invalidate_tenant(current_tenant())
+                except Exception:
+                    pass
+            return original(*args, **kwargs)
+
+        wrapped.__lares_cache_wrapped__ = True  # type: ignore[attr-defined]
+        wrapped.__name__ = getattr(original, "__name__", "write")
+        return wrapped
+
     @staticmethod
     def _query_int(query: Dict[str, List[str]], key: str, default: int) -> int:
         raw = query.get(key, [str(default)])[0]
@@ -577,24 +628,56 @@ class App:
 
     # ------------------------------------------------------------- embeddings
     def _embed_texts(self, texts: List[str]) -> List[List[float]]:
-        """Embed via the provider; never let provider failure break a path."""
+        """Embed via the provider, serving cached vectors before the call.
 
-        now = self.now()
-        with self._embed_lock:
-            if now < self._embed_open_until:
-                return []
-        try:
-            vectors = self.embedding_provider.embed(texts)
-        except Exception:
-            self._record_embed_failure(now)
+        The circuit breaker stays authoritative: while it is open a cache hit
+        is still served with zero provider calls, and a miss returns nothing —
+        exactly the behaviour every caller already handles (#59).
+        """
+
+        if not texts:
             return []
-        if len(vectors) != len(texts):
+        now = self.now()
+        tenant = current_tenant()
+        model = self.embedding_provider.name
+        keys = [
+            CacheKey(tenant, EMBEDDINGS, embedding_digest(model, text))
+            for text in texts
+        ]
+        hits: List[Optional[List[float]]] = [self.cache.embeddings.get(key) for key in keys]
+        if all(hit is not None for hit in hits):
+            return [list(hit) for hit in hits if hit is not None]
+        with self._embed_lock:
+            open_until = self._embed_open_until
+        if now < open_until:
+            # A partially warm batch cannot be returned (callers zip vectors
+            # with texts), so an open breaker serves only a fully cached one.
+            return []
+        missing = [
+            (index, text)
+            for index, (hit, text) in enumerate(zip(hits, texts))
+            if hit is None
+        ]
+        missing_keys = tuple(str(keys[index]) for index, _ in missing)
+
+        def call_provider() -> None:
+            vectors = self.embedding_provider.embed([text for _, text in missing])
+            if len(vectors) != len(missing):
+                raise ValueError("provider returned the wrong number of vectors")
+            for (index, _), vector in zip(missing, vectors):
+                stored = [float(value) for value in vector]
+                hits[index] = stored
+                self.cache.embeddings.put(keys[index], stored)
+
+        try:
+            self.cache.embeddings.flight(missing_keys, call_provider)
+        except Exception:
             self._record_embed_failure(now)
             return []
         with self._embed_lock:
             self._embed_failures = 0
             self._embed_open_until = 0.0
-        return [list(vector) for vector in vectors]
+        return [list(hit) for hit in hits if hit is not None]
 
     def _record_embed_failure(self, now: float) -> None:
         self.metrics.inc("lares_embedding_failures_total")
@@ -664,70 +747,198 @@ class App:
             if collector is not None
             else contextlib.nullcontext()
         )
-        with span_context as span:
-            pool = self.repo.list_memories(character_id, branch)
-            query_embedding = self._embed_query(text)
-            embeddings: Dict[str, List[float]] = {}
-            if query_embedding:
-                embeddings = self.repo.get_embeddings(
-                    [memory.id for memory in pool]
-                )
-            used, candidates = retrieve_with_candidates(
-                pool,
-                text,
-                now,
+        tenant = current_tenant()
+        cache_key = CacheKey(
+            tenant,
+            RETRIEVAL,
+            retrieval_digest(
+                character_id=character_id,
+                branch=branch,
+                query=text,
                 k=k,
                 max_chars=max_chars,
-                branch=branch,
-                query_embedding=query_embedding,
-                embeddings=embeddings,
+                revision=self.cache.revision(tenant),
                 as_of=now,
-            )
-            for memory in used:
-                self.repo.save_memory(memory)
-            if record:
-                self._record_retrieval(
+            ),
+        )
+        cached = self.cache.retrieval.get(cache_key)
+        with span_context as span:
+            resumed = None
+            if cached is not None:
+                resumed = self._resume_cached_retrieval(
+                    cached,
                     text,
-                    candidates,
-                    candidate_count=len(pool),
-                    dense=bool(query_embedding),
-                )
-                self._record_retrieval_decision(
                     character_id,
                     branch,
-                    text,
+                    now,
                     k=k,
                     max_chars=max_chars,
-                    candidate_count=len(pool),
-                    selected=used,
+                    record=record,
                     collector=collector,
+                    span=span,
                 )
-            if span is not None:
-                span["attributes"].update(
-                    {
-                        "candidate_count": len(pool),
-                        "selected_count": len(used),
-                        "selected_chars": sum(len(memory.text) for memory in used),
-                        "dense": bool(query_embedding),
-                        "relic_ids": [memory.id for memory in used],
-                        "scores": [
-                            round(
-                                memory_score(
-                                    memory,
-                                    text,
-                                    now,
-                                    query_embedding=query_embedding,
-                                    embeddings=embeddings,
-                                ),
-                                6,
-                            )
-                            for memory in used
-                        ],
-                    }
+            if resumed is not None:
+                used, candidates = resumed
+            else:
+                pool = self.repo.list_memories(character_id, branch)
+                query_embedding = self._embed_query(text)
+                embeddings: Dict[str, List[float]] = {}
+                if query_embedding:
+                    embeddings = self.repo.get_embeddings(
+                        [memory.id for memory in pool]
+                    )
+                used, candidates = retrieve_with_candidates(
+                    pool,
+                    text,
+                    now,
+                    k=k,
+                    max_chars=max_chars,
+                    branch=branch,
+                    query_embedding=query_embedding,
+                    embeddings=embeddings,
+                    as_of=now,
                 )
+                self._touch_retrieved(used, now)
+                warm = self._cache_retrieval(
+                    cache_key, used, candidates, len(pool), bool(query_embedding)
+                )
+                if record:
+                    self._record_retrieval(
+                        text,
+                        candidates,
+                        candidate_count=len(pool),
+                        dense=bool(query_embedding),
+                    )
+                    self._record_retrieval_decision(
+                        character_id,
+                        branch,
+                        text,
+                        k=k,
+                        max_chars=max_chars,
+                        candidate_count=len(pool),
+                        selected=used,
+                        collector=collector,
+                    )
+                if span is not None:
+                    span["attributes"].update(
+                        {
+                            "candidate_count": len(pool),
+                            "selected_count": len(used),
+                            "selected_chars": sum(len(memory.text) for memory in used),
+                            "dense": bool(query_embedding),
+                            "cache": "warm" if warm else "miss",
+                            "relic_ids": [memory.id for memory in used],
+                            "scores": [
+                                round(
+                                    memory_score(
+                                        memory,
+                                        text,
+                                        now,
+                                        query_embedding=query_embedding,
+                                        embeddings=embeddings,
+                                    ),
+                                    6,
+                                )
+                                for memory in used
+                            ],
+                        }
+                    )
         if candidates_out is not None:
             candidates_out.extend(candidates)
         return used
+
+    def _touch_retrieved(self, used: List[Any], now: float) -> None:
+        """Persist recency without invalidating the ranking just computed."""
+
+        self._cache_suppress_invalidation = True
+        try:
+            for memory in used:
+                memory.touch(now)
+                self.repo.save_memory(memory)
+        finally:
+            self._cache_suppress_invalidation = False
+
+    def _cache_retrieval(
+        self,
+        key: CacheKey,
+        used: List[Any],
+        candidates: List[Dict[str, Any]],
+        candidate_count: int,
+        dense: bool,
+    ) -> bool:
+        self.cache.retrieval.put(
+            key,
+            {
+                "ids": [memory.id for memory in used],
+                "candidates": [dict(candidate) for candidate in candidates],
+                "candidate_count": int(candidate_count),
+                "dense": bool(dense),
+            },
+        )
+        return self.cache.retrieval.enabled
+
+    def _resume_cached_retrieval(
+        self,
+        cached: Dict[str, Any],
+        text: str,
+        character_id: str,
+        branch: str,
+        now: float,
+        *,
+        k: int,
+        max_chars: int,
+        record: bool,
+        collector: Any,
+        span: Any,
+    ) -> Optional[tuple]:
+        """Rebuild a cached ranking, re-applying touch and the turn snapshot.
+
+        Returns ``None`` when a selected relic has since been deleted, which
+        makes the caller recompute rather than serve ids that no longer exist.
+        """
+
+        used: List[Any] = []
+        for memory_id in cached.get("ids", []):
+            memory = self.repo.get_memory(str(memory_id))
+            if memory is None:
+                return None
+            used.append(memory)
+        candidates = [dict(candidate) for candidate in cached.get("candidates", [])]
+        self._touch_retrieved(used, now)
+        if record:
+            self._record_retrieval(
+                text,
+                candidates,
+                candidate_count=int(cached.get("candidate_count", len(used))),
+                dense=bool(cached.get("dense")),
+            )
+            self._record_retrieval_decision(
+                character_id,
+                branch,
+                text,
+                k=k,
+                max_chars=max_chars,
+                candidate_count=int(cached.get("candidate_count", len(used))),
+                selected=used,
+                collector=collector,
+            )
+        if span is not None:
+            span["attributes"].update(
+                {
+                    "candidate_count": int(cached.get("candidate_count", len(used))),
+                    "selected_count": len(used),
+                    "selected_chars": sum(len(memory.text) for memory in used),
+                    "dense": bool(cached.get("dense")),
+                    "cache": "hit",
+                    "relic_ids": [memory.id for memory in used],
+                    "scores": [
+                        candidate.get("score")
+                        for candidate in candidates
+                        if candidate.get("selected")
+                    ],
+                }
+            )
+        return used, candidates
 
     def _record_retrieval(
         self,
@@ -5142,6 +5353,37 @@ class App:
         return stored
 
     # -------------------------------------------------------------------- meta
+    def _shedded_turn(self, call: Any) -> Any:
+        """Run one model turn behind admission control (#60).
+
+        Only the two routes that cost a model turn go through here. Read
+        routes, ``/health``, ``/ready`` and ``/metrics`` never do: shedding a
+        read would hide data rather than protect the expensive path.
+        """
+
+        tenant = current_tenant()
+        try:
+            self.loadshed.admit(tenant)
+        except Overloaded as overloaded:
+            return 429, {
+                "code": "overloaded",
+                "message": "the service is at capacity; retry shortly",
+                "retry_after": overloaded.retry_after,
+            }
+        started = time.perf_counter()
+        try:
+            return 200, call()
+        finally:
+            self.loadshed.release(tenant)
+            oldest = 0.0
+            pending_age = getattr(self.repo, "oldest_pending_age", None)
+            if pending_age is not None:
+                try:
+                    oldest = float(pending_age(self.now()))
+                except Exception:
+                    oldest = 0.0
+            self.loadshed.record(time.perf_counter() - started, oldest)
+
     def health(self) -> Dict[str, Any]:
         stats = self.repo.stats()
         return {
@@ -5149,8 +5391,30 @@ class App:
             "version": __version__,
             "auth": bool(self.token or self.auth_secret),
             "gateway": self._engine_name(),
+            "degraded": self.loadshed.phase(),
             **stats,
         }
+
+    def refresh_queue_metrics(self) -> Dict[str, int]:
+        """Publish job-queue gauges so a ``/metrics`` scrape is never stale.
+
+        Gauges rather than counters: the queue depth can fall as well as rise.
+        A repository without the queue (a narrow test double) simply contributes
+        nothing.
+        """
+
+        try:
+            stats = self.repo.job_stats()
+        except Exception:  # pragma: no cover - defensive
+            return {}
+        for status in ("pending", "running", "done", "dead"):
+            self.metrics.gauge("lares_jobs", stats.get(status, 0), {"status": status})
+        try:
+            oldest = float(self.repo.oldest_pending_age(self.now()))
+        except Exception:  # pragma: no cover - defensive
+            oldest = 0.0
+        self.metrics.gauge("lares_jobs_oldest_pending_age_seconds", oldest)
+        return stats
 
     def readiness(self) -> Dict[str, Any]:
         try:
@@ -5366,7 +5630,7 @@ class App:
                 and parts[:2] == ["v1", "conversations"]
                 and parts[3] == "messages"
             ):
-                return 200, self.post_message(parts[2], body)
+                return self._shedded_turn(lambda: self.post_message(parts[2], body))
 
             if (
                 method == "POST"
@@ -5374,7 +5638,7 @@ class App:
                 and parts[:2] == ["v1", "conversations"]
                 and parts[3] == "regenerate"
             ):
-                return 200, self.regenerate(parts[2], body)
+                return self._shedded_turn(lambda: self.regenerate(parts[2], body))
 
             if (
                 method == "POST"

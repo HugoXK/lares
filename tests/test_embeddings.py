@@ -125,7 +125,7 @@ class RepositoryEmbeddingTests(unittest.TestCase):
         repo = SqliteRepository(":memory:")
         try:
             self._roundtrip(repo)
-            self.assertEqual(repo.schema_version(), 15)
+            self.assertEqual(repo.schema_version(), 16)
         finally:
             repo.close()
 

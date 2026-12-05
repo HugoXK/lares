@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional
 
-from .repository import Repository
+from .repository import Repository, normalize_job_priority
 
 
 class JobQueue:
@@ -24,6 +24,7 @@ class JobQueue:
         tenant_id: str = "default",
         delay: float = 0.0,
         max_attempts: int = 3,
+        priority: Any = None,
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         current = time.time() if now is None else now
@@ -33,6 +34,7 @@ class JobQueue:
                 "type": job_type,
                 "payload": dict(payload or {}),
                 "max_attempts": max(1, int(max_attempts)),
+                "priority": normalize_job_priority(priority),
                 "available_at": current + max(0.0, float(delay)),
                 "created_at": current,
             }
@@ -43,6 +45,41 @@ class JobQueue:
     ) -> Optional[Dict[str, Any]]:
         return self.repository.claim_job(
             time.time() if now is None else now, lease
+        )
+
+    def claim_batch(
+        self,
+        *,
+        batch: int = 10,
+        lease: float = 300.0,
+        now: Optional[float] = None,
+        aging: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """Claim up to ``batch`` jobs, ordered by urgency and tenant fairness."""
+
+        return self.repository.claim_jobs(
+            time.time() if now is None else now,
+            lease,
+            batch=max(0, int(batch)),
+            aging=aging,
+        )
+
+    def replay_dead(
+        self,
+        *,
+        tenant_id: Optional[str] = None,
+        limit: int = 100,
+        now: Optional[float] = None,
+    ) -> int:
+        return self.repository.replay_dead_jobs(
+            tenant_id=tenant_id,
+            limit=max(0, int(limit)),
+            now=now,
+        )
+
+    def oldest_pending_age(self, now: Optional[float] = None) -> float:
+        return self.repository.oldest_pending_age(
+            time.time() if now is None else now
         )
 
     def complete(self, job: Dict[str, Any]) -> None:

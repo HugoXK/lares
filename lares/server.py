@@ -394,6 +394,9 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
         if parsed.path == "/metrics":
+            refresh = getattr(self.server.app, "refresh_queue_metrics", None)
+            if refresh is not None:
+                refresh()
             self._http_status = 200
             self._send_text(200, self.server.metrics.render(), origin=origin)
             return
@@ -956,6 +959,14 @@ class _Handler(BaseHTTPRequestHandler):
     ) -> None:
         if request_id:
             self.send_header("X-Request-Id", request_id)
+        # #60: the degradation phase is on every response, not just on the ones
+        # that were shed, so a client (and a dashboard) can see the service is
+        # running degraded even while its own request succeeded.
+        phase = getattr(
+            getattr(getattr(self, "server", None), "app", None), "loadshed", None
+        )
+        if phase is not None:
+            self.send_header("x-lares-degraded", phase.phase())
         traceparent = getattr(self, "_response_traceparent", None)
         if traceparent:
             self.send_header("Traceparent", traceparent)
