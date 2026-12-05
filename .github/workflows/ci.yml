@@ -223,4 +223,4 @@ jobs:
           # #349 shipped this job without the key, so every PR closing an
           # `audit:required` issue failed on `key` before it reached the bundle.
           LARES_EVIDENCE_KEY: ${{ secrets.LARES_EVIDENCE_KEY }}
-        run: python scripts/check_evidence_bundle.py --commit "$PR_HEAD_SHA"
+        run: python scripts/check_evidence_bundle.py --require-key --commit "$PR_HEAD_SHA"

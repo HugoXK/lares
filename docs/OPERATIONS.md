@@ -1140,26 +1140,30 @@ with HMAC, so verification without the key is impossible by construction. The ke
 is created with `gh secret set LARES_EVIDENCE_KEY` and held by whoever builds
 bundles; sharing it is what lets a reviewer verify a bundle at all.
 
-Without that secret the gate has a third outcome, and does not pretend
-otherwise. When neither `LARES_EVIDENCE_KEY` nor `LARES_EVIDENCE_KEY_FILE` is set
-and the PR closes an `audit:required` card, it prints
+Without that secret the gate fails closed. When neither `LARES_EVIDENCE_KEY` nor
+`LARES_EVIDENCE_KEY_FILE` is set and the PR closes an `audit:required` card, it
+prints
 
 ```
-evidence gate: skip (key)
+evidence gate: fail (key)
 neither LARES_EVIDENCE_KEY nor LARES_EVIDENCE_KEY_FILE is set in this
 environment, so the bundle at `scratch/evidence/329` cannot be verified - #329
-stay unverified and this run is not evidence of verification. Pass --require-key
-to make a missing key a failure instead, as the release check does.
+stay unverified. The gate fails closed because a check that verified nothing
+must not be green; rerun where the key is available, or pass --allow-skip-key
+to record an explicit skip instead of a verdict.
 ```
 
-and exits 0. A skip is a separate outcome from a pass, not a quieter one: it
-names the bundle it refused to read and the issues left unverified, so a merged
-PR that was never verified reads as exactly that in its CI log. `--require-key`
-restores the strict behaviour (`fail (key)`) and is what the release check uses -
-a release must not be signed off by a runner that has no key. Everything else
-stays fail-closed: with a key present, a missing, stale, unsigned or
-non-ancestor bundle fails exactly as before, and
-`tests/test_evidence_gate_skip.py` pins that as its safety case.
+and exits 1. A red check is the honest outcome: the runner proved nothing, so it
+must not report success. `--allow-skip-key` is the only way to get the third
+outcome (`evidence gate: skip (key)`, exit 0, and a
+`::warning title=evidence gate skipped (key)::` annotation under Actions); it
+exists for an operator on a laptop who wants the unverified issues named without
+turning the run red, and **CI never passes it**. The evidence job in
+`.github/workflows/ci.yml` passes `--require-key`, so a green evidence check
+there means a bundle was actually verified. With a key present, a missing, stale,
+unsigned or non-ancestor bundle fails exactly as before, and
+`tests/test_evidence_gate_skip.py` pins both the fail-closed default and the
+explicit skip as its safety case.
 
 A bundle cannot attest to the commit that contains it: adding the bundle
 changes the commit it names. So the rule is one step wider and still
