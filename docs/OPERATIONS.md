@@ -1221,7 +1221,11 @@ that can change a merge verdict: a push, a review submitted or dismissed, a
 label change, or a draft toggle. It reads the PR through the REST API and
 prints one `PASS`/`FAIL` line per rule, then `MERGE-GATE PASS|FAIL at <sha>`:
 
-- `R1 seats` - `risk:T3` needs two distinct `APPROVED` reviews at the head sha.
+- `R1 seats` - every tier needs at least one `APPROVED` review at the head sha
+  from a repo owner, member or collaborator (`MERGE_GATE_ALLOWLIST` may name
+  further logins); unknown or missing associations never count, and a PR
+  without any `risk:*` label fails closed because its tier is undecidable.
+  `risk:T3` needs two distinct such approvals.
 - `R2 security` - `risk:T3` plus `area:security|auth|secrets|deploy` needs a
   `Security:` comment naming the full head sha, not superseded by
   `Security: void`.
@@ -1231,7 +1235,10 @@ prints one `PASS`/`FAIL` line per rule, then `MERGE-GATE PASS|FAIL at <sha>`:
   `APPROVED` at that sha fails.
 - `R5 state` - not draft, has `state:merge-ready`, lacks `state:hold`.
 
-Exit status is 0 only when all five pass. The check is inert until the
+A merged PR has no labels left to gate, so `R5 state` prints
+`n/a (merged; nothing left to gate)` and the run exits 0 when `R1`-`R4` pass;
+an open PR keeps the draft/`state:merge-ready`/`state:hold` rule. Exit status
+is 0 only when all five pass. The check is inert until the
 repository ruleset adds `merge-gate` as a required status check; adding it to the
 required list before this workflow exists on `main` blocks every PR with
 "Expected — Waiting for status to be reported", so promote the workflow first.

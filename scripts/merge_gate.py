@@ -23,6 +23,19 @@ import urllib.request
 BASE = "https://api.github.com"
 OWNER_ROW = re.compile(r"^Owner approval — ([0-9a-f]{40}) — by ")
 SENSITIVE = {"area:security", "area:auth", "area:secrets", "area:deploy"}
+# A review only counts from an identity that has write access to this repo.
+# COLLABORATOR is the association the review account carries here (HugoXK-bot);
+# random contributors arrive as CONTRIBUTOR/NONE and never count.
+ALLOWED = {"OWNER", "MEMBER", "COLLABORATOR"}
+ALLOWLIST = {name for name in os.environ.get("MERGE_GATE_ALLOWLIST", "").split(",") if name}
+
+
+def authorised(item):
+    """True only for a repo owner/member/collaborator or an explicit allowlist."""
+    user = item.get("user") or {}
+    if item.get("author_association") in ALLOWED:
+        return True
+    return bool(user.get("login")) and user["login"] in ALLOWLIST
 
 
 def http_json(url, token):
@@ -75,7 +88,12 @@ def when(item):
 
 
 def approved_at(reviews, sha):
-    return [r for r in reviews if r.get("state") == "APPROVED" and r.get("commit_id") == sha]
+    return [
+        r for r in reviews
+        if r.get("state") == "APPROVED"
+        and r.get("commit_id") == sha
+        and authorised(r)
+    ]
 
 
 def changes_at(reviews, sha):
@@ -112,11 +130,12 @@ def evaluate(pr, reviews, comments):
     out = []
 
     seats = {r["user"]["login"] for r in approved_at(reviews, head)}
-    if t3:
-        out.append((len(seats) >= 2, "R1 seats",
-                    f"{len(seats)} distinct APPROVED at head (need 2)"))
+    if not any(name.startswith("risk:") for name in labels):
+        out.append((False, "R1 seats", "no risk:* label; tier undecidable"))
     else:
-        out.append((True, "R1 seats", "n/a (not risk:T3)"))
+        need = 2 if t3 else 1
+        out.append((len(seats) >= need, "R1 seats",
+                    f"{len(seats)} distinct authorised APPROVED at head (need {need})"))
 
     sensitive = bool(labels & SENSITIVE)
     if t3 and sensitive:
@@ -149,14 +168,17 @@ def evaluate(pr, reviews, comments):
     else:
         out.append((True, "R4 ordering", "no CHANGES_REQUESTED at head"))
 
-    missing = "state:merge-ready" not in labels
-    held = "state:hold" in labels
-    draft = bool(pr.get("draft"))
-    ok = not (draft or missing or held)
-    reason = "draft" if draft else ""
-    reason += ("; missing state:merge-ready" if missing else "")
-    reason += ("; state:hold" if held else "")
-    out.append((ok, "R5 state", reason or "ready, not held, not draft"))
+    if pr.get("merged"):
+        out.append((True, "R5 state", "n/a (merged; nothing left to gate)"))
+    else:
+        missing = "state:merge-ready" not in labels
+        held = "state:hold" in labels
+        draft = bool(pr.get("draft"))
+        ok = not (draft or missing or held)
+        reason = "draft" if draft else ""
+        reason += ("; missing state:merge-ready" if missing else "")
+        reason += ("; state:hold" if held else "")
+        out.append((ok, "R5 state", reason or "ready, not held, not draft"))
     return out
 
 

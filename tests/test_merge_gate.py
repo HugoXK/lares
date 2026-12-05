@@ -11,20 +11,22 @@ OTHER = "b" * 40
 T3 = ("risk:T3", "state:merge-ready")
 
 
-def review(login, state, sha=HEAD, at="2026-01-01T00:00:00Z"):
-    return {"user": {"login": login}, "state": state, "commit_id": sha, "submitted_at": at}
+def review(login, state, sha=HEAD, at="2026-01-01T00:00:00Z", assoc="MEMBER"):
+    return {"user": {"login": login}, "state": state, "commit_id": sha,
+            "submitted_at": at, "author_association": assoc}
 
 
 def comment(body, at="2026-01-01T00:00:00Z"):
     return {"body": body, "created_at": at}
 
 
-def payloads(labels=(), reviews=(), comments=(), draft=False):
+def payloads(labels=(), reviews=(), comments=(), draft=False, merged=False):
     return {
         "/repos/o/r/pulls/7": {
             "head": {"sha": HEAD},
             "labels": [{"name": n} for n in labels],
             "draft": draft,
+            "merged": merged,
         },
         "/repos/o/r/pulls/7/reviews": list(reviews),
         "/repos/o/r/issues/7/comments": list(comments),
@@ -102,6 +104,34 @@ class MergeGateRuleTests(unittest.TestCase):
         rc, out = run_main(labels=("risk:T2", "state:merge-ready"), reviews=[review("alice", "APPROVED")])
         self.assertEqual(rc, 0, out)
         self.assertIn("PASS R3 owner: n/a", out)
+
+    def test_a_pr_without_a_risk_label_fails_closed(self):
+        rc, out = run_main(labels=(), reviews=[review("alice", "APPROVED")])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R1 seats: no risk:* label; tier undecidable", out)
+
+    def test_every_tier_needs_one_authorised_approval(self):
+        rc, out = run_main(labels=("risk:T1", "state:merge-ready"), reviews=[])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R1 seats: 0 distinct authorised APPROVED at head (need 1)", out)
+
+    def test_a_contributor_approval_does_not_count(self):
+        rc, out = run_main(labels=("risk:T2", "state:merge-ready"),
+                           reviews=[review("random", "APPROVED", assoc="CONTRIBUTOR")])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R1 seats: 0 distinct", out)
+
+    def test_a_review_without_an_association_does_not_count(self):
+        bare = {"user": {"login": "alice"}, "state": "APPROVED", "commit_id": HEAD,
+                "submitted_at": "2026-01-01T00:00:00Z"}
+        rc, out = run_main(labels=("risk:T2", "state:merge-ready"), reviews=[bare])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R1 seats: 0 distinct", out)
+
+    def test_merged_pr_takes_r5_as_n_a(self):
+        rc, out = run_main(labels=("risk:T1",), reviews=[review("alice", "APPROVED")], merged=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS R5 state: n/a (merged; nothing left to gate)", out)
 
     def test_security_void_supersedes_an_earlier_anchor(self):
         labels = T3 + ("area:security",)
