@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Packaging (#271)**: `make dist` builds `dist/lares-<version>-py3-none-any.whl`
+  and `dist/lares-<version>.tar.gz` through setuptools' PEP 517 hooks, with no
+  `build` package and no network; `release-dry-run` lints the release workflow
+  and then calls that same target, so the two can never describe different
+  builds. `tests/test_packaging.py` installs the wheel into a fresh virtualenv
+  with `pip install --no-index --no-deps` and imports `lares`, `lares.cli` and
+  `lares.server`, so a wheel that reaches for an undeclared dependency or drops
+  package data fails in `make ci`.
 - **Job priority and bounded aging (#58, schema `v16`)**: `jobs.priority`
   (default `0`) orders claims ahead of FIFO, and a pending job's effective
   priority grows by one point per `LARES_QUEUE_AGING_SECONDS` waited, capped at

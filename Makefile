@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean release-dry-run
+.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -25,6 +25,7 @@ help:
 	@echo "  make docker    build the container image"
 	@echo "  make docker-run  run via docker compose"
 	@echo "  make ci        lint + tests + strict-warning tests + bench + bench-gate + bench-calibrate + coverage"
+	@echo "  make dist      build dist/lares-<version>-py3-none-any.whl and .tar.gz (no network)"
 	@echo "  make release-dry-run  lint the release workflow and build sdist + wheel locally"
 
 test:
@@ -119,14 +120,23 @@ docker-run:
 
 ci: lint sdk-check test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
 
-# #71: build the release artifacts locally and lint the release workflow. No
-# tag, no network: setuptools' PEP 517 hooks build straight from the tree, so
-# the same command works on a machine without `build` installed.
+# #271: both release artifacts from the tree, with no network and no `build`
+# package — setuptools' PEP 517 hooks are called directly. `DIST_DIR` is
+# overridable so the packaging test can build into a throwaway directory.
+DIST_DIR ?= dist
+
+dist:
+	@case "$(DIST_DIR)" in ""|"/") echo "refusing DIST_DIR='$(DIST_DIR)'"; exit 2;; esac
+	rm -rf "$(DIST_DIR)"
+	@mkdir -p "$(DIST_DIR)"
+	python3 -c "from setuptools import build_meta; print(build_meta.build_sdist('$(DIST_DIR)')); print(build_meta.build_wheel('$(DIST_DIR)'))"
+	@ls -1 "$(DIST_DIR)"
+
+# #71: lint the release workflow, then build through the `dist` target so the
+# local artifacts and the packaging test can never describe two different builds.
 release-dry-run:
 	python3 scripts/check_release_workflow.py
-	@mkdir -p dist
-	python3 -c "from setuptools import build_meta; print(build_meta.build_sdist('dist')); print(build_meta.build_wheel('dist'))"
-	@ls -1 dist
+	@$(MAKE) --no-print-directory dist
 
 clean:
 	rm -rf build dist *.egg-info .coverage htmlcov __pycache__ .ruff_cache lares.db lares.db-wal lares.db-shm
