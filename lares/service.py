@@ -16,6 +16,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import logging
 import queue
 import threading
 import time
@@ -472,10 +473,13 @@ def safety_refusal_inputs(
     }
 
 
+LOGGER = logging.getLogger("lares.service")
+
 #: How long an empty ``api_keys`` table is remembered before the server probes
 #: again (#283). Authentication has to switch on when the first key is minted,
 #: without paying a count query on every request of a deployment that never
-#: mints one.
+#: mints one. The cache is only ever used for a request that presents no key:
+#: a ``lares_`` token always probes, so its first use is fail-closed.
 API_KEY_ENABLE_POLL_SECONDS = 5.0
 
 #: What an API key may reach (#283), as ``(method, path pattern, scope)``.
@@ -503,6 +507,23 @@ def api_key_route_scope(
         if all(want == "*" or want == part for want, part in zip(pattern, parts)):
             return True, (scope or None)
     return False, None
+
+
+def _presents_api_key(headers: Mapping[str, str]) -> bool:
+    """Whether the request carries a bearer token that looks like a key (#283).
+
+    Cheap, string-only check: it decides whether the negative cache may be
+    trusted, never whether the token is valid.
+    """
+
+    for name, value in headers.items():
+        if str(name).lower() != "authorization":
+            continue
+        token = str(value).strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        return token.startswith(apikeys.KEY_PREFIX)
+    return False
 
 
 class _ApiKeyIndex(Mapping[str, Mapping[str, Any]]):
@@ -584,6 +605,7 @@ class App:
         self.api_key_store: Optional[Mapping[str, Mapping[str, Any]]] = None
         self._api_key_enabled = False
         self._api_key_probe_at = 0.0
+        self._api_key_warned = False
         self.policy = policy or Policy()
         self.repo: Repository = repository or InMemoryRepository()
         self.gateway: ModelGateway = gateway or DeterministicGateway()
@@ -2402,8 +2424,26 @@ class App:
         set_principal({})
 
     # ---------------------------------------------------------- api key auth
-    def _api_key_index(self) -> Optional[Mapping[str, Mapping[str, Any]]]:
-        """The key table as a mapping, or ``None`` while no key exists (#283)."""
+    def _api_key_index(
+        self, headers: Mapping[str, str] = {}
+    ) -> Optional[Mapping[str, Mapping[str, Any]]]:
+        """The key table as a mapping, or ``None`` while no key exists (#283).
+
+        Two rules keep switching authentication on safe:
+
+        * a request that presents a ``lares_`` token never trusts the negative
+          cache: its first use probes the table at once, so a key minted a
+          moment ago authenticates immediately and a token the empty table
+          cannot contain is refused instead of being served as the local
+          admin (fail closed);
+        * an empty table is announced once, at warning level, because that is
+          the deployment's local-admin mode.
+
+        Deleting every key row and restarting therefore returns the service to
+        that local-admin mode, announced by the same warning; a deployment
+        that must never serve unauthenticated requests runs with a static
+        token.
+        """
 
         if self.api_key_store is not None:
             return self.api_key_store
@@ -2412,15 +2452,34 @@ class App:
             return None
         if self._api_key_enabled:
             return _ApiKeyIndex(self.repo)
-        now = time.time()
-        if now - self._api_key_probe_at < API_KEY_ENABLE_POLL_SECONDS:
-            return None
-        self._api_key_probe_at = now
+        presents_key = _presents_api_key(headers)
+        if not presents_key:
+            now = time.time()
+            if now - self._api_key_probe_at < API_KEY_ENABLE_POLL_SECONDS:
+                return None
+            self._api_key_probe_at = now
         row = self.repo._fetchone("SELECT COUNT(*) AS n FROM api_keys")
         if row is None or not int(row["n"] or 0):
+            self._announce_local_admin()
+            if presents_key:
+                # Fail closed: the presented key cannot exist, so hand the
+                # lookup an empty index and let it answer ``invalid_key``.
+                return _ApiKeyIndex(self.repo)
             return None
         self._api_key_enabled = True
         return _ApiKeyIndex(self.repo)
+
+    def _announce_local_admin(self) -> None:
+        """Say once that an empty ``api_keys`` table means local admin (#283)."""
+
+        if self._api_key_warned:
+            return
+        self._api_key_warned = True
+        LOGGER.warning(
+            "api_keys is empty: requests without a bearer token are served as "
+            "the local admin. Mint a key (`lares keys create`) or run with a "
+            "static token to require authentication."
+        )
 
     def _authenticate(
         self, headers: Mapping[str, str]
@@ -2432,7 +2491,7 @@ class App:
             static_token=self.token,
             auth_secret=self.auth_secret,
             oidc_verifier=self.oidc_verifier,
-            api_key_store=self._api_key_index(),
+            api_key_store=self._api_key_index(dict(headers)),
         )
 
     def _authorise_key(self, method: str, parts: Sequence[str]) -> None:

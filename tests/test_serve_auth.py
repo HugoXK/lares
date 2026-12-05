@@ -110,6 +110,31 @@ class ServeAuthTests(unittest.TestCase):
         self.assertEqual(payload["key_prefix"], record["key_prefix"])
         self.assertEqual(payload["scopes"], ["memory:read"])
 
+    def test_a_presented_key_never_trusts_the_empty_table_cache(self):
+        # The first unauthenticated request primes the 5s negative cache; a key
+        # minted a moment later must still authenticate on its first use.
+        self.assertEqual(self.memories()[0], 200)
+        token, record = self.mint("memory:read")
+        status, payload = self.memories(token)
+        self.assertEqual(status, 200, payload)
+        self.assertIsNotNone(self.stored(record["key_prefix"])["last_used_at"])
+        self.assertEqual(len(self.used_events()), 1)
+
+    def test_a_ghost_key_in_the_window_is_refused_not_served_as_local_admin(self):
+        self.assertEqual(self.memories()[0], 200)  # primes the negative cache
+        ghost = "lares_%s_%s" % ("e" * 12, "B" * 43)
+        status, payload = self.memories(ghost)
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"]["code"], "invalid_key")
+
+    def test_an_empty_key_table_is_announced_once(self):
+        with self.assertLogs("lares.service", level="WARNING") as captured:
+            self.assertEqual(self.memories()[0], 200)
+            self.assertEqual(self.memories()[0], 200)
+        messages = [record.getMessage() for record in captured.records]
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("local admin", messages[0])
+
     def test_unknown_key_is_invalid_key(self):
         # One real key turns authentication on, so the ghost below is rejected
         # rather than falling into the local-admin default.

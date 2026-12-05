@@ -96,6 +96,21 @@ class KeysCliTests(unittest.TestCase):
             ["memory:read", "chat:read"],
         )
 
+    def test_a_rotate_that_cannot_insert_keeps_the_old_key_usable(self):
+        # Mint-then-revoke: a replacement that cannot be stored must leave the
+        # old key alive, never a revoked key and no successor.
+        old = self.create("memory:read")
+        old_prefix, _ = apikeys.parse_key(old)
+        with mock.patch(
+            "lares.store.create_key_record",
+            side_effect=RuntimeError("database is locked"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.run_cli("rotate", "--prefix", old_prefix)
+        (row,) = self.rows()
+        self.assertEqual(row["key_prefix"], old_prefix)
+        self.assertIsNone(row["revoked_at"])
+
     def test_rotate_of_an_unknown_prefix_fails_without_writing(self):
         code, out, err = self.run_cli("rotate", "--prefix", "0" * 12)
         self.assertEqual((code, out), (2, ""))

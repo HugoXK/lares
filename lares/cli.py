@@ -766,9 +766,9 @@ def _keys(args: argparse.Namespace) -> int:
             return 0
 
         if args.action == "rotate":
-            # Rotate is revoke-then-mint with the old row's scopes: a new key
-            # must never be wider than the one it replaces.
-            revoke_key(repository, tenant_id=tenant, key_id=target["id"])
+            # A new key must never be wider than the one it replaces, so the
+            # replacement keeps the old row's scopes. The revocation itself
+            # happens only after the new row is stored (below).
             requested = list(target["scopes"])
         name = getattr(args, "name", "") if args.action == "create" else ""
         for attempt in range(3):
@@ -787,6 +787,13 @@ def _keys(args: argparse.Namespace) -> int:
                     raise
                 continue
             break
+        if args.action == "rotate":
+            # Mint-then-revoke: the replacement is already stored, so retiring
+            # the old key here cannot strand the operator with a revoked key and
+            # no successor. If this call fails the process stops before the new
+            # secret is shown, leaving a row nobody can use and the old key in
+            # the operator's hands.
+            revoke_key(repository, tenant_id=tenant, key_id=target["id"])
         # The minted key is shown exactly once, to the operator, over stdout; it
         # is never logged, persisted or sent anywhere else. Stdout is the
         # delivery channel here (the same contract as `gh auth token`), so the
