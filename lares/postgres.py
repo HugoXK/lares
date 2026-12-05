@@ -629,7 +629,14 @@ class PostgresRepository(SqliteRepository):
         # #224 review: one drift line per version per open, not per migrate.
         self._reported_drift: set[int] = set()
         if apply_migrations:
-            self._migrate()
+            try:
+                self._migrate()
+            except BaseException:
+                # A refused migration leaves an unusable repository; do not
+                # leak the pool (or its server-side advisory lock) on the way
+                # out. ``close`` never raises, so the original error survives.
+                self._connections.close()
+                raise
 
     # ------------------------------------------------------------- connection
     @contextmanager
@@ -748,9 +755,17 @@ class PostgresRepository(SqliteRepository):
                 for step in registry:
                     if not step.postgres_statements or step.version <= current:
                         continue
-                    step.up(cursor)
-                    self._record_postgres_migration(cursor, step.version)
-                    step.post_check(cursor)
+                    # #397 review: ``autocommit`` commits each statement, so
+                    # recording before the check made a refused shape durable:
+                    # the next open saw MAX(version) at the step and skipped it.
+                    # The step now runs its SQL, proves the post-condition and
+                    # only then records the row, all inside one explicit
+                    # transaction. A refused step leaves neither its effects
+                    # nor its version behind.
+                    with connection.transaction():
+                        step.up(cursor)
+                        step.post_check(cursor)
+                        self._record_postgres_migration(cursor, step.version)
                 self._report_postgres_schema_drift(cursor)
 
     def _ensure_checksum_column(self, cursor: Any) -> None:
