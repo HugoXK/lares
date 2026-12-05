@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Snapshot prune (#393)**: `lares backup prune --out DIR` reclaims
+  content-addressed blobs no manifest names any more, plus temporaries from a
+  crashed snapshot, and deletes nothing unless `--prune` (or
+  `LARES_BACKUP_PRUNE=1`) is passed; `--dry-run` lists and removes none. Grace
+  is measured on each file's own mtime, a missing or broken `snapshot.json`
+  fails closed with zero deletions, and deletion holds the same lock `snapshot`
+  publishes under with a re-check on every candidate right before it is
+  unlinked, so a blob a concurrent snapshot re-promoted survives the sweep.
 - **Currency-safe ledger aggregation (#4)**: a ledger row already carries the
   currency of the price card that billed it; `usage_totals`, `lares usage
   report`, and `lares audit usage` now key every bucket by
@@ -45,6 +53,18 @@ record.
   one provider call and every caller receives that result. A hit is still
   served while the embedding circuit breaker is open, and a provider failure is
   counted once per flight rather than once per waiter.
+- **Admission control and saturation shedding (#60)**: turns behind a global
+  in-flight cap with a per-tenant share get an immediate `429 overloaded`
+  instead of queueing, and three consecutive slow turns narrow the cap while
+  the service is saturated, restoring it only after the newest sample has
+  stayed below threshold for the configured cooldown — time on the service
+  clock rather than a sample count, and renewed heat restarts that cooldown.
+  One outlier cannot shed every model turn. Every route that spends a
+  model turn passes admission: native message and regenerate, the native
+  stream, and both arms of `POST /v1/chat/completions`; reads, `/health`,
+  `/ready` and `/metrics` stay available. The refusal is the documented error
+  envelope, carries `Retry-After`, and `/health` plus `x-lares-degraded`
+  publish the phase.
 - **Queue audit and claim-wait latency (#58)**: `lares audit jobs [--tenant]
   [--json]` prints depth per state, pending depth per priority, the oldest
   pending wait, and the dead-letter count. `Repository.job_aging()` returns

@@ -28,6 +28,27 @@ def _as_keys(value: Any) -> List[str]:
     return [item.strip() for item in values if isinstance(item, str) and item.strip()]
 
 
+_FALSE_FLAGS = frozenset(("false", "0", "no", "off"))
+_TRUE_FLAGS = frozenset(("true", "1", "yes", "on"))
+
+
+def _flag(value: Any) -> bool:
+    """Read a boolean flag, lenient on shape but closed on malformed strings.
+
+    A hand-edited or exported card can carry ``"false"`` or ``"0"`` instead of
+    a JSON boolean; truthiness would read those as enabled. Known spellings
+    decide explicitly, and any other string keeps its ordinary truthiness.
+    """
+
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _FALSE_FLAGS:
+            return False
+        if lowered in _TRUE_FLAGS:
+            return True
+    return bool(value)
+
+
 def _as_enabled(raw: Dict[str, Any]) -> int:
     """Honour ``enabled``, then ``disabled``/``disable``; default to active.
 
@@ -37,10 +58,10 @@ def _as_enabled(raw: Dict[str, Any]) -> int:
     """
 
     if "enabled" in raw:
-        return 1 if raw.get("enabled") else 0
+        return 1 if _flag(raw.get("enabled")) else 0
     for field in ("disabled", "disable"):
         if field in raw:
-            return 0 if raw.get(field) else 1
+            return 0 if _flag(raw.get(field)) else 1
     return 1
 
 

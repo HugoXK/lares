@@ -40,6 +40,26 @@ class EnabledFlagTests(unittest.TestCase):
     def test_absent_flags_default_to_active(self):
         self.assertEqual(_entry()["enabled"], 1)
 
+    def test_string_false_flags_disable(self):
+        for value in ("false", "FALSE", " 0 ", "no", "off"):
+            with self.subTest(enabled=value):
+                self.assertEqual(_entry(enabled=value)["enabled"], 0)
+        for value in ("false", "0", "no", "off"):
+            with self.subTest(disabled=value):
+                self.assertEqual(_entry(disabled=value)["enabled"], 1)
+
+    def test_string_true_flags_enable(self):
+        for value in ("true", "TRUE", " 1 ", "yes", "on"):
+            with self.subTest(enabled=value):
+                self.assertEqual(_entry(enabled=value)["enabled"], 1)
+        for value in ("true", "1", "yes", "on"):
+            with self.subTest(disabled=value):
+                self.assertEqual(_entry(disabled=value)["enabled"], 0)
+
+    def test_other_strings_keep_their_truthiness(self):
+        self.assertEqual(_entry(enabled="maybe")["enabled"], 1)
+        self.assertEqual(_entry(disabled="maybe")["enabled"], 0)
+
 
 class KeyToleranceTests(unittest.TestCase):
     """A hand-edited card must never crash the import on a bad key type."""

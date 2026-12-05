@@ -81,6 +81,13 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "is no user column to select on, and sweep must never silently disable "
         "a tenant's live keys. Revocation is an explicit admin action (#7 P05a-2)"
     ),
+    # #58 / #397: the deficit round-robin balances. One row per tenant and no
+    # user column: the credits decide claim *order*, so there is no subject row
+    # to erase and dropping the table costs fairness, not data.
+    "queue_tenants": (
+        "per-tenant fairness credits (tenant_id, deficit, updated_at); one row "
+        "per tenant, no user column and no subject content (#58)"
+    ),
     "webhook_endpoints": (
         "tenant-scoped delivery configuration (URL, subscriptions, signing key); "
         "it has no user column, so it is not the subject's row. The deliveries "
@@ -156,6 +163,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "to return for one subject"
     ),
     "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
+    # #58 / #397: derived scheduling state; nothing to return for a subject.
+    "queue_tenants": (
+        "per-tenant deficit counters that only order claims; they hold no "
+        "subject record, so there is no section to export (#58)"
+    ),
     "jobs": (
         "internal durable work record: erase clears it (#174), but export does "
         "not carry a subject's queued work"

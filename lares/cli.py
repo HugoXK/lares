@@ -2113,12 +2113,18 @@ def _backup(args: argparse.Namespace) -> int:
     """Take one consistent database snapshot."""
 
     from .backup import BackupError, snapshot
+    from .backup import prune as prune_snapshots
 
     try:
         if args.action == "snapshot":
             report = snapshot(args.database, args.out)
+        elif args.action == "prune":
+            remove = bool(args.prune) or os.environ.get("LARES_BACKUP_PRUNE") == "1"
+            report = prune_snapshots(
+                args.out, delete=remove, dry_run=bool(args.dry_run)
+            )
         else:
-            print("usage: lares backup {snapshot}", file=sys.stderr)
+            print("usage: lares backup {snapshot,prune}", file=sys.stderr)
             return 2
     except BackupError as error:
         print(f"backup failed: {error}", file=sys.stderr)
@@ -2128,6 +2134,32 @@ def _backup(args: argparse.Namespace) -> int:
         return 1
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if args.action == "prune":
+        if report.get("locked"):
+            print("prune skipped: another run holds the lock")
+            return 0
+        mode = "prune (dry run)" if report.get("dry_run") else "prune"
+        print(
+            f"{mode}: {len(report['candidates'])} candidate(s), "
+            f"{len(report['deleted'])} deleted"
+        )
+        for path in report["candidates"]:
+            print(path)
+        if report.get("skipped"):
+            print(
+                f"{len(report['skipped'])} candidate(s) kept: re-checked just "
+                "before removal and no longer stale or unreferenced"
+            )
+        if (
+            report["candidates"]
+            and not report["deleted"]
+            and not report.get("dry_run")
+        ):
+            print(
+                "nothing removed: pass --prune (or LARES_BACKUP_PRUNE=1) to delete",
+                file=sys.stderr,
+            )
         return 0
     # ``ok`` belongs to the actions that report a verdict (verify, drill); a
     # snapshot either wrote a manifest or raised, so printing a fabricated
@@ -2179,6 +2211,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     backup_snapshot.add_argument("--database", required=True)
     backup_snapshot.add_argument("--out", required=True)
     backup_snapshot.add_argument("--json", action="store_true")
+    backup_prune = backup_sub.add_parser(
+        "prune", help="delete unreferenced snapshot blobs and stale temporaries"
+    )
+    backup_prune.add_argument("--out", required=True)
+    backup_prune.add_argument(
+        "--prune", action="store_true", help="actually delete (default: report only)"
+    )
+    backup_prune.add_argument("--dry-run", action="store_true")
+    backup_prune.add_argument("--json", action="store_true")
     subparsers.add_parser("demo", help="run the end-to-end reference demo")
     ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
     ask_parser.add_argument("query", nargs="+")

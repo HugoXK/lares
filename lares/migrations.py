@@ -489,11 +489,22 @@ MIGRATION_V16_JOBS = (
     "ON jobs(status, tenant_id, available_at)",
 )
 
-# v17 (#31 slice 1): Tavern world-info entries as rows. The table and index are
+#: v17: per-tenant deficit counters for claim fairness (#58). ``deficit`` is
+#: credits, not a queue: a tenant gains one per rotation and loses one per
+#: claim, so it accumulates a claim on future turns instead of restarting each
+#: tick. A tenant with no row is treated as 0 and created on its first claim.
+MIGRATION_V17_QUEUE_TENANTS = (
+    "CREATE TABLE IF NOT EXISTS queue_tenants ("
+    "tenant_id TEXT PRIMARY KEY, "
+    "deficit REAL NOT NULL DEFAULT 0, "
+    "updated_at REAL NOT NULL DEFAULT 0)"
+)
+
+# v18 (#31 slice 1): Tavern world-info entries as rows. The table and index are
 # written once and both dialects run that same text, so a column cannot exist on
 # one adapter and be missing on the other. The version lives in one constant:
-# the slice that loses the race for 17 moves one line and rebases.
-LORE_MIGRATION_VERSION = 17
+# the slice that loses the race for 18 moves one line and rebases.
+LORE_MIGRATION_VERSION = 18
 LORE_ENTRIES_TABLE_SQL = (
     "CREATE TABLE IF NOT EXISTS lore_entries ("
     "id TEXT PRIMARY KEY,"
@@ -513,8 +524,8 @@ LORE_ENTRIES_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_lore_entries_character "
     "ON lore_entries(character_id, priority DESC, ordinal ASC)"
 )
-POSTGRES_V17_LORE = (LORE_ENTRIES_TABLE_SQL, LORE_ENTRIES_INDEX_SQL)
-MIGRATION_V17_LORE = ";\n".join(POSTGRES_V17_LORE) + ";"
+POSTGRES_V18_LORE = (LORE_ENTRIES_TABLE_SQL, LORE_ENTRIES_INDEX_SQL)
+MIGRATION_V18_LORE = ";\n".join(POSTGRES_V18_LORE) + ";"
 
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
@@ -600,7 +611,13 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "CREATE INDEX IF NOT EXISTS idx_jobs_tenant "
         "ON jobs(status, tenant_id, available_at)",
     ),
-    LORE_MIGRATION_VERSION: POSTGRES_V17_LORE,
+    17: (
+        "CREATE TABLE IF NOT EXISTS queue_tenants ("
+        "tenant_id TEXT PRIMARY KEY, "
+        "deficit DOUBLE PRECISION NOT NULL DEFAULT 0, "
+        "updated_at DOUBLE PRECISION NOT NULL DEFAULT 0)",
+    ),
+    18: POSTGRES_V18_LORE,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -921,6 +938,163 @@ def _memory_timeline_exists(conn: Any) -> None:
         raise RuntimeError(f"migration 15 post-check: missing {missing}")
 
 
+#: v17's exact shipped shape. ``CREATE TABLE IF NOT EXISTS`` is a no-op when
+#: any table already carries the name, so the post-check cannot trust the name:
+#: the claim path needs a text key, non-null real counters and their defaults.
+_QUEUE_TENANT_COLUMNS = ("tenant_id", "deficit", "updated_at")
+_QUEUE_TENANT_SQLITE_TYPES = {
+    "tenant_id": "TEXT",
+    "deficit": "REAL",
+    "updated_at": "REAL",
+}
+_QUEUE_TENANT_POSTGRES_TYPES = {
+    "tenant_id": "text",
+    "deficit": "double precision",
+    "updated_at": "double precision",
+}
+
+
+def _queue_tenant_zero_default(value: Any) -> bool:
+    """Whether a catalog default is the shipped ``DEFAULT 0``.
+
+    SQLite hands back the declaration text (``"0"``); Postgres hands back an
+    expression that may keep a cast (``"0"`` or ``"'0'::double precision"``).
+    Both are the same default, so compare the numeric value instead of text.
+    """
+
+    if value is None:
+        return False
+    text = str(value).strip()
+    if "::" in text:
+        text = text.split("::", 1)[0].strip()
+    text = text.strip("()").strip("'\"")
+    try:
+        return float(text) == 0.0
+    except ValueError:
+        return False
+
+
+def _queue_tenant_shape_problems(
+    actual_types: Dict[str, str],
+    not_null: Dict[str, bool],
+    defaults: Dict[str, Any],
+    primary_key: Sequence[str],
+    expected_types: Dict[str, str],
+) -> List[str]:
+    """Every way a pre-existing ``queue_tenants`` differs from v17's shape.
+
+    Extra columns are refused as well: the shipped step creates exactly these
+    three, so an unrelated column means the table came from somewhere else and
+    its writer may not satisfy the claim path's ``ON CONFLICT(tenant_id)``.
+    """
+
+    problems = [
+        f"queue_tenants.{column}"
+        for column in _QUEUE_TENANT_COLUMNS
+        if column not in actual_types
+    ]
+    problems.extend(
+        f"queue_tenants.{column} (unexpected column)"
+        for column in sorted(set(actual_types) - set(_QUEUE_TENANT_COLUMNS))
+    )
+    for column, expected in expected_types.items():
+        if column not in actual_types:
+            continue
+        if actual_types[column] != expected:
+            problems.append(
+                f"queue_tenants.{column} has type {actual_types[column]!r}, "
+                f"expected {expected!r}"
+            )
+        if column == "tenant_id":
+            continue
+        if not not_null.get(column):
+            problems.append(f"queue_tenants.{column} must be NOT NULL")
+        if not _queue_tenant_zero_default(defaults.get(column)):
+            problems.append(f"queue_tenants.{column} must default to 0")
+    if list(primary_key) != ["tenant_id"]:
+        problems.append(
+            f"queue_tenants primary key is {list(primary_key)!r}, "
+            "expected ['tenant_id']"
+        )
+    return problems
+
+
+def _queue_tenants_exists(conn: Any) -> None:
+    """v17 post-check: the deficit table exists with the shipped shape.
+
+    The step is one ``CREATE TABLE IF NOT EXISTS``, so a database that already
+    had a table by that name would look migrated while missing a primary key,
+    a type or a default the claim path writes through. Read columns, declared
+    types, nullability, defaults and the primary key on both dialects; an
+    unrelated extra column is refused too, because only the shipped step
+    creates this table and its writer expects exactly these three columns.
+    """
+
+    if hasattr(conn, "executescript"):
+        rows = list(conn.execute("PRAGMA table_info(queue_tenants)"))
+        if not rows:
+            raise RuntimeError(
+                "migration 17 post-check: missing ['queue_tenants']"
+            )
+        actual_types = {
+            str(row[1]): str(row[2]).strip().upper() for row in rows
+        }
+        not_null = {str(row[1]): bool(row[3]) for row in rows}
+        defaults = {str(row[1]): row[4] for row in rows}
+        primary_key = [
+            str(row[1]) for row in sorted(rows, key=lambda row: row[5]) if row[5]
+        ]
+        expected_types = _QUEUE_TENANT_SQLITE_TYPES
+    else:
+        conn.execute(
+            "SELECT column_name, data_type, is_nullable, column_default "
+            "FROM information_schema.columns "
+            "WHERE table_schema = current_schema() "
+            "AND table_name = 'queue_tenants' "
+            "ORDER BY ordinal_position"
+        )
+        rows = conn.fetchall()
+        if not rows:
+            raise RuntimeError(
+                "migration 17 post-check: missing ['queue_tenants']"
+            )
+        actual_types = {
+            str(row["column_name"]): str(row["data_type"]).strip().lower()
+            for row in rows
+        }
+        not_null = {
+            str(row["column_name"]): row["is_nullable"] == "NO" for row in rows
+        }
+        defaults = {
+            str(row["column_name"]): row["column_default"] for row in rows
+        }
+        # ``information_schema`` has the columns but not the column order of a
+        # multi-column key; pg_constraint plus WITH ORDINALITY keeps it.
+        conn.execute(
+            "SELECT a.attname AS column_name "
+            "FROM pg_constraint AS c "
+            "JOIN pg_class AS t ON t.oid = c.conrelid "
+            "JOIN pg_namespace AS n ON n.oid = t.relnamespace "
+            "JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) "
+            "ON TRUE "
+            "JOIN pg_attribute AS a "
+            "ON a.attrelid = t.oid AND a.attnum = k.attnum "
+            "WHERE n.nspname = current_schema() "
+            "AND t.relname = 'queue_tenants' AND c.contype = 'p' "
+            "ORDER BY k.ord"
+        )
+        primary_key = [str(row["column_name"]) for row in conn.fetchall()]
+        expected_types = _QUEUE_TENANT_POSTGRES_TYPES
+
+    problems = _queue_tenant_shape_problems(
+        actual_types, not_null, defaults, primary_key, expected_types
+    )
+    if problems:
+        raise RuntimeError(
+            "migration 17 post-check: " + "; ".join(problems)
+        )
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -937,13 +1111,12 @@ def _outbox_tables_exist(conn: Any) -> None:
         raise RuntimeError(f"migration 8 post-check: missing table(s) {missing}")
 
 
-# The head the registry must reach. The number is a named constant (#31): the
-# registry that lost its last step would otherwise validate against its own
-# length and migrate a database that is quietly one version short (#232 pin 5).
-# Bumping the schema means adding the step *and* moving this number; one edit
-# alone fails loudly on every use, and a slice that loses the race for the next
-# free number moves exactly this literal.
-SCHEMA_VERSION = LORE_MIGRATION_VERSION
+# The head the registry must reach. It is a literal, deliberately: a registry
+# that lost its last step would otherwise validate against its own length and
+# migrate a database that is quietly one version short (#232 pin 5). Bumping the
+# schema means adding the step *and* moving this number; one edit alone fails
+# loudly on every use.
+SCHEMA_VERSION = 18
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1037,9 +1210,16 @@ STEPS: Tuple[Migration, ...] = (
         sqlite_up=_sqlite_up_v16,
     ),
     Migration(
+        17,
+        "queue tenant deficits",
+        (MIGRATION_V17_QUEUE_TENANTS,),
+        POSTGRES_MIGRATION_STEPS[17],
+        check_fn=_queue_tenants_exists,
+    ),
+    Migration(
         LORE_MIGRATION_VERSION,
         "lore entries",
-        (MIGRATION_V17_LORE,),
+        (MIGRATION_V18_LORE,),
         POSTGRES_MIGRATION_STEPS[LORE_MIGRATION_VERSION],
     ),
 )

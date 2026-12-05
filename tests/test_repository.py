@@ -101,6 +101,28 @@ class RepositoryContract:
         )
         self.assertEqual(self.repo.list_lore_entries(character + "_missing"), [])
 
+    def test_lore_enabled_flag_persists_through_the_card_mapping(self):
+        # #399 review B1: the mapping and the store must agree on ``enabled``
+        # after a write/read, not only inside the mapping itself.
+        character = "lar_lore_flags_" + self.id().rsplit(".", 1)[-1]
+        card = {
+            "spec": "chara_card_v2",
+            "data": {
+                "character_book": {
+                    "entries": [
+                        {"content": "on", "insertion_order": 2, "enabled": True},
+                        {"content": "off", "insertion_order": 1, "enabled": False},
+                    ]
+                }
+            },
+        }
+        self.repo.save_lore_entries(character, entries_from_card(card))
+        rows = self.repo.list_lore_entries(character)
+        self.assertEqual(
+            [(row["content"], row["enabled"]) for row in rows],
+            [("on", 1), ("off", 0)],
+        )
+
     def test_memory_pattern_roundtrip_and_normalisation(self):
         first = self.repo.save_memory_pattern(
             {"user_id": "keeper", "pattern": "  My   Address  "}
@@ -1442,7 +1464,7 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
         return int(row[0])
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 17)
+        self.assertEqual(self.repo.schema_version(), 18)
 
     def test_erase_succeeds_without_outbox_tables(self):
         # A database upgraded from before the outbox slice has schema v7 but
@@ -2026,7 +2048,7 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
 
         repo.migrate()
 
-        self.assertEqual(repo.schema_version(), 17)
+        self.assertEqual(repo.schema_version(), 18)
         status = repo.schema_status()
         self.assertEqual(status["pending_steps"], 0)
         self.assertEqual(status["outbox_tables"], ["outbox", "outbox_consumers"])
@@ -2050,8 +2072,9 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
         status = repo.schema_status()
 
         self.assertEqual(status["schema_version"], 7)
-        self.assertEqual(status["latest_version"], 17)
-        self.assertEqual(status["pending_steps"], 10)
+        self.assertEqual(status["latest_version"], 18)
+        # 8..18: one more pending step than the v17 ladder had.
+        self.assertEqual(status["pending_steps"], 11)
         self.assertEqual(status["outbox_tables"], [])
 
 
@@ -2077,7 +2100,7 @@ class PatternSchemaMigrationTests(unittest.TestCase):
 
             repo.migrate()
             self.assertEqual(
-                (repo.schema_version(), repo.pending_migrations()), (17, [])
+                (repo.schema_version(), repo.pending_migrations()), (18, [])
             )
             self.assertIn("memory_patterns", self._tables(repo))
             repo.close()
@@ -2085,7 +2108,7 @@ class PatternSchemaMigrationTests(unittest.TestCase):
             reopened = SqliteRepository(path)
             self.addCleanup(reopened.close)
             self.assertEqual(
-                (reopened.schema_version(), reopened.pending_migrations()), (17, [])
+                (reopened.schema_version(), reopened.pending_migrations()), (18, [])
             )
             self.assertIn("memory_patterns", self._tables(reopened))
 

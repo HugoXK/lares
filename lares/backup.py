@@ -24,6 +24,16 @@ snapshot into that same directory adds its own ``snapshot-<sha256>.db``,
 repoints ``snapshot.json`` at it, and leaves the old blob in place untouched —
 delete it when its manifest is no longer needed.
 
+``prune`` is the only thing that removes a file from a snapshot directory.
+It is off unless asked for (``lares backup prune --prune`` or
+``LARES_BACKUP_PRUNE=1``) and never runs as a side effect of ``snapshot``.
+Its grace window is measured on the blob's **own mtime**, not on a timestamp
+remembered from the promote: a blob promoted five minutes ago is still
+untouchable for the full window even when the manifest no longer names it,
+because the snapshot that wrote it may be the one in flight. It refuses to
+run at all when the authority — ``snapshot.json`` — is missing, unparsable,
+or names a file that is not there, so a prune can never run blind.
+
 The module is stdlib only.
 """
 
@@ -33,6 +43,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -48,6 +59,22 @@ SQLITE_DATA_PREFIX = "snapshot-"
 SQLITE_DATA_SUFFIX = ".db"
 
 POSTGRES_DATA_NAME = "snapshot.dump"
+
+LOCK_NAME = ".snapshot.lock"
+
+#: A demoted blob is untouchable for one day after the promote that made it
+#: unreferenced; the window covers an operator who still holds its manifest and
+#: a verify that is already running against that manifest.
+DEFAULT_BLOB_GRACE_SECONDS = 24 * 60 * 60.0
+#: A crash before the rename leaves a temporary behind; one hour is far longer
+#: than any snapshot this module takes and short enough to reclaim disk soon.
+DEFAULT_TMP_GRACE_SECONDS = 60 * 60.0
+#: A lock older than this is considered abandoned and may be broken.
+DEFAULT_LOCK_STALE_SECONDS = 10 * 60.0
+
+_BLOB_NAME = re.compile(r"^snapshot-[0-9a-f]{64}\.(?:db|dump)$")
+_TMP_NAME = re.compile(r"^snapshot(?:-|\.dump\.)tmp-[^/]*$")
+_MANIFEST_TMP_NAME = re.compile(r"^snapshot\.json\.tmp-[^/]*$")
 
 _STAMP_COLUMNS = (
     "updated_at",
@@ -179,8 +206,6 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
     data_sha256 = _file_sha256(temporary)
     data_name = sqlite_data_name(data_sha256)
     data_path = os.path.join(out_dir, data_name)
-    os.replace(temporary, data_path)
-    os.chmod(data_path, 0o600)
     manifest = {
         "format": BACKUP_FORMAT,
         "kind": "sqlite",
@@ -196,7 +221,26 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
         "data_size": data_size,
         "data_sha256": data_sha256,
     }
-    return _write_manifest(out_dir, manifest)
+    # Promote and publish under the same lock the sweep deletes under: a sweep
+    # that is between its stat pass and its unlinks cannot be interleaved with a
+    # manifest that names the path it is about to remove. There is no bounded
+    # fallback: a snapshot that cannot get the lock waits, breaking only a
+    # stale one, because publishing without it is what lets a sweep remove the
+    # blob that ``snapshot.json`` is about to name.
+    token = _acquire_lock(
+        out_dir,
+        now=None,
+        stale_seconds=DEFAULT_LOCK_STALE_SECONDS,
+        wait_seconds=None,
+    )
+    if token is None:  # pragma: no cover - ``wait_seconds=None`` cannot time out
+        raise BackupError(f"cannot acquire the snapshot lock in {out_dir}")
+    try:
+        os.replace(temporary, data_path)
+        os.chmod(data_path, 0o600)
+        return _write_manifest(out_dir, manifest)
+    finally:
+        _release_lock(out_dir, token)
 
 def _sqlite_path(database: str) -> str:
     """Resolve the URL forms the CLI accepts to a filesystem path."""
@@ -401,3 +445,301 @@ def _isoformat(timestamp: float) -> str:
 
 def _quote_sqlite(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+
+def prune(
+    out_dir: str,
+    *,
+    delete: bool = False,
+    dry_run: bool = False,
+    grace_seconds: Optional[float] = None,
+    tmp_grace_seconds: Optional[float] = None,
+    stale_lock_seconds: Optional[float] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """List, and only on request remove, files no manifest can still need.
+
+    ``delete`` is the explicit switch; when it is false this is a report. A
+    ``dry_run`` report never unlinks, whatever ``delete`` says. ``out_dir`` is
+    resolved and its authority is read **first**: a missing, unparsable, or
+    dangling ``snapshot.json`` raises :class:`BackupError` and deletes nothing.
+
+    The grace window is measured from the file's own ``st_mtime``, not from any
+    timestamp remembered at promote time. That is deliberate: a snapshot that
+    is still being written has a fresh temporary and a freshly promoted blob,
+    both younger than the window, so a concurrent sweep cannot delete the dump a
+    live run is about to publish even if it has taken the lock over as stale.
+
+    Deleting holds the sweep lock that :func:`snapshot` publishes under, and
+    every candidate is re-checked immediately before it is unlinked
+    (:func:`_still_reclaimable`): the name is compared with the authority as it
+    reads *then*, and the file's mtime is read again, so a blob re-promoted
+    after the stat pass is kept. Report-only and ``dry_run`` never take the lock
+    over and never remove one: they unlink nothing at all, including a stale
+    lock left by a crashed run.
+
+    Only regular files whose names match ``snapshot-<64 hex>.db|.dump`` (blobs),
+    ``snapshot[-.]tmp-...`` and ``snapshot.json.tmp-...`` (crash temporaries) are
+    ever considered; the manifest, the lock, and the blob the manifest names are
+    always kept.
+    """
+
+    out_dir = os.path.abspath(os.fspath(out_dir))
+    now_value = time.time() if now is None else float(now)
+    grace = (
+        DEFAULT_BLOB_GRACE_SECONDS
+        if grace_seconds is None
+        else max(0.0, float(grace_seconds))
+    )
+    tmp_grace = (
+        DEFAULT_TMP_GRACE_SECONDS
+        if tmp_grace_seconds is None
+        else max(0.0, float(tmp_grace_seconds))
+    )
+    stale_after = (
+        DEFAULT_LOCK_STALE_SECONDS
+        if stale_lock_seconds is None
+        else float(stale_lock_seconds)
+    )
+
+    manifest = _read_authority(out_dir)
+    data_file = manifest["data_file"]
+    if not os.path.isfile(os.path.join(out_dir, data_file)):
+        raise BackupError(
+            f"{MANIFEST_NAME} names {data_file}, which is not in {out_dir}; "
+            "refusing to prune while the authority is broken"
+        )
+
+    report: Dict[str, Any] = {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "locked": False,
+        "candidates": [],
+        "deleted": [],
+        "skipped": [],
+        "grace_seconds": grace,
+        "tmp_grace_seconds": tmp_grace,
+    }
+
+    # A report must not change the directory, and a stale lock is part of the
+    # directory: only a run that deletes takes (or breaks) the lock.
+    token: Optional[str] = None
+    if delete and not dry_run:
+        token = _acquire_lock(
+            out_dir, now=now_value, stale_seconds=stale_after, wait_seconds=0.0
+        )
+        if token is None:
+            # A live run owns the directory. Skipping is the safe answer and the
+            # caller must not see a failure for a busy backup; the next sweep
+            # gets it.
+            report["locked"] = True
+            return report
+
+    try:
+        try:
+            names = sorted(os.listdir(out_dir))
+        except OSError as exc:
+            raise BackupError(f"cannot list {out_dir}: {exc}") from exc
+        candidates: List[str] = []
+        for name in names:
+            if name in (MANIFEST_NAME, LOCK_NAME, data_file):
+                continue
+            path = os.path.join(out_dir, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            age = now_value - info.st_mtime
+            if _BLOB_NAME.match(name):
+                if age < grace:
+                    continue
+            elif _TMP_NAME.match(name) or _MANIFEST_TMP_NAME.match(name):
+                if age < tmp_grace:
+                    continue
+            else:
+                continue
+            candidates.append(path)
+        report["candidates"] = candidates
+        if token is not None:
+            for path in candidates:
+                if not _lock_owned(out_dir, token):
+                    # A newer run replaced the lock while this sweep was in its
+                    # delete loop: this run is older than the stale threshold and
+                    # has been taken over. Stop immediately, keep what is left,
+                    # and leave the new owner's lock alone (``_release_lock``
+                    # sees it is not ours).
+                    report["locked"] = True
+                    break
+                if not _still_reclaimable(
+                    out_dir, path, now=now_value, grace=grace, tmp_grace=tmp_grace
+                ):
+                    report["skipped"].append(path)
+                    continue
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    # Another sweep got there first; a sweep is idempotent.
+                    continue
+                except OSError as exc:
+                    raise BackupError(f"cannot remove {path}: {exc}") from exc
+                report["deleted"].append(path)
+    finally:
+        if token is not None:
+            _release_lock(out_dir, token)
+    return report
+
+
+def _still_reclaimable(
+    out_dir: str, path: str, *, now: float, grace: float, tmp_grace: float
+) -> bool:
+    """Re-check one candidate immediately before unlinking it.
+
+    The candidate list is a snapshot of the directory taken before the lock was
+    held for the whole loop, so it can be wrong by the time a path is reached: a
+    snapshot may have re-promoted the same content-addressed name (same bytes,
+    fresh mtime) and published a manifest that names it. Both sides of that race
+    are closed here — the authority is read again, and the file is measured
+    again — and a broken authority keeps the file rather than widening the sweep.
+    """
+
+    name = os.path.basename(path)
+    if name in (MANIFEST_NAME, LOCK_NAME):
+        return False
+    window = (
+        grace
+        if _BLOB_NAME.match(name)
+        else tmp_grace
+        if _TMP_NAME.match(name) or _MANIFEST_TMP_NAME.match(name)
+        else None
+    )
+    if window is None:
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        if _read_authority(out_dir)["data_file"] == name:
+            return False
+    except BackupError:
+        return False
+    return (now - info.st_mtime) >= window
+
+
+def _read_authority(out_dir: str) -> Dict[str, Any]:
+    """Read ``snapshot.json``; anything but a usable manifest is an error."""
+
+    path = os.path.join(out_dir, MANIFEST_NAME)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except FileNotFoundError:
+        raise BackupError(
+            f"no {MANIFEST_NAME} in {out_dir}: refusing to prune blind"
+        )
+    except (OSError, ValueError) as exc:
+        raise BackupError(f"cannot read {MANIFEST_NAME} in {out_dir}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise BackupError(f"{MANIFEST_NAME} in {out_dir} is not an object")
+    data_file = manifest.get("data_file")
+    if not isinstance(data_file, str) or not data_file:
+        raise BackupError(f"{MANIFEST_NAME} in {out_dir} names no data_file")
+    if os.path.basename(data_file) != data_file:
+        raise BackupError(
+            f"{MANIFEST_NAME} in {out_dir} names a path, not a file: {data_file!r}"
+        )
+    return manifest
+
+
+def _lock_path(out_dir: str) -> str:
+    return os.path.join(out_dir, LOCK_NAME)
+
+
+def _lock_owned(out_dir: str, token: str) -> bool:
+    """True while the lock file still holds exactly this run's payload."""
+
+    try:
+        with open(_lock_path(out_dir), "r", encoding="utf-8") as handle:
+            return handle.read() == token
+    except OSError:
+        return False
+
+
+def _acquire_lock(
+    out_dir: str,
+    *,
+    now: Optional[float] = None,
+    stale_seconds: float = DEFAULT_LOCK_STALE_SECONDS,
+    wait_seconds: Optional[float] = 0.0,
+) -> Optional[str]:
+    """Create the sweep lock, breaking one only when it is demonstrably stale.
+
+    ``wait_seconds`` is how long to keep retrying against a live holder: zero
+    means "give up at once" and ``None`` means "retry until acquired". A
+    publisher uses ``None`` because publishing without the lock is worse than
+    waiting for a sweep. Returns the payload we wrote (used to release only our
+    own lock), or ``None`` when a finite wait elapsed with another run holding
+    it.
+    """
+
+    path = _lock_path(out_dir)
+    deadline = (
+        None
+        if wait_seconds is None
+        else time.monotonic() + max(0.0, float(wait_seconds))
+    )
+    while True:
+        moment = time.time() if now is None else now
+        payload = f"{os.getpid()} {moment:.3f}\n"
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if _lock_is_stale(path, now=moment, stale_seconds=stale_seconds):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    pass
+                else:
+                    continue
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            time.sleep(0.02)
+            continue
+        except OSError as exc:
+            raise BackupError(f"cannot take the prune lock in {out_dir}: {exc}") from exc
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        return payload
+
+
+def _lock_is_stale(path: str, *, now: float, stale_seconds: float) -> bool:
+    """The lock's own timestamp decides; its mtime is only a fallback."""
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            parts = handle.read().split()
+        stamp = float(parts[1])
+    except (OSError, IndexError, ValueError):
+        try:
+            stamp = os.stat(path).st_mtime
+        except OSError:
+            return False
+    return (now - stamp) >= stale_seconds
+
+
+def _release_lock(out_dir: str, payload: str) -> None:
+    """Remove the lock only when it is still ours (a takeover may have replaced it)."""
+
+    path = _lock_path(out_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            if handle.read() != payload:
+                return
+        os.unlink(path)
+    except OSError:
+        pass
