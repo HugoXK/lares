@@ -572,7 +572,13 @@ docker compose --profile postgres --profile worker up
 ## Metrics and logs
 
 - `GET /health` is liveness; `GET /ready` checks the repository.
-- `GET /metrics` returns Prometheus text.
+- `GET /metrics` returns Prometheus text. It needs no credential (it is answered
+  before routing), so the queue aggregates are read through a **one-second
+  snapshot** (#380): two scrapes inside that window answer from the same read,
+  which caps what an anonymous `curl` loop can cost. Counters written by real
+  requests are not cached, so traffic still shows up immediately; depth and
+  pending age can be up to one second old, which is inside every standard
+  scrape interval. `LARES_QUEUE_DRR` and the rest of the payload are unchanged.
 - `lares audit jobs [--tenant <id>] [--json]` is the human form of the queue:
   depth per state, pending depth per priority, the oldest pending wait, and the
   dead-letter count. `--tenant` narrows every number, including the dead-letter
