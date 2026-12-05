@@ -77,6 +77,10 @@ class FaultyGateway:
         self.errors = 0
         self.partial_streams = 0
         self.delays = 0
+        # Every successful full reply the inner gateway produced. The scenario
+        # compares the persisted row to this, not to the app's own response:
+        # an app that persists and reports the same prefix must still go red.
+        self.replies: List[str] = []
 
     @property
     def exercised(self) -> Dict[str, Any]:
@@ -103,7 +107,9 @@ class FaultyGateway:
     def reply(self, *args: Any, **kwargs: Any) -> str:
         self.calls += 1
         self._fault()
-        return self.inner.reply(*args, **kwargs)
+        text = self.inner.reply(*args, **kwargs)
+        self.replies.append(str(text))
+        return text
 
     def stream_reply(self, *args: Any, **kwargs: Any) -> Iterator[str]:
         self.calls += 1
@@ -231,6 +237,7 @@ def model_timeout_no_duplicate_turn(
     broken: bool = False,
     wrong_assistant_turn: bool = False,
     duplicate_user_turn: bool = False,
+    truncate_assistant_reply: bool = False,
     environ: Optional[Environ] = None,
 ) -> ScenarioReport:
     """A model timeout must leave no assistant reply and no duplicate turn."""
@@ -300,6 +307,21 @@ def model_timeout_no_duplicate_turn(
                 )
                 rows = _rows(app, conversation_id)
 
+        if succeeded and truncate_assistant_reply:
+            # Test mutant: the app persists a three-character prefix and reports
+            # that same prefix, so a check against the response would pass. The
+            # invariant has to compare the row to the gateway's full reply.
+            prefix = str(result.get("reply") or "")[:3]
+            rewritten = []
+            for row in rows:
+                row = dict(row)
+                if row.get("role") == "assistant":
+                    row["text"] = prefix
+                rewritten.append(row)
+            app.repo.replace_messages(conversation_id, rewritten)
+            result["reply"] = prefix
+            rows = _rows(app, conversation_id)
+
         users = [row for row in rows if row.get("role") == "user"]
         user_turns = [row.get("turn") for row in users]
         assistants = [row for row in rows if row.get("role") == "assistant"]
@@ -330,8 +352,9 @@ def model_timeout_no_duplicate_turn(
                         f"{assistant_turn}, not the successful user turn "
                         f"{completed_turn}"
                     )
+            expected_reply = gateway.replies[-1] if gateway.replies else None
             for row in assistants:
-                if row.get("text") != result.get("reply"):
+                if expected_reply is None or row.get("text") != expected_reply:
                     violations.append(
                         "an assistant row carries text that is not the "
                         "completed reply"

@@ -93,6 +93,17 @@ class ModelTimeoutScenarioTests(ChaosEnvironment, unittest.TestCase):
             report.violations,
         )
 
+    def test_a_truncated_reply_fails_the_scenario(self):
+        report = chaos.model_timeout_no_duplicate_turn(
+            seed=7, truncate_assistant_reply=True
+        )
+
+        self.assertFalse(report.ok, "a persisted partial reply passed")
+        self.assertTrue(
+            any("completed reply" in item for item in report.violations),
+            report.violations,
+        )
+
     def test_exercised_counters_are_non_zero(self):
         report = run("model_timeout_no_duplicate_turn", seed=3)[0]
 
