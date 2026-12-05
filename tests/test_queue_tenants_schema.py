@@ -28,7 +28,7 @@ class QueueTenantSchemaTests(unittest.TestCase):
     def test_step_seventeen_ships_in_both_registries(self):
         step = {s.version: s for s in STEPS}[17]
         self.assertEqual(step.name, "queue tenant deficits")
-        self.assertEqual(SCHEMA_VERSION, 17)
+        self.assertEqual(SCHEMA_VERSION, 18)
         self.assertIn(17, POSTGRES_MIGRATION_STEPS)
         self.assertIn("DOUBLE PRECISION", POSTGRES_MIGRATION_STEPS[17][0])
         self.assertIn("queue_tenants", POSTGRES_MIGRATION_STEPS[17][0])
@@ -37,7 +37,7 @@ class QueueTenantSchemaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = SqliteRepository(str(Path(tmp) / "lares.db"))
             self.addCleanup(repo.close)
-            self.assertEqual(repo.schema_version(), 17)
+            self.assertEqual(repo.schema_version(), 18)
             columns = {
                 row["name"]
                 for row in repo._fetchall("PRAGMA table_info(queue_tenants)")
@@ -110,7 +110,7 @@ class QueueTenantSchemaTests(unittest.TestCase):
             SqliteRepository(path).close()
             connection = sqlite3.connect(path)
             connection.execute("DROP TABLE queue_tenants")
-            connection.execute("DELETE FROM schema_migrations WHERE version = 17")
+            connection.execute("DELETE FROM schema_migrations WHERE version >= 17")
             connection.execute(
                 "CREATE TABLE queue_tenants (tenant_id TEXT PRIMARY KEY, "
                 "deficit REAL, updated_at REAL NOT NULL DEFAULT 0)"
@@ -167,7 +167,7 @@ class PostgresQueueTenantSchemaTests(unittest.TestCase):
 
         with connect(dsn, autocommit=True) as admin:
             admin.execute("DROP TABLE queue_tenants")
-            admin.execute("DELETE FROM schema_migrations WHERE version = 17")
+            admin.execute("DELETE FROM schema_migrations WHERE version >= 17")
             admin.execute(ddl)
 
     def test_bad_table_is_refused_and_not_recorded_until_repaired(self):
@@ -201,7 +201,7 @@ class PostgresQueueTenantSchemaTests(unittest.TestCase):
 
         repository = PostgresRepository(dsn)
         self.addCleanup(repository.close)
-        self.assertEqual(repository.schema_version(), 17)
+        self.assertEqual(repository.schema_version(), 18)
         self.assertEqual(
             {
                 row["checksum"]
@@ -209,8 +209,11 @@ class PostgresQueueTenantSchemaTests(unittest.TestCase):
             },
             {"ok"},
         )
+        recorded = {
+            row["version"]: row for row in repository.recorded_migrations()
+        }
         self.assertEqual(
-            repository.recorded_migrations()[-1],
+            recorded[17],
             {
                 "version": 17,
                 "checksum": migration_checksum(POSTGRES_MIGRATION_STEPS[17]),

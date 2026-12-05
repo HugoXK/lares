@@ -65,6 +65,12 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "tenant-owned persona definition; no user_id column (subject content "
         "lives in conversations/memories)"
     ),
+    # #31: lore rows are card content, one row per world-info entry of a
+    # character card; there is no user column to select on.
+    "lore_entries": (
+        "card content keyed by character_id and carrying no user_id, the same "
+        "class as characters; a subject erase has no row to select (#31)"
+    ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
     "model_prices": (
         "global effective-dated rate card keyed by model and version; no "
@@ -128,6 +134,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "memory_embeddings": (
         "derived from memories; the vectors are recomputed from the exported "
         "text rather than sent as a separate record"
+    ),
+    # #31: entries ride inside the card JSON the character section exports.
+    "lore_entries": (
+        "derived from the card's character_book, which the character section "
+        "already carries; a separate section would duplicate it (#31)"
     ),
     "outbox_consumers": (
         "offset rows ride on the envelope ids they consume; the outbox section "

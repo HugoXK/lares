@@ -500,6 +500,33 @@ MIGRATION_V17_QUEUE_TENANTS = (
     "updated_at REAL NOT NULL DEFAULT 0)"
 )
 
+# v18 (#31 slice 1): Tavern world-info entries as rows. The table and index are
+# written once and both dialects run that same text, so a column cannot exist on
+# one adapter and be missing on the other. The version lives in one constant:
+# the slice that loses the race for 18 moves one line and rebases.
+LORE_MIGRATION_VERSION = 18
+LORE_ENTRIES_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS lore_entries ("
+    "id TEXT PRIMARY KEY,"
+    "character_id TEXT NOT NULL,"
+    "keys_json TEXT NOT NULL DEFAULT '[]',"
+    "secondary_keys_json TEXT NOT NULL DEFAULT '[]',"
+    "content TEXT NOT NULL,"
+    "priority INTEGER NOT NULL DEFAULT 0,"
+    "position TEXT NOT NULL DEFAULT 'after',"
+    "recursive INTEGER NOT NULL DEFAULT 0,"
+    "enabled INTEGER NOT NULL DEFAULT 1,"
+    "embedding_json TEXT,"
+    "ordinal INTEGER NOT NULL DEFAULT 0,"
+    "created_at DOUBLE PRECISION NOT NULL)"
+)
+LORE_ENTRIES_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_lore_entries_character "
+    "ON lore_entries(character_id, priority DESC, ordinal ASC)"
+)
+POSTGRES_V18_LORE = (LORE_ENTRIES_TABLE_SQL, LORE_ENTRIES_INDEX_SQL)
+MIGRATION_V18_LORE = ";\n".join(POSTGRES_V18_LORE) + ";"
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -573,12 +600,6 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     13: POSTGRES_V13_API_KEYS,
     14: POSTGRES_V14_WEBHOOKS,
     15: POSTGRES_V15_MEMORIES,
-    17: (
-        "CREATE TABLE IF NOT EXISTS queue_tenants ("
-        "tenant_id TEXT PRIMARY KEY, "
-        "deficit DOUBLE PRECISION NOT NULL DEFAULT 0, "
-        "updated_at DOUBLE PRECISION NOT NULL DEFAULT 0)",
-    ),
     16: (
         "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS "
         "priority INTEGER NOT NULL DEFAULT 0",
@@ -590,6 +611,13 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "CREATE INDEX IF NOT EXISTS idx_jobs_tenant "
         "ON jobs(status, tenant_id, available_at)",
     ),
+    17: (
+        "CREATE TABLE IF NOT EXISTS queue_tenants ("
+        "tenant_id TEXT PRIMARY KEY, "
+        "deficit DOUBLE PRECISION NOT NULL DEFAULT 0, "
+        "updated_at DOUBLE PRECISION NOT NULL DEFAULT 0)",
+    ),
+    18: POSTGRES_V18_LORE,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -1088,7 +1116,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1187,6 +1215,12 @@ STEPS: Tuple[Migration, ...] = (
         (MIGRATION_V17_QUEUE_TENANTS,),
         POSTGRES_MIGRATION_STEPS[17],
         check_fn=_queue_tenants_exists,
+    ),
+    Migration(
+        LORE_MIGRATION_VERSION,
+        "lore entries",
+        (MIGRATION_V18_LORE,),
+        POSTGRES_MIGRATION_STEPS[LORE_MIGRATION_VERSION],
     ),
 )
 
@@ -1333,6 +1367,15 @@ def migration_location(version: int) -> str:
         ):
             return f"{label}:{number}"
         previous = line
+    # A step whose version is a named constant (#31: the number is one literal
+    # so a rebase moves one line) has no ``Migration(17,`` text to find. Its
+    # name is unique across the registry, so the same call is located by it.
+    name = MIGRATION_NAMES.get(int(version))
+    if name:
+        needle = f'"{name}",'
+        for index, line in enumerate(lines, start=1):
+            if line.strip().endswith(needle):
+                return f"{label}:{index}"
     return f"{label}:?"
 
 
