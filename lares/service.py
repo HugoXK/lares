@@ -51,6 +51,13 @@ from .auth import (
     sign_session,
     verify_control,
 )
+from .cache import (
+    EMBEDDINGS,
+    Cache,
+    CacheKey,
+    SingleFlightFailure,
+    embedding_digest,
+)
 from .controls import (
     FORGET_TOPIC_MAX_CANDIDATES,
     FORGET_TOPIC_POLICY,
@@ -631,6 +638,7 @@ class App:
         self.trace_sample_rate = min(
             1.0, max(0.0, float(trace_sample_rate))
         )
+        self.cache = Cache(metrics=self.metrics)
         self._embed_lock = threading.Lock()
         self._embed_failures = 0
         self._embed_open_until = 0.0
@@ -698,24 +706,63 @@ class App:
 
     # ------------------------------------------------------------- embeddings
     def _embed_texts(self, texts: List[str]) -> List[List[float]]:
-        """Embed via the provider; never let provider failure break a path."""
+        """Embed via the provider, serving cached vectors before the call.
 
+        The circuit breaker stays authoritative: while it is open a cache hit
+        is still served with zero provider calls, and a miss returns nothing —
+        exactly the behaviour every caller already handles (#59).
+        """
+
+        if not texts:
+            return []
         now = self.now()
+        tenant = current_tenant()
+        model = self.embedding_provider.name
+        keys = [
+            CacheKey(tenant, EMBEDDINGS, embedding_digest(model, text))
+            for text in texts
+        ]
+        hits: List[Optional[List[float]]] = [self.cache.embeddings.get(key) for key in keys]
+        if all(hit is not None for hit in hits):
+            return [list(hit) for hit in hits if hit is not None]
         with self._embed_lock:
-            if now < self._embed_open_until:
-                return []
+            open_until = self._embed_open_until
+        if now < open_until:
+            # A partially warm batch cannot be returned (callers zip vectors
+            # with texts), so an open breaker serves only a fully cached one.
+            return []
+        missing = [
+            (index, text)
+            for index, (hit, text) in enumerate(zip(hits, texts))
+            if hit is None
+        ]
+        missing_keys = tuple(str(keys[index]) for index, _ in missing)
+
+        def call_provider() -> List[List[float]]:
+            vectors = self.embedding_provider.embed([text for _, text in missing])
+            if len(vectors) != len(missing):
+                raise ValueError("provider returned the wrong number of vectors")
+            stored = [[float(value) for value in vector] for vector in vectors]
+            for (index, _), vector in zip(missing, stored):
+                self.cache.embeddings.put(keys[index], vector)
+            return stored
+
         try:
-            vectors = self.embedding_provider.embed(texts)
+            computed = self.cache.embeddings.flight(missing_keys, call_provider)
+        except SingleFlightFailure:
+            # The leader's provider call failed; that failure is already counted
+            # once, and a waiter must not count it again (three concurrent
+            # duplicates would otherwise open the breaker for every tenant).
+            return []
         except Exception:
             self._record_embed_failure(now)
             return []
-        if len(vectors) != len(texts):
-            self._record_embed_failure(now)
-            return []
+        for (index, _), vector in zip(missing, computed):
+            hits[index] = vector
         with self._embed_lock:
             self._embed_failures = 0
             self._embed_open_until = 0.0
-        return [list(vector) for vector in vectors]
+        return [list(hit) for hit in hits if hit is not None]
 
     def _record_embed_failure(self, now: float) -> None:
         self.metrics.inc("lares_embedding_failures_total")
