@@ -4,7 +4,10 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -422,6 +425,46 @@ class EventsCliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("corrupt payload for event " + stored["id"], json.loads(out)["error"])
         self.assertNotIn("Traceback", errors)
+
+
+class ExactBodyCommandTests(unittest.TestCase):
+    """Run the card's literal commands: `lares events dlq`, `events replay --id`."""
+
+    def setUp(self):
+        self.root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.path = os.path.join(tempfile.mkdtemp(), "lares.db")
+
+    def _shell(self, *argv):
+        env = dict(os.environ, PYTHONPATH=self.root,
+                   LARES_DATABASE_URL="sqlite:///" + self.path)
+        done = subprocess.run([sys.executable, "-m", "lares", *argv], cwd=self.root,
+                              env=env, capture_output=True, text=True, timeout=180)
+        return done.returncode, done.stdout, done.stderr
+
+    def _dead_letter(self, cap=5):
+        repo, clock = SqliteRepository(self.path), [time.time()]
+        self.addCleanup(repo.close)
+        event_id = repo.append_outbox_event(event())["id"]
+        boom = mock.Mock(side_effect=RuntimeError("boom"))
+        dispatcher = Dispatcher(repo, {"webhook.deliver": boom}, consumer="t",
+                                max_attempts=cap, now=lambda: clock[0])
+        for _ in range(cap):
+            clock[0] += 1000
+            dispatcher.run_once()
+        return event_id
+
+    def test_dlq_and_replay_id_run_as_the_body_writes_them(self):
+        event_id = self._dead_letter()
+        self.assertEqual(self._shell("events", "dlq")[:2], (0, (
+            "%s webhook.deliver attempts=5 last_error=boom\n" % event_id)))
+        code, out, errors = self._shell("events", "replay", "--id", event_id)
+        self.assertEqual((code, "'replayed': 1" in out), (0, True), errors)
+        self.assertEqual(self._shell("events", "dlq")[:2], (0, ""))
+
+    def test_dlq_shows_rows_dead_under_a_cap_below_five(self):
+        event_id = self._dead_letter(cap=2)
+        code, out, errors = self._shell("events", "dlq", "--max-attempts", "2")
+        self.assertEqual((code, event_id in out), (0, True), errors)
 
 
 if __name__ == "__main__":
