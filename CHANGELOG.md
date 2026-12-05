@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Queue audit and claim-wait latency (#58)**: `lares audit jobs [--tenant]
+  [--json]` prints depth per state, pending depth per priority, the oldest
+  pending wait, and the dead-letter count. `Repository.job_aging()` returns
+  timestamps rather than ages, so the wait is computed at the caller's clock
+  and a test never has to sleep; `job_stats(tenant_id=...)` narrows every
+  number, including the dead-letter count. `lares_queue_claim_wait_seconds` is
+  recorded at the claim because a wait distribution cannot be reconstructed
+  from a scrape.
 - **Queue metrics at scrape time (#58)**: `/metrics` gained
   `lares_queue_depth{state="..."}` and
   `lares_queue_depth{priority="<n>",state="pending"}`, recomputed from the jobs

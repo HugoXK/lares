@@ -8,6 +8,7 @@ from lares.observability import Metrics
 from lares.repository import InMemoryRepository
 from lares.server import LaresServer
 from lares.service import App
+from lares.worker import Worker
 
 
 class QueueDepthSeriesTests(unittest.TestCase):
@@ -143,3 +144,18 @@ class QueueMetricsEndpointTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClaimWaitHistogramTests(unittest.TestCase):
+    def test_a_claim_records_how_long_the_job_waited(self):
+        app = App()
+        app.repo.enqueue_job(
+            {"type": "noop", "payload": {}, "available_at": 0.0,
+             "created_at": 0.0, "priority": 0}
+        )
+        worker = Worker(app, handlers={"noop": lambda job: None})
+        report = worker.tick(now=42.0)
+        self.assertEqual(report["processed"], 1)
+        rendered = app.metrics.render()
+        self.assertIn("lares_queue_claim_wait_seconds_count 1", rendered)
+        self.assertIn("lares_queue_claim_wait_seconds_sum 42", rendered)
