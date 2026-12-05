@@ -642,6 +642,57 @@ class RepositoryContract:
         self.repo.complete_job(job["id"])
         self.assertEqual(self.repo.job_stats().get("done"), 1)
 
+    def test_priority_orders_claims_on_every_adapter(self):
+        # #58: the same fixture and the same expected order on in-memory,
+        # SQLite and Postgres. The SQLite and Postgres statements spell the
+        # aging arithmetic in their own scalar functions, so a drift between
+        # them is a real bug rather than a formatting difference.
+        low = self.repo.enqueue_job(
+            {"type": "low", "payload": {}, "available_at": 0.0, "created_at": 0.0}
+        )
+        high = self.repo.enqueue_job(
+            {"type": "high", "payload": {}, "available_at": 0.0, "created_at": 0.0,
+             "priority": 5}
+        )
+        self.assertEqual(self.repo.claim_job(0.0)["id"], high["id"])
+        self.assertEqual(self.repo.claim_job(0.0)["id"], low["id"])
+
+    def test_aging_overtakes_a_fresh_higher_priority_job_on_every_adapter(self):
+        old = self.repo.enqueue_job(
+            {"type": "old", "payload": {}, "available_at": 0.0, "created_at": 0.0}
+        )
+        fresh = self.repo.enqueue_job(
+            {"type": "fresh", "payload": {}, "available_at": 900.0,
+             "created_at": 900.0, "priority": 2}
+        )
+        claimed = self.repo.claim_job(900.0)
+        self.assertEqual(claimed["id"], old["id"])
+        self.assertEqual(self.repo.claim_job(900.0)["id"], fresh["id"])
+
+    def test_job_stats_depth_is_pending_only_on_every_adapter(self):
+        # Two priority-3 jobs: one is claimed, one stays pending, so the depth
+        # must read 1 rather than 2 or 0. The completed priority-0 job must
+        # not appear at all: a done job is not backlog (#58).
+        self.repo.enqueue_job(
+            {"type": "a", "payload": {}, "available_at": 0.0, "created_at": 0.0,
+             "priority": 3, "tenant_id": "acme"}
+        )
+        self.repo.enqueue_job(
+            {"type": "b", "payload": {}, "available_at": 0.0, "created_at": 0.0,
+             "priority": 3, "tenant_id": "acme"}
+        )
+        done = self.repo.enqueue_job(
+            {"type": "c", "payload": {}, "available_at": 0.0, "created_at": 0.0,
+             "tenant_id": "acme"}
+        )
+        self.repo.complete_job(done["id"])
+        self.repo.claim_job(0.0)
+        stats = self.repo.job_stats()
+        self.assertEqual(stats["priority:3"], 1)
+        self.assertEqual(stats["tenant:acme"], 1)
+        self.assertEqual(stats["done"], 1)
+        self.assertNotIn("priority:0", stats)
+
     def test_idempotency_and_stats(self):
         self.repo.save_idempotency(
             "key", "POST", "/v1/x", 201, {"ok": True}, body_hash="hash"

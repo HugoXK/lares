@@ -213,7 +213,12 @@ def effective_priority(
     base = float(priority or 0)
     if aging <= 0:
         return base
-    waited = max(0.0, float(now) - float(created_at or now))
+    # ``created_at or now`` would read a legitimate timestamp of ``0.0`` as
+    # missing and hand the job an aging bonus it never earned; an epoch-0
+    # fixture is exactly how the contract tests pin the SQL arithmetic.
+    if created_at is None:
+        created_at = now
+    waited = max(0.0, float(now) - float(created_at))
     return base + min(float(cap), waited / float(aging))
 
 
