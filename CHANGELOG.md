@@ -13,6 +13,12 @@ record.
   fails closed with zero deletions, and deletion holds the same lock `snapshot`
   publishes under with a re-check on every candidate right before it is
   unlinked, so a blob a concurrent snapshot re-promoted survives the sweep.
+- **Chaos drills (#65, slice 1)**: `lares chaos run` injects a seeded model
+  fault and fails unless the fault both landed and the invariants held — a run
+  that never failed a call is a violation, not a pass, and the report carries
+  the counters it stands on. `FaultyGateway` refuses to build unless
+  `LARES_CHAOS=1` is set, so a drill cannot reach a deployment by accident. One
+  seed reproduces one fingerprint; wall-clock durations stay out of it.
 - **Currency-safe ledger aggregation (#4)**: a ledger row already carries the
   currency of the price card that billed it; `usage_totals`, `lares usage
   report`, and `lares audit usage` now key every bucket by

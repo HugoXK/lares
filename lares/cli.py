@@ -2194,6 +2194,49 @@ def _backup(args: argparse.Namespace) -> int:
     return 0 if report.get("ok", True) else 1
 
 
+def _chaos(args: argparse.Namespace) -> int:
+    """Run the deterministic fault-injection scenarios (#65)."""
+
+    from .chaos import ChaosGuardError, ChaosViolation, report_document, run
+
+    if args.action != "run":
+        print(
+            "usage: lares chaos run [--scenario NAME] [--seed N] [--json] "
+            "[--report PATH]",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        reports = run(args.scenario, seed=args.seed)
+    except (ChaosGuardError, ChaosViolation) as error:
+        print(f"chaos failed: {error}", file=sys.stderr)
+        return 2
+    document = report_document(reports, seed=args.seed)
+    payload = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)
+    if args.report:
+        try:
+            with open(args.report, "w", encoding="utf-8") as handle:
+                handle.write(payload + "\n")
+        except OSError as error:
+            print(f"chaos failed: {error}", file=sys.stderr)
+            return 1
+    if args.json:
+        print(payload)
+    else:
+        for report in reports:
+            outcome = "ok" if report.ok else "VIOLATION"
+            calls = report.exercised.get("model_calls", 0)
+            print(
+                f"{report.scenario:<40} {outcome:<9} seed={report.seed} "
+                f"recovery={report.recovery_seconds:.3f}s calls={calls}"
+            )
+            for violation in report.violations:
+                print("  - " + violation)
+        ok = sum(1 for report in reports if report.ok)
+        print(f"scenarios {len(reports)}  ok {ok}  seed {args.seed}")
+    return 0 if document["ok"] else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -2220,6 +2263,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     backup_prune.add_argument("--dry-run", action="store_true")
     backup_prune.add_argument("--json", action="store_true")
+    chaos_parser = subparsers.add_parser("chaos", help="run fault-injection scenarios")
+    chaos_run = chaos_parser.add_subparsers(dest="action").add_parser(
+        "run", help="exercise the seeded scenarios and report their invariants"
+    )
+    chaos_run.add_argument("--scenario", default=None, help="scenario name")
+    chaos_run.add_argument("--seed", type=int, default=0, help="determinism seed")
+    chaos_run.add_argument("--json", action="store_true", help="emit JSON")
+    chaos_run.add_argument("--report", default=None, help="write the report here")
     subparsers.add_parser("demo", help="run the end-to-end reference demo")
     ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
     ask_parser.add_argument("query", nargs="+")
@@ -3077,6 +3128,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.command == "backup":
         return _backup(args)
+
+    if args.command == "chaos":
+        return _chaos(args)
 
     if args.command == "doctor":
         import json

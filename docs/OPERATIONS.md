@@ -367,6 +367,29 @@ even when it is already unreferenced. Deletion holds the same lock `snapshot`
 publishes under, and each candidate is re-checked immediately before it is
 unlinked — the manifest is read again and the file measured again — so a blob a
 concurrent snapshot re-promoted after the stat pass is kept.
+## Chaos drills
+
+`lares chaos` injects a seeded model fault and proves the engine's invariants
+hold under it. A fault cannot be installed unless `LARES_CHAOS=1` is set, so a
+drill cannot run against a deployment by accident.
+
+```bash
+LARES_CHAOS=1 lares chaos run --seed 4
+LARES_CHAOS=1 lares chaos run --scenario model_timeout_no_duplicate_turn \
+    --seed 13 --json --report chaos.json
+```
+
+A drill exits `0` only when every scenario passed *and* the fault was actually
+exercised: the report carries counters (`model_calls`, `model_errors`,
+`assistant_rows`, ...) and a run that never failed a call is a violation, not a
+pass. With a fixed seed the parameters and counters, and therefore the report
+fingerprint, are identical between runs; wall-clock durations are the only part
+allowed to move.
+
+`model_timeout_no_duplicate_turn` times out the model call and asserts the retry
+leaves exactly one user row and one assistant row for the turn, with the
+returned reply identical to the persisted text. Its broken twin writes the
+assistant row before the model answers, and is what the negative test turns red.
 
 ## Database checks and migrations
 
