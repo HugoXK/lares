@@ -1277,6 +1277,22 @@ SQLite backup API, then copy the database plus `-wal` and `-shm` files.
 sqlite3 lares.db ".backup 'lares-backup.db'"
 ```
 
+`lares` can take and prove that copy itself:
+
+```bash
+lares backup snapshot --database sqlite:////var/lib/lares/lares.db --out /backups/2026-12-05
+lares backup verify --snapshot /backups/2026-12-05 --target /var/lib/lares/lares.db
+```
+
+`snapshot` copies through the SQLite backup API and writes a manifest beside the
+copy. `verify` restores the copy into a scratch database, so it never touches the
+live one, and fails with the table and row count that differ when the copy does
+not match its manifest. A snapshot whose `schema_version` is not the target's is
+refused before a restore starts: migrate the target to that version, or take a
+fresh snapshot. A Postgres snapshot is verified by its digest plus
+`pg_restore --list`; a Postgres `--target` is compared through the same arm,
+with the password supplied in `PGPASSWORD` rather than on the command line.
+
 For Postgres, use your managed backup/PITR. Test restore regularly.
 
 A backup carries what the database carries: outbound webhook signing secrets

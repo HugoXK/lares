@@ -2110,9 +2110,9 @@ def _audit_memory(args: argparse.Namespace) -> int:
 
 
 def _backup(args: argparse.Namespace) -> int:
-    """Take one consistent database snapshot."""
+    """Take one consistent snapshot, or prove that one restores."""
 
-    from .backup import BackupError, snapshot
+    from .backup import BackupError, describe_mismatch, snapshot, verify
     from .backup import prune as prune_snapshots
 
     try:
@@ -2123,11 +2123,15 @@ def _backup(args: argparse.Namespace) -> int:
             report = prune_snapshots(
                 args.out, delete=remove, dry_run=bool(args.dry_run)
             )
+        elif args.action == "verify":
+            report = verify(args.snapshot, target=args.target)
         else:
-            print("usage: lares backup {snapshot,prune}", file=sys.stderr)
+            print("usage: lares backup {snapshot,prune,verify}", file=sys.stderr)
             return 2
     except BackupError as error:
         print(f"backup failed: {error}", file=sys.stderr)
+        for mismatch in error.mismatches[:10]:
+            print(f"  {describe_mismatch(mismatch)}", file=sys.stderr)
         return 1
     except OSError as error:
         print(f"backup failed: {error}", file=sys.stderr)
@@ -2273,6 +2277,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     backup_prune.add_argument("--dry-run", action="store_true")
     backup_prune.add_argument("--json", action="store_true")
+    backup_verify = backup_sub.add_parser(
+        "verify", help="restore a snapshot into a scratch database and prove it"
+    )
+    backup_verify.add_argument("--snapshot", required=True)
+    backup_verify.add_argument(
+        "--target",
+        default=None,
+        help="database the snapshot will be restored into; its schema must match",
+    )
+    backup_verify.add_argument("--json", action="store_true")
     chaos_parser = subparsers.add_parser("chaos", help="run fault-injection scenarios")
     chaos_run = chaos_parser.add_subparsers(dest="action").add_parser(
         "run", help="exercise the seeded scenarios and report their invariants"
