@@ -293,13 +293,17 @@ class SingleFlight:
         try:
             value = factory()
         except BaseException as error:
+            # Publish *and* wake inside the guard: the window between dropping
+            # ``_waiting[key]`` and ``event.set()`` is the window in which a
+            # caller could start a second factory call while the result of this
+            # one was already computed. One critical section closes it.
             with self._guard:
                 self._publish(key, slot, ok=False, value=None, error=error)
-            event.set()
+                event.set()
             raise
         with self._guard:
             self._publish(key, slot, ok=True, value=value, error=None)
-        event.set()
+            event.set()
         return value
 
 
