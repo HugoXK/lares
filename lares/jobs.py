@@ -73,9 +73,13 @@ class JobQueue:
         return self.repository.job_stats()
 
     def list(
-        self, *, limit: int = 50, status: Optional[str] = None
+        self,
+        *,
+        limit: int = 50,
+        status: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        return self.repository.list_jobs(limit, status)
+        return self.repository.list_jobs(limit, status, tenant_id)
 
 
 #: Scrape-time gauge family: current queue depth by state, and by priority for
@@ -94,8 +98,8 @@ def queue_depth_series(stats: Mapping[str, int]) -> Dict[str, float]:
 
     ``tenant:<id>`` keys are dropped on purpose. Tenants are user-supplied and
     unbounded, so emitting one series per tenant lets any caller mint metric
-    cardinality — the per-tenant view belongs in ``lares audit jobs``, which
-    takes a ``--tenant`` argument instead of a scrape.
+    cardinality — the per-tenant view belongs in ``lares jobs dead --tenant``,
+    which asks for one tenant instead of letting a scrape enumerate them.
     """
 
     members: Dict[str, float] = {}

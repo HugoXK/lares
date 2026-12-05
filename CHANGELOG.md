@@ -14,6 +14,16 @@ record.
   final, stale `0`. A repository failure increments
   `lares_queue_metrics_failed_total` and the endpoint still answers `200`.
   Tenant ids are not labels, because `/metrics` is unauthenticated.
+- **Dead letters and `lares jobs` (#58, slice 2)**: a job that exhausts
+  `max_attempts` now lands in `dead` rather than `failed`, keeping its payload,
+  `last_error`, `dead_at`, and the full `attempt_errors` list — the last error
+  alone is not enough to decide whether a job is worth replaying.
+  `lares jobs dead [--tenant]` lists them, and `lares jobs replay --dead
+  [--tenant] [--limit]` puts them back with `attempts = 0` and the history
+  intact. Replay refuses to run without `--dead`, so a mistyped command cannot
+  reset a queue that is working correctly. `prune_jobs` collects `dead` and
+  legacy `failed` rows.
+
 - **Packaging (#271)**: `make dist` builds `dist/lares-<version>-py3-none-any.whl`
   and `dist/lares-<version>.tar.gz` through setuptools' PEP 517 hooks, with no
   `build` package and no network; `release-dry-run` lints the release workflow

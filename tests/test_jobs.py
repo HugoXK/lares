@@ -28,7 +28,7 @@ class JobQueueContract:
         self.queue.complete(claimed)
         self.assertEqual(self.queue.stats().get("done"), 1)
 
-    def test_fail_retries_then_fails(self):
+    def test_fail_retries_then_goes_dead(self):
         self.queue.enqueue("x", {}, max_attempts=2, now=100)
 
         claimed = self.queue.claim(now=100)
@@ -37,7 +37,13 @@ class JobQueueContract:
 
         claimed = self.queue.claim(now=111)
         self.queue.fail(claimed, "boom", retry_delay=10, now=111)
-        self.assertEqual(self.queue.stats().get("failed"), 1)
+        stats = self.queue.stats()
+        self.assertEqual(stats.get("dead"), 1)
+        self.assertNotIn("failed", stats)
+        dead = self.queue.list(status="dead")[0]
+        self.assertEqual(dead["last_error"], "boom")
+        self.assertEqual([item["error"] for item in dead["attempt_errors"]],
+                         ["boom", "boom"])
 
     def test_recover_stale_job(self):
         self.queue.enqueue("x", {}, now=100)
@@ -51,6 +57,26 @@ class JobQueueContract:
         jobs = self.queue.list(limit=10)
         self.assertEqual(len(jobs), 2)
         self.assertEqual({job["tenant_id"] for job in jobs}, {"tenant-a", "tenant-b"})
+
+    def test_the_tenant_filter_is_applied_before_the_limit(self):
+        # #369: filtering after LIMIT let another tenant's older dead letters
+        # fill the page, so `jobs dead --tenant acme --limit 1` silently
+        # printed nothing and exited 0.
+        acme = self.queue.enqueue(
+            "acme.job", {}, max_attempts=1, tenant_id="acme", now=100
+        )
+        other = self.queue.enqueue(
+            "other.job", {}, max_attempts=1, tenant_id="other", now=200
+        )
+        for _ in range(2):
+            claimed = self.queue.claim(now=300)
+            self.queue.fail(claimed, "boom", retry_delay=10, now=300)
+        newer = self.repo.list_jobs(limit=1, status="dead")
+        self.assertEqual([row["id"] for row in newer], [other["id"]])
+        rows = self.repo.list_jobs(limit=1, status="dead", tenant_id="acme")
+        self.assertEqual([row["id"] for row in rows], [acme["id"]])
+        via_queue = self.queue.list(limit=1, status="dead", tenant_id="acme")
+        self.assertEqual([row["id"] for row in via_queue], [acme["id"]])
 
     def test_priority_beats_fifo_order(self):
         low = self.queue.enqueue("low", now=100)

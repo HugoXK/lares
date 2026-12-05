@@ -610,6 +610,60 @@ def _event_handlers(app: Any, target: Optional[str]) -> Dict[str, Any]:
     return dict(handlers)
 
 
+def _jobs(args: argparse.Namespace) -> int:
+    """Job queue verbs: list dead letters, and replay them deliberately."""
+
+    import json
+
+    from .config import Config
+    from .factory import build_repository
+
+    if not getattr(args, "action", None):
+        print("usage: lares jobs {dead,replay}", file=sys.stderr)
+        return 2
+    # Replay: --dead is required on purpose. A replay verb that silently
+    # accepted live jobs would let one mistyped command reset a queue that is
+    # working correctly (#58). Refuse before opening a repository, so a typo
+    # cannot create or migrate a database as a side effect.
+    if args.action == "replay" and not getattr(args, "dead", False):
+        print(
+            "refusing to replay live jobs; pass --dead to replay dead letters",
+            file=sys.stderr,
+        )
+        return 2
+
+    config = Config.from_env()
+    repository = build_repository(config)
+    try:
+        if args.action == "dead":
+            # The tenant belongs in the query, not in a filter after LIMIT:
+            # another tenant's dead letters would otherwise fill the page and
+            # this tenant's rows would silently disappear from it (#369).
+            rows = repository.list_jobs(
+                limit=args.limit, status="dead", tenant_id=args.tenant
+            )
+            if args.json:
+                print(json.dumps(rows, ensure_ascii=False, default=str))
+            else:
+                for row in rows:
+                    print("%s %s attempts=%s dead_at=%s last_error=%s" % (
+                        row["id"], row["type"], row.get("attempts"),
+                        row.get("dead_at") or "-", row.get("last_error") or "-"))
+            return 0
+
+        replayed = repository.replay_dead_jobs(
+            tenant_id=args.tenant, limit=args.limit
+        )
+        print(
+            json.dumps({"replayed": replayed})
+            if args.json
+            else "replayed %d dead job(s)" % replayed
+        )
+        return 0
+    finally:
+        repository.close()
+
+
 def _outbox_cap(value: Optional[int]) -> int:
     """The dispatcher's dead-letter cap, defaulting to `outbox`'s constant."""
     return DEFAULT_MAX_ATTEMPTS if value is None else max(1, int(value))
@@ -1966,6 +2020,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="recurring interval in seconds (default: LARES_MAINTENANCE_INTERVAL or 6h)",
     )
+    jobs_parser = subparsers.add_parser(
+        "jobs", help="inspect and replay the durable job queue"
+    )
+    jobs_sub = jobs_parser.add_subparsers(dest="action")
+    jobs_dead = jobs_sub.add_parser("dead", help="list dead-letter jobs")
+    jobs_dead.add_argument("--limit", type=int, default=50)
+    jobs_dead.add_argument("--tenant", default=None)
+    jobs_dead.add_argument("--json", action="store_true")
+    jobs_replay = jobs_sub.add_parser(
+        "replay", help="put dead-letter jobs back on the queue"
+    )
+    jobs_replay.add_argument(
+        "--dead",
+        action="store_true",
+        help="required: replay refuses to touch jobs that are still alive",
+    )
+    jobs_replay.add_argument("--tenant", default=None)
+    jobs_replay.add_argument("--limit", type=int, default=50)
+    jobs_replay.add_argument("--json", action="store_true")
+
     events_parser = subparsers.add_parser(
         "events", help="list, dispatch, replay, or inspect outbox dead letters"
     )
@@ -2726,6 +2800,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "events":
         return _events(args)
+
+    if args.command == "jobs":
+        return _jobs(args)
 
     if args.command == "memory":
         if args.action == "undo":

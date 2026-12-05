@@ -1,7 +1,6 @@
 # ADR 0007: job priority, bounded aging, and dead letters
 
-Status: accepted (schema lands here; dead-letter handling follows in the next
-slice of `#58`)
+Status: accepted
 
 ## Context
 
@@ -34,6 +33,11 @@ deep a tenant's backlog is, and no way to replay a job that died.
    `last_error`, and `attempt_errors` (JSON list) so a job that exhausts its
    attempts keeps its payload, its history, and its identity. A separate table
    would need a second copy of the payload and a second retention rule.
+   Exhausting `max_attempts` moves the job to `dead` instead of `failed`;
+   legacy `failed` rows stay readable and are still collected by
+   `prune_jobs`. `lares jobs replay --dead` puts them back with `attempts = 0`
+   and `attempt_errors` intact, because the point of a replay is that someone
+   read the history first.
 
 ## Consequences
 

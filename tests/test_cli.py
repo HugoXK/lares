@@ -522,3 +522,76 @@ class MemoryBulkCliTests(unittest.TestCase):
         )
         self.assertEqual(code, 4, output)
         self.assertEqual(json.loads(output)["error"]["code"], "invalid_token")
+
+class JobsCliTests(unittest.TestCase):
+    """The replay verb is the one place a dead job can come back, so the
+    refusal path matters as much as the happy path (#58)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        self.env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
+        self.repo = SqliteRepository(self.path)
+        self.addCleanup(self.repo.close)
+
+    def _run(self, argv):
+        buffer = io.StringIO()
+        errors = io.StringIO()
+        with patch.dict(os.environ, self.env, clear=False), contextlib.redirect_stdout(
+            buffer
+        ), contextlib.redirect_stderr(errors):
+            code = cli.main(argv)
+        self.errors = errors.getvalue()
+        return code, buffer.getvalue()
+
+    def _dead_job(self, tenant="acme"):
+        job = self.repo.enqueue_job(
+            {"type": "x", "payload": {"k": 1}, "available_at": 0.0,
+             "created_at": 0.0, "max_attempts": 1, "tenant_id": tenant}
+        )
+        self.repo.claim_job(0.0)
+        self.repo.fail_job(job["id"], "boom", 0.0)
+        return job
+
+    def test_jobs_dead_lists_the_error_and_the_tenant(self):
+        job = self._dead_job()
+        code, output = self._run(["jobs", "dead"])
+        self.assertEqual(code, 0, self.errors)
+        self.assertIn(job["id"], output)
+        self.assertIn("last_error=boom", output)
+        self.assertIn("dead_at=", output)
+
+    def test_jobs_dead_tenant_filter_only_shows_that_tenant(self):
+        self._dead_job("acme")
+        other = self._dead_job("other")
+        code, output = self._run(["jobs", "dead", "--tenant", "acme"])
+        self.assertEqual(code, 0, self.errors)
+        self.assertNotIn(other["id"], output)
+
+    def test_jobs_replay_requires_the_dead_flag(self):
+        self._dead_job()
+        code, _ = self._run(["jobs", "replay"])
+        self.assertEqual(code, 2)
+        self.assertIn("--dead", self.errors)
+        # Nothing moved: a refusal must not be a quiet partial replay.
+        self.assertEqual(self.repo.job_stats().get("dead"), 1)
+
+    def test_jobs_replay_brings_a_dead_job_back(self):
+        job = self._dead_job()
+        code, output = self._run(["jobs", "replay", "--dead", "--json"])
+        self.assertEqual(code, 0, self.errors)
+        self.assertEqual(json.loads(output)["replayed"], 1)
+        stats = self.repo.job_stats()
+        # No dead rows left, so the key is absent rather than zero.
+        self.assertNotIn("dead", stats)
+        self.assertEqual(stats.get("pending"), 1)
+        pending = self.repo.list_jobs(status="pending")[0]
+        self.assertEqual(pending["id"], job["id"])
+        self.assertEqual(pending["attempts"], 0)
+
+    def test_jobs_without_a_verb_prints_usage_and_exits_two(self):
+        code, _ = self._run(["jobs"])
+        self.assertEqual(code, 2)
+        self.assertIn("usage: lares jobs", self.errors)
+
