@@ -5,6 +5,18 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Undo and the bulk contract (#365)**: `POST /v1/memories/undo` applies each
+  matched row and reports it separately (`results` with `restored`/`expired`/
+  `failed`, plus `failed_ids`). A save that fails mid-loop leaves the stored row
+  tombstoned and retryable with the same token instead of half-restored, and a
+  call whose restorable rows all fail is `500 undo_failed` rather than a
+  misleading `410`. The bulk response field `token_consumed` is now
+  `token_replay_safe`, the guarantee the server actually makes: a replay
+  converges (delete) or reports `preview_stale` (patch), and nothing records the
+  token. The forget-topic `selector` accepts exactly `character_id`, `scope`,
+  `scope_id`, `text_contains`, `pinned`, `kinds`, and `branch`; any other key is
+  `400 bad_request` instead of being silently ignored, and `docs/API.md` plus
+  `lares/openapi.json` list the same set.
 - **Bulk preview (#358)**: `POST /v1/memories/bulk/preview` names explicit ids
   (at most 400, at most 200 matched) and returns the per-row diff plus a `c1.`
   HMAC token that expires in 300s, without writing anything — not even an

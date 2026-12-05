@@ -178,7 +178,7 @@ nothing can widen the set after the user saw it.
   `importance` and/or `pinned` and bumps `revision`; a delete tombstones each
   row and returns an `undo_token`.
 - Response: `operation`, `results` (`updated` or `deleted`/`not_found`, in the
-  token's id order), `token_consumed`, `decision_id`, and for a delete
+  token's id order), `token_replay_safe`, `decision_id`, and for a delete
   `undo_token`/`undo_expires_at`. Each row's owner gets one
   `memory.bulk_updated` or `memory.bulk_deleted` event naming the actor, the
   ids, and the decision.
@@ -189,7 +189,23 @@ nothing can widen the set after the user saw it.
 around `topic` (lexical plus embedding match, `threshold` in `(0,1]`) and
 returns `matched`, `missing_ids`, `excluded_ids`, up to 20 `samples`, up to 50
 `diffs`, and a signed `confirmation_token` bound to the request hash and to a
-per-row state hash. `exclude_ids` keeps named relics out of the plan;
+per-row state hash.
+
+`selector` accepts exactly these keys; any other key is `400 bad_request`
+rather than silently ignored, because a key the server ignores would make a
+caller believe it filtered:
+
+- `character_id` (string): restrict the pool to one character's relics.
+- `scope` (string): one of `user_profile`, `character`, `conversation`, `world`.
+- `scope_id` (string): the owner id inside that scope.
+- `text_contains` (string, max 200 chars): case-insensitive substring filter.
+- `pinned` (boolean): only pinned (or only unpinned) relics.
+- `kinds` (array of strings): only these memory kinds.
+- `branch` (string): only relics on this branch.
+
+The status is always forced to `active`, so `status` is not a selector key.
+
+`exclude_ids` keeps named relics out of the plan;
 `exclude_ids` is part of the request hash, so an exclusion cannot be dropped at
 execute time.
 
@@ -202,10 +218,14 @@ carries `applied`, `results`, `undo_token` and `decision_id`.
 
 `POST /v1/memories/undo` with an `undo_token` restores every tombstone carrying
 it, exactly as it was (`previous_meta`), while it is inside the 24-hour window.
-Past the window, or with no matching tombstone, the answer is `410
-undo_expired` with `expired_ids` and a `memory.undo_failed` event; a replay of a
-token that was already undone is also `410`. A successful undo emits
-`memory.undo` with `restored_ids` and the `decision_id`.
+Rows are applied and reported one by one: `results` says `restored`, `expired`
+or `failed` per id, and `failed_ids` names rows a mid-loop failure left
+tombstoned — they stay retryable with the same token. Past the window, or with
+no matching tombstone, the answer is `410 undo_expired` with `expired_ids` and
+a `memory.undo_failed` event; when every restorable row failed it is `500
+undo_failed` with `failed_ids` and the per-row results. A replay of a token that
+was already undone is also `410`. A successful undo emits `memory.undo` with
+`restored_ids`, `failed_ids`, and the `decision_id`.
 
 ### Do not remember
 
