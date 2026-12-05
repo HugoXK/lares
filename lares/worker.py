@@ -8,9 +8,10 @@ path.
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .jobs import JobQueue
+from .repository import QUEUE_BATCH
 from .scheduler import ProactiveScheduler
 from .service import App
 from .webhooks import process_delivery_job
@@ -68,10 +69,31 @@ class Worker:
         processed = 0
         failed = 0
 
-        for _ in range(max(0, int(max_jobs))):
-            job = self.queue.claim(lease=self.lease, now=current)
+        # One batch serves each tenant at most once, then a new batch starts.
+        # Without this a tenant with a hundred jobs fills every claim and the
+        # tenant with one waits for the whole tick (#58).
+        batch = max(1, int(QUEUE_BATCH))
+        served: List[str] = []
+        claims = 0
+        limit = max(0, int(max_jobs))
+        while claims < limit:
+            job = self.queue.claim(
+                lease=self.lease, now=current, skip_tenants=tuple(served)
+            )
             if job is None:
+                # Nobody left who has not had a turn: open a new batch rather
+                # than idling while work is still queued, and stop only when
+                # even an empty batch finds nothing.
+                if served:
+                    served.clear()
+                    continue
                 break
+            claims += 1
+            tenant = str(job.get("tenant_id") or "default")
+            if tenant not in served:
+                served.append(tenant)
+            if len(served) >= batch:
+                served.clear()
             # How long this job waited before someone picked it up. Recorded
             # here because the wait is only knowable at the claim: a gauge
             # would keep the last job's wait and hide the distribution, and the
@@ -81,7 +103,7 @@ class Worker:
             created = job.get("created_at")
             waited = current - float(current if created is None else created)
             if waited > 0:
-                self.app.metrics.observe("lares_queue_claim_wait_seconds", waited)
+                self.app.metrics.observe("lares_claim_latency_seconds", waited)
             handler = self.handlers.get(job["type"])
             if handler is None:
                 self.queue.fail(

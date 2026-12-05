@@ -198,6 +198,26 @@ MIGRATION_LOCK_KEY = 0x6C617265732D6D69
 QUEUE_AGING_SECONDS = float(os.environ.get("LARES_QUEUE_AGING_SECONDS") or 300.0)
 QUEUE_AGING_CAP = float(os.environ.get("LARES_QUEUE_AGING_CAP") or 10.0)
 
+#: How many *distinct tenants* one claim rotation serves before it restarts.
+#: The rotation is the unit of tenant fairness: within it a tenant that has
+#: already been served is skipped, so one tenant's bulk work cannot fill it
+#: (#58). It is not a cap on claims per tick — that stays ``Worker.tick``'s
+#: ``max_jobs``, and a single-tenant backlog claims up to that many. A bad
+#: value falls back to the default instead of raising at import in a module
+#: everything imports.
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return default
+    return max(1, value)
+
+
+QUEUE_BATCH = _env_positive_int("LARES_QUEUE_BATCH", 10)
+
 
 def effective_priority(
     priority: Any,
@@ -1294,7 +1314,10 @@ class Repository(Protocol):
 
     def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]: ...
     def claim_job(
-        self, now: float, lease: float = 300
+        self,
+        now: float,
+        lease: float = 300,
+        skip_tenants: Sequence[str] = (),
     ) -> Optional[Dict[str, Any]]: ...
     def complete_job(self, job_id: str) -> None: ...
     def fail_job(self, job_id: str, error: str, retry_at: float) -> None: ...
@@ -2239,15 +2262,21 @@ class InMemoryRepository:
         return copy.deepcopy(value)
 
     def claim_job(
-        self, now: float, lease: float = 300
+        self,
+        now: float,
+        lease: float = 300,
+        skip_tenants: Sequence[str] = (),
     ) -> Optional[Dict[str, Any]]:
         # Highest effective priority first; ties keep the old FIFO order, so a
         # queue with no priorities behaves exactly as it did before v16.
+        skipped = {str(tenant) for tenant in skip_tenants}
         candidates = sorted(
             (
                 job
                 for job in list(self.jobs.values())
-                if job["status"] == "pending" and float(job["available_at"]) <= now
+                if job["status"] == "pending"
+                and float(job["available_at"]) <= now
+                and str(job.get("tenant_id") or "default") not in skipped
             ),
             key=lambda job: (
                 -effective_priority(
@@ -5072,15 +5101,38 @@ class SqliteRepository:
         )
 
     def claim_job(
-        self, now: float, lease: float = 300
+        self,
+        now: float,
+        lease: float = 300,
+        skip_tenants: Sequence[str] = (),
     ) -> Optional[Dict[str, Any]]:
+        # Tenants are skipped in the query, before the LIMIT: filtering the
+        # winner out afterwards would have skipped the job and returned
+        # nothing while other tenants' work sat in the same batch (#58).
+        skipped = [str(tenant) for tenant in skip_tenants]
+        filter_sql = ""
+        if skipped:
+            # COALESCE(NULLIF(...)) because the worker treats a missing or empty
+            # tenant as "default" while a row can still carry "": without this
+            # the empty-tenant backlog is never matched by the skip and the
+            # rotation is bypassed for it (#58 review, F2).
+            filter_sql = (
+                " AND COALESCE(NULLIF(tenant_id, ''), 'default') NOT IN ("
+                + ", ".join("?" for _ in skipped)
+                + ")"
+            )
+        # aging_sql_params binds `available_at <= ?` too (its first element is
+        # `now`), so the tenant placeholders go between that and the three
+        # aging ones; appending them at the end shifts every binding.
+        aging = aging_sql_params(now)
+        parameters = (aging[0], *skipped, *aging[1:])
         with self._lock:
             row = self._fetchone(
                 "SELECT * FROM jobs WHERE status = 'pending' "
-                "AND available_at <= ? "
+                "AND available_at <= ?" + filter_sql + " "
                 "ORDER BY (priority + MIN(?, MAX(0.0, (? - created_at) / ?))) "
                 "DESC, available_at ASC, created_at ASC LIMIT 1",
-                aging_sql_params(now),
+                parameters,
             )
             if row is None:
                 return None

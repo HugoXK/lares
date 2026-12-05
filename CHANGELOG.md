@@ -16,14 +16,28 @@ record.
   no longer be spent against a usd limit. Single-currency ledgers keep the
   same output; the in-memory, SQLite, and Postgres adapters share one
   per-currency contract test.
+- **Tenant fairness within a rotation (#58)**: `LARES_QUEUE_BATCH` (default 10)
+  is how many distinct tenants one claim rotation serves before restarting —
+  not a cap on claims per tick (that is the worker's `max_jobs`). Within a
+  rotation a tenant already served is skipped (`claim_job(skip_tenants=…)` on
+  all three adapters), so a tenant holding a hundred jobs cannot starve a
+  tenant holding one. A new rotation starts when only served tenants remain, so
+  the tick does not end early.
+- **Queue gauges the card asked for (#58)**: `/metrics` gains
+  `lares_oldest_job_age_seconds` and `lares_dead_letter_depth`; the claim-wait
+  summary is renamed to the card's `lares_claim_latency_seconds`. One name per
+  measurement, and the old name is gone rather than aliased, so a dashboard
+  cannot quietly keep reading two spellings of the same number.
 - **Queue audit and claim-wait latency (#58)**: `lares audit jobs [--tenant]
   [--json]` prints depth per state, pending depth per priority, the oldest
   pending wait, and the dead-letter count. `Repository.job_aging()` returns
   timestamps rather than ages, so the wait is computed at the caller's clock
   and a test never has to sleep; `job_stats(tenant_id=...)` narrows every
-  number, including the dead-letter count. `lares_queue_claim_wait_seconds` is
-  recorded at the claim because a wait distribution cannot be reconstructed
-  from a scrape.
+  number, including the dead-letter count. The claim-wait summary is recorded at
+  the claim because a wait distribution cannot be reconstructed from a scrape
+  (shipped as `lares_queue_claim_wait_seconds`, renamed to
+  `lares_claim_latency_seconds` in the entry below — the old name is gone, not
+  aliased).
 - **Queue metrics at scrape time (#58)**: `/metrics` gained
   `lares_queue_depth{state="..."}` and
   `lares_queue_depth{priority="<n>",state="pending"}`, recomputed from the jobs

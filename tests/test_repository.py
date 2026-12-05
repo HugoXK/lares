@@ -792,6 +792,29 @@ class RepositoryContract:
         self.assertEqual(stats["done"], 1)
         self.assertNotIn("priority:0", stats)
 
+    def test_skip_tenants_is_honoured_by_every_adapter(self):
+        # The tenant filter belongs to the claim query: a batch that skipped a
+        # tenant after choosing it would return nothing while other tenants'
+        # work sat unclaimed in the same queue (#58).
+        for index in range(3):
+            self.repo.enqueue_job(
+                {"type": "bulk", "payload": {}, "available_at": 0.0,
+                 "created_at": float(index) / 1000.0, "tenant_id": "bulk"}
+            )
+        self.repo.enqueue_job(
+            {"type": "chat", "payload": {}, "available_at": 0.0,
+             "created_at": 0.5, "tenant_id": "chat"}
+        )
+        with mock.patch.object(repository, "QUEUE_AGING_SECONDS", 0.0):
+            self.assertEqual(self.repo.claim_job(1000.0)["tenant_id"], "bulk")
+            starved = self.repo.claim_job(1000.0, skip_tenants=("bulk",))
+            self.assertEqual(starved["tenant_id"], "chat")
+            self.assertIsNone(
+                self.repo.claim_job(1000.0, skip_tenants=("bulk", "chat"))
+            )
+        # A skipped tenant's job stays pending: skipping is not consuming.
+        self.assertEqual(self.repo.job_stats(tenant_id="bulk")["pending"], 2)
+
     def test_job_stats_narrows_to_one_tenant_on_every_adapter(self):
         # `--tenant` must narrow every number, including the dead-letter count:
         # filtering only the depth keys would leave "dead" reporting the whole

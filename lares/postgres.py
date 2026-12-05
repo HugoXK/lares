@@ -2120,7 +2120,10 @@ class PostgresRepository(SqliteRepository):
         return value
 
     def claim_job(
-        self, now: float, lease: float = 300
+        self,
+        now: float,
+        lease: float = 300,
+        skip_tenants: Sequence[str] = (),
     ) -> Optional[Dict[str, Any]]:
         """Same order as SQLite, in Postgres's scalar functions.
 
@@ -2130,13 +2133,30 @@ class PostgresRepository(SqliteRepository):
         the contract tests assert the same fixture order on all three adapters.
         """
 
+        # Same tenant exclusion as SQLite, and for the same reason: the
+        # filter has to run before LIMIT, or a batch skips its own winner
+        # (#58). This adapter keeps its own copy of the statement because of
+        # LEAST/GREATEST, so the contract test is what keeps the two honest.
+        skipped = [str(tenant) for tenant in skip_tenants]
+        filter_sql = ""
+        if skipped:
+            # Same COALESCE as SQLite: an empty tenant is the default tenant
+            # everywhere else in the code, so the skip has to read it that way
+            # (#58 review, F2).
+            filter_sql = (
+                " AND COALESCE(NULLIF(tenant_id, ''), 'default') NOT IN ("
+                + ", ".join("?" for _ in skipped)
+                + ")"
+            )
+        aging = aging_sql_params(now)
+        parameters = (aging[0], *skipped, *aging[1:])
         with self._lock:
             row = self._fetchone(
                 "SELECT * FROM jobs WHERE status = 'pending' "
-                "AND available_at <= ? "
+                "AND available_at <= ?" + filter_sql + " "
                 "ORDER BY (priority + LEAST(?, GREATEST(0.0, (? - created_at) / ?))) "
                 "DESC, available_at ASC, created_at ASC LIMIT 1",
-                aging_sql_params(now),
+                parameters,
             )
             if row is None:
                 return None

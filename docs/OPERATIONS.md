@@ -425,6 +425,16 @@ short leases.
 `v16` adds a declared `priority` (default `0`) and **bounded aging**: a pending
 job's effective priority is its declared value plus one point per
 `LARES_QUEUE_AGING_SECONDS` it has waited, capped at `LARES_QUEUE_AGING_CAP`.
+`LARES_QUEUE_BATCH` (default 10) is how many **distinct tenants** one claim
+rotation serves before it restarts — not how many jobs a tick may claim, which
+is the worker's `max_jobs` (default 100) and is unchanged by this knob. Inside
+one rotation a tenant that has already been served is skipped, so a tenant
+holding a hundred jobs cannot fill it while another tenant's single job waits;
+with a single-tenant backlog a rotation is therefore one claim, and the tick
+keeps going to `max_jobs`. When only served tenants remain, a new rotation
+starts rather than the tick ending early. This is
+within-batch tenant exclusion, not persisted deficit round robin — DRR needs
+per-tenant counters that survive the tick, which means a schema change.
 The cap is what keeps priority meaningful — without it every backlog eventually
 outranks a fresh urgent job. Queue a job with
 `JobQueue.enqueue(..., priority=5)`; an empty or default priority reproduces
@@ -495,7 +505,14 @@ docker compose --profile postgres --profile worker up
     priority level. A level that drains loses its series entirely rather than
     reporting a final `0`, so a missing series means "nothing waiting" and a
     stale `0` cannot be mistaken for a live queue;
-  - `lares_queue_claim_wait_seconds` — how long a claimed job waited between
+  - `lares_oldest_job_age_seconds` — age of the oldest pending job, `0` when
+    the queue is empty. An age, not a timestamp: a dashboard cannot subtract.
+    Kept as its own series because a deep queue that is moving and a shallow
+    queue that is stuck look identical on depth alone;
+  - `lares_dead_letter_depth` — rows that exhausted their attempts and wait for
+    `lares jobs replay --dead`. Anything above `0` is work that will never
+    finish on its own;
+  - `lares_claim_latency_seconds` — how long a claimed job waited between
     enqueue and claim, as a summary (`_sum` and `_count`, so a rate and a mean
     are derivable). A gauge would keep only the last job's wait and hide the
     distribution, which is the number that tells a slow queue from a deep one;
