@@ -39,17 +39,21 @@ The module is stdlib only.
 
 from __future__ import annotations
 
+import csv
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 BACKUP_FORMAT = 1
 
@@ -58,7 +62,8 @@ MANIFEST_NAME = "snapshot.json"
 SQLITE_DATA_PREFIX = "snapshot-"
 SQLITE_DATA_SUFFIX = ".db"
 
-POSTGRES_DATA_NAME = "snapshot.dump"
+POSTGRES_DATA_PREFIX = "snapshot-"
+POSTGRES_DATA_SUFFIX = ".dump"
 
 LOCK_NAME = ".snapshot.lock"
 
@@ -139,10 +144,7 @@ def snapshot(database: str, out_dir: str, *, now: Optional[float] = None) -> Dic
             f"(mode {mode:04o}); choose a private directory or chmod 700 it"
         )
     if _is_postgres(database):
-        raise BackupError(
-            "postgres snapshots need the postgres arm; this build snapshots "
-            "SQLite only"
-        )
+        return _snapshot_postgres(database, out_dir, created_at)
     return _snapshot_sqlite(database, out_dir, created_at)
 
 def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str, Any]:
@@ -241,6 +243,239 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
         return _write_manifest(out_dir, manifest)
     finally:
         _release_lock(out_dir, token)
+
+def postgres_data_name(digest: str) -> str:
+    """The content-addressed file name of a Postgres dump blob."""
+
+    return f"{POSTGRES_DATA_PREFIX}{digest}{POSTGRES_DATA_SUFFIX}"
+
+
+def _pg_split_dsn(database: str) -> Tuple[str, Optional[str]]:
+    """Split a libpq URI into a password-free conninfo and the password.
+
+    ``pg_dump``/``psql`` read the password from ``PGPASSWORD``; passing the full
+    DSN as an argument would leave ``user:password@host`` readable in
+    ``/proc/<pid>/cmdline`` for the lifetime of the child, which is the one
+    place a backup tool must not put a credential.
+    """
+
+    parsed = urlsplit(database)
+    password: Optional[str] = None
+    netloc = parsed.netloc
+    if "@" in netloc:
+        userinfo, _, host = netloc.rpartition("@")
+        if ":" in userinfo:
+            user, _, raw = userinfo.partition(":")
+            password = unquote(raw)
+            userinfo = user
+        netloc = f"{userinfo}@{host}"
+    else:
+        netloc = parsed.netloc
+    query = parsed.query
+    if query:
+        pairs = [part for part in query.split("&") if part]
+        pairs = [
+            part
+            for part in pairs
+            if part.partition("=")[0].lower() not in ("password", "passfile")
+        ]
+        query = "&".join(pairs)
+    safe = f"{parsed.scheme}://{netloc}{parsed.path}"
+    if query:
+        safe += "?" + query
+    return safe, password
+
+
+def _pg_env(password: Optional[str] = None) -> Dict[str, str]:
+    env = dict(os.environ)
+    # psql can otherwise sit on a password prompt forever; a CI or cron drill
+    # must fail with an error instead of hanging until the RTO is missed.
+    env.setdefault("PGCONNECT_TIMEOUT", "5")
+    if password is not None:
+        env["PGPASSWORD"] = password
+    return env
+
+
+def _snapshot_postgres(
+    database: str, out_dir: str, created_at: float
+) -> Dict[str, Any]:
+    pg_dump = shutil.which("pg_dump")
+    if pg_dump is None:
+        raise BackupError(
+            "pg_dump not found: install the PostgreSQL client tools to snapshot "
+            "a postgresql:// database"
+        )
+
+    out_dir = os.path.abspath(out_dir)
+    temporary = os.path.join(
+        out_dir, f"{POSTGRES_DATA_PREFIX}tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    )
+    dsn, password = _pg_split_dsn(database)
+    env = _pg_env(password)
+
+    try:
+        wal_lsn = _pg_scalar(dsn, "SELECT pg_current_wal_lsn()::text", env)
+        completed = subprocess.run(
+            [pg_dump, "--format=custom", "--file", temporary, dsn],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip()
+            raise BackupError(
+                "pg_dump failed: " + (detail or f"exit {completed.returncode}")
+            )
+        # The LSN after the dump bounds the window the dump can be replayed to;
+        # the first one is the safe PITR floor for a physical base backup that
+        # started before this snapshot.
+        wal_lsn_after = _pg_scalar(dsn, "SELECT pg_current_wal_lsn()::text", env)
+        data_size = os.path.getsize(temporary)
+        data_sha256 = _file_sha256(temporary)
+        data_name = postgres_data_name(data_sha256)
+        data_path = os.path.join(out_dir, data_name)
+        os.replace(temporary, data_path)
+        os.chmod(data_path, 0o600)
+
+        row_counts, content_hash, table_hashes = _pg_metrics(dsn, env)
+        schema_version = _pg_schema_version(dsn, env)
+    except Exception:
+        _remove_quietly(temporary)
+        raise
+
+    manifest = {
+        "format": BACKUP_FORMAT,
+        "kind": "postgres",
+        "created_at": created_at,
+        "created_at_iso": _isoformat(created_at),
+        "source": _redact_source(database),
+        "schema_version": schema_version,
+        "row_counts": row_counts,
+        "content_hash": content_hash,
+        "table_hashes": table_hashes,
+        # Named exactly as the card asks: a PITR target is only known if the
+        # operator can read one LSN out of the manifest.
+        "wal_lsn": wal_lsn,
+        "wal_lsn_after": wal_lsn_after,
+        "data_file": data_name,
+        "data_size": data_size,
+        "data_sha256": data_sha256,
+    }
+    return _write_manifest(out_dir, manifest)
+
+
+def _pg_rows(dsn: str, sql: str, env: Dict[str, str]) -> List[List[str]]:
+    psql = shutil.which("psql")
+    if psql is None:
+        raise BackupError("psql not found: install the PostgreSQL client tools")
+    completed = subprocess.run(
+        [
+            psql,
+            "--csv",
+            "-X",
+            "-t",
+            "-w",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-P",
+            "null=\\N",
+            dsn,
+            "-c",
+            sql,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise BackupError(
+            "psql query failed: " + (detail or f"exit {completed.returncode}")
+        )
+    reader = csv.reader(io.StringIO(completed.stdout))
+    return [list(row) for row in reader if row]
+
+
+def _pg_scalar(dsn: str, sql: str, env: Dict[str, str]) -> str:
+    rows = _pg_rows(dsn, sql, env)
+    if not rows or not rows[0]:
+        return ""
+    return rows[0][0]
+
+
+def _pg_schema_version(dsn: str, env: Dict[str, str]) -> int:
+    exists = _pg_scalar(dsn, "SELECT to_regclass('schema_migrations') IS NOT NULL", env)
+    if exists not in ("t", "true"):
+        return 0
+    value = _pg_scalar(
+        dsn, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations", env
+    )
+    return int(value or 0)
+
+
+def _pg_metrics(
+    dsn: str, env: Dict[str, str]
+) -> Tuple[Dict[str, int], str, Dict[str, str]]:
+    specs: List[TableSpec] = []
+    tables = [
+        row[0]
+        for row in _pg_rows(
+            dsn,
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' "
+            "ORDER BY table_name",
+            env,
+        )
+    ]
+    for table in tables:
+        literal = _pg_literal(table)
+        columns = [
+            row[0]
+            for row in _pg_rows(
+                dsn,
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                f"AND table_name = {literal} ORDER BY ordinal_position",
+                env,
+            )
+        ]
+        primary_key = [
+            row[0]
+            for row in _pg_rows(
+                dsn,
+                "SELECT kcu.column_name FROM information_schema.table_constraints tc "
+                "JOIN information_schema.key_column_usage kcu "
+                "ON tc.constraint_name = kcu.constraint_name "
+                "AND tc.table_schema = kcu.table_schema "
+                "AND tc.table_name = kcu.table_name "
+                "WHERE tc.table_schema = current_schema() "
+                f"AND tc.table_name = {literal} "
+                "AND tc.constraint_type = 'PRIMARY KEY' "
+                "ORDER BY kcu.ordinal_position",
+                env,
+            )
+        ]
+        specs.append((table, columns, primary_key))
+
+    def fetch(table: str, order: Sequence[str]) -> Iterable[Sequence[Any]]:
+        sql = "SELECT * FROM " + _quote_pg(table)
+        if order:
+            sql += " ORDER BY " + ", ".join(_quote_pg(name) for name in order)
+        return _pg_rows(dsn, sql, env)
+
+    counts, content_hash, table_hashes, _total = _metrics(specs, fetch)
+    return counts, content_hash, table_hashes
+
+
+def _quote_pg(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _pg_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
 
 def _sqlite_path(database: str) -> str:
     """Resolve the URL forms the CLI accepts to a filesystem path."""
