@@ -937,13 +937,14 @@ def _usage_reconcile(args: argparse.Namespace) -> int:
         check_period,
         parse_invoice,
         render_reconciliation,
+        requested_window,
     )
-    from .usage_report import parse_window
 
     try:
-        since = parse_window(getattr(args, "since", None))
-        until = parse_window(getattr(args, "until", None), end_of_day=True)
-        if since is not None and until is not None and since > until:
+        since, period_end, ledger_until, end_exclusive = requested_window(
+            getattr(args, "since", None), getattr(args, "until", None)
+        )
+        if since is not None and period_end is not None and since > period_end:
             raise BadRequest("--from must not be after --to")
         tolerance = int(getattr(args, "tolerance_micros", 0) or 0)
         if tolerance < 0:
@@ -954,7 +955,9 @@ def _usage_reconcile(args: argparse.Namespace) -> int:
         except OSError as error:
             raise BadRequest(f"cannot read invoice {str(path)!r}: {error}") from error
         invoice = parse_invoice(payload)
-        check_period(invoice, since=since, until=until)
+        check_period(
+            invoice, since=since, until=period_end, end_exclusive=end_exclusive
+        )
         repository = build_repository(Config.from_env())
         try:
             result = build_reconciliation(
@@ -962,7 +965,7 @@ def _usage_reconcile(args: argparse.Namespace) -> int:
                 tenant=args.tenant,
                 invoice=invoice,
                 since=since,
-                until=until,
+                until=ledger_until,
                 tolerance_micros=tolerance,
             )
         finally:
@@ -2443,7 +2446,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     usage_reconcile_parser.add_argument(
         "--to", dest="until", default=None, required=True,
-        help="inclusive UTC window end; must equal the invoice period_end",
+        help="UTC window end; a date-only value covers that day, so the "
+        "invoice period_end is the next UTC midnight",
     )
     usage_reconcile_parser.add_argument(
         "--tolerance-micros", dest="tolerance_micros", type=int, default=0,

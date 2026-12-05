@@ -38,6 +38,9 @@ REQUIRED_COLUMNS = (
 #: Two instants closer than this are the same instant (float round-trip noise).
 _WINDOW_EPSILON = 1e-6
 
+#: Seconds in one UTC day, used to turn a date-only ``--to`` into its boundary.
+_DAY_SECONDS = 86400.0
+
 
 class InvoiceError(BadRequest):
     """A malformed invoice. The CLI maps it to exit code 2."""
@@ -204,17 +207,54 @@ def parse_invoice(payload: bytes) -> Dict[str, Any]:
     return {"period": period, "lines": lines}
 
 
+def _is_date_only(value: Optional[str]) -> bool:
+    text = str(value).strip() if value is not None else ""
+    return len(text) == 10 and text[4] == "-" and text[7] == "-"
+
+
+def requested_window(
+    since_value: Optional[str],
+    until_value: Optional[str],
+) -> Tuple[Optional[float], Optional[float], Optional[float], bool]:
+    """Parse ``--from``/``--to`` for reconciliation.
+
+    Returns ``(since, period_end, ledger_until, end_exclusive)``. A date-only
+    ``--to`` names a whole UTC day, so the invoice is compared with the
+    half-open range ``[since, period_end)`` where ``period_end`` is the next
+    midnight. The repository treats ``until`` as inclusive, so the ledger read
+    stops one epsilon before that boundary. An explicit timestamp is used as
+    the exact instant it names.
+    """
+
+    since = parse_window(since_value)
+    until = parse_window(until_value)
+    end_exclusive = _is_date_only(until_value) and until is not None
+    if until is not None and end_exclusive:
+        period_end = until + _DAY_SECONDS
+        ledger_until = period_end - _WINDOW_EPSILON
+    else:
+        period_end = until
+        ledger_until = until
+    return since, period_end, ledger_until, end_exclusive
+
+
 def check_period(
     invoice: Dict[str, Any],
     *,
     since: Optional[float],
     until: Optional[float],
+    end_exclusive: bool = False,
 ) -> None:
     """The invoice's stated period must be the window being reconciled.
 
     Both sides are UTC instants, so an invoice written with a ``+02:00``
     offset passes only when it names the same instants; a shifted period is
     refused instead of reconciling two different windows.
+
+    With ``end_exclusive`` the request came from a date-only ``--to``: the
+    invoice period is half-open ``[since, until)`` and its ``period_end`` is
+    the next UTC midnight, not the last second of the named day. Explicit
+    timestamp bounds keep the exact-instant rule.
     """
 
     if since is None or until is None:
@@ -224,10 +264,20 @@ def check_period(
         )
     start, end = invoice["period"]
     if abs(start - since) > _WINDOW_EPSILON or abs(end - until) > _WINDOW_EPSILON:
+        if end_exclusive:
+            window = f"[{format_window(since)}, {format_window(until)})"
+            rule = (
+                "a date-only --to names a whole UTC day and the period is "
+                "half-open, so period_end must be the next midnight "
+                f"({format_window(until)})"
+            )
+        else:
+            window = f"{format_window(since)} .. {format_window(until)}"
+            rule = "period_end must equal the requested --to instant"
         raise InvoiceError(
             "invoice period "
             f"{format_window(start)} .. {format_window(end)} does not match the "
-            f"requested window {format_window(since)} .. {format_window(until)}"
+            f"requested window {window}: {rule}"
         )
 
 

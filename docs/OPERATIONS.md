@@ -688,14 +688,22 @@ The unit of comparison is `(tenant, currency, model)`, never a grand total, so
 two errors of opposite sign in two models cannot cancel into a pass. The ledger
 side is exactly one `usage_totals(..., group_by="model")` read.
 
+A date-only `--to` names a whole UTC day, so the reconciled period is half-open:
+`--from 2026-11-01 --to 2026-11-30` is
+`[2026-11-01T00:00:00Z, 2026-12-01T00:00:00Z)`, and a monthly invoice that
+writes `period_end` as `2026-12-01T00:00:00Z` matches it. An explicit timestamp
+bound is used as the exact instant it names. When the invoice period does not
+match, the error states which rule was applied and the boundary it expected.
+
 The invoice is a strict CSV: UTF-8 with an optional BOM, CRLF or LF, blank lines
 skipped, and exactly the columns
 `model,prompt_tokens,completion_tokens,cost,currency,period_start,period_end`.
 An unknown or missing column, a repeat, a wrong field count, a negative or
 sub-micro `cost`, an unknown currency code, a period that changes mid-file, or
-a stated period that is not the requested `--from`/`--to` window is refused
-(exit `2`) instead of being coerced or ignored. Timestamps are UTC instants, so
-an invoice written with an offset passes only when it names the same instants.
+a stated period that is not the requested half-open date range (or exact
+timestamp pair) is refused (exit `2`) instead of being coerced or ignored.
+Timestamps are UTC instants, so an invoice written with an offset passes only
+when it names the same instants.
 
 Exit codes are distinct: `0` within tolerance, `1` differences found (including
 a ledger triple with no invoice line and an invoice line with no ledger row,

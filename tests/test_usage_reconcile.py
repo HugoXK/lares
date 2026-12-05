@@ -2,6 +2,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from lares.cli import main
@@ -361,6 +362,81 @@ class CliTests(unittest.TestCase):
         code, _, err = self._run(self._argv(path), repo)
         self.assertEqual(code, 2)
         self.assertIn("does not match the requested window", err)
+
+    def test_the_documented_date_pair_accepts_a_next_midnight_period_end(self):
+        repo = InMemoryRepository()
+        _record(
+            repo,
+            cost=850,
+            created_at=datetime(2026, 11, 15, tzinfo=timezone.utc).timestamp(),
+        )
+        path = self._write(
+            _csv(
+                _line(
+                    start="2026-11-01T00:00:00Z",
+                    end="2026-12-01T00:00:00Z",
+                )
+            )
+        )
+        code, out, err = self._run(
+            [
+                "usage", "reconcile", "--invoice", str(path), "--tenant", "a",
+                "--from", "2026-11-01", "--to", "2026-11-30", "--json",
+            ],
+            repo,
+        )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["matched"], 1)
+
+    def test_a_one_day_date_pair_ends_at_the_following_midnight(self):
+        # A date-only --to names a half-open day: --to 2026-12-01 is
+        # [2026-12-01T00:00:00Z, 2026-12-02T00:00:00Z), not 23:59:59.
+        repo = InMemoryRepository()
+        _record(
+            repo,
+            cost=850,
+            created_at=datetime(2026, 12, 1, 12, tzinfo=timezone.utc).timestamp(),
+        )
+        path = self._write(
+            _csv(
+                _line(
+                    start="2026-12-01T00:00:00Z",
+                    end="2026-12-02T00:00:00Z",
+                )
+            )
+        )
+        code, out, err = self._run(
+            [
+                "usage", "reconcile", "--invoice", str(path), "--tenant", "a",
+                "--from", "2026-12-01", "--to", "2026-12-01", "--json",
+            ],
+            repo,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["ok"])
+
+    def test_a_next_midnight_outside_the_requested_range_exits_two(self):
+        repo = InMemoryRepository()
+        path = self._write(
+            _csv(
+                _line(
+                    start="2026-11-01T00:00:00Z",
+                    end="2026-12-02T00:00:00Z",
+                )
+            )
+        )
+        code, _, err = self._run(
+            [
+                "usage", "reconcile", "--invoice", str(path), "--tenant", "a",
+                "--from", "2026-11-01", "--to", "2026-11-30",
+            ],
+            repo,
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("does not match the requested window", err)
+        self.assertIn("half-open", err)
 
     def test_a_missing_invoice_file_exits_two(self):
         repo = InMemoryRepository()
