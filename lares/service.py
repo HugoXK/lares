@@ -101,11 +101,14 @@ from .memory import (
     Memory,
     WriteDecision,
     WritePlan,
+    confirm_memory,
     fork,
     memory_scope,
     memory_scope_id,
+    needs_quarantine,
     new_memory,
     plan_writes,
+    quarantine_memory,
     resolve_candidate_text,
     retrieve_with_candidates,
     rollback,
@@ -664,6 +667,8 @@ class App:
         max_chars: int = 800,
         candidates_out: Optional[List[Dict[str, Any]]] = None,
         record: bool = True,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
     ) -> List[Any]:
         """Retrieve with the hybrid keyword + vector score.
 
@@ -680,7 +685,16 @@ class App:
             else contextlib.nullcontext()
         )
         with span_context as span:
-            pool = self.repo.list_memories(character_id, branch)
+            # #22 P19a: the pool is the character's own rows plus the scopes
+            # that belong to the user or the world bible, never another
+            # character's private facts.
+            pool = self.repo.list_memories(
+                character_id,
+                branch,
+                shared_user_id=user_id,
+                conversation_id=conversation_id,
+                include_conversations=False,
+            )
             query_embedding = self._embed_query(text)
             embeddings: Dict[str, List[float]] = {}
             if query_embedding:
@@ -822,6 +836,7 @@ class App:
             payload, "budget_tokens", minimum=1, maximum=20_000, default=800
         )
         branch = optional_str(payload, "branch", max_length=MAX_NAME) or "main"
+        user_id = optional_str(payload, "user_id", max_length=MAX_USER_ID)
         max_chars = budget_tokens * CHARS_PER_TOKEN
         candidates: List[Dict[str, Any]] = []
         used = self._retrieve_memories(
@@ -833,6 +848,8 @@ class App:
             max_chars=max_chars,
             candidates_out=candidates,
             record=False,
+            user_id=user_id,
+            conversation_id=None,
         )
         by_id = {memory.id: memory for memory in used}
         selected = [
@@ -1112,6 +1129,10 @@ class App:
                         )
                     )
                     continue
+                # #21 P18a: admission refuses to make an untrusted candidate
+                # retrievable on its own. It is stored, marked quarantined, and
+                # waits for a confirmation that raises its tier.
+                self._admit(memory, turn=record.turn)
                 self.repo.save_memory(memory, require_evidence=True)
                 saved.append(memory)
             plan.writes[:] = saved
@@ -1120,11 +1141,17 @@ class App:
             self._embed_and_store(plan.writes)
 
             if plan.writes:
+                quarantined = [
+                    memory.id
+                    for memory in plan.writes
+                    if memory.status == "quarantined"
+                ]
                 self._append_event(
                     "memory.written",
                     {
                         "user_id": record.user_id,
                         "ids": [memory.id for memory in plan.writes],
+                        "quarantined_ids": quarantined,
                         "turn": record.turn,
                     },
                     session_id=record.conversation_id,
@@ -1508,6 +1535,7 @@ class App:
         *,
         k: int = 4,
         max_chars: int = 800,
+        conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read the store as it was at ``as_of`` and rank against it.
 
@@ -1522,7 +1550,13 @@ class App:
             raise BadRequest("as_of must be a finite number")
         if instant != instant or instant in (float("inf"), float("-inf")):
             raise BadRequest("as_of must be a finite number")
-        pool = self.repo.list_memories(character_id, branch, as_of=instant)
+        pool = self.repo.list_memories(
+            character_id,
+            branch,
+            as_of=instant,
+            conversation_id=conversation_id,
+            include_conversations=False,
+        )
         selected, candidates = retrieve_with_candidates(
             pool,
             text,
@@ -2249,6 +2283,8 @@ class App:
             context["text"],
             now,
             candidates_out=candidates,
+            user_id=context["user_id"],
+            conversation_id=context["conversation"]["id"],
         )
         with usage_context(
             tenant_id=current_tenant(),
@@ -2277,10 +2313,15 @@ class App:
             )
         )
         result["memories_used"] = [memory.to_dict() for memory in used]
+        # ``include_all`` on purpose: this list answers "what did this turn
+        # write", and a quarantined write (#21 P18a) is exactly the row an
+        # operator must see. Reading only active rows would hide the refusal.
         result["memory_written"] = [
             memory
             for memory in self.repo.list_memories(
-                context["character"]["id"], context["branch"]
+                context["character"]["id"],
+                context["branch"],
+                include_all=True,
             )
             if memory.source_turn == context["turn"]
             and memory.source_id == context["user_message"]["id"]
@@ -2379,6 +2420,8 @@ class App:
                 context["text"],
                 now,
                 candidates_out=candidates,
+                user_id=context["user_id"],
+                conversation_id=context["conversation"]["id"],
             )
 
         streamer = getattr(self.gateway, "stream_reply", None)
@@ -2909,6 +2952,8 @@ class App:
                 context["text"],
                 now,
                 candidates_out=candidates,
+                user_id=context["user_id"],
+                conversation_id=conversation_id,
             )
         engine = self._engine_name()
         trace.set(
@@ -3158,6 +3203,8 @@ class App:
                     user_text,
                     self.now(),
                     candidates_out=candidates,
+                    user_id=conversation["user_id"],
+                    conversation_id=conversation_id,
                 )
                 with usage_context(
                     tenant_id=current_tenant(),
@@ -3256,6 +3303,21 @@ class App:
             for memory in self.repo.list_memories(character_id, branch, include_all)
         ]
 
+    def _admit(self, memory: "Memory", *, turn: int = 0) -> "Memory":
+        """The single admission gate every memory write path passes through.
+
+        #21 P18a keeps an untrusted write out of retrieval by marking it
+        ``quarantined`` instead of dropping it, so the decision has to happen
+        on the way to storage and not in one caller. Both the extraction path
+        and ``create_memory`` (the external-agent API) call this, which is what
+        stops a payload field added later from quietly opening a bypass: a new
+        write path that forgets to admit is the bug this indirection prevents.
+        """
+
+        if needs_quarantine(memory):
+            quarantine_memory(memory, turn=turn)
+        return memory
+
     def create_memory(self, character_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Write one relic from an external agent, with turn provenance.
 
@@ -3329,6 +3391,7 @@ class App:
             source_id=source_id,
             meta=meta,
         )
+        self._admit(memory, turn=source_turn_id)
         self.repo.save_memory(memory)
         self._embed_and_store([memory])
         self._append_event(
@@ -3440,6 +3503,38 @@ class App:
             "source_turn_id must identify a user turn of this character",
         )
 
+    def confirm_quarantined_memory(self, memory_id: str) -> Dict[str, Any]:
+        """Promote a quarantined relic after a human read it (#21 P18a).
+
+        This is the confirmation path, not a new admission rule: the relic was
+        already written, and confirming only moves it from ``quarantined`` to
+        ``active`` with ``user_confirmed`` provenance, so retrieval's trust
+        weight and the citation both change on the next request.
+        """
+
+        memory = self.repo.get_memory(memory_id)
+        if memory is None:
+            raise ApiError(404, "not_found", "memory not found")
+        character_id = memory.meta.get("character_id")
+        if current_principal() and character_id:
+            self._require_character(str(character_id))
+        if memory.status != "quarantined":
+            raise ApiError(
+                409,
+                "not_quarantined",
+                "memory is not quarantined; confirmation only applies to a "
+                "pending write",
+            )
+        actor = str(current_principal().get("sub") or "operator")
+        confirm_memory(memory, actor=actor, now=self.now())
+        self.repo.save_memory(memory)
+        self._embed_and_store([memory])
+        self._append_event(
+            "memory.confirmed",
+            {"id": memory.id, "tier": memory.source_trust, "actor": actor},
+        )
+        return {"memory": memory.to_dict()}
+
     def correct_memory(self, memory_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         old = self.repo.get_memory(memory_id)
         if old is None:
@@ -3447,6 +3542,12 @@ class App:
         character_id = old.meta.get("character_id")
         if current_principal() and character_id:
             self._require_character(str(character_id))
+
+        if payload.get("confirm") is True:
+            # ``PATCH /v1/memories/{id}`` carries the confirmation so #21 needs
+            # no new route, no SDK regeneration, and no second authorization
+            # path for the same memory object.
+            return self.confirm_quarantined_memory(memory_id)
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
 

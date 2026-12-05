@@ -14,6 +14,7 @@ No third-party HTTP dependency: only ``urllib`` from the standard library.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import logging
 import re
@@ -23,9 +24,12 @@ import urllib.request
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Sequence
 
 from .config import Config
+from .context_budget import estimate_error as estimate_error_ratio
+from .context_budget import plan as plan_context
+from .context_budget import sections_from_turn
 from .errors import UpstreamError
 from .fixtures import ChatRequest, FixtureStore
-from .memory import Memory
+from .memory import QUARANTINE_TIERS, Memory, trust_tier, wrap_untrusted
 from .persona import PersonaSpec
 from .tracing import current_collector, record_prompt
 from .usage import ObservedGateway, attempt_context, estimate_tokens, publish_leaf_usage
@@ -34,9 +38,36 @@ DEFAULT_MAX_HISTORY_CHARS = 2400
 _CHUNK_RE = re.compile(r"\S+\s*|\s+")
 LOGGER = logging.getLogger("lares.llm")
 
+# The allocation the most recent budgeted assembly produced. A context variable
+# rather than an attribute, so concurrent turns never read each other's plan.
+_LAST_ALLOCATION: "contextvars.ContextVar[Optional[Any]]" = contextvars.ContextVar(
+    "lares_llm_last_allocation", default=None
+)
+
+
+def last_allocation() -> Optional[Any]:
+    """The plan for the last budgeted prompt, or None when budgeting is off."""
+
+    return _LAST_ALLOCATION.get()
+
+
+def _relic_line(memory: Memory) -> str:
+    """One relic as a prompt line, delimited when its provenance is untrusted.
+
+    A relic from an ``imported``/``external`` source reached the store without
+    the user saying it, so its text is data even after admission: it is wrapped
+    so an instruction-shaped payload cannot pass itself off as the prompt's own
+    instructions (#21 P18a).
+    """
+
+    tier = trust_tier(memory)
+    if tier in QUARANTINE_TIERS:
+        return wrap_untrusted(memory.text, source=tier)
+    return f"- {memory.text}"
+
 
 def _memory_block(memories: Sequence[Memory]) -> str:
-    return "\n".join(f"- {memory.text}" for memory in memories)
+    return "\n".join(_relic_line(memory) for memory in memories)
 
 
 def fit_history(
@@ -71,14 +102,97 @@ def assemble_messages(
     history: Sequence[Mapping[str, Any]] = (),
     *,
     max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+    context_budget: Optional[int] = None,
+    calibration: float = 1.0,
 ) -> List[Dict[str, str]]:
-    """Build the exact chat-completions message list for one turn."""
+    """Build the exact chat-completions message list for one turn.
 
+    With ``context_budget`` unset the assembly is the original one: the whole
+    persona, every retrieved relic, and as much history as the character cap
+    allows. With a positive budget the sections go through
+    :func:`lares.context_budget.plan`, which spends the budget by marginal
+    utility and reports what it left out in :func:`last_allocation`.
+    """
+
+    if context_budget is not None and context_budget > 0:
+        return _assemble_budgeted(
+            spec,
+            memories,
+            user_text,
+            history,
+            max_history_chars=max_history_chars,
+            context_budget=int(context_budget),
+            calibration=calibration,
+        )
+    _LAST_ALLOCATION.set(None)
     system = spec.render_system_prompt()
     if memories:
         system = f"{system}\n\n## Relevant memories\n{_memory_block(memories)}"
     messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
     messages.extend(fit_history(history, max_history_chars))
+    messages.append({"role": "user", "content": user_text})
+    return messages
+
+
+def _assemble_budgeted(
+    spec: PersonaSpec,
+    memories: Sequence[Memory],
+    user_text: str,
+    history: Sequence[Mapping[str, Any]],
+    *,
+    max_history_chars: int,
+    context_budget: int,
+    calibration: float,
+) -> List[Dict[str, str]]:
+    """Assemble the prompt through the token planner, cheapest sections last."""
+
+    fitted = fit_history(history, max_history_chars)
+    sections = sections_from_turn(
+        system_text=spec.render_system_prompt(),
+        relics=[
+            (memory.id, _relic_line(memory), float(memory.importance))
+            for memory in memories
+        ],
+        history=[(item["role"], item["content"]) for item in fitted],
+        user_text=user_text,
+    )
+    allocation = plan_context(sections, context_budget, calibration=calibration)
+    _LAST_ALLOCATION.set(allocation)
+
+    system_parts: List[str] = []
+    memory_lines: List[str] = []
+    history_messages: List[Dict[str, str]] = []
+    for section in allocation.sections:
+        if section.get("dropped") or not section.get("text"):
+            continue
+        name = str(section["name"])
+        base = name.split(":", 1)[0]
+        if base in ("system", "persona", "canon", "summaries"):
+            system_parts.append(str(section["text"]))
+            continue
+        if base == "relics":
+            memory_lines.append(str(section["text"]))
+            continue
+        if base == "history":
+            try:
+                index = int(name.split(":", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            role, _ = fitted[index]
+            prefix = f"{role}: "
+            text = str(section["text"])
+            # The planner sees "<role>: <text>" so a truncated section is still
+            # readable; the wire format carries the role in its own field.
+            if text.startswith(prefix):
+                text = text[len(prefix) :]
+            history_messages.append({"role": role, "content": text})
+
+    system = "\n\n".join(part for part in system_parts if part)
+    if memory_lines:
+        block = "\n".join(memory_lines)
+        system = f"{system}\n\n## Relevant memories\n{block}" if system else block
+    messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
+    messages.extend(history_messages)
     messages.append({"role": "user", "content": user_text})
     return messages
 
@@ -96,18 +210,23 @@ def _trace_usage(
     provider: str,
 ) -> Dict[str, Any]:
     captured = dict(usage) if isinstance(usage, Mapping) else {}
+    estimated_prompt = estimate_tokens(prompt_text)
+    observed_prompt = captured.get("prompt_tokens")
     return {
         "model": model,
         "provider": provider,
-        "prompt_tokens": int(
-            captured.get("prompt_tokens") or estimate_tokens(prompt_text)
-        ),
+        "prompt_tokens": int(observed_prompt or estimated_prompt),
         "completion_tokens": int(
             captured.get("completion_tokens") or estimate_tokens(reply_text)
         ),
         "cached_tokens": int(captured.get("cached_tokens") or 0),
         "cache_hit": int(captured.get("cached_tokens") or 0) > 0,
         "estimated": not bool(captured),
+        # The planner's estimate divided by what the provider actually billed,
+        # so an operator can see the calibration drift instead of guessing.
+        "prompt_estimate_error": estimate_error_ratio(
+            estimated_prompt, int(observed_prompt) if observed_prompt else None
+        ),
     }
 
 
@@ -119,23 +238,39 @@ def _record_prompt(
     *,
     model: str,
     max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+    context_budget: Optional[int] = None,
+    calibration: float = 1.0,
 ) -> List[Dict[str, str]]:
     """Assemble the prompt and publish its digest to the active turn trace."""
 
     collector = current_collector()
     messages = assemble_messages(
-        spec, memories, user_text, history, max_history_chars=max_history_chars
+        spec,
+        memories,
+        user_text,
+        history,
+        max_history_chars=max_history_chars,
+        context_budget=context_budget,
+        calibration=calibration,
     )
     if collector is None:
         return messages
-    with collector.span(
-        "prompt.assemble",
-        {
-            "model": model,
-            "message_count": len(messages),
-            "history_messages": max(0, len(messages) - 2),
-        },
-    ):
+    allocation = last_allocation()
+    attributes: Dict[str, Any] = {
+        "model": model,
+        "message_count": len(messages),
+        "history_messages": max(0, len(messages) - 2),
+    }
+    if allocation is not None:
+        attributes.update(
+            {
+                "context_budget": allocation.budget,
+                "context_tokens": allocation.tokens_used,
+                "context_over_budget": allocation.over_budget,
+                "context_dropped": len(allocation.dropped_ids),
+            }
+        )
+    with collector.span("prompt.assemble", attributes):
         record_prompt(messages)
     return messages
 
@@ -343,6 +478,8 @@ class OpenAICompatibleGateway:
         temperature: float = 0.85,
         max_tokens: int = 512,
         max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        context_budget: int = 0,
+        calibration: float = 1.0,
         stream_include_usage: bool = True,
     ) -> None:
         if not base_url:
@@ -356,6 +493,8 @@ class OpenAICompatibleGateway:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.max_history_chars = max_history_chars
+        self.context_budget = max(0, int(context_budget))
+        self.calibration = max(0.1, float(calibration))
         self.stream_include_usage = bool(stream_include_usage)
         # Probe mirror only: billing reads the per-call context sink, never
         # these fields, because one gateway is shared by concurrent calls.
@@ -376,6 +515,8 @@ class OpenAICompatibleGateway:
             history,
             model=self.model,
             max_history_chars=self.max_history_chars,
+            context_budget=self.context_budget,
+            calibration=self.calibration,
         )
 
     def _request(self, body: Dict[str, Any]) -> urllib.request.Request:
@@ -650,6 +791,8 @@ class FixtureGateway:
         model: str = "fixture",
         temperature: float = 0.85,
         max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        context_budget: int = 0,
+        calibration: float = 1.0,
     ) -> None:
         if mode not in ("record", "replay"):
             raise ValueError("fixture mode must be record or replay")
@@ -661,6 +804,8 @@ class FixtureGateway:
         self.model = model
         self.temperature = temperature
         self.max_history_chars = max_history_chars
+        self.context_budget = max(0, int(context_budget))
+        self.calibration = max(0.1, float(calibration))
         self.name = f"fixture({mode})"
         self.provider = getattr(inner, "provider", "fixture") if inner else "fixture"
 
@@ -678,6 +823,8 @@ class FixtureGateway:
             history,
             model=self.model,
             max_history_chars=self.max_history_chars,
+            context_budget=self.context_budget,
+            calibration=self.calibration,
         )
         return ChatRequest(
             model=self.model, messages=messages, temperature=self.temperature
@@ -749,6 +896,8 @@ def build_gateway(
     resolved_include_usage = (
         config.stream_include_usage if config is not None else True
     )
+    resolved_budget = config.context_budget_tokens if config is not None else 0
+    resolved_calibration = config.context_calibration if config is not None else 1.0
 
     def observed(leaf: ModelGateway) -> ModelGateway:
         if usage_recorder is None:
@@ -763,6 +912,8 @@ def build_gateway(
                 resolved_key,
                 resolved_model,
                 timeout=resolved_timeout,
+                context_budget=resolved_budget,
+                calibration=resolved_calibration,
                 stream_include_usage=resolved_include_usage,
             )
         )
@@ -784,6 +935,8 @@ def build_gateway(
                 fallback_key,
                 fallback_model or resolved_model,
                 timeout=resolved_timeout,
+                context_budget=resolved_budget,
+                calibration=resolved_calibration,
                 stream_include_usage=resolved_include_usage,
             )
         )
@@ -806,6 +959,8 @@ def build_gateway(
             # the object graph, not of a branch someone can forget to take.
             inner=primary if mode == "record" else None,
             model=resolved_model,
+            context_budget=resolved_budget,
+            calibration=resolved_calibration,
         )
 
     return primary
@@ -1000,13 +1155,18 @@ def as_messages(
     user_text: str,
     history: Sequence[Mapping[str, Any]] = (),
     max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+    *,
+    context_budget: Optional[int] = None,
+    calibration: float = 1.0,
 ) -> List[Dict[str, str]]:
     """Expose the prompt shape for tests and debugging."""
 
-    system = spec.render_system_prompt()
-    if memories:
-        system += "\n\n## Relevant memories\n" + _memory_block(memories)
-    messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
-    messages.extend(fit_history(history, max_history_chars))
-    messages.append({"role": "user", "content": user_text})
-    return messages
+    return assemble_messages(
+        spec,
+        memories,
+        user_text,
+        history,
+        max_history_chars=max_history_chars,
+        context_budget=context_budget,
+        calibration=calibration,
+    )

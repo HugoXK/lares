@@ -50,7 +50,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/conversations/:id/regenerate` | regenerate the last assistant reply |
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
 | POST | `/v1/conversations/:id/rollback` | rollback to a turn (tombstone) |
-| PATCH | `/v1/memories/:id` | correct a relic (supersede) |
+| PATCH | `/v1/memories/:id` | correct a relic (supersede), or confirm a quarantined one with `{"confirm": true}` |
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |
 | POST | `/v1/memories/:id/unpin` | unpin a relic |
@@ -97,6 +97,27 @@ curl -s -X POST http://127.0.0.1:8787/v1/characters/lar_.../memories \
 The response is `201` with `{memory, citation, decision, decision_id}`: the
 `memory_write` decision document is the same audit record the extraction path
 emits, and `citation` is the public projection of the written relic.
+
+Every relic carries one `scope` (`conversation`, `character`, `user_profile`,
+`world`) and a `scope_id`, plus `source_trust` and `provenance_ref`. Retrieval
+resolves them in that order with a weight per scope (`1.0`, `0.9`, `0.8`,
+`0.6`); a `user_profile` or `world` relic is visible to the same user's other
+characters, a `character` relic is not. `POST /v1/retrieve` accepts an optional
+`user_id` to apply that sharing rule outside a chat turn.
+
+A relic whose provenance is `imported` or `external` lands `status:
+"quarantined"` instead of `active`: it is stored and returned in the turn's
+`memory_written`, but the default retrieval path skips it until a human confirms
+it:
+
+```bash
+curl -s -X PATCH http://127.0.0.1:8787/v1/memories/mem_... \
+  -H 'Content-Type: application/json' -d '{"confirm": true}'
+```
+
+Confirmation returns the relic with `status: "active"`, `source_trust:
+"user_confirmed"` and emits `memory.confirmed`; a relic that is not quarantined
+is `409 not_quarantined`.
 
 `POST /v1/retrieve` returns the same scored, tenant-scoped relics the chat path
 uses, plus a citation per relic. `branch` defaults to `main`.
@@ -718,6 +739,7 @@ before parsing JSON.
 | `memory.undo` | A tombstoned memory was restored inside the undo window. |
 | `memory.undo_failed` | An undo was refused, for example after the window expired. |
 | `memory.consolidated` | Memories were consolidated. |
+| `memory.confirmed` | A quarantined memory was confirmed and became retrievable. |
 | `memory.corrected` | A memory was corrected and its predecessor superseded. |
 | `memory.pinned` | A memory was pinned. |
 | `memory.superseded` | A memory was superseded by a newer write. |

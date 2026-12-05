@@ -68,6 +68,8 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST` | unset | JSON tenant -> attribute list overrides |
 | `LARES_TRACE_REDACT_PATTERNS` | unset | JSON array of extra PII regexes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_CONTEXT_BUDGET_TOKENS` | `0` | one token budget for the whole assembled prompt; `0` keeps the pre-planner assembly |
+| `LARES_CONTEXT_CALIBRATION` | `1.0` | scale the local token estimate toward provider billing |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
 | `LARES_EMBEDDING_MODEL` | unset | embeddings model id |

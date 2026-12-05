@@ -59,7 +59,9 @@ class _RecentWindowRepository(InMemoryRepository):
 
     WINDOW_START_TURN = 50
 
-    def list_memories(self, character_id=None, branch=None, include_all=False):
+    def list_memories(
+        self, character_id=None, branch=None, include_all=False, **kwargs
+    ):
         kept = super().list_memories(character_id, branch, include_all)
         if include_all:
             return kept
@@ -74,8 +76,12 @@ class _RecentWindowRepository(InMemoryRepository):
 class _StaleActiveRepository(InMemoryRepository):
     """The superseded Kyoto preference is handed back as still ``active``."""
 
-    def list_memories(self, character_id=None, branch=None, include_all=False):
-        rows = super().list_memories(character_id, branch, include_all)
+    def list_memories(
+        self, character_id=None, branch=None, include_all=False, **kwargs
+    ):
+        rows = super().list_memories(
+            character_id, branch, include_all, **kwargs
+        )
         for memory in rows:
             if memory.text == SUPERSEDED:
                 memory.status = "active"
@@ -112,8 +118,12 @@ class _WrongSourceTurnRepository(InMemoryRepository):
     ``source_turn`` through the envelope.
     """
 
-    def list_memories(self, character_id=None, branch=None, include_all=False):
-        rows = super().list_memories(character_id, branch, include_all)
+    def list_memories(
+        self, character_id=None, branch=None, include_all=False, **kwargs
+    ):
+        rows = super().list_memories(
+            character_id, branch, include_all, **kwargs
+        )
         for memory in rows:
             if memory.text == PLANTS[1]:
                 memory.source_turn = 150

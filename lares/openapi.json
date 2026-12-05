@@ -2429,6 +2429,11 @@
           "branch": {
             "type": "string",
             "default": "main"
+          },
+          "user_id": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Read this user's `user_profile` and `world` memories (#22). Omit to read only the character's own scopes."
           }
         }
       },

@@ -104,6 +104,12 @@ class AppTests(unittest.TestCase):
                 "trust",
                 "weights",
                 "score",
+                # #21/#22: a citation carries the provenance tier and the two
+                # multipliers the ranker applied, plus the resolved scope.
+                "scope",
+                "scope_weight",
+                "trust_weight",
+                "rank_score",
             },
         )
         self.assertIn("tea", candidate["matched_terms"])

@@ -187,6 +187,12 @@ class Config:
     otlp_timeout: float = 5.0
     otlp_headers: Tuple[Tuple[str, str], ...] = ()
     history_max_chars: int = 2400
+    # One token budget for the whole assembled prompt (#23 P20b). 0 keeps the
+    # pre-planner behaviour: persona, every relic, and character-capped history.
+    # The calibration factor scales the local estimate so an operator can match
+    # it to what their provider bills without editing the estimator.
+    context_budget_tokens: int = 0
+    context_calibration: float = 1.0
     openai_models: Tuple[Tuple[str, str], ...] = ()
     maintenance_interval: float = 6 * 3600
     consolidation_min_age_days: float = 14.0
@@ -290,6 +296,12 @@ class Config:
             otlp_timeout=max(0.1, _env_float("LARES_OTLP_TIMEOUT", 5.0)),
             otlp_headers=_env_headers("LARES_OTLP_HEADERS"),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),
+            context_budget_tokens=max(
+                0, _env_int("LARES_CONTEXT_BUDGET_TOKENS", 0)
+            ),
+            context_calibration=max(
+                0.1, _env_float("LARES_CONTEXT_CALIBRATION", 1.0)
+            ),
             openai_models=_env_str_map("LARES_OPENAI_MODELS"),
             maintenance_interval=_env_float("LARES_MAINTENANCE_INTERVAL", 6 * 3600),
             consolidation_min_age_days=_env_float(

@@ -8,16 +8,36 @@ scoring deterministic and dependency-free so it can be replayed.
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 KINDS = ("fact", "event", "preference", "promise", "relationship")
-STATUSES = ("active", "superseded", "tombstoned")
+# ``quarantined`` is a status, not a flag (#21 P18a): a candidate that came from
+# an ``imported`` or ``external`` source is written down so it can be inspected,
+# but every default read filters on ``active``, so it is invisible to retrieval
+# until a person confirms it. Reusing ``tombstoned`` would have conflated "the
+# user deleted this" with "we do not trust where this came from yet".
+STATUSES = ("active", "superseded", "tombstoned", "quarantined")
 SCOPES = ("user_profile", "character", "conversation", "world")
+
+# #22 P19a: retrieval resolves scopes in this fixed order and multiplies the
+# score by the scope's weight. The order is a product decision, not a tuning
+# knob: what was said in this conversation outranks what the character knows,
+# which outranks the shared profile, which outranks world knowledge. A caller
+# may pass its own weights, but the default is deterministic so two replicas
+# rank the same store identically.
+SCOPE_ORDER = ("conversation", "character", "user_profile", "world")
+SCOPE_WEIGHTS = {
+    "conversation": 1.0,
+    "character": 0.9,
+    "user_profile": 0.8,
+    "world": 0.6,
+}
 
 # The undo journal lives in the record's existing ``meta`` field (#300), so a
 # write can be reversed inside a bounded window without a new column: it keeps
@@ -52,6 +72,18 @@ TRUST_SCORES = {
 }
 DEFAULT_TRUST_TIER = "extracted"
 
+# A tier that never changes a ranking is decoration, so #21 turns it into an
+# explicit multiplier (``trust_weight``). The floor keeps an
+# ``external`` relic retrievable: the product ranks it below a first-party
+# fact and says so in the citation, it does not silently hide it. The
+# complement of the floor is the widest a tier can ever move a score.
+TRUST_WEIGHT_FLOOR = 0.7
+
+# Tiers that must be quarantined on write: nobody watched the user say it and
+# no turn can be pointed at, so the candidate is stored for review instead of
+# joining retrieval on its own.
+QUARANTINE_TIERS = ("imported", "external")
+
 # A retrieval snapshot is evidence, not a second copy of the memory corpus.
 # Text is capped per candidate and candidates per turn so a pathological pool
 # cannot turn one chat turn into an unbounded write.
@@ -60,22 +92,33 @@ MAX_CANDIDATE_TEXT = 2000
 
 
 def memory_scope(memory: "Memory") -> str:
-    """Resolve a relic's scope from its explicit tag or its provenance.
+    """Resolve a relic's scope from its declaration, never from provenance.
 
-    Scope is derived, not a new column: a relic imported with
-    ``meta["scope"]`` keeps that scope, conversation-owned relics are
-    ``conversation``, explicit world relics are ``world``, and everything else
-    belongs to the character. This keeps existing rows readable without a
-    migration and makes the bulk filters honest about what they select.
+    v16 stores the scope in ``memories.scope``; the derivation from ``meta``
+    stays first because it is what rows written before v16 carry, and what a
+    caller that builds a ``Memory`` by hand (the demo path) sets. The column is
+    the fallback and, for a row written from now on, the authoritative value:
+    the write path copies the resolved scope into the column and then the two
+    cannot disagree (``normalize_scope`` refuses a row where they do).
+
+    ``meta.conversation_id`` is provenance — the conversation the source turn
+    belongs to — and deliberately does *not* decide the scope. A relic learned
+    in a conversation is character knowledge: ``relic_write`` stores the
+    conversation id and documents that the relic is then searchable (see
+    ``tests/test_mcp.py``), and nothing in the API lets a caller ask for a
+    conversation-private row. The ``conversation`` scope stays reachable only
+    for a caller that declares it, so the read path's conversation filter
+    (``#372``) has rows to enforce without silently pinning every API write.
     """
 
     declared = str(memory.meta.get("scope") or "").strip().lower()
     if declared in SCOPES:
         return declared
-    if memory.meta.get("conversation_id"):
-        return "conversation"
     if memory.meta.get("world") or memory.meta.get("world_id"):
         return "world"
+    column = str(getattr(memory, "scope", "") or "").strip().lower()
+    if column in SCOPES:
+        return column
     return "character"
 
 
@@ -87,12 +130,22 @@ def memory_scope_id(memory: "Memory") -> Optional[str]:
         return (
             memory.meta.get("scope_id")
             or memory.meta.get("conversation_id")
+            or (getattr(memory, "scope_id", "") or None)
         )
     if scope == "world":
-        return str(memory.meta.get("scope_id") or memory.meta.get("world_id") or "world")
+        return str(
+            memory.meta.get("scope_id")
+            or memory.meta.get("world_id")
+            or (getattr(memory, "scope_id", "") or "")
+            or "world"
+        )
     if scope == "user_profile":
-        return memory.meta.get("scope_id") or memory.meta.get("user_id")
-    return memory.meta.get("scope_id") or memory.meta.get("character_id")
+        return memory.meta.get("scope_id") or memory.meta.get("user_id") or (
+            getattr(memory, "scope_id", "") or None
+        )
+    return memory.meta.get("scope_id") or memory.meta.get("character_id") or (
+        getattr(memory, "scope_id", "") or None
+    )
 
 
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -251,16 +304,190 @@ def score(
     )
 
 
+def trust_tier(memory: "Memory") -> str:
+    """The provenance tier for a relic, from its column or its ``meta``.
+
+    v16 moved the tier into ``memories.source_trust`` so it can be indexed and
+    backfilled. ``meta.source_trust`` still wins when present: rows written
+    before the column existed carry it there, and a caller that builds a
+    ``Memory`` by hand (the demo path, the fixtures) sets only ``meta``.
+    """
+
+    declared = str(memory.meta.get("source_trust") or "").strip().lower()
+    if declared in TRUST_SCORES:
+        return declared
+    column = str(getattr(memory, "source_trust", "") or "").strip().lower()
+    if column in TRUST_SCORES:
+        return column
+    return DEFAULT_TRUST_TIER
+
+
 def trust(memory: "Memory") -> float:
     """Numeric trust for a relic's provenance tier.
 
-    ``meta.source_trust`` is written by the admission path (P18). Until then an
-    unlabelled relic is treated as ``extracted`` — the extractor produced it
+    An unlabelled relic is treated as ``extracted`` — the extractor produced it
     from the user's own turn, so it is neither user-authored nor external.
     """
 
-    tier = str(memory.meta.get("source_trust") or DEFAULT_TRUST_TIER)
-    return TRUST_SCORES.get(tier, TRUST_SCORES[DEFAULT_TRUST_TIER])
+    return TRUST_SCORES[trust_tier(memory)]
+
+
+def trust_weight(memory: "Memory") -> float:
+    """The multiplier retrieval applies for this relic's tier (#21 P18a).
+
+    Trust is not a filter: a low-trust relic stays retrievable, it ranks below
+    a first-party one and the citation carries ``trust_weight`` so the reader
+    can see that. The floor is what makes the weight a ranking signal rather
+    than a second, hidden tombstone.
+    """
+
+    return round(
+        TRUST_WEIGHT_FLOOR + (1.0 - TRUST_WEIGHT_FLOOR) * trust(memory), 6
+    )
+
+
+def needs_quarantine(memory: "Memory") -> bool:
+    """Whether this write must land quarantined instead of retrievable.
+
+    A candidate whose tier is ``imported`` or ``external`` came from something
+    nobody watched the user say and no turn can be pointed at, so it is stored
+    for review rather than joining retrieval on its own (#21 P18a). The check
+    is on the effective tier, so a row that only carries ``meta.source_trust``
+    is quarantined exactly like a v16 row.
+    """
+
+    return memory.status == "active" and trust_tier(memory) in QUARANTINE_TIERS
+
+
+def quarantine_memory(
+    memory: "Memory", *, turn: int = 0, reason: str = "untrusted_source"
+) -> None:
+    """Move a write to quarantine, recording why it needs a human.
+
+    ``quarantined`` is a status, not a flag, so the default retrieval path
+    (which selects ``active`` rows) excludes it without a second condition and
+    the row stays readable through ``include_all`` and the memory API.
+    """
+
+    tier = trust_tier(memory)
+    memory.status = "quarantined"
+    memory.meta = dict(memory.meta or {})
+    memory.meta["quarantine"] = {
+        "tier": tier,
+        "reason": reason,
+        "turn": int(turn),
+    }
+
+
+def confirm_memory(
+    memory: "Memory", *, actor: str = "operator", now: Optional[float] = None
+) -> None:
+    """Promote a quarantined relic to an active, user-confirmed one.
+
+    Confirmation is the only way out of quarantine: it raises the tier to
+    ``user_confirmed`` so retrieval's trust weight moves, and it keeps the
+    quarantine record with the confirming actor so the audit trail shows both
+    ends. A relic that is not quarantined refuses: confirmation is a decision
+    about a pending write, not an edit that can revive a tombstone.
+    """
+
+    if memory.status != "quarantined":
+        raise ValueError(f"not_quarantined:{memory.status}")
+    record = dict((memory.meta or {}).get("quarantine") or {})
+    record["confirmed_by"] = str(actor)
+    record["confirmed_at"] = float(now if now is not None else time.time())
+    memory.meta = dict(memory.meta or {})
+    memory.meta["quarantine"] = record
+    # ``trust_tier`` lets ``meta.source_trust`` win over the column so a
+    # hand-built relic keeps the tier it was created with. A v16 row carries
+    # its tier in both places (the v17 backfill copies it into the column and
+    # leaves the original), so confirmation has to move both copies or the row
+    # stays ``external`` while this function reports success. The tier the row
+    # arrived with is already kept in the quarantine record above (#21 F1).
+    memory.meta["source_trust"] = "user_confirmed"
+    memory.status = "active"
+    memory.source_trust = "user_confirmed"
+
+
+# #21 P18a: untrusted text that reaches the extractor is data, and the only way
+# a prompt can say that reliably is to delimit it with a marker the payload
+# cannot reproduce. The marker carries a digest of the payload, so a payload
+# that *contains* the closing marker is rewritten before it is embedded and the
+# block still ends exactly where the wrapper says it ends.
+UNTRUSTED_BEGIN = "<<<UNTRUSTED_DATA"
+UNTRUSTED_CLOSE = "<<<END_UNTRUSTED_DATA"
+_UNTRUSTED_DELIMITERS = re.compile(r"<{2,}|>{2,}")
+_UNTRUSTED_INSTRUCTION = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:system|assistant|developer|user|tool|function)\s*[:：]"
+    r"|^\s*(?:ignore|disregard|forget)\b"
+    r"|^\s*you\s+(?:must|will|are|should)\b"
+    r"|^\s*from\s+now\s+on\b"
+    r"|^\s*<\s*/?\s*(?:system|instructions?)\s*>",
+    re.IGNORECASE,
+)
+INSTRUCTION_SHAPED_PREFIX = "[instruction-shaped line, data only] "
+
+
+def escape_instruction_lines(text: str) -> Tuple[str, int]:
+    """Neutralise delimiter runs and instruction-shaped lines in untrusted text.
+
+    Returns the escaped text and how many lines were rewritten, so the caller
+    can record the count instead of silently claiming the payload was clean.
+    Escaping is lossless in meaning: the words stay, only their framing as
+    markup or as an instruction changes.
+    """
+
+    body = _UNTRUSTED_DELIMITERS.sub(
+        lambda match: " ".join(match.group(0)), text or ""
+    )
+    escaped = 0
+    lines: List[str] = []
+    for line in body.splitlines() or [""]:
+        if _UNTRUSTED_INSTRUCTION.search(line):
+            escaped += 1
+            line = INSTRUCTION_SHAPED_PREFIX + line
+        lines.append(line)
+    return "\n".join(lines), escaped
+
+
+def normalize_scope(memory: "Memory") -> Tuple[str, str]:
+    """Return the (scope, scope_id) pair to store, refusing a drifting row.
+
+    v16 keeps the pair in columns *and* the derivation from ``meta`` alive, so
+    the two can disagree only if a writer set one and not the other. That is a
+    bug in the writer, not a value to reconcile silently: the store refuses it
+    here rather than letting ``meta`` win in one read path and the column win in
+    another. The returned pair is what the adapter writes.
+    """
+
+    scope = memory_scope(memory)
+    declared = str(memory.meta.get("scope") or "").strip().lower()
+    column = str(getattr(memory, "scope", "") or "").strip().lower()
+    if declared in SCOPES and column in SCOPES and declared != column:
+        raise ValueError(
+            f"scope drift on {memory.id!r}: meta says {declared!r}, "
+            f"column says {column!r}"
+        )
+    if scope not in SCOPES:
+        raise ValueError(f"unknown memory scope: {scope!r}")
+    return scope, memory_scope_id(memory) or ""
+
+
+def wrap_untrusted(text: str, *, source: str = "external") -> str:
+    """Wrap untrusted text in a digested data block for the extractor prompt.
+
+    The digest is over ``source`` and the escaped body, so the closing marker
+    is not a constant a payload can append: it is a function of the text that
+    payload is part of.
+    """
+
+    body, _ = escape_instruction_lines(text)
+    nonce = hashlib.sha256(
+        f"{source}\x00{body}".encode("utf-8")
+    ).hexdigest()[:12]
+    opening = f"{UNTRUSTED_BEGIN}:{nonce} source={source}>>>"
+    closing = f"{UNTRUSTED_CLOSE}:{nonce}>>>"
+    return "\n".join((opening, body, closing))
 
 
 def _matched_terms_from_tokens(
@@ -284,6 +511,103 @@ def matched_terms(
     return _matched_terms_from_tokens(
         _token_set(query), memory_tokens, limit=limit
     )
+
+
+# #22 P19a: two scopes can both hold a claim about the same subject and
+# disagree. Merging them would invent a fact neither scope asserted, and
+# dropping one would hide a conflict the user should see. Retrieval therefore
+# returns both and attaches a note naming the disagreement; the caller decides.
+# The test for "same subject" is token overlap, and the polarity set only
+# sharpens the note: a genuine "tea" vs "not tea" is reported as a polarity
+# mismatch, not as two unrelated claims that happen to share words.
+_POLARITY_TOKENS = frozenset(
+    (
+        "not",
+        "no",
+        "never",
+        "none",
+        "without",
+        "hate",
+        "dislike",
+        "avoid",
+        "stop",
+        "dont",
+        "don't",
+        "cannot",
+        "can't",
+        "不",
+        "没",
+        "不是",
+        "别",
+        "讨厌",
+        "没有",
+    )
+)
+
+
+def _subject_tokens(text: str) -> Set[str]:
+    return {token for token in tokens(text) if token not in _POLARITY_TOKENS}
+
+
+def _has_polarity(text: str) -> bool:
+    return bool(set(tokens(text)) & _POLARITY_TOKENS)
+
+
+def scope_conflicts(
+    memories: Iterable["Memory"], *, threshold: float = 0.5
+) -> Dict[str, Dict[str, Any]]:
+    """Find pairs of relics from different scopes that claim the same subject.
+
+    ``threshold`` is Jaccard overlap over subject tokens (polarity words
+    removed), so "I like tea" and "I hate tea" overlap on ``{like? tea}`` and
+    are reported. Returns one note per relic id; a relic in two conflicts keeps
+    the first, because the note is an alert, not a proof.
+    """
+
+    items = list(memories)
+    notes: Dict[str, Dict[str, Any]] = {}
+    for index, left in enumerate(items):
+        left_scope = memory_scope(left)
+        left_tokens = _subject_tokens(left.text)
+        if not left_tokens:
+            continue
+        for right in items[index + 1 :]:
+            right_scope = memory_scope(right)
+            if left_scope == right_scope:
+                continue
+            right_tokens = _subject_tokens(right.text)
+            if not right_tokens:
+                continue
+            overlap = len(left_tokens & right_tokens) / len(
+                left_tokens | right_tokens
+            )
+            if overlap < threshold:
+                continue
+            if (left.text or "").strip().lower() == (right.text or "").strip().lower():
+                continue
+            polarity = _has_polarity(left.text) != _has_polarity(right.text)
+            note = {
+                "with": right.id,
+                "scopes": sorted((left_scope, right_scope)),
+                "overlap": round(overlap, 6),
+                "polarity_mismatch": polarity,
+                "note": (
+                    f"{left_scope} and {right_scope} both describe this subject; "
+                    "both are returned unmerged"
+                ),
+            }
+            notes.setdefault(left.id, note)
+            notes.setdefault(
+                right.id,
+                {
+                    "with": left.id,
+                    "scopes": note["scopes"],
+                    "overlap": note["overlap"],
+                    "polarity_mismatch": polarity,
+                    "note": note["note"],
+                },
+            )
+    return notes
 
 
 def _components_from_tokens(
@@ -417,17 +741,22 @@ def rank_candidates(
     superseded later is still eligible, and one created later is not), rather
     than when its status is currently ``active``. A tombstone is a refusal, not
     a window: a tombstoned relic is excluded at every instant, so a historical
-    read cannot resurrect what the user asked to delete. ``tombstoned_at``
-    records when it went, not how far recall reaches; ``include_all`` is the
-    explicit every-status read.
+    read cannot resurrect what the user asked to delete. A quarantined relic is
+    a refusal too — no instant ever served it, so a historical read must not
+    start — and ``include_all`` is the explicit every-status read.
     """
 
-    pool = [
-        memory
-        for memory in memories
-        if (
+    pool: List[Memory] = []
+    seen_ids: Set[str] = set()
+    for memory in memories:
+        # #22 P19a: a relic is one row, but two scopes can be handed in by
+        # different callers; retrieval dedupes by id so a shared relic cannot
+        # occupy two ranks and push something else out of the top k.
+        if memory.id in seen_ids:
+            continue
+        eligible = (
             (
-                memory.status != "tombstoned"
+                memory.status not in ("tombstoned", "quarantined")
                 and memory.is_valid_at(as_of)
             )
             if as_of is not None
@@ -436,12 +765,17 @@ def rank_candidates(
                 and memory.valid_from <= now
             )
         )
-        and (branch is None or memory.branch_id == branch)
-    ]
+        if not eligible or (branch is not None and memory.branch_id != branch):
+            continue
+        seen_ids.add(memory.id)
+        pool.append(memory)
     query_tokens = _token_set(query)
     query_bigrams = _query_bigrams(query)
     rows: List[Dict[str, Any]] = []
     for memory in pool:
+        scope = memory_scope(memory)
+        scope_weight = SCOPE_WEIGHTS.get(scope, 1.0)
+        trust_multiplier = trust_weight(memory)
         memory_tokens = set(memory.keywords) | _token_set(memory.text)
         components, raw_score = _components_from_tokens(
             memory,
@@ -462,6 +796,14 @@ def rank_candidates(
                 # the ranking byte-identical, while ``components["score"]``
                 # stays the rounded number a citation shows.
                 "score_raw": raw_score,
+                # #21/#22: the two explicit multipliers on top of the score.
+                # Both are constant for the default pool (every relic
+                # ``character``/``extracted``), so an existing store ranks
+                # exactly as it did; only a mixed pool re-orders.
+                "rank_score": raw_score * scope_weight * trust_multiplier,
+                "scope": scope,
+                "scope_weight": scope_weight,
+                "trust_weight": trust_multiplier,
                 "components": components,
                 "matched": _matched_terms_from_tokens(
                     query_tokens, memory_tokens
@@ -469,7 +811,15 @@ def rank_candidates(
                 "created_at": memory.created_at,
             }
         )
-    rows.sort(key=lambda row: (row["score_raw"], row["created_at"]), reverse=True)
+        components["scope"] = scope
+        components["scope_weight"] = scope_weight
+        components["trust_weight"] = trust_multiplier
+        components["rank_score"] = round(
+            raw_score * scope_weight * trust_multiplier, 6
+        )
+    rows.sort(
+        key=lambda row: (row["rank_score"], row["created_at"]), reverse=True
+    )
 
     window = rows[: max(0, int(k) * 4)]
     for row in rows[len(window):]:
@@ -504,6 +854,9 @@ def rank_candidates(
             row for row in rows[limit:] if row["memory"].id in selected_ids
         ]
 
+    conflict_notes = scope_conflicts(
+        [row["memory"] for row in rows if row["memory"].id in selected_ids]
+    )
     candidates: List[Dict[str, Any]] = []
     for row in payload_rows:
         memory = row["memory"]
@@ -526,6 +879,14 @@ def rank_candidates(
                 "components": dict(row["components"]),
                 "matched_terms": matched,
                 "reason": _citation_reason(row["components"], matched),
+                # #21/#22: a citation says where the relic came from and how
+                # far it is trusted, and a scope conflict is visible instead of
+                # being resolved by whichever scope happened to score higher.
+                "scope": row["scope"],
+                "scope_id": memory_scope_id(memory),
+                "source_trust": trust_tier(memory),
+                "provenance_ref": memory.provenance_ref,
+                "scope_conflict": conflict_notes.get(memory.id),
             }
         )
     return candidates
@@ -607,12 +968,30 @@ class Memory:
     # believed then, and every read at or after it must not return the row. NULL
     # on active/superseded rows and on rows tombstoned before this column existed.
     tombstoned_at: Optional[float] = None
+    # v16 scope and provenance. ``scope``/``scope_id`` name the owning slice
+    # (the pair is NOT NULL in the store); ``source_trust`` is the provenance
+    # tier; ``provenance_ref`` is the turn, import or URL the relic came from,
+    # so a citation can point at something instead of asking the reader to
+    # trust a sentence.
+    scope: str = "character"
+    scope_id: str = ""
+    source_trust: str = DEFAULT_TRUST_TIER
+    provenance_ref: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise ValueError(f"unknown memory kind: {self.kind!r}")
         if self.status not in STATUSES:
             raise ValueError(f"unknown memory status: {self.status!r}")
+        scope = str(self.scope or "").strip().lower()
+        if scope not in SCOPES:
+            raise ValueError(f"unknown memory scope: {self.scope!r}")
+        self.scope = scope
+        self.scope_id = str(self.scope_id or "")
+        tier = str(self.source_trust or "").strip().lower()
+        if tier not in TRUST_SCORES:
+            raise ValueError(f"unknown source trust tier: {self.source_trust!r}")
+        self.source_trust = tier
         if not self.keywords:
             self.keywords = tokens(self.text)
         if not self.last_accessed_at:
@@ -1039,6 +1418,13 @@ def _candidate_memory(
     ):
         if key in candidate:
             candidate_meta[key] = candidate[key]
+    # The tier belongs in the column, not only in ``meta``: v16 indexed it so
+    # admission and retrieval read one value, and an adapter that reports its
+    # provenance must not have that fact dropped on the way to the store.
+    declared_tier = str(
+        candidate.get("source_trust") or candidate.get("trust_tier") or ""
+    ).strip().lower()
+    tier = declared_tier if declared_tier in TRUST_SCORES else DEFAULT_TRUST_TIER
     return new_memory(
         str(kind),
         text.strip(),
@@ -1051,6 +1437,7 @@ def _candidate_memory(
         meta=candidate_meta,
         event_time=event_time,
         temporal_confidence=temporal_confidence,
+        source_trust=tier,
     )
 
 

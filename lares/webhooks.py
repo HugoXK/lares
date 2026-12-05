@@ -269,6 +269,7 @@ EVENT_CATALOG: Dict[str, str] = {
     "memory.undo": "A tombstoned memory was restored inside the undo window.",
     "memory.undo_failed": "An undo was refused, for example after the window expired.",
     "memory.consolidated": "Memories were consolidated.",
+    "memory.confirmed": "A quarantined memory was confirmed and became retrievable.",
     "memory.corrected": "A memory was corrected.",
     "memory.pinned": "A memory was pinned.",
     "memory.superseded": "A memory was superseded.",

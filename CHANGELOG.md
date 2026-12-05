@@ -13,6 +13,31 @@ record.
   with `pip install --no-index --no-deps` and imports `lares`, `lares.cli` and
   `lares.server`, so a wheel that reaches for an undeclared dependency or drops
   package data fails in `make ci`.
+- **Memory scope and sharing (#22, schema `v17`)**: every relic carries one `scope`
+  (`conversation`, `character`, `user_profile`, `world`) and a `scope_id`,
+  enforced by a NOT NULL pair, a scope-drift check on write and a repository
+  assertion. Retrieval resolves conversation -> character -> user_profile ->
+  world with weights `1.0/0.9/0.8/0.6`, dedupes by relic id, and reports a
+  cross-scope conflict on the candidate instead of merging the two claims. A
+  character never retrieves another character's private relic, while the same
+  user's `user_profile` and `world` relics are shared; DSAR export labels every
+  scope and erase removes all of them.
+- **Provenance quarantine (#21)**: a write whose `source_trust` is `imported`
+  or `external` lands `quarantined` and stays out of the default retrieval
+  path until `PATCH /v1/memories/:id` with `{"confirm": true}` promotes it to
+  `user_confirmed` and emits `memory.confirmed`. Trust is a ranking multiplier
+  (`0.7 + 0.3 × trust`), never a hidden filter, and untrusted text that reaches
+  a prompt is delimited with a digested nonce so an instruction-shaped payload
+  cannot pose as the prompt's own rules. The turn response reports quarantined
+  writes in `memory_written`.
+- **Context budget (#23)**: `lares.context_budget` plans one turn in tokens —
+  persona and canon survive any budget, the rest is spent by utility per token,
+  summaries compress before anything is dropped, and the plan records dropped
+  ids, `over_budget` and its calibration. `LARES_CONTEXT_BUDGET_TOKENS` turns it
+  on, `LARES_CONTEXT_CALIBRATION` scales the estimate, `python3 -m lares ask
+  --trace --budget N` prints the allocation, and each model call records its
+  prompt-estimate error.
+
 - **Job priority and bounded aging (#58, schema `v16`)**: `jobs.priority`
   (default `0`) orders claims ahead of FIFO, and a pending job's effective
   priority grows by one point per `LARES_QUEUE_AGING_SECONDS` waited, capped at

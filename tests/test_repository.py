@@ -9,7 +9,7 @@ from unittest import mock
 
 from lares import repository
 from lares.errors import BadRequest
-from lares.memory import new_memory
+from lares.memory import memory_scope, new_memory, tombstone
 from lares.repository import (
     InMemoryRepository,
     SqliteRepository,
@@ -44,6 +44,118 @@ class RepositoryContract:
 
     def tearDown(self):
         self.repo.close()
+
+    def test_as_of_reads_never_serve_a_pending_or_deleted_relic(self):
+        """#18 x #21: a historical read hides what no instant ever served.
+
+        A tombstone is a refusal from the instant it lands, and a quarantined
+        relic was never servable at all, so neither may appear in an as-of
+        read. The two adapters answer through different predicates (SQL
+        ``status NOT IN`` and an object filter), so the rule is pinned once
+        here for both.
+        """
+
+        now = 1_700_000_000.0
+        active = new_memory(
+            "fact",
+            "The keeper likes tea.",
+            created_at=now,
+            meta={"character_id": "char-1"},
+        )
+        pending = new_memory(
+            "fact",
+            "The keeper's passport number is in the archive.",
+            created_at=now,
+            source_trust="external",
+            meta={"character_id": "char-1"},
+        )
+        pending.status = "quarantined"
+        deleted = new_memory(
+            "fact",
+            "The keeper lives in Munich.",
+            created_at=now,
+            meta={"character_id": "char-1"},
+        )
+        tombstone(deleted, reason="user correction", now=now + 10)
+        for memory in (active, pending, deleted):
+            self.repo.save_memory(memory)
+
+        at = now + 20
+        self.assertEqual(
+            [m.id for m in self.repo.list_memories("char-1", "main", as_of=at)],
+            [active.id],
+        )
+        self.assertEqual(
+            {
+                m.id
+                for m in self.repo.list_memories(
+                    "char-1", "main", as_of=at, include_all=True
+                )
+            },
+            {active.id, pending.id, deleted.id},
+        )
+
+    def test_a_conversation_row_is_readable_only_from_its_own_conversation(self):
+        """#22 P19a: the scope has a weight, an owner and now a reader.
+
+        A relic said in conversation A must not join conversation B's pool even
+        though both belong to the same character, and a caller that names no
+        conversation (the HTTP retrieval route) must not see it at all. The
+        admin/DSAR reads opt in with ``include_conversations`` so export and
+        erase still cover every row.
+        """
+
+        now = 1_700_000_000.0
+
+        def conversation_row(conversation_id, text):
+            return new_memory(
+                "fact",
+                text,
+                created_at=now,
+                # The scope is declared on the row (the store checks the
+                # column against ``meta``); ``conversation_id`` stays as
+                # provenance and is the owner once the scope says so.
+                scope="conversation",
+                scope_id=conversation_id,
+                meta={
+                    "character_id": "char-1",
+                    "user_id": "keeper",
+                    "conversation_id": conversation_id,
+                },
+            )
+
+        conv_a = conversation_row("conv-a", "the vault code is 4321")
+        conv_b = conversation_row("conv-b", "the gallery opens at nine")
+        plain = new_memory(
+            "fact",
+            "the keeper likes tea",
+            created_at=now,
+            meta={"character_id": "char-1", "user_id": "keeper"},
+        )
+        self.assertEqual(memory_scope(conv_a), "conversation")
+        for memory in (conv_a, conv_b, plain):
+            self.repo.save_memory(memory)
+
+        def ids(**kwargs):
+            return {
+                memory.id
+                for memory in self.repo.list_memories("char-1", "main", **kwargs)
+            }
+
+        self.assertEqual(
+            ids(conversation_id="conv-a", include_conversations=False),
+            {conv_a.id, plain.id},
+        )
+        self.assertEqual(
+            ids(conversation_id=None, include_conversations=False),
+            {plain.id},
+        )
+        self.assertEqual(ids(), {conv_a.id, conv_b.id, plain.id})
+        self.assertEqual(
+            ids(as_of=now + 1, conversation_id="conv-b", include_conversations=False),
+            {conv_b.id, plain.id},
+            "the as-of read applies the same conversation boundary",
+        )
 
     def test_embedding_roundtrip(self):
         self.repo.save_embedding("mem_1", "test-model", [0.5, 0.25])
@@ -1188,7 +1300,7 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
         return int(row[0])
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 16)
+        self.assertEqual(self.repo.schema_version(), 17)
 
     def test_erase_succeeds_without_outbox_tables(self):
         # A database upgraded from before the outbox slice has schema v7 but
@@ -1772,7 +1884,7 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
 
         repo.migrate()
 
-        self.assertEqual(repo.schema_version(), 16)
+        self.assertEqual(repo.schema_version(), 17)
         status = repo.schema_status()
         self.assertEqual(status["pending_steps"], 0)
         self.assertEqual(status["outbox_tables"], ["outbox", "outbox_consumers"])
@@ -1796,8 +1908,9 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
         status = repo.schema_status()
 
         self.assertEqual(status["schema_version"], 7)
-        self.assertEqual(status["latest_version"], 16)
-        self.assertEqual(status["pending_steps"], 9)
+        self.assertEqual(status["latest_version"], 17)
+        # v8..v17 are the ten steps a v7 database has not run.
+        self.assertEqual(status["pending_steps"], 10)
         self.assertEqual(status["outbox_tables"], [])
 
 
@@ -1823,7 +1936,7 @@ class PatternSchemaMigrationTests(unittest.TestCase):
 
             repo.migrate()
             self.assertEqual(
-                (repo.schema_version(), repo.pending_migrations()), (16, [])
+                (repo.schema_version(), repo.pending_migrations()), (17, [])
             )
             self.assertIn("memory_patterns", self._tables(repo))
             repo.close()
@@ -1831,6 +1944,6 @@ class PatternSchemaMigrationTests(unittest.TestCase):
             reopened = SqliteRepository(path)
             self.addCleanup(reopened.close)
             self.assertEqual(
-                (reopened.schema_version(), reopened.pending_migrations()), (16, [])
+                (reopened.schema_version(), reopened.pending_migrations()), (17, [])
             )
             self.assertIn("memory_patterns", self._tables(reopened))

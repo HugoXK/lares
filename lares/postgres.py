@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
 
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
-from .memory import Memory
+from .memory import Memory, normalize_scope
 from .migrations import (
     POSTGRES_MIGRATION_STEPS,
     POSTGRES_V5_TABLE,
@@ -1062,6 +1062,7 @@ class PostgresRepository(SqliteRepository):
     ) -> None:
         if require_evidence:
             _assert_evidence(memory)
+        scope, scope_id = normalize_scope(memory)
         self._upsert(
             "memories",
             (
@@ -1088,6 +1089,10 @@ class PostgresRepository(SqliteRepository):
                 "superseded_by",
                 "temporal_confidence",
                 "tombstoned_at",
+                "scope",
+                "scope_id",
+                "source_trust",
+                "provenance_ref",
             ),
             "id",
             (
@@ -1114,6 +1119,10 @@ class PostgresRepository(SqliteRepository):
                 memory.superseded_by,
                 float(memory.temporal_confidence),
                 None if memory.tombstoned_at is None else float(memory.tombstoned_at),
+                scope,
+                scope_id,
+                memory.source_trust,
+                memory.provenance_ref,
             ),
         )
 

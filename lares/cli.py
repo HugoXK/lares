@@ -200,15 +200,41 @@ def _compose_reply(spec: PersonaSpec, memories: Sequence[Memory]) -> str:
     return " ".join(lines)
 
 
-def ask(query: str) -> int:
-    """Retrieve memories for a query and print a memory-grounded draft."""
+def ask(
+    query: str,
+    *,
+    trace: bool = False,
+    budget: Optional[int] = None,
+    calibration: float = 1.0,
+) -> int:
+    """Retrieve memories for a query and print a memory-grounded draft.
+
+    ``--trace`` prints the context-budget allocation for this exact prompt:
+    every section's token cost, the sections the budget dropped, and the
+    estimator's calibration. Without a budget the plan is not run, because a
+    plan with no ceiling would only restate the prompt's size.
+    """
 
     now = time.time()
     spec = PersonaSpec.from_card(DEMO_CARD)
     memories = _seed_memories(now)
     chosen = retrieve(memories, query, now, k=3, max_chars=600)
 
+    if budget is None:
+        budget = int(os.environ.get("LARES_CONTEXT_BUDGET_TOKENS", "0") or 0)
+
     print(f"Query: {query}")
+    if trace:
+        from .llm import assemble_messages, last_allocation
+
+        assemble_messages(
+            spec,
+            chosen,
+            query,
+            context_budget=budget if budget > 0 else None,
+            calibration=calibration,
+        )
+        _print_context_allocation(last_allocation(), budget=budget)
     if not chosen:
         print("No relevant memories. The character would answer from persona only.")
         print(f"Draft: {spec.greeting}")
@@ -220,6 +246,51 @@ def ask(query: str) -> int:
     print()
     print(f"Draft: {_compose_reply(spec, chosen)}")
     return 0
+
+
+def _print_context_allocation(allocation: Any, *, budget: int) -> None:
+    """Print one turn's context-budget plan for ``ask --trace``."""
+
+    print("Context budget:")
+    if allocation is None:
+        print("  off (LARES_CONTEXT_BUDGET_TOKENS=0); no section was dropped")
+        print()
+        return
+    print(
+        "  budget {} tokens, calibration {:.2f}".format(
+            allocation.budget, allocation.calibration
+        )
+    )
+    print(
+        "  used {} tokens; over_budget: {}".format(
+            allocation.tokens_used, "yes" if allocation.over_budget else "no"
+        )
+    )
+    for section in allocation.sections:
+        flags = []
+        if section.get("dropped"):
+            flags.append("dropped")
+        if section.get("truncated"):
+            flags.append("truncated")
+        if section.get("protected"):
+            flags.append("protected")
+        print(
+            "  {:<24} {:>6} tokens  utility {:.2f}{}".format(
+                str(section["name"])[:24],
+                section["tokens"],
+                float(section.get("utility") or 0.0),
+                ("  [" + ", ".join(flags) + "]") if flags else "",
+            )
+        )
+    if allocation.dropped_ids:
+        print(f"  dropped ids: {', '.join(allocation.dropped_ids)}")
+    else:
+        print("  dropped ids: none")
+    # The estimator is compared with the provider's count per turn by the
+    # gateway; this command never calls a provider, so there is nothing to
+    # compare against and the trace says so rather than printing 1.0.
+    print("  estimate_error: not observed (no provider call in this command)")
+    print()
 
 
 def _bench_signing_key() -> Optional[str]:
@@ -1848,6 +1919,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     subparsers.add_parser("demo", help="run the end-to-end reference demo")
     ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
     ask_parser.add_argument("query", nargs="+")
+    ask_parser.add_argument(
+        "--trace",
+        action="store_true",
+        help="print the context-budget allocation for this prompt",
+    )
+    ask_parser.add_argument(
+        "--budget",
+        type=int,
+        default=None,
+        help="override LARES_CONTEXT_BUDGET_TOKENS for this run",
+    )
     bench_parser = subparsers.add_parser(
         "bench", help="run CompanionBench v0 + v1, rank a leaderboard, or calibrate judge labels"
     )
@@ -2392,7 +2474,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "demo":
         return demo()
     if args.command == "ask":
-        return ask(" ".join(args.query))
+        return ask(
+            " ".join(args.query),
+            trace=getattr(args, "trace", False),
+            budget=getattr(args, "budget", None),
+        )
     if args.command == "bench":
         return bench(args)
     if args.command == "mcp":

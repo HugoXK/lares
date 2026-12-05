@@ -81,6 +81,13 @@ _CITATION_FIELDS = (
     "components",
     "matched_terms",
     "reason",
+    # #21/#22: a citation is also where the reader learns where the relic came
+    # from and how far it is trusted, and whether two scopes disagree about it.
+    "scope",
+    "scope_id",
+    "source_trust",
+    "provenance_ref",
+    "scope_conflict",
 )
 
 

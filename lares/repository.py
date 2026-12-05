@@ -36,7 +36,7 @@ from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
 from .extractor import evidence_error
-from .memory import Memory
+from .memory import Memory, memory_scope, memory_scope_id, normalize_scope
 
 # ``MIGRATION_NAMES`` and ``SCHEMA_V1`` are re-exported for callers that still
 # import them from here: #232 moved the definitions, not the public names.
@@ -1103,6 +1103,11 @@ class Repository(Protocol):
         branch: Optional[str] = None,
         include_all: bool = False,
         as_of: Optional[float] = None,
+        *,
+        shared_user_id: Optional[str] = None,
+        shared_scopes: Sequence[str] = ("user_profile", "world"),
+        conversation_id: Optional[str] = None,
+        include_conversations: bool = True,
     ) -> List[Memory]:
         """Read relics, either as of now or as the store saw them at ``as_of``.
 
@@ -1117,6 +1122,19 @@ class Repository(Protocol):
         relic superseded *later* is still readable there. A tombstoned relic is
         not a window: it is excluded at every instant unless the caller asked
         for every status with ``include_all``.
+
+        ``shared_user_id`` widens the character filter to the scopes that are
+        not a character's private property: a ``user_profile`` fact belongs to
+        the user, so the same user's other character may retrieve it, and a
+        ``world`` fact belongs to the shared bible. Every other scope stays
+        character-private, which is the consent boundary until
+        ``memory_shares`` lands (#22 P19a).
+
+        ``include_conversations=False`` is the read path's rule (#372): a row
+        whose scope is ``conversation`` is only returned when its owner id
+        equals ``conversation_id``. Export, erase, retention and the write plan
+        keep the default, so a pending or private row is never lost by a
+        filter that was written for ranking.
 
         Implementations return copies, not the stored objects.
         """
@@ -1521,21 +1539,44 @@ class InMemoryRepository:
         branch: Optional[str] = None,
         include_all: bool = False,
         as_of: Optional[float] = None,
+        *,
+        shared_user_id: Optional[str] = None,
+        shared_scopes: Sequence[str] = ("user_profile", "world"),
+        conversation_id: Optional[str] = None,
+        include_conversations: bool = True,
     ) -> List[Memory]:
         result = []
         # Snapshot the values view first: ``save_memory`` can run on another
         # thread (async extraction) and mutating a dict mid-iteration raises
         # ``RuntimeError: dictionary changed size during iteration`` (#150).
         for memory in list(self.memories.values()):
-            if character_id is not None and memory.meta.get("character_id") != character_id:
-                continue
+            if character_id is not None:
+                same_character = memory.meta.get("character_id") == character_id
+                shared = (
+                    shared_user_id is not None
+                    and str(memory.meta.get("user_id") or "") == str(shared_user_id)
+                    and memory_scope(memory) in shared_scopes
+                )
+                if not (same_character or shared):
+                    continue
             if branch is not None and memory.branch_id != branch:
+                continue
+            if (
+                not include_conversations
+                and memory_scope(memory) == "conversation"
+                and memory_scope_id(memory) != str(conversation_id or "")
+            ):
+                # #22 P19a: a conversation-private relic is only readable from
+                # the conversation it was said in. Retrieval passes that turn's
+                # id; export/erase and the write-plan reads keep
+                # ``include_conversations`` so a pending relic is never lost.
                 continue
             if as_of is not None:
                 # A tombstone is a refusal, not a window: it hides the relic at
-                # every instant. ``include_all`` is the explicit "every status"
-                # read.
-                if not include_all and memory.status == "tombstoned":
+                # every instant, and so does quarantine — a pending write was
+                # never served, so history must not serve it either. The
+                # explicit "every status" read is ``include_all``.
+                if not include_all and memory.status in ("tombstoned", "quarantined"):
                     continue
                 if not memory.is_valid_at(as_of):
                     continue
@@ -3520,13 +3561,19 @@ class SqliteRepository:
     ) -> None:
         if require_evidence:
             _assert_evidence(memory)
+        # #22 P19a: the pair is stored, not derived, so it has to be resolved
+        # once here rather than in every read path. ``normalize_scope`` refuses
+        # a row whose ``meta`` and column disagree.
+        scope, scope_id = normalize_scope(memory)
         self._execute(
             "INSERT OR REPLACE INTO memories "
             "(id, kind, text, importance, confidence, created_at, last_accessed_at, "
             "last_decayed_at, branch_id, source_turn, source_id, status, keywords, "
             "parent_id, meta, character_id, user_id, event_time, valid_from, "
-            "valid_to, superseded_by, temporal_confidence, tombstoned_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "valid_to, superseded_by, temporal_confidence, tombstoned_at, "
+            "scope, scope_id, source_trust, provenance_ref) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?, ?)",
             (
                 memory.id,
                 memory.kind,
@@ -3551,6 +3598,10 @@ class SqliteRepository:
                 memory.superseded_by,
                 float(memory.temporal_confidence),
                 None if memory.tombstoned_at is None else float(memory.tombstoned_at),
+                scope,
+                scope_id,
+                memory.source_trust,
+                memory.provenance_ref,
             ),
         )
 
@@ -3571,15 +3622,42 @@ class SqliteRepository:
         branch: Optional[str] = None,
         include_all: bool = False,
         as_of: Optional[float] = None,
+        *,
+        shared_user_id: Optional[str] = None,
+        shared_scopes: Sequence[str] = ("user_profile", "world"),
+        conversation_id: Optional[str] = None,
+        include_conversations: bool = True,
     ) -> List[Memory]:
         sql = "SELECT * FROM memories WHERE 1=1"
         params: List[Any] = []
         if character_id is not None:
-            sql += " AND character_id = ?"
-            params.append(character_id)
+            if shared_user_id is not None and shared_scopes:
+                # #22 P19a: the user's profile and the world bible are not the
+                # character's private rows, so the character filter admits them
+                # by owner and scope. A character-scope row stays private.
+                marks = ", ".join("?" for _ in shared_scopes)
+                sql += (
+                    " AND (character_id = ? OR "
+                    f"(user_id = ? AND scope IN ({marks})))"
+                )
+                params.append(character_id)
+                params.append(shared_user_id)
+                params.extend(shared_scopes)
+            else:
+                sql += " AND character_id = ?"
+                params.append(character_id)
         if branch is not None:
             sql += " AND branch_id = ?"
             params.append(branch)
+        if not include_conversations:
+            # #22 P19a: conversation rows are served to their own conversation
+            # only. A row whose ``scope_id`` is missing cannot prove which
+            # conversation it belongs to, so it stays out as well.
+            sql += (
+                " AND (scope != 'conversation' OR "
+                "(scope_id IS NOT NULL AND scope_id = ?))"
+            )
+            params.append(str(conversation_id or ""))
         if as_of is not None:
             # Read the store as it was at ``as_of``: a relic superseded later
             # is eligible again, and one created later is not. A tombstone is a
@@ -3588,7 +3666,10 @@ class SqliteRepository:
             sql += " AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)"
             params.extend((float(as_of), float(as_of)))
             if not include_all:
-                sql += " AND status != 'tombstoned'"
+                # Tombstone and quarantine are both refusals rather than
+                # windows: neither was ever servable, so neither is servable
+                # as-of either (#18 x #21 F1).
+                sql += " AND status NOT IN ('tombstoned', 'quarantined')"
         elif not include_all:
             sql += " AND status = 'active'"
         sql += " ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, importance DESC"
