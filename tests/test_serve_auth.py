@@ -102,6 +102,35 @@ class ServeAuthTests(unittest.TestCase):
         self.assertEqual(payload["error"]["code"], "forbidden")
         self.assertEqual(payload["error"]["required_scope"], "chat:write")
 
+    def test_a_route_outside_the_allowlist_is_refused_by_the_allowlist(self):
+        # `GET /v1/characters` is neither in `API_KEY_ROUTE_SCOPES` nor behind
+        # a role check, so this 403 can only be the allowlist's default-deny
+        # branch — not a route-level `require_role` refusing the key.
+        token, _ = self.mint("memory:read")
+        status, payload = self.request("GET", "/v1/characters", token=token)
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload["error"]["code"], "forbidden")
+        self.assertEqual(
+            payload["error"]["message"], "this route is not available to API keys"
+        )
+
+    def test_a_character_of_another_tenant_is_a_404_not_a_403(self):
+        # A key only ever sees its own tenant: a character that exists under
+        # another tenant must look absent (404), never "forbidden" (403),
+        # which would leak that the id exists.
+        token, _ = self.mint("memory:read")
+        foreign = dict(
+            self.repo.get_character(self.character["id"], tenant_id="default")
+        )
+        foreign["id"] = "lar_foreign0001"
+        foreign["tenant_id"] = "other"
+        self.repo.save_character(foreign)
+        status, payload = self.request(
+            "GET", "/v1/characters/%s/memories" % foreign["id"], token=token
+        )
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(payload["error"]["code"], "not_found")
+
     def test_a_key_may_read_its_own_principal(self):
         token, record = self.mint("memory:read")
         status, payload = self.request("GET", "/v1/auth/me", token=token)

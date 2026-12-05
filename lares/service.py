@@ -2432,7 +2432,7 @@ class App:
 
     # ---------------------------------------------------------- api key auth
     def _api_key_index(
-        self, headers: Mapping[str, str] = {}
+        self, headers: Optional[Mapping[str, str]] = None
     ) -> Optional[Mapping[str, Mapping[str, Any]]]:
         """The key table as a mapping, or ``None`` while no key exists (#283).
 
@@ -2454,6 +2454,8 @@ class App:
         token.
         """
 
+        if headers is None:
+            headers = {}
         if self.api_key_store is not None:
             return self.api_key_store
         if getattr(self.repo, "_fetchone", None) is None:
