@@ -226,7 +226,7 @@ class RepositoryContract:
         self.assertEqual(len(self.repo.list_memories("lar_1", "main")), 1)
         self.assertEqual(self.repo.list_memories("lar_1", "main")[0].text, "tea")
         self.assertEqual(len(self.repo.list_memories()), 3)
-        self.assertIsNotNone(self.repo.get_memory(main.id))
+        self.assertIsNotNone(self.repo.get_memory(main.id, tenant_id=None))
 
     def test_relationship_and_state(self):
         relationship = {

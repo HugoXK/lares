@@ -165,7 +165,9 @@ def write_memory(
     write, never nested, so "the last write" stays a single entry.
     """
 
-    existing = repository.get_memory(memory.id)
+    # The caller is about to overwrite the id it owns; the journal is
+    # internal bookkeeping, not a client read, so it makes no tenant claim.
+    existing = repository.get_memory(memory.id, tenant_id=None)
     memory.meta[UNDO_META_KEY] = {
         "written_at": time.time() if now is None else float(now),
         "before": None if existing is None else undo_snapshot(existing),

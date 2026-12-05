@@ -162,7 +162,7 @@ class UndoWindowTests(unittest.TestCase):
             meta={"character_id": "char_miso", "source": "seed"},
         )
         self.repo.save_memory(self.seed)
-        self.seed_state = self.repo.get_memory(self.seed.id).to_dict()
+        self.seed_state = self.repo.get_memory(self.seed.id, tenant_id=None).to_dict()
 
     def _overwrite(self, at):
         replaced = Memory.from_dict(copy.deepcopy(self.seed_state))
@@ -181,7 +181,7 @@ class UndoWindowTests(unittest.TestCase):
         result = undo_last_write(self.repo, now=1_000.0 + 3_599)
 
         self.assertEqual(result["action"], "restore")
-        restored = self.repo.get_memory(self.seed.id).to_dict()
+        restored = self.repo.get_memory(self.seed.id, tenant_id=None).to_dict()
         self.assertEqual(restored, self.seed_state)
         self.assertEqual(len(self.repo.list_memories(include_all=True)), 1)
 
@@ -195,7 +195,7 @@ class UndoWindowTests(unittest.TestCase):
         result = undo_last_write(repo, now=2_001.0)
 
         self.assertEqual(result["action"], "delete")
-        self.assertIsNone(repo.get_memory(memory.id))
+        self.assertIsNone(repo.get_memory(memory.id, tenant_id=None))
         self.assertEqual(repo.list_memories(include_all=True), [])
 
     def test_undo_leaves_one_audit_trace_entry(self):
@@ -213,7 +213,7 @@ class UndoWindowTests(unittest.TestCase):
         self._overwrite(1_000.0)
         undo_last_write(self.repo, now=1_000.0 + 86_399)
         self.assertEqual(
-            self.repo.get_memory(self.seed.id).text, self.seed_state["text"]
+            self.repo.get_memory(self.seed.id, tenant_id=None).text, self.seed_state["text"]
         )
 
     def test_24_00_01_after_the_write_is_outside_and_changes_nothing(self):
@@ -223,7 +223,7 @@ class UndoWindowTests(unittest.TestCase):
             undo_last_write(self.repo, now=1_000.0 + 86_401)
 
         self.assertEqual(caught.exception.code, UNDO_EXPIRED)
-        kept = self.repo.get_memory(self.seed.id)
+        kept = self.repo.get_memory(self.seed.id, tenant_id=None)
         self.assertEqual(kept.text, replaced.text)
         self.assertEqual(self.repo.list_events(limit=5), [])
 
@@ -237,13 +237,13 @@ class UndoWindowTests(unittest.TestCase):
     def test_two_consecutive_undos_do_not_revert_the_same_write_twice(self):
         self._overwrite(1_000.0)
         undo_last_write(self.repo, now=1_001.0)
-        after_first = self.repo.get_memory(self.seed.id).to_dict()
+        after_first = self.repo.get_memory(self.seed.id, tenant_id=None).to_dict()
 
         with self.assertRaises(UndoError) as caught:
             undo_last_write(self.repo, now=1_002.0)
 
         self.assertEqual(caught.exception.code, UNDO_NOTHING)
-        self.assertEqual(self.repo.get_memory(self.seed.id).to_dict(), after_first)
+        self.assertEqual(self.repo.get_memory(self.seed.id, tenant_id=None).to_dict(), after_first)
         undone = [
             row
             for row in self.repo.list_events(limit=10)
@@ -258,7 +258,7 @@ class UndoWindowTests(unittest.TestCase):
 
         undo_last_write(self.repo, now=3_001.0)
 
-        restored = self.repo.get_memory(self.seed.id)
+        restored = self.repo.get_memory(self.seed.id, tenant_id=None)
         self.assertEqual(restored.status, "active")
         self.assertEqual(restored.to_dict(), self.seed_state)
 
@@ -273,7 +273,7 @@ class UndoPersistenceTests(unittest.TestCase):
             result = undo_last_write(repository, now=5_100.0)
 
             self.assertEqual(result["action"], "delete")
-            self.assertIsNone(repository.get_memory(memory.id))
+            self.assertIsNone(repository.get_memory(memory.id, tenant_id=None))
             self.assertEqual(repository.list_events(limit=5)[0]["type"], "memory.undone")
         finally:
             repository.close()
@@ -312,7 +312,7 @@ class MemoryUndoCliTests(unittest.TestCase):
             self.assertEqual(payload["memory_id"], memory.id)
             repository = SqliteRepository(path)
             try:
-                self.assertIsNone(repository.get_memory(memory.id))
+                self.assertIsNone(repository.get_memory(memory.id, tenant_id=None))
             finally:
                 repository.close()
 

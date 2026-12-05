@@ -88,7 +88,7 @@ class TimelineContractTests(unittest.TestCase):
                     temporal_confidence=0.5,
                 )
                 repo.save_memory(memory)
-                restored = repo.get_memory(memory.id)
+                restored = repo.get_memory(memory.id, tenant_id=None)
                 self.assertEqual(restored.valid_from, T1)
                 self.assertEqual(restored.event_time, T1)
                 self.assertEqual(restored.temporal_confidence, 0.5)
@@ -117,7 +117,7 @@ class TimelineContractTests(unittest.TestCase):
                 self.assertEqual(len(plan.superseded), 1)
                 for memory in plan.superseded + plan.writes:
                     repo.save_memory(memory)
-                stored = repo.get_memory(old.id)
+                stored = repo.get_memory(old.id, tenant_id=None)
                 self.assertEqual(stored.status, "superseded")
                 self.assertEqual(stored.valid_to, T2)
                 self.assertEqual(stored.superseded_by, plan.writes[0].id)

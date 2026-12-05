@@ -3704,7 +3704,7 @@ class App:
         )
 
     def correct_memory(self, memory_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        old = self.repo.get_memory(memory_id)
+        old = self.repo.get_memory(memory_id, tenant_id=current_tenant())
         if old is None:
             raise ApiError(404, "not_found", "memory not found")
         character_id = old.meta.get("character_id")
@@ -3736,7 +3736,7 @@ class App:
         return {"memory": corrected.to_dict(), "superseded": old.to_dict()}
 
     def delete_memory(self, memory_id: str) -> Dict[str, Any]:
-        memory = self.repo.get_memory(memory_id)
+        memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
         if memory is None:
             raise ApiError(404, "not_found", "memory not found")
         character_id = memory.meta.get("character_id")
@@ -3778,7 +3778,7 @@ class App:
     def pin_memory(self, memory_id: str, *, pinned: bool) -> Dict[str, Any]:
         """Pin (or unpin) a relic. Pinned relics never decay."""
 
-        memory = self.repo.get_memory(memory_id)
+        memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
         if memory is None:
             raise ApiError(404, "not_found", "memory not found")
         character_id = memory.meta.get("character_id")
@@ -3892,7 +3892,7 @@ class App:
         matched: List[Memory] = []
         skipped: List[str] = []
         for memory_id in ids:
-            memory = self.repo.get_memory(memory_id)
+            memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
             if (
                 memory is None
                 or memory.status != "active"
@@ -3985,7 +3985,7 @@ class App:
         results: Dict[str, Dict[str, Any]] = {}
         stale: List[str] = []
         for memory_id in ids:
-            memory = self.repo.get_memory(memory_id)
+            memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
             if memory is None or not self._bulk_visible(memory):
                 results[memory_id] = {"id": memory_id, "status": "not_found"}
                 continue
@@ -4117,7 +4117,7 @@ class App:
                     ),
                 )
             for memory_id in dict.fromkeys(requested):
-                memory = self.repo.get_memory(memory_id)
+                memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
                 if memory is None or not self._visible_memory(memory):
                     missing.append(memory_id)
                 else:
@@ -4167,6 +4167,11 @@ class App:
             raise ApiError(400, "bad_request", "pinned must be a boolean")
 
         for memory in pool:
+            # ``list_memories`` is not tenant-filtered (the tenant lives on the
+            # character path), so re-read the row under the caller's claim
+            # before any other predicate: a pathless/default row must not pass.
+            if self.repo.get_memory(memory.id, tenant_id=current_tenant()) is None:
+                continue
             if status != "any" and memory.status != status:
                 continue
             if branch is not None and memory.branch_id != branch:
@@ -4227,7 +4232,7 @@ class App:
         counts = {"applied": 0, "conflict": 0, "not_found": 0, "failed": 0}
         undo_token = uuid.uuid4().hex
         for memory_id in ids:
-            memory = self.repo.get_memory(memory_id)
+            memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
             if memory is None or not self._visible_memory(memory):
                 counts["not_found"] += 1
                 results.append({"id": memory_id, "status": "not_found"})

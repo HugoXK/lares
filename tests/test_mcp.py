@@ -179,7 +179,7 @@ class MCPEndToEndTests(unittest.TestCase):
         self.assertEqual(write_data["memory"]["text"], "Miso is my cat.")
         self.assertEqual(write_data["citation"]["source_turn"], 1)
         self.assertEqual(write_data["citation"]["source_id"], user_message["id"])
-        self.assertIsNotNone(app.repo.get_memory(write_data["memory"]["id"]))
+        self.assertIsNotNone(app.repo.get_memory(write_data["memory"]["id"], tenant_id=None))
 
         second_search = responses[4]["result"]
         self.assertFalse(second_search["isError"])
@@ -238,7 +238,7 @@ class MCPForgetTests(unittest.TestCase):
         self.assertTrue(refused["isError"])
         refusal = refused["structuredContent"]["error"]
         self.assertEqual(refusal["code"], "confirmation_required")
-        self.assertEqual(app.repo.get_memory(memory_id).status, "active")
+        self.assertEqual(app.repo.get_memory(memory_id, tenant_id=None).status, "active")
 
         process = StdioProcess(app)
         process.send(
@@ -257,7 +257,7 @@ class MCPForgetTests(unittest.TestCase):
         data = confirmed["structuredContent"]
         self.assertEqual(data["memory"]["status"], "tombstoned")
         self.assertTrue(data["decision_id"].startswith("dec_"))
-        self.assertEqual(app.repo.get_memory(memory_id).status, "tombstoned")
+        self.assertEqual(app.repo.get_memory(memory_id, tenant_id=None).status, "tombstoned")
 
         decisions = app.repo.list_events(event_type="decision.recorded", limit=50)
         decided = [
@@ -295,7 +295,7 @@ class MCPForgetTests(unittest.TestCase):
         )
         _, responses = process.run()
         self.assertEqual(responses[0]["error"]["code"], -32602)
-        self.assertEqual(app.repo.get_memory(memory_id).status, "active")
+        self.assertEqual(app.repo.get_memory(memory_id, tenant_id=None).status, "active")
 
 
 class MCPTenantTests(unittest.TestCase):
@@ -402,7 +402,7 @@ class MCPTenantTests(unittest.TestCase):
         forget = responses[1]["result"]
         self.assertTrue(forget["isError"])
         self.assertEqual(forget["structuredContent"]["error"]["code"], "not_found")
-        self.assertEqual(self.app.repo.get_memory(self.memory_id).status, "active")
+        self.assertEqual(self.app.repo.get_memory(self.memory_id, tenant_id=None).status, "active")
 
         listing = responses[2]["result"]["resources"]
         self.assertNotIn(
