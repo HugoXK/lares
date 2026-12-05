@@ -1308,7 +1308,10 @@ class Repository(Protocol):
         now: Optional[float] = None,
     ) -> int: ...
     def recover_stale_jobs(self, now: float, lease: float = 300) -> int: ...
-    def job_stats(self) -> Dict[str, int]: ...
+    def job_stats(self, tenant_id: Optional[str] = None) -> Dict[str, int]: ...
+    def job_aging(
+        self, tenant_id: Optional[str] = None
+    ) -> Dict[str, Any]: ...
     def list_jobs(
         self,
         limit: int = 50,
@@ -2345,9 +2348,11 @@ class InMemoryRepository:
             replayed += 1
         return replayed
 
-    def job_stats(self) -> Dict[str, int]:
+    def job_stats(self, tenant_id: Optional[str] = None) -> Dict[str, int]:
         stats: Dict[str, int] = {}
         for job in list(self.jobs.values()):
+            if tenant_id is not None and job.get("tenant_id") != tenant_id:
+                continue
             status = str(job["status"])
             stats[status] = stats.get(status, 0) + 1
             if status == "pending":
@@ -2359,6 +2364,30 @@ class InMemoryRepository:
                 tenant = f"tenant:{job.get('tenant_id', 'default')}"
                 stats[tenant] = stats.get(tenant, 0) + 1
         return stats
+
+    def job_aging(
+        self, tenant_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        oldest: Optional[float] = None
+        by_priority: Dict[str, float] = {}
+        pending = 0
+        for job in list(self.jobs.values()):
+            if job["status"] != "pending":
+                continue
+            if tenant_id is not None and job.get("tenant_id") != tenant_id:
+                continue
+            created = float(job.get("created_at") or 0.0)
+            pending += 1
+            if oldest is None or created < oldest:
+                oldest = created
+            key = str(int(job.get("priority", 0) or 0))
+            if key not in by_priority or created < by_priority[key]:
+                by_priority[key] = created
+        return {
+            "oldest_pending": oldest,
+            "by_priority": by_priority,
+            "pending_total": pending,
+        }
 
     def list_jobs(
         self,
@@ -5129,26 +5158,71 @@ class SqliteRepository:
                 (now, now, tenant_id, tenant_id, int(limit)),
             )
 
-    def job_stats(self) -> Dict[str, int]:
+    def job_stats(self, tenant_id: Optional[str] = None) -> Dict[str, int]:
+        # The filter is part of every query rather than applied afterwards, so
+        # `--tenant` narrows each number including the dead-letter count, and
+        # a filtered read never counts another tenant's rows (#58).
+        parameters: List[Any] = []
+        filtered = ""
+        if tenant_id is not None:
+            filtered = " WHERE tenant_id = ?"
+            parameters.append(tenant_id)
         stats = {
             row["status"]: int(row["n"])
             for row in self._fetchall(
-                "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
+                "SELECT status, COUNT(*) AS n FROM jobs" + filtered
+                + " GROUP BY status",
+                tuple(parameters),
             )
         }
         # Pending depth per priority and per tenant, matching the in-memory
         # adapter key for key (#58).
         for row in self._fetchall(
             "SELECT priority, COUNT(*) AS n FROM jobs "
-            "WHERE status = 'pending' GROUP BY priority"
+            "WHERE status = 'pending'"
+            + (" AND tenant_id = ?" if tenant_id is not None else "")
+            + " GROUP BY priority",
+            tuple(parameters),
         ):
             stats[f"priority:{int(row['priority'] or 0)}"] = int(row["n"])
         for row in self._fetchall(
             "SELECT tenant_id, COUNT(*) AS n FROM jobs "
-            "WHERE status = 'pending' GROUP BY tenant_id"
+            "WHERE status = 'pending'"
+            + (" AND tenant_id = ?" if tenant_id is not None else "")
+            + " GROUP BY tenant_id",
+            tuple(parameters),
         ):
             stats[f"tenant:{row['tenant_id']}"] = int(row["n"])
         return stats
+
+    def job_aging(
+        self, tenant_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        # Timestamps rather than ages: an age computed here would freeze at
+        # query time and could only be tested by sleeping. The caller decides
+        # what "now" is, so a test can move the clock instead (#58).
+        parameters: List[Any] = []
+        where = "status = 'pending'"
+        if tenant_id is not None:
+            where += " AND tenant_id = ?"
+            parameters.append(tenant_id)
+        rows = self._fetchall(
+            "SELECT priority, MIN(created_at) AS oldest, COUNT(*) AS n "
+            f"FROM jobs WHERE {where} GROUP BY priority",
+            tuple(parameters),
+        )
+        # MIN() comes back as Decimal on Postgres and as float on SQLite; the
+        # contract is a float on every adapter, so normalise here rather than
+        # at each call site.
+        by_priority = {
+            str(int(row["priority"] or 0)): float(row["oldest"]) for row in rows
+        }
+        pending = sum(int(row["n"]) for row in rows)
+        return {
+            "oldest_pending": min(by_priority.values()) if by_priority else None,
+            "by_priority": by_priority,
+            "pending_total": pending,
+        }
 
     def list_jobs(
         self,

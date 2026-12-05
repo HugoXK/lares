@@ -1031,6 +1031,22 @@ def _webhooks(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_jobs(args: argparse.Namespace) -> int:
+    """Read the queue: depth, the age of the backlog, and dead letters."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .job_report import build_job_audit, render_job_audit
+
+    repository = build_repository(Config.from_env())
+    try:
+        report = build_job_audit(repository, tenant_id=args.tenant)
+    finally:
+        repository.close()
+    print(render_job_audit(report, as_json=args.json))
+    return 0
+
+
 def _audit_webhooks(args: argparse.Namespace) -> int:
     """Operator view of webhook endpoints, failures, and replay pressure."""
 
@@ -2375,6 +2391,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_mcp_parser.add_argument("--limit", type=int, default=100)
     audit_mcp_parser.add_argument("--json", action="store_true")
 
+    audit_jobs_parser = audit_sub.add_parser(
+        "jobs", help="queue depth, oldest pending wait, and dead letters"
+    )
+    audit_jobs_parser.add_argument(
+        "--tenant", default=None, help="narrow every number to one tenant"
+    )
+    audit_jobs_parser.add_argument("--json", action="store_true")
     audit_webhooks_parser = audit_sub.add_parser(
         "webhooks", help="endpoints, delivery failures, DLQ depth, replay count"
     )
@@ -2780,6 +2803,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "webhooks":
             return _audit_webhooks(args)
+        if args.action == "jobs":
+            return _audit_jobs(args)
         if args.action == "writes":
             return _audit_writes(args)
 

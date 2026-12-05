@@ -738,6 +738,87 @@ class RepositoryContract:
         self.assertEqual(stats["done"], 1)
         self.assertNotIn("priority:0", stats)
 
+    def test_job_stats_narrows_to_one_tenant_on_every_adapter(self):
+        # `--tenant` must narrow every number, including the dead-letter count:
+        # filtering only the depth keys would leave "dead" reporting the whole
+        # table and make the two halves of one report disagree (#58).
+        #
+        # created_at orders the claim, so the doomed job is enqueued first;
+        # otherwise the retryable one is claimed and the tenant keeps its row.
+        self.repo.enqueue_job(
+            {"type": "b", "payload": {}, "available_at": 0.0, "created_at": 0.0,
+             "tenant_id": "acme", "max_attempts": 1}
+        )
+        self.repo.enqueue_job(
+            {"type": "a", "payload": {}, "available_at": 0.0, "created_at": 10.0,
+             "tenant_id": "acme"}
+        )
+        self.repo.enqueue_job(
+            {"type": "c", "payload": {}, "available_at": 0.0, "created_at": 20.0,
+             "tenant_id": "other"}
+        )
+        with mock.patch.object(repository, "QUEUE_AGING_SECONDS", 0.0):
+            failing = self.repo.claim_job(100.0)
+        self.assertEqual(failing["tenant_id"], "acme")
+        self.repo.fail_job(failing["id"], "boom", retry_at=0.0)
+
+        acme = self.repo.job_stats(tenant_id="acme")
+        self.assertEqual(acme["pending"], 1)
+        self.assertEqual(acme["dead"], 1)
+        self.assertEqual(self.repo.job_stats()["pending"], 2)
+        self.assertEqual(self.repo.job_stats()["dead"], 1)
+        self.assertEqual(self.repo.job_aging(tenant_id="acme")["pending_total"], 1)
+
+    def test_job_aging_reports_timestamps_not_ages_on_every_adapter(self):
+        # Aging is off for this fixture so priority alone decides the claim:
+        # with the default divisor the aged priority-7 row would win and the
+        # test would be measuring aging instead of the aging report.
+        self.repo.enqueue_job(
+            {"type": "a", "payload": {}, "available_at": 0.0, "created_at": 0.0,
+             "priority": 2, "tenant_id": "acme"}
+        )
+        self.repo.enqueue_job(
+            {"type": "b", "payload": {}, "available_at": 0.0, "created_at": 50.0,
+             "priority": 7, "tenant_id": "acme"}
+        )
+        self.repo.enqueue_job(
+            {"type": "c", "payload": {}, "available_at": 0.0, "created_at": 10.0,
+             "priority": 2, "tenant_id": "acme"}
+        )
+
+        aging = self.repo.job_aging()
+        self.assertEqual(aging["pending_total"], 3)
+        self.assertEqual(aging["oldest_pending"], 0.0)
+        self.assertEqual(aging["by_priority"], {"2": 0.0, "7": 50.0})
+
+        with mock.patch.object(repository, "QUEUE_AGING_SECONDS", 0.0):
+            claimed = self.repo.claim_job(1000.0)
+        self.assertEqual(claimed["priority"], 7)
+
+        # A claimed job leaves the pending set, so its level disappears from
+        # the report instead of freezing at its last value (#58).
+        aging = self.repo.job_aging()
+        self.assertEqual(aging["pending_total"], 2)
+        self.assertEqual(aging["by_priority"], {"2": 0.0})
+        # Same type on every adapter: MIN() is a Decimal on Postgres, and a
+        # Decimal would compare unequal to the float the CLI expects.
+        self.assertIsInstance(aging["oldest_pending"], float)
+        self.assertIsInstance(aging["by_priority"]["2"], float)
+
+    def test_job_aging_is_empty_rather_than_zero_on_an_empty_queue(self):
+        # None, not 0.0: a zero timestamp reads as "waited since the epoch",
+        # which is the opposite of what an empty queue means (#58).
+        self.assertEqual(
+            self.repo.job_aging(),
+            {"oldest_pending": None, "by_priority": {}, "pending_total": 0},
+        )
+        self.repo.enqueue_job(
+            {"type": "a", "payload": {}, "available_at": 0.0, "created_at": 5.0,
+             "priority": 1, "tenant_id": "acme"}
+        )
+        self.assertEqual(self.repo.job_aging(tenant_id="other")["pending_total"], 0)
+        self.assertEqual(self.repo.job_aging(tenant_id="acme")["pending_total"], 1)
+
     def test_exhausted_job_becomes_dead_with_its_whole_history(self):
         job = self.repo.enqueue_job(
             {"type": "x", "payload": {"k": 1}, "available_at": 0.0,

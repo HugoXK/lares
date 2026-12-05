@@ -454,6 +454,10 @@ docker compose --profile postgres --profile worker up
 
 - `GET /health` is liveness; `GET /ready` checks the repository.
 - `GET /metrics` returns Prometheus text.
+- `lares audit jobs [--tenant <id>] [--json]` is the human form of the queue:
+  depth per state, pending depth per priority, the oldest pending wait, and the
+  dead-letter count. `--tenant` narrows every number, including the dead-letter
+  count; `--json` is key-sorted so two runs can be diffed.
 - Logs are JSON lines with `request_id`, `level`, `logger`, and `message`.
 - Access logs include method, path, status, duration, and remote address; they
   do not include message bodies or tokens.
@@ -490,6 +494,10 @@ docker compose --profile postgres --profile worker up
     priority level. A level that drains loses its series entirely rather than
     reporting a final `0`, so a missing series means "nothing waiting" and a
     stale `0` cannot be mistaken for a live queue;
+  - `lares_queue_claim_wait_seconds` — how long a claimed job waited between
+    enqueue and claim, as a summary (`_sum` and `_count`, so a rate and a mean
+    are derivable). A gauge would keep only the last job's wait and hide the
+    distribution, which is the number that tells a slow queue from a deep one;
   - `lares_queue_metrics_failed_total` — scrapes that could not read the
     repository. `/metrics` answers `200` regardless: a database hiccup must not
     take down the collector's view of the whole process. Alert on a sustained

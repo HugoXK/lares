@@ -72,6 +72,16 @@ class Worker:
             job = self.queue.claim(lease=self.lease, now=current)
             if job is None:
                 break
+            # How long this job waited before someone picked it up. Recorded
+            # here because the wait is only knowable at the claim: a gauge
+            # would keep the last job's wait and hide the distribution, and the
+            # queue has no other moment at which "waited" has a value (#58).
+            # `or current` would be a bug: epoch 0 is falsy, and a job created
+            # at 0.0 would be recorded as having waited nothing at all.
+            created = job.get("created_at")
+            waited = current - float(current if created is None else created)
+            if waited > 0:
+                self.app.metrics.observe("lares_queue_claim_wait_seconds", waited)
             handler = self.handlers.get(job["type"])
             if handler is None:
                 self.queue.fail(
