@@ -70,9 +70,11 @@ from .controls import (
     UNDO_POLICY,
     UNDO_POLICY_VERSION,
     UNDO_WINDOW_SECONDS,
+    PatternOwnerError,
     match_topic,
     normalize_pattern,
     pattern_matches,
+    pattern_owner,
     pattern_tokens,
     pattern_warning,
     restore_tombstone,
@@ -1177,7 +1179,8 @@ class App:
             turn=record.turn,
             source_id=record.source_id,
         )
-        patterns = self._patterns_for_user(record.user_id)
+        owner = self._admission_owner(record)
+        patterns = self._patterns_for_user(owner)
         kept: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
         for candidate in candidates:
@@ -1213,11 +1216,27 @@ class App:
             ),
             meta={
                 "character_id": record.character_id,
-                "user_id": record.user_id,
+                # The resolved subject, not the conversation id: the write and
+                # the rule that governs it must carry the same owner or the rule
+                # can never match.
+                "user_id": owner,
             },
         )
         plan.skipped.extend(rejected)
         return plan
+
+    def _admission_owner(self, record: ExtractionRecord) -> str:
+        """The subject this turn writes as, or a 403 before anything is stored.
+
+        The conversation's ``user_id`` is caller-supplied; the principal is not.
+        Resolving here means a member whose conversation claims another subject
+        is refused before a memory row, a rule row or an event exists.
+        """
+
+        try:
+            return pattern_owner(current_principal(), record.user_id)
+        except PatternOwnerError as exc:
+            raise ApiError(403, exc.code, str(exc)) from exc
 
     def _patterns_for_user(self, user_id: str) -> List[Dict[str, Any]]:
         list_patterns = getattr(self.repo, "list_memory_patterns", None)
@@ -1277,14 +1296,30 @@ class App:
             self._link_episode_memories(record, plan.writes)
             self._embed_and_store(plan.writes)
 
-            if plan.writes:
+            suppressed = sorted(
+                (
+                    {
+                        "pattern_id": str(item.get("pattern_id") or ""),
+                        "text_hash": str(item.get("text_hash") or ""),
+                    }
+                    for item in plan.skipped
+                    if item.get("reason") == "do_not_remember"
+                ),
+                key=lambda entry: (entry["pattern_id"], entry["text_hash"]),
+            )
+            if plan.writes or suppressed:
+                payload: Dict[str, Any] = {
+                    "user_id": self._admission_owner(record),
+                    "ids": [memory.id for memory in plan.writes],
+                    "turn": record.turn,
+                }
+                if suppressed:
+                    # Rule ids and hashes, never the candidate text: the point
+                    # of the rule is that the text is not kept.
+                    payload["suppressed"] = suppressed
                 self._append_event(
                     "memory.written",
-                    {
-                        "user_id": record.user_id,
-                        "ids": [memory.id for memory in plan.writes],
-                        "turn": record.turn,
-                    },
+                    payload,
                     session_id=record.conversation_id,
                 )
                 self._record_decisions(plan.writes, record)
@@ -1908,7 +1943,10 @@ class App:
         conversation = {
             "id": "conv_" + uuid.uuid4().hex[:12],
             "character_id": character["id"],
-            "user_id": str(payload.get("user_id") or "keeper"),
+            # An omitted owner follows the principal, so the common case (a
+            # signed-in member who never names a user) produces a conversation
+            # the write path can admit: an explicit foreign id is still refused.
+            "user_id": str(payload.get("user_id") or pattern_owner(current_principal())),
             "branch_id": "main",
             "parent_id": None,
             "turn": 0,
@@ -4643,12 +4681,17 @@ class App:
 
     # ------------------------------------------------------- do-not-remember
     def _pattern_owner(self, payload: Optional[Dict[str, Any]] = None) -> str:
-        subject = current_principal().get("sub")
-        if subject:
-            return str(subject)
-        if payload is not None and payload.get("user_id"):
-            return str(payload["user_id"])
-        return "keeper"
+        """A rule's subject, via the single producer in ``controls``.
+
+        Delegation rather than a second copy: the rule routes and the write path
+        must not be able to disagree about which subject a rule belongs to.
+        """
+
+        requested = None if payload is None else payload.get("user_id")
+        try:
+            return pattern_owner(current_principal(), requested)
+        except PatternOwnerError as exc:
+            raise ApiError(403, exc.code, str(exc)) from exc
 
     def create_do_not_remember(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         pattern = require_str(

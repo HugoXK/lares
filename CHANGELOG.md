@@ -5,6 +5,16 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A do-not-remember rule is owned by its principal, not by the request body
+  (#356)**: rule routes stored whatever `user_id` the body named while the write
+  path keyed memories by the conversation's `user_id` (default `keeper`), so a
+  member's rule could match nothing. `lares/controls.py::pattern_owner()` is now
+  the single producer of a rule's subject — the authenticated `sub`, with
+  `admin` and the service modes `static`/`api_key` allowed to name another subject and a member refused with
+  `403 subject_mismatch` before any row is written. Write admission resolves the
+  same key, and a suppression is reported on `memory.written` as `suppressed`
+  (rule id and text hash, never the text).
+
 - **Evidence gate now fails closed when the runner has no key (#351)**: the
   `audit:required` gate used to exit 0 with `evidence gate: skip (key)` on a
   runner without `LARES_EVIDENCE_KEY`, so a green `evidence` check proved that
