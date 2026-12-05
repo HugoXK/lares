@@ -2070,12 +2070,31 @@ def _backup(args: argparse.Namespace) -> int:
             print("usage: lares backup {snapshot,verify}", file=sys.stderr)
             return 2
     except BackupError as error:
-        print(f"backup failed: {error}", file=sys.stderr)
-        for mismatch in error.mismatches[:10]:
-            print(f"  {describe_mismatch(mismatch)}", file=sys.stderr)
+        if args.json:
+            # ``--json`` is a contract for callers, not just a success path:
+            # the failure report keeps the mismatches and the reason on stdout.
+            payload = dict(error.result) if error.result else {}
+            payload["ok"] = False
+            payload.setdefault("mismatches", [])
+            payload["error"] = str(error)
+            print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            print(f"backup failed: {error}", file=sys.stderr)
+            for mismatch in error.mismatches[:10]:
+                print(f"  {describe_mismatch(mismatch)}", file=sys.stderr)
         return 1
     except OSError as error:
-        print(f"backup failed: {error}", file=sys.stderr)
+        if args.json:
+            print(
+                json.dumps(
+                    {"ok": False, "error": str(error), "mismatches": []},
+                    ensure_ascii=False,
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"backup failed: {error}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))

@@ -1144,9 +1144,12 @@ copy. `verify` restores the copy into a scratch database, so it never touches th
 live one, and fails with the table and row count that differ when the copy does
 not match its manifest. A snapshot whose `schema_version` is not the target's is
 refused before a restore starts: migrate the target to that version, or take a
-fresh snapshot. A Postgres snapshot is verified by its digest plus
-`pg_restore --list`; a Postgres `--target` is compared through the same arm,
-with the password supplied in `PGPASSWORD` rather than on the command line.
+fresh snapshot. A Postgres snapshot is restored into a scratch database on
+the server named by a `postgresql://` `--target`, compared with the same counts
+and hashes, and the scratch database is dropped on every path; without that
+target, or without `pg_restore`/`psql`, verification fails closed rather than
+reporting a green with zero rows compared. The password is supplied in
+`PGPASSWORD` rather than on the command line.
 
 For Postgres, use your managed backup/PITR. Test restore regularly.
 

@@ -12,14 +12,16 @@ record.
   format, the redacted source, the schema version, per-table row counts, a
   per-table row hash, a content hash over `(table, id, timestamp)` and the
   SHA-256 of the data file; the manifest is hashed too, so a hand edit shows.
-  `lares backup verify --snapshot <dir> [--target <db>]` restores the copy into
-  a scratch database, re-checks integrity and the recorded migration digests,
-  recomputes every recorded number from the restored rows, and exits non-zero
-  naming the table and the row count that differ. `--target` refuses a snapshot
-  whose schema version is not the target's, before any restore starts; a
-  Postgres target is read through the Postgres arm, password in the
-  environment rather than on the command line, and a Postgres dump is proven by
-  its digest plus `pg_restore --list`.
+  `lares backup verify --snapshot <dir> [--target <db|dsn>]` restores the copy
+  into a scratch database — a temporary SQLite file, or a scratch Postgres
+  database on the server named by a `postgresql://` `--target` — re-checks
+  integrity and the recorded migration digests, recomputes every recorded
+  number from the restored rows, and exits non-zero naming the table and the row
+  count that differ. `--target` refuses a snapshot whose schema version is not
+  the target's, before any restore starts. A Postgres dump is only called
+  verified after it restores and compares; a missing target, a missing
+  `pg_restore`/`psql`, or a failed restore is a failed verification. The
+  password stays in the environment, never on the command line.
 - **Currency-safe ledger aggregation (#4)**: a ledger row already carries the
   currency of the price card that billed it; `usage_totals`, `lares usage
   report`, and `lares audit usage` now key every bucket by

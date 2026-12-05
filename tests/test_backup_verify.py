@@ -12,10 +12,10 @@ import json
 import os
 import shutil
 import sqlite3
-import subprocess
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 
 from lares.backup import (
     MANIFEST_NAME,
@@ -26,7 +26,8 @@ from lares.backup import (
 from lares.repository import SCHEMA_VERSION, SqliteRepository
 
 PG_DSN = os.getenv("LARES_TEST_POSTGRES_DSN") or os.getenv("LARES_TEST_POSTGRES")
-PG_READY = bool(PG_DSN) and shutil.which("psql") is not None
+PG_TOOLS = ("pg_dump", "psql", "pg_restore")
+PG_READY = bool(PG_DSN) and all(shutil.which(tool) for tool in PG_TOOLS)
 
 
 class BackupVerifyTests(unittest.TestCase):
@@ -321,106 +322,199 @@ class BackupVerifyTests(unittest.TestCase):
         self.assertIn("rows_compared", out)
         self.assertIn("elapsed_seconds", out)
 
+    def test_cli_verify_refuses_a_non_sqlite_target_without_a_traceback(self):
+        self._take()
+        target = os.path.join(self.root, "not-a-database")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("this is not sqlite")
 
-def _database_named(dsn: str, name: str) -> str:
-    """Point a conninfo at another database on the same server."""
+        code, out, err, _json = self._cli(
+            [
+                "backup",
+                "verify",
+                "--snapshot",
+                self.out,
+                "--target",
+                target,
+            ]
+        )
 
-    base, _query = dsn.split("?", 1) if "?" in dsn else (dsn, "")
-    server, _slash, _old = base.rpartition("/")
-    return f"{server}/{name}"
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("backup failed", err)
+        self.assertIn("SQLite", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_cli_verify_json_reports_mismatches_on_the_error_path(self):
+        self._take()
+        self._edit_copy("DELETE FROM messages WHERE id = 'msg-0000'")
+
+        code, out, err, jsonlib = self._cli(
+            ["backup", "verify", "--snapshot", self.out, "--json"]
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        payload = jsonlib.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["mismatches"])
+        self.assertIn("messages", out)
+
+    def test_cli_verify_json_reports_a_structural_error(self):
+        self._take()
+        target = os.path.join(self.root, "not-a-database")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("this is not sqlite")
+
+        code, out, err, jsonlib = self._cli(
+            [
+                "backup",
+                "verify",
+                "--snapshot",
+                self.out,
+                "--target",
+                target,
+                "--json",
+            ]
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        payload = jsonlib.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertIn("not a readable SQLite database", payload["error"])
+        self.assertEqual(payload["mismatches"], [])
+
+
 
 
 @unittest.skipUnless(
     PG_READY,
-    "psql and LARES_TEST_POSTGRES_DSN are required for the Postgres verify arm",
+    "set LARES_TEST_POSTGRES_DSN and install pg_dump/psql/pg_restore to run "
+    "the Postgres verify test",
 )
 class PostgresVerifyTests(unittest.TestCase):
-    """Verify a real ``pg_dump`` snapshot; runs in the CI postgres integration job.
+    """Prove the Postgres arm restores the dump and compares what it restored.
 
-    Nothing here mocks the client tools: a verifier that is only ever handed a
-    fake ``pg_restore`` proves nothing about the dump an operator would restore.
+    The test uses only the PostgreSQL client tools, like the backup module
+    itself. It needs a server where the DSN's role may create and drop a
+    scratch database.
     """
 
     @classmethod
     def setUpClass(cls):
-        from lares import backup
-
-        cls.dsn, cls.password = backup._pg_split_dsn(PG_DSN)
-        cls.env = backup._pg_env(cls.password)
-        cls.admin = _database_named(cls.dsn, "postgres")
-        # A laptop can have the client tools without a server; that is a skip,
-        # not a red suite.
         try:
-            probe = subprocess.run(
-                [shutil.which("psql"), cls.dsn, "-X", "-t", "-A", "-w", "-c", "SELECT 1"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-                env=cls.env,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
+            from lares.backup import _pg_scalar
+
+            _pg_scalar(PG_DSN, "SELECT 1")
+        except Exception as exc:  # noqa: BLE001 - a missing server is a skip
             raise unittest.SkipTest(f"PostgreSQL test server is unreachable: {exc}")
-        if probe.returncode != 0:
-            raise unittest.SkipTest(
-                "PostgreSQL test server is unreachable: "
-                + (probe.stderr or probe.stdout or "").strip()[:200]
-            )
 
     def setUp(self):
-        from lares import backup
-
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
         self.out = os.path.join(self.root, "pg-snapshot")
-        os.makedirs(self.out, mode=0o700)
-        self.backup = backup
-        self.manifest = backup.snapshot(PG_DSN, self.out)
+        from lares.backup import _pg_execute
 
-    def _run(self, command):
-        completed = subprocess.run(
-            command, capture_output=True, text=True, check=False, env=self.env
+        _pg_execute(
+            PG_DSN,
+            "TRUNCATE characters, conversations, messages CASCADE",
+            "reset",
         )
-        self.assertEqual(
-            completed.returncode,
-            0,
-            (completed.stderr or completed.stdout or "").strip()[:400],
+        _pg_execute(
+            PG_DSN,
+            "INSERT INTO characters (id, name, card, created_at) "
+            "VALUES ('char-1', 'Aurelia', '{}', 100.0)",
+            "seed character",
         )
-        return completed
+        _pg_execute(
+            PG_DSN,
+            "INSERT INTO conversations "
+            "(id, character_id, user_id, branch_id, parent_id, turn, created_at) "
+            "VALUES ('conv-1', 'char-1', 'user-1', 'main', NULL, 0, 100.0)",
+            "seed conversation",
+        )
+        _pg_execute(
+            PG_DSN,
+            "INSERT INTO messages "
+            "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+            "VALUES ('msg-0000', 'conv-1', 'user', 'hello 0', 0, NULL, 100.0, '{}'), "
+            "('msg-0001', 'conv-1', 'user', 'hello 1', 1, NULL, 101.0, '{}')",
+            "seed messages",
+        )
+
+    def _take(self):
+        return snapshot(PG_DSN, self.out, now=1234.5)
+
+    def _rewrite_manifest(self, **changes):
+        path = os.path.join(self.out, MANIFEST_NAME)
+        with open(path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        manifest.pop("manifest_hash", None)
+        manifest.update(changes)
+        from lares.backup import _manifest_hash
+
+        manifest["manifest_hash"] = _manifest_hash(manifest)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle, indent=2, sort_keys=True)
+
+    def _scratch_databases(self):
+        from lares.backup import _pg_rows
+
+        return {
+            row[0]
+            for row in _pg_rows(
+                PG_DSN,
+                "SELECT datname FROM pg_database "
+                "WHERE datname LIKE 'lares_backup_%'",
+            )
+        }
 
     def _fresh_database(self) -> str:
-        """An unmigrated database on the same server: schema_version 0."""
+        from lares.backup import (
+            _pg_create_database,
+            _pg_drop_database,
+            _pg_with_database,
+        )
 
         name = "lares_verify_" + uuid.uuid4().hex[:8]
-        self.addCleanup(
-            self._run, [shutil.which("dropdb"), "--maintenance-db", self.admin, name]
-        )
-        self._run([shutil.which("createdb"), "--maintenance-db", self.admin, name])
-        return _database_named(PG_DSN, name)
+        _pg_create_database(PG_DSN, name)
+        self.addCleanup(_pg_drop_database, PG_DSN, name)
+        return _pg_with_database(PG_DSN, name)
 
-    def test_a_postgres_dump_verifies_and_lists_its_entries(self):
-        report = verify(self.out)
+    def test_a_good_snapshot_restores_and_compares_every_row(self):
+        manifest = self._take()
+        before = self._scratch_databases()
 
-        self.assertTrue(report["ok"], report["mismatches"])
-        self.assertEqual(report["kind"], "postgres")
-        self.assertTrue(report["restored"], "pg_restore could not read the dump")
-        self.assertGreater(report["dump_entries"], 0)
-        self.assertEqual(
-            report["data_sha256"], self.manifest["data_sha256"]
-        )
-
-    def test_a_postgres_target_at_the_same_schema_version_passes(self):
-        # The database the snapshot came from is at the manifest's version by
-        # construction, so this is the passing side of the comparison below —
-        # and it must not leak the password into the report.
         report = verify(self.out, target=PG_DSN)
 
         self.assertTrue(report["ok"], report["mismatches"])
-        self.assertEqual(report["target"], self.backup._redact_source(PG_DSN))
-        self.assertNotIn(self.password or "", json.dumps(report))
+        self.assertEqual(report["kind"], "postgres")
+        self.assertTrue(report["restored"])
+        self.assertEqual(report["mismatches"], [])
+        self.assertEqual(report["tables_compared"], len(manifest["row_counts"]))
+        self.assertEqual(report["rows_compared"], sum(manifest["row_counts"].values()))
+        self.assertGreater(report["rows_compared"], 0)
+        self.assertEqual(
+            self._scratch_databases() - before,
+            set(),
+            "the scratch database leaked",
+        )
+
+    def test_a_postgres_target_at_the_same_schema_version_passes(self):
+        from lares.backup import _redact_source
+
+        self._take()
+
+        report = verify(self.out, target=PG_DSN)
+
+        self.assertTrue(report["ok"], report["mismatches"])
+        self.assertEqual(report["target"], _redact_source(PG_DSN))
+        self.assertNotIn(":lares@", json.dumps(report))
 
     def test_a_postgres_target_at_another_schema_version_is_refused(self):
+        manifest = self._take()
         target = self._fresh_database()
 
         with self.assertRaises(BackupError) as caught:
@@ -428,10 +522,106 @@ class PostgresVerifyTests(unittest.TestCase):
 
         mismatch = caught.exception.mismatches[0]
         self.assertEqual(mismatch["kind"], "target")
-        self.assertEqual(mismatch["expected"], self.manifest["schema_version"])
+        self.assertEqual(mismatch["expected"], manifest["schema_version"])
         self.assertEqual(mismatch["actual"], 0)
-        # The location is reported with the password redacted.
-        self.assertNotIn(self.password or "", mismatch["target"])
+        self.assertNotIn(":lares@", mismatch["target"])
+
+    def test_a_manifest_claiming_more_rows_fails(self):
+        manifest = self._take()
+        counts = dict(manifest["row_counts"])
+        counts["messages"] = counts["messages"] + 5
+        self._rewrite_manifest(row_counts=counts)
+
+        with self.assertRaises(BackupError) as caught:
+            verify(self.out, target=PG_DSN)
+
+        row_counts = [
+            item for item in caught.exception.mismatches if item["field"] == "row_count"
+        ]
+        self.assertTrue(row_counts)
+        self.assertEqual(row_counts[0]["table"], "messages")
+        self.assertEqual(row_counts[0]["expected"], counts["messages"])
+        self.assertEqual(row_counts[0]["actual"], manifest["row_counts"]["messages"])
+        self.assertFalse(caught.exception.result["ok"])
+
+    def test_a_manifest_claiming_a_wrong_table_hash_fails(self):
+        manifest = self._take()
+        hashes = dict(manifest["table_hashes"])
+        hashes["messages"] = "deadbeef"
+        self._rewrite_manifest(table_hashes=hashes)
+
+        with self.assertRaises(BackupError) as caught:
+            verify(self.out, target=PG_DSN)
+
+        fields = {
+            (item.get("table"), item["field"]) for item in caught.exception.mismatches
+        }
+        self.assertIn(("messages", "table_hash"), fields)
+
+    def test_a_manifest_claiming_the_wrong_schema_version_fails(self):
+        manifest = self._take()
+        # Point --target at an empty database at schema 0 so the target guard
+        # passes, while the restored dump still reports the real schema. This
+        # exercises the schema comparison itself, not the target guard.
+        self._rewrite_manifest(schema_version=0)
+        target = self._fresh_database()
+
+        with self.assertRaises(BackupError) as caught:
+            verify(self.out, target=target)
+
+        schema = [
+            item for item in caught.exception.mismatches if item["kind"] == "schema"
+        ]
+        self.assertTrue(schema)
+        self.assertEqual(schema[0]["expected"], 0)
+        self.assertEqual(schema[0]["actual"], manifest["schema_version"])
+
+    def test_a_missing_pg_restore_fails_closed(self):
+        self._take()
+        real_which = shutil.which
+        with mock.patch(
+            "lares.backup.shutil.which",
+            side_effect=lambda name: None if name == "pg_restore" else real_which(name),
+        ):
+            with self.assertRaises(BackupError) as caught:
+                verify(self.out, target=PG_DSN)
+
+        report = caught.exception.result
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["restored"])
+        self.assertTrue(any(item["kind"] == "restore" for item in report["mismatches"]))
+        self.assertIn("pg_restore", str(caught.exception))
+
+    def test_without_a_target_the_dump_is_not_called_verified(self):
+        self._take()
+
+        with self.assertRaises(BackupError) as caught:
+            verify(self.out)
+
+        report = caught.exception.result
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["restored"])
+        self.assertEqual(report["rows_compared"], 0)
+        self.assertTrue(
+            any(item["field"] == "postgres_restore" for item in report["mismatches"])
+        )
+
+    def test_a_failed_restore_still_drops_the_scratch_database(self):
+        self._take()
+        data_path = os.path.join(self.out, "snapshot.dump")
+        with open(data_path, "wb") as handle:
+            handle.write(b"not a postgres custom dump")
+        before = self._scratch_databases()
+
+        with self.assertRaises(BackupError) as caught:
+            verify(self.out, target=PG_DSN)
+
+        self.assertTrue(any(item["kind"] == "restore" for item in caught.exception.mismatches))
+        self.assertEqual(
+            self._scratch_databases() - before,
+            set(),
+            "the scratch database leaked after a failed restore",
+        )
 
 
 if __name__ == "__main__":

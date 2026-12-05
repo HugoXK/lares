@@ -29,9 +29,13 @@ For Postgres, every count and hash in the manifest is measured from a scratch
 database restored from the dump that is shipped, not from the live database.
 
 ``verify`` never trusts the manifest: it restores the copy into a scratch
-database and recomputes every recorded number, naming the table that differs.
+database — a temporary SQLite file, or a scratch Postgres database on the
+server named by ``--target`` — recomputes every recorded number, and names the
+table that differs. A Postgres dump that cannot be restored, or a missing
+Postgres target/client tool, is a failed verification, never a pass.
 
-The module is stdlib only.
+The module is stdlib only at import time; the Postgres arm shells out to the
+standard ``pg_dump``/``pg_restore``/``psql`` client tools.
 """
 
 from __future__ import annotations
@@ -136,10 +140,11 @@ def verify(
     The copy is restored into a scratch database, never over the source, and
     every recorded number is recomputed from the restored rows. ``target`` is
     the database an operator intends to restore into: its schema version is
-    compared, so a v7 snapshot handed to a v16 database fails here instead of
-    halfway through a restore. A Postgres target is read through the arm that
-    took the snapshot, password in the environment; a Postgres dump is proven by
-    its digest plus ``pg_restore --list``, which needs no server.
+    compared before any restore starts, so a v7 snapshot handed to a v16
+    database fails here instead of halfway through a restore. For a Postgres
+    snapshot, ``target`` is the ``postgresql://`` DSN whose server hosts the
+    scratch restore; without one the dump cannot be restored and the result is a
+    failure, never a green with zero rows compared.
 
     Raises :class:`BackupError` with ``result`` set to the report when anything
     does not match; returns the report when everything does.
@@ -169,11 +174,14 @@ def verify(
         report["target"] = _target_label(target)
 
     data_path = _snapshot_data_path(snapshot_dir, manifest, report)
+    # The target is checked before the copy is restored: a snapshot for another
+    # schema version must not start a restore, and a non-database target must
+    # fail as a normal error rather than from inside the restore path.
+    _verify_target(manifest, report, target)
     if manifest.get("kind") == "postgres":
-        _verify_postgres_dump(data_path, report)
+        _verify_postgres_dump(data_path, manifest, report, target)
     else:
         _verify_sqlite_copy(data_path, manifest, report)
-    _verify_target(manifest, report, target)
 
     if report["mismatches"]:
         report["ok"] = False
@@ -199,6 +207,8 @@ def describe_mismatch(mismatch: Dict[str, Any]) -> str:
     table = mismatch.get("table")
     field = mismatch.get("field")
     where = f"{table}.{field}" if table else field
+    if mismatch.get("kind") == "restore":
+        return f"{where}: {mismatch.get('actual')}"
     return (
         f"{where}: manifest says {mismatch.get('expected')!r}, "
         f"the restored copy says {mismatch.get('actual')!r}"
@@ -431,65 +441,130 @@ def _verify_metrics(
     report["rows_compared"] = sum(counts.values())
 
 
-def _verify_postgres_dump(data_path: str, report: Dict[str, Any]) -> None:
-    """A Postgres snapshot is a custom-format dump; prove it is listable."""
+def _verify_postgres_dump(
+    data_path: str,
+    manifest: Dict[str, Any],
+    report: Dict[str, Any],
+    target: Optional[str],
+) -> None:
+    """Restore the dump into a scratch database and compare the restore.
 
-    pg_restore = shutil.which("pg_restore")
-    if pg_restore is None:
-        report["restored"] = False
-        report["note"] = "pg_restore is not installed; only the digest was checked"
+    ``pg_restore --list`` is not verification: it proves the archive parses,
+    not that a row survives. The only honest check is the one the SQLite arm
+    makes too — restore the bytes and recompute every number from the result.
+    The scratch database is created on the server named by ``target`` and is
+    dropped in a ``finally`` block on every path.
+    """
+
+    report["restored"] = False
+    missing = [
+        tool for tool in ("pg_restore", "psql") if shutil.which(tool) is None
+    ]
+    if missing:
+        reason = "missing PostgreSQL client tool(s): " + ", ".join(missing)
+        _record_mismatch(
+            report,
+            "restore",
+            "postgres_restore",
+            "a scratch restore of the dump",
+            reason,
+        )
+        report["note"] = reason
         return
-    listing = subprocess.run(
-        [pg_restore, "--list", data_path],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if listing.returncode != 0:
-        detail = " ".join((listing.stderr or "").split())[:200]
-        raise BackupError(f"pg_restore cannot read the snapshot dump: {detail}")
+    if not target or not _is_postgres(target):
+        reason = (
+            "a postgresql:// --target is required to restore the dump into a "
+            "scratch database"
+        )
+        _record_mismatch(
+            report,
+            "restore",
+            "postgres_restore",
+            "a postgresql:// target for the scratch restore",
+            reason,
+        )
+        report["note"] = reason
+        return
+    try:
+        counts, content_hash, table_hashes, restored_version = (
+            _pg_metrics_from_dump(data_path, target)
+        )
+    except Exception as exc:  # any restore failure is a failed verification
+        reason = f"the dump could not be restored: {exc}"
+        _record_mismatch(
+            report,
+            "restore",
+            "postgres_restore",
+            "the dump restores into a scratch database",
+            reason,
+        )
+        report["note"] = reason
+        return
     report["restored"] = True
-    report["dump_entries"] = sum(
-        1 for line in listing.stdout.splitlines() if line and line[0].isdigit()
-    )
+    report["schema_version"] = restored_version
+    _verify_schema(manifest, report, restored_version)
+    _verify_metrics(manifest, report, counts, content_hash, table_hashes)
 
 
 def _verify_target(
     manifest: Dict[str, Any], report: Dict[str, Any], target: Optional[str]
 ) -> None:
-    """Refuse a snapshot whose schema does not match the database it targets."""
+    """Refuse a target whose schema does not match the snapshot.
+
+    This runs before the copy is restored. A mismatched target therefore never
+    starts a restore, and opening a non-database target produces a normal
+    :class:`BackupError` instead of an uncaught ``sqlite3`` exception.
+    """
 
     if not target:
         return
     target = os.fspath(target)
-    expected = report.get("schema_version")
-    if expected is None:
-        expected = manifest.get("schema_version")
+    expected = manifest.get("schema_version")
+    label = _target_label(target)
+    report["target"] = label
+
     if _is_postgres(target):
+        if manifest.get("kind") != "postgres":
+            raise BackupError(
+                "a Postgres target cannot receive a SQLite snapshot; point "
+                "--target at the restored SQLite file instead"
+            )
         # Read through the arm the previous slice added; it moves the password
         # into the child environment, never into argv.
-        version = _pg_schema_version(target)
-        if version != expected:
-            mismatch = _record_mismatch(
-                report, "target", "target.schema_version", expected, version
+        try:
+            version = _pg_schema_version(target)
+        except Exception as exc:  # connection and client-tool failures
+            raise BackupError(f"cannot read the Postgres target: {exc}") from exc
+    else:
+        if manifest.get("kind") == "postgres":
+            raise BackupError(
+                "a Postgres snapshot needs a postgresql:// --target for the "
+                "scratch restore, not a SQLite file"
             )
-            mismatch["target"] = _redact_source(target)
-        return
-    from .repository import SqliteRepository
+        from .repository import SqliteRepository
 
-    path = _sqlite_path(target)
-    if not os.path.exists(path):
-        raise BackupError(f"the restore target does not exist: {path}")
-    opened = SqliteRepository(path, apply_migrations=False)
-    try:
-        version = int(opened.schema_version())
-    finally:
-        opened.close()
+        path = _sqlite_path(target)
+        if not os.path.exists(path):
+            raise BackupError(f"the restore target does not exist: {path}")
+        opened = None
+        try:
+            opened = SqliteRepository(path, apply_migrations=False)
+            version = int(opened.schema_version())
+        except (sqlite3.Error, OSError) as exc:
+            raise BackupError(
+                f"the restore target is not a readable SQLite database: {exc}"
+            ) from exc
+        finally:
+            if opened is not None:
+                opened.close()
+
     if version != expected:
         mismatch = _record_mismatch(
             report, "target", "target.schema_version", expected, version
         )
-        mismatch["target"] = os.path.abspath(path)
+        mismatch["target"] = label
+        report["ok"] = False
+        raise BackupError(_verify_message(report), result=report)
 
 
 def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str, Any]:
