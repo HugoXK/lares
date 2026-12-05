@@ -18,6 +18,10 @@ record.
   dropped with the backlog they belong to, and `PostgresRepository.reset()` now
   truncates every table the ladder creates — its hand-written list had drifted,
   and the new table is what made the leak between contract tests visible.
+- **Lore reset (#399)**: `v18` adds `lore_entries`, and the hand-written
+  `PostgresRepository.reset()` truncate list did not learn the table, so
+  `test_every_migrated_table_is_truncated_by_reset` was red on `main`. The
+  table is now in the list; the test is green again.
 - **Snapshot prune (#393)**: `lares backup prune --out DIR` reclaims
   content-addressed blobs no manifest names any more, plus temporaries from a
   crashed snapshot, and deletes nothing unless `--prune` (or
