@@ -97,6 +97,7 @@ from .grounding import (
     ground_reply,
 )
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
+from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
 )
@@ -639,6 +640,10 @@ class App:
             1.0, max(0.0, float(trace_sample_rate))
         )
         self.cache = Cache(metrics=self.metrics)
+        # Admission control and the degradation ladder (#60). Owned by the App
+        # because the ladder has to see the same clock the turns are timed
+        # with; a fresh controller per request could never converge.
+        self.loadshed = LoadShedder(metrics=self.metrics, clock=self._clock)
         self._embed_lock = threading.Lock()
         self._embed_failures = 0
         self._embed_open_until = 0.0
@@ -5462,6 +5467,36 @@ class App:
         return stored
 
     # -------------------------------------------------------------------- meta
+    def _shedded_turn(self, call: Any) -> Any:
+        """Run one model turn behind admission control (#60).
+
+        Only the two routes that cost a model turn go through here. Read
+        routes, ``/health``, ``/ready`` and ``/metrics`` never do: shedding a
+        read would hide data rather than protect the expensive path.
+
+        The release and the latency record are bookkeeping: ``LoadShedder``
+        contains its own metric calls, so neither can raise here and replace
+        the turn's result or mask the model's exception. That is why they are
+        called without a guard of their own.
+        """
+
+        tenant = current_tenant()
+        try:
+            self.loadshed.admit(tenant)
+        except Overloaded as overloaded:
+            return 429, {
+                "code": "overloaded",
+                "message": "the service is at capacity; retry shortly",
+                "reason": overloaded.reason,
+                "retry_after": overloaded.retry_after,
+            }
+        started = time.perf_counter()
+        try:
+            return 200, call()
+        finally:
+            self.loadshed.release(tenant)
+            self.loadshed.record(time.perf_counter() - started)
+
     def health(self) -> Dict[str, Any]:
         stats = self.repo.stats()
         return {
@@ -5469,6 +5504,7 @@ class App:
             "version": __version__,
             "auth": bool(self.token or self.auth_secret),
             "gateway": self._engine_name(),
+            "degraded": self.loadshed.phase(),
             **stats,
         }
 
@@ -5679,7 +5715,7 @@ class App:
                 and parts[:2] == ["v1", "conversations"]
                 and parts[3] == "messages"
             ):
-                return 200, self.post_message(parts[2], body)
+                return self._shedded_turn(lambda: self.post_message(parts[2], body))
 
             if (
                 method == "POST"
@@ -5687,7 +5723,7 @@ class App:
                 and parts[:2] == ["v1", "conversations"]
                 and parts[3] == "regenerate"
             ):
-                return 200, self.regenerate(parts[2], body)
+                return self._shedded_turn(lambda: self.regenerate(parts[2], body))
 
             if (
                 method == "POST"

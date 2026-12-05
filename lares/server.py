@@ -687,6 +687,13 @@ class _Handler(BaseHTTPRequestHandler):
 
         if not isinstance(payload, dict):
             return None
+        headers: Dict[str, str] = {}
+        if payload.get("code") == "overloaded":
+            # A 429 without the header is invisible to well-behaved clients and
+            # proxies, and the body's number is only useful if it is the same.
+            wait = payload.get("retry_after")
+            if isinstance(wait, (int, float)):
+                headers["Retry-After"] = str(max(1, math.ceil(wait)))
         turn_id = None
         if (
             self.command == "POST"
@@ -701,13 +708,12 @@ class _Handler(BaseHTTPRequestHandler):
             and payload.get("turn") is not None
         ):
             turn_id = turn_key(segments[2], int(payload["turn"]))
-        if not turn_id:
-            return None
-        headers = {"X-Lares-Turn-Id": str(turn_id)}
-        trace_id = current_trace_id()
-        if trace_id:
-            headers["X-Lares-Trace-Id"] = trace_id
-        return headers
+        if turn_id:
+            headers["X-Lares-Turn-Id"] = str(turn_id)
+            trace_id = current_trace_id()
+            if trace_id:
+                headers["X-Lares-Trace-Id"] = trace_id
+        return headers or None
 
     @staticmethod
     def _idempotency_owner() -> str:
@@ -980,6 +986,14 @@ class _Handler(BaseHTTPRequestHandler):
     ) -> None:
         if request_id:
             self.send_header("X-Request-Id", request_id)
+        # #60: the shed phase is on every response, not just on the ones that
+        # were shed, so a client (and a dashboard) can see the service is
+        # holding itself back even while its own request succeeded.
+        phase = getattr(
+            getattr(getattr(self, "server", None), "app", None), "loadshed", None
+        )
+        if phase is not None:
+            self.send_header("x-lares-degraded", phase.phase())
         traceparent = getattr(self, "_response_traceparent", None)
         if traceparent:
             self.send_header("Traceparent", traceparent)
