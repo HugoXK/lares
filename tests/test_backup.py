@@ -10,6 +10,7 @@ a file-copy implementation fails that test, which is the point.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -22,7 +23,6 @@ import unittest
 
 from lares.backup import (
     MANIFEST_NAME,
-    SQLITE_DATA_NAME,
     BackupError,
     snapshot,
 )
@@ -79,8 +79,19 @@ class _SnapshotFixture(unittest.TestCase):
     def _take(self, **kwargs):
         return snapshot("sqlite:///" + self.database, self.out, **kwargs)
 
-    def _snapshot_db(self) -> str:
-        return os.path.join(self.out, SQLITE_DATA_NAME)
+    def _data_path(self, manifest) -> str:
+        return os.path.join(self.out, manifest["data_file"])
+
+    def _only_blob(self) -> str:
+        """The single data file in ``out`` (content-addressed, so name unknown)."""
+
+        names = [
+            name
+            for name in os.listdir(self.out)
+            if name.startswith("snapshot-") and name.endswith(".db")
+        ]
+        self.assertEqual(len(names), 1, names)
+        return os.path.join(self.out, names[0])
 
     def _cli(self, argv):
         from lares import cli
@@ -106,8 +117,14 @@ class BackupTests(_SnapshotFixture):
         self.assertEqual(manifest["row_counts"]["messages"], 7)
         self.assertRegex(manifest["content_hash"], r"^[0-9a-f]{64}$")
         self.assertRegex(manifest["manifest_hash"], r"^[0-9a-f]{64}$")
-        self.assertEqual(manifest["data_file"], SQLITE_DATA_NAME)
-        self.assertTrue(os.path.isfile(self._snapshot_db()))
+        # The name *is* the digest: a manifest can then never name bytes a
+        # concurrent snapshot replaced underneath it.
+        self.assertTrue(
+            manifest["data_file"].startswith("snapshot-"),
+            manifest["data_file"],
+        )
+        self.assertIn(manifest["data_sha256"], manifest["data_file"])
+        self.assertTrue(os.path.isfile(self._data_path(manifest)))
         with open(os.path.join(self.out, MANIFEST_NAME), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle), manifest)
 
@@ -162,7 +179,7 @@ class BackupTests(_SnapshotFixture):
         self.assertEqual(failures, [])
         self.assertGreater(len(inserted), 0)
 
-        connection = sqlite3.connect(self._snapshot_db())
+        connection = sqlite3.connect(self._data_path(manifest))
         try:
             self.assertEqual(
                 connection.execute("PRAGMA integrity_check").fetchone()[0], "ok"
@@ -177,6 +194,105 @@ class BackupTests(_SnapshotFixture):
         self.assertTrue(all("hello " in text or "concurrent " in text for text in texts))
 
 
+    def test_the_manifest_names_bytes_the_data_file_actually_holds(self):
+        self._seed(messages=7)
+
+        manifest = self._take(now=1234.5)
+
+        with open(self._data_path(manifest), "rb") as handle:
+            payload = handle.read()
+        # Recompute, do not trust: a shape check on ``data_sha256`` would pass
+        # for any 64 hex characters, including one describing another file.
+        self.assertEqual(
+            hashlib.sha256(payload).hexdigest(), manifest["data_sha256"]
+        )
+        self.assertEqual(len(payload), manifest["data_size"])
+        self.assertTrue(
+            manifest["data_file"].startswith("snapshot-"), manifest["data_file"]
+        )
+        self.assertIn(manifest["data_sha256"], manifest["data_file"])
+
+    def test_a_snapshot_that_finishes_last_cannot_manifest_newer_bytes(self):
+        self._seed(messages=3)
+
+        from lares import backup
+
+        real_write = backup._write_manifest
+        gate = threading.Event()
+        paused = threading.Event()
+        manifests = {}
+        failures = []
+
+        def controlled(out_dir, manifest):
+            # Hold the first snapshot between promoting its blob and publishing
+            # its manifest, so the second snapshot finishes and publishes
+            # first — the interleaving a racy layout cannot survive.
+            if threading.current_thread().name == "slow":
+                paused.set()
+                gate.wait(10.0)
+            written = real_write(out_dir, manifest)
+            manifests[threading.current_thread().name] = written
+            return written
+
+        backup._write_manifest = controlled
+        self.addCleanup(setattr, backup, "_write_manifest", real_write)
+
+        def slow():
+            try:
+                self._take(now=111.0)
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                failures.append(exc)
+
+        thread = threading.Thread(target=slow, name="slow", daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(
+                paused.wait(10.0), "the slow snapshot never reached its manifest"
+            )
+            connection = sqlite3.connect(self.database)
+            try:
+                connection.execute(
+                    "INSERT INTO messages "
+                    "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("msg-extra", "conv-1", "user", "later", 99, None, 300.0, "{}"),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            fast = self._take(now=222.0)
+        finally:
+            gate.set()
+            thread.join(10.0)
+
+        self.assertFalse(thread.is_alive(), "the slow snapshot never finished")
+        self.assertEqual(failures, [])
+        slow_manifest = manifests["slow"]
+        self.assertNotEqual(
+            slow_manifest["data_sha256"], fast["data_sha256"], "same bytes twice"
+        )
+        for written in (slow_manifest, fast):
+            self.assertTrue(
+                os.path.isfile(self._data_path(written)),
+                "a manifest names a file that is not in the directory",
+            )
+            with open(self._data_path(written), "rb") as handle:
+                payload = handle.read()
+            self.assertEqual(
+                hashlib.sha256(payload).hexdigest(),
+                written["data_sha256"],
+                "the manifest describes bytes the file does not hold",
+            )
+        with open(os.path.join(self.out, MANIFEST_NAME), encoding="utf-8") as handle:
+            published = json.load(handle)
+        self.assertEqual(published["data_sha256"], slow_manifest["data_sha256"])
+        with open(self._data_path(published), "rb") as handle:
+            self.assertEqual(
+                hashlib.sha256(handle.read()).hexdigest(),
+                published["data_sha256"],
+                "the published manifest describes replaced bytes",
+            )
+
     def test_in_memory_and_absent_databases_are_refused(self):
         with self.assertRaises(BackupError) as memory:
             snapshot("memory", self.out)
@@ -186,6 +302,40 @@ class BackupTests(_SnapshotFixture):
         with self.assertRaises(BackupError) as missing:
             snapshot(absent, self.out)
         self.assertIn("does not exist", str(missing.exception))
+
+
+    def test_a_directory_from_an_older_build_keeps_its_own_pair(self):
+        # An operator upgrading in place has ``snapshot.db`` plus a manifest
+        # naming it. A new snapshot must not overwrite those bytes, must not
+        # invent a ``snapshot.db`` alias for the new scheme, and must leave a
+        # manifest that names its own file.
+        os.makedirs(self.out, mode=0o700)
+        legacy = os.path.join(self.out, "snapshot.db")
+        with open(legacy, "wb") as handle:
+            handle.write(b"legacy-snapshot-bytes")
+        legacy_manifest = {
+            "format": 1,
+            "kind": "sqlite",
+            "data_file": "snapshot.db",
+            "data_sha256": hashlib.sha256(b"legacy-snapshot-bytes").hexdigest(),
+        }
+        with open(os.path.join(self.out, MANIFEST_NAME), "w", encoding="utf-8") as fh:
+            json.dump(legacy_manifest, fh)
+
+        self._seed(messages=2)
+        manifest = self._take(now=77.0)
+
+        with open(legacy, "rb") as handle:
+            self.assertEqual(handle.read(), b"legacy-snapshot-bytes")
+        self.assertNotEqual(manifest["data_file"], "snapshot.db")
+        self.assertFalse(os.path.islink(legacy))
+        with open(os.path.join(self.out, MANIFEST_NAME), encoding="utf-8") as handle:
+            published = json.load(handle)
+        self.assertEqual(published["data_file"], manifest["data_file"])
+        with open(self._data_path(published), "rb") as handle:
+            self.assertEqual(
+                hashlib.sha256(handle.read()).hexdigest(), published["data_sha256"]
+            )
 
 
 class BackupArtifactTests(_SnapshotFixture):
@@ -200,13 +350,13 @@ class BackupArtifactTests(_SnapshotFixture):
             self.assertEqual(json.load(handle)["source"], "sqlite:///lares.db")
 
     def test_the_snapshot_directory_and_files_are_private(self):
-        self._take()
+        manifest = self._take()
 
         directory = stat.S_IMODE(os.stat(self.out).st_mode)
         manifest_mode = stat.S_IMODE(
             os.stat(os.path.join(self.out, MANIFEST_NAME)).st_mode
         )
-        data_mode = stat.S_IMODE(os.stat(self._snapshot_db()).st_mode)
+        data_mode = stat.S_IMODE(os.stat(self._data_path(manifest)).st_mode)
         self.assertEqual(directory, 0o700)
         self.assertEqual(manifest_mode, 0o600)
         self.assertEqual(data_mode, 0o600)
@@ -218,7 +368,7 @@ class BackupArtifactTests(_SnapshotFixture):
             with self.assertRaises(BackupError) as refused:
                 self._take()
             self.assertIn("group/world accessible", str(refused.exception))
-            self.assertFalse(os.path.exists(self._snapshot_db()))
+            self.assertEqual(os.listdir(self.out), [])
         finally:
             os.chmod(self.out, 0o700)
 

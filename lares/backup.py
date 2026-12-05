@@ -1,11 +1,28 @@
 """Consistent SQLite snapshots of a Lares database (#64 / P60, first slice).
 
-A snapshot is one directory: ``snapshot.json`` (the manifest) plus
-``snapshot.db``, copied through SQLite's online-backup API so a concurrent
-writer cannot tear the copy. The manifest records the format version, the
-source redacted down to scheme and basename, the schema version, per-table row
-counts and the SHA-256 of the data file — the facts a later ``verify`` needs to
-prove the copy rather than trust it.
+A snapshot is one directory: ``snapshot.json`` (the manifest) plus one data
+file, copied through SQLite's online-backup API so a concurrent writer cannot
+tear the copy. The manifest records the format version, the source redacted
+down to scheme and basename, the schema version, per-table row counts and the
+SHA-256 of the data file — the facts a later ``verify`` needs to prove the copy
+rather than trust it.
+
+The data file is **content-addressed** (``snapshot-<sha256>.db``) and the
+manifest is written **after** it: a manifest can therefore never name bytes a
+concurrent snapshot replaced underneath it, because the name *is* the digest
+and an existing name is never overwritten with different content. Two snapshots
+taken into the same ``--out`` leave two blobs and one manifest that describes
+the later one; the earlier blob stays readable for whoever already holds its
+manifest. A crash between the two renames leaves an unreferenced blob, never a
+manifest pointing at a missing or wrong file.
+
+A directory written by an older build still holds ``snapshot.db`` and a
+manifest whose ``data_file`` names it; that pair keeps working because every
+reader resolves the file through ``data_file`` rather than guessing a name, so
+the upgrade creates no second naming scheme and no ``snapshot.db`` alias. A new
+snapshot into that same directory adds its own ``snapshot-<sha256>.db``,
+repoints ``snapshot.json`` at it, and leaves the old blob in place untouched —
+delete it when its manifest is no longer needed.
 
 The module is stdlib only.
 """
@@ -27,7 +44,8 @@ BACKUP_FORMAT = 1
 
 MANIFEST_NAME = "snapshot.json"
 
-SQLITE_DATA_NAME = "snapshot.db"
+SQLITE_DATA_PREFIX = "snapshot-"
+SQLITE_DATA_SUFFIX = ".db"
 
 POSTGRES_DATA_NAME = "snapshot.dump"
 
@@ -62,12 +80,19 @@ class BackupError(Exception):
             list(result.get("mismatches", [])) if result else []
         )
 
+def sqlite_data_name(digest: str) -> str:
+    """The content-addressed file name of a SQLite snapshot blob."""
+
+    return f"{SQLITE_DATA_PREFIX}{digest}{SQLITE_DATA_SUFFIX}"
+
+
 def snapshot(database: str, out_dir: str, *, now: Optional[float] = None) -> Dict[str, Any]:
     """Take one consistent snapshot and return its manifest.
 
-    Writes ``<out_dir>/snapshot.json`` plus either ``snapshot.db`` (SQLite) or
-    ``snapshot.dump`` (Postgres). ``now`` pins ``created_at`` for tests and for
-    a drill that wants a deterministic report; production callers omit it.
+    Writes ``<out_dir>/snapshot.json`` plus one content-addressed data file
+    (``snapshot-<sha256>.db`` for SQLite; the Postgres arm names its own).
+    ``now`` pins ``created_at`` for tests and for a drill that wants a
+    deterministic report; production callers omit it.
     """
 
     database = os.fspath(database)
@@ -107,8 +132,9 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
         raise BackupError(f"SQLite database path is not a file: {path}")
 
     out_dir = os.path.abspath(out_dir)
-    data_path = os.path.join(out_dir, SQLITE_DATA_NAME)
-    temporary = data_path + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    temporary = os.path.join(
+        out_dir, f"{SQLITE_DATA_PREFIX}tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    )
     # ``sqlite3.connect`` would create the file with the process umask (0644 on
     # most hosts), so the copy would be readable for the whole backup on a
     # shared filesystem. Create it private first; SQLite opens the empty file.
@@ -146,11 +172,13 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
         if source is not None:
             source.close()
 
-    # Read the digest from the temporary this call wrote: after the rename a
-    # concurrent snapshot into the same --out could have replaced it, and the
-    # manifest must describe *this* copy.
+    # The digest is read from the temporary this call wrote, and it *names* the
+    # promoted file, so no later snapshot can make the manifest describe
+    # someone else's bytes: the same name always means the same content.
     data_size = os.path.getsize(temporary)
     data_sha256 = _file_sha256(temporary)
+    data_name = sqlite_data_name(data_sha256)
+    data_path = os.path.join(out_dir, data_name)
     os.replace(temporary, data_path)
     os.chmod(data_path, 0o600)
     manifest = {
@@ -164,7 +192,7 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
         "content_hash": content_hash,
         "table_hashes": table_hashes,
         "wal_lsn": None,
-        "data_file": SQLITE_DATA_NAME,
+        "data_file": data_name,
         "data_size": data_size,
         "data_sha256": data_sha256,
     }

@@ -1915,6 +1915,13 @@ def _backup(args: argparse.Namespace) -> int:
     # ``ok`` belongs to the actions that report a verdict (verify, drill); a
     # snapshot either wrote a manifest or raised, so printing a fabricated
     # True here would be the one thing an operator cannot check.
+    report = dict(report)
+    if "data_file" in report and getattr(args, "out", None):
+        # The manifest stores the bare name; an operator reading the human
+        # output needs the file they can open, not a name to join by hand.
+        report["data_file"] = os.path.join(
+            os.path.abspath(args.out), report["data_file"]
+        )
     if "ok" in report:
         print(f"{'ok':<16} {report['ok']}")
     for key in (
