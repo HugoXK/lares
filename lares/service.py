@@ -13,6 +13,7 @@ latency never depends on them.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import queue
@@ -164,6 +165,20 @@ SUPPORT_REPLY = (
 FORGET_TOPIC_PREVIEW_SAMPLES = 50
 FORGET_TOPIC_CONFIRM_TTL = 300
 MAX_FORGET_TOPIC_LENGTH = 200
+
+# The forget-topic preview takes the same filter language as a bulk preview,
+# minus `ids` and `status`: the id set comes from the topic match and the
+# status is always forced to `active`, so advertising either key would lie.
+# Unknown keys are rejected instead of silently ignored (issue #365 N1).
+FORGET_TOPIC_SELECTOR_KEYS = (
+    "character_id",
+    "scope",
+    "scope_id",
+    "text_contains",
+    "pinned",
+    "kinds",
+    "branch",
+)
 MAX_UNDO_TOKEN_LENGTH = 200
 MAX_DO_NOT_REMEMBER = 200
 
@@ -3793,7 +3808,7 @@ class App:
         response: Dict[str, Any] = {
             "operation": operation,
             "results": [results[memory_id] for memory_id in ids],
-            "token_consumed": True,
+            "token_replay_safe": True,
             "decision_id": decision_id,
         }
         if undo_token:
@@ -4037,6 +4052,15 @@ class App:
         if not isinstance(selector, dict):
             raise ApiError(400, "bad_request", "selector must be an object")
         selector = dict(selector)
+        unknown = sorted(set(selector) - set(FORGET_TOPIC_SELECTOR_KEYS))
+        if unknown:
+            raise ApiError(
+                400,
+                "bad_request",
+                "unsupported selector keys: " + ", ".join(unknown)
+                + "; supported keys are "
+                + ", ".join(FORGET_TOPIC_SELECTOR_KEYS),
+            )
         selector["status"] = "active"
         raw_threshold = payload.get("threshold", FORGET_TOPIC_THRESHOLD)
         if isinstance(raw_threshold, bool) or not isinstance(
@@ -4211,10 +4235,13 @@ class App:
     def undo_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Restore every tombstone carrying ``undo_token`` within 24 hours.
 
-        Rows past the window are reported, not silently restored. If nothing is
-        restorable the response is ``410 undo_expired`` with the token, the
-        expired ids, and an audit event, so a caller can distinguish "too late"
-        from "no such tombstone".
+        Rows are applied and reported one by one. A row whose save fails stays
+        tombstoned (a copy is restored, so the stored row is never mutated in
+        place) and is named in ``failed_ids``; replaying the token restores it.
+        Rows past the window are reported, not silently restored. When no row
+        could be restored the answer is ``410 undo_expired`` (all expired) or
+        ``500 undo_failed`` (every restorable row failed), each with its ids
+        and an audit event.
         """
 
         token = require_str(payload, "undo_token", max_length=MAX_UNDO_TOKEN_LENGTH)
@@ -4228,12 +4255,29 @@ class App:
         ]
         restored: List[Any] = []
         expired: List[Any] = []
+        failed: List[Tuple[Any, str]] = []
+        results: List[Dict[str, Any]] = []
         for memory in matched:
-            if restore_tombstone(memory, now=now, window=UNDO_WINDOW_SECONDS):
-                self.repo.save_memory(memory)
-                restored.append(memory)
-            else:
+            # Restore a deep copy: a failed save must leave the stored row
+            # exactly as it was rather than a mutated, half-restored object.
+            candidate = copy.deepcopy(memory)
+            if not restore_tombstone(
+                candidate, now=now, window=UNDO_WINDOW_SECONDS
+            ):
                 expired.append(memory)
+                results.append({"id": memory.id, "status": "expired"})
+                continue
+            try:
+                self.repo.save_memory(candidate)
+            except Exception as error:  # adapter failure, not a bad token
+                reason = "{}: {}".format(type(error).__name__, error)
+                failed.append((memory, reason))
+                results.append(
+                    {"id": memory.id, "status": "failed", "reason": reason}
+                )
+                continue
+            restored.append(candidate)
+            results.append({"id": memory.id, "status": "restored"})
 
         if not restored:
             decision_id = hashlib.sha256(
@@ -4244,31 +4288,49 @@ class App:
                     + f":{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
                 ).encode("utf-8")
             ).hexdigest()
+            failed_ids = [memory.id for memory, _ in failed]
+            expired_ids = [memory.id for memory in expired]
+            reason = "undo_failed" if failed else "undo_expired"
+            subject = (
+                failed[0][0].meta.get("user_id")
+                if failed
+                else (expired[0].meta.get("user_id") if expired else None)
+            )
             self._append_event(
                 "memory.undo_failed",
                 {
-                    "user_id": (
-                        expired[0].meta.get("user_id") if expired else None
-                    ),
+                    "user_id": subject,
                     "actor": actor,
-                    "expired_ids": [memory.id for memory in expired],
-                    "reason": "undo_expired",
+                    "expired_ids": expired_ids,
+                    "failed_ids": failed_ids,
+                    "reason": reason,
                     "policy": UNDO_POLICY,
                     "policy_version": UNDO_POLICY_VERSION,
                     "decision_id": decision_id,
                 },
             )
+            extra: Dict[str, Any] = {
+                "undo_token": token,
+                "restored": 0,
+                "expired": len(expired),
+                "expired_ids": expired_ids,
+                "failed": len(failed),
+                "failed_ids": failed_ids,
+                "results": results,
+                "decision_id": decision_id,
+            }
+            if failed:
+                raise ApiError(
+                    500,
+                    "undo_failed",
+                    "no tombstone could be restored for that token",
+                    extra=extra,
+                )
             raise ApiError(
                 410,
                 "undo_expired",
                 "no restorable tombstone for that token",
-                extra={
-                    "undo_token": token,
-                    "restored": 0,
-                    "expired": len(expired),
-                    "expired_ids": [memory.id for memory in expired],
-                    "decision_id": decision_id,
-                },
+                extra=extra,
             )
 
         owners: Dict[Optional[str], List[str]] = {}
@@ -4283,6 +4345,7 @@ class App:
                 + f":{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
             ).encode("utf-8")
         ).hexdigest()
+        failed_ids = [memory.id for memory, _ in failed]
         for owner, ids in owners.items():
             self._append_event(
                 "memory.undo",
@@ -4291,6 +4354,7 @@ class App:
                     "actor": actor,
                     "ids": ids,
                     "expired_ids": [memory.id for memory in expired],
+                    "failed_ids": failed_ids,
                     "undo_token": token,
                     "policy": UNDO_POLICY,
                     "policy_version": UNDO_POLICY_VERSION,
@@ -4301,8 +4365,11 @@ class App:
             "undo_token": token,
             "restored": len(restored),
             "expired": len(expired),
+            "failed": len(failed),
+            "results": results,
             "restored_ids": [memory.id for memory in restored],
             "expired_ids": [memory.id for memory in expired],
+            "failed_ids": failed_ids,
             "decision_id": decision_id,
         }
 

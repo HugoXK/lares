@@ -967,12 +967,15 @@ the whole set in one repository transaction: a row whose state moved is `409
 preview_stale` with `ids` naming it and zero writes, a missing or invisible id
 is `not_found` and skipped, and replaying a delete token converges on
 `not_found`. The response is per-id `results` in the token's id order plus
-`token_consumed` and `decision_id`.
+`token_replay_safe` and `decision_id`.
 
 Delete tombstones with `deleted_at`, `deleted_by`, the exact `previous_meta`,
 and one `undo_token` for the whole batch. `POST /v1/memories/undo` restores
-every row carrying that token within 24 hours and reports expired ids
-separately (`410 undo_expired`). Hard delete is not a user-facing bulk option:
+every row carrying that token within 24 hours, applying and reporting each row
+one at a time (`results` with `restored`/`expired`/`failed`): a save that fails
+mid-loop leaves the row tombstoned and retryable, an all-expired batch is `410
+undo_expired`, and an all-failed batch is `500 undo_failed`. Hard delete is not
+a user-facing bulk option:
 DSAR erase and retention are the only hard-delete paths.
 
 Patch fields are `text`, `importance`, and `pinned`. A patch that changes text
