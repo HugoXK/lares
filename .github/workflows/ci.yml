@@ -121,6 +121,8 @@ jobs:
           python-version: "3.12"
       - name: Install
         run: python -m pip install -e ".[postgres]"
+      - name: PostgreSQL client tools (pg_dump/psql/pg_restore)
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: Rate-limit store contract (Postgres half)
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
@@ -144,6 +146,15 @@ jobs:
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
         run: python -m unittest discover -s tests -p "test_migration_lock.py" -v
+      - name: Backup snapshot and verify (Postgres arm)
+        # The arm shells out to pg_dump/pg_restore and needs a live server; no
+        # other job exercises it, and a laptop without a DSN skips it.
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: |
+          python -m lares db migrate
+          python -m unittest tests.test_backup.PostgresBackupTests -v
+          python -m unittest tests.test_backup_verify.PostgresVerifyTests -v
 
   docker:
     name: docker build

@@ -21,6 +21,7 @@ import uuid
 from contextlib import contextmanager
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterable,
     Iterator,
@@ -738,6 +739,27 @@ def _assert_evidence(memory: Memory) -> None:
         raise BadRequest(f"{reason}: memory {memory.id}")
 
 
+def memory_tenant(
+    memory: Memory, character_tenant: Callable[[str], Optional[str]]
+) -> str:
+    """The tenant stored on a memory's character path, or ``default``.
+
+    A memory row carries no tenant of its own: the path it was written under is
+    ``meta["character_id"]`` -> ``characters.tenant_id``. A row with no
+    character, or one whose character is gone, falls back to the same
+    ``default`` the write side uses (``auth.current_tenant``), so a dangling row
+    is never attributed to a tenant that merely asked for it.
+
+    ``character_tenant`` is the adapter's character lookup. Keeping the rule
+    here means the SQL and in-memory adapters cannot drift apart.
+    """
+
+    character_id = (memory.meta or {}).get("character_id")
+    if not character_id:
+        return "default"
+    return str(character_tenant(str(character_id)) or "default")
+
+
 def _normalize_write_decision(record: Dict[str, Any]) -> Dict[str, Any]:
     """Validate one admission decision before it reaches a durable log.
 
@@ -1207,7 +1229,9 @@ class Repository(Protocol):
     def save_memory(
         self, memory: Memory, *, require_evidence: bool = False
     ) -> None: ...
-    def get_memory(self, memory_id: str) -> Optional[Memory]: ...
+    def get_memory(
+        self, memory_id: str, *, tenant_id: Optional[str]
+    ) -> Optional[Memory]: ...
     def delete_memory(self, memory_id: str) -> bool: ...
     def list_memories(
         self,
@@ -1648,9 +1672,22 @@ class InMemoryRepository:
             _assert_evidence(memory)
         self.memories[memory.id] = Memory.from_dict(memory.to_dict())
 
-    def get_memory(self, memory_id: str) -> Optional[Memory]:
+    def get_memory(
+        self, memory_id: str, *, tenant_id: Optional[str]
+    ) -> Optional[Memory]:
         memory = self.memories.get(memory_id)
-        return Memory.from_dict(memory.to_dict()) if memory else None
+        if memory is None:
+            return None
+        if tenant_id is not None:
+            owner = memory_tenant(
+                memory,
+                lambda character_id: (
+                    self.characters.get(character_id) or {}
+                ).get("tenant_id"),
+            )
+            if owner != tenant_id:
+                return None
+        return Memory.from_dict(memory.to_dict())
 
     def list_memories(
         self,
@@ -3845,9 +3882,28 @@ class SqliteRepository:
         data["meta"] = json.loads(data["meta"] or "{}")
         return Memory.from_dict(data)
 
-    def get_memory(self, memory_id: str) -> Optional[Memory]:
+    def _character_tenant(self, character_id: str) -> Optional[str]:
+        """The stored tenant of one character, or ``None`` when it is gone."""
+
+        row = self._fetchone(
+            "SELECT tenant_id FROM characters WHERE id = ?", (character_id,)
+        )
+        return row["tenant_id"] if row is not None else None
+
+    def get_memory(
+        self, memory_id: str, *, tenant_id: Optional[str]
+    ) -> Optional[Memory]:
         row = self._fetchone("SELECT * FROM memories WHERE id = ?", (memory_id,))
-        return self._memory_from_row(row) if row else None
+        if row is None:
+            return None
+        memory = self._memory_from_row(row)
+        # The row's tenant is recomputed from the stored path. ``tenant_id`` is
+        # only the caller's claim: when one is declared it can narrow the read,
+        # never label the row. ``None`` is a deliberate "no claim" for internal
+        # callers; "" matches no owner and is therefore fail-closed.
+        if tenant_id is not None and memory_tenant(memory, self._character_tenant) != tenant_id:
+            return None
+        return memory
 
     def list_memories(
         self,

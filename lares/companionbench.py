@@ -275,7 +275,9 @@ def _correction_acceptance(app: App, character_id: str) -> float:
     for index, memory in enumerate(originals):
         replacement = f"I now keep my notes on shelf {index + 1}."
         app.correct_memory(memory.id, {"text": replacement})
-        old = app.repo.get_memory(memory.id)
+        # Benchmark harness with no request principal: inspect the row it
+        # just corrected rather than making a tenant claim.
+        old = app.repo.get_memory(memory.id, tenant_id=None)
         retrieved = [
             item.text
             for item in app._retrieve_memories(

@@ -271,22 +271,22 @@ class TombstonePurgeTests(unittest.TestCase):
         app.delete_memory(expired.id)
         app.delete_memory(fresh.id)
         # Move only the first tombstone past the window.
-        expired_row = app.repo.get_memory(expired.id)
+        expired_row = app.repo.get_memory(expired.id, tenant_id=None)
         expired_row.meta["deleted_at"] = now[0] - 25 * 3600
         expired_row.meta["undo_expires_at"] = now[0] - 3600
         app.repo.save_memory(expired_row)
 
         report = app.run_maintenance(now=now[0], consolidate=False)
         self.assertEqual(report["tombstones_purged"], 1)
-        self.assertIsNone(app.repo.get_memory(expired.id))
-        kept = app.repo.get_memory(fresh.id)
+        self.assertIsNone(app.repo.get_memory(expired.id, tenant_id=None))
+        kept = app.repo.get_memory(fresh.id, tenant_id=None)
         self.assertIsNotNone(kept)
         self.assertEqual(kept.status, "tombstoned")
 
         # Within the window undo still works for the surviving row.
         undone = app.undo_memories({"undo_token": kept.meta["undo_token"]})
         self.assertEqual(undone["restored"], 1)
-        self.assertEqual(app.repo.get_memory(fresh.id).status, "active")
+        self.assertEqual(app.repo.get_memory(fresh.id, tenant_id=None).status, "active")
 
     def test_legacy_tombstone_without_deleted_at_is_not_purged(self):
         app, character, conversation = make_app()
@@ -297,7 +297,7 @@ class TombstonePurgeTests(unittest.TestCase):
         app.repo.save_memory(memory)
         report = app.run_maintenance(now=time.time() + 365 * 86400, consolidate=False)
         self.assertEqual(report["tombstones_purged"], 0)
-        self.assertIsNotNone(app.repo.get_memory(memory.id))
+        self.assertIsNotNone(app.repo.get_memory(memory.id, tenant_id=None))
 
 
 if __name__ == "__main__":

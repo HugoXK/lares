@@ -708,7 +708,13 @@ def resolve_candidate_text(
     for candidate in candidates:
         row = dict(candidate)
         memory_id = str(row.get("memory_id") or "").strip()
-        memory = repository.get_memory(memory_id) if memory_id else None
+        # Retrieval snapshots were tenant-checked when they were recorded,
+        # and this helper is also used offline by the CLI: no request claim.
+        memory = (
+            repository.get_memory(memory_id, tenant_id=None)
+            if memory_id
+            else None
+        )
         active = (
             memory is not None
             and str(getattr(memory, "status", "active") or "active") == "active"

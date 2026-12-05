@@ -413,6 +413,28 @@ missing `content_hash`, `content_hash mismatch`, or a non-finite number exit `1`
 with the named reason and no measured/delta output, so a tampered or unverified
 baseline can never be used. Report hash semantics are unchanged.
 
+## Nightly run (#262)
+
+`ci.yml` runs the bench on every push, which catches anything the next commit
+breaks. It cannot catch a regression that arrives without a push — a dependency,
+a fixture or a model-card change. `.github/workflows/nightly.yml` runs the full
+suite on a schedule (`17 3 * * *`, UTC) and on `workflow_dispatch`:
+
+```
+python -m lares bench all --json > nightly-report.json
+python -m lares bench gate --baseline benchmarks/pinned-baseline.json \
+  --current nightly-report.json
+make bench-calibrate
+```
+
+Any non-zero exit fails the run. The workflow declares `permissions: contents:
+read` and uses no secrets, because a nightly that needs a credential makes every
+failure ambiguous — it must fail for a reason in the report, never because a
+fork lacks a token. The report is uploaded as the `nightly-report` artifact for
+14 days, so a failure can be diffed against the baseline without re-running
+anything. Tests for the workflow itself live in
+`tests/test_nightly_bench_workflow.py`.
+
 ## Long-horizon suite (P64g)
 
 `bench all` runs a deterministic 200-turn arc through the real engine (offline,
