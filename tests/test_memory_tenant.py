@@ -105,7 +105,7 @@ class MemoryTenantServiceTest(unittest.TestCase):
         self.alpha = new_memory(
             "fact", "alpha fact", created_at=2.0, meta={"character_id": "chr_alpha"}
         )
-        self.pathless = new_memory("fact", "pathless fact", created_at=2.0)
+        self.pathless = new_memory("fact", "pathless default text", created_at=2.0)
         self.app.repo.save_memory(self.alpha)
         self.app.repo.save_memory(self.pathless)
 
@@ -136,6 +136,30 @@ class MemoryTenantServiceTest(unittest.TestCase):
             {"operation": "delete", "ids": [self.pathless.id]}
         )
         self.assertEqual(preview["matched"], 1)
+
+    def test_forget_topic_preview_hides_a_foreign_pathless_row(self):
+        self._principal("beta")
+        preview = self.app.preview_forget_topic(
+            {"topic": "pathless default text", "threshold": 0.1}
+        )
+        self.assertEqual(preview["matched"], 0)
+        self.assertEqual(preview["samples"], [])
+        applied = self.app.forget_topic(
+            {
+                "topic": "pathless default text",
+                "threshold": 0.1,
+                "confirmation_token": preview["confirmation_token"],
+            }
+        )
+        self.assertEqual(applied["applied"], 0)
+
+    def test_forget_topic_preview_still_sees_the_tenant_own_row(self):
+        self._principal("default")
+        preview = self.app.preview_forget_topic(
+            {"topic": "pathless default text", "threshold": 0.1}
+        )
+        self.assertEqual(preview["matched"], 1)
+        self.assertEqual(preview["samples"][0]["text"], "pathless default text")
 
 
 if __name__ == "__main__":

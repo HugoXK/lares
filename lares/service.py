@@ -4167,6 +4167,11 @@ class App:
             raise ApiError(400, "bad_request", "pinned must be a boolean")
 
         for memory in pool:
+            # ``list_memories`` is not tenant-filtered (the tenant lives on the
+            # character path), so re-read the row under the caller's claim
+            # before any other predicate: a pathless/default row must not pass.
+            if self.repo.get_memory(memory.id, tenant_id=current_tenant()) is None:
+                continue
             if status != "any" and memory.status != status:
                 continue
             if branch is not None and memory.branch_id != branch:
