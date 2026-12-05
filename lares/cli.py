@@ -2112,7 +2112,7 @@ def _audit_memory(args: argparse.Namespace) -> int:
 def _backup(args: argparse.Namespace) -> int:
     """Take one consistent snapshot, or prove that one restores."""
 
-    from .backup import BackupError, describe_mismatch, snapshot, verify
+    from .backup import BackupError, describe_mismatch, drill, snapshot, verify
     from .backup import prune as prune_snapshots
 
     try:
@@ -2125,8 +2125,16 @@ def _backup(args: argparse.Namespace) -> int:
             )
         elif args.action == "verify":
             report = verify(args.snapshot, target=args.target)
+        elif args.action == "drill":
+            report = drill(
+                args.snapshot,
+                database=args.database,
+                out_dir=args.out,
+                target=args.target,
+                report_path=args.report,
+            )
         else:
-            print("usage: lares backup {snapshot,prune,verify}", file=sys.stderr)
+            print("usage: lares backup {snapshot,prune,verify,drill}", file=sys.stderr)
             return 2
     except BackupError as error:
         print(f"backup failed: {error}", file=sys.stderr)
@@ -2195,6 +2203,14 @@ def _backup(args: argparse.Namespace) -> int:
         "note",
         "dump_entries",
         "elapsed_seconds",
+        "restore_seconds",
+        "rto_seconds",
+        "rto_measured",
+        "rto_note",
+        "rpo_seconds",
+        "within_rto",
+        "within_rpo",
+        "report",
     ):
         if key in report:
             print(f"{key:<16} {report[key]}")
@@ -2290,6 +2306,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="database the snapshot will be restored into; its schema must match",
     )
     backup_verify.add_argument("--json", action="store_true")
+    backup_drill = backup_sub.add_parser(
+        "drill",
+        help="prove a snapshot restores, time it, and write the drill report",
+    )
+    backup_drill.add_argument(
+        "--snapshot",
+        default=None,
+        help="an existing snapshot to drill",
+    )
+    backup_drill.add_argument(
+        "--database",
+        default=None,
+        help="take a fresh snapshot of this database first, then drill it",
+    )
+    backup_drill.add_argument(
+        "--out",
+        default=None,
+        help="where --database's fresh snapshot is written",
+    )
+    backup_drill.add_argument(
+        "--target",
+        default=None,
+        help="database the snapshot will be restored into; its schema must match",
+    )
+    backup_drill.add_argument(
+        "--report",
+        required=True,
+        help="path the drill artifact is written to (JSON)",
+    )
+    backup_drill.add_argument("--json", action="store_true")
     chaos_parser = subparsers.add_parser("chaos", help="run fault-injection scenarios")
     chaos_run = chaos_parser.add_subparsers(dest="action").add_parser(
         "run", help="exercise the seeded scenarios and report their invariants"

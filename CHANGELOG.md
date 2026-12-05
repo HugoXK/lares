@@ -49,6 +49,22 @@ record.
   the counters it stands on. `FaultyGateway` refuses to build unless
   `LARES_CHAOS=1` is set, so a drill cannot reach a deployment by accident. One
   seed reproduces one fingerprint; wall-clock durations stay out of it.
+- **Backup drills and the recovery runbook (#64)**: `lares backup drill
+  --snapshot <dir> --report <path>` (or `--database <url|path> --out <dir>` to
+  take the snapshot first) proves a SQLite snapshot restores, times the scratch
+  restore and comparison, and writes the quarterly artifact: `restore_seconds`,
+  `snapshot_seconds`, `restored`/`note` from the verifier, `rpo_seconds` and
+  `within_rpo` against the 5 min target, `rows_compared`, every mismatch by
+  table, and `restore_without_keys` — the outcome of restoring in a subprocess
+  whose environment has every URL/DSN/key/secret/token/password variable removed
+  (including `LARES_DATABASE_URL` and `PGPASSWORD`), with the scrubbed names
+  listed. `rto_measured` is false: the artifact does not claim the scratch
+  restore time as RTO. A Postgres snapshot is refused, because the verifier only
+  lists the dump and cannot prove a restore. A failing drill still writes the
+  artifact and exits non-zero. `docs/RUNBOOK-BACKUP.md` documents the RTO/RPO
+  targets, that the Postgres snapshot is a logical dump with no WAL replay, the
+  physical-base-backup PITR path, where keys live, and the documented failure
+  mode of restoring without them.
 - **Snapshots and restore verification (#64)**: `lares backup snapshot
   --database <url|path> --out <dir>` copies a SQLite database through the
   online-backup API, never a file copy of a live database, and runs
