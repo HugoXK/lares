@@ -80,7 +80,7 @@ from .episodes import (
     episode_for_turn,
     episodes_enabled,
 )
-from .errors import ApiError, BadRequest, Forbidden, LaresError
+from .errors import ApiError, BadRequest, Forbidden, LaresError, Unauthorized
 from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
     AMBIGUOUS_FLOOR,
@@ -509,11 +509,11 @@ def api_key_route_scope(
     return False, None
 
 
-def _presents_api_key(headers: Mapping[str, str]) -> bool:
-    """Whether the request carries a bearer token that looks like a key (#283).
+def _bearer_token(headers: Mapping[str, str]) -> Optional[str]:
+    """The bearer credential a request presents, or ``None`` (#283).
 
-    Cheap, string-only check: it decides whether the negative cache may be
-    trusted, never whether the token is valid.
+    String-only: this decides how a request is treated, never whether the
+    token is valid.
     """
 
     for name, value in headers.items():
@@ -522,8 +522,15 @@ def _presents_api_key(headers: Mapping[str, str]) -> bool:
         token = str(value).strip()
         if token.lower().startswith("bearer "):
             token = token[7:].strip()
-        return token.startswith(apikeys.KEY_PREFIX)
-    return False
+        return token or None
+    return None
+
+
+def _presents_api_key(headers: Mapping[str, str]) -> bool:
+    """Whether the request presents a ``lares_`` key rather than no credential."""
+
+    token = _bearer_token(headers)
+    return token is not None and token.startswith(apikeys.KEY_PREFIX)
 
 
 class _ApiKeyIndex(Mapping[str, Mapping[str, Any]]):
@@ -2486,13 +2493,19 @@ class App:
     ) -> Optional[Dict[str, Any]]:
         """The one authentication call: static, session, OIDC, and keys."""
 
-        return authenticate(
+        principal = authenticate(
             dict(headers),
             static_token=self.token,
             auth_secret=self.auth_secret,
             oidc_verifier=self.oidc_verifier,
             api_key_store=self._api_key_index(dict(headers)),
         )
+        if principal is None and _bearer_token(headers) is not None:
+            # A request that presents a credential is never a local-admin
+            # request (#283, Security review): when this deployment has nothing
+            # to check it against, the credential is simply invalid.
+            raise Unauthorized("invalid API key", code="invalid_key")
+        return principal
 
     def _authorise_key(self, method: str, parts: Sequence[str]) -> None:
         """Enforce the key's scopes, then record the use (#283).

@@ -135,6 +135,21 @@ class ServeAuthTests(unittest.TestCase):
         self.assertEqual(len(messages), 1, messages)
         self.assertIn("local admin", messages[0])
 
+    def test_a_key_presented_without_a_key_store_is_invalid_key(self):
+        # A deployment that never minted a key has no table to check the token
+        # against. Presenting one is still a failed authentication, never a
+        # local-admin request (Security review on #385).
+        app = App()
+        character = app.create_character(dict(CHARACTER))
+        ghost = "lares_%s_%s" % ("a" * 12, "C" * 43)
+        status, payload = app.dispatch(
+            "GET",
+            "/v1/characters/%s/memories" % character["id"],
+            headers={"Authorization": "Bearer " + ghost},
+        )
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"]["code"], "invalid_key")
+
     def test_unknown_key_is_invalid_key(self):
         # One real key turns authentication on, so the ghost below is rejected
         # rather than falling into the local-admin default.
