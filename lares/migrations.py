@@ -478,6 +478,17 @@ POSTGRES_V15_MEMORIES = (
     "CREATE INDEX IF NOT EXISTS idx_episode_memories_memory "
     "ON episode_memories(memory_id)",)
 
+MIGRATION_V16_JOBS = (
+    "ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE jobs ADD COLUMN dead_at REAL",
+    "ALTER TABLE jobs ADD COLUMN last_error TEXT",
+    "ALTER TABLE jobs ADD COLUMN attempt_errors TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_priority "
+    "ON jobs(status, priority DESC, available_at)",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_tenant "
+    "ON jobs(status, tenant_id, available_at)",
+)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -551,6 +562,17 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     13: POSTGRES_V13_API_KEYS,
     14: POSTGRES_V14_WEBHOOKS,
     15: POSTGRES_V15_MEMORIES,
+    16: (
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS "
+        "priority INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS dead_at DOUBLE PRECISION",
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS last_error TEXT",
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS attempt_errors TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_priority "
+        "ON jobs(status, priority DESC, available_at)",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_tenant "
+        "ON jobs(status, tenant_id, available_at)",
+    ),
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -804,6 +826,23 @@ def _sqlite_up_v10(conn: SqliteMigrationConnection) -> None:
     conn.execute(MIGRATION_V10_IDEMPOTENCY[-1])
 
 
+def _sqlite_up_v16(conn: SqliteMigrationConnection) -> None:
+    """Add only the v16 columns a replay is missing, then always index.
+
+    ``ALTER TABLE ... ADD COLUMN`` is not idempotent in SQLite, and a replayed
+    fixture can already carry some of the four columns; the indexes are
+    ``IF NOT EXISTS`` so they can run unconditionally.
+    """
+
+    names = ("priority", "dead_at", "last_error", "attempt_errors")
+    columns = _sqlite_columns(conn, "jobs")
+    for name, statement in zip(names, MIGRATION_V16_JOBS[:4]):
+        if name not in columns:
+            conn.execute(statement)
+    for statement in MIGRATION_V16_JOBS[4:]:
+        conn.execute(statement)
+
+
 def _sqlite_up_v15(conn: SqliteMigrationConnection) -> None:
     """Add only missing v15 columns, then always backfill and build tables.
 
@@ -875,7 +914,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -960,6 +999,13 @@ STEPS: Tuple[Migration, ...] = (
         POSTGRES_MIGRATION_STEPS[15],
         sqlite_up=_sqlite_up_v15,
         check_fn=_memory_timeline_exists,
+    ),
+    Migration(
+        16,
+        "job priority and dead letters",
+        MIGRATION_V16_JOBS,
+        POSTGRES_MIGRATION_STEPS[16],
+        sqlite_up=_sqlite_up_v16,
     ),
 )
 

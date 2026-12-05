@@ -186,6 +186,42 @@ CREATE INDEX IF NOT EXISTS idx_usage_tenant_character_created
 MIGRATION_LOCK_KEY = 0x6C617265732D6D69
 
 
+# Queue v2 (#58). A pending job's effective priority is its declared
+# ``priority`` plus one point per ``QUEUE_AGING_SECONDS`` it has waited, capped
+# at ``QUEUE_AGING_CAP``. Coarse by design: the reward for waiting must be
+# cheaper than the interval between claims, or every job ages into the same
+# class and the priority column decides nothing.
+QUEUE_AGING_SECONDS = float(os.environ.get("LARES_QUEUE_AGING_SECONDS") or 300.0)
+QUEUE_AGING_CAP = float(os.environ.get("LARES_QUEUE_AGING_CAP") or 10.0)
+
+
+def effective_priority(
+    priority: Any,
+    created_at: Any,
+    now: float,
+    *,
+    aging: float = QUEUE_AGING_SECONDS,
+    cap: float = QUEUE_AGING_CAP,
+) -> float:
+    """``priority`` plus its aging bonus, floored at the declared value.
+
+    Both adapters call this (SQLite expresses the same arithmetic in SQL), and
+    the tests assert they agree on the same fixture. A non-positive ``aging``
+    disables aging rather than dividing by zero.
+    """
+
+    base = float(priority or 0)
+    if aging <= 0:
+        return base
+    # ``created_at or now`` would read a legitimate timestamp of ``0.0`` as
+    # missing and hand the job an aging bonus it never earned; an epoch-0
+    # fixture is exactly how the contract tests pin the SQL arithmetic.
+    if created_at is None:
+        created_at = now
+    waited = max(0.0, float(now) - float(created_at))
+    return base + min(float(cap), waited / float(aging))
+
+
 class MigrationLockBusy(RuntimeError):
     """Another process holds the migration lock beyond the wait (#226)."""
 
@@ -2158,6 +2194,10 @@ class InMemoryRepository:
         value.setdefault("created_at", now)
         value.setdefault("locked_at", None)
         value.setdefault("error", None)
+        value.setdefault("priority", 0)
+        value.setdefault("dead_at", None)
+        value.setdefault("last_error", None)
+        value.setdefault("attempt_errors", [])
         value["updated_at"] = now
         with self._list_lock:
             self.jobs[value["id"]] = value
@@ -2166,13 +2206,21 @@ class InMemoryRepository:
     def claim_job(
         self, now: float, lease: float = 300
     ) -> Optional[Dict[str, Any]]:
+        # Highest effective priority first; ties keep the old FIFO order, so a
+        # queue with no priorities behaves exactly as it did before v16.
         candidates = sorted(
             (
                 job
                 for job in list(self.jobs.values())
                 if job["status"] == "pending" and float(job["available_at"]) <= now
             ),
-            key=lambda job: (float(job["available_at"]), float(job["created_at"])),
+            key=lambda job: (
+                -effective_priority(
+                    job.get("priority", 0), job.get("created_at"), now
+                ),
+                float(job["available_at"]),
+                float(job["created_at"]),
+            ),
         )
         if not candidates:
             return None
@@ -2223,6 +2271,14 @@ class InMemoryRepository:
         for job in list(self.jobs.values()):
             status = str(job["status"])
             stats[status] = stats.get(status, 0) + 1
+            if status == "pending":
+                # Depth, not size: a running or done job is not backlog, and
+                # counting it would make the metric rise while the queue
+                # drained (#58).
+                key = f"priority:{int(job.get('priority', 0) or 0)}"
+                stats[key] = stats.get(key, 0) + 1
+                tenant = f"tenant:{job.get('tenant_id', 'default')}"
+                stats[tenant] = stats.get(tenant, 0) + 1
         return stats
 
     def list_jobs(
@@ -4836,6 +4892,10 @@ class SqliteRepository:
             "error": row["error"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "priority": int(row["priority"] or 0),
+            "dead_at": row["dead_at"],
+            "last_error": row["last_error"],
+            "attempt_errors": json.loads(row["attempt_errors"] or "[]"),
         }
 
     def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
@@ -4843,8 +4903,9 @@ class SqliteRepository:
         self._execute(
             "INSERT OR REPLACE INTO jobs "
             "(id, tenant_id, type, payload, status, attempts, max_attempts, "
-            "available_at, locked_at, error, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "available_at, locked_at, error, created_at, updated_at, "
+            "priority, dead_at, last_error, attempt_errors) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             self._job_params(value),
         )
         return value
@@ -4861,6 +4922,10 @@ class SqliteRepository:
         value.setdefault("created_at", now)
         value.setdefault("locked_at", None)
         value.setdefault("error", None)
+        value.setdefault("priority", 0)
+        value.setdefault("dead_at", None)
+        value.setdefault("last_error", None)
+        value.setdefault("attempt_errors", [])
         value["updated_at"] = now
         return value
 
@@ -4878,6 +4943,10 @@ class SqliteRepository:
             value["error"],
             float(value["created_at"]),
             float(value["updated_at"]),
+            int(value["priority"]),
+            value["dead_at"],
+            value["last_error"],
+            json.dumps(list(value["attempt_errors"] or []), ensure_ascii=False),
         )
 
     def claim_job(
@@ -4886,8 +4955,10 @@ class SqliteRepository:
         with self._lock:
             row = self._fetchone(
                 "SELECT * FROM jobs WHERE status = 'pending' "
-                "AND available_at <= ? ORDER BY available_at ASC, created_at ASC LIMIT 1",
-                (now,),
+                "AND available_at <= ? "
+                "ORDER BY (priority + MIN(?, MAX(0.0, (? - created_at) / ?))) "
+                "DESC, available_at ASC, created_at ASC LIMIT 1",
+                (now, QUEUE_AGING_CAP, now, QUEUE_AGING_SECONDS or 1.0),
             )
             if row is None:
                 return None
@@ -4945,10 +5016,25 @@ class SqliteRepository:
             return int(row["n"] or 0) if row else 0
 
     def job_stats(self) -> Dict[str, int]:
-        rows = self._fetchall(
-            "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
-        )
-        return {row["status"]: int(row["n"]) for row in rows}
+        stats = {
+            row["status"]: int(row["n"])
+            for row in self._fetchall(
+                "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
+            )
+        }
+        # Pending depth per priority and per tenant, matching the in-memory
+        # adapter key for key (#58).
+        for row in self._fetchall(
+            "SELECT priority, COUNT(*) AS n FROM jobs "
+            "WHERE status = 'pending' GROUP BY priority"
+        ):
+            stats[f"priority:{int(row['priority'] or 0)}"] = int(row["n"])
+        for row in self._fetchall(
+            "SELECT tenant_id, COUNT(*) AS n FROM jobs "
+            "WHERE status = 'pending' GROUP BY tenant_id"
+        ):
+            stats[f"tenant:{row['tenant_id']}"] = int(row["n"])
+        return stats
 
     def list_jobs(
         self, limit: int = 50, status: Optional[str] = None

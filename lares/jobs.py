@@ -24,6 +24,7 @@ class JobQueue:
         tenant_id: str = "default",
         delay: float = 0.0,
         max_attempts: int = 3,
+        priority: int = 0,
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         current = time.time() if now is None else now
@@ -35,6 +36,7 @@ class JobQueue:
                 "max_attempts": max(1, int(max_attempts)),
                 "available_at": current + max(0.0, float(delay)),
                 "created_at": current,
+                "priority": int(priority),
             }
         )
 

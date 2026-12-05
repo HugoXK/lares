@@ -39,6 +39,8 @@ from .repository import (
     _USAGE_GROUP_BY_HELP,
     MIGRATION_LOCK_KEY,
     OUTBOX_FIELDS,
+    QUEUE_AGING_CAP,
+    QUEUE_AGING_SECONDS,
     MigrationLockBusy,
     SqliteRepository,
     _assert_evidence,
@@ -2103,11 +2105,44 @@ class PostgresRepository(SqliteRepository):
                 "error",
                 "created_at",
                 "updated_at",
+                "priority",
+                "dead_at",
+                "last_error",
+                "attempt_errors",
             ),
             "id",
             self._job_params(value),
         )
         return value
+
+    def claim_job(
+        self, now: float, lease: float = 300
+    ) -> Optional[Dict[str, Any]]:
+        """Same order as SQLite, in Postgres's scalar functions.
+
+        ``MIN(a, b)``/``MAX(a, b)`` are SQLite's two-argument scalars; Postgres
+        spells them ``LEAST``/``GREATEST``, so the inherited statement would
+        raise instead of ordering. The arithmetic is otherwise identical, and
+        the contract tests assert the same fixture order on all three adapters.
+        """
+
+        with self._lock:
+            row = self._fetchone(
+                "SELECT * FROM jobs WHERE status = 'pending' "
+                "AND available_at <= ? "
+                "ORDER BY (priority + LEAST(?, GREATEST(0.0, (? - created_at) / ?))) "
+                "DESC, available_at ASC, created_at ASC LIMIT 1",
+                (now, QUEUE_AGING_CAP, now, QUEUE_AGING_SECONDS or 1.0),
+            )
+            if row is None:
+                return None
+            self._execute(
+                "UPDATE jobs SET status = 'running', locked_at = ?, "
+                "attempts = attempts + 1, updated_at = ? WHERE id = ?",
+                (now, now, row["id"]),
+            )
+            updated = self._fetchone("SELECT * FROM jobs WHERE id = ?", (row["id"],))
+            return self._job_from_row(updated) if updated else None
 
     # --------------------------------------------------------------- webhooks
     def record_webhook_event(

@@ -407,7 +407,18 @@ lares worker --interval 5 --lease 300 --retry-delay 60
 Handlers: `proactive.tick` and `extraction.apply`. Jobs have `pending`,
 `running`, `done`, and `failed` states, an attempt counter, a lease, and a
 retry delay. Run one worker per queue; with multiple workers use Postgres and
-short leases. Compose profile:
+short leases.
+
+`v16` adds a declared `priority` (default `0`) and **bounded aging**: a pending
+job's effective priority is its declared value plus one point per
+`LARES_QUEUE_AGING_SECONDS` it has waited, capped at `LARES_QUEUE_AGING_CAP`.
+The cap is what keeps priority meaningful — without it every backlog eventually
+outranks a fresh urgent job. Queue a job with
+`JobQueue.enqueue(..., priority=5)`; an empty or default priority reproduces
+the pre-`v16` FIFO order exactly. `job_stats()` reports `pending`, `running`,
+`done`, `failed`, plus `priority:<n>` and `tenant:<id>` depths.
+
+Compose profile:
 
 ```bash
 docker compose --profile postgres --profile worker up
