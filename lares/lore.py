@@ -1,0 +1,88 @@
+"""Tavern world-info entries, mapped once (#31 slice 1).
+
+``PersonaSpec.from_card`` flattens ``character_book.entries[]`` into ``canon``
+and throws the activation fields away. This module owns the only mapping back:
+the import call site (slice 3) and the activation engine (slice 2) read one
+shape. Nothing here calls a model, reads a clock or opens a socket, and an
+entry with empty content is skipped.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List
+
+
+def _as_keys(value: Any) -> List[str]:
+    """V2 spells ``keys`` (a list); V1 spells ``key``, often a string."""
+
+    if value is None:
+        return []
+    values = [value] if isinstance(value, str) else list(value)
+    return [str(item) for item in values if str(item).strip()]
+
+
+def _as_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_position(value: Any) -> str:
+    """``0`` is before the persona, ``1`` after; a string is copied lowercased.
+
+    Anything else falls back to ``after``: an unknown position must never move
+    lore in front of the persona it belongs to.
+    """
+
+    if isinstance(value, str):
+        return value.strip().lower()
+    if isinstance(value, bool):
+        return "after" if value else "before"
+    return "before" if value == 0 else "after"
+
+
+def entries_from_card(card: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Map a SillyTavern V1/V2/V3 card's ``character_book`` to storage entries.
+
+    The card may be wrapped (``spec.data``) exactly as ``PersonaSpec`` reads it;
+    a card without a book yields an empty list, so an import without lore
+    behaves as it does today. ``ordinal`` is the card's own array index: the
+    tie-break the activation order needs after priority.
+    """
+
+    if not isinstance(card, dict):
+        raise TypeError("card must be a dict")
+    spec = card.get("spec") if isinstance(card.get("spec"), dict) else card
+    data = spec.get("data") if isinstance(spec.get("data"), dict) else spec
+    book = data.get("character_book")
+    if not isinstance(book, dict):
+        return []
+    raw_entries = book.get("entries")
+    if not isinstance(raw_entries, (list, tuple)):
+        return []
+
+    entries: List[Dict[str, Any]] = []
+    for index, raw in enumerate(raw_entries):
+        if not isinstance(raw, dict):
+            continue
+        content = str(raw.get("content") or "").strip()
+        if not content:
+            continue
+        embedding = raw.get("embedding")
+        entries.append(
+            {
+                "keys": _as_keys(raw.get("keys") or raw.get("key")),
+                "secondary_keys": _as_keys(raw.get("secondary_keys")),
+                "content": content,
+                "priority": _as_int(raw.get("insertion_order")),
+                "position": _as_position(raw.get("position")),
+                "recursive": 1 if raw.get("recursive") else 0,
+                "enabled": 0 if raw.get("disabled") else 1,
+                "embedding": None if embedding is None else [
+                    float(value) for value in embedding
+                ],
+                "ordinal": index,
+            }
+        )
+    return entries

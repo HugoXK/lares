@@ -489,6 +489,33 @@ MIGRATION_V16_JOBS = (
     "ON jobs(status, tenant_id, available_at)",
 )
 
+# v17 (#31 slice 1): Tavern world-info entries as rows. The table and index are
+# written once and both dialects run that same text, so a column cannot exist on
+# one adapter and be missing on the other. The version lives in one constant:
+# the slice that loses the race for 17 moves one line and rebases.
+LORE_MIGRATION_VERSION = 17
+LORE_ENTRIES_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS lore_entries ("
+    "id TEXT PRIMARY KEY,"
+    "character_id TEXT NOT NULL,"
+    "keys_json TEXT NOT NULL DEFAULT '[]',"
+    "secondary_keys_json TEXT NOT NULL DEFAULT '[]',"
+    "content TEXT NOT NULL,"
+    "priority INTEGER NOT NULL DEFAULT 0,"
+    "position TEXT NOT NULL DEFAULT 'after',"
+    "recursive INTEGER NOT NULL DEFAULT 0,"
+    "enabled INTEGER NOT NULL DEFAULT 1,"
+    "embedding_json TEXT,"
+    "ordinal INTEGER NOT NULL DEFAULT 0,"
+    "created_at DOUBLE PRECISION NOT NULL)"
+)
+LORE_ENTRIES_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_lore_entries_character "
+    "ON lore_entries(character_id, priority DESC, ordinal ASC)"
+)
+POSTGRES_V17_LORE = (LORE_ENTRIES_TABLE_SQL, LORE_ENTRIES_INDEX_SQL)
+MIGRATION_V17_LORE = ";\n".join(POSTGRES_V17_LORE) + ";"
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -573,6 +600,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "CREATE INDEX IF NOT EXISTS idx_jobs_tenant "
         "ON jobs(status, tenant_id, available_at)",
     ),
+    LORE_MIGRATION_VERSION: POSTGRES_V17_LORE,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -909,12 +937,13 @@ def _outbox_tables_exist(conn: Any) -> None:
         raise RuntimeError(f"migration 8 post-check: missing table(s) {missing}")
 
 
-# The head the registry must reach. It is a literal, deliberately: a registry
-# that lost its last step would otherwise validate against its own length and
-# migrate a database that is quietly one version short (#232 pin 5). Bumping the
-# schema means adding the step *and* moving this number; one edit alone fails
-# loudly on every use.
-SCHEMA_VERSION = 16
+# The head the registry must reach. The number is a named constant (#31): the
+# registry that lost its last step would otherwise validate against its own
+# length and migrate a database that is quietly one version short (#232 pin 5).
+# Bumping the schema means adding the step *and* moving this number; one edit
+# alone fails loudly on every use, and a slice that loses the race for the next
+# free number moves exactly this literal.
+SCHEMA_VERSION = LORE_MIGRATION_VERSION
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1006,6 +1035,12 @@ STEPS: Tuple[Migration, ...] = (
         MIGRATION_V16_JOBS,
         POSTGRES_MIGRATION_STEPS[16],
         sqlite_up=_sqlite_up_v16,
+    ),
+    Migration(
+        LORE_MIGRATION_VERSION,
+        "lore entries",
+        (MIGRATION_V17_LORE,),
+        POSTGRES_MIGRATION_STEPS[LORE_MIGRATION_VERSION],
     ),
 )
 
@@ -1152,6 +1187,15 @@ def migration_location(version: int) -> str:
         ):
             return f"{label}:{number}"
         previous = line
+    # A step whose version is a named constant (#31: the number is one literal
+    # so a rebase moves one line) has no ``Migration(17,`` text to find. Its
+    # name is unique across the registry, so the same call is located by it.
+    name = MIGRATION_NAMES.get(int(version))
+    if name:
+        needle = f'"{name}",'
+        for index, line in enumerate(lines, start=1):
+            if line.strip().endswith(needle):
+                return f"{label}:{index}"
     return f"{label}:?"
 
 

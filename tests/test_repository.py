@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -7,9 +8,11 @@ import time
 import unittest
 from unittest import mock
 
-from lares import repository
+from lares import migrations, repository
 from lares.errors import BadRequest
+from lares.lore import entries_from_card
 from lares.memory import new_memory
+from lares.postgres import PostgresRepository
 from lares.repository import (
     InMemoryRepository,
     SqliteRepository,
@@ -53,6 +56,50 @@ class RepositoryContract:
         )
         self.repo.delete_embeddings(["mem_1"])
         self.assertEqual(self.repo.get_embeddings(["mem_1"]), {})
+
+    def test_lore_entries_replace_all_and_keep_activation_order(self):
+        # #31 slice 1: one contract for in-memory, SQLite and (by inheritance)
+        # Postgres; the id is test-derived so an untruncated database still
+        # starts from a known replace-all.
+        character = "lar_lore_" + self.id().rsplit(".", 1)[-1]
+        self.repo.save_lore_entries(character, [
+            {"content": "low", "priority": 1},
+            {"content": "high-b", "priority": 5, "ordinal": 2},
+            {"content": "high-a", "priority": 5, "ordinal": 1, "keys": ["harbor"],
+             "secondary_keys": ["night"], "position": 0, "recursive": 1},
+        ])
+        rows = self.repo.list_lore_entries(character)
+        self.assertEqual([row["content"] for row in rows],
+                         ["high-a", "high-b", "low"])
+        self.assertEqual([row["ordinal"] for row in rows], [1, 2, 0])
+        first = rows[0]
+        self.assertEqual(
+            (first["keys"], first["secondary_keys"], first["position"],
+             first["recursive"], first["enabled"], first["embedding"]),
+            (["harbor"], ["night"], "before", 1, 1, None),
+        )
+        self.assertEqual(first["character_id"], character)
+        self.assertGreater(first["created_at"], 0)
+
+        # Replace-all: a re-import leaves exactly the new rows, and another
+        # character keeps its own, in its own order.
+        self.repo.save_lore_entries(character, [{"content": "only"}])
+        self.assertEqual(
+            [row["id"] for row in self.repo.list_lore_entries(character)],
+            [character + ":0"],
+        )
+        other = character + "_other"
+        self.repo.save_lore_entries(other, [
+            {"content": "other"}, {"content": "off", "enabled": 0, "priority": 9}])
+        self.assertEqual(
+            [row["content"] for row in self.repo.list_lore_entries(other)],
+            ["off", "other"],
+        )
+        self.assertEqual(
+            [row["content"] for row in self.repo.list_lore_entries(character)],
+            ["only"],
+        )
+        self.assertEqual(self.repo.list_lore_entries(character + "_missing"), [])
 
     def test_memory_pattern_roundtrip_and_normalisation(self):
         first = self.repo.save_memory_pattern(
@@ -1395,7 +1442,7 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
         return int(row[0])
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 16)
+        self.assertEqual(self.repo.schema_version(), 17)
 
     def test_erase_succeeds_without_outbox_tables(self):
         # A database upgraded from before the outbox slice has schema v7 but
@@ -1979,7 +2026,7 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
 
         repo.migrate()
 
-        self.assertEqual(repo.schema_version(), 16)
+        self.assertEqual(repo.schema_version(), 17)
         status = repo.schema_status()
         self.assertEqual(status["pending_steps"], 0)
         self.assertEqual(status["outbox_tables"], ["outbox", "outbox_consumers"])
@@ -2003,8 +2050,8 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
         status = repo.schema_status()
 
         self.assertEqual(status["schema_version"], 7)
-        self.assertEqual(status["latest_version"], 16)
-        self.assertEqual(status["pending_steps"], 9)
+        self.assertEqual(status["latest_version"], 17)
+        self.assertEqual(status["pending_steps"], 10)
         self.assertEqual(status["outbox_tables"], [])
 
 
@@ -2030,7 +2077,7 @@ class PatternSchemaMigrationTests(unittest.TestCase):
 
             repo.migrate()
             self.assertEqual(
-                (repo.schema_version(), repo.pending_migrations()), (16, [])
+                (repo.schema_version(), repo.pending_migrations()), (17, [])
             )
             self.assertIn("memory_patterns", self._tables(repo))
             repo.close()
@@ -2038,6 +2085,110 @@ class PatternSchemaMigrationTests(unittest.TestCase):
             reopened = SqliteRepository(path)
             self.addCleanup(reopened.close)
             self.assertEqual(
-                (reopened.schema_version(), reopened.pending_migrations()), (16, [])
+                (reopened.schema_version(), reopened.pending_migrations()), (17, [])
             )
             self.assertIn("memory_patterns", self._tables(reopened))
+
+
+class LoreCardMappingTests(unittest.TestCase):
+    """#31 slice 1: the only Tavern ``character_book`` mapping."""
+
+    def test_a_tavern_book_maps_every_storage_field(self):
+        card = {"spec": "chara_card_v2", "data": {"name": "Mira", "character_book": {
+            "entries": [
+                {"keys": ["harbor", "tide"], "secondary_keys": ["night"],
+                 "content": "The harbor sleeps after dark.", "insertion_order": 40,
+                 "position": 0, "disabled": True, "recursive": True},
+                {"key": "moon", "content": "   ", "insertion_order": 1},
+                {"key": "moon", "content": "  Moon lore.  ", "position": "AFTER",
+                 "insertion_order": "7"},
+                "not an entry",
+            ]}}}
+
+        entries = entries_from_card(card)
+
+        self.assertEqual(len(entries), 2, "empty content and non-dict are skipped")
+        self.assertEqual(entries[0], {
+            "keys": ["harbor", "tide"], "secondary_keys": ["night"],
+            "content": "The harbor sleeps after dark.", "priority": 40,
+            "position": "before", "recursive": 1, "enabled": 0,
+            "embedding": None, "ordinal": 0,
+        })
+        second = entries[1]
+        self.assertEqual(second["keys"], ["moon"], "V1 ``key`` becomes a list")
+        self.assertEqual((second["priority"], second["position"]), (7, "after"))
+        self.assertEqual((second["enabled"], second["ordinal"]), (1, 2))
+
+    def test_a_card_without_a_book_maps_to_nothing(self):
+        self.assertEqual(entries_from_card({"name": "Mira"}), [])
+        self.assertEqual(entries_from_card({"data": {"character_book": None}}), [])
+        self.assertEqual(
+            entries_from_card({"data": {"character_book": {"entries": "nope"}}}), []
+        )
+
+
+class LoreEntriesMigrationTests(unittest.TestCase):
+    """#31 slice 1: one forward step, the same DDL text on both dialects."""
+
+    def _connection(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        self.addCleanup(conn.close)
+
+        def run_script(script):
+            for statement in script.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+
+        return conn, migrations.SqliteMigrationConnection(conn.execute, run_script)
+
+    def test_the_newest_step_is_the_lore_step_on_both_dialects(self):
+        step = migrations.STEPS[-1]
+        self.assertEqual(
+            (step.version, step.name), (migrations.SCHEMA_VERSION, "lore entries")
+        )
+        self.assertEqual(
+            tuple(part.strip() for part in step.statements[0].split(";") if part.strip()),
+            migrations.POSTGRES_MIGRATION_STEPS[step.version],
+            "Postgres must run the same table and index text, not a clone",
+        )
+
+    def test_replaying_the_step_twice_leaves_one_table_and_one_index(self):
+        step = migrations.STEPS[-1]
+        conn, adapter = self._connection()
+        step.up(adapter)
+        step.up(adapter)
+
+        found = conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN "
+            "('lore_entries', 'idx_lore_entries_character') ORDER BY name"
+        ).fetchall()
+        self.assertEqual(
+            [row[0] for row in found], ["idx_lore_entries_character", "lore_entries"]
+        )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(lore_entries)")}
+        self.assertEqual(columns, {
+            "id", "character_id", "keys_json", "secondary_keys_json", "content",
+            "priority", "position", "recursive", "enabled", "embedding_json",
+            "ordinal", "created_at",
+        })
+
+    def test_postgres_inherits_both_bodies_and_the_order_clause(self):
+        # The third adapter in the contract, proven without a live DSN: Postgres
+        # runs the SQLite bodies, and the DSN-gated PostgresRepositoryTests in
+        # test_postgres runs the same contract against a real database.
+        self.assertIs(
+            PostgresRepository.save_lore_entries, SqliteRepository.save_lore_entries
+        )
+        self.assertIs(
+            PostgresRepository.list_lore_entries, SqliteRepository.list_lore_entries
+        )
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        seen = []
+        repo._connection.set_trace_callback(seen.append)
+        repo.save_lore_entries("lar_sql", [{"content": "x"}])
+        repo.list_lore_entries("lar_sql")
+        selects = [sql for sql in seen if "FROM lore_entries" in sql]
+        self.assertTrue(selects)
+        self.assertIn("ORDER BY priority DESC, ordinal ASC, id ASC", selects[-1])

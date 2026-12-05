@@ -1088,6 +1088,89 @@ def _usage_bucket(row: Any) -> Dict[str, Any]:
     }
 
 
+# #31 slice 1: one lore row per Tavern world-info entry. SQLite and Postgres
+# run these same statements (the Postgres adapter only rewrites placeholders),
+# and the order is the one activation will read: priority first, then the
+# card's own index, then the primary key so two runs cannot disagree.
+LORE_INSERT_SQL = (
+    "INSERT INTO lore_entries "
+    "(id, character_id, keys_json, secondary_keys_json, content, priority, "
+    "position, recursive, enabled, embedding_json, ordinal, created_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+LORE_SELECT_SQL = (
+    "SELECT * FROM lore_entries WHERE character_id = ? "
+    "ORDER BY priority DESC, ordinal ASC, id ASC"
+)
+LORE_DELETE_SQL = "DELETE FROM lore_entries WHERE character_id = ?"
+
+
+def _lore_keys(value: Any) -> List[str]:
+    """A card's key list, tolerating the V1 single-string ``key`` field."""
+
+    if value is None:
+        return []
+    values = [value] if isinstance(value, str) else list(value)
+    return [str(item) for item in values if str(item).strip()]
+
+
+def _lore_position(value: Any) -> str:
+    """``0`` before the persona, ``1`` after; a string is copied lowercased."""
+
+    if isinstance(value, str):
+        return value.strip().lower()
+    return "before" if value == 0 else "after"
+
+
+def _lore_rows(
+    character_id: str, entries: Sequence[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Every stored column for every entry; the adapter supplies the clock."""
+
+    now = time.time()
+    rows: List[Dict[str, Any]] = []
+    for index, entry in enumerate(entries):
+        embedding = entry.get("embedding")
+        ordinal = entry.get("ordinal")
+        rows.append(
+            {
+                "id": str(entry.get("id") or f"{character_id}:{index}"),
+                "character_id": character_id,
+                "keys": _lore_keys(entry.get("keys")),
+                "secondary_keys": _lore_keys(entry.get("secondary_keys")),
+                "content": str(entry.get("content") or ""),
+                "priority": int(entry.get("priority") or 0),
+                "position": _lore_position(entry.get("position")),
+                "recursive": 1 if entry.get("recursive") else 0,
+                "enabled": 0 if entry.get("enabled") in (0, False) else 1,
+                "embedding": None if embedding is None else [float(v) for v in embedding],
+                "ordinal": index if ordinal is None else int(ordinal),
+                "created_at": float(entry.get("created_at") or now),
+            }
+        )
+    return rows
+
+
+def _lore_row(row: Any) -> Dict[str, Any]:
+    """One stored row back into the shape ``save_lore_entries`` accepted."""
+
+    embedding = row["embedding_json"]
+    return {
+        "id": str(row["id"]),
+        "character_id": str(row["character_id"]),
+        "keys": json.loads(row["keys_json"] or "[]"),
+        "secondary_keys": json.loads(row["secondary_keys_json"] or "[]"),
+        "content": str(row["content"]),
+        "priority": int(row["priority"]),
+        "position": str(row["position"]),
+        "recursive": int(row["recursive"]),
+        "enabled": int(row["enabled"]),
+        "embedding": None if embedding is None else json.loads(embedding),
+        "ordinal": int(row["ordinal"]),
+        "created_at": float(row["created_at"]),
+    }
+
+
 class Repository(Protocol):
     def save_character(self, character: Dict[str, Any]) -> None: ...
     def get_character(
@@ -1393,6 +1476,10 @@ class Repository(Protocol):
     ) -> Dict[str, List[float]]: ...
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None: ...
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int: ...
+    def save_lore_entries(
+        self, character_id: str, entries: Sequence[Dict[str, Any]]
+    ) -> None: ...
+    def list_lore_entries(self, character_id: str) -> List[Dict[str, Any]]: ...
     def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int: ...
     def close(self) -> None: ...
 
@@ -1430,6 +1517,7 @@ class InMemoryRepository:
         self.write_decisions: List[Dict[str, Any]] = []
         self.episodes: Dict[str, Dict[str, Any]] = {}
         self.episode_memories: Dict[str, set] = {}
+        self.lore_entries: Dict[str, List[Dict[str, Any]]] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
@@ -2958,6 +3046,21 @@ class InMemoryRepository:
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
         for memory_id in memory_ids:
             self.embeddings.pop(memory_id, None)
+
+    # ------------------------------------------------------------------- lore
+    def save_lore_entries(
+        self, character_id: str, entries: Sequence[Dict[str, Any]]
+    ) -> None:
+        character = str(character_id)
+        rows = _lore_rows(character, entries)
+        with self._list_lock:
+            self.lore_entries[character] = copy.deepcopy(rows)
+
+    def list_lore_entries(self, character_id: str) -> List[Dict[str, Any]]:
+        with self._list_lock:
+            rows = copy.deepcopy(self.lore_entries.get(str(character_id), []))
+        rows.sort(key=lambda row: (-row["priority"], row["ordinal"], row["id"]))
+        return rows
 
     # ---------------------------------------------------------------- pruning
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int:
@@ -5911,6 +6014,54 @@ class SqliteRepository:
                 f"DELETE FROM memory_embeddings WHERE memory_id IN ({placeholders})",
                 tuple(chunk),
             )
+
+    # ------------------------------------------------------------------- lore
+    def _write_lore_rows(
+        self, character_id: str, rows: Sequence[Dict[str, Any]]
+    ) -> None:
+        self._execute(LORE_DELETE_SQL, (character_id,))
+        for row in rows:
+            embedding = row["embedding"]
+            self._execute(
+                LORE_INSERT_SQL,
+                (
+                    row["id"],
+                    row["character_id"],
+                    json.dumps(row["keys"], ensure_ascii=False),
+                    json.dumps(row["secondary_keys"], ensure_ascii=False),
+                    row["content"],
+                    row["priority"],
+                    row["position"],
+                    row["recursive"],
+                    row["enabled"],
+                    (
+                        None
+                        if embedding is None
+                        else json.dumps(embedding, ensure_ascii=False)
+                    ),
+                    row["ordinal"],
+                    row["created_at"],
+                ),
+            )
+
+    def save_lore_entries(
+        self, character_id: str, entries: Sequence[Dict[str, Any]]
+    ) -> None:
+        """Replace every row of one character; a re-import cannot duplicate."""
+
+        character = str(character_id)
+        rows = _lore_rows(character, entries)
+        if self._transaction_depth:
+            self._write_lore_rows(character, rows)
+            return
+        with self.transaction():
+            self._write_lore_rows(character, rows)
+
+    def list_lore_entries(self, character_id: str) -> List[Dict[str, Any]]:
+        return [
+            _lore_row(row)
+            for row in self._fetchall(LORE_SELECT_SQL, (str(character_id),))
+        ]
 
     # ---------------------------------------------------------------- pruning
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int:
