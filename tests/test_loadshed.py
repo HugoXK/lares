@@ -647,6 +647,94 @@ class SaturationGateHysteresisTests(unittest.TestCase):
         self.assertEqual(gate.observe(0.1), OK)
 
 
+class SaturationGateCooldownTests(unittest.TestCase):
+    """Recovery is governed by the clock, not by the latency window (#377 B1).
+
+    The old gate reset its cooling streak whenever the p95 over a 64-sample
+    window was still hot, so a single spike kept it shedding until 24 fast
+    samples aged the spike out of the p95 band — on a quiet tenant, minutes of
+    shed capacity and a ``Retry-After`` that was not the real recovery time.
+    These drive the newest observation and the injected clock directly.
+    """
+
+    COOLDOWN = 5.0
+    SHED_LATENCY = 100.0
+
+    def setUp(self) -> None:
+        self.now = [0.0]
+        self.gate = SaturationGate(
+            AdmissionConfig(
+                max_inflight=8,
+                cooldown=self.COOLDOWN,
+                shed_latency=self.SHED_LATENCY,
+            ),
+            clock=lambda: self.now[0],
+        )
+
+    def _spike_then_cool(self) -> None:
+        self.assertEqual(self.gate.observe(200.0), SHEDDING)
+        # The first sub-threshold sample starts the cooling streak at t=0.
+        self.assertEqual(self.gate.observe(1.0), SHEDDING)
+
+    def test_one_spike_reopens_after_cooldown_not_after_n_samples(self):
+        self._spike_then_cool()
+        self.now[0] = self.COOLDOWN - 0.001
+        self.assertEqual(
+            self.gate.observe(1.0),
+            SHEDDING,
+            "+cooldown-epsilon is not a full cooldown",
+        )
+        self.now[0] = self.COOLDOWN
+        self.assertEqual(
+            self.gate.observe(1.0),
+            OK,
+            "a full cooldown of sub-threshold latency reopens the gate",
+        )
+        self.assertIsNone(self.gate.ceiling())
+
+    def test_a_hot_sample_at_the_boundary_restarts_the_cooldown(self):
+        self._spike_then_cool()
+        self.now[0] = self.COOLDOWN
+        self.assertEqual(
+            self.gate.observe(200.0),
+            SHEDDING,
+            "the newest sample is over threshold, so the gate stays shut",
+        )
+        # The cooling streak restarts at the slow sample's timestamp.
+        self.assertEqual(self.gate.observe(1.0), SHEDDING)
+        self.now[0] = 2 * self.COOLDOWN - 0.001
+        self.assertEqual(self.gate.observe(1.0), SHEDDING)
+        self.now[0] = 2 * self.COOLDOWN
+        self.assertEqual(self.gate.observe(1.0), OK)
+
+    def test_a_burst_of_fast_samples_inside_the_cooldown_does_not_reopen_early(self):
+        self._spike_then_cool()
+        self.now[0] = self.COOLDOWN - 0.1
+        for _ in range(1000):
+            self.assertEqual(self.gate.observe(1.0), SHEDDING)
+        self.now[0] = self.COOLDOWN
+        self.assertEqual(self.gate.observe(1.0), OK)
+
+    def test_a_quiet_tenant_reopens_on_wall_clock_not_sample_count(self):
+        self._spike_then_cool()
+        # One turn a minute: the spike is still the only slow sample, and no
+        # number of extra samples is needed to age it out of the window.
+        self.now[0] = 60.0
+        self.assertEqual(
+            self.gate.observe(1.0),
+            OK,
+            "a sparse tenant must reopen once the cooldown has elapsed",
+        )
+
+    def test_remaining_is_the_real_cooldown_and_counts_down(self):
+        self._spike_then_cool()
+        self.assertEqual(self.gate.remaining(), self.COOLDOWN)
+        self.now[0] = self.COOLDOWN / 2
+        self.assertAlmostEqual(self.gate.remaining(), self.COOLDOWN / 2)
+        self.now[0] = self.COOLDOWN
+        self.assertEqual(self.gate.remaining(), 0.0)
+
+
 class AdmissionConfigTests(unittest.TestCase):
     def test_non_finite_numbers_are_a_config_error(self):
         with mock.patch.dict(os.environ, {"LARES_MAX_INFLIGHT": "inf"}):

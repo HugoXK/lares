@@ -22,10 +22,10 @@ Configuration, all from the environment:
 
 * ``LARES_MAX_INFLIGHT`` (default 32, minimum 1) — the global in-flight cap;
 * ``LARES_TENANT_SHARE`` (default 0.5) — one tenant's fraction of the cap;
-* ``LARES_SHED_LATENCY`` (default 2.5 seconds) — p95 turn latency at or above
+* ``LARES_SHED_LATENCY`` (default 2.5 seconds) — turn latency at or above
   which the gate sheds; ``0`` disables saturation shedding entirely;
 * ``LARES_SHED_COOLDOWN`` (default 60 seconds) — how long latency must stay
-  below the threshold before the ceiling is restored;
+  continuously below the threshold before the ceiling is restored;
 * ``LARES_SHED_FRACTION`` (default 0.5) — the fraction of the cap admitted
   while shedding.
 
@@ -236,11 +236,14 @@ class AdmissionController:
 class SaturationGate:
     """One rung: while turn latency is high, admit fewer turns.
 
-    A p95 over ``shed_latency`` closes the gate; the ceiling drops to
+    A turn at or above ``shed_latency`` closes the gate; the ceiling drops to
     ``shed_fraction`` of the configured cap, so further turns are shed earlier
-    and the work already in flight can drain. The gate reopens only after
-    latency has stayed below threshold for ``cooldown`` seconds, which is what
-    stops it flapping at the boundary.
+    and the work already in flight can drain. The gate reopens only after the
+    *newest* observation has stayed below the threshold for ``cooldown``
+    seconds of injected-clock time — not after a number of samples, and not
+    after a p95 window ages a spike out. Any at-or-above sample restarts that
+    timer, which is what stops it flapping at the boundary. The latency window
+    is retained only for reporting; it never delays the promised reopen.
 
     ``shed_latency = 0`` disables the rung: the gate stays ``ok`` and admission
     keeps the full cap.
@@ -297,17 +300,21 @@ class SaturationGate:
 
     # ---------------------------------------------------------------- public
     def observe(self, latency: float) -> str:
-        """Record one turn's latency and return the phase we are now in."""
+        """Record one turn's latency and return the phase we are now in.
+
+        The newest observation decides whether the current sample is cool:
+        only a fresh at-or-above sample restarts the cooldown, and a sample
+        below the threshold starts (or continues) it. Recovery is therefore
+        governed by the injected clock, independent of how many samples
+        arrive — a quiet tenant reopens after ``cooldown`` seconds, not after
+        enough fast turns to age a spike out of the reporting window.
+        """
 
         with self._lock:
             now = self._clock()
-            self._latencies.append(max(0.0, float(latency)))
-            p95 = self._p95()
-            if (
-                p95 is not None
-                and self.config.shed_latency > 0
-                and p95 >= self.config.shed_latency
-            ):
+            sample = max(0.0, float(latency))
+            self._latencies.append(sample)
+            if self.config.shed_latency > 0 and sample >= self.config.shed_latency:
                 # Renewed heat restarts the cooldown. ``_set_phase`` returns
                 # early when the phase is already SHEDDING, so the stale
                 # streak has to be cleared here or the gate would reopen on a
