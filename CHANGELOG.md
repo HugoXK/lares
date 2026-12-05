@@ -5,18 +5,18 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
-- **Evidence gate: skip instead of failing when the runner has no key (#351)**:
-  a PR closing an `audit:required` card used to fail with `field=key` on every
-  runner without `LARES_EVIDENCE_KEY`, which said nothing about the bundle and
-  made `Fixes #n` unusable for those cards. `scripts/check_evidence_bundle.py`
-  now asks whether the environment can verify anything before it asks whether a
-  bundle is good: with neither `LARES_EVIDENCE_KEY` nor
-  `LARES_EVIDENCE_KEY_FILE` set it prints `evidence gate: skip (key)`, names the
-  bundle it refused to read and the issues left unverified, and exits 0. Skip is
-  a third outcome, never rendered as a pass; `--require-key` keeps the strict
-  behaviour for the release check; and with a key present every existing
-  failure - missing bundle, stale bundle, bad signature, non-ancestor commit -
-  still fails closed.
+- **Evidence gate now fails closed when the runner has no key (#351)**: the
+  `audit:required` gate used to exit 0 with `evidence gate: skip (key)` on a
+  runner without `LARES_EVIDENCE_KEY`, so a green `evidence` check proved that
+  zero bundles were verified. `scripts/check_evidence_bundle.py` now fails
+  (`evidence gate: fail (key)`, exit 1) when the PR closes such a card and
+  neither key variable is set. `--allow-skip-key` is the only way to get the old
+  outcome: it prints `skip (key)`, adds a
+  `::warning title=evidence gate skipped (key)::` annotation under Actions, and
+  exits 0. CI never passes it - the evidence job passes `--require-key` - so a
+  green check there means a bundle was actually verified. `--require-key` keeps
+  its meaning, and with a key present every existing failure (missing, stale,
+  unsigned, non-ancestor bundle) still fails closed.
 
 - **Persisted tenant deficits (#58)**: `v17` adds `queue_tenants`, and
   `claim_job` on all three adapters now orders by
