@@ -5,6 +5,21 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Bulk preview (#358)**: `POST /v1/memories/bulk/preview` names explicit ids
+  (at most 400, at most 200 matched) and returns the per-row diff plus a `c1.`
+  HMAC token that expires in 300s, without writing anything — not even an
+  event. The token binds the operation, the id list, a SHA-256 of each row's
+  canonical state, the tenant and the principal, and carries no relic text; it
+  passes the same character guard as the single-id routes. A deployment without
+  `auth_secret` gets `503 controls_unavailable` instead of an unsigned preview.
+  `PATCH`/`DELETE /v1/memories/bulk` take only that token, re-read every pinned
+  id, and apply the whole set in one transaction: one stale row is `409
+  preview_stale` with no write, an unknown or invisible id is `not_found`, and a
+  replayed delete token converges instead of double-deleting. `lares memory
+  bulk --patch FILE|--delete --ids …` previews and prints the token (exit 2),
+  then `--confirm TOKEN` applies it (exit 0; `3` stale, `4` invalid token).
+  Deletes tombstone with a 24h undo token and emit per-owner
+  `memory.bulk_updated`/`memory.bulk_deleted` events.
 - **OpenAI-compatible chat (#52)**: `POST /v1/chat/completions` serves the
   same turn path as the native message endpoint (persona, history, retrieval,
   safety, grounding, citations, persistence) behind the OpenAI request and
@@ -133,6 +148,11 @@ record.
   transaction-mode pooler no longer gets server-side `PREPARE`, exhaustion
   raises `PoolTimeout` instead of hanging, and `lares db check` reports the
   mode.
+- **Evidence bundles in the tree (#329 follow-up)**: a bundle cannot attest
+  to the commit that contains it, so the gate now verifies the bundle's own
+  commit, requires it to be an ancestor of the PR head, and requires the
+  diff between them to be evidence only. Without this, `audit:required` was
+  unmergeable by construction.
 - **Evidence gate (#329)**: a PR closing an `audit:required` issue now has to
   name `Evidence-Bundle: <dir>` in its body and that bundle has to verify
   for the commit under test; `lares.ci_gate.verdict` is the pure decision and
@@ -317,6 +337,20 @@ record.
   by the normal retention pass, and covered by DSAR erase/export and the shared
   InMemory/SQLite/Postgres repository contract. A snapshot write failure emits
   `lares_retrieval_dropped_total` and never fails a chat turn.
+- **Memory controls (P17, #20)**: bulk patch/delete previews the matched set and
+  a signed, content-pinned confirmation token (`300s`); execute never re-runs
+  the filter and reports applied/conflict/not_found/failed per id. Soft deletes
+  write a 24-hour tombstone with one undo token per batch; `POST
+  /v1/memories/undo` restores the exact prior state, and maintenance hard-deletes
+  expired tombstones. `POST /v1/memories/forget-topic` previews a scored topic
+  cluster (token overlap plus stored embeddings, threshold `0.34`) and deletes
+  only the confirmed ids. Do-not-remember patterns are normalized, bounded, and
+  checked at write admission so a blocked candidate is never written or allowed
+  to supersede a preference; the audit event carries rule ids and text hashes,
+  never the text. `memory_patterns` is an additive tenant/user table on
+  InMemory, SQLite, and Postgres, covered by DSAR erase/export, and
+  `lares audit memory --user ...` plus `lares bench --suite controls` expose the
+  control history and the precision/undo gate.
 - **Auth**: static bearer token and HMAC-signed session tokens; issuance
   requires an authenticated principal and cannot widen tenant, subject, or role
   authority.

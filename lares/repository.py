@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
+from .extractor import evidence_error
 from .memory import Memory
 
 # ``MIGRATION_NAMES`` and ``SCHEMA_V1`` are re-exported for callers that still
@@ -280,6 +281,29 @@ MAX_TRACE_PAYLOAD_BYTES = 256 * 1024
 MAX_RETRIEVAL_CANDIDATES = 200
 MAX_RETRIEVAL_PAYLOAD_BYTES = 512 * 1024
 RETRIEVAL_DROP_REASONS = ("budget", "top_k", "window")
+
+# P17 memory controls. Do-not-remember rules are per tenant/user configuration,
+# not audit history, so they live in their own additive table. ``pattern`` is
+# the normalized rule; ``warning`` records the broadness advice shown when the
+# rule was created. The unique key makes create idempotent without a read-then-
+# write race.
+PATTERN_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_patterns (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    warning TEXT,
+    created_at REAL NOT NULL,
+    meta TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_patterns_unique
+    ON memory_patterns(tenant_id, user_id, pattern);
+CREATE INDEX IF NOT EXISTS idx_memory_patterns_user
+    ON memory_patterns(tenant_id, user_id, created_at);
+"""
+
+MAX_PATTERN_ROW_LENGTH = 200
 
 
 def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
@@ -602,6 +626,110 @@ def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
     return False
 
 
+WRITE_DECISION_ACTIONS = ("written", "skipped", "superseded", "rejected")
+EPISODE_BOUNDARY_REASONS = (
+    "conversation_start",
+    "time_gap",
+    "topic_shift",
+    "max_turns",
+    "rebuild",
+)
+
+
+def _assert_evidence(memory: Memory) -> None:
+    """Refuse an extraction-written relic that cannot point at a turn span.
+
+    Direct writes (fixtures, imports, rollback) keep working: only the caller
+    that claims a relic came from a chat turn passes ``require_evidence``.
+    """
+
+    reason = evidence_error((memory.meta or {}).get("evidence"))
+    if reason is not None:
+        raise BadRequest(f"{reason}: memory {memory.id}")
+
+
+def _normalize_write_decision(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one admission decision before it reaches a durable log.
+
+    A decision is evidence: it must carry an action from the closed set, a
+    reason code, and the text it judged. ``scores_json`` is serialized here so
+    both adapters store the same bytes.
+    """
+
+    if not isinstance(record, dict):
+        raise BadRequest("write decision must be an object")
+    action = str(record.get("action") or "")
+    if action not in WRITE_DECISION_ACTIONS:
+        raise BadRequest(f"unknown write decision action: {action!r}")
+    reason_code = str(record.get("reason_code") or "").strip()
+    if not reason_code:
+        raise BadRequest("write decision requires a reason_code")
+    text = record.get("text")
+    if not isinstance(text, str):
+        raise BadRequest("write decision requires text")
+    scores = record.get("scores") or {}
+    if not isinstance(scores, dict):
+        raise BadRequest("write decision scores must be an object")
+    created_at = float(record.get("created_at", time.time()))
+    return {
+        "id": str(record.get("id") or ("wd_" + uuid.uuid4().hex[:16])),
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "character_id": record.get("character_id"),
+        "branch_id": record.get("branch_id"),
+        "memory_id": record.get("memory_id"),
+        "conversation_id": record.get("conversation_id"),
+        "user_id": record.get("user_id"),
+        "action": action,
+        "reason_code": reason_code,
+        "text": text,
+        "scores_json": json.dumps(scores, ensure_ascii=False, sort_keys=True),
+        "supersedes": record.get("supersedes"),
+        "source_turn": int(record.get("source_turn") or 0),
+        "created_at": created_at,
+    }
+
+
+def _normalize_episode(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate an episode row; ordinals and turn ranges must be sane."""
+
+    if not isinstance(record, dict):
+        raise BadRequest("episode must be an object")
+    conversation_id = str(record.get("conversation_id") or "").strip()
+    if not conversation_id:
+        raise BadRequest("episode requires a conversation_id")
+    ordinal = int(record.get("ordinal", -1))
+    if ordinal < 0:
+        raise BadRequest("episode ordinal must be >= 0")
+    turn_start = int(record.get("turn_start", -1))
+    turn_end = int(record.get("turn_end", -1))
+    if turn_start < 0 or turn_end < turn_start:
+        raise BadRequest("episode turn range is invalid")
+    started_at = float(record.get("started_at", 0.0))
+    ended_at = float(record.get("ended_at", 0.0))
+    if ended_at < started_at:
+        raise BadRequest("episode ends before it starts")
+    boundary_reason = str(record.get("boundary_reason") or "")
+    if boundary_reason not in EPISODE_BOUNDARY_REASONS:
+        raise BadRequest(f"unknown episode boundary: {boundary_reason!r}")
+    meta = record.get("meta") or {}
+    if not isinstance(meta, dict):
+        raise BadRequest("episode meta must be an object")
+    return {
+        "id": str(record.get("id") or ("ep_" + uuid.uuid4().hex[:16])),
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "conversation_id": conversation_id,
+        "character_id": record.get("character_id"),
+        "branch_id": str(record.get("branch_id") or "main"),
+        "ordinal": ordinal,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "turn_start": turn_start,
+        "turn_end": turn_end,
+        "boundary_reason": boundary_reason,
+        "meta": json.dumps(meta, ensure_ascii=False, sort_keys=True),
+    }
+
+
 def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
     """Validate an envelope and stamp the fields the bus owns."""
 
@@ -911,7 +1039,9 @@ class Repository(Protocol):
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]: ...
     def replace_messages(self, conversation_id: str, messages: Sequence[Dict[str, Any]]) -> None: ...
 
-    def save_memory(self, memory: Memory) -> None: ...
+    def save_memory(
+        self, memory: Memory, *, require_evidence: bool = False
+    ) -> None: ...
     def get_memory(self, memory_id: str) -> Optional[Memory]: ...
     def delete_memory(self, memory_id: str) -> bool: ...
     def list_memories(
@@ -919,7 +1049,53 @@ class Repository(Protocol):
         character_id: Optional[str] = None,
         branch: Optional[str] = None,
         include_all: bool = False,
-    ) -> List[Memory]: ...
+        as_of: Optional[float] = None,
+    ) -> List[Memory]:
+        """Read relics, either as of now or as the store saw them at ``as_of``.
+
+        The current view is status-led and **clock-free**: ``status ==
+        "active"`` only (``include_all`` widens it) and the start of the
+        validity window is not applied here — the service evaluates that at its
+        own clock, which is how a fixed-clock bench and a future-dated relic
+        stay consistent. Callers that bypass the service and want "valid now"
+        must pass ``as_of``.
+
+        The ``as_of`` view keeps a relic whose window covers that instant, so a
+        relic superseded *later* is still readable there. A tombstoned relic is
+        not a window: it is excluded at every instant unless the caller asked
+        for every status with ``include_all``.
+
+        Implementations return copies, not the stored objects.
+        """
+
+    def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_write_decisions(
+        self,
+        tenant_id: Optional[str] = None,
+        action: Optional[str] = None,
+        memory_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+
+    def save_episode(self, episode: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_episode(self, episode_id: str) -> Optional[Dict[str, Any]]: ...
+    def list_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]: ...
+    def delete_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> int: ...
+    def link_episode_memory(self, episode_id: str, memory_id: str) -> None: ...
+    def list_episode_memories(self, episode_id: str) -> List[str]: ...
+
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def delete_memory_pattern(self, pattern_id: str) -> bool: ...
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None: ...
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
@@ -989,12 +1165,6 @@ class Repository(Protocol):
         self, *, tenant_id: str, user_id: str
     ) -> Optional[Dict[str, Any]]: ...
     def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
-
-    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
-    def list_memory_patterns(self, tenant_id: Optional[str] = None,
-                             user_id: Optional[str] = None,
-                             limit: int = 1000) -> List[Dict[str, Any]]: ...
-    def delete_memory_pattern(self, pattern_id: str) -> bool: ...
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -1172,9 +1342,13 @@ class InMemoryRepository:
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
         self.memory_patterns: Dict[str, Dict[str, Any]] = {}
+        self.write_decisions: List[Dict[str, Any]] = []
+        self.episodes: Dict[str, Dict[str, Any]] = {}
+        self.episode_memories: Dict[str, set] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
+        self._episode_lock = threading.RLock()
 
     def recorded_migrations(self) -> List[Dict[str, Any]]:
         """No migration ledger: this adapter has no schema to repair (#8)."""
@@ -1277,21 +1451,23 @@ class InMemoryRepository:
     ) -> None:
         self.messages[conversation_id] = [copy.deepcopy(message) for message in messages]
 
-    def save_memory(self, memory: Memory) -> None:
+    def save_memory(
+        self, memory: Memory, *, require_evidence: bool = False
+    ) -> None:
+        if require_evidence:
+            _assert_evidence(memory)
         self.memories[memory.id] = Memory.from_dict(memory.to_dict())
 
     def get_memory(self, memory_id: str) -> Optional[Memory]:
         memory = self.memories.get(memory_id)
         return Memory.from_dict(memory.to_dict()) if memory else None
 
-    def delete_memory(self, memory_id: str) -> bool:
-        return self.memories.pop(memory_id, None) is not None
-
     def list_memories(
         self,
         character_id: Optional[str] = None,
         branch: Optional[str] = None,
         include_all: bool = False,
+        as_of: Optional[float] = None,
     ) -> List[Memory]:
         result = []
         # Snapshot the values view first: ``save_memory`` can run on another
@@ -1302,11 +1478,101 @@ class InMemoryRepository:
                 continue
             if branch is not None and memory.branch_id != branch:
                 continue
-            if not include_all and memory.status != "active":
+            if as_of is not None:
+                # A tombstone is a refusal, not a window: it hides the relic at
+                # every instant. ``include_all`` is the explicit "every status"
+                # read.
+                if not include_all and memory.status == "tombstoned":
+                    continue
+                if not memory.is_valid_at(as_of):
+                    continue
+            elif not include_all and memory.status != "active":
                 continue
             result.append(Memory.from_dict(memory.to_dict()))
         result.sort(key=lambda item: (item.status != "active", -item.importance))
         return result
+
+    # ---------------------------------------------------- write decisions
+    def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_write_decision(decision)
+        existing = {row["id"]: row for row in self.write_decisions}
+        existing[value["id"]] = copy.deepcopy(value)
+        self.write_decisions = [existing[key] for key in sorted(existing)]
+        return copy.deepcopy(value)
+
+    def list_write_decisions(
+        self,
+        tenant_id: Optional[str] = None,
+        action: Optional[str] = None,
+        memory_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.write_decisions
+            if (tenant_id is None or row["tenant_id"] == tenant_id)
+            and (action is None or row["action"] == action)
+            and (memory_id is None or row["memory_id"] == memory_id)
+        ]
+        rows.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
+        rows = rows[: max(0, int(limit))]
+        # Same shape as the SQLite adapter: ``scores`` decoded, no raw JSON.
+        for row in rows:
+            row["scores"] = json.loads(row.pop("scores_json") or "{}")
+        return rows
+
+    # ------------------------------------------------------------- episodes
+    def save_episode(self, episode: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_episode(episode)
+        with self._episode_lock:
+            self.episodes[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def get_episode(self, episode_id: str) -> Optional[Dict[str, Any]]:
+        episode = self.episodes.get(episode_id)
+        return copy.deepcopy(episode) if episode else None
+
+    def list_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.episodes.values()
+            if row["conversation_id"] == conversation_id
+            and (tenant_id is None or row["tenant_id"] == tenant_id)
+        ]
+        rows.sort(key=lambda row: row["ordinal"])
+        return rows
+
+    def delete_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> int:
+        with self._episode_lock:
+            doomed = [
+                episode_id
+                for episode_id, row in self.episodes.items()
+                if row["conversation_id"] == conversation_id
+                and (tenant_id is None or row["tenant_id"] == tenant_id)
+            ]
+            for episode_id in doomed:
+                self.episodes.pop(episode_id, None)
+                self.episode_memories.pop(episode_id, None)
+        return len(doomed)
+
+    def link_episode_memory(self, episode_id: str, memory_id: str) -> None:
+        with self._episode_lock:
+            self.episode_memories.setdefault(episode_id, set()).add(memory_id)
+
+    def list_episode_memories(self, episode_id: str) -> List[str]:
+        return sorted(self.episode_memories.get(episode_id, set()))
+
+    def delete_memory(self, memory_id: str) -> bool:
+        """Hard delete one relic and its derived embedding. DSAR/undo purge."""
+
+        with self._list_lock:
+            removed = self.memories.pop(str(memory_id), None) is not None
+            self.embeddings.pop(str(memory_id), None)
+            return removed
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
         key = (relationship["character_id"], relationship["user_id"])
@@ -2230,6 +2496,37 @@ class InMemoryRepository:
             self.conversations.pop(conversation_id, None)
         erased["conversations"] = len(conversation_ids)
 
+        # P12a rows: an episode is derived from a conversation and its links
+        # from the memories it names, so both are selected through the ids
+        # erased above. A write decision is selected through the relic it
+        # judged, and also through its own conversation/user columns: a
+        # rejected candidate was never written, so it has no memory to reach it
+        # by while still quoting the refused text.
+        erased_conversations = set(conversation_ids)
+        erased_memories = set(memory_ids)
+        with self._episode_lock:
+            episode_ids = [
+                episode_id
+                for episode_id, episode in self.episodes.copy().items()
+                if episode["conversation_id"] in erased_conversations
+            ]
+            link_count = 0
+            for episode_id in episode_ids:
+                self.episodes.pop(episode_id, None)
+                link_count += len(self.episode_memories.pop(episode_id, set()))
+        erased["episodes"] = len(episode_ids)
+        erased["episode_memories"] = link_count
+        with self._list_lock:
+            before_decisions = len(self.write_decisions)
+            self.write_decisions = [
+                row
+                for row in self.write_decisions
+                if row.get("memory_id") not in erased_memories
+                and row.get("conversation_id") not in erased_conversations
+                and row.get("user_id") != user_id
+            ]
+            erased["write_decisions"] = before_decisions - len(self.write_decisions)
+
         block_keys = [key for key in list(self.blocks) if key[1] == user_id]
         for key in block_keys:
             self.blocks.discard(key)
@@ -2371,6 +2668,16 @@ class InMemoryRepository:
             for index in reversed(removed):
                 del self.proactive[index]
             erased["proactive"] = len(removed)
+
+        with self._list_lock:
+            pattern_ids = [
+                pattern_id
+                for pattern_id, row in self.memory_patterns.items()
+                if row.get("user_id") == user_id
+            ]
+            for pattern_id in pattern_ids:
+                del self.memory_patterns[pattern_id]
+        erased["patterns"] = len(pattern_ids)
 
         surviving_ids = set(self.memories.copy())
         embedding_ids = [
@@ -2658,6 +2965,7 @@ class SqliteRepository:
                 self._connection.executescript(USAGE_SCHEMA)
                 self._connection.executescript(TRACE_SCHEMA)
                 self._connection.executescript(RETRIEVAL_SCHEMA)
+                self._connection.executescript(PATTERN_SCHEMA)
                 self._ensure_column(
                     "usage_records", "currency", "TEXT NOT NULL DEFAULT 'usd'"
                 )
@@ -3127,13 +3435,18 @@ class SqliteRepository:
             self._connection.commit()
 
     # ---------------------------------------------------------------- memories
-    def save_memory(self, memory: Memory) -> None:
+    def save_memory(
+        self, memory: Memory, *, require_evidence: bool = False
+    ) -> None:
+        if require_evidence:
+            _assert_evidence(memory)
         self._execute(
             "INSERT OR REPLACE INTO memories "
             "(id, kind, text, importance, confidence, created_at, last_accessed_at, "
             "last_decayed_at, branch_id, source_turn, source_id, status, keywords, "
-            "parent_id, meta, character_id, user_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "parent_id, meta, character_id, user_id, event_time, valid_from, "
+            "valid_to, superseded_by, temporal_confidence, tombstoned_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 memory.id,
                 memory.kind,
@@ -3152,6 +3465,12 @@ class SqliteRepository:
                 json.dumps(memory.meta, ensure_ascii=False),
                 memory.meta.get("character_id"),
                 memory.meta.get("user_id"),
+                None if memory.event_time is None else float(memory.event_time),
+                float(memory.valid_from),
+                None if memory.valid_to is None else float(memory.valid_to),
+                memory.superseded_by,
+                float(memory.temporal_confidence),
+                None if memory.tombstoned_at is None else float(memory.tombstoned_at),
             ),
         )
 
@@ -3166,16 +3485,12 @@ class SqliteRepository:
         row = self._fetchone("SELECT * FROM memories WHERE id = ?", (memory_id,))
         return self._memory_from_row(row) if row else None
 
-    def delete_memory(self, memory_id: str) -> bool:
-        return self._execute_count(
-            "DELETE FROM memories WHERE id = ?", (memory_id,)
-        ) > 0
-
     def list_memories(
         self,
         character_id: Optional[str] = None,
         branch: Optional[str] = None,
         include_all: bool = False,
+        as_of: Optional[float] = None,
     ) -> List[Memory]:
         sql = "SELECT * FROM memories WHERE 1=1"
         params: List[Any] = []
@@ -3185,11 +3500,178 @@ class SqliteRepository:
         if branch is not None:
             sql += " AND branch_id = ?"
             params.append(branch)
-        if not include_all:
+        if as_of is not None:
+            # Read the store as it was at ``as_of``: a relic superseded later
+            # is eligible again, and one created later is not. A tombstone is a
+            # refusal, not a window, so it is excluded at every instant;
+            # ``include_all`` is the explicit "every status" read.
+            sql += " AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)"
+            params.extend((float(as_of), float(as_of)))
+            if not include_all:
+                sql += " AND status != 'tombstoned'"
+        elif not include_all:
             sql += " AND status = 'active'"
         sql += " ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, importance DESC"
         rows = self._fetchall(sql, params)
         return [self._memory_from_row(row) for row in rows]
+
+    # ---------------------------------------------------- write decisions
+    def _replace_row(
+        self,
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Any],
+        conflict: str = "id",
+    ) -> None:
+        placeholders = ", ".join("?" for _ in columns)
+        self._execute(
+            f"INSERT OR REPLACE INTO {table} "
+            f"({', '.join(columns)}) VALUES ({placeholders})",
+            values,
+        )
+
+    def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_write_decision(decision)
+        columns = (
+            "id",
+            "tenant_id",
+            "character_id",
+            "branch_id",
+            "memory_id",
+            "conversation_id",
+            "user_id",
+            "action",
+            "reason_code",
+            "text",
+            "scores_json",
+            "supersedes",
+            "source_turn",
+            "created_at",
+        )
+        self._replace_row(
+            "write_decisions", columns, tuple(value[column] for column in columns)
+        )
+        return value
+
+    def list_write_decisions(
+        self,
+        tenant_id: Optional[str] = None,
+        action: Optional[str] = None,
+        memory_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM write_decisions WHERE 1=1"
+        params: List[Any] = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if action is not None:
+            sql += " AND action = ?"
+            params.append(action)
+        if memory_id is not None:
+            sql += " AND memory_id = ?"
+            params.append(memory_id)
+        sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.append(max(0, int(limit)))
+        rows = self._fetchall(sql, params)
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            value = dict(row)
+            value["scores"] = json.loads(value.pop("scores_json") or "{}")
+            result.append(value)
+        return result
+
+    # ------------------------------------------------------------- episodes
+    def save_episode(self, episode: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_episode(episode)
+        columns = (
+            "id",
+            "tenant_id",
+            "conversation_id",
+            "character_id",
+            "branch_id",
+            "ordinal",
+            "started_at",
+            "ended_at",
+            "turn_start",
+            "turn_end",
+            "boundary_reason",
+            "meta",
+        )
+        self._replace_row(
+            "episodes", columns, tuple(value[column] for column in columns)
+        )
+        return value
+
+    @staticmethod
+    def _episode_from_row(row: Any) -> Dict[str, Any]:
+        value = dict(row)
+        value["meta"] = json.loads(value.get("meta") or "{}")
+        return value
+
+    def get_episode(self, episode_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone("SELECT * FROM episodes WHERE id = ?", (episode_id,))
+        return self._episode_from_row(row) if row else None
+
+    def list_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM episodes WHERE conversation_id = ?"
+        params: List[Any] = [conversation_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += " ORDER BY ordinal ASC"
+        return [self._episode_from_row(row) for row in self._fetchall(sql, params)]
+
+    def delete_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> int:
+        sql = (
+            "DELETE FROM episode_memories WHERE episode_id IN "
+            "(SELECT id FROM episodes WHERE conversation_id = ?"
+        )
+        params: List[Any] = [conversation_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += ")"
+        self._execute(sql, params)
+        delete_sql = "DELETE FROM episodes WHERE conversation_id = ?"
+        delete_params: List[Any] = [conversation_id]
+        if tenant_id is not None:
+            delete_sql += " AND tenant_id = ?"
+            delete_params.append(tenant_id)
+        return self._execute_count(delete_sql, delete_params)
+
+    def link_episode_memory(self, episode_id: str, memory_id: str) -> None:
+        self._execute(
+            "INSERT OR IGNORE INTO episode_memories (episode_id, memory_id) "
+            "VALUES (?, ?)",
+            (episode_id, memory_id),
+        )
+
+    def list_episode_memories(self, episode_id: str) -> List[str]:
+        rows = self._fetchall(
+            "SELECT memory_id FROM episode_memories WHERE episode_id = ? "
+            "ORDER BY memory_id ASC",
+            (episode_id,),
+        )
+        return [str(row["memory_id"]) for row in rows]
+    def delete_memory(self, memory_id: str) -> bool:
+        memory_id = str(memory_id)
+        with self._lock:
+            row = self._fetchone(
+                "SELECT id FROM memories WHERE id = ?", (memory_id,)
+            )
+            if row is None:
+                return False
+            self._execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            self._execute(
+                "DELETE FROM memory_embeddings WHERE memory_id = ?",
+                (memory_id,),
+            )
+            return True
 
     # ------------------------------------------------------------ relationships
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
@@ -4809,6 +5291,11 @@ class SqliteRepository:
                 (user_id, user_id),
             ),
             (
+                "patterns",
+                "DELETE FROM memory_patterns WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
                 "embeddings",
                 "DELETE FROM memory_embeddings WHERE memory_id IN "
                 "(SELECT id FROM memories "
@@ -4828,6 +5315,28 @@ class SqliteRepository:
                 "DELETE FROM events WHERE type != 'dsar.erased' AND "
                 + event_owner_predicate("?", "json_extract(payload, '$.user_id')"),
                 (user_id, user_id),
+            ),
+            (
+                "episode_memories",
+                "DELETE FROM episode_memories WHERE episode_id IN "
+                "(SELECT id FROM episodes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?))",
+                (user_id,),
+            ),
+            (
+                "episodes",
+                "DELETE FROM episodes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "write_decisions",
+                "DELETE FROM write_decisions WHERE user_id = ? OR "
+                "conversation_id IN (SELECT id FROM conversations "
+                "WHERE user_id = ?) OR memory_id IN "
+                "(SELECT id FROM memories "
+                "WHERE json_extract(meta, '$.user_id') = ?)",
+                (user_id, user_id, user_id),
             ),
             (
                 "messages",

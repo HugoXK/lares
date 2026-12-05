@@ -290,6 +290,30 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print(format_memory(report))
         return 0 if report["passed"] else 1
 
+    if suite == "controls":
+        from .controls import format_controls, run_controls_suite
+
+        report = run_controls_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_controls(report))
+        return 0 if report["passed"] else 1
+
+    if suite == "controls":
+        from .controls import format_controls, run_controls_suite
+
+        report = run_controls_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_controls(report))
+        return 0 if report["passed"] else 1
+
     mode = getattr(args, "mode", None)
     if mode == "gate":
         import json
@@ -1233,6 +1257,99 @@ def _audit_traces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_writes(args: argparse.Namespace) -> int:
+    """Answer "why was this written / why was it dropped" from the table."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        rows = repository.list_write_decisions(
+            tenant_id=args.tenant,
+            action=args.decision_action,
+            memory_id=args.memory,
+            limit=args.limit,
+        )
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("no write decisions")
+        return 0
+    print(
+        f"{'created':>10}  {'action':<10} {'reason':<24} {'turn':>4}  {'memory':<20} text"
+    )
+    for row in rows:
+        print(
+            "{:>10.0f}  {:<10} {:<24} {:>4}  {:<20} {}".format(
+                float(row["created_at"]),
+                row["action"],
+                row["reason_code"],
+                int(row.get("source_turn") or 0),
+                str(row.get("memory_id") or "-"),
+                str(row.get("text") or "")[:70],
+            )
+        )
+    return 0
+
+
+def _episodes(args: argparse.Namespace) -> int:
+    """Print boundaries read back from ``episodes``, or rebuild them."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .service import App
+
+    if args.action not in ("list", "rebuild"):
+        print("usage: lares episodes list|rebuild --conversation <id>", file=sys.stderr)
+        return 2
+    repository = build_repository(Config.from_env())
+    try:
+        app = App(repository=repository)
+        if args.action == "rebuild":
+            kwargs: Dict[str, Any] = {}
+            if args.gap_seconds is not None:
+                kwargs["gap_seconds"] = args.gap_seconds
+            if args.max_turns is not None:
+                kwargs["max_turns"] = args.max_turns
+            built = app.rebuild_episodes(
+                args.conversation,
+                tenant_id=args.tenant,
+                character_id=args.character,
+                branch_id=args.branch,
+                **kwargs,
+            )
+            if not args.json:
+                print(
+                    f"rebuilt {len(built['episodes'])} episode(s), "
+                    f"linked {built['linked']} relic(s)"
+                )
+        rows = repository.list_episodes(args.conversation, args.tenant)
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("no episodes")
+        return 0
+    for row in rows:
+        print(
+            "{ordinal:>3}  turns {turn_start}-{turn_end}  {started_at:.0f}..{ended_at:.0f}  {boundary_reason}".format(
+                ordinal=int(row["ordinal"]),
+                turn_start=int(row["turn_start"]),
+                turn_end=int(row["turn_end"]),
+                started_at=float(row["started_at"]),
+                ended_at=float(row["ended_at"]),
+                boundary_reason=row["boundary_reason"],
+            )
+        )
+    return 0
+
+
 def _audit_retrieval(args: argparse.Namespace) -> int:
     """Print the exact retrieval snapshot behind one turn."""
 
@@ -1491,7 +1608,7 @@ def _memory_undo(args: argparse.Namespace) -> int:
         result = undo_last_write(repository, character_id=args.character)
     except UndoError as error:
         if args.json:
-            print(json.dumps(error.to_dict(), sort_keys=True))
+            print(json.dumps(error.to_payload(), sort_keys=True))
         else:
             print(f"error: {error.code}: {error.message}", file=sys.stderr)
         return 3 if error.code == UNDO_EXPIRED else 2
@@ -1516,6 +1633,96 @@ def _memory_undo(args: argparse.Namespace) -> int:
             )
         )
     return 0
+
+
+def _memory_bulk(args: argparse.Namespace) -> int:
+    """Preview or apply a bulk patch/delete through the service (#358).
+
+    The preview prints the signed token and exits 2: nothing is written until
+    the same command is re-run with ``--confirm TOKEN``. The apply path calls
+    the very service method the HTTP route calls, so the CLI cannot drift from
+    the API contract.
+    """
+
+    from .config import Config
+    from .errors import LaresError
+    from .factory import build_app
+
+    config = Config.from_env()
+    app = build_app(config)
+    try:
+        if args.confirm:
+            token = args.confirm
+            if args.patch_file:
+                operation = "patch"
+            elif args.delete:
+                operation = "delete"
+            else:
+                print(
+                    "error: --confirm needs --patch or --delete to name the operation",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                result = app.bulk_memories({"token": token}, operation)
+            except LaresError as error:
+                if args.json:
+                    print(json.dumps(error.to_payload(), sort_keys=True))
+                else:
+                    print(f"error: {error.code}: {error.message}", file=sys.stderr)
+                if error.status == 409 or error.code == "preview_stale":
+                    return 3
+                return 4
+            if args.json:
+                print(json.dumps(result, sort_keys=True))
+            else:
+                for row in result["results"]:
+                    print("{}: {}".format(row["id"], row["status"]))
+                print("token consumed: yes")
+                if result.get("undo_token"):
+                    print("undo token: " + result["undo_token"])
+            return 0
+
+        if args.patch_file:
+            try:
+                with open(args.patch_file, encoding="utf-8") as handle:
+                    patch = json.load(handle)
+            except (OSError, ValueError) as error:
+                print(f"error: cannot read patch file: {error}", file=sys.stderr)
+                return 2
+            payload = {"operation": "patch", "ids": args.ids, "patch": patch}
+        elif args.delete:
+            payload = {"operation": "delete", "ids": args.ids}
+        else:
+            print("error: pass --patch FILE or --delete", file=sys.stderr)
+            return 2
+        try:
+            preview = app.preview_bulk_memories(payload)
+        except LaresError as error:
+            if args.json:
+                print(json.dumps(error.to_payload(), sort_keys=True))
+            else:
+                print(f"error: {error.code}: {error.message}", file=sys.stderr)
+            return 4
+        if args.json:
+            print(json.dumps(preview, sort_keys=True))
+        else:
+            print(
+                "preview: {} {} matched, {} skipped{}".format(
+                    preview["matched"],
+                    preview["operation"],
+                    len(preview["skipped"]),
+                    " (truncated)" if preview["truncated"] else "",
+                )
+            )
+            for diff in preview["diffs"]:
+                print("  {}: {}".format(diff["id"], diff["after"]["status"]))
+            if preview["skipped"]:
+                print("  skipped: " + ", ".join(preview["skipped"]))
+            print("confirm with: --confirm " + preview["token"])
+        return 2
+    finally:
+        app.repo.close()
 
 
 def _parse_metrics(pairs):
@@ -1578,6 +1785,46 @@ def _evidence(args: argparse.Namespace) -> int:
         return 1
 
 
+def _audit_memory(args: argparse.Namespace) -> int:
+    """List memory activity recorded for one user, newest first."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        events = repository.list_events(
+            owner_id=str(args.user), limit=max(0, int(args.limit))
+        )
+    finally:
+        repository.close()
+    rows = [
+        event
+        for event in events
+        if str(event.get("type") or "").startswith("memory.")
+    ]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    print(f"user        {args.user}")
+    print(f"events      {len(rows)}")
+    for event in rows:
+        payload = event.get("payload") or {}
+        ids = payload.get("ids") or []
+        if not ids and payload.get("id"):
+            ids = [payload["id"]]
+        print(
+            "{}  {:<24} actor={} ids={} decision={}".format(
+                int(event.get("created_at") or 0),
+                event.get("type"),
+                payload.get("user_id") or payload.get("updated_by") or "-",
+                ",".join(str(item) for item in ids[:5]) or "-",
+                payload.get("decision_id") or "-",
+            )
+        )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -1602,7 +1849,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("--current", default=None)
     bench_parser.add_argument(
         "--suite",
-        choices=["adversarial", "multilingual", "long-horizon", "memory"],
+        choices=["adversarial", "multilingual", "long-horizon", "memory", "controls"],
         default=None,
     )
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
@@ -1782,6 +2029,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--character", default=None, help="only consider this character's memories"
     )
     memory_undo_parser.add_argument("--json", action="store_true")
+    memory_bulk_parser = memory_sub.add_parser(
+        "bulk",
+        help="preview then apply a bulk patch or delete with a signed token",
+        description=(
+            "Preview a bulk patch or delete of explicit ids. The preview writes "
+            "nothing and prints a signed token; re-run the same command with "
+            "--confirm TOKEN to apply it. A stale preview (a row changed in "
+            "between) aborts the whole call: exit 3 `preview_stale`, nothing "
+            "written. A token that is invalid, expired, or minted for another "
+            "operation exits 4. A deleted row is tombstoned with a 24h undo "
+            "token."
+        ),
+    )
+    memory_bulk_parser.add_argument(
+        "--patch",
+        dest="patch_file",
+        default=None,
+        metavar="FILE",
+        help="JSON object with text, importance and/or pinned",
+    )
+    memory_bulk_parser.add_argument(
+        "--delete", action="store_true", help="tombstone every named id"
+    )
+    memory_bulk_parser.add_argument(
+        "--ids", default=None, help="comma-separated memory ids to preview"
+    )
+    memory_bulk_parser.add_argument(
+        "--confirm", default=None, metavar="TOKEN", help="apply this preview token"
+    )
+    memory_bulk_parser.add_argument("--json", action="store_true")
 
     usage_parser = subparsers.add_parser(
         "usage", help="report token and cost totals from the usage ledger"
@@ -1915,6 +2192,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_retrieval_parser.add_argument("--turn", required=True)
     audit_retrieval_parser.add_argument("--json", action="store_true")
 
+    audit_memory_parser = audit_sub.add_parser(
+        "memory", help="every memory edit, deletion, undo, and actor for a user"
+    )
+    audit_memory_parser.add_argument("--user", required=True)
+    audit_memory_parser.add_argument("--limit", type=int, default=200)
+    audit_memory_parser.add_argument("--json", action="store_true")
+
 
 
     audit_decisions_parser = audit_sub.add_parser(
@@ -2000,7 +2284,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_webhooks_parser.add_argument("--tenant", default=None)
     audit_webhooks_parser.add_argument("--limit", type=int, default=100)
     audit_webhooks_parser.add_argument("--json", action="store_true")
+    audit_writes_parser = audit_sub.add_parser(
+        "writes", help="why a relic was written, superseded, or dropped"
+    )
+    audit_writes_parser.add_argument("--tenant", default=None)
+    audit_writes_parser.add_argument(
+        "--decision",
+        dest="decision_action",
+        default=None,
+        choices=("written", "skipped", "superseded", "rejected"),
+    )
+    audit_writes_parser.add_argument("--memory", default=None)
+    audit_writes_parser.add_argument("--limit", type=int, default=200)
+    audit_writes_parser.add_argument("--json", action="store_true")
 
+    episodes_parser = subparsers.add_parser(
+        "episodes", help="read or rebuild deterministic episode boundaries"
+    )
+    episodes_sub = episodes_parser.add_subparsers(dest="action")
+    episodes_list_parser = episodes_sub.add_parser(
+        "list", help="episode boundaries for one conversation"
+    )
+    episodes_list_parser.add_argument("--conversation", required=True)
+    episodes_list_parser.add_argument("--tenant", default=None)
+    episodes_list_parser.add_argument("--json", action="store_true")
+    episodes_rebuild_parser = episodes_sub.add_parser(
+        "rebuild", help="recompute boundaries and relink relics"
+    )
+    episodes_rebuild_parser.add_argument("--conversation", required=True)
+    episodes_rebuild_parser.add_argument("--tenant", default=None)
+    episodes_rebuild_parser.add_argument("--character", default=None)
+    episodes_rebuild_parser.add_argument("--branch", default="main")
+    episodes_rebuild_parser.add_argument("--gap-seconds", type=float, default=None)
+    episodes_rebuild_parser.add_argument("--max-turns", type=int, default=None)
+    episodes_rebuild_parser.add_argument("--json", action="store_true")
     eval_parser = subparsers.add_parser(
         "eval",
         help="read the eval registry: suites, fixture hashes, thresholds, last run",
@@ -2355,8 +2672,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "webhooks":
             return _audit_webhooks(args)
+        if args.action == "writes":
+            return _audit_writes(args)
+
+        if args.action == "memory":
+            return _audit_memory(args)
+
         audit_parser.print_help()
         return 2
+
+    if args.command == "episodes":
+        return _episodes(args)
 
     if args.command == "eval":
         if args.action == "registry":
@@ -2370,6 +2696,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "memory":
         if args.action == "undo":
             return _memory_undo(args)
+        if args.action == "bulk":
+            args.ids = [
+                item.strip() for item in (args.ids or "").split(",") if item.strip()
+            ]
+            return _memory_bulk(args)
         memory_parser.print_help()
         return 2
 

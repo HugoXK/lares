@@ -161,6 +161,60 @@ def _seed(repo, tag: str):
         )
     )
     repo.save_embedding(memory, "test", [0.1, 0.2])
+    # P12a rows: the episode belongs to this conversation, one link names the
+    # subject's memory, and one write decision judged that memory's candidate.
+    repo.save_episode(
+        {
+            "id": "ep-" + tag,
+            "tenant_id": "default",
+            "conversation_id": conversation,
+            "character_id": character,
+            "branch_id": "main",
+            "ordinal": 0,
+            "started_at": 1.0,
+            "ended_at": 1.0,
+            "turn_start": 1,
+            "turn_end": 1,
+            "boundary_reason": "conversation_start",
+            "meta": {"turn_count": 1},
+        }
+    )
+    repo.link_episode_memory("ep-" + tag, memory)
+    repo.save_write_decision(
+        {
+            "id": "wd-" + tag,
+            "tenant_id": "default",
+            "character_id": character,
+            "branch_id": "main",
+            "memory_id": memory,
+            "action": "written",
+            "reason_code": "new",
+            "text": "subject memory",
+            "scores": {},
+            "source_turn": 1,
+            "created_at": 1.0,
+        }
+    )
+    # A rejected decision was judged before any write, so it has no memory to
+    # be reached by; it still quotes the candidate text and carries the
+    # conversation and user that must erase it.
+    repo.save_write_decision(
+        {
+            "id": "wd-rejected-" + tag,
+            "tenant_id": "default",
+            "character_id": character,
+            "branch_id": "main",
+            "memory_id": None,
+            "conversation_id": conversation,
+            "user_id": user,
+            "action": "rejected",
+            "reason_code": "empty_text",
+            "text": user + "-private",
+            "scores": {},
+            "source_turn": 1,
+            "created_at": 1.0,
+        }
+    )
     repo.save_relationship(
         {
             "character_id": character,
@@ -347,6 +401,15 @@ def _seed(repo, tag: str):
             "payload": {"user_id": user},
         }
     )
+    repo.save_memory_pattern(
+        {
+            "tenant_id": "default",
+            "user_id": user,
+            "pattern": "private topic " + tag,
+            "created_at": 1.0,
+            "meta": {"source": "coverage"},
+        }
+    )
     return user, character, conversation, memory
 
 
@@ -374,6 +437,7 @@ def _assert_erased(test, repo, ids) -> None:
             # ``outbox_offset_recorded`` rather than through a second counter.
 
     test.assertEqual(repo.get_embeddings([memory]), {})
+    test.assertEqual(repo.list_memory_patterns(user_id=user), [])
     test.assertEqual(repo.list_messages(conversation), [])
     test.assertEqual(
         [item for item in repo.list_conversations() if item["user_id"] == user],
@@ -409,6 +473,17 @@ def _assert_erased(test, repo, ids) -> None:
     test.assertFalse(repo.outbox_offset_recorded("probe", "obx-" + user[2:]))
     test.assertEqual(repo.list_turn_traces(user_id=user), [])
     test.assertEqual(repo.list_turn_retrievals(user_id=user), [])
+    tag = user[2:]
+    remaining = repo.list_write_decisions(tenant_id="default", limit=10_000)
+    test.assertEqual(
+        [
+            row
+            for row in remaining
+            if row["id"] in {"wd-" + tag, "wd-rejected-" + tag}
+        ],
+        [],
+    )
+    test.assertGreaterEqual(erased["write_decisions"], 2)
 
 
 class InventoryGuardTests(unittest.TestCase):
@@ -934,6 +1009,7 @@ TRUNCATED_SECTIONS = {
     "usage": False,
     "traces": False,
     "retrievals": False,
+    "patterns": False,
 }
 
 

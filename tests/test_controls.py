@@ -7,23 +7,107 @@ import json
 import os
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
 from lares import cli
+from lares.auth import (
+    ControlTokenExpired,
+    ControlTokenInvalid,
+    authenticate,
+    sign_control,
+    verify_control,
+)
 from lares.controls import (
     UNDO_EXPIRED,
     UNDO_NOTHING,
     UNDO_WINDOW_SECONDS,
     UndoError,
+    format_controls,
+    match_topic,
     normalize_pattern,
     pattern_matches,
     pattern_tokens,
     pattern_warning,
+    restore_tombstone,
+    run_controls_suite,
+    soft_delete,
     undo_last_write,
     write_memory,
 )
-from lares.memory import Memory, new_memory, tombstone
+from lares.memory import Memory, new_memory, tokens, tombstone
 from lares.repository import InMemoryRepository, SqliteRepository
+
+
+def memory(text, *, status="active", created_at=1.0, keywords=None):
+    return Memory(
+        id="mem_" + uuid.uuid4().hex,
+        kind="fact",
+        text=text,
+        keywords=list(keywords if keywords is not None else tokens(text)),
+        created_at=created_at,
+        status=status,
+    )
+
+class ControlTokenTests(unittest.TestCase):
+    """#358: the ``c1.`` token a bulk preview hands back, and nothing more."""
+
+    def test_a_signed_token_round_trips_its_payload(self):
+        token, expires_at = sign_control(
+            {"op": "patch", "ids": ["mem_a", "mem_b"]}, "secret", ttl=60, now=1000
+        )
+        self.assertTrue(token.startswith("c1."))
+        self.assertEqual(expires_at, 1060)
+        claims = verify_control(token, "secret", now=1001)
+        self.assertEqual(claims["op"], "patch")
+        self.assertEqual(claims["ids"], ["mem_a", "mem_b"])
+        self.assertEqual((claims["iat"], claims["exp"]), (1000, 1060))
+
+    def test_the_ttl_is_set_by_the_signer_not_the_payload(self):
+        token, expires_at = sign_control(
+            {"op": "delete", "exp": 9999999999}, "secret", ttl=30, now=1000
+        )
+        self.assertEqual(expires_at, 1030)
+        self.assertEqual(verify_control(token, "secret", now=1000)["exp"], 1030)
+
+    def test_a_tampered_body_fails_the_signature(self):
+        token, _ = sign_control({"op": "patch", "ids": ["mem_a"]}, "secret", now=1000)
+        prefix, body, signature = token.split(".")
+        forged = prefix + "." + body[:-2] + ("AA" if body[-2:] != "AA" else "BB") + "."
+        forged += signature
+        with self.assertRaises(ControlTokenInvalid) as caught:
+            verify_control(forged, "secret", now=1001)
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code), (400, "invalid_token")
+        )
+
+    def test_a_token_signed_with_another_secret_is_invalid(self):
+        token, _ = sign_control({"op": "patch"}, "secret", now=1000)
+        with self.assertRaises(ControlTokenInvalid):
+            verify_control(token, "another-secret", now=1000)
+
+    def test_an_expired_token_raises_its_own_error(self):
+        token, _ = sign_control({"op": "patch"}, "secret", ttl=30, now=1000)
+        with self.assertRaises(ControlTokenExpired) as caught:
+            verify_control(token, "secret", now=1031)
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code), (410, "preview_expired")
+        )
+        self.assertNotIsInstance(caught.exception, ControlTokenInvalid)
+
+    def test_a_malformed_token_is_invalid(self):
+        for bad in ("", "nope", "c1.only-two", "c1.a.b.c", "v1.a.b"):
+            with self.subTest(token=bad):
+                with self.assertRaises(ControlTokenInvalid):
+                    verify_control(bad, "secret", now=1000)
+
+    def test_a_control_token_never_authenticates(self):
+        token, _ = sign_control({"sub": "admin", "roles": ["admin"]}, "secret", now=1000)
+        with self.assertRaises(Exception) as caught:
+            authenticate(
+                {"Authorization": "Bearer " + token}, auth_secret="secret"
+            )
+        self.assertEqual(getattr(caught.exception, "status", None), 401)
 
 
 class PatternNormalizeTests(unittest.TestCase):
@@ -231,6 +315,94 @@ class MemoryUndoCliTests(unittest.TestCase):
                 self.assertIsNone(repository.get_memory(memory.id))
             finally:
                 repository.close()
+
+
+class TopicTests(unittest.TestCase):
+    def test_short_topic_uses_containment(self):
+        memories = [
+            memory("I prefer tea over coffee.", created_at=1.0),
+            memory("I adopted a cat named Miso.", created_at=2.0),
+        ]
+        matched = match_topic(memories, "tea")
+        self.assertEqual(len(matched), 1)
+        self.assertIn("tea", matched[0]["text"])
+        self.assertEqual(matched[0]["components"]["containment"], 1.0)
+        self.assertGreaterEqual(matched[0]["score"], 0.34)
+
+    def test_topic_skips_inactive_rows(self):
+        memories = [
+            memory("I prefer tea.", status="tombstoned"),
+            memory("I moved to Kyoto.", created_at=2.0),
+        ]
+        matched = match_topic(memories, "Kyoto")
+        self.assertEqual([row["text"] for row in matched], ["I moved to Kyoto."])
+
+    def test_topic_limit(self):
+        memories = [
+            memory("I moved to Kyoto in spring.", created_at=1.0),
+            memory("My Kyoto apartment has a garden.", created_at=3.0),
+        ]
+        matched = match_topic(memories, "Kyoto", limit=1)
+        self.assertEqual(len(matched), 1)
+        self.assertIn("Kyoto", matched[0]["text"])
+
+    def test_optional_embedding_can_strengthen_a_match(self):
+        target = memory("I moved to Kyoto last spring.")
+        other = memory("I adopted a cat named Miso.")
+        matched = match_topic(
+            [target, other],
+            "Kyoto",
+            topic_vector=[1.0, 0.0],
+            embeddings={target.id: [1.0, 0.0], other.id: [0.0, 1.0]},
+        )
+        self.assertEqual([row["id"] for row in matched], [target.id])
+        self.assertEqual(matched[0]["components"]["dense"], 1.0)
+
+
+class TombstoneTests(unittest.TestCase):
+    def test_soft_delete_and_restore_roundtrip_exactly(self):
+        item = memory("I prefer tea over coffee.")
+        item.meta.update({"character_id": "lar_1", "revision": 4})
+        before = copy.deepcopy(item.to_dict())
+        soft_delete(item, token="token", now=10.0, actor="actor")
+        self.assertEqual(item.status, "tombstoned")
+        self.assertEqual(item.meta["undo_expires_at"], 10.0 + UNDO_WINDOW_SECONDS)
+        self.assertTrue(restore_tombstone(item, now=10.0 + 60))
+        self.assertEqual(item.to_dict(), before)
+
+    def test_restore_refuses_after_window(self):
+        item = memory("I prefer tea.")
+        original = copy.deepcopy(item.to_dict())
+        soft_delete(item, token="token", now=10.0)
+        self.assertFalse(
+            restore_tombstone(item, now=10.0 + UNDO_WINDOW_SECONDS + 1)
+        )
+        self.assertEqual(item.status, "tombstoned")
+        self.assertNotEqual(item.to_dict(), original)
+
+    def test_restore_refuses_non_tombstone(self):
+        self.assertFalse(restore_tombstone(memory("active"), now=10.0))
+        legacy = memory("legacy")
+        legacy.status = "tombstoned"
+        self.assertFalse(restore_tombstone(legacy, now=10.0))
+
+
+class ControlsSuiteTests(unittest.TestCase):
+    def test_suite_passes_and_reports_every_metric(self):
+        report = run_controls_suite()
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["cases"], 14)
+        self.assertEqual(report["precision"], 1.0)
+        self.assertEqual(report["recall"], 1.0)
+        self.assertEqual(report["pattern_accuracy"], 1.0)
+        self.assertEqual(report["undo_rate"], 1.0)
+        self.assertGreater(report["true_positive"], 0)
+        self.assertGreater(report["true_negative"], 0)
+
+    def test_format_renders_status(self):
+        text = format_controls(run_controls_suite())
+        self.assertIn("controls", text)
+        self.assertIn("result     PASS", text)
 
 
 if __name__ == "__main__":

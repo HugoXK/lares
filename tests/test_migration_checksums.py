@@ -42,14 +42,14 @@ class ChecksumMigrationTests(unittest.TestCase):
         )
         self.assertEqual(
             [int(row["version"]) for row in rows],
-            list(range(1, 15)),
+            list(range(1, 16)),
         )
         self.assertEqual({len(row["checksum"]) for row in rows}, {64})
         self.assertEqual(
             [row["checksum"] for row in rows],
             [
                 migration_checksum(MIGRATION_STEPS[n])
-                for n in range(1, 15)
+                for n in range(1, 16)
             ],
         )
         # #242 F2: that comparison is constant-vs-constant, so it stays green
@@ -79,7 +79,12 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[13]["checksum"],
             "c80f28143aeaa70fffa71ce6ce1757a8c262ec0cfbf274cc101530b27e3d4cb5",
         )
-        self.assertEqual(SCHEMA_VERSION, 14)
+        # v15 (#12/#11/#14): the memory timeline, write log and episodes step.
+        self.assertEqual(
+            rows[14]["checksum"],
+            "56754ebc64e2233804efbe356f48e10909dea949024ab5f9de2294604feadedb",
+        )
+        self.assertEqual(SCHEMA_VERSION, 15)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):
@@ -135,8 +140,8 @@ class ChecksumMigrationTests(unittest.TestCase):
         ), contextlib.redirect_stdout(buffer):
             self.assertEqual(cli.main(["db", "check"]), 0)
         report = buffer.getvalue()
-        self.assertIn("'schema_version': 14", report)
-        self.assertIn("'latest_version': 14", report)
+        self.assertIn("'schema_version': 15", report)
+        self.assertIn("'latest_version': 15", report)
         self.assertIn("'pending_steps': 0", report)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", report)
         self.assertIn("'checksum': 'drift'", report)
@@ -155,7 +160,7 @@ class ChecksumMigrationTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual(
             [row["checksum"] for row in repo.schema_status()["migrations"]],
-            ["unverified"] * 14,
+            ["unverified"] * 15,
         )
 
     def test_existing_checksum_column_is_not_re_added(self):
@@ -176,7 +181,7 @@ class ChecksumMigrationTests(unittest.TestCase):
         ]
         self.assertEqual(columns.count("checksum"), 1)
         verdicts = [row["checksum"] for row in repo.schema_status()["migrations"]]
-        self.assertEqual(verdicts, ["ok"] * 14)
+        self.assertEqual(verdicts, ["ok"] * 15)
 
     def test_empty_checksum_is_drift_not_unverified(self):
         SqliteRepository(self.path).close()
@@ -290,6 +295,10 @@ class PostgresChecksumTests(unittest.TestCase):
         self.assertEqual(
             recorded[14],
             "88f6df264b1c61b9f1e7dc7d44ffcdcdb9b2570e891c3b2da3c51f0c0ae48395",
+        )
+        self.assertEqual(
+            recorded[15],
+            "9eceda4e9ac8cf62321dd41fbcc7f4af6669c5c4955777f043f5a36eda5f299d",
         )
 
     def test_reopen_restores_the_v5_v6_indexes_after_a_drop(self):

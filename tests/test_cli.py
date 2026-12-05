@@ -59,7 +59,7 @@ class CliTests(unittest.TestCase):
             code = cli.main(["db", "check"])
         self.assertEqual(code, 0)
         output = buffer.getvalue()
-        self.assertIn("'schema_version': 14", output)
+        self.assertIn("'schema_version': 15", output)
         self.assertIn("'pending_steps': 0", output)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
 
@@ -198,6 +198,36 @@ class TraceCliTests(unittest.TestCase):
     def test_audit_retrieval_missing_turn_exits_2(self):
         code, _ = self._run(["audit", "retrieval", "--turn", "missing:1"])
         self.assertEqual(code, 2)
+
+    def test_audit_memory_lists_the_subjects_activity(self):
+        code, output = self._run(
+            ["audit", "memory", "--user", "keeper", "--json"]
+        )
+        self.assertEqual(code, 0)
+        events = json.loads(output)
+        self.assertTrue(events)
+        self.assertTrue(all(event["type"].startswith("memory.") for event in events))
+        self.assertIn("memory.written", [event["type"] for event in events])
+
+    def test_audit_memory_text_renders_actor_and_ids(self):
+        code, output = self._run(["audit", "memory", "--user", "keeper"])
+        self.assertEqual(code, 0)
+        self.assertIn("user        keeper", output)
+        self.assertIn("memory.written", output)
+
+    def test_bench_controls_passes_the_gate(self):
+        code, output = self._run(["bench", "--suite", "controls"])
+        self.assertEqual(code, 0)
+        self.assertIn("controls", output)
+        self.assertIn("result     PASS", output)
+
+    def test_bench_controls_json_reports_metrics(self):
+        code, output = self._run(["bench", "--suite", "controls", "--json"])
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["undo_rate"], 1.0)
+        self.assertEqual(report["pattern_accuracy"], 1.0)
 
 
 class OutboxDispatchCliTests(unittest.TestCase):
@@ -372,3 +402,123 @@ class RedactDsnTests(unittest.TestCase):
             json.loads(output)["database"],
             "postgresql://alice:***@db.internal:5432/lares",
         )
+
+
+class MemoryBulkCliTests(unittest.TestCase):
+    """``lares memory bulk`` previews then applies through the service (#358)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        self.env = {
+            "LARES_DATABASE_URL": "sqlite:///" + self.path,
+            "LARES_AUTH_SECRET": "cli-secret",
+        }
+        repository = SqliteRepository(self.path)
+        app = App(repository=repository)
+        character = app.create_character(
+            {"name": "Aurelia", "system_prompt": "You are Aurelia."}
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        app.post_message(
+            conversation["id"], {"text": "I prefer tea over coffee."}
+        )
+        app.post_message(
+            conversation["id"], {"text": "I adopted a cat named Miso."}
+        )
+        self.ids = [memory["id"] for memory in app.list_memories(character["id"])]
+        repository.close()
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env, clear=False), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _rows(self):
+        repository = SqliteRepository(self.path)
+        self.addCleanup(repository.close)
+        return {
+            memory.id: memory
+            for memory in repository.list_memories(include_all=True)
+        }
+
+    def test_preview_exits_2_and_writes_nothing(self):
+        before = {key: row.status for key, row in self._rows().items()}
+        code, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", ",".join(self.ids)]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("confirm with: --confirm c1.", output)
+        self.assertEqual({key: row.status for key, row in self._rows().items()}, before)
+
+    def test_confirm_applies_the_previewed_delete(self):
+        _, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", ",".join(self.ids), "--json"]
+        )
+        token = json.loads(output)["token"]
+        code, output, _ = self._run(
+            [
+                "memory",
+                "bulk",
+                "--delete",
+                "--ids",
+                ",".join(self.ids),
+                "--confirm",
+                token,
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, output)
+        result = json.loads(output)
+        self.assertEqual(result["operation"], "delete")
+        self.assertEqual(
+            [row["status"] for row in result["results"]], ["deleted"] * len(self.ids)
+        )
+        self.assertTrue(result["undo_token"])
+        self.assertTrue(
+            all(row.status == "tombstoned" for row in self._rows().values())
+        )
+
+    def test_a_stale_preview_exits_3_and_writes_nothing(self):
+        _, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", ",".join(self.ids), "--json"]
+        )
+        token = json.loads(output)["token"]
+        repository = SqliteRepository(self.path)
+        app = App(repository=repository)
+        app.correct_memory(self.ids[0], {"text": "I prefer cocoa now."})
+        repository.close()
+
+        code, output, _ = self._run(
+            [
+                "memory",
+                "bulk",
+                "--delete",
+                "--ids",
+                ",".join(self.ids),
+                "--confirm",
+                token,
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 3, output)
+        self.assertEqual(json.loads(output)["error"]["code"], "preview_stale")
+        self.assertEqual(self._rows()[self.ids[1]].status, "active")
+
+    def test_a_token_for_another_operation_exits_4(self):
+        _, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", ",".join(self.ids), "--json"]
+        )
+        token = json.loads(output)["token"]
+        patch_path = os.path.join(self.tmp.name, "patch.json")
+        with open(patch_path, "w", encoding="utf-8") as handle:
+            json.dump({"pinned": True}, handle)
+
+        code, output, _ = self._run(
+            ["memory", "bulk", "--patch", patch_path, "--confirm", token, "--json"]
+        )
+        self.assertEqual(code, 4, output)
+        self.assertEqual(json.loads(output)["error"]["code"], "invalid_token")

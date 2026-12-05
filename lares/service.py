@@ -37,18 +37,48 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import __version__, dsar, openai_compat
 from .auth import (
     ROLES,
+    ControlTokenExpired,
     authenticate,
     current_principal,
     current_tenant,
     require_role,
     reset_principal,
     set_principal,
+    sign_control,
     sign_session,
+    verify_control,
+)
+from .controls import (
+    FORGET_TOPIC_MAX_CANDIDATES,
+    FORGET_TOPIC_POLICY,
+    FORGET_TOPIC_POLICY_VERSION,
+    FORGET_TOPIC_THRESHOLD,
+    MAX_PATTERN_LENGTH,
+    MAX_PATTERN_TOKENS,
+    PATTERN_POLICY,
+    PATTERN_POLICY_VERSION,
+    UNDO_POLICY,
+    UNDO_POLICY_VERSION,
+    UNDO_WINDOW_SECONDS,
+    match_topic,
+    normalize_pattern,
+    pattern_matches,
+    pattern_tokens,
+    pattern_warning,
+    restore_tombstone,
+    soft_delete,
 )
 from .decision import DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
-from .errors import ApiError, Forbidden, LaresError
-from .extract import extract_memories
+from .episodes import (
+    DEFAULT_GAP_SECONDS,
+    DEFAULT_MAX_TURNS,
+    build_episode_rows,
+    episode_for_turn,
+    episodes_enabled,
+)
+from .errors import ApiError, BadRequest, Forbidden, LaresError
+from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
     AMBIGUOUS_FLOOR,
     GROUNDING_POLICY,
@@ -66,15 +96,18 @@ from .maintenance import (
 from .memory import (
     DEFAULT_HALF_LIFE,
     KINDS,
+    SCOPES,
     Memory,
+    WriteDecision,
     WritePlan,
     fork,
+    memory_scope,
+    memory_scope_id,
     new_memory,
     plan_writes,
     resolve_candidate_text,
     retrieve_with_candidates,
     rollback,
-    tombstone,
 )
 from .memory import (
     score as memory_score,
@@ -111,7 +144,9 @@ from .validation import (
     MAX_USER_ID,
     ensure_allowed,
     optional_str,
+    require_dict,
     require_int,
+    require_list,
     require_number,
     require_str,
     validate_canon,
@@ -125,6 +160,12 @@ SUPPORT_REPLY = (
     "you trust right now. If you are in immediate danger, contact emergency "
     "services."
 )
+
+FORGET_TOPIC_PREVIEW_SAMPLES = 50
+FORGET_TOPIC_CONFIRM_TTL = 300
+MAX_FORGET_TOPIC_LENGTH = 200
+MAX_UNDO_TOKEN_LENGTH = 200
+MAX_DO_NOT_REMEMBER = 200
 
 POLICY_FALLBACK_REPLY = (
     "I'd rather not go there. Let's talk about something else — "
@@ -218,6 +259,18 @@ EMBEDDING_COOLDOWN = 60.0
 
 PLANS: Dict[str, float] = {"free": 0.0, "plus": 9.99, "pro": 19.99}
 
+# Bulk controls (#358). A bulk call names explicit ids, previews them, and only
+# then executes with a signed token that pins what the preview showed. The
+# numbers are the boundary the service enforces; the card fixes them so a
+# client can size one request without reading the implementation.
+BULK_MAX_IDS = 400
+BULK_MAX_MEMORIES = 200
+BULK_PREVIEW_SAMPLES = 20
+BULK_PREVIEW_DIFFS = 50
+BULK_CONFIRM_TTL = 300
+BULK_PATCH_FIELDS = ("text", "importance", "pinned")
+BULK_OPERATIONS = ("patch", "delete")
+
 # Prometheus label values must not carry user or tenant ids: the raw request
 # path yields one series per id (unbounded cardinality) and hands the id to any
 # scraper. This table mirrors the paths the HTTP handler serves on path parts:
@@ -234,7 +287,6 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "auth", "me"),
     ("v1", "chat", "completions"),
     ("v1", "admin", "stats"),
-    ("v1", "retrieve"),
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
@@ -249,6 +301,13 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "memories", "{memory_id}"),
     ("v1", "memories", "{memory_id}", "pin"),
     ("v1", "memories", "{memory_id}", "unpin"),
+    ("v1", "memories", "bulk"),
+    ("v1", "memories", "bulk", "preview"),
+    ("v1", "memories", "forget-topic"),
+    ("v1", "memories", "forget-topic", "preview"),
+    ("v1", "memories", "undo"),
+    ("v1", "memories", "do-not-remember"),
+    ("v1", "memories", "do-not-remember", "{pattern_id}"),
     ("v1", "dsar", "{user_id}", "export"),
     ("v1", "dsar", "{user_id}", "erase"),
     ("v1", "maintenance", "run"),
@@ -305,6 +364,10 @@ class ExtractionRecord:
     tenant_id: Optional[str] = None
     sampled: bool = True
     parent_span_id: Optional[str] = None
+    # The instant of the turn itself. A contradiction write happens
+    # before retrieval within the same turn, so the relic's window must
+    # start at the turn instant or the reply would not see it.
+    created_at: Optional[float] = None
 
 
 @dataclass
@@ -420,9 +483,12 @@ class App:
         policy_version: Optional[str] = None,
         model_version: Optional[str] = None,
         openai_models: Optional[Mapping[str, str]] = None,
-    ) -> None:
+        extractor: Optional[Extractor] = None,    ) -> None:
         self.token = token
         self.auth_secret = auth_secret
+        # Bulk/undo confirmations are signed even when the deployment runs
+        # without auth (local dev): an unauthenticated operator must not be able
+        # to forge a "confirmed" bulk delete by editing the request body.
         self.stripe_webhook_secret = stripe_webhook_secret
         self.webhook_tolerance = max(0, int(webhook_tolerance))
         self.oidc_verifier = oidc_verifier
@@ -451,6 +517,7 @@ class App:
         # configuration (``Config.policy_version`` / ``Config.model_name``) via
         # the factory; a directly constructed App falls back to the same
         # single sources rather than to a copy of the literal.
+        self.extractor: Extractor = extractor or HeuristicExtractor()
         self.policy_version = str(policy_version or GROUNDING_POLICY_VERSION)
         # Explicit model -> character mapping for the OpenAI-compatible
         # endpoint (#52). Deliberately in-process and tenant-scoped at lookup:
@@ -614,6 +681,7 @@ class App:
                 branch=branch,
                 query_embedding=query_embedding,
                 embeddings=embeddings,
+                as_of=now,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -900,7 +968,7 @@ class App:
 
     # --------------------------------------------------------------- extraction
     def _extraction_record(
-        self, context: Dict[str, Any], turn: int
+        self, context: Dict[str, Any], turn: int, now: Optional[float] = None
     ) -> ExtractionRecord:
         parent = current_trace()
         return ExtractionRecord(
@@ -914,6 +982,7 @@ class App:
             trace_id=current_trace_id(),
             tenant_id=current_tenant(),
             sampled=parent.sampled if parent is not None else True,
+            created_at=self.now() if now is None else float(now),
             parent_span_id=(
                 current_collector().current_span_id()
                 if current_collector() is not None
@@ -922,20 +991,74 @@ class App:
         )
 
     def _plan_extraction(self, record: ExtractionRecord) -> WritePlan:
-        """Plan the write pipeline without applying it."""
+        """Plan the write pipeline without applying it.
 
-        return plan_writes(
+        Do-not-remember rules are admission control, so they are applied to the
+        extracted candidates **before** reconciliation: a blocked candidate can
+        neither be written nor supersede an existing preference. Rejected rows
+        keep a hash and the rule id, never the candidate text.
+        """
+
+        candidates = self.extractor.extract(
+            record.text,
+            turn=record.turn,
+            source_id=record.source_id,
+        )
+        patterns = self._patterns_for_user(record.user_id)
+        kept: List[Dict[str, Any]] = []
+        rejected: List[Dict[str, Any]] = []
+        for candidate in candidates:
+            text = str(candidate.get("text") or "")
+            hit = next(
+                (
+                    rule
+                    for rule in patterns
+                    if pattern_matches(rule["pattern"], text)
+                ),
+                None,
+            )
+            if hit is None:
+                kept.append(candidate)
+            else:
+                rejected.append(
+                    {
+                        "reason": "do_not_remember",
+                        "pattern_id": hit["id"],
+                        "text_hash": hashlib.sha256(
+                            text.encode("utf-8")
+                        ).hexdigest(),
+                    }
+                )
+        plan = plan_writes(
             self.repo.list_memories(record.character_id, record.branch_id),
-            extract_memories(record.text),
+            kept,
             branch_id=record.branch_id,
             source_turn=record.turn,
             source_id=record.source_id,
-            created_at=self.now(),
+            created_at=(
+                record.created_at if record.created_at is not None else self.now()
+            ),
             meta={
                 "character_id": record.character_id,
                 "user_id": record.user_id,
             },
         )
+        plan.skipped.extend(rejected)
+        return plan
+
+    def _patterns_for_user(self, user_id: str) -> List[Dict[str, Any]]:
+        list_patterns = getattr(self.repo, "list_memory_patterns", None)
+        if list_patterns is None:
+            return []
+        try:
+            rows = list_patterns(
+                tenant_id=current_tenant(),
+                user_id=str(user_id),
+                limit=MAX_DO_NOT_REMEMBER,
+            )
+        except Exception:  # pragma: no cover - defensive adapter failure
+            return []
+        return [row for row in rows if isinstance(row, dict)]
 
     def _apply_plan(
         self, plan: WritePlan, record: ExtractionRecord
@@ -947,14 +1070,45 @@ class App:
             else contextlib.nullcontext()
         )
         with span_context as span:
-            for memory in plan.refreshed + plan.superseded + plan.writes:
+            for memory in plan.refreshed + plan.superseded:
                 self.repo.save_memory(memory)
+            saved: List[Memory] = []
+            for memory in plan.writes:
+                # A relic the pipeline claims came from this turn must carry
+                # the span it was read from (P08a). An adapter that breaks the
+                # contract costs that candidate, never the chat turn.
+                reason = evidence_error((memory.meta or {}).get("evidence"))
+                if reason is not None:
+                    plan.decisions = [
+                        decision
+                        for decision in plan.decisions
+                        if not (
+                            decision.action == "written"
+                            and decision.memory_id == memory.id
+                        )
+                    ]
+                    plan.decisions.append(
+                        WriteDecision(
+                            action="rejected",
+                            reason_code=reason,
+                            text=memory.text,
+                            scores={},
+                            source_turn=record.turn,
+                        )
+                    )
+                    continue
+                self.repo.save_memory(memory, require_evidence=True)
+                saved.append(memory)
+            plan.writes[:] = saved
+            self._record_write_decisions(plan, record)
+            self._link_episode_memories(record, plan.writes)
             self._embed_and_store(plan.writes)
 
             if plan.writes:
                 self._append_event(
                     "memory.written",
                     {
+                        "user_id": record.user_id,
                         "ids": [memory.id for memory in plan.writes],
                         "turn": record.turn,
                     },
@@ -965,16 +1119,50 @@ class App:
                 self._append_event(
                     "memory.superseded",
                     {
+                        "user_id": record.user_id,
                         "ids": [memory.id for memory in plan.superseded],
                         "reason": "contradiction",
                     },
                     session_id=record.conversation_id,
                 )
 
+            rejected = [
+                row
+                for row in plan.skipped
+                if row.get("reason") == "do_not_remember"
+            ]
+            if rejected:
+                self.metrics.inc(
+                    "lares_memory_rejected_total",
+                    labels={"reason": "do_not_remember"},
+                )
+                self._append_event(
+                    "memory.rejected",
+                    {
+                        "user_id": record.user_id,
+                        "reason": "do_not_remember",
+                        "count": len(rejected),
+                        "pattern_ids": sorted(
+                            {
+                                str(row.get("pattern_id"))
+                                for row in rejected
+                                if row.get("pattern_id")
+                            }
+                        ),
+                        "text_hashes": [
+                            str(row.get("text_hash"))
+                            for row in rejected
+                            if row.get("text_hash")
+                        ],
+                    },
+                    session_id=record.conversation_id,
+                )
+
             summary = {
                 "written": len(plan.writes),
-                "skipped": len(plan.skipped),
+                "skipped": len(plan.skipped) - len(rejected),
                 "superseded": len(plan.superseded),
+                "rejected": len(rejected),
             }
             if plan.writes or plan.skipped or plan.superseded:
                 self._append_event(
@@ -1103,6 +1291,237 @@ class App:
             created_at=self.now(),
         )
         record_decision(self.repo, decision, session_id=conversation_id)
+    def _record_write_decisions(self, plan: Any, record: ExtractionRecord) -> None:
+        """Persist one durable admission decision per candidate.
+
+        The table is the answer to "why was this written / why was it
+        dropped"; it is written in the same call as the write itself, so a
+        decision row can never describe a write that did not happen (or a
+        rejection that was silently retried).
+        """
+
+        tenant_id = record.tenant_id or current_tenant()
+        created_at = self.now()
+        for decision in plan.decisions:
+            self.repo.save_write_decision(
+                {
+                    "tenant_id": tenant_id,
+                    "character_id": record.character_id,
+                    "branch_id": record.branch_id,
+                    "memory_id": decision.memory_id,
+                    "conversation_id": record.conversation_id,
+                    "user_id": record.user_id,
+                    "action": decision.action,
+                    "reason_code": decision.reason_code,
+                    "text": decision.text,
+                    "scores": decision.scores,
+                    "supersedes": decision.supersedes,
+                    "source_turn": record.turn,
+                    "created_at": created_at,
+                }
+            )
+
+    # --------------------------------------------------------------- episodes
+    def ensure_episode(
+        self,
+        conversation_id: str,
+        turn: int,
+        record: Optional[ExtractionRecord] = None,
+        *,
+        tenant_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        branch_id: str = "main",
+        gap_seconds: float = DEFAULT_GAP_SECONDS,
+        max_turns: int = DEFAULT_MAX_TURNS,
+    ) -> Optional[Dict[str, Any]]:
+        """Segment the conversation and return the episode holding ``turn``.
+
+        Rebuilding is idempotent: the same message stream yields the same
+        rows and the same deterministic ids, so a rebuild reuses them instead
+        of growing the table. A rebuild only runs when the stored boundaries
+        differ from the computed ones.
+        """
+
+        if not episodes_enabled():
+            return None
+        if record is not None:
+            tenant_id = tenant_id or record.tenant_id
+            character_id = character_id or record.character_id
+            branch_id = record.branch_id
+        tenant = tenant_id or current_tenant()
+        rows = self._rebuild_episodes(
+            conversation_id,
+            tenant_id=tenant,
+            character_id=character_id,
+            branch_id=branch_id,
+            gap_seconds=gap_seconds,
+            max_turns=max_turns,
+        )["episodes"]
+        return episode_for_turn(rows, int(turn))
+
+    def _rebuild_episodes(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: str,
+        character_id: Optional[str],
+        branch_id: str,
+        gap_seconds: float = DEFAULT_GAP_SECONDS,
+        max_turns: int = DEFAULT_MAX_TURNS,
+    ) -> Dict[str, Any]:
+        messages = self.repo.list_messages(conversation_id)
+        rows = build_episode_rows(
+            conversation_id,
+            messages,
+            tenant_id=tenant_id,
+            character_id=character_id,
+            branch_id=branch_id,
+            gap_seconds=gap_seconds,
+            max_turns=max_turns,
+        )
+        existing = self.repo.list_episodes(conversation_id, tenant_id)
+
+        def signature(row: Dict[str, Any]) -> tuple:
+            return (
+                int(row["ordinal"]),
+                int(row["turn_start"]),
+                int(row["turn_end"]),
+                str(row["boundary_reason"]),
+            )
+
+        if [signature(row) for row in existing] != [signature(row) for row in rows]:
+            self.repo.delete_episodes(conversation_id, tenant_id)
+            for row in rows:
+                self.repo.save_episode(row)
+            # ``delete_episodes`` cascades into ``episode_memories``. The live
+            # path rebuilds on every appended turn (the last ``turn_end`` grows),
+            # so re-link every relic whose source message falls in the rebuilt
+            # ranges here instead of leaving only the current turn's links.
+            self._relink_episode_memories(
+                rows,
+                messages,
+                character_id=character_id,
+                branch_id=branch_id,
+            )
+        else:
+            rows = existing
+        return {"episodes": rows, "messages": messages}
+
+    def _relink_episode_memories(
+        self,
+        episodes: Sequence[Dict[str, Any]],
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        character_id: Optional[str],
+        branch_id: str,
+    ) -> int:
+        """Re-link relics to the episode whose turn range holds their source.
+
+        ``memory.source_id`` is the only durable link between a relic and the
+        message it came from, so a relic without one stays unlinked rather than
+        being guessed into an episode.
+        """
+
+        message_ids = {str(message.get("id")): message for message in messages}
+        if not message_ids:
+            return 0
+        pools = self.repo.list_memories(character_id, branch_id, include_all=True)
+        linked = 0
+        for row in episodes:
+            for message_id, message in message_ids.items():
+                turn = int(message.get("turn") or 0)
+                if not (int(row["turn_start"]) <= turn <= int(row["turn_end"])):
+                    continue
+                for memory in pools:
+                    if memory.source_id == message_id:
+                        self.repo.link_episode_memory(row["id"], memory.id)
+                        linked += 1
+        return linked
+
+    def _link_episode_memories(
+        self, record: ExtractionRecord, memories: Sequence[Memory]
+    ) -> None:
+        if not memories or not episodes_enabled():
+            return
+        episode = self.ensure_episode(record.conversation_id, record.turn, record)
+        if episode is None:
+            return
+        for memory in memories:
+            self.repo.link_episode_memory(episode["id"], memory.id)
+
+    def rebuild_episodes(
+        self,
+        conversation_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        branch_id: str = "main",
+        gap_seconds: float = DEFAULT_GAP_SECONDS,
+        max_turns: int = DEFAULT_MAX_TURNS,
+    ) -> Dict[str, Any]:
+        """Rebuild boundaries and relink relics to their episode.
+
+        Relinking uses ``memory.source_id``: the message id a relic was
+        extracted from is the only durable link between a relic and a turn, so
+        a relic whose source message is not in this conversation stays
+        unlinked rather than being guessed into an episode.
+        """
+
+        built = self._rebuild_episodes(
+            conversation_id,
+            tenant_id=tenant_id or current_tenant(),
+            character_id=character_id,
+            branch_id=branch_id,
+            gap_seconds=gap_seconds,
+            max_turns=max_turns,
+        )
+        linked = self._relink_episode_memories(
+            built["episodes"],
+            built["messages"],
+            character_id=character_id,
+            branch_id=branch_id,
+        )
+        return {"episodes": built["episodes"], "linked": linked}
+
+    # ---------------------------------------------------------- as-of reads
+    def retrieve_as_of(
+        self,
+        character_id: str,
+        branch: str,
+        text: str,
+        as_of: float,
+        *,
+        k: int = 4,
+        max_chars: int = 800,
+    ) -> Dict[str, Any]:
+        """Read the store as it was at ``as_of`` and rank against it.
+
+        A relic superseded after ``as_of`` is still eligible; one created after
+        it is not. Nothing is touched: a historical view must not move
+        ``last_accessed_at``.
+        """
+
+        try:
+            instant = float(as_of)
+        except (TypeError, ValueError):
+            raise BadRequest("as_of must be a finite number")
+        if instant != instant or instant in (float("inf"), float("-inf")):
+            raise BadRequest("as_of must be a finite number")
+        pool = self.repo.list_memories(character_id, branch, as_of=instant)
+        selected, candidates = retrieve_with_candidates(
+            pool,
+            text,
+            instant,
+            k=k,
+            max_chars=max_chars,
+            branch=branch,
+            as_of=instant,
+        )
+        return {
+            "as_of": instant,
+            "memories": [memory.to_dict() for memory in selected],
+            "candidates": candidates,
+        }
 
     def _apply_extraction(self, record: ExtractionRecord) -> Dict[str, Any]:
         """Run the agent-path write pipeline for one settled turn.
@@ -1141,7 +1560,7 @@ class App:
                 self._finish_trace(linked)
 
     def _contradiction_extraction(
-        self, context: Dict[str, Any], turn: int
+        self, context: Dict[str, Any], turn: int, now: Optional[float] = None
     ) -> Optional[Dict[str, Any]]:
         """Pre-apply a contradiction flip so the reply sees the store's view.
 
@@ -1152,7 +1571,7 @@ class App:
 
         if self.async_extraction:
             return None
-        record = self._extraction_record(context, turn)
+        record = self._extraction_record(context, turn, now)
         plan = self._plan_extraction(record)
         if not plan.superseded:
             return None
@@ -1807,7 +2226,7 @@ class App:
                 **self._no_claims(SUPPORT_REPLY),
             }
 
-        extraction = self._contradiction_extraction(context, context["turn"])
+        extraction = self._contradiction_extraction(context, context["turn"], now)
         candidates: List[Dict[str, Any]] = []
         used = self._retrieve_memories(
             context["character"]["id"],
@@ -1937,7 +2356,7 @@ class App:
             return handle
 
         with capture_trace(trace):
-            extraction = self._contradiction_extraction(context, context["turn"])
+            extraction = self._contradiction_extraction(context, context["turn"], now)
             candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
                 context["character"]["id"],
@@ -3045,10 +3464,38 @@ class App:
         character_id = memory.meta.get("character_id")
         if current_principal() and character_id:
             self._require_character(str(character_id))
-        tombstone(memory)
+        now = self.now()
+        token = uuid.uuid4().hex
+        actor = str(current_principal().get("sub") or "operator")
+        revision = int(memory.meta.get("revision") or 0)
+        soft_delete(memory, token=token, now=now, actor=actor)
+        memory.meta["previous_revision"] = revision
+        memory.meta["tombstone_reason"] = "delete"
+        memory.meta["revision"] = revision + 1
         self.repo.save_memory(memory)
-        self._append_event("memory.tombstoned", {"id": memory.id})
-        return {"memory": memory.to_dict()}
+        decision_id = hashlib.sha256(
+            (
+                f"{memory.id}:{token}:{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
+        self._append_event(
+            "memory.tombstoned",
+            {
+                "user_id": memory.meta.get("user_id"),
+                "actor": actor,
+                "id": memory.id,
+                "undo_token": token,
+                "policy": UNDO_POLICY,
+                "policy_version": UNDO_POLICY_VERSION,
+                "decision_id": decision_id,
+            },
+        )
+        return {
+            "memory": memory.to_dict(),
+            "undo_token": token,
+            "undo_expires_at": now + UNDO_WINDOW_SECONDS,
+            "decision_id": decision_id,
+        }
 
     def pin_memory(self, memory_id: str, *, pinned: bool) -> Dict[str, Any]:
         """Pin (or unpin) a relic. Pinned relics never decay."""
@@ -3069,6 +3516,902 @@ class App:
             "memory.pinned" if pinned else "memory.unpinned", {"id": memory.id}
         )
         return {"memory": memory.to_dict()}
+
+    # ----------------------------------------------------------- bulk controls
+    # #358: preview an explicit id list, then execute it with a token that pins
+    # what the preview showed. Every id passes the same character guard as the
+    # single-id routes, and the whole write happens after one pre-flight read.
+    def _bulk_secret(self) -> str:
+        if not self.auth_secret:
+            raise ApiError(
+                503,
+                "controls_unavailable",
+                "bulk controls need auth_secret: refusing to run an unsigned preview",
+            )
+        return str(self.auth_secret)
+
+    @staticmethod
+    def _bulk_state(memory: Memory) -> str:
+        """The canonical state a token pins: text, flags and provenance."""
+
+        state = {
+            "kind": memory.kind,
+            "text": memory.text,
+            "importance": float(memory.importance),
+            "status": memory.status,
+            "branch_id": memory.branch_id,
+            "source_turn": int(memory.source_turn or 0),
+            "source_id": memory.source_id,
+            "pinned": bool(memory.meta.get("pinned")),
+        }
+        return hashlib.sha256(
+            json.dumps(state, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    def _bulk_visible(self, memory: Memory) -> bool:
+        """The single-id guard, as a predicate: an invisible id is ``not_found``."""
+
+        character_id = memory.meta.get("character_id")
+        if not current_principal() or not character_id:
+            return True
+        try:
+            self._require_character(str(character_id))
+        except ApiError:
+            return False
+        return True
+
+    @staticmethod
+    def _bulk_ids(payload: Dict[str, Any]) -> List[str]:
+        raw = require_list(payload, "ids", max_items=BULK_MAX_IDS)
+        ids: List[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise BadRequest("ids must be non-empty strings")
+            if item not in ids:
+                ids.append(item)
+        if not ids:
+            raise BadRequest("ids must name at least one memory")
+        return ids
+
+    @staticmethod
+    def _bulk_patch(payload: Dict[str, Any]) -> Dict[str, Any]:
+        patch = require_dict(payload, "patch")
+        unknown = sorted(set(patch) - set(BULK_PATCH_FIELDS))
+        if unknown:
+            raise ApiError(
+                400,
+                "invalid_request",
+                "patch has unknown fields: " + ", ".join(unknown),
+            )
+        clean: Dict[str, Any] = {}
+        if "text" in patch:
+            clean["text"] = require_str(patch, "text", max_length=MAX_TEXT)
+        if "importance" in patch:
+            clean["importance"] = require_number(
+                patch, "importance", minimum=0.0, maximum=1.0
+            )
+        if "pinned" in patch:
+            pinned = patch["pinned"]
+            if not isinstance(pinned, bool):
+                raise ApiError(400, "invalid_request", "pinned must be a boolean")
+            clean["pinned"] = pinned
+        if not clean:
+            raise ApiError(
+                400, "invalid_request", "patch must name text, importance or pinned"
+            )
+        return clean
+
+    def preview_bulk_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Preview a bulk patch or delete. Writes nothing, not even an event."""
+
+        secret = self._bulk_secret()
+        operation = str(payload.get("operation") or "")
+        if operation not in BULK_OPERATIONS:
+            raise BadRequest("operation must be patch or delete")
+        ids = self._bulk_ids(payload)
+        patch = self._bulk_patch(payload) if operation == "patch" else {}
+
+        matched: List[Memory] = []
+        skipped: List[str] = []
+        for memory_id in ids:
+            memory = self.repo.get_memory(memory_id)
+            if (
+                memory is None
+                or memory.status != "active"
+                or not self._bulk_visible(memory)
+            ):
+                skipped.append(memory_id)
+                continue
+            matched.append(memory)
+
+        truncated = len(matched) > BULK_MAX_MEMORIES
+        selected = matched[:BULK_MAX_MEMORIES]
+        principal = current_principal()
+        claims: Dict[str, Any] = {
+            "op": operation,
+            "ids": [memory.id for memory in selected],
+            "h": {memory.id: self._bulk_state(memory) for memory in selected},
+            "tid": current_tenant(),
+            "sub": str(principal.get("sub") or ""),
+        }
+        if patch:
+            claims["p"] = patch
+        token, expires_at = sign_control(
+            claims, secret, ttl=BULK_CONFIRM_TTL, now=self.now()
+        )
+        return {
+            "operation": operation,
+            "matched": len(selected),
+            "truncated": truncated,
+            "samples": [
+                {
+                    "id": memory.id,
+                    "kind": memory.kind,
+                    "text": memory.text,
+                    "status": memory.status,
+                    "branch_id": memory.branch_id,
+                }
+                for memory in selected[:BULK_PREVIEW_SAMPLES]
+            ],
+            "diffs": [
+                self._bulk_diff(memory, operation, patch)
+                for memory in selected[:BULK_PREVIEW_DIFFS]
+            ],
+            "patch": patch,
+            "skipped": skipped,
+            "token": token,
+            "expires_at": expires_at,
+        }
+
+    def bulk_memories(
+        self, payload: Dict[str, Any], operation: str
+    ) -> Dict[str, Any]:
+        """Apply a bulk patch or delete the preview signed (#358).
+
+        The token is the only input: the preview already resolved and pinned the
+        id list, so nothing here can widen the set after the user saw it. Every
+        id is re-read before the first write; one stale row aborts the whole
+        call with ``409 preview_stale`` and leaves every row untouched.
+        """
+
+        if operation not in BULK_OPERATIONS:
+            raise ApiError(
+                400, "invalid_request", "operation must be patch or delete"
+            )
+        token = require_str(payload, "token", max_length=500000)
+        claims = verify_control(token, self._bulk_secret(), now=self.now())
+        if claims.get("op") != operation:
+            raise ApiError(
+                400,
+                "invalid_token",
+                "token was minted for a {} operation".format(claims.get("op")),
+            )
+        if claims.get("tid") != current_tenant():
+            raise ApiError(403, "invalid_token", "token was minted for another tenant")
+        if str(claims.get("sub") or "") != str(
+            current_principal().get("sub") or ""
+        ):
+            raise ApiError(
+                403, "invalid_token", "token was minted for another principal"
+            )
+
+        ids = list(dict.fromkeys(str(item) for item in claims.get("ids") or []))
+        pinned = {
+            str(key): str(value) for key, value in (claims.get("h") or {}).items()
+        }
+        patch = dict(claims.get("p") or {})
+        now = self.now()
+        actor = str(current_principal().get("sub") or "operator")
+
+        targets: List[Memory] = []
+        results: Dict[str, Dict[str, Any]] = {}
+        stale: List[str] = []
+        for memory_id in ids:
+            memory = self.repo.get_memory(memory_id)
+            if memory is None or not self._bulk_visible(memory):
+                results[memory_id] = {"id": memory_id, "status": "not_found"}
+                continue
+            if memory.status != "active":
+                if operation == "delete" and memory.status == "tombstoned":
+                    # A replayed delete token converges: the relic is gone.
+                    results[memory_id] = {"id": memory_id, "status": "not_found"}
+                else:
+                    # Superseded/archived after the preview, or patched twice:
+                    # the confirmed state is gone, so the whole call is stale.
+                    stale.append(memory_id)
+                continue
+            if pinned.get(memory_id) != self._bulk_state(memory):
+                stale.append(memory_id)
+                continue
+            targets.append(memory)
+        if stale:
+            raise ApiError(
+                409,
+                "preview_stale",
+                "the preview is stale for: " + ", ".join(sorted(stale)),
+                extra={"ids": sorted(stale)},
+            )
+
+        undo_token = uuid.uuid4().hex if operation == "delete" else None
+        changed_text: List[Memory] = []
+        with self.repo.transaction():
+            for memory in targets:
+                revision = int(memory.meta.get("revision") or 0)
+                if operation == "delete":
+                    soft_delete(
+                        memory, token=str(undo_token), now=now, actor=actor
+                    )
+                    memory.meta["previous_revision"] = revision
+                    memory.meta["tombstone_reason"] = "bulk delete"
+                    memory.meta["revision"] = revision + 1
+                    self.repo.save_memory(memory)
+                    results[memory.id] = {"id": memory.id, "status": "deleted"}
+                    continue
+                if "text" in patch:
+                    memory.text = str(patch["text"])
+                    changed_text.append(memory)
+                if "importance" in patch:
+                    memory.importance = float(patch["importance"])
+                if "pinned" in patch:
+                    if patch["pinned"]:
+                        memory.meta["pinned"] = True
+                    else:
+                        memory.meta.pop("pinned", None)
+                memory.meta["updated_at"] = now
+                memory.meta["updated_by"] = actor
+                memory.meta["revision"] = revision + 1
+                self.repo.save_memory(memory)
+                results[memory.id] = {"id": memory.id, "status": "updated"}
+
+        if changed_text:
+            self._embed_and_store(changed_text)
+
+        decision_id = hashlib.sha256(
+            (token + ":" + ",".join(sorted(memory.id for memory in targets))).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        # Events are attributed to each relic's owner so the subject's activity
+        # feed and DSAR erase both see them; the actor is recorded separately.
+        owners: Dict[Optional[str], List[str]] = {}
+        for memory in targets:
+            owner = memory.meta.get("user_id")
+            owners.setdefault(str(owner) if owner else None, []).append(memory.id)
+        for owner, changed_ids in owners.items():
+            self._append_event(
+                "memory.bulk_deleted"
+                if operation == "delete"
+                else "memory.bulk_updated",
+                {
+                    "user_id": owner,
+                    "actor": actor,
+                    "ids": changed_ids,
+                    "operation": operation,
+                    "decision_id": decision_id,
+                },
+            )
+        response: Dict[str, Any] = {
+            "operation": operation,
+            "results": [results[memory_id] for memory_id in ids],
+            "token_consumed": True,
+            "decision_id": decision_id,
+        }
+        if undo_token:
+            response["undo_token"] = undo_token
+            response["undo_expires_at"] = now + UNDO_WINDOW_SECONDS
+        return response
+
+    def _visible_memory(self, memory: Any) -> bool:
+        owner_tenant = memory.meta.get("tenant_id")
+        if owner_tenant is not None and str(owner_tenant) != current_tenant():
+            return False
+        character_id = memory.meta.get("character_id")
+        if character_id:
+            try:
+                self._require_character(str(character_id))
+            except ApiError:
+                return False
+        return True
+
+    def _select_bulk_memories(
+        self, selector: Dict[str, Any]
+    ) -> Tuple[List[Any], List[str]]:
+        requested = selector.get("ids")
+        missing: List[str] = []
+        selected: List[Any] = []
+        if requested is not None:
+            if not isinstance(requested, list) or not all(
+                isinstance(item, str) for item in requested
+            ):
+                raise ApiError(400, "bad_request", "ids must be a list of strings")
+            if len(selector) > 1:
+                raise ApiError(
+                    400,
+                    "bad_request",
+                    "ids cannot be combined with filter fields",
+                )
+            if len(requested) > BULK_MAX_MEMORIES * 4:
+                raise ApiError(
+                    400,
+                    "bad_request",
+                    "too many ids; preview at most {} at a time".format(
+                        BULK_MAX_MEMORIES * 4
+                    ),
+                )
+            for memory_id in dict.fromkeys(requested):
+                memory = self.repo.get_memory(memory_id)
+                if memory is None or not self._visible_memory(memory):
+                    missing.append(memory_id)
+                else:
+                    selected.append(memory)
+            selected.sort(key=lambda item: (item.created_at, item.id))
+            return selected, missing
+
+        character_id = selector.get("character_id")
+        if character_id is not None:
+            if not isinstance(character_id, str):
+                raise ApiError(400, "bad_request", "character_id must be a string")
+            self._require_character(character_id)
+            pool = self.repo.list_memories(character_id, include_all=True)
+        else:
+            pool = self.repo.list_memories(include_all=True)
+
+        status = selector.get("status", "active")
+        if status not in set(("active", "superseded", "tombstoned", "any")):
+            raise ApiError(400, "bad_request", "invalid status filter")
+        branch = selector.get("branch")
+        kinds = selector.get("kinds")
+        if kinds is not None:
+            if not isinstance(kinds, list) or not all(
+                isinstance(item, str) for item in kinds
+            ):
+                raise ApiError(400, "bad_request", "kinds must be a list")
+            allowed_kinds = set(kinds)
+        else:
+            allowed_kinds = None
+        scope = selector.get("scope")
+        if scope is not None and scope not in SCOPES:
+            raise ApiError(400, "bad_request", "invalid scope")
+        scope_id = selector.get("scope_id")
+        text_contains = selector.get("text_contains")
+        if text_contains is not None:
+            if not isinstance(text_contains, str) or not text_contains.strip():
+                raise ApiError(400, "bad_request", "text_contains must be text")
+            if len(text_contains) > 200:
+                raise ApiError(
+                    400, "bad_request", "text_contains is capped at 200 chars"
+                )
+            needle = text_contains.casefold()
+        else:
+            needle = None
+        pinned = selector.get("pinned")
+        if pinned is not None and not isinstance(pinned, bool):
+            raise ApiError(400, "bad_request", "pinned must be a boolean")
+
+        for memory in pool:
+            if status != "any" and memory.status != status:
+                continue
+            if branch is not None and memory.branch_id != branch:
+                continue
+            if allowed_kinds is not None and memory.kind not in allowed_kinds:
+                continue
+            if scope is not None and memory_scope(memory) != scope:
+                continue
+            if scope_id is not None and str(
+                memory_scope_id(memory) or ""
+            ) != str(scope_id):
+                continue
+            if pinned is not None and bool(memory.meta.get("pinned")) != pinned:
+                continue
+            if needle is not None and needle not in (memory.text or "").casefold():
+                continue
+            if not self._visible_memory(memory):
+                continue
+            selected.append(memory)
+        selected.sort(key=lambda item: (item.created_at, item.id))
+        return selected, missing
+
+    @staticmethod
+    def _bulk_diff(
+        memory: Any, operation: str, patch: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        before = {
+            "text": memory.text,
+            "importance": memory.importance,
+            "pinned": bool(memory.meta.get("pinned")),
+            "status": memory.status,
+            "state_hash": App._bulk_state(memory),
+        }
+        if operation == "delete":
+            after = {**before, "status": "tombstoned"}
+        else:
+            after = dict(before)
+            after.update(patch)
+        return {"id": memory.id, "before": before, "after": after}
+
+    def _apply_forget_topic(
+        self,
+        ids: List[str],
+        expected: Dict[str, str],
+        *,
+        actor: str,
+        decision_id: str,
+    ) -> Dict[str, Any]:
+        """Tombstone exactly the confirmed forget-topic ids (#20).
+
+        A row whose state moved after the preview is a conflict, not a delete:
+        the plan the user confirmed no longer describes it.
+        """
+
+        now = self.now()
+        results: List[Dict[str, Any]] = []
+        changed: List[Any] = []
+        counts = {"applied": 0, "conflict": 0, "not_found": 0, "failed": 0}
+        undo_token = uuid.uuid4().hex
+        for memory_id in ids:
+            memory = self.repo.get_memory(memory_id)
+            if memory is None or not self._visible_memory(memory):
+                counts["not_found"] += 1
+                results.append({"id": memory_id, "status": "not_found"})
+                continue
+            state = self._bulk_state(memory)
+            # Fail closed: an id the preview did not attest is a conflict, not
+            # a delete. `expected.get(id, state)` would compare equal by
+            # construction and let an unpinned row through (#362 seat A F1).
+            if memory_id not in expected or state != expected[memory_id]:
+                counts["conflict"] += 1
+                results.append({"id": memory_id, "status": "conflict"})
+                continue
+            revision = int(memory.meta.get("revision") or 0)
+            try:
+                # The tombstone carries the exact prior meta and a 24h undo
+                # token; undo restores the prior revision from previous_meta.
+                soft_delete(memory, token=str(undo_token), now=now, actor=actor)
+                memory.meta["previous_revision"] = revision
+                memory.meta["tombstone_reason"] = "bulk delete"
+                memory.meta["revision"] = revision + 1
+                self.repo.save_memory(memory)
+                changed.append(memory)
+                counts["applied"] += 1
+                results.append(
+                    {"id": memory_id, "status": "applied", "revision": revision + 1}
+                )
+            except Exception as error:  # one bad row must not abort the rest
+                counts["failed"] += 1
+                results.append(
+                    {
+                        "id": memory_id,
+                        "status": "failed",
+                        "error": type(error).__name__,
+                    }
+                )
+        # Events are attributed to the relic owner so the subject's activity
+        # feed and DSAR erase both see them; the actor is recorded separately.
+        groups: Dict[Optional[str], List[str]] = {}
+        for memory in changed:
+            owner = memory.meta.get("user_id")
+            groups.setdefault(str(owner) if owner else None, []).append(memory.id)
+        for owner, changed_ids in groups.items():
+            self._append_event(
+                "memory.bulk_deleted",
+                {
+                    "user_id": owner,
+                    "actor": actor,
+                    "ids": changed_ids,
+                    "applied": len(changed_ids),
+                    "conflict": counts["conflict"],
+                    "not_found": counts["not_found"],
+                    "failed": counts["failed"],
+                    "decision_id": decision_id,
+                    "undo_token": undo_token,
+                },
+            )
+        return {
+            "operation": "delete",
+            "results": results,
+            "applied": counts["applied"],
+            "conflict": counts["conflict"],
+            "not_found": counts["not_found"],
+            "failed": counts["failed"],
+            "decision_id": decision_id,
+            "undo_token": undo_token,
+            "undo_expires_at": now + UNDO_WINDOW_SECONDS,
+        }
+
+    # ---------------------------------------------------------- forget topic
+    def preview_forget_topic(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Preview the cluster a ``forget-topic`` request would delete."""
+
+        return self._forget_topic(payload, execute=False)
+
+    def forget_topic(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Execute a previously previewed ``forget-topic`` plan."""
+
+        return self._forget_topic(payload, execute=True)
+
+    def _forget_topic(
+        self, payload: Dict[str, Any], *, execute: bool
+    ) -> Dict[str, Any]:
+        topic = require_str(payload, "topic", max_length=MAX_FORGET_TOPIC_LENGTH)
+        selector = payload.get("selector") or {}
+        if not isinstance(selector, dict):
+            raise ApiError(400, "bad_request", "selector must be an object")
+        selector = dict(selector)
+        selector["status"] = "active"
+        raw_threshold = payload.get("threshold", FORGET_TOPIC_THRESHOLD)
+        if isinstance(raw_threshold, bool) or not isinstance(
+            raw_threshold, (int, float)
+        ):
+            raise ApiError(400, "bad_request", "threshold must be a number")
+        threshold = float(raw_threshold)
+        if not 0.0 < threshold <= 1.0:
+            raise ApiError(400, "bad_request", "threshold must be in (0, 1]")
+
+        raw_exclude = payload.get("exclude_ids") or []
+        if not isinstance(raw_exclude, list):
+            raise ApiError(400, "bad_request", "exclude_ids must be an array")
+        exclude_ids = sorted(
+            {str(item) for item in raw_exclude if str(item).strip()}
+        )
+        if len(exclude_ids) > FORGET_TOPIC_MAX_CANDIDATES:
+            raise ApiError(
+                400,
+                "bad_request",
+                "exclude_ids is capped at {}".format(FORGET_TOPIC_MAX_CANDIDATES),
+            )
+
+        request_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "topic_hash": hashlib.sha256(
+                        normalize_pattern(topic).encode("utf-8")
+                    ).hexdigest(),
+                    "selector": selector,
+                    "threshold": threshold,
+                    "exclude_ids": exclude_ids,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        actor = str(current_principal().get("sub") or "operator")
+
+        if execute:
+            token = require_str(
+                payload, "confirmation_token", max_length=500000
+            )
+            try:
+                claims = verify_control(
+                    token, self._bulk_secret(), now=self.now()
+                )
+            except ControlTokenExpired as error:
+                raise ApiError(410, "confirmation_expired", str(error))
+            except Exception as error:
+                raise ApiError(403, "invalid_confirmation", str(error))
+            if claims.get("kind") != "memory.forget_topic":
+                raise ApiError(403, "invalid_confirmation", "wrong token kind")
+            if claims.get("tenant") != current_tenant():
+                raise ApiError(403, "invalid_confirmation", "tenant mismatch")
+            if str(claims.get("sub") or "") != str(
+                current_principal().get("sub") or ""
+            ):
+                raise ApiError(403, "invalid_confirmation", "principal mismatch")
+            if claims.get("request_hash") != request_hash:
+                raise ApiError(
+                    403,
+                    "invalid_confirmation",
+                    "confirmation does not match this request",
+                )
+            ids = [str(item) for item in claims.get("ids") or []]
+            expected = {
+                str(key): str(value)
+                for key, value in (claims.get("expected") or {}).items()
+            }
+            result = self._apply_forget_topic(
+                ids,
+                expected,
+                actor=actor,
+                decision_id=str(claims.get("decision_id") or ""),
+            )
+            result["topic"] = topic
+            return result
+
+        selected, missing = self._select_bulk_memories(selector)
+        embeddings = None
+        get_embeddings = getattr(self.repo, "get_embeddings", None)
+        if get_embeddings is not None and selected:
+            try:
+                embeddings = get_embeddings([memory.id for memory in selected])
+            except Exception:  # pragma: no cover - defensive adapter failure
+                embeddings = None
+        vectors = self._embed_texts([topic])
+        topic_vector = vectors[0] if vectors else None
+        matches = match_topic(
+            selected,
+            topic,
+            topic_vector=topic_vector,
+            embeddings=embeddings,
+            threshold=threshold,
+            limit=FORGET_TOPIC_MAX_CANDIDATES + 1,
+        )
+        if exclude_ids:
+            excluded = set(exclude_ids)
+            matches = [row for row in matches if row["id"] not in excluded]
+        truncated = len(matches) > FORGET_TOPIC_MAX_CANDIDATES
+        matches = matches[:FORGET_TOPIC_MAX_CANDIDATES]
+        expected = {
+            row["id"]: self._bulk_state(
+                next(memory for memory in selected if memory.id == row["id"])
+            )
+            for row in matches
+        }
+        decision_id = hashlib.sha256(
+            (
+                request_hash
+                + ":"
+                + ",".join(sorted(expected))
+                + f":{FORGET_TOPIC_POLICY}:{FORGET_TOPIC_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
+        token, expires_at = sign_control(
+            {
+                "kind": "memory.forget_topic",
+                "tenant": current_tenant(),
+                "sub": str(current_principal().get("sub") or ""),
+                "ids": [row["id"] for row in matches],
+                "expected": expected,
+                "request_hash": request_hash,
+                "decision_id": decision_id,
+            },
+            self._bulk_secret(),
+            ttl=FORGET_TOPIC_CONFIRM_TTL,
+            now=self.now(),
+        )
+        self._append_event(
+            "memory.forget_topic_previewed",
+            {
+                "user_id": actor if actor != "operator" else None,
+                "topic_hash": hashlib.sha256(
+                    normalize_pattern(topic).encode("utf-8")
+                ).hexdigest(),
+                "matched": len(matches),
+                "missing": len(missing),
+                "excluded": len(exclude_ids),
+                "truncated": truncated,
+                "threshold": threshold,
+                "policy": FORGET_TOPIC_POLICY,
+                "policy_version": FORGET_TOPIC_POLICY_VERSION,
+                "decision_id": decision_id,
+            },
+        )
+        return {
+            "topic": topic,
+            "matched": len(matches),
+            "truncated": truncated,
+            "missing_ids": missing,
+            "excluded_ids": exclude_ids,
+            "threshold": threshold,
+            "policy": FORGET_TOPIC_POLICY,
+            "policy_version": FORGET_TOPIC_POLICY_VERSION,
+            "decision_id": decision_id,
+            "confirmation_token": token,
+            "expires_at": expires_at,
+            "samples": matches[:FORGET_TOPIC_PREVIEW_SAMPLES],
+            "diffs": [
+                self._bulk_diff(
+                    next(memory for memory in selected if memory.id == row["id"]),
+                    "delete",
+                    {},
+                )
+                for row in matches[:BULK_PREVIEW_DIFFS]
+            ],
+        }
+
+    # ------------------------------------------------------------------ undo
+    def undo_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Restore every tombstone carrying ``undo_token`` within 24 hours.
+
+        Rows past the window are reported, not silently restored. If nothing is
+        restorable the response is ``410 undo_expired`` with the token, the
+        expired ids, and an audit event, so a caller can distinguish "too late"
+        from "no such tombstone".
+        """
+
+        token = require_str(payload, "undo_token", max_length=MAX_UNDO_TOKEN_LENGTH)
+        now = self.now()
+        actor = str(current_principal().get("sub") or "operator")
+        matched = [
+            memory
+            for memory in self.repo.list_memories(include_all=True)
+            if str(memory.meta.get("undo_token") or "") == token
+            and self._visible_memory(memory)
+        ]
+        restored: List[Any] = []
+        expired: List[Any] = []
+        for memory in matched:
+            if restore_tombstone(memory, now=now, window=UNDO_WINDOW_SECONDS):
+                self.repo.save_memory(memory)
+                restored.append(memory)
+            else:
+                expired.append(memory)
+
+        if not restored:
+            decision_id = hashlib.sha256(
+                (
+                    token
+                    + ":"
+                    + ",".join(sorted(memory.id for memory in matched))
+                    + f":{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
+                ).encode("utf-8")
+            ).hexdigest()
+            self._append_event(
+                "memory.undo_failed",
+                {
+                    "user_id": (
+                        expired[0].meta.get("user_id") if expired else None
+                    ),
+                    "actor": actor,
+                    "expired_ids": [memory.id for memory in expired],
+                    "reason": "undo_expired",
+                    "policy": UNDO_POLICY,
+                    "policy_version": UNDO_POLICY_VERSION,
+                    "decision_id": decision_id,
+                },
+            )
+            raise ApiError(
+                410,
+                "undo_expired",
+                "no restorable tombstone for that token",
+                extra={
+                    "undo_token": token,
+                    "restored": 0,
+                    "expired": len(expired),
+                    "expired_ids": [memory.id for memory in expired],
+                    "decision_id": decision_id,
+                },
+            )
+
+        owners: Dict[Optional[str], List[str]] = {}
+        for memory in restored:
+            owner = memory.meta.get("user_id")
+            owners.setdefault(str(owner) if owner else None, []).append(memory.id)
+        decision_id = hashlib.sha256(
+            (
+                token
+                + ":"
+                + ",".join(sorted(memory.id for memory in restored))
+                + f":{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
+        for owner, ids in owners.items():
+            self._append_event(
+                "memory.undo",
+                {
+                    "user_id": owner,
+                    "actor": actor,
+                    "ids": ids,
+                    "expired_ids": [memory.id for memory in expired],
+                    "undo_token": token,
+                    "policy": UNDO_POLICY,
+                    "policy_version": UNDO_POLICY_VERSION,
+                    "decision_id": decision_id,
+                },
+            )
+        return {
+            "undo_token": token,
+            "restored": len(restored),
+            "expired": len(expired),
+            "restored_ids": [memory.id for memory in restored],
+            "expired_ids": [memory.id for memory in expired],
+            "decision_id": decision_id,
+        }
+
+    # ------------------------------------------------------- do-not-remember
+    def _pattern_owner(self, payload: Optional[Dict[str, Any]] = None) -> str:
+        subject = current_principal().get("sub")
+        if subject:
+            return str(subject)
+        if payload is not None and payload.get("user_id"):
+            return str(payload["user_id"])
+        return "keeper"
+
+    def create_do_not_remember(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        pattern = require_str(
+            payload, "pattern", max_length=MAX_PATTERN_LENGTH
+        )
+        normalized = normalize_pattern(pattern)
+        if len(pattern_tokens(normalized)) > MAX_PATTERN_TOKENS:
+            raise ApiError(
+                400,
+                "bad_request",
+                "pattern is capped at {} tokens".format(MAX_PATTERN_TOKENS),
+            )
+        owner = self._pattern_owner(payload)
+        warning = pattern_warning(normalized)
+        reason = payload.get("reason")
+        meta: Dict[str, Any] = {}
+        if reason is not None:
+            meta["reason"] = require_str(
+                payload, "reason", max_length=MAX_REASON
+            )
+        saved = self.repo.save_memory_pattern(
+            {
+                "tenant_id": current_tenant(),
+                "user_id": owner,
+                "pattern": normalized,
+                "warning": warning,
+                "created_at": self.now(),
+                "meta": meta,
+            }
+        )
+        pattern_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        decision_id = hashlib.sha256(
+            (
+                f"{current_tenant()}:{owner}:{pattern_hash}:"
+                f"{PATTERN_POLICY}:{PATTERN_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
+        self._append_event(
+            "memory.pattern_added",
+            {
+                "user_id": owner,
+                "actor": str(current_principal().get("sub") or "operator"),
+                "pattern_id": saved["id"],
+                "pattern_hash": pattern_hash,
+                "warning": bool(warning),
+                "policy": PATTERN_POLICY,
+                "policy_version": PATTERN_POLICY_VERSION,
+                "decision_id": decision_id,
+            },
+        )
+        return {
+            "pattern": saved,
+            "warning": warning,
+            "decision_id": decision_id,
+        }
+
+    def list_do_not_remember(self, limit: int = MAX_DO_NOT_REMEMBER) -> Dict[str, Any]:
+        owner = self._pattern_owner()
+        rows = self.repo.list_memory_patterns(
+            tenant_id=current_tenant(), user_id=owner, limit=limit
+        )
+        return {"patterns": rows, "count": len(rows)}
+
+    def delete_do_not_remember(self, pattern_id: str) -> Dict[str, Any]:
+        owner = self._pattern_owner()
+        rows = self.repo.list_memory_patterns(
+            tenant_id=current_tenant(), user_id=owner, limit=MAX_DO_NOT_REMEMBER
+        )
+        target = next((row for row in rows if row["id"] == pattern_id), None)
+        if target is None:
+            raise ApiError(404, "not_found", "pattern not found")
+        self.repo.delete_memory_pattern(pattern_id)
+        pattern_hash = hashlib.sha256(
+            str(target.get("pattern") or "").encode("utf-8")
+        ).hexdigest()
+        decision_id = hashlib.sha256(
+            (
+                f"{current_tenant()}:{owner}:{pattern_id}:{pattern_hash}:"
+                f"{PATTERN_POLICY}:{PATTERN_POLICY_VERSION}"
+            ).encode("utf-8")
+        ).hexdigest()
+        self._append_event(
+            "memory.pattern_removed",
+            {
+                "user_id": owner,
+                "actor": str(current_principal().get("sub") or "operator"),
+                "pattern_id": pattern_id,
+                "pattern_hash": pattern_hash,
+                "policy": PATTERN_POLICY,
+                "policy_version": PATTERN_POLICY_VERSION,
+                "decision_id": decision_id,
+            },
+        )
+        return {
+            "deleted": True,
+            "pattern_id": pattern_id,
+            "decision_id": decision_id,
+        }
 
     # ------------------------------------------------------------- maintenance
     def run_maintenance(
@@ -3194,6 +4537,7 @@ class App:
             "usage": False,
             "traces": False,
             "retrievals": False,
+            "patterns": False,
         }
 
         transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
@@ -3261,6 +4605,10 @@ class App:
             or row.get("conversation_id") in conversation_ids
         ]
 
+        pattern_rows = self.repo.list_memory_patterns(user_id=user_id, limit=cap)
+        truncated["patterns"] = len(pattern_rows) >= cap
+        patterns = pattern_rows
+
         return {
             "generated_at": now,
             "user_id": user_id,
@@ -3277,6 +4625,7 @@ class App:
             "usage": usage,
             "traces": traces,
             "retrievals": retrievals,
+            "patterns": patterns,
             "truncated": truncated,
             "exemptions": dsar.export_exemptions(),
         }
@@ -4043,6 +5392,41 @@ class App:
             ):
                 return 200, self.rollback_conversation(parts[2], body)
 
+            if method == "POST" and parts == ["v1", "memories", "forget-topic", "preview"]:
+                return 200, self.preview_forget_topic(body)
+
+            if method == "POST" and parts == ["v1", "memories", "forget-topic"]:
+                return 200, self.forget_topic(body)
+
+            if method == "POST" and parts == ["v1", "memories", "undo"]:
+                return 200, self.undo_memories(body)
+
+            if method == "GET" and parts == ["v1", "memories", "do-not-remember"]:
+                return 200, self.list_do_not_remember(
+                    limit=self._query_int(query, "limit", MAX_DO_NOT_REMEMBER)
+                )
+
+            if method == "POST" and parts == ["v1", "memories", "do-not-remember"]:
+                return 201, self.create_do_not_remember(body)
+
+            if (
+                method == "DELETE"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "memories", "do-not-remember"]
+            ):
+                return 200, self.delete_do_not_remember(parts[3])
+
+            if (
+                method == "POST"
+                and parts == ["v1", "memories", "bulk", "preview"]
+            ):
+                return 200, self.preview_bulk_memories(body)
+
+            if method == "PATCH" and parts == ["v1", "memories", "bulk"]:
+                return 200, self.bulk_memories(body, "patch")
+
+            if method == "DELETE" and parts == ["v1", "memories", "bulk"]:
+                return 200, self.bulk_memories(body, "delete")
             if method == "PATCH" and len(parts) == 3 and parts[:2] == ["v1", "memories"]:
                 return 200, self.correct_memory(parts[2], body)
 

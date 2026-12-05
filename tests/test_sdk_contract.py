@@ -249,7 +249,115 @@ class InProcessContractTests(unittest.TestCase):
                     "metadata": {"conversation_id": conversation_id},
                 }
             ),
+            "post_memories_bulk_preview": self._bulk_preview_call,
+            "patch_memories_bulk": self._bulk_patch_call,
+            "delete_memories_bulk": self._bulk_delete_call,
+            "post_memories_do_not_remember": self._pattern_add_call,
+            "get_memories_do_not_remember": self._pattern_list_call,
+            "delete_memories_do_not_remember_by_pattern_id": self._pattern_delete_call,
+            "post_memories_forget_topic_preview": self._forget_preview_call,
+            "post_memories_forget_topic": self._forget_apply_call,
+            "post_memories_undo": self._undo_call,
         }
+
+    def _fresh_memory(self, text: str) -> str:
+        payload = self.client.post_characters_by_character_id_memories(
+            character_id=self.character["id"],
+            body={
+                "kind": "fact",
+                "text": text,
+                "source_turn_id": 1,
+                "source_id": "msg_1",
+            },
+        )
+        return payload["memory"]["id"]
+
+    def _bulk_preview_call(self):
+        ids = [self._fresh_memory("I keep a spare key in the hall drawer.")]
+        self._bulk_ids = ids
+
+        def call():
+            payload = self.client.post_memories_bulk_preview(
+                body={"operation": "delete", "ids": ids}
+            )
+            self._bulk_token = payload["token"]
+            return payload
+
+        return call
+
+    def _bulk_delete_call(self):
+        def call():
+            payload = self.client.delete_memories_bulk(
+                body={"token": self._bulk_token}
+            )
+            self._bulk_undo_token = payload["undo_token"]
+            return payload
+
+        return call
+
+    def _bulk_patch_call(self):
+        ids = [self._fresh_memory("I keep a spare charger in the bag.")]
+
+        def call():
+            preview = self.client.post_memories_bulk_preview(
+                body={"operation": "patch", "ids": ids, "patch": {"pinned": True}}
+            )
+            return self.client.patch_memories_bulk(
+                body={"token": preview["token"]}
+            )
+
+        return call
+
+    def _pattern_add_call(self):
+        def call():
+            payload = self.client.post_memories_do_not_remember(
+                body={"pattern": "my address", "reason": "sensitive"}
+            )
+            self._pattern_id = payload["pattern"]["id"] if "pattern" in payload else payload["id"]
+            return payload
+
+        return call
+
+    def _pattern_list_call(self):
+        return lambda: self.client.get_memories_do_not_remember()
+
+    def _pattern_delete_call(self):
+        return lambda: self.client.delete_memories_do_not_remember_by_pattern_id(
+            pattern_id=self._pattern_id
+        )
+
+    def _forget_preview_call(self):
+        ids = [
+            self._fresh_memory("My cat Miso sleeps on the windowsill."),
+            self._fresh_memory("Miso the cat prefers the warm radiator."),
+        ]
+        self._forget_ids = ids
+
+        def call():
+            payload = self.client.post_memories_forget_topic_preview(
+                body={"topic": "Miso the cat", "ids": ids}
+            )
+            self._forget_token = payload["confirmation_token"]
+            return payload
+
+        return call
+
+    def _forget_apply_call(self):
+        def call():
+            return self.client.post_memories_forget_topic(
+                body={
+                    "topic": "Miso the cat",
+                    "ids": self._forget_ids,
+                    "confirmation_token": self._forget_token,
+                }
+            )
+
+        return call
+
+    def _undo_call(self):
+        return lambda: self.client.post_memories_undo(
+            body={"undo_token": self._bulk_undo_token}
+        )
 
     def test_every_generated_method_is_exercised_against_dispatch(self):
         calls = self._calls()

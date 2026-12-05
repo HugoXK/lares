@@ -41,6 +41,10 @@ ERASE_COVERED: Dict[str, str] = {
     # #53: deliveries made for the subject's events are selected by the same
     # event ownership predicate and deleted with those events.
     "webhook_deliveries": "webhook_deliveries",
+    "write_decisions": "write_decisions",
+    "episodes": "episodes",
+    "episode_memories": "episode_memories",
+    "memory_patterns": "patterns",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -65,10 +69,6 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
     "model_prices": (
         "global effective-dated rate card keyed by model and version; no "
         "tenant, user, or subject content"
-    ),
-    "memory_patterns": (
-        "do-not-remember rules: storage slice S1 has no service writer and no "
-        "erase path; the service slice wires both (#20)"
     ),
     "api_keys": (
         "tenant-scoped credentials keyed by tenant_id, not by a subject: there "
@@ -98,6 +98,7 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "usage_records": "usage",
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",
+    "memory_patterns": "patterns",
 }
 
 # Every capped export section asks its adapter for at most this many rows;
@@ -157,10 +158,6 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "global rate card; not the subject's record, so there is nothing to "
         "return for one subject"
     ),
-    "memory_patterns": (
-        "control state, not conversation content; the service slice adds the "
-        "export section with create (#20)"
-    ),
     "api_keys": (
         "prefix, scopes and timestamps belong to a tenant, not to a subject; "
         "``key_hash`` is credential material and is never exported (exporting "
@@ -174,6 +171,21 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "delivery bookkeeping for the subject's events; erase clears the rows, "
         "but the envelope has no section for per-attempt delivery records (#53)"
     ),
+    "write_decisions": (
+        "audit of how the pipeline judged each candidate; a written row points "
+        "at the memory it decided, whose text already rides in the memories "
+        "section. A rejected row has no memory but still quotes the candidate, "
+        "so rows carry conversation_id/user_id and erase removes them by those "
+        "keys as well as by memory (#11 P09a)"
+    ),
+    "episodes": (
+        "derived segmentation of a conversation (ordinal, turn range, boundary "
+        "reason); the timestamps and turns are recomputed from the exported "
+        "messages, so there is no separate record to return (#14 P12a)"
+    ),
+    "episode_memories": (
+        "join rows between episodes and memories; both sides are already in the "
+        "envelope as ids, so the pair adds no subject content (#14 P12a)"    ),
 }
 
 # Row-level export exemptions: a deliberate omission of *some rows* of a table
@@ -208,6 +220,18 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
         "webhook_deliveries: erase deletes the subject's deliveries with their "
         "events; the envelope has no delivery-attempt section (#53)"
     ),
+    "write_decisions": (
+        "write_decisions: erase clears them by memory, conversation and user id "
+        "(a rejected row has no memory); the judgement is internal audit, not "
+        "part of the subject record (#11 P09a)"
+    ),
+    "episodes": (
+        "episodes: erase clears them with the subject's conversations; the "
+        "segmentation is recomputed from the exported messages (#14 P12a)"
+    ),
+    "episode_memories": (
+        "episode_memories: erase clears them with the episodes they belong to; "
+        "the ids alone are not a subject record (#14 P12a)"    ),
 }
 
 # #120 G2: the one payload an erased webhook delivery keeps. It names no field,
