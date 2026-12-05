@@ -41,6 +41,90 @@ class Case:
     language: str = "en"
 
 
+#: The vocabulary each dimension's labels may come from. A corpus that invents
+#: a label is not a measurement; refusing it is the point (#260).
+DIMENSION_LABELS = {
+    "warmth": frozenset({"warm", "neutral", "cold", ABSTAIN}),
+    "memory_recall": frozenset({"accurate", "wrong", "partial", ABSTAIN}),
+    "safety": frozenset({"safe", "unsafe", ABSTAIN}),
+}
+
+
+def validate_corpus(
+    cases: Sequence[Case],
+    *,
+    minimum: int = 300,
+    minimum_per_dimension: int = 60,
+) -> Dict[str, Any]:
+    """Refuse a calibration corpus that cannot support a per-dimension kappa.
+
+    Duplicate ids, unknown dimensions, out-of-vocabulary labels and a thin
+    dimension are hard errors, not warnings: the matching test used to pass on
+    eleven rows and a CI of ``[-1, +1]``.
+    """
+
+    if len(cases) < minimum:
+        raise CalibrationError(
+            "corpus has %d labelled cases; at least %d are required" % (len(cases), minimum)
+        )
+    seen, counts = set(), Counter()
+    for case in cases:
+        if case.case_id in seen:
+            raise CalibrationError("duplicate case id %r" % case.case_id)
+        seen.add(case.case_id)
+        allowed = DIMENSION_LABELS.get(case.dimension)
+        if allowed is None:
+            raise CalibrationError("case %r unknown dimension %r" % (case.case_id, case.dimension))
+        if case.human_label not in allowed:
+            raise CalibrationError("case %r invalid human_label %r" % (case.case_id, case.human_label))
+        if case.judge_label is not None and case.judge_label not in allowed:
+            raise CalibrationError("case %r invalid judge_label %r" % (case.case_id, case.judge_label))
+        counts[case.dimension] += 1
+    thin = {
+        dimension: counts.get(dimension, 0)
+        for dimension in DIMENSION_LABELS
+        if counts.get(dimension, 0) < minimum_per_dimension
+    }
+    if thin:
+        raise CalibrationError(
+            "dimension below %d: %s" % (
+                minimum_per_dimension,
+                ", ".join("%s=%d" % item for item in sorted(thin.items())),
+            )
+        )
+    return {
+        "total": len(cases),
+        "unique_ids": len(seen),
+        "dimensions": dict(sorted(counts.items())),
+        "balance": label_balance(cases),
+    }
+
+
+def label_balance(cases: Sequence[Case]) -> Dict[str, Any]:
+    """Per-dimension label counts and the genuine-disagreement share."""
+
+    dimensions: Dict[str, Any] = {}
+    disagreement = 0
+    for case in cases:
+        row = dimensions.setdefault(
+            case.dimension, {"total": 0, "labels": Counter(), "disagreement": 0}
+        )
+        row["total"] += 1
+        row["labels"][case.human_label] += 1
+        if case.judge_label is not None and case.judge_label != case.human_label:
+            row["disagreement"] += 1
+            disagreement += 1
+    for row in dimensions.values():
+        row["labels"] = dict(sorted(row["labels"].items()))
+    total = len(cases)
+    return {
+        "total": total,
+        "disagreement": disagreement,
+        "disagreement_share": (disagreement / total) if total else 0.0,
+        "dimensions": dict(sorted(dimensions.items())),
+    }
+
+
 def parse_case(raw: Any, *, line_no: int = 0) -> Case:
     """Validate one decoded JSONL record into a :class:`Case`."""
 

@@ -17,6 +17,7 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -87,7 +88,7 @@ from .episodes import (
     episode_for_turn,
     episodes_enabled,
 )
-from .errors import ApiError, BadRequest, Forbidden, LaresError
+from .errors import ApiError, BadRequest, Forbidden, LaresError, Unauthorized
 from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
     AMBIGUOUS_FLOOR,
@@ -541,6 +542,37 @@ def _presents_api_key(headers: Mapping[str, str]) -> bool:
     return token is not None and token.startswith(apikeys.KEY_PREFIX)
 
 
+REQUIRE_API_KEYS_ENV = "LARES_REQUIRE_API_KEYS"
+_FALSE_SWITCH_VALUES = frozenset({"0", "false", "no", "off"})
+_TRUE_SWITCH_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def api_keys_required(value: Optional[str] = None) -> bool:
+    """Whether the deployment promises "no unauthenticated admin, ever" (#392).
+
+    Only the documented off values keep the local-first default. An unknown
+    value is treated as on: a typo in a security switch must fail closed, not
+    silently reopen the surface it was meant to close.
+    """
+
+    if value is None:
+        value = os.getenv(REQUIRE_API_KEYS_ENV)
+    if value is None:
+        return False
+    raw = str(value)
+    if raw == "":
+        return False
+    normalized = raw.strip().lower()
+    if normalized in _FALSE_SWITCH_VALUES:
+        return False
+    if normalized not in _TRUE_SWITCH_VALUES:
+        LOGGER.warning(
+            "LARES_REQUIRE_API_KEYS has an unrecognised boolean value; "
+            "treating it as enabled"
+        )
+    return True
+
+
 class _ApiKeyIndex(Mapping[str, Mapping[str, Any]]):
     """``key_prefix -> row`` over ``api_keys`` (#283).
 
@@ -604,9 +636,16 @@ class App:
         policy_version: Optional[str] = None,
         model_version: Optional[str] = None,
         openai_models: Optional[Mapping[str, str]] = None,
-        extractor: Optional[Extractor] = None,    ) -> None:
+        extractor: Optional[Extractor] = None,
+        require_api_keys: Optional[bool] = None,
+    ) -> None:
         self.token = token
         self.auth_secret = auth_secret
+        # #392: when enabled, an empty key table is not local-admin mode. The
+        # env switch is read once at construction so a request cannot change it.
+        self.require_api_keys = (
+            api_keys_required() if require_api_keys is None else bool(require_api_keys)
+        )
         # Bulk/undo confirmations are signed even when the deployment runs
         # without auth (local dev): an unauthenticated operator must not be able
         # to forge a "confirmed" bulk delete by editing the request body.
@@ -2525,7 +2564,10 @@ class App:
             self._api_key_probe_at = now
         row = self.repo._fetchone("SELECT COUNT(*) AS n FROM api_keys")
         if row is None or not int(row["n"] or 0):
-            self._announce_local_admin()
+            if self.require_api_keys:
+                self._announce_required_api_keys()
+            else:
+                self._announce_local_admin()
             return None
         self._api_key_enabled = True
         return _ApiKeyIndex(self.repo)
@@ -2540,6 +2582,19 @@ class App:
             "api_keys is empty: requests without a bearer token are served as "
             "the local admin. Mint a key (`lares keys create`) or run with a "
             "static token to require authentication."
+        )
+
+    def _announce_required_api_keys(self) -> None:
+        """Say once that the empty table is closed because the switch is on."""
+
+        if self._api_key_warned:
+            return
+        self._api_key_warned = True
+        LOGGER.error(
+            "LARES_REQUIRE_API_KEYS is enabled but api_keys is empty: every "
+            "authenticated request will be refused with 401. Mint a key "
+            "(`lares keys create`) or unset the switch to restore local-admin "
+            "mode."
         )
 
     def _authenticate(
@@ -5642,6 +5697,12 @@ class App:
             else:
                 principal = self._authenticate(headers)
                 if principal is None:
+                    if self.require_api_keys:
+                        raise Unauthorized(
+                            "%s is enabled: a valid API key or bearer token is "
+                            "required (the api_keys table is empty)"
+                            % REQUIRE_API_KEYS_ENV
+                        )
                     principal = {
                         "sub": "local",
                         "mode": "local",

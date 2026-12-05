@@ -38,6 +38,7 @@ from lares.webhooks import (
     redact_snippet,
     replay_delivery,
     replay_since,
+    resolve_endpoint,
     retry_delay,
     retryable,
     signature_header,
@@ -123,13 +124,29 @@ def resolver(mapping):
     return resolve
 
 
+def rebinding(calls):
+    """Public on the first lookup, private if the transport resolves again."""
+
+    def resolve(host, port, **kwargs):
+        calls.append(host)
+        address = "93.184.216.34" if len(calls) == 1 else "10.0.0.9"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    return resolve
+
+
 class SsrfGuardTests(unittest.TestCase):
-    def test_public_https_endpoint_is_allowed(self):
+    def test_public_https_endpoint_is_allowed_and_pins_the_resolved_address(self):
         url = "https://hooks.example.com/events"
-        self.assertEqual(
-            validate_endpoint(url, resolver=resolver({"hooks.example.com": ["93.184.216.34"]})),
-            url,
+        resolved = resolve_endpoint(
+            url, resolver=resolver({"hooks.example.com": ["93.184.216.34"]})
         )
+        self.assertEqual(resolved.url, url)
+        self.assertEqual(resolved.host, "hooks.example.com")
+        self.assertEqual(resolved.address, "93.184.216.34")
+        self.assertEqual(resolved.addresses, ("93.184.216.34",))
+        self.assertEqual(validate_endpoint(url, resolver=resolver(
+            {"hooks.example.com": ["93.184.216.34"]})), url)
 
     def test_http_is_refused(self):
         with self.assertRaises(WebhookUrlError):
@@ -609,7 +626,7 @@ class _Redirecting(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.hits.append(self.path)
         self.send_response(302)
-        self.send_header("Location", "/target")
+        self.send_header("Location", getattr(self.server, "location", "/target"))
         self.end_headers()
 
     def do_GET(self):
@@ -623,6 +640,19 @@ class _Redirecting(http.server.BaseHTTPRequestHandler):
 
 
 class TransportTests(unittest.TestCase):
+    def test_a_redirect_to_a_private_address_is_answered_not_followed(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Redirecting)
+        server.hits, server.location = [], "https://127.0.0.1/private"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:{}/start".format(server.server_address[1])
+        status, snippet = _default_transport(url, BODY, {}, 5.0)
+        self.assertEqual(status, 302)
+        self.assertEqual(server.hits, ["/start"])
+        self.assertNotIn("INTERNAL-SECRET-TOKEN", snippet)
+
     def test_a_redirect_is_answered_not_followed(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Redirecting)
         server.hits = []
@@ -660,8 +690,10 @@ class _SequenceTransport:
         self.statuses = list(statuses)
         self.calls = []
 
-    def __call__(self, url, body, headers, timeout):
-        self.calls.append({"url": url, "body": body, "headers": dict(headers)})
+    def __call__(self, url, body, headers, timeout, pinned=None):
+        self.calls.append(
+            {"url": url, "body": body, "headers": dict(headers), "pinned": pinned}
+        )
         status = self.statuses.pop(0) if self.statuses else 200
         return status, "response body"
 
@@ -705,7 +737,7 @@ class DeliveryEngineTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-        def transport(url, body, headers, timeout):
+        def transport(url, body, headers, timeout, pinned=None):
             request = urllib.request.Request(
                 f"http://127.0.0.1:{server.server_address[1]}/hook",
                 data=body,
@@ -880,6 +912,48 @@ class DeliveryEngineTests(unittest.TestCase):
         )
         self.assertEqual(result["outcome"], "dead_letter")
         self.assertIn("10.1.2.3", result["error"])
+
+    def test_a_rebinding_resolver_is_asked_once_and_the_public_pin_is_used(self):
+        calls = []
+        transport = _SequenceTransport([200])
+        result = deliver_webhook(
+            self.repo, self.delivery["id"], transport=transport,
+            resolver=rebinding(calls), now=1000.0,
+        )
+        self.assertEqual(result["outcome"], "delivered")
+        self.assertEqual(calls, ["hooks.example.com"])
+        self.assertEqual(transport.calls[0]["pinned"], "93.184.216.34")
+
+    def test_a_retry_reuses_the_pinned_address_without_resolving_again(self):
+        calls = []
+        transport = _SequenceTransport([500, 200])
+        job = {
+            "payload": {
+                "delivery_id": self.delivery["id"],
+                "max_attempts": 3,
+            },
+            "tenant_id": "default",
+        }
+        first = process_delivery_job(
+            self.repo, job, transport=transport, resolver=rebinding(calls),
+            now=1000.0, jitter=lambda: 1.0,
+        )
+        self.assertEqual(first["outcome"], "retry")
+        self.assertEqual(first["pinned_address"], "93.184.216.34")
+        pending = [
+            row for row in self.repo.list_jobs(status="pending")
+            if (row.get("payload") or {}).get("delivery_id") == self.delivery["id"]
+        ][0]
+        second = process_delivery_job(
+            self.repo, pending, transport=transport, resolver=rebinding(calls),
+            now=first["delivery"]["next_attempt_at"],
+        )
+        self.assertEqual(second["outcome"], "delivered")
+        self.assertEqual(calls, ["hooks.example.com"])
+        self.assertEqual(
+            [call["pinned"] for call in transport.calls],
+            ["93.184.216.34", "93.184.216.34"],
+        )
 
     def test_replay_keeps_the_delivery_id_and_idempotency_key(self):
         transport = _SequenceTransport([500])
