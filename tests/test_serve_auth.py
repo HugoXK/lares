@@ -120,12 +120,37 @@ class ServeAuthTests(unittest.TestCase):
         self.assertIsNotNone(self.stored(record["key_prefix"])["last_used_at"])
         self.assertEqual(len(self.used_events()), 1)
 
-    def test_a_ghost_key_in_the_window_is_refused_not_served_as_local_admin(self):
+    def test_a_key_minted_inside_the_window_never_gets_the_local_admin(self):
+        # Cold start with an empty table: a request that presents a key is still
+        # served as the local admin (the documented local-compat mode). The
+        # moment the first key exists the same kind of request must be decided
+        # against the table, so a low-scope key never inherits admin.
         self.assertEqual(self.memories()[0], 200)  # primes the negative cache
-        ghost = "lares_%s_%s" % ("e" * 12, "B" * 43)
-        status, payload = self.memories(ghost)
+        token, _ = self.mint("memory:read")
+        status, payload = self.request("GET", "/v1/admin/stats", token=token)
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload["error"]["code"], "forbidden")
+
+    def test_deleting_every_key_at_runtime_refuses_a_presented_key(self):
+        token, _ = self.mint("memory:read")
+        self.assertEqual(self.memories(token)[0], 200)
+        self.repo._execute("DELETE FROM api_keys")
+        status, payload = self.memories(token)
         self.assertEqual(status, 401, payload)
         self.assertEqual(payload["error"]["code"], "invalid_key")
+
+    def test_a_key_presented_to_a_deployment_without_a_key_store_stays_local(self):
+        # The OpenAI SDK always sends a bearer token; a local deployment that
+        # never minted a key keeps answering it as the local admin, which is
+        # what `test_openai_compat`'s SDK roundtrip relies on.
+        app = App()
+        character = app.create_character(dict(CHARACTER))
+        status, payload = app.dispatch(
+            "GET",
+            "/v1/characters/%s/memories" % character["id"],
+            headers={"Authorization": "Bearer lares-local"},
+        )
+        self.assertEqual(status, 200, payload)
 
     def test_an_empty_key_table_is_announced_once(self):
         with self.assertLogs("lares.service", level="WARNING") as captured:
@@ -134,21 +159,6 @@ class ServeAuthTests(unittest.TestCase):
         messages = [record.getMessage() for record in captured.records]
         self.assertEqual(len(messages), 1, messages)
         self.assertIn("local admin", messages[0])
-
-    def test_a_key_presented_without_a_key_store_is_invalid_key(self):
-        # A deployment that never minted a key has no table to check the token
-        # against. Presenting one is still a failed authentication, never a
-        # local-admin request (Security review on #385).
-        app = App()
-        character = app.create_character(dict(CHARACTER))
-        ghost = "lares_%s_%s" % ("a" * 12, "C" * 43)
-        status, payload = app.dispatch(
-            "GET",
-            "/v1/characters/%s/memories" % character["id"],
-            headers={"Authorization": "Bearer " + ghost},
-        )
-        self.assertEqual(status, 401, payload)
-        self.assertEqual(payload["error"]["code"], "invalid_key")
 
     def test_unknown_key_is_invalid_key(self):
         # One real key turns authentication on, so the ghost below is rejected

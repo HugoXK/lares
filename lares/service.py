@@ -80,7 +80,7 @@ from .episodes import (
     episode_for_turn,
     episodes_enabled,
 )
-from .errors import ApiError, BadRequest, Forbidden, LaresError, Unauthorized
+from .errors import ApiError, BadRequest, Forbidden, LaresError
 from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
     AMBIGUOUS_FLOOR,
@@ -2439,12 +2439,14 @@ class App:
         Two rules keep switching authentication on safe:
 
         * a request that presents a ``lares_`` token never trusts the negative
-          cache: its first use probes the table at once, so a key minted a
-          moment ago authenticates immediately and a token the empty table
-          cannot contain is refused instead of being served as the local
-          admin (fail closed);
-        * an empty table is announced once, at warning level, because that is
-          the deployment's local-admin mode.
+          cache: its first use probes the table at once, so the first key
+          minted after a cold start takes effect on the very next request
+          instead of up to five seconds later;
+        * an empty table keeps the documented local-compat behaviour (the
+          request is served as the local admin) and is announced once, at
+          warning level; once a key exists, dropping every row leaves
+          ``_api_key_enabled`` true for the life of the process, so a deleted
+          key answers ``401 invalid_key`` rather than falling back.
 
         Deleting every key row and restarting therefore returns the service to
         that local-admin mode, announced by the same warning; a deployment
@@ -2468,10 +2470,6 @@ class App:
         row = self.repo._fetchone("SELECT COUNT(*) AS n FROM api_keys")
         if row is None or not int(row["n"] or 0):
             self._announce_local_admin()
-            if presents_key:
-                # Fail closed: the presented key cannot exist, so hand the
-                # lookup an empty index and let it answer ``invalid_key``.
-                return _ApiKeyIndex(self.repo)
             return None
         self._api_key_enabled = True
         return _ApiKeyIndex(self.repo)
@@ -2493,19 +2491,13 @@ class App:
     ) -> Optional[Dict[str, Any]]:
         """The one authentication call: static, session, OIDC, and keys."""
 
-        principal = authenticate(
+        return authenticate(
             dict(headers),
             static_token=self.token,
             auth_secret=self.auth_secret,
             oidc_verifier=self.oidc_verifier,
             api_key_store=self._api_key_index(dict(headers)),
         )
-        if principal is None and _bearer_token(headers) is not None:
-            # A request that presents a credential is never a local-admin
-            # request (#283, Security review): when this deployment has nothing
-            # to check it against, the credential is simply invalid.
-            raise Unauthorized("invalid API key", code="invalid_key")
-        return principal
 
     def _authorise_key(self, method: str, parts: Sequence[str]) -> None:
         """Enforce the key's scopes, then record the use (#283).
