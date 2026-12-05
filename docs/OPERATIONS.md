@@ -1299,11 +1299,12 @@ lares bench --suite controls
 pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
 subject's rules and DSAR export includes a `patterns` section.
 
-Admission runs on the turn path, before the user message is stored: a principal
-that may not speak for the conversation's `user_id` gets `403 subject_mismatch`
-and the turn is not persisted - no `message.user` event, no message row, no
-memory row, no rule row, and `conversation.turn` is unchanged. The check runs
-after the safety verdict, so a self-harm turn still gets its support reply. The
+Admission runs at conversation creation and on every turn, before anything is
+stored: a principal that may not speak for the conversation's `user_id` gets
+`403 subject_mismatch` and nothing is written - no conversation row, no
+`message.user` event, no message row, no memory row, no rule row, and
+`conversation.turn` is unchanged. On the turn path the check runs after the
+safety verdict, so a self-harm turn still gets its support reply. The
 write path runs the same admission for extraction work that builds no turn
 (an async worker), so a rule and the memories it governs cannot disagree about
 their subject.

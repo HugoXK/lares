@@ -557,6 +557,31 @@ class AdmissionOwnerTests(unittest.TestCase):
         )
         self.assertEqual(result["engine"], "safety")
 
+    def test_conversation_cannot_be_created_for_another_subject(self):
+        # The only other place a caller-chosen string becomes a stored subject.
+        # Refusing at the first turn would keep the row and then lock it, and
+        # the conversation list shows it to every principal in the tenant.
+        self.as_principal(self.ALICE)
+        with self.assertRaises(ApiError) as caught:
+            self.app.create_conversation(
+                {"character_id": self.character["id"], "user_id": "bob"}
+            )
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(caught.exception.code, "subject_mismatch")
+        self.assertEqual(self.app.list_conversations(self.character["id"]), [])
+
+        mine = self.app.create_conversation({"character_id": self.character["id"]})
+        self.assertEqual(mine["user_id"], "alice")
+
+        # An admin is the credential that legitimately creates for a subject.
+        self.as_principal(
+            {"sub": "root", "mode": "session", "roles": ["admin"], "tenant_id": "default"}
+        )
+        theirs = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "bob"}
+        )
+        self.assertEqual(theirs["user_id"], "bob")
+
     def test_rule_suppresses_only_its_own_subject(self):
         alice_conversation = self.conversation_for("alice")
         bob_conversation = self.conversation_for("bob")

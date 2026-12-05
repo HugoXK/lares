@@ -1995,13 +1995,19 @@ class App:
     # ------------------------------------------------------------ conversations
     def create_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         character = self._require_character(str(payload.get("character_id") or ""))
+        # An omitted owner follows the principal, so the common case (a
+        # signed-in member who never names a user) produces a conversation the
+        # write path can admit. An explicit id is admitted here, before the row
+        # exists: this is the only other place a caller-chosen string becomes a
+        # stored subject, and leaving it to the first turn would store the row
+        # and then refuse every message into it.
+        owner = self._admission_subject(
+            str(payload.get("user_id") or pattern_owner(current_principal()))
+        )
         conversation = {
             "id": "conv_" + uuid.uuid4().hex[:12],
             "character_id": character["id"],
-            # An omitted owner follows the principal, so the common case (a
-            # signed-in member who never names a user) produces a conversation
-            # the write path can admit: an explicit foreign id is still refused.
-            "user_id": str(payload.get("user_id") or pattern_owner(current_principal())),
+            "user_id": owner,
             "branch_id": "main",
             "parent_id": None,
             "turn": 0,
