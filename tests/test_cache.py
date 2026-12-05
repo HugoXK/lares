@@ -11,7 +11,9 @@ import threading
 import time
 import unittest
 from typing import Any, Dict, List, Optional
+from unittest import mock
 
+from lares import cache as cache_module
 from lares.auth import reset_principal, set_principal
 from lares.cache import (
     EMBEDDINGS,
@@ -455,3 +457,92 @@ class CountingEmbedderETests(unittest.TestCase):
             self.assertTrue(app._embed_texts([f"text {index}"]))
         self.assertEqual(app.cache.embeddings._flight._slots, {})
         self.assertEqual(app.cache.embeddings._flight._waiting, {})
+
+
+class _ParkedEvent(threading.Event):
+    """An event whose wake-up parks, so a test can hold one flight mid-publish."""
+
+    def __init__(self, entered: list, release: threading.Event) -> None:
+        super().__init__()
+        self._entered = entered
+        self._release = release
+
+    def set(self) -> None:
+        self._entered.append(threading.current_thread().name)
+        self._release.wait(5.0)
+        super().set()
+
+
+class _ParkedEventFactory:
+    """Stand-in for the ``threading`` module inside the cache, events only."""
+
+    Lock = threading.Lock
+
+    def __init__(self, entered: list, release: threading.Event) -> None:
+        self._entered = entered
+        self._release = release
+
+    def Event(self) -> _ParkedEvent:  # noqa: N802 - mirrors threading.Event
+        return _ParkedEvent(self._entered, self._release)
+
+
+class SingleFlightWakeupOrderTests(unittest.TestCase):
+    """A caller may never start a factory call before the previous flight woke up.
+
+    ``SingleFlight.run`` publishes the result and sets the wake-up event inside
+    one critical section.  With the two steps split, a caller arriving between
+    them found ``_waiting`` already empty, became a leader, and called the
+    factory while the first flight's waiters were still blocked on their event
+    -- a second provider call for a result that had just been computed.
+    """
+
+    def test_a_caller_cannot_start_a_second_call_before_the_wakeup_completes(self) -> None:
+        flight = SingleFlight()
+        calls: list = []
+        entered: list = []
+        release = threading.Event()
+        parked = _ParkedEventFactory(entered, release)
+        leader_result: list = []
+        third_result: list = []
+
+        def leader_factory() -> str:
+            calls.append("leader")
+            return "A"
+
+        def third_factory() -> str:
+            calls.append("third")
+            return "C"
+
+        with mock.patch.object(cache_module, "threading", parked):
+            leader = threading.Thread(
+                target=lambda: leader_result.append(flight.run("k", leader_factory)),
+                daemon=True,
+            )
+            leader.start()
+            deadline = time.monotonic() + 5.0
+            while not entered and time.monotonic() < deadline:
+                time.sleep(0.001)
+            self.assertTrue(entered, "the leader never reached its wake-up call")
+            third = threading.Thread(
+                target=lambda: third_result.append(flight.run("k", third_factory)),
+                daemon=True,
+            )
+            third.start()
+            time.sleep(0.05)
+            self.assertEqual(
+                ["leader"],
+                calls,
+                "a second factory call started while the first flight was still waking its waiters",
+            )
+            self.assertTrue(third.is_alive(), "the later caller must queue behind the publish guard")
+            release.set()
+            leader.join(5.0)
+            third.join(5.0)
+
+        self.assertEqual(["A"], leader_result)
+        # Once a flight has published and woken its waiters it is over, so a
+        # caller arriving after that legitimately starts a new flight.
+        self.assertEqual(["leader", "third"], calls)
+        self.assertEqual(["C"], third_result)
+        self.assertEqual({}, flight._waiting)
+        self.assertEqual({}, flight._slots)
