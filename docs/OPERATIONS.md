@@ -1214,6 +1214,34 @@ Run it locally:
 PR_BODY="$(cat body.md)" python3 scripts/check_evidence_bundle.py --required 329
 ```
 
+## The `merge-gate` status check
+
+`.github/workflows/merge-gate.yml` runs `scripts/merge_gate.py` on every event
+that can change a merge verdict: a push, a review submitted or dismissed, a
+label change, or a draft toggle. It reads the PR through the REST API and
+prints one `PASS`/`FAIL` line per rule, then `MERGE-GATE PASS|FAIL at <sha>`:
+
+- `R1 seats` - `risk:T3` needs two distinct `APPROVED` reviews at the head sha.
+- `R2 security` - `risk:T3` plus `area:security|auth|secrets|deploy` needs a
+  `Security:` comment naming the full head sha, not superseded by
+  `Security: void`.
+- `R3 owner` - `risk:T3` needs `Owner approval — <head sha> — by ...`; short
+  prefixes and other shas do not count.
+- `R4 ordering` - a `CHANGES_REQUESTED` at the head sha after the newest
+  `APPROVED` at that sha fails.
+- `R5 state` - not draft, has `state:merge-ready`, lacks `state:hold`.
+
+Exit status is 0 only when all five pass. The check is inert until the
+repository ruleset adds `merge-gate` as a required status check; adding it to the
+required list before this workflow exists on `main` blocks every PR with
+"Expected — Waiting for status to be reported", so promote the workflow first.
+
+Run it locally:
+
+```sh
+GITHUB_TOKEN=... python3 scripts/merge_gate.py --repo HugoXK/lares --pr 123
+```
+
 ## Memory controls (P17)
 
 Users need to correct memory in bulk, forget a topic, and stop a fact from being
