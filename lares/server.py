@@ -688,10 +688,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             return None
         headers: Dict[str, str] = {}
-        if payload.get("code") == "overloaded":
+        error = payload.get("error")
+        if isinstance(error, dict) and error.get("code") == "overloaded":
             # A 429 without the header is invisible to well-behaved clients and
             # proxies, and the body's number is only useful if it is the same.
-            wait = payload.get("retry_after")
+            # The code lives inside the envelope every other error uses.
+            wait = error.get("retry_after")
             if isinstance(wait, (int, float)):
                 headers["Retry-After"] = str(max(1, math.ceil(wait)))
         turn_id = None

@@ -9,9 +9,12 @@ so hysteresis is tested without sleeping.
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from typing import Any
+from unittest import mock
 
+from lares.errors import LaresError
 from lares.loadshed import (
     OK,
     PHASES,
@@ -157,8 +160,15 @@ class SaturationGateTests(unittest.TestCase):
     def test_remaining_counts_down_the_cooldown(self):
         self.gate.observe(latency=9.0)
         self.assertEqual(self.gate.remaining(), 30.0)
+        # While the window is still hot no cooling streak is running, so the
+        # advice stays a full cooldown instead of counting down a clock the
+        # gate will not honour.
         self.now[0] = 20.0
-        self.assertEqual(self.gate.remaining(), 10.0)
+        self.assertEqual(self.gate.remaining(), 30.0)
+        for _ in range(64):
+            self.gate.observe(latency=0.1)
+        self.now[0] = 30.0
+        self.assertEqual(self.gate.remaining(), 20.0)
         self.now[0] = 99.0
         self.assertEqual(self.gate.remaining(), 0.0)
 
@@ -187,9 +197,9 @@ class DispatchSheddingTests(unittest.TestCase):
         finally:
             self.app.loadshed.release(tenant)
         self.assertEqual(status, 429)
-        self.assertEqual(payload["code"], "overloaded")
-        self.assertEqual(payload["reason"], "global")
-        self.assertEqual(payload["retry_after"], 1)
+        self.assertEqual(payload["error"]["code"], "overloaded")
+        self.assertEqual(payload["error"]["reason"], "global")
+        self.assertEqual(payload["error"]["retry_after"], 1)
 
     def test_the_slot_is_released_so_the_next_turn_succeeds(self):
         status, _payload = self._post()
@@ -243,11 +253,11 @@ class DispatchSheddingTests(unittest.TestCase):
             for _ in range(2):
                 self.app.loadshed.release("default")
         self.assertEqual(status, 429)
-        self.assertEqual(payload["reason"], "saturated")
+        self.assertEqual(payload["error"]["reason"], "saturated")
         # A retry before the cooldown ends would be refused again, so the
         # advice is the rest of the cooldown, not a token second.
-        self.assertGreater(payload["retry_after"], 1)
-        self.assertLessEqual(payload["retry_after"], 30)
+        self.assertGreater(payload["error"]["retry_after"], 1)
+        self.assertLessEqual(payload["error"]["retry_after"], 30)
 
     def test_health_reports_the_shed_phase(self):
         self.app.loadshed.record(9.0)
@@ -256,7 +266,10 @@ class DispatchSheddingTests(unittest.TestCase):
         self.assertEqual(health["degraded"], SHEDDING)
         self.assertIn("gate", self.app.loadshed.health())
 
-    def test_the_shed_phase_rides_on_every_response_header(self):
+    def test_the_two_phase_names_are_the_supported_states(self):
+        # The header itself is asserted in HttpSheddingHeaderTests, where there
+        # is a real response to read; this one only pins the vocabulary the
+        # header and /health use.
         self.app.loadshed.record(9.0)
         self.assertEqual(self.app.loadshed.phase(), SHEDDING)
         names = {candidate for candidate in PHASES}
@@ -275,7 +288,7 @@ class DispatchSheddingTests(unittest.TestCase):
             self.app.loadshed.release("default")
             self.app.loadshed.release("default")
         self.assertEqual(status, 429)
-        self.assertEqual(payload["code"], "overloaded")
+        self.assertEqual(payload["error"]["code"], "overloaded")
         self.assertEqual(self.app.loadshed.admission.snapshot()["in_flight"], 0)
 
     def test_overload_metrics_are_emitted(self):
@@ -329,6 +342,7 @@ class HttpSheddingHeaderTests(unittest.TestCase):
         self.conversation = self.app.create_conversation(
             {"character_id": character["id"]}
         )
+        self.app.openai_models["companion"] = character["id"]
         self.app.loadshed = LoadShedder(
             AdmissionConfig(
                 max_inflight=2, tenant_share=1.0, cooldown=30.0, shed_latency=0.001
@@ -348,15 +362,15 @@ class HttpSheddingHeaderTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
 
-    def _post(self):
+    def _post(self, path=None, payload=None):
         connection = self.http.HTTPConnection(
             "127.0.0.1", self.port, timeout=5
         )
         try:
-            body = json.dumps({"text": "hello"})
+            body = json.dumps(payload or {"text": "hello"})
             connection.request(
                 "POST",
-                f"/v1/conversations/{self.conversation['id']}/messages",
+                path or f"/v1/conversations/{self.conversation['id']}/messages",
                 body=body,
                 headers={"Content-Type": "application/json"},
             )
@@ -379,10 +393,277 @@ class HttpSheddingHeaderTests(unittest.TestCase):
             self.app.loadshed.release("default")
 
         self.assertEqual(status, 429)
-        self.assertEqual(payload["reason"], "saturated")
+        self.assertEqual(payload["error"]["reason"], "saturated")
         self.assertIn("Retry-After", headers)
         self.assertEqual(
-            int(headers["Retry-After"]), payload["retry_after"]
+            int(headers["Retry-After"]), payload["error"]["retry_after"]
         )
         # The advice is the rest of the cooldown, not a token second.
         self.assertGreater(int(headers["Retry-After"]), 1)
+
+    def test_the_429_body_over_http_is_the_documented_envelope(self):
+        self.assertIsNone(self.app.loadshed.admission.try_acquire("default"))
+        try:
+            status, payload, _headers = self._post()
+        finally:
+            self.app.loadshed.release("default")
+
+        self.assertEqual(status, 429)
+        self.assertEqual(set(payload), {"error"})
+        self.assertEqual(payload["error"]["code"], "overloaded")
+        self.assertIsInstance(payload["error"]["message"], str)
+
+    def test_the_streaming_routes_are_refused_over_http_too(self):
+        # The seat probe: the cap must bound both streaming transports, not
+        # only the buffered native route. Both refuse before any SSE header.
+        self.assertIsNone(self.app.loadshed.admission.try_acquire("default"))
+        try:
+            native = self._post(
+                f"/v1/conversations/{self.conversation['id']}/messages?stream=1"
+            )
+            compat = self._post(
+                "/v1/chat/completions",
+                {
+                    "model": "companion",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "metadata": {"conversation_id": self.conversation["id"]},
+                    "stream": True,
+                },
+            )
+        finally:
+            self.app.loadshed.release("default")
+
+        self.assertEqual(native[0], 429)
+        self.assertEqual(native[1]["error"]["code"], "overloaded")
+        self.assertEqual(compat[0], 429)
+        self.assertEqual(compat[1]["error"]["code"], "overloaded")
+        self.assertEqual(compat[1]["error"]["type"], "rate_limit_error")
+
+    def test_the_compat_429_is_an_openai_error_envelope(self):
+        self.assertIsNone(self.app.loadshed.admission.try_acquire("default"))
+        try:
+            status, payload, headers = self._post(
+                "/v1/chat/completions",
+                {
+                    "model": "companion",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "metadata": {"conversation_id": self.conversation["id"]},
+                },
+            )
+        finally:
+            self.app.loadshed.release("default")
+
+        self.assertEqual(status, 429)
+        self.assertEqual(payload["error"]["code"], "overloaded")
+        self.assertEqual(payload["error"]["type"], "rate_limit_error")
+        self.assertEqual(
+            int(headers["Retry-After"]), payload["error"]["retry_after"]
+        )
+
+
+class ModelPathSheddingTests(unittest.TestCase):
+    """The cap bounds every route that spends a model turn (#377 F1).
+
+    Before this, only the two native message routes were wrapped; the OpenAI
+    route, the native stream and the compat stream reached ``post_message`` /
+    ``stream_message`` without ever touching the admission controller, so the
+    service answered 200 for traffic it had no room for and the p95 gate never
+    saw that traffic at all. Each test below holds the only slot and asserts
+    the route is refused; the two release tests assert the slot comes back.
+    """
+
+    def setUp(self) -> None:
+        self.app, self.character, self.conversation = make_app()
+        self.app.openai_models["companion"] = self.character["id"]
+        self.app.loadshed = LoadShedder(
+            AdmissionConfig(max_inflight=1, tenant_share=1.0),
+            clock=self.app._clock,
+            metrics=self.app.metrics,
+        )
+
+    def tearDown(self) -> None:
+        # A failed assertion must not leave a slot held for the next test.
+        while self.app.loadshed.admission.snapshot()["in_flight"]:
+            self.app.loadshed.release("default")
+
+    def _hold_the_only_slot(self) -> None:
+        self.assertIsNone(self.app.loadshed.admission.try_acquire("default"))
+
+    def _compat_body(self, **overrides: Any) -> dict:
+        body = {
+            "model": "companion",
+            "messages": [{"role": "user", "content": "hello"}],
+            "metadata": {"conversation_id": self.conversation["id"]},
+        }
+        body.update(overrides)
+        return body
+
+    def test_the_openai_route_cannot_bypass_the_cap(self):
+        self._hold_the_only_slot()
+        status, payload = self.app.dispatch(
+            "POST", "/v1/chat/completions", self._compat_body()
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(payload["error"]["code"], "overloaded")
+
+    def test_the_native_stream_cannot_bypass_the_cap(self):
+        self._hold_the_only_slot()
+        with self.assertRaises(LaresError) as raised:
+            self.app.open_stream(self.conversation["id"], {"text": "hello"})
+        self.assertEqual(raised.exception.status, 429)
+        self.assertEqual(raised.exception.code, "overloaded")
+        # Refused before the prelude ran, so nothing was written for a turn
+        # the service never started.
+        self.assertEqual(self.app.repo.list_messages(self.conversation["id"]), [])
+
+    def test_the_compat_stream_cannot_bypass_the_cap(self):
+        self._hold_the_only_slot()
+        with self.assertRaises(LaresError) as raised:
+            self.app.open_chat_completions_stream(
+                self._compat_body(stream=True), {}
+            )
+        self.assertEqual(raised.exception.status, 429)
+        self.assertEqual(raised.exception.code, "overloaded")
+        # An OpenAI SDK client reads this route, so the error must be the
+        # compat shape, not the native one.
+        self.assertEqual(raised.exception.extra.get("type"), "rate_limit_error")
+        self.assertEqual(self.app.repo.list_messages(self.conversation["id"]), [])
+
+    def test_a_native_stream_holds_its_slot_until_the_last_frame(self):
+        handle = self.app.open_stream(self.conversation["id"], {"text": "hello"})
+        self.assertEqual(self.app.loadshed.admission.snapshot()["in_flight"], 1)
+
+        status, payload = self.app.dispatch(
+            "POST",
+            f"/v1/conversations/{self.conversation['id']}/messages",
+            {"text": "again"},
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(payload["error"]["code"], "overloaded")
+
+        frames = list(handle.events)
+        self.assertEqual(frames[-1]["event"], "done")
+        self.assertEqual(self.app.loadshed.admission.snapshot()["in_flight"], 0)
+        self.assertIsNotNone(
+            self.app.loadshed.gate.snapshot()["p95_latency"],
+            "a streamed turn must feed the p95 gate, not just the counter",
+        )
+
+    def test_a_compat_stream_releases_its_slot_when_it_finishes(self):
+        handle = self.app.open_chat_completions_stream(
+            self._compat_body(stream=True), {}
+        )
+        self.assertEqual(self.app.loadshed.admission.snapshot()["in_flight"], 1)
+        frames = list(handle.events)
+        self.assertIn("[DONE]", frames[-1])
+        self.assertEqual(self.app.loadshed.admission.snapshot()["in_flight"], 0)
+
+    def test_a_failed_turn_still_releases_its_slot_and_records_latency(self):
+        with mock.patch.object(
+            self.app, "post_message", side_effect=RuntimeError("boom")
+        ):
+            status, payload = self.app.dispatch(
+                "POST",
+                f"/v1/conversations/{self.conversation['id']}/messages",
+                {"text": "hello"},
+            )
+        self.assertEqual(status, 500)
+        self.assertEqual(payload["error"]["code"], "internal_error")
+        self.assertEqual(self.app.loadshed.admission.snapshot()["in_flight"], 0)
+        self.assertIsNotNone(self.app.loadshed.gate.snapshot()["p95_latency"])
+
+
+class SaturationGateHysteresisTests(unittest.TestCase):
+    """A hot observation restarts the cooldown (#377 F2).
+
+    The gate used to keep a cooling streak that started before the last hot
+    sample, so it reopened on a stale clock; and ``remaining()`` counted from
+    the phase change while the reopen counted from the streak, so
+    ``Retry-After`` could promise a retry the gate then refused.
+    """
+
+    def _gate(self, cooldown: float) -> SaturationGate:
+        self.now = [0.0]
+        return SaturationGate(
+            AdmissionConfig(max_inflight=8, cooldown=cooldown, shed_latency=2.0),
+            clock=lambda: self.now[0],
+        )
+
+    def _close_the_gate(self, gate) -> None:
+        # Four hot samples in a 64-sample window make the p95 hot; one would
+        # not, which is exactly why a single slow turn must not flap the gate.
+        for _ in range(64):
+            gate.observe(9.0)
+        self.assertEqual(gate.phase(), SHEDDING)
+
+    def _flush_the_window_cool(self, gate) -> None:
+        for _ in range(64):
+            gate.observe(0.1)
+
+    def _make_it_hot_again(self, gate) -> None:
+        for _ in range(4):
+            gate.observe(9.0)
+        self.assertEqual(gate.phase(), SHEDDING)
+
+    def test_renewed_heat_restarts_a_ten_second_cooldown(self):
+        gate = self._gate(10.0)
+        self._close_the_gate(gate)          # t=0
+        self._flush_the_window_cool(gate)   # cooling streak starts at 0
+        self.now[0] = 5.0
+        self._make_it_hot_again(gate)       # renewed heat at 5
+        self._flush_the_window_cool(gate)   # cooling again, from 5
+
+        self.now[0] = 10.0
+        self.assertEqual(gate.observe(0.1), SHEDDING, "5 s is not the cooldown")
+        self.now[0] = 15.0
+        self.assertEqual(gate.observe(0.1), OK)
+
+    def test_renewed_heat_restarts_a_thirty_second_cooldown(self):
+        gate = self._gate(30.0)
+        self._close_the_gate(gate)          # t=0
+        self._flush_the_window_cool(gate)   # streak at 0
+        self.now[0] = 10.0
+        self._make_it_hot_again(gate)       # heat at 10
+        self._flush_the_window_cool(gate)   # cooling again, from 10
+
+        self.now[0] = 30.0
+        self.assertEqual(gate.observe(0.1), SHEDDING, "20 s is not the cooldown")
+        self.now[0] = 40.0
+        self.assertEqual(gate.observe(0.1), OK)
+
+    def test_retry_after_and_the_reopen_read_the_same_clock(self):
+        gate = self._gate(10.0)
+        self._close_the_gate(gate)          # t=0: shedding
+        self._flush_the_window_cool(gate)   # streak starts at 0
+        self.now[0] = 5.0
+        self._make_it_hot_again(gate)       # heat at 5: no streak is running
+        self._flush_the_window_cool(gate)   # cooling again, from 5
+
+        self.assertEqual(gate.remaining(), 10.0)
+        self.now[0] = 10.0
+        self.assertAlmostEqual(gate.remaining(), 5.0)
+        self.assertEqual(gate.observe(0.1), SHEDDING)
+        self.now[0] = 15.0
+        self.assertEqual(gate.observe(0.1), OK)
+
+
+class AdmissionConfigTests(unittest.TestCase):
+    def test_non_finite_numbers_are_a_config_error(self):
+        with mock.patch.dict(os.environ, {"LARES_MAX_INFLIGHT": "inf"}):
+            with self.assertRaises(ValueError) as raised:
+                AdmissionConfig.from_env()
+        self.assertIn("LARES_MAX_INFLIGHT", str(raised.exception))
+
+        with mock.patch.dict(os.environ, {"LARES_SHED_LATENCY": "nan"}):
+            with self.assertRaises(ValueError) as raised:
+                AdmissionConfig.from_env()
+        self.assertIn("LARES_SHED_LATENCY", str(raised.exception))
+
+
+class TenantCapReportingTests(unittest.TestCase):
+    def test_the_reported_tenant_cap_follows_the_shed_ceiling(self):
+        controller = AdmissionController(
+            AdmissionConfig(max_inflight=8, tenant_share=0.5)
+        )
+        self.assertEqual(controller.snapshot()["tenant_cap"], 4)
+        self.assertEqual(controller.snapshot(ceiling=2)["tenant_cap"], 1)

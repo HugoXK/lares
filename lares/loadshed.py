@@ -58,14 +58,28 @@ DEFAULT_SHED_FRACTION = 0.5
 LATENCY_WINDOW = 64
 
 
+class AdmissionConfigError(ValueError):
+    """An ``LARES_*`` admission value that cannot mean what it says.
+
+    ``inf`` and ``nan`` parse as floats but are not limits: ``int(inf)`` raises
+    at construction and ``nan >= threshold`` is always false, so a typo would
+    silently disable the rung instead of bounding it. Refuse them by name.
+    """
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
         return default
+    if not math.isfinite(value):
+        raise AdmissionConfigError(
+            f"{name} must be a finite number, got {raw.strip()!r}"
+        )
+    return value
 
 
 def _env_int(name: str, default: int) -> int:
@@ -149,13 +163,22 @@ class AdmissionController:
         self._tenants: Dict[str, int] = {}
         self._shed = 0
 
+    def tenant_cap_for(self, ceiling: Optional[int] = None) -> int:
+        """The per-tenant share of the effective cap, shed ceiling included.
+
+        ``try_acquire`` has always used the narrowed cap; reporting the share
+        of the *configured* cap in the snapshot made an operator read a larger
+        per-tenant allowance than the gate was enforcing.
+        """
+
+        cap = self._narrow(ceiling)
+        return max(1, int(math.floor(cap * self.config.tenant_share)))
+
     @property
     def tenant_cap(self) -> int:
         """The configured share, before a shed ceiling narrows it."""
 
-        return max(
-            1, int(math.floor(self.config.max_inflight * self.config.tenant_share))
-        )
+        return self.tenant_cap_for()
 
     def _narrow(self, ceiling: Optional[int]) -> int:
         if ceiling is None:
@@ -198,13 +221,13 @@ class AdmissionController:
             inflight = self._inflight
         _meter(self.metrics, "gauge", "lares_inflight_turns", inflight)
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self, ceiling: Optional[int] = None) -> Dict[str, Any]:
         with self._lock:
             return {
                 "in_flight": self._inflight,
                 "max_inflight": self.config.max_inflight,
                 "tenant_share": self.config.tenant_share,
-                "tenant_cap": self.tenant_cap,
+                "tenant_cap": self.tenant_cap_for(ceiling),
                 "tenants": dict(self._tenants),
                 "shed": self._shed,
             }
@@ -285,6 +308,11 @@ class SaturationGate:
                 and self.config.shed_latency > 0
                 and p95 >= self.config.shed_latency
             ):
+                # Renewed heat restarts the cooldown. ``_set_phase`` returns
+                # early when the phase is already SHEDDING, so the stale
+                # streak has to be cleared here or the gate would reopen on a
+                # clock that started before the last hot sample.
+                self._below_since = None
                 self._set_phase(SHEDDING)
                 return self._phase
             if self._phase == OK:
@@ -307,12 +335,21 @@ class SaturationGate:
             return self._ceiling() if self._phase == SHEDDING else None
 
     def remaining(self) -> float:
-        """Seconds until the shed window can reopen; ``0`` when it is open."""
+        """Seconds until the shed window can reopen; ``0`` when it is open.
+
+        Reads the same clock the reopen does (the cooling streak), not the
+        phase-change instant: with a stale streak the two disagreed and
+        ``Retry-After`` promised a retry the gate then refused. No streak yet
+        means the earliest reopen is a full cooldown away.
+        """
 
         with self._lock:
             if self._phase != SHEDDING:
                 return 0.0
-            return max(0.0, self.config.cooldown - (self._clock() - self._changed_at))
+            if self._below_since is None:
+                return max(0.0, self.config.cooldown)
+            elapsed = self._clock() - self._below_since
+            return max(0.0, self.config.cooldown - elapsed)
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -363,12 +400,9 @@ class LoadShedder:
     def health(self) -> Dict[str, Any]:
         return {
             "phase": self.gate.phase(),
-            "admission": self.admission.snapshot(),
+            "admission": self.admission.snapshot(self.gate.ceiling()),
             "gate": self.gate.snapshot(),
         }
 
     def snapshot(self) -> Dict[str, Any]:
-        return {
-            "gate": self.gate.snapshot(),
-            "admission": self.admission.snapshot(),
-        }
+        return self.health()

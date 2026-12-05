@@ -77,6 +77,11 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
+| `LARES_MAX_INFLIGHT` | `32` | global cap on turns running at once; the rest get `429 overloaded` |
+| `LARES_TENANT_SHARE` | `0.5` | one tenant's fraction of the cap |
+| `LARES_SHED_LATENCY` | `2.5` | p95 turn latency (seconds) at or above which the gate sheds; `0` disables |
+| `LARES_SHED_COOLDOWN` | `60` | seconds latency must stay below the threshold before the cap is restored |
+| `LARES_SHED_FRACTION` | `0.5` | fraction of the cap admitted while shedding |
 
 When neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is set, authentication is
 disabled. `lares serve` then refuses to bind any non-loopback host: the DSAR
@@ -289,6 +294,39 @@ Rotate secrets by restarting with the new value; old session tokens expire.
 - The in-process token bucket is per bearer token or client IP.
 - Payment writes should always send `Idempotency-Key`.
 - For multiple instances, move both to Redis before scaling horizontally.
+
+## Admission control (shedding)
+
+`#60` bounds the work a saturated service accepts instead of queueing it. Two
+halves answer the same question on the same path — the model turn:
+
+- a global in-flight cap (`LARES_MAX_INFLIGHT`) with a per-tenant share
+  (`LARES_TENANT_SHARE`); a turn that cannot take a slot is refused at once,
+  because one that waits for a slot has already failed slowly;
+- a saturation gate: while the p95 turn latency is at or above
+  `LARES_SHED_LATENCY`, the cap narrows to `LARES_SHED_FRACTION` of itself, and
+  it is restored only after latency has stayed below the threshold for
+  `LARES_SHED_COOLDOWN`. A hot sample restarts that cooldown, so a gate cannot
+  reopen on a clock that started before the last slow turn.
+
+Every route that spends a model turn passes admission: `POST
+/v1/conversations/{id}/messages`, `.../regenerate`, the native stream
+(`?stream=1`), and both arms of `POST /v1/chat/completions`. Read routes,
+`/health`, `/ready` and `/metrics` do not, because shedding a read would hide
+data instead of protecting the expensive path.
+
+A refused turn is `429` with `code: "overloaded"`, a `reason` (`global`,
+`tenant` or `saturated`), and `retry_after` seconds; the same number is on the
+`Retry-After` header. While shedding, the gate's remaining cooldown is the
+advice, because a retry before it is refused again by design. Every response
+carries `x-lares-degraded: ok|shedding`, and `GET /health` reports
+`"degraded": "ok"|"shedding"`, so a dashboard can see the service holding
+itself back even while its own request succeeded.
+
+The values are read once at `App` construction. Garbage falls back to the
+default, but `inf` and `nan` are refused with `AdmissionConfigError`: `inf`
+cannot be an integer cap and `nan >= threshold` is always false, so accepting
+them would silently disable the rung.
 
 ## Load smoke
 
