@@ -57,6 +57,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_BUDGET_TENANT_MICROS` | `0` | per-tenant spend cap in integer micros; `0` disables |
 | `LARES_BUDGET_CHARACTER_MICROS` | `0` | per-character spend cap in integer micros; `0` disables |
 | `LARES_BUDGET_CACHE_SECONDS` | `2` | TTL for the cached spend read used before a turn |
+| `LARES_BUDGET_CURRENCY` | `usd` | ISO-4217 code a budget limit is denominated in; only rows in that currency count |
 | `LARES_ASYNC_EXTRACTION` | `false` | extraction runs on a background worker |
 | `LARES_TRACE_ENABLED` | `true` | write bounded local turn-provenance traces |
 | `LARES_TRACE_SAMPLE_RATE` | `1.0` | head-sampling rate for OTLP export (`0..1`) |
@@ -591,6 +592,13 @@ lares usage price list
 lares usage price list --json
 ```
 
+Aggregation is per currency: `usage report` and `audit usage` return one row
+per `(group, currency)` and one TOTAL line per currency. A window that mixes
+currencies has `totals.cost = null` and `totals.currencies` listing them, because
+adding 1 USD to 2 GBP is not 3 of anything; use `totals_by_currency` (or the
+per-currency TOTAL lines) for real figures. The Stripe export refuses a window
+that mixes currencies for the same reason.
+
 A ledger row is priced at its own `created_at` with the newest card at or
 before that instant. A card that is only future-dated is not applied early: the
 row is zero-priced and stays visible as unpriced. `version` is stamped on the
@@ -611,7 +619,8 @@ lares usage report --tenant acme --from 2026-11-01 --to 2026-11-30 \
 
 # Every tenant: spend, unbilled (error/rejected) attempts, and the spend that
 # still rests on local estimates. Until a provider invoice is reconciled,
-# unreconciled_estimated is the amount that can still move.
+# unreconciled_estimated is the amount that can still move. A tenant whose
+# ledger holds two currencies prints one row per currency.
 lares audit usage --from 2026-11-01 --to 2026-11-30
 
 # Stripe metered export: one event per tenant and UTC month. The identifier is
@@ -670,7 +679,23 @@ LARES_BUDGET_CHARACTER_MICROS=5000000    # $5 per character per month
 
 `LARES_BUDGET_PERIOD=day|month` uses UTC boundaries so replicas agree on the
 reset instant; `total` is an all-time cap. Limits are integer micros
-(1 USD = 1,000,000 micros) to match the ledger's `cost_micros`.
+(1 USD = 1,000,000 micros) to match the ledger's `cost_micros`, in the currency
+named by `LARES_BUDGET_CURRENCY` (default `usd`). A limit is never compared
+against a sum of mixed currencies: rows priced in another currency are not
+counted, so a ledger with a gbp card cannot quietly exhaust a usd budget.
+
+"Not counted" is not the same as "zero", though. A ledger billed only in `gbp`
+would read `0` for every `usd` window, and a tenant far over its limit would
+never be stopped, so a guard in `reject` mode refuses instead: when its own
+currency has no spend in the window but the window holds money in another, it
+raises `budget_currency_mismatch` naming both currencies and writes no
+rejection row -- no limit was compared. `observe` mode keeps its promise not to
+block a turn and logs a warning plus `lares_budget_currency_mismatch_total`
+instead, which is also how a typo'd `LARES_BUDGET_CURRENCY` (`xyz`) surfaces
+instead of guarding an empty currency forever. The cross-check follows the scope
+being checked, so a character that has spent nothing is not refused because a
+*different* character was billed in another currency; the tenant scope still
+sees every character's rows.
 
 Enforcement is a cached `SUM(cost_micros)` over the current window
 (`LARES_BUDGET_CACHE_SECONDS`, default 2s), taken *before* the user turn is

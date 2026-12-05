@@ -120,6 +120,38 @@ def _decorate(totals: Dict[str, Any]) -> Dict[str, Any]:
     return value
 
 
+def _combine(raw_by_currency: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """One totals object whose cost is only present when it can be added.
+
+    Two currencies cannot be summed into one number, so a mixed window keeps
+    the per-currency totals (``totals_by_currency``) and reports ``cost`` as
+    ``None`` instead of inventing a figure.
+    """
+
+    sums = _sum_rows(list(raw_by_currency.values()))
+    currencies = sorted(raw_by_currency)
+    value = _decorate(sums)
+    value["currencies"] = currencies
+    value["currency"] = (
+        currencies[0] if len(currencies) == 1 else ("mixed" if currencies else "usd")
+    )
+    if len(currencies) > 1:
+        value["cost"] = None
+        value["cost_micros"] = None
+        value["estimated_cost"] = None
+        value["estimated_cost_micros"] = None
+    return value
+
+
+def _by_currency(
+    rows: List[Dict[str, Any]]
+) -> Dict[str, List[Dict[str, Any]]]:
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(str(row.get("currency") or "usd"), []).append(row)
+    return grouped
+
+
 def build_usage_report(
     repository: Any,
     *,
@@ -140,14 +172,23 @@ def build_usage_report(
             tenant_id, since=since, until=until, group_by=key_name
         )
     ]
-    rows = [_decorate(row) for row in raw_rows]
+    grouped = _by_currency(raw_rows)
     return {
         "tenant": tenant_id,
         "since": since,
         "until": until,
         "group_by": key_name,
-        "rows": rows,
-        "totals": _decorate(_sum_rows(raw_rows)),
+        "rows": [_decorate(row) for row in raw_rows],
+        "totals_by_currency": {
+            currency: _decorate(_sum_rows(rows))
+            for currency, rows in sorted(grouped.items())
+        },
+        "totals": _combine(
+            {
+                currency: _sum_rows(rows)
+                for currency, rows in grouped.items()
+            }
+        ),
     }
 
 
@@ -161,27 +202,42 @@ def build_usage_audit(
 
     tenants = repository.list_usage_tenants(since=since, until=until)
     rows: List[Dict[str, Any]] = []
+    combined: Dict[str, List[Dict[str, Any]]] = {}
     for tenant in tenants:
-        totals = _sum_rows(
-            [
-                dict(row)
-                for row in repository.usage_totals(
-                    tenant, since=since, until=until, group_by="status"
-                )
+        buckets: Dict[str, List[Dict[str, Any]]] = {}
+        for row in repository.usage_totals(
+            tenant, since=since, until=until, group_by="status"
+        ):
+            buckets.setdefault(
+                str(row.get("currency") or "usd"), []
+            ).append(dict(row))
+        for currency, group in sorted(buckets.items()):
+            totals = _sum_rows(group)
+            entry = _decorate(totals)
+            entry["tenant"] = str(tenant)
+            entry["currency"] = currency
+            # An estimate is not a reconciliation error by itself, but this is
+            # the spend that can still move when a provider invoice is
+            # compared later.
+            entry["unreconciled_estimated_micros"] = totals[
+                "estimated_cost_micros"
             ]
-        )
-        entry = _decorate(totals)
-        entry["tenant"] = str(tenant)
-        # An estimate is not a reconciliation error by itself, but this is the
-        # spend that can still move when a provider invoice is compared later.
-        entry["unreconciled_estimated_micros"] = totals["estimated_cost_micros"]
-        rows.append(entry)
-    overall = _sum_rows(rows)
+            combined.setdefault(currency, []).append(totals)
+            rows.append(entry)
     return {
         "since": since,
         "until": until,
         "tenants": rows,
-        "totals": _decorate(overall),
+        "totals_by_currency": {
+            currency: _decorate(_sum_rows(group))
+            for currency, group in sorted(combined.items())
+        },
+        "totals": _combine(
+            {
+                currency: _sum_rows(group)
+                for currency, group in combined.items()
+            }
+        ),
     }
 
 
@@ -221,29 +277,39 @@ def format_usage_report(report: Dict[str, Any]) -> str:
                 row["error_records"],
             )
         )
-    totals = report["totals"]
-    lines.append(
-        "%-24s %8d %10d %10d %11.6f %5s %10d %9d %8d"
-        % (
-            "TOTAL",
-            totals["records"],
-            totals["prompt_tokens"],
-            totals["completion_tokens"],
-            totals["cost"],
-            _safe(totals.get("currency") or "usd", 5),
-            totals["estimated_records"],
-            totals["unbilled_records"],
-            totals["error_records"],
+    for currency, totals in sorted(report.get("totals_by_currency", {}).items()):
+        lines.append(
+            "%-24s %8d %10d %10d %11.6f %5s %10d %9d %8d"
+            % (
+                "TOTAL",
+                totals["records"],
+                totals["prompt_tokens"],
+                totals["completion_tokens"],
+                totals["cost"],
+                _safe(currency, 5),
+                totals["estimated_records"],
+                totals["unbilled_records"],
+                totals["error_records"],
+            )
         )
-    )
-    lines.append(
-        "estimated_ratio=%0.4f estimated_cost=%.6f currency=%s"
-        % (
-            totals["estimated_ratio"],
-            totals["estimated_cost"],
-            totals.get("currency") or "usd",
+        lines.append(
+            "currency=%s estimated_ratio=%0.4f estimated_cost=%.6f"
+            % (
+                _safe(currency, 5),
+                totals["estimated_ratio"],
+                totals["estimated_cost"],
+            )
         )
-    )
+    if not report.get("totals_by_currency"):
+        # An empty window still gets one zero TOTAL line, in the default
+        # currency, so an operator sees "nothing" rather than a missing block.
+        lines.append(
+            "%-24s %8d %10d %10d %11.6f %5s %10d %9d %8d"
+            % ("TOTAL", 0, 0, 0, 0.0, "usd", 0, 0, 0)
+        )
+        lines.append(
+            "currency=usd estimated_ratio=%0.4f estimated_cost=%.6f" % (0.0, 0.0)
+        )
     return "\n".join(lines)
 
 
@@ -269,26 +335,32 @@ def format_usage_audit(audit: Dict[str, Any]) -> str:
                 row["estimated_cost"],
             )
         )
-    totals = audit["totals"]
-    lines.append(
-        "%-24s %8d %11.6f %5s %9d %10d %13.6f"
-        % (
-            "TOTAL",
-            totals["records"],
-            totals["cost"],
-            _safe(totals.get("currency") or "usd", 5),
-            totals["unbilled_records"],
-            totals["estimated_records"],
-            totals["estimated_cost"],
+    for currency, totals in sorted(audit.get("totals_by_currency", {}).items()):
+        lines.append(
+            "%-24s %8d %11.6f %5s %9d %10d %13.6f"
+            % (
+                "TOTAL",
+                totals["records"],
+                totals["cost"],
+                _safe(currency, 5),
+                totals["unbilled_records"],
+                totals["estimated_records"],
+                totals["estimated_cost"],
+            )
         )
-    )
-    lines.append(
-        "unreconciled_estimated=%.6f currency=%s"
-        % (
-            totals["estimated_cost"],
-            totals.get("currency") or "usd",
+        lines.append(
+            "unreconciled_estimated=%.6f currency=%s"
+            % (
+                totals["estimated_cost"],
+                _safe(currency, 5),
+            )
         )
-    )
+    if not audit.get("totals_by_currency"):
+        lines.append(
+            "%-24s %8d %11.6f %5s %9d %10d %13.6f"
+            % ("TOTAL", 0, 0.0, "usd", 0, 0, 0.0)
+        )
+        lines.append("unreconciled_estimated=%.6f currency=usd" % 0.0)
     return "\n".join(lines)
 
 

@@ -24,9 +24,9 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from .errors import QuotaExceeded
+from .errors import BudgetCurrencyMismatch, QuotaExceeded
 from .observability import log_event
-from .usage import PriceBook
+from .usage import CURRENCY_PATTERN, PriceBook, normalize_currency
 
 LOGGER = logging.getLogger("lares.budget")
 
@@ -73,6 +73,7 @@ class BudgetGuard:
         tenant_limit_micros: int = 0,
         character_limit_micros: int = 0,
         cache_seconds: float = 2.0,
+        currency: str = "usd",
         clock: Any = time.time,
         price_book: Optional[PriceBook] = None,
         metrics: Optional[Any] = None,
@@ -81,16 +82,32 @@ class BudgetGuard:
             raise ValueError("budget mode must be off, observe, or reject")
         if period not in BUDGET_PERIODS:
             raise ValueError("budget period must be day, month, or total")
+        code = str(currency or "usd").strip().lower()
+        if not CURRENCY_PATTERN.match(code):
+            raise ValueError("budget currency must be a three-letter ISO code")
         self.repository = repository
         self.mode = mode
         self.period = period
+        # A limit is a number in one currency. Summing the ledger across
+        # currencies would compare 1 USD + 2 GBP against a USD cap, so the
+        # guard only ever reads rows in its own currency.
+        self.currency = code
         self.tenant_limit_micros = max(0, int(tenant_limit_micros))
         self.character_limit_micros = max(0, int(character_limit_micros))
         self.cache_seconds = max(0.0, float(cache_seconds))
         self.metrics = metrics
         self._clock = clock
         self._price_book = price_book or PriceBook()
-        self._cache: Dict[Tuple[str, str, str, Optional[float]], Tuple[float, int]] = {}
+        self._cache: Dict[
+            Tuple[str, str, str, Optional[float], str], Tuple[float, int]
+        ] = {}
+        # The cross-currency read answers the same window question as _spent,
+        # so it sits behind the same clock and the same TTL: a service that
+        # bills in one currency re-reads the buckets once per turn otherwise.
+        self._foreign_cache: Dict[
+            Tuple[str, str, str, Optional[float], Optional[float]],
+            Tuple[float, Dict[str, int]],
+        ] = {}
         self._lock = threading.Lock()
 
     @property
@@ -127,6 +144,9 @@ class BudgetGuard:
 
         for scope, limit, scope_id in scopes:
             spent = self._spent(tenant_id, scope, scope_id, since)
+            self._refuse_a_foreign_currency_zero(
+                tenant_id, scope, scope_id, since, reset_at, spent
+            )
             if spent < limit:
                 continue
             decision_id = uuid.uuid4().hex
@@ -137,6 +157,7 @@ class BudgetGuard:
                         "scope": scope,
                         "limit_micros": limit,
                         "spent_micros": spent,
+                        "currency": self.currency,
                         "period": self.period,
                         "since": since,
                         "character_id": scope_id,
@@ -149,6 +170,7 @@ class BudgetGuard:
                 "scope": scope,
                 "limit_micros": limit,
                 "spent_micros": spent,
+                "currency": self.currency,
                 "period": self.period,
                 "reset_at": reset_at,
                 "decision_id": decision_id,
@@ -168,6 +190,7 @@ class BudgetGuard:
                     scope=scope,
                     spent_micros=spent,
                     limit_micros=limit,
+                    currency=self.currency,
                     period=self.period,
                 )
                 continue
@@ -197,6 +220,7 @@ class BudgetGuard:
                 scope=scope,
                 spent_micros=spent,
                 limit_micros=limit,
+                currency=self.currency,
                 period=self.period,
             )
             raise QuotaExceeded(
@@ -221,9 +245,12 @@ class BudgetGuard:
             return
         tenant_id = str(record.get("tenant_id") or "default")
         character_id = record.get("character_id")
+        # The ledger normalizes on write, but a hand-built record can arrive in
+        # any case; a "USD" here must evict the "usd" entry, not miss it.
+        currency = normalize_currency(record.get("currency") or "usd")
         with self._lock:
             for key, (expiry, spent) in list(self._cache.items()):
-                if key[0] != tenant_id:
+                if key[0] != tenant_id or key[4] != currency:
                     continue
                 if key[1] == "tenant" or (
                     key[1] == "character" and key[2] == character_id
@@ -237,7 +264,7 @@ class BudgetGuard:
         scope_id: Optional[str],
         since: Optional[float],
     ) -> int:
-        key = (tenant_id, scope, scope_id or "", since)
+        key = (tenant_id, scope, scope_id or "", since, self.currency)
         monotonic = time.monotonic()
         with self._lock:
             cached = self._cache.get(key)
@@ -248,12 +275,113 @@ class BudgetGuard:
                 tenant_id,
                 character_id=scope_id if scope == "character" else None,
                 since=since,
+                currency=self.currency,
             )
         )
         with self._lock:
             self._prune_locked(monotonic)
             self._cache[key] = (monotonic + self.cache_seconds, spent)
         return spent
+
+    def _foreign_currency_spend(
+        self,
+        tenant_id: str,
+        scope: str,
+        scope_id: Optional[str],
+        since: Optional[float],
+        until: Optional[float],
+    ) -> Dict[str, int]:
+        """Money in the same window that the guard's currency cannot see.
+
+        The read follows the scope being checked. A tenant-wide read under a
+        character scope would turn "this character has spent nothing" into
+        "some other character was billed in gbp", and refuse a brand new
+        character with a 500 in a ledger that is allowed to mix currencies.
+        """
+
+        key = (tenant_id, scope, scope_id or "", since, until)
+        monotonic = time.monotonic()
+        with self._lock:
+            cached = self._foreign_cache.get(key)
+            if cached is not None and cached[0] > monotonic:
+                return cached[1]
+        totals = getattr(self.repository, "usage_totals", None)
+        if totals is None:
+            # A repository that cannot report buckets cannot be cross-checked;
+            # every shipped adapter implements this method.
+            return {}
+        group_by = "character" if scope == "character" else "model"
+        foreign: Dict[str, int] = {}
+        for row in totals(tenant_id, since=since, until=until, group_by=group_by):
+            if scope == "character" and str(row.get("group") or "") != str(scope_id):
+                continue
+            code = normalize_currency(row.get("currency") or "usd")
+            spent = int(row.get("cost_micros") or 0)
+            if code is None or code == self.currency or spent <= 0:
+                continue
+            foreign[code] = foreign.get(code, 0) + spent
+        with self._lock:
+            self._prune_locked(monotonic)
+            self._foreign_cache[key] = (
+                monotonic + self.cache_seconds,
+                dict(foreign),
+            )
+        return foreign
+
+    def _refuse_a_foreign_currency_zero(
+        self,
+        tenant_id: str,
+        scope: str,
+        scope_id: Optional[str],
+        since: Optional[float],
+        until: Optional[float],
+        spent: int,
+    ) -> None:
+        """A zero in the guard's currency must not hide money in another one.
+
+        The guard defaults to ``usd``. A deployment whose ledger is billed in
+        ``gbp`` therefore reads 0 in every window, and a tenant far over its
+        limit is never stopped -- silent in the dangerous direction. When the
+        guard's own currency has no spend but the window holds another, the
+        guard refuses to report a number it cannot stand behind instead of
+        reporting zero.
+        """
+
+        if spent:
+            return
+        foreign = self._foreign_currency_spend(
+            tenant_id, scope, scope_id, since, until
+        )
+        if not foreign:
+            return
+        codes = sorted(foreign)
+        fields = {
+            "tenant_id": tenant_id,
+            "scope": scope,
+            "currency": self.currency,
+            "ledger_currencies": codes,
+            "period": self.period,
+        }
+        if self.metrics is not None:
+            self.metrics.inc(
+                "lares_budget_currency_mismatch_total", labels={"scope": scope}
+            )
+        if self.mode != "reject":
+            # observe mode promises not to block a turn; the warning is the
+            # signal, and a staged rollout still gets it.
+            LOGGER.warning(
+                "budget currency has no spend while the ledger holds another: "
+                "the limit is not being enforced",
+                extra={"fields": fields},
+            )
+            return
+        raise BudgetCurrencyMismatch(
+            f"budget currency {self.currency!r} has no spend in this "
+            f"{self.period} but the ledger holds {', '.join(codes)}; the limit "
+            "would never be enforced. Set LARES_BUDGET_CURRENCY to the billed "
+            f"currency, or stop billing in {', '.join(codes)}",
+            extra=fields,
+        )
 
     def _prune_locked(self, monotonic: float) -> None:
         """Drop expired keys and bound the cache.
@@ -268,11 +396,19 @@ class BudgetGuard:
         ]
         for key in expired:
             self._cache.pop(key, None)
-        if len(self._cache) < self._MAX_CACHE_ENTRIES:
-            return
-        overflow = len(self._cache) - self._MAX_CACHE_ENTRIES + 1
-        for key in list(self._cache)[:overflow]:
-            self._cache.pop(key, None)
+        expired = [
+            key
+            for key, (expiry, _) in self._foreign_cache.items()
+            if expiry <= monotonic
+        ]
+        for key in expired:
+            self._foreign_cache.pop(key, None)
+        for cache in (self._cache, self._foreign_cache):
+            if len(cache) < self._MAX_CACHE_ENTRIES:
+                continue
+            overflow = len(cache) - self._MAX_CACHE_ENTRIES + 1
+            for key in list(cache)[:overflow]:
+                cache.pop(key, None)
 
     def _record_rejection(
         self,
@@ -301,6 +437,7 @@ class BudgetGuard:
             "model": "budget",
             "cost_micros": 0,
             "price_version": self._price_book.version,
+            "currency": self.currency,
             "estimated": 0,
             "status": "rejected",
             "error_class": "quota_exceeded",
@@ -328,6 +465,7 @@ class BudgetGuard:
                         "scope": scope,
                         "limit_micros": limit,
                         "spent_micros": spent,
+                        "currency": self.currency,
                         "period": self.period,
                         "reset_at": reset_at,
                         "decision_id": decision_id,

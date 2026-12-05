@@ -282,6 +282,70 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(BadRequest):
             build_stripe_export(repo, customer_map={"a": "cus_a"}, now=NOW)
 
+    def test_zero_cost_foreign_currency_row_still_refuses_the_export(self):
+        # seat 2 F1: the currency declaration must cover every row that reaches
+        # `rows`, not only the ones worth money. A gbp error row at cost 0 used
+        # to slip past the refusal because `currencies` was built from
+        # `cost_micros > 0`, producing a `currency: usd` document holding a gbp
+        # row.
+        repo = InMemoryRepository()
+        repo.append_usage_record(
+            {
+                "tenant_id": "a",
+                "provider": "p",
+                "model": "deepseek-chat",
+                "prompt_tokens": 10,
+                "cost_micros": 5_000_000,
+                "price_version": "usd-v1",
+                "currency": "usd",
+                "estimated": 0,
+                "created_at": _stamp(2026, 1, 15),
+            }
+        )
+        repo.append_usage_record(
+            {
+                "tenant_id": "a",
+                "provider": "p",
+                "model": "deepseek-chat",
+                "prompt_tokens": 0,
+                "cost_micros": 0,
+                "price_version": "gbp-v1",
+                "currency": "gbp",
+                "estimated": 0,
+                "created_at": _stamp(2026, 1, 16),
+            }
+        )
+        with self.assertRaises(BadRequest) as raised:
+            build_stripe_export(repo, customer_map={"a": "cus_a"}, now=NOW)
+        message = str(raised.exception)
+        self.assertIn("gbp", message)
+        self.assertIn("usd", message)
+
+    def test_a_single_currency_with_a_zero_cost_row_still_exports(self):
+        # The refusal is about mixing, not about zero-cost rows: one currency
+        # plus a free row is a normal month.
+        repo = InMemoryRepository()
+        for cost, stamp in ((5_000_000, _stamp(2026, 1, 15)), (0, _stamp(2025, 12, 15))):
+            repo.append_usage_record(
+                {
+                    "tenant_id": "a",
+                    "provider": "p",
+                    "model": "deepseek-chat",
+                    "prompt_tokens": 10,
+                    "cost_micros": cost,
+                    "price_version": "usd-v1",
+                    "currency": "usd",
+                    "estimated": 0,
+                    "created_at": stamp,
+                }
+            )
+        document = build_stripe_export(
+            repo, customer_map={"a": "cus_a"}, now=NOW
+        )
+        self.assertEqual(document["currency"], "usd")
+        self.assertEqual(document["zero_cost_periods"], 1)
+        self.assertEqual(len(document["rows"]), 2)
+
     def test_csv_neutralizes_formula_injection(self):
         repo = InMemoryRepository()
         _record(repo, tenant="=SUM(A1)", cost=100)

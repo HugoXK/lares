@@ -54,6 +54,7 @@ from .repository import (
     migration_checksum_verdict,
     migration_lock_wait,
     model_price_changed,
+    normalize_currency,
     normalize_model_price,
 )
 from .tracing import merge_trace_records
@@ -1636,9 +1637,9 @@ class PostgresRepository(SqliteRepository):
             "AS error_records, "
             "COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0) "
             "AS unbilled_records, "
-            "MIN(currency) AS min_currency, MAX(currency) AS max_currency "
+            "currency AS currency "
             "FROM usage_records WHERE " + " AND ".join(clauses) + " "
-            "GROUP BY group_key ORDER BY group_key",
+            "GROUP BY group_key, currency ORDER BY group_key, currency",
             tuple(params),
         )
         return [_usage_bucket(row) for row in rows]
@@ -1735,12 +1736,16 @@ class PostgresRepository(SqliteRepository):
         character_id: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        currency: Optional[str] = None,
     ) -> int:
         clauses = ["tenant_id = %s"]
         params: List[Any] = [tenant_id]
         if character_id is not None:
             clauses.append("character_id = %s")
             params.append(character_id)
+        if currency is not None:
+            clauses.append("currency = %s")
+            params.append(normalize_currency(currency))
         if since is not None:
             clauses.append("created_at >= %s")
             params.append(float(since))

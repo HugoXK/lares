@@ -78,6 +78,7 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         tenant_limit_micros=config.budget_tenant_micros,
         character_limit_micros=config.budget_character_micros,
         cache_seconds=config.budget_cache_seconds,
+        currency=config.budget_currency,
         price_book=price_book,
     )
     # Enforcement reads the ledger, so a budget implies metering even when the

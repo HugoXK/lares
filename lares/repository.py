@@ -54,7 +54,11 @@ from .migrations import (
 from .migrations import SCHEMA_V1 as SCHEMA_V1
 from .runtime import LarState
 from .tracing import merge_trace_records
-from .usage import model_price_changed, normalize_model_price
+from .usage import (
+    model_price_changed,
+    normalize_currency,
+    normalize_model_price,
+)
 from .webhooks import delivery_key
 
 # Bumped for #105: the outbox tables moved out of the unversioned bootstrap so
@@ -991,7 +995,7 @@ def _usage_totals(
     key_name = str(group_by or "model")
     if key_name not in _USAGE_GROUP_BY:
         raise BadRequest("usage group_by must be " + _USAGE_GROUP_BY_HELP)
-    totals: Dict[str, Dict[str, Any]] = {}
+    totals: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for record in records:
         if key_name == "day":
             key = time.strftime(
@@ -1005,10 +1009,14 @@ def _usage_totals(
             key = str(record.get("character_id") or "unknown")
         else:
             key = str(record.get(key_name) or "unknown")
+        # Currency is part of the key: adding 1 USD to 2 GBP is not 3 of
+        # anything, so a bucket always holds exactly one currency.
+        currency = str(record.get("currency") or "usd")
         bucket = totals.setdefault(
-            key,
+            (key, currency),
             {
                 "group": key,
+                "currency": currency,
                 "records": 0,
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
@@ -1019,11 +1027,9 @@ def _usage_totals(
                 "estimated_cost_micros": 0,
                 "error_records": 0,
                 "unbilled_records": 0,
-                "_currencies": set(),
             },
         )
         bucket["records"] += 1
-        bucket["_currencies"].add(str(record.get("currency") or "usd"))
         for field in (
             "prompt_tokens",
             "completion_tokens",
@@ -1039,23 +1045,13 @@ def _usage_totals(
             bucket["error_records"] += 1
         if record.get("status") != "ok":
             bucket["unbilled_records"] += 1
-    for bucket in totals.values():
-        currencies = bucket.pop("_currencies")
-        bucket["currency"] = currencies.pop() if len(currencies) == 1 else "mixed"
     return [totals[key] for key in sorted(totals)]
 
 
 def _usage_bucket(row: Any) -> Dict[str, Any]:
     """Normalize one SQL aggregate row shared by SQLite and Postgres."""
 
-    low = row["min_currency"]
-    high = row["max_currency"]
-    if low is None:
-        currency = "usd"
-    elif str(low) == str(high):
-        currency = str(low)
-    else:
-        currency = "mixed"
+    currency = str(row["currency"] or "usd")
     return {
         "group": str(row["group_key"]),
         "records": int(row["records"]),
@@ -1209,6 +1205,7 @@ class Repository(Protocol):
         character_id: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        currency: Optional[str] = None,
     ) -> int: ...
 
     def list_model_prices(self) -> List[Dict[str, Any]]: ...
@@ -1806,7 +1803,12 @@ class InMemoryRepository:
         character_id: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        currency: Optional[str] = None,
     ) -> int:
+        # A currency is a case-insensitive code: "USD" and "usd" are one
+        # currency, and a caller that spells it in capitals must not silently
+        # read zero. The ledger itself is written normalized.
+        wanted = normalize_currency(currency)
         return sum(
             int(item.get("cost_micros") or 0)
             for item in self.list_usage_records(
@@ -1815,7 +1817,11 @@ class InMemoryRepository:
                 until=until,
                 limit=1_000_000,
             )
-            if character_id is None or item.get("character_id") == character_id
+            if (character_id is None or item.get("character_id") == character_id)
+            and (
+                wanted is None
+                or normalize_currency(item.get("currency") or "usd") == wanted
+            )
         )
 
     def list_model_prices(self) -> List[Dict[str, Any]]:
@@ -4247,9 +4253,9 @@ class SqliteRepository:
             "AS error_records, "
             "COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0) "
             "AS unbilled_records, "
-            "MIN(currency) AS min_currency, MAX(currency) AS max_currency "
+            "currency AS currency "
             "FROM usage_records WHERE " + " AND ".join(clauses) + " "
-            "GROUP BY group_key ORDER BY group_key",
+            "GROUP BY group_key, currency ORDER BY group_key, currency",
             tuple(params),
         )
         return [_usage_bucket(row) for row in rows]
@@ -4456,12 +4462,16 @@ class SqliteRepository:
         character_id: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        currency: Optional[str] = None,
     ) -> int:
         clauses = ["tenant_id = ?"]
         params: List[Any] = [tenant_id]
         if character_id is not None:
             clauses.append("character_id = ?")
             params.append(character_id)
+        if currency is not None:
+            clauses.append("currency = ?")
+            params.append(normalize_currency(currency))
         if since is not None:
             clauses.append("created_at >= ?")
             params.append(float(since))
