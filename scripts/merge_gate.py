@@ -171,7 +171,8 @@ def main(argv=None, fetcher=None):
         head = pr["head"]["sha"]
         results = evaluate(pr, reviews, comments)
     except Exception as exc:  # noqa: BLE001 - a gate must fail closed
-        print(f"MERGE-GATE FAIL at unknown ({type(exc).__name__}: {exc})")
+        print(f"FAIL R0 api: {type(exc).__name__}: {exc}")
+        print(f"MERGE-GATE FAIL at unknown ({type(exc).__name__})")
         return 1
     for ok, rule, reason in results:
         print(f"{'PASS' if ok else 'FAIL'} {rule}: {reason}")

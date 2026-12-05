@@ -126,6 +126,30 @@ class MergeGateRuleTests(unittest.TestCase):
         comments = [owner_row(), comment(f"Security: reviewed {HEAD} — no blocker")]
         self.assertTrue(status(run(labels=labels, reviews=two_seats(), comments=comments))["R2 security"])
 
+    def test_api_failure_is_a_fail_not_a_silent_pass(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(
+                ["--repo", "o/r", "--pr", "7"],
+                fetcher=lambda path: (_ for _ in ()).throw(RuntimeError("rate limited")),
+            )
+        text = out.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R0 api: RuntimeError: rate limited", text)
+        self.assertTrue(text.strip().splitlines()[-1].startswith("MERGE-GATE FAIL at"))
+
+    def test_missing_head_payload_fails_closed(self):
+        data = {
+            "/repos/o/r/pulls/7": {},
+            "/repos/o/r/pulls/7/reviews": [],
+            "/repos/o/r/issues/7/comments": [],
+        }
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--repo", "o/r", "--pr", "7"], fetcher=lambda path: data[path])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R0 api: KeyError", out.getvalue())
+
     def test_failure_exit_code_and_last_line(self):
         rc, out = run_main(labels=T3, reviews=[review("alice", "APPROVED")], comments=[])
         self.assertEqual(rc, 1)
