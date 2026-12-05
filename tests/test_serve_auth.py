@@ -1,0 +1,175 @@
+"""P05a-3 (#7): bearer ``lares_`` keys over HTTP, with scopes and last-used.
+
+The card's acceptance is the #7 line: a ``memory:read``-only key reads memory
+(200) and is refused on chat (403). The three 401 codes are distinct, a
+revoked key wins over an expired one, and only an authorised request moves
+``last_used_at`` or appends ``api_key.used``.
+"""
+
+import http.client
+import json
+import re
+import threading
+import unittest
+
+from lares import apikeys
+from lares.app import App
+from lares.repository import SqliteRepository
+from lares.server import LaresServer
+from lares.store import create_key_record, revoke_key
+
+SECRET_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+
+CHARACTER = {
+    "name": "Aurelia",
+    "description": "A quiet archivist.",
+    "personality": "Warm.",
+    "system_prompt": "You are Aurelia.",
+    "greeting": "You're back.",
+}
+
+
+class ServeAuthTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = SqliteRepository(":memory:")
+        self.addCleanup(self.repo.close)
+        self.app = App(repository=self.repo)
+        self.character = self.app.create_character(dict(CHARACTER))
+        self.server = LaresServer(self.app, port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop)
+        self.port = self.server.server_address[1]
+
+    def _stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    # ------------------------------------------------------------- helpers
+    def mint(self, *scopes, **overrides):
+        plaintext, minted = apikeys.mint_key("default", "ci", scopes or ("memory:read",))
+        record = create_key_record(
+            self.repo,
+            tenant_id=minted["tenant_id"],
+            key_prefix=minted["key_prefix"],
+            key_hash=minted["key_hash"],
+            scopes=minted["scopes"],
+            key_id=minted["id"],
+            now=minted["created_at"],
+        )
+        record.update(overrides)
+        return plaintext, record
+
+    def request(self, method, path, body=None, token=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {}
+        payload = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps(body)
+        if token is not None:
+            headers["Authorization"] = "Bearer " + token
+        connection.request(method, path, body=payload, headers=headers)
+        response = connection.getresponse()
+        raw = response.read()
+        connection.close()
+        return response.status, json.loads(raw or b"{}")
+
+    def memories(self, token=None):
+        path = "/v1/characters/%s/memories" % self.character["id"]
+        return self.request("GET", path, token=token)
+
+    def chat(self, token=None):
+        body = {"model": "companion", "messages": [{"role": "user", "content": "hi"}]}
+        return self.request("POST", "/v1/chat/completions", body, token=token)
+
+    def stored(self, prefix):
+        return self.repo._fetchone(
+            "SELECT * FROM api_keys WHERE key_prefix = ?", (prefix,)
+        )
+
+    def used_events(self):
+        return self.repo.list_events(event_type="api_key.used", limit=50)
+
+    # --------------------------------------------------------------- tests
+    def test_memory_read_only_key_reads_memory_and_is_refused_on_chat(self):
+        token, record = self.mint("memory:read")
+        status, payload = self.memories(token)
+        self.assertEqual(status, 200, payload)
+        status, payload = self.chat(token)
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload["error"]["code"], "forbidden")
+        self.assertEqual(payload["error"]["required_scope"], "chat:write")
+
+    def test_a_key_may_read_its_own_principal(self):
+        token, record = self.mint("memory:read")
+        status, payload = self.request("GET", "/v1/auth/me", token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["mode"], "api_key")
+        self.assertEqual(payload["key_prefix"], record["key_prefix"])
+        self.assertEqual(payload["scopes"], ["memory:read"])
+
+    def test_unknown_key_is_invalid_key(self):
+        # One real key turns authentication on, so the ghost below is rejected
+        # rather than falling into the local-admin default.
+        self.mint("memory:read")
+        token = "lares_%s_%s" % ("f" * 12, "A" * 43)
+        status, payload = self.memories(token)
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"]["code"], "invalid_key")
+
+    def test_revoked_key_is_key_revoked(self):
+        token, record = self.mint("memory:read")
+        revoke_key(self.repo, tenant_id="default", key_id=record["id"])
+        status, payload = self.memories(token)
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"]["code"], "key_revoked")
+
+    def test_expired_key_is_key_expired(self):
+        token, record = self.mint("memory:read")
+        self.app.api_key_store = {
+            record["key_prefix"]: dict(record, expires_at=1.0)
+        }
+        self.addCleanup(setattr, self.app, "api_key_store", None)
+        status, payload = self.memories(token)
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"]["code"], "key_expired")
+
+    def test_revoked_wins_over_expired(self):
+        token, record = self.mint("memory:read")
+        revoke_key(self.repo, tenant_id="default", key_id=record["id"])
+        stored = dict(self.stored(record["key_prefix"]))
+        self.app.api_key_store = {record["key_prefix"]: dict(stored, expires_at=1.0)}
+        self.addCleanup(setattr, self.app, "api_key_store", None)
+        status, payload = self.memories(token)
+        self.assertEqual((status, payload["error"]["code"]), (401, "key_revoked"))
+
+    def test_last_used_moves_only_after_an_authorised_request(self):
+        token, record = self.mint("memory:read")
+        self.assertIsNone(self.stored(record["key_prefix"])["last_used_at"])
+        self.assertEqual(self.chat(token)[0], 403)
+        self.assertIsNone(self.stored(record["key_prefix"])["last_used_at"])
+        self.assertEqual(self.memories(token)[0], 200)
+        self.assertIsNotNone(self.stored(record["key_prefix"])["last_used_at"])
+
+    def test_the_audit_event_names_the_key_and_never_the_secret(self):
+        token, record = self.mint("memory:read")
+        secret = SECRET_RE.search(token).group(0)
+        self.assertEqual(self.memories(token)[0], 200)
+        events = self.used_events()
+        self.assertEqual(len(events), 1, events)
+        payload = events[0]["payload"]
+        self.assertEqual(payload["key_id"], record["id"])
+        self.assertEqual(payload["prefix"], record["key_prefix"])
+        self.assertEqual(payload["scopes"], ["memory:read"])
+        self.assertNotIn(secret, json.dumps(events))
+        self.assertEqual(self.used_events_after_refusal(token), 1)
+
+    def used_events_after_refusal(self, token):
+        self.assertEqual(self.chat(token)[0], 403)
+        return len(self.used_events())
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

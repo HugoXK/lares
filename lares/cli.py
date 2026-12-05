@@ -664,6 +664,144 @@ def _jobs(args: argparse.Namespace) -> int:
         repository.close()
 
 
+def _key_scopes(values: Optional[Sequence[str]]) -> List[str]:
+    """Parse repeatable, comma-separated ``--scopes`` into one scope list."""
+
+    scopes: List[str] = []
+    for value in values or ():
+        for scope in str(value).split(","):
+            scope = scope.strip()
+            if scope and scope not in scopes:
+                scopes.append(scope)
+    return scopes
+
+
+def _keys(args: argparse.Namespace) -> int:
+    """Mint, list, rotate and revoke scoped API keys (#283).
+
+    The plaintext leaves this process exactly once, on ``create`` and on
+    ``rotate``. Every other verb prints the prefix and the timestamps, so a
+    key can be managed without the holder handing the secret back.
+    """
+
+    import json
+
+    from . import apikeys
+    from .config import Config
+    from .factory import build_repository
+    from .store import (
+        ApiKeyPrefixConflict,
+        create_key_record,
+        lookup_by_prefix,
+        revoke_key,
+    )
+
+    if not getattr(args, "action", None):
+        print("usage: lares keys {create,list,rotate,revoke}", file=sys.stderr)
+        return 2
+    if args.action in ("rotate", "revoke") and not args.prefix:
+        print("error: --prefix is required", file=sys.stderr)
+        return 2
+    requested = _key_scopes(getattr(args, "scopes", None))
+    if args.action == "create" and not requested:
+        print("error: --scopes needs at least one scope", file=sys.stderr)
+        return 2
+
+    tenant = args.tenant or "default"
+    repository = build_repository(Config.from_env())
+    try:
+        if args.action == "list":
+            rows = repository._fetchall(
+                "SELECT key_prefix, created_at, revoked_at, last_used_at "
+                "FROM api_keys WHERE tenant_id = ? ORDER BY created_at, key_prefix",
+                (tenant,),
+            )
+            items = [
+                {
+                    "prefix": row["key_prefix"],
+                    "created_at": row["created_at"],
+                    "revoked_at": row["revoked_at"],
+                    "last_used_at": row["last_used_at"],
+                }
+                for row in rows
+            ]
+            if args.json:
+                print(json.dumps({"keys": items}, ensure_ascii=False))
+            else:
+                print("prefix       created_at revoked_at last_used_at")
+                for item in items:
+                    print(
+                        "%-12s %-10s %-10s %s"
+                        % (
+                            item["prefix"],
+                            "%.0f" % float(item["created_at"]),
+                            "-" if item["revoked_at"] is None
+                            else "%.0f" % float(item["revoked_at"]),
+                            "-" if item["last_used_at"] is None
+                            else "%.0f" % float(item["last_used_at"]),
+                        )
+                    )
+            return 0
+
+        target = None
+        if args.action in ("rotate", "revoke"):
+            target = lookup_by_prefix(
+                repository, tenant_id=tenant, key_prefix=args.prefix
+            )
+            if target is None:
+                print(
+                    "error: unknown key prefix %r" % (args.prefix,), file=sys.stderr
+                )
+                return 2
+        if args.action == "revoke":
+            changed = revoke_key(
+                repository, tenant_id=tenant, key_id=target["id"]
+            )
+            verb = "revoked" if changed else "already revoked"
+            print(
+                json.dumps({"prefix": args.prefix, "revoked": changed})
+                if args.json
+                else "%s %s" % (verb, args.prefix)
+            )
+            return 0
+
+        if args.action == "rotate":
+            # Rotate is revoke-then-mint with the old row's scopes: a new key
+            # must never be wider than the one it replaces.
+            revoke_key(repository, tenant_id=tenant, key_id=target["id"])
+            requested = list(target["scopes"])
+        name = getattr(args, "name", "") if args.action == "create" else ""
+        for attempt in range(3):
+            plaintext, minted = apikeys.mint_key(tenant, name, requested)
+            try:
+                record = create_key_record(
+                    repository,
+                    tenant_id=tenant,
+                    key_prefix=minted["key_prefix"],
+                    key_hash=minted["key_hash"],
+                    scopes=minted["scopes"],
+                    now=minted["created_at"],
+                )
+            except ApiKeyPrefixConflict:
+                if attempt == 2:
+                    raise
+                continue
+            break
+        if args.json:
+            print(
+                json.dumps(
+                    {"key": plaintext, "prefix": record["key_prefix"],
+                     "scopes": record["scopes"]},
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(plaintext)
+        return 0
+    finally:
+        repository.close()
+
+
 def _outbox_cap(value: Optional[int]) -> int:
     """The dispatcher's dead-letter cap, defaulting to `outbox`'s constant."""
     return DEFAULT_MAX_ATTEMPTS if value is None else max(1, int(value))
@@ -2448,6 +2586,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     import_parser.add_argument("--out", default="characters")
     import_parser.add_argument("--json", action="store_true")
 
+    keys_parser = subparsers.add_parser(
+        "keys", help="mint, list, rotate and revoke scoped API keys"
+    )
+    keys_sub = keys_parser.add_subparsers(dest="action")
+    keys_create_parser = keys_sub.add_parser(
+        "create", help="mint one key; the secret is printed once"
+    )
+    keys_create_parser.add_argument(
+        "--scopes", action="append", default=[],
+        help="comma-separated or repeated scopes, e.g. memory:read",
+    )
+    keys_create_parser.add_argument("--name", default="", help="human label")
+    keys_list_parser = keys_sub.add_parser(
+        "list", help="prefix and timestamps only, never the secret"
+    )
+    keys_rotate_parser = keys_sub.add_parser(
+        "rotate", help="revoke the key and print a replacement once"
+    )
+    keys_rotate_parser.add_argument("--prefix", required=True)
+    keys_revoke_parser = keys_sub.add_parser(
+        "revoke", help="revoke a key; a second revoke is a no-op"
+    )
+    keys_revoke_parser.add_argument("--prefix", required=True)
+    for verb_parser in (
+        keys_create_parser,
+        keys_list_parser,
+        keys_rotate_parser,
+        keys_revoke_parser,
+    ):
+        verb_parser.add_argument("--tenant", default=None)
+        verb_parser.add_argument("--json", action="store_true")
+
     replay_parser = subparsers.add_parser(
         "replay", help="replay judge fixtures deterministically"
     )
@@ -2455,6 +2625,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     replay_parser.add_argument("--strict", action="store_true", help="exit 1 on a mismatch")
 
     args = parser.parse_args(argv)
+    if args.command == "keys":
+        return _keys(args)
+
     if args.command == "evidence":
         return _evidence(args)
 
