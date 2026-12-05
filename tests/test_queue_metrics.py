@@ -7,7 +7,7 @@ from unittest import mock
 from lares.jobs import QUEUE_DEPTH, emit_queue_metrics, queue_depth_series
 from lares.observability import Metrics
 from lares.repository import InMemoryRepository
-from lares.server import LaresServer
+from lares.server import QUEUE_METRICS_TTL, LaresServer
 from lares.service import App
 from lares.worker import Worker
 
@@ -104,6 +104,18 @@ class QueueMetricsEndpointTests(unittest.TestCase):
         connection.close()
         return response.status, body
 
+    def _scrape_after_the_window(self):
+        """A scrape that must see a change made since the previous one.
+
+        `/metrics` reads the queue through a one-second snapshot (#380), so a
+        second scrape inside that window answers from the previous read by
+        design. A test that asserts new depth waits it out rather than pinning
+        the old behaviour.
+        """
+
+        time.sleep(QUEUE_METRICS_TTL + 0.05)
+        return self._scrape()
+
     def test_a_scrape_reports_the_queue_as_it_is_now(self):
         self.app.repo.enqueue_job({"type": "a", "payload": {}, "priority": 2})
         self.app.repo.enqueue_job({"type": "b", "payload": {}, "priority": 2})
@@ -112,7 +124,7 @@ class QueueMetricsEndpointTests(unittest.TestCase):
         self.assertIn('lares_queue_depth{priority="2",state="pending"} 2', body)
 
         self.app.repo.claim_job(time.time() + 1)
-        _, body = self._scrape()
+        _, body = self._scrape_after_the_window()
         self.assertIn('lares_queue_depth{priority="2",state="pending"} 1', body)
 
     def test_a_drained_queue_leaves_no_series_instead_of_a_stale_one(self):
@@ -122,7 +134,7 @@ class QueueMetricsEndpointTests(unittest.TestCase):
 
         job = self.app.repo.list_jobs(status="pending")[0]
         self.app.repo.complete_job(job["id"])
-        _, body = self._scrape()
+        _, body = self._scrape_after_the_window()
         self.assertNotIn('priority="7"', body)
         # The done counter is still there; only the pending depth went away.
         self.assertIn('lares_queue_depth{state="done"} 1', body)

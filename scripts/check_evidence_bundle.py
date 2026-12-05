@@ -34,7 +34,14 @@ from typing import Optional, Sequence, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lares.ci_gate import closed_issues, evidence_only, render, verdict  # noqa: E402
+from lares.ci_gate import (  # noqa: E402
+    bundle_path,
+    closed_issues,
+    evidence_only,
+    render,
+    verdict,
+)
+from lares.evidence import KEY_ENV, KEY_FILE_ENV  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LABEL = "audit:required"
@@ -172,6 +179,35 @@ def ancestry(path: str, head: str) -> Tuple[bool, str, str]:
     return True, "", ""
 
 
+def operator_key_present() -> bool:
+    """Whether this environment can verify a bundle signature at all.
+
+    Only the two documented variables count. A key passed inline to
+    ``lares evidence verify`` cannot be seen from here, and guessing would turn
+    "this runner has no secret" into "this bundle is bad".
+    """
+
+    return bool(
+        (os.environ.get(KEY_ENV) or "").strip()
+        or (os.environ.get(KEY_FILE_ENV) or "").strip()
+    )
+
+
+def skip_line(body: str, required: Set[int]) -> str:
+    """The third outcome: the gate cannot run here, so it does not decide."""
+
+    named = ", ".join(f"#{number}" for number in sorted(required))
+    path = bundle_path(body)
+    where = f"the bundle at `{path}`" if path else "no bundle (the PR body names none)"
+    return (
+        f"evidence gate: skip (key)\n"
+        f"neither {KEY_ENV} nor {KEY_FILE_ENV} is set in this environment, so "
+        f"{where} cannot be verified - {named} stay unverified and this run is "
+        f"not evidence of verification. Pass --require-key to make a missing key "
+        f"a failure instead, as the release check does."
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -183,6 +219,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--body", default=None, help="PR body file (default: environment)")
+    parser.add_argument(
+        "--require-key",
+        action="store_true",
+        help="fail when the operator key is absent instead of skipping (release check)",
+    )
     args = parser.parse_args(argv)
 
     body = Path(args.body).read_text(encoding="utf-8") if args.body else read_body()
@@ -205,6 +246,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 1
             if LABEL in labels:
                 required.add(number)
+
+    # The key decides whether a verdict is even possible, so it is asked before
+    # `verdict()` rather than inside it: the pure function keeps deciding
+    # pass/fail, and "this runner cannot verify anything" stops being reported
+    # as a red gate on every PR that closes an audit:required card (#351).
+    if required and not args.require_key and not operator_key_present():
+        print(skip_line(body, required))
+        return 0
 
     result = verdict(
         body,
