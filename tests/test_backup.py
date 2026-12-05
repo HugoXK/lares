@@ -1042,6 +1042,118 @@ class PostgresSnapshotArgumentTests(_SnapshotFixture):
                 snapshot(dsn, self.out)
         self.assertEqual(os.listdir(self.out), [])
 
+    def test_postgres_snapshot_publishes_under_the_sweep_lock(self):
+        # The same invariant as the SQLite arm: a sweep between its stat pass
+        # and its unlinks must not interleave with a manifest that names the
+        # path the sweep is about to remove. A Postgres arm that promotes the
+        # dump and writes the manifest without the lock breaks it silently.
+        from lares import backup
+
+        dsn = "postgresql://user:supersecret@db.example:5432/lares"
+        calls = []
+        tokens = []
+        published_under_lock = []
+        real_acquire = backup._acquire_lock
+        real_write = backup._write_manifest
+
+        def acquire_spy(out_dir, **kwargs):
+            calls.append(dict(kwargs))
+            token = real_acquire(out_dir, **kwargs)
+            tokens.append(token)
+            return token
+
+        def write_spy(out_dir, manifest):
+            with open(
+                os.path.join(out_dir, backup.LOCK_NAME), encoding="utf-8"
+            ) as handle:
+                held = handle.read()
+            published_under_lock.append(held in tokens)
+            return real_write(out_dir, manifest)
+
+        class _Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(command, **kwargs):
+            if "--file" in command:
+                path = command[command.index("--file") + 1]
+                with open(path, "wb") as handle:
+                    handle.write(b"PGDMP fake dump")
+            return _Done()
+
+        with mock.patch(
+            "lares.backup.shutil.which", return_value="/usr/bin/pg-tool"
+        ), mock.patch(
+            "lares.backup.subprocess.run", side_effect=fake_run
+        ), mock.patch.object(
+            backup, "_pg_scalar", return_value="0/1"
+        ), mock.patch.object(
+            backup, "_pg_metrics", return_value=({}, "", {})
+        ), mock.patch.object(
+            backup, "_pg_schema_version", return_value=SCHEMA_VERSION
+        ), mock.patch.object(
+            backup, "_acquire_lock", acquire_spy
+        ), mock.patch.object(
+            backup, "_write_manifest", write_spy
+        ):
+            manifest = backup.snapshot(dsn, self.out)
+
+        self.assertTrue(
+            calls, "the Postgres arm published without taking the sweep lock"
+        )
+        self.assertIsNone(
+            calls[0].get("wait_seconds"),
+            "snapshot must wait for the lock instead of giving up after a bound",
+        )
+        self.assertEqual(
+            published_under_lock,
+            [True],
+            "the Postgres manifest was published without holding the lock",
+        )
+        self.assertTrue(os.path.exists(os.path.join(self.out, manifest["data_file"])))
+
+    def test_a_metrics_failure_publishes_no_blob(self):
+        # Metrics are read after the dump is written; if the publish happened
+        # first, a metrics error would leave a blob behind with no manifest
+        # naming it. Read the metrics before promoting the dump instead.
+        from lares import backup
+
+        dsn = "postgresql://user:supersecret@db.example:5432/lares"
+
+        class _Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(command, **kwargs):
+            if "--file" in command:
+                path = command[command.index("--file") + 1]
+                with open(path, "wb") as handle:
+                    handle.write(b"PGDMP fake dump")
+            return _Done()
+
+        def broken_metrics(dsn, env):
+            raise BackupError("metrics read failed")
+
+        with mock.patch(
+            "lares.backup.shutil.which", return_value="/usr/bin/pg-tool"
+        ), mock.patch(
+            "lares.backup.subprocess.run", side_effect=fake_run
+        ), mock.patch.object(
+            backup, "_pg_scalar", return_value="0/1"
+        ), mock.patch.object(
+            backup, "_pg_metrics", side_effect=broken_metrics
+        ):
+            with self.assertRaises(BackupError):
+                backup.snapshot(dsn, self.out)
+
+        self.assertEqual(
+            os.listdir(self.out),
+            [],
+            "a failed Postgres snapshot left a published blob (or its temporary)",
+        )
+
 
 def _database_named(dsn: str, name: str) -> str:
     """Point a password-free conninfo at another database on the same server."""

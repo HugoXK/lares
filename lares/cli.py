@@ -2191,6 +2191,9 @@ def _backup(args: argparse.Namespace) -> int:
         "snapshot",
         "tables_compared",
         "rows_compared",
+        "restored",
+        "note",
+        "dump_entries",
         "elapsed_seconds",
     ):
         if key in report:

@@ -486,8 +486,19 @@ def _verify_postgres_dump(data_path: str, report: Dict[str, Any]) -> None:
 
     pg_restore = shutil.which("pg_restore")
     if pg_restore is None:
+        # "Nothing failed, but nothing was restored either" is not a pass: a
+        # report that says ok must rest on a check that actually ran. Record it
+        # as a mismatch so verify() raises the documented BackupError and the
+        # CLI exits non-zero instead of printing a green it never measured.
         report["restored"] = False
-        report["note"] = "pg_restore is not installed; only the digest was checked"
+        report["note"] = "pg_restore is not installed; the dump was not listed"
+        _record_mismatch(
+            report,
+            "restore",
+            "pg_restore",
+            "pg_restore on PATH",
+            "not installed",
+        )
         return
     listing = subprocess.run(
         [pg_restore, "--list", data_path],
@@ -730,9 +741,11 @@ def _snapshot_postgres(
         data_sha256 = _file_sha256(temporary)
         data_name = postgres_data_name(data_sha256)
         data_path = os.path.join(out_dir, data_name)
-        os.replace(temporary, data_path)
-        os.chmod(data_path, 0o600)
-
+        # Metrics are read before the dump is promoted: they are database
+        # queries that can fail, and a failure here must not leave a published
+        # blob that no manifest names. Promotion happens under the sweep lock,
+        # below, so the window it holds the lock stays as small as the two
+        # filesystem calls it actually covers.
         row_counts, content_hash, table_hashes = _pg_metrics(dsn, env)
         schema_version = _pg_schema_version(dsn, env)
     except Exception:
@@ -757,7 +770,30 @@ def _snapshot_postgres(
         "data_size": data_size,
         "data_sha256": data_sha256,
     }
-    return _write_manifest(out_dir, manifest)
+    # Promote and publish under the same lock the sweep deletes under, exactly
+    # as the SQLite arm does: a sweep that is between its stat pass and its
+    # unlinks cannot be interleaved with a manifest that names the path it is
+    # about to remove. There is no bounded fallback — a snapshot that cannot
+    # get the lock waits, breaking only a stale one.
+    token = _acquire_lock(
+        out_dir,
+        now=None,
+        stale_seconds=DEFAULT_LOCK_STALE_SECONDS,
+        wait_seconds=None,
+    )
+    if token is None:  # pragma: no cover - ``wait_seconds=None`` cannot time out
+        _remove_quietly(temporary)
+        raise BackupError(f"cannot acquire the snapshot lock in {out_dir}")
+    try:
+        try:
+            os.replace(temporary, data_path)
+            os.chmod(data_path, 0o600)
+        except Exception:
+            _remove_quietly(temporary)
+            raise
+        return _write_manifest(out_dir, manifest)
+    finally:
+        _release_lock(out_dir, token)
 
 
 def _pg_rows(dsn: str, sql: str, env: Dict[str, str]) -> List[List[str]]:

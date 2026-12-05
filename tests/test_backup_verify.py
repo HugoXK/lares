@@ -8,6 +8,7 @@ at a boolean.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import subprocess
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 from urllib.parse import unquote, urlsplit
 
 from lares.backup import (
@@ -347,6 +349,56 @@ class BackupVerifyTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("rows_compared", out)
         self.assertIn("elapsed_seconds", out)
+        # A report that says ok True must also show what it measured: the
+        # human output cannot claim success while hiding restored/note.
+        self.assertIn("restored", out)
+
+
+class PostgresVerifyWithoutClientTests(unittest.TestCase):
+    """Without ``pg_restore`` the verifier must say so, not print a pass."""
+
+    def setUp(self):
+        from lares import backup
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.snapshot = os.path.join(tmp.name, "pg-snapshot")
+        os.makedirs(self.snapshot, mode=0o700)
+        payload = b"PGDMP fake dump bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        name = f"snapshot-postgres-{digest}.dump"
+        with open(os.path.join(self.snapshot, name), "wb") as handle:
+            handle.write(payload)
+        manifest = {
+            "format": backup.BACKUP_FORMAT,
+            "kind": "postgres",
+            "created_at": 1.0,
+            "created_at_iso": backup._isoformat(1.0),
+            "source": "postgresql://user:***@db.example:5432/lares",
+            "schema_version": SCHEMA_VERSION,
+            "row_counts": {},
+            "content_hash": hashlib.sha256(b"").hexdigest(),
+            "table_hashes": {},
+            "wal_lsn": "0/1",
+            "wal_lsn_after": "0/2",
+            "data_file": name,
+            "data_size": len(payload),
+            "data_sha256": digest,
+        }
+        backup._write_manifest(self.snapshot, manifest)
+
+    def test_a_missing_pg_restore_is_a_mismatch_not_a_pass(self):
+        with mock.patch("lares.backup.shutil.which", return_value=None):
+            with self.assertRaises(BackupError) as caught:
+                verify(self.snapshot)
+
+        report = caught.exception.result
+        self.assertIsNotNone(report, "the failure carries no report to print")
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["restored"])
+        fields = [(item["kind"], item["field"]) for item in report["mismatches"]]
+        self.assertIn(("restore", "pg_restore"), fields)
+        self.assertIn("pg_restore", str(caught.exception))
 
 
 def _database_named(dsn: str, name: str) -> str:
