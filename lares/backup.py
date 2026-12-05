@@ -1,4 +1,4 @@
-"""Consistent SQLite snapshots of a Lares database (#64 / P60, first slice).
+"""Consistent SQLite and Postgres snapshots of a Lares database (#64 / P60).
 
 A snapshot is one directory: ``snapshot.json`` (the manifest) plus one data
 file, copied through SQLite's online-backup API so a concurrent writer cannot
@@ -24,15 +24,16 @@ snapshot into that same directory adds its own ``snapshot-<sha256>.db``,
 repoints ``snapshot.json`` at it, and leaves the old blob in place untouched —
 delete it when its manifest is no longer needed.
 
+For Postgres, every count and hash in the manifest is measured from a scratch
+database restored from the dump that is shipped, not from the live database.
+
 The module is stdlib only.
 """
 
 from __future__ import annotations
 
-import csv
 import datetime
 import hashlib
-import io
 import json
 import os
 import shutil
@@ -42,7 +43,7 @@ import subprocess
 import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 BACKUP_FORMAT = 1
 
@@ -51,8 +52,7 @@ MANIFEST_NAME = "snapshot.json"
 SQLITE_DATA_PREFIX = "snapshot-"
 SQLITE_DATA_SUFFIX = ".db"
 
-POSTGRES_DATA_PREFIX = "snapshot-"
-POSTGRES_DATA_SUFFIX = ".dump"
+POSTGRES_DATA_NAME = "snapshot.dump"
 
 _STAMP_COLUMNS = (
     "updated_at",
@@ -200,238 +200,6 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
     }
     return _write_manifest(out_dir, manifest)
 
-def postgres_data_name(digest: str) -> str:
-    """The content-addressed file name of a Postgres dump blob."""
-
-    return f"{POSTGRES_DATA_PREFIX}{digest}{POSTGRES_DATA_SUFFIX}"
-
-
-def _pg_split_dsn(database: str) -> Tuple[str, Optional[str]]:
-    """Split a libpq URI into a password-free conninfo and the password.
-
-    ``pg_dump``/``psql`` read the password from ``PGPASSWORD``; passing the full
-    DSN as an argument would leave ``user:password@host`` readable in
-    ``/proc/<pid>/cmdline`` for the lifetime of the child, which is the one
-    place a backup tool must not put a credential.
-    """
-
-    parsed = urlsplit(database)
-    password: Optional[str] = None
-    netloc = parsed.netloc
-    if "@" in netloc:
-        userinfo, _, host = netloc.rpartition("@")
-        if ":" in userinfo:
-            user, _, raw = userinfo.partition(":")
-            password = unquote(raw)
-            userinfo = user
-        netloc = f"{userinfo}@{host}"
-    else:
-        netloc = parsed.netloc
-    query = parsed.query
-    if query:
-        pairs = [part for part in query.split("&") if part]
-        pairs = [
-            part
-            for part in pairs
-            if part.partition("=")[0].lower() not in ("password", "passfile")
-        ]
-        query = "&".join(pairs)
-    safe = f"{parsed.scheme}://{netloc}{parsed.path}"
-    if query:
-        safe += "?" + query
-    return safe, password
-
-
-def _pg_env(password: Optional[str] = None) -> Dict[str, str]:
-    env = dict(os.environ)
-    # psql can otherwise sit on a password prompt forever; a CI or cron drill
-    # must fail with an error instead of hanging until the RTO is missed.
-    env.setdefault("PGCONNECT_TIMEOUT", "5")
-    if password is not None:
-        env["PGPASSWORD"] = password
-    return env
-
-
-def _snapshot_postgres(
-    database: str, out_dir: str, created_at: float
-) -> Dict[str, Any]:
-    pg_dump = shutil.which("pg_dump")
-    if pg_dump is None:
-        raise BackupError(
-            "pg_dump not found: install the PostgreSQL client tools to snapshot "
-            "a postgresql:// database"
-        )
-
-    out_dir = os.path.abspath(out_dir)
-    temporary = os.path.join(
-        out_dir, f"{POSTGRES_DATA_PREFIX}tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    )
-    dsn, password = _pg_split_dsn(database)
-    env = _pg_env(password)
-
-    try:
-        wal_lsn = _pg_scalar(dsn, "SELECT pg_current_wal_lsn()::text", env)
-        completed = subprocess.run(
-            [pg_dump, "--format=custom", "--file", temporary, dsn],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
-        )
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout or "").strip()
-            raise BackupError(
-                "pg_dump failed: " + (detail or f"exit {completed.returncode}")
-            )
-        # The LSN after the dump bounds the window the dump can be replayed to;
-        # the first one is the safe PITR floor for a physical base backup that
-        # started before this snapshot.
-        wal_lsn_after = _pg_scalar(dsn, "SELECT pg_current_wal_lsn()::text", env)
-        data_size = os.path.getsize(temporary)
-        data_sha256 = _file_sha256(temporary)
-        data_name = postgres_data_name(data_sha256)
-        data_path = os.path.join(out_dir, data_name)
-        os.replace(temporary, data_path)
-        os.chmod(data_path, 0o600)
-
-        row_counts, content_hash, table_hashes = _pg_metrics(dsn, env)
-        schema_version = _pg_schema_version(dsn, env)
-    except Exception:
-        _remove_quietly(temporary)
-        raise
-
-    manifest = {
-        "format": BACKUP_FORMAT,
-        "kind": "postgres",
-        "created_at": created_at,
-        "created_at_iso": _isoformat(created_at),
-        "source": _redact_source(database),
-        "schema_version": schema_version,
-        "row_counts": row_counts,
-        "content_hash": content_hash,
-        "table_hashes": table_hashes,
-        # Named exactly as the card asks: a PITR target is only known if the
-        # operator can read one LSN out of the manifest.
-        "wal_lsn": wal_lsn,
-        "wal_lsn_after": wal_lsn_after,
-        "data_file": data_name,
-        "data_size": data_size,
-        "data_sha256": data_sha256,
-    }
-    return _write_manifest(out_dir, manifest)
-
-
-def _pg_rows(dsn: str, sql: str, env: Dict[str, str]) -> List[List[str]]:
-    psql = shutil.which("psql")
-    if psql is None:
-        raise BackupError("psql not found: install the PostgreSQL client tools")
-    completed = subprocess.run(
-        [
-            psql,
-            "--csv",
-            "-X",
-            "-t",
-            "-w",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "--null=\\N",
-            dsn,
-            "-c",
-            sql,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-    )
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
-        raise BackupError(
-            "psql query failed: " + (detail or f"exit {completed.returncode}")
-        )
-    reader = csv.reader(io.StringIO(completed.stdout))
-    return [list(row) for row in reader if row]
-
-
-def _pg_scalar(dsn: str, sql: str, env: Dict[str, str]) -> str:
-    rows = _pg_rows(dsn, sql, env)
-    if not rows or not rows[0]:
-        return ""
-    return rows[0][0]
-
-
-def _pg_schema_version(dsn: str, env: Dict[str, str]) -> int:
-    exists = _pg_scalar(dsn, "SELECT to_regclass('schema_migrations') IS NOT NULL", env)
-    if exists not in ("t", "true"):
-        return 0
-    value = _pg_scalar(
-        dsn, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations", env
-    )
-    return int(value or 0)
-
-
-def _pg_metrics(
-    dsn: str, env: Dict[str, str]
-) -> Tuple[Dict[str, int], str, Dict[str, str]]:
-    specs: List[TableSpec] = []
-    tables = [
-        row[0]
-        for row in _pg_rows(
-            dsn,
-            "SELECT table_name FROM information_schema.tables "
-            "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' "
-            "ORDER BY table_name",
-            env,
-        )
-    ]
-    for table in tables:
-        literal = _pg_literal(table)
-        columns = [
-            row[0]
-            for row in _pg_rows(
-                dsn,
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema = current_schema() "
-                f"AND table_name = {literal} ORDER BY ordinal_position",
-                env,
-            )
-        ]
-        primary_key = [
-            row[0]
-            for row in _pg_rows(
-                dsn,
-                "SELECT kcu.column_name FROM information_schema.table_constraints tc "
-                "JOIN information_schema.key_column_usage kcu "
-                "ON tc.constraint_name = kcu.constraint_name "
-                "AND tc.table_schema = kcu.table_schema "
-                "AND tc.table_name = kcu.table_name "
-                "WHERE tc.table_schema = current_schema() "
-                f"AND tc.table_name = {literal} "
-                "AND tc.constraint_type = 'PRIMARY KEY' "
-                "ORDER BY kcu.ordinal_position",
-                env,
-            )
-        ]
-        specs.append((table, columns, primary_key))
-
-    def fetch(table: str, order: Sequence[str]) -> Iterable[Sequence[Any]]:
-        sql = "SELECT * FROM " + _quote_pg(table)
-        if order:
-            sql += " ORDER BY " + ", ".join(_quote_pg(name) for name in order)
-        return _pg_rows(dsn, sql, env)
-
-    counts, content_hash, table_hashes, _total = _metrics(specs, fetch)
-    return counts, content_hash, table_hashes
-
-
-def _quote_pg(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
-def _pg_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
 def _sqlite_path(database: str) -> str:
     """Resolve the URL forms the CLI accepts to a filesystem path."""
 
@@ -571,6 +339,359 @@ def _metrics(
         total += count
 
     return counts, content.hexdigest(), table_hashes, total
+
+
+def _snapshot_postgres(database: str, out_dir: str, created_at: float) -> Dict[str, Any]:
+    """Dump the database, then measure the bytes that will be shipped.
+
+    ``pg_dump`` runs against the live database, but ``row_counts``,
+    ``content_hash``, ``table_hashes`` and ``schema_version`` are measured
+    after restoring that dump into a throw-away database. A write that lands
+    between the dump and the manifest therefore cannot make the manifest
+    describe rows the dump does not contain. ``wal_lsn``/``wal_lsn_after`` are
+    read from the source immediately before and after the dump; they bound the
+    dump's WAL window, not the scratch restore.
+    """
+
+    pg_dump = shutil.which("pg_dump")
+    if pg_dump is None:
+        raise BackupError(
+            "pg_dump not found: install the PostgreSQL client tools to snapshot "
+            "a postgresql:// database"
+        )
+
+    out_dir = os.path.abspath(out_dir)
+    data_path = os.path.join(out_dir, POSTGRES_DATA_NAME)
+    temporary = data_path + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    dsn, env = _pg_connection(database)
+
+    try:
+        wal_lsn = _pg_scalar(database, "SELECT pg_current_wal_lsn()::text")
+        _pg_run(
+            [pg_dump, "-w", "--format=custom", "--file", temporary, dsn],
+            env=env,
+            what="pg_dump",
+        )
+        # The LSN after the dump bounds the window the dump can be replayed to;
+        # the first one is the safe PITR floor for a physical base backup that
+        # started before this snapshot.
+        wal_lsn_after = _pg_scalar(database, "SELECT pg_current_wal_lsn()::text")
+        row_counts, content_hash, table_hashes, schema_version = (
+            _pg_metrics_from_dump(temporary, database)
+        )
+        # Read the digest from the temporary this call wrote: after the rename a
+        # concurrent snapshot into the same --out could have replaced it, and the
+        # manifest must describe *this* copy.
+        data_size = os.path.getsize(temporary)
+        data_sha256 = _file_sha256(temporary)
+        os.replace(temporary, data_path)
+        os.chmod(data_path, 0o600)
+    except Exception:
+        _remove_quietly(temporary)
+        raise
+
+    manifest = {
+        "format": BACKUP_FORMAT,
+        "kind": "postgres",
+        "created_at": created_at,
+        "created_at_iso": _isoformat(created_at),
+        "source": _redact_source(database),
+        "schema_version": schema_version,
+        "row_counts": row_counts,
+        "content_hash": content_hash,
+        "table_hashes": table_hashes,
+        # Named exactly as the card asks: a PITR target is only known if the
+        # operator can read one LSN out of the manifest.
+        "wal_lsn": wal_lsn,
+        "wal_lsn_after": wal_lsn_after,
+        "data_file": POSTGRES_DATA_NAME,
+        "data_size": data_size,
+        "data_sha256": data_sha256,
+    }
+    return _write_manifest(out_dir, manifest)
+
+def _pg_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    # libpq can otherwise sit on a password prompt or a stalled TCP connect.
+    # Every client invocation also passes -w and a subprocess timeout so a CI
+    # or cron drill fails with an error instead of hanging until the RTO fails.
+    env.setdefault("PGCONNECT_TIMEOUT", "5")
+    return env
+
+def _pg_timeout() -> float:
+    raw = os.environ.get("LARES_BACKUP_PG_TIMEOUT", "300")
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 300.0
+    return value if value > 0 else 300.0
+
+def _pg_run(
+    command: Sequence[str], *, env: Dict[str, str], what: str
+) -> subprocess.CompletedProcess:
+    timeout = _pg_timeout()
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BackupError(f"{what} timed out after {timeout:g}s") from exc
+    except OSError as exc:
+        raise BackupError(f"cannot run {what}: {exc}") from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise BackupError(f"{what} failed: " + (detail or f"exit {completed.returncode}"))
+    return completed
+
+def _pg_connection(database: str) -> Tuple[str, Dict[str, str]]:
+    """Return a DSN with the password removed and an env carrying PGPASSWORD.
+
+    libpq reads the password from the environment, so it never appears in
+    ``/proc/<pid>/cmdline``. Query-string passwords and percent-encoded
+    userinfo passwords are both moved out of argv.
+    """
+
+    env = _pg_env()
+    parsed = urlsplit(database)
+    if parsed.scheme not in ("postgresql", "postgres"):
+        return database, env
+    netloc = parsed.netloc
+    password: Optional[str] = None
+    if "@" in netloc:
+        userinfo, _, host = netloc.rpartition("@")
+        if ":" in userinfo:
+            user, _, encoded = userinfo.partition(":")
+            password = unquote(encoded)
+            userinfo = user
+        netloc = f"{userinfo}@{host}" if userinfo else host
+    query: List[str] = []
+    for part in parsed.query.split("&"):
+        if not part:
+            continue
+        name, separator, value = part.partition("=")
+        if name.lower() == "password":
+            password = unquote(value) if separator else ""
+            continue
+        query.append(part)
+    if password is not None:
+        env["PGPASSWORD"] = password
+    dsn = f"{parsed.scheme}://{netloc}{parsed.path}"
+    if query:
+        dsn += "?" + "&".join(query)
+    if parsed.fragment:
+        dsn += "#" + parsed.fragment
+    return dsn, env
+
+def _pg_with_database(database: str, name: str) -> str:
+    parsed = urlsplit(database)
+    dsn = f"{parsed.scheme}://{parsed.netloc}/" + quote(name, safe="")
+    if parsed.query:
+        dsn += "?" + parsed.query
+    if parsed.fragment:
+        dsn += "#" + parsed.fragment
+    return dsn
+
+def _pg_execute(database: str, sql: str, what: str) -> subprocess.CompletedProcess:
+    psql = shutil.which("psql")
+    if psql is None:
+        raise BackupError("psql not found: install the PostgreSQL client tools")
+    dsn, env = _pg_connection(database)
+    return _pg_run(
+        [
+            psql,
+            "-X",
+            "-q",
+            "-A",
+            "-t",
+            "-w",
+            "-v",
+            "ON_ERROR_STOP=1",
+            dsn,
+            "-c",
+            sql,
+        ],
+        env=env,
+        what=what,
+    )
+
+def _pg_create_database(database: str, name: str) -> None:
+    _pg_execute(
+        _pg_with_database(database, "postgres"),
+        f"CREATE DATABASE {_quote_pg(name)}",
+        "createdb",
+    )
+
+def _pg_drop_database(database: str, name: str) -> None:
+    _pg_execute(
+        _pg_with_database(database, "postgres"),
+        f"DROP DATABASE IF EXISTS {_quote_pg(name)} WITH (FORCE)",
+        "dropdb",
+    )
+
+def _pg_restore_dump(dump_path: str, database: str) -> None:
+    pg_restore = shutil.which("pg_restore")
+    if pg_restore is None:
+        raise BackupError("pg_restore not found: install the PostgreSQL client tools")
+    dsn, env = _pg_connection(database)
+    _pg_run(
+        [
+            pg_restore,
+            "-w",
+            "--no-owner",
+            "--no-privileges",
+            "--exit-on-error",
+            "--dbname",
+            dsn,
+            os.fspath(dump_path),
+        ],
+        env=env,
+        what="pg_restore",
+    )
+
+def _pg_metrics_from_dump(
+    dump_path: str, database: str
+) -> Tuple[Dict[str, int], str, Dict[str, str], int]:
+    """Measure a dump by restoring it into a scratch database, then drop it."""
+
+    name = "lares_backup_" + uuid.uuid4().hex[:24]
+    _pg_create_database(database, name)
+    scratch = _pg_with_database(database, name)
+    try:
+        _pg_restore_dump(dump_path, scratch)
+        row_counts, content_hash, table_hashes = _pg_metrics(scratch)
+        schema_version = _pg_schema_version(scratch)
+        return row_counts, content_hash, table_hashes, schema_version
+    finally:
+        try:
+            _pg_drop_database(database, name)
+        except BackupError:
+            # Never hide the restore/metrics failure behind cleanup; a leaked
+            # empty scratch database is visible in pg_database.
+            pass
+
+def _pg_rows(database: str, sql: str) -> List[List[Any]]:
+    psql = shutil.which("psql")
+    if psql is None:
+        raise BackupError("psql not found: install the PostgreSQL client tools")
+    dsn, env = _pg_connection(database)
+    completed = _pg_run(
+        [
+            psql,
+            "-X",
+            "-q",
+            "-A",
+            "-t",
+            "-F",
+            "\t",
+            "-P",
+            "null=\\N",
+            "-w",
+            "-v",
+            "ON_ERROR_STOP=1",
+            dsn,
+            "-c",
+            sql,
+        ],
+        env=env,
+        what="psql query",
+    )
+    rows: List[List[Any]] = []
+    for line in completed.stdout.splitlines():
+        if line == "":
+            continue
+        rows.append(
+            [None if value == "\\N" else value for value in line.split("\t")]
+        )
+    return rows
+
+def _pg_scalar(database: str, sql: str) -> str:
+    rows = _pg_rows(database, sql)
+    if not rows or not rows[0]:
+        return ""
+    value = rows[0][0]
+    return "" if value is None else value
+
+def _pg_schema_version(database: str) -> int:
+    exists = _pg_scalar(
+        database, "SELECT to_regclass('schema_migrations') IS NOT NULL"
+    )
+    if exists not in ("t", "true"):
+        return 0
+    value = _pg_scalar(
+        database,
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+    )
+    return int(value or 0)
+
+def _pg_metrics(database: str) -> Tuple[Dict[str, int], str, Dict[str, str]]:
+    specs: List[TableSpec] = []
+    tables = [
+        row[0]
+        for row in _pg_rows(
+            database,
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' "
+            "ORDER BY table_name",
+        )
+    ]
+    column_names: Dict[str, List[str]] = {}
+    for table in tables:
+        literal = _pg_literal(table)
+        columns = [
+            row[0]
+            for row in _pg_rows(
+                database,
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                f"AND table_name = {literal} ORDER BY ordinal_position",
+            )
+        ]
+        primary_key = [
+            row[0]
+            for row in _pg_rows(
+                database,
+                "SELECT kcu.column_name FROM information_schema.table_constraints tc "
+                "JOIN information_schema.key_column_usage kcu "
+                "ON tc.constraint_name = kcu.constraint_name "
+                "AND tc.table_schema = kcu.table_schema "
+                "AND tc.table_name = kcu.table_name "
+                "WHERE tc.table_schema = current_schema() "
+                f"AND tc.table_name = {literal} "
+                "AND tc.constraint_type = 'PRIMARY KEY' "
+                "ORDER BY kcu.ordinal_position",
+            )
+        ]
+        column_names[table] = columns
+        specs.append((table, columns, primary_key))
+
+    def fetch(table: str, order: Sequence[str]) -> Iterable[Sequence[Any]]:
+        # ``row_to_json`` escapes tabs and newlines inside values, so the
+        # one-row-per-line psql output survives any payload. JSON null is
+        # distinct from the empty string, which plain CSV/un-aligned output
+        # cannot promise.
+        sql = "SELECT row_to_json(t)::text FROM " + _quote_pg(table) + " AS t"
+        if order:
+            sql += " ORDER BY " + ", ".join(_quote_pg(name) for name in order)
+        rows = []
+        for line in _pg_rows(database, sql):
+            payload = json.loads(line[0])
+            rows.append([payload.get(name) for name in column_names[table]])
+        return rows
+
+    counts, content_hash, table_hashes, _total = _metrics(specs, fetch)
+    return counts, content_hash, table_hashes
+
+
+def _quote_pg(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+def _pg_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
 def _write_json_atomic(path: str, payload: Dict[str, Any]) -> None:

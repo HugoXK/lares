@@ -146,14 +146,10 @@ jobs:
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
         run: python -m unittest discover -s tests -p "test_migration_lock.py" -v
-      - name: Backup snapshot round trip (Postgres arm)
-        # The arm shells out to pg_dump/pg_restore and needs a live server; no
-        # other job exercises it, and a laptop without a DSN skips it.
+      - name: Backup snapshot tests (Postgres arm)
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
-        run: |
-          python -m lares db migrate
-          python -m unittest tests.test_backup.PostgresBackupTests -v
+        run: python -m unittest tests.test_backup.PostgresBackupTests -v
 
   docker:
     name: docker build
