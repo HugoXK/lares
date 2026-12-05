@@ -82,6 +82,17 @@ class QuotaExceeded(LaresError):
     default_code = "quota_exceeded"
 
 
+class BudgetCurrencyMismatch(LaresError):
+    """The guard's currency has no spend while the window holds another.
+
+    Not a quota decision: no limit was compared. Reading zero here would let a
+    tenant over its cap through, so the guard refuses to answer instead.
+    """
+
+    default_status = 500
+    default_code = "budget_currency_mismatch"
+
+
 class PayloadTooLarge(LaresError):
     default_status = 413
     default_code = "payload_too_large"

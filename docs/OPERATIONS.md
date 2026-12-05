@@ -684,6 +684,16 @@ named by `LARES_BUDGET_CURRENCY` (default `usd`). A limit is never compared
 against a sum of mixed currencies: rows priced in another currency are not
 counted, so a ledger with a gbp card cannot quietly exhaust a usd budget.
 
+"Not counted" is not the same as "zero", though. A ledger billed only in `gbp`
+would read `0` for every `usd` window, and a tenant far over its limit would
+never be stopped, so a guard in `reject` mode refuses instead: when its own
+currency has no spend in the window but the window holds money in another, it
+raises `budget_currency_mismatch` naming both currencies and writes no
+rejection row -- no limit was compared. `observe` mode keeps its promise not to
+block a turn and logs a warning plus `lares_budget_currency_mismatch_total`
+instead, which is also how a typo'd `LARES_BUDGET_CURRENCY` (`xyz`) surfaces
+instead of guarding an empty currency forever.
+
 Enforcement is a cached `SUM(cost_micros)` over the current window
 (`LARES_BUDGET_CACHE_SECONDS`, default 2s), taken *before* the user turn is
 persisted and before the provider call. A rejected turn writes no user message,

@@ -24,7 +24,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from .errors import QuotaExceeded
+from .errors import BudgetCurrencyMismatch, QuotaExceeded
 from .observability import log_event
 from .usage import CURRENCY_PATTERN, PriceBook, normalize_currency
 
@@ -137,6 +137,9 @@ class BudgetGuard:
 
         for scope, limit, scope_id in scopes:
             spent = self._spent(tenant_id, scope, scope_id, since)
+            self._refuse_a_foreign_currency_zero(
+                tenant_id, scope, since, reset_at, spent
+            )
             if spent < limit:
                 continue
             decision_id = uuid.uuid4().hex
@@ -272,6 +275,80 @@ class BudgetGuard:
             self._prune_locked(monotonic)
             self._cache[key] = (monotonic + self.cache_seconds, spent)
         return spent
+
+    def _foreign_currency_spend(
+        self,
+        tenant_id: str,
+        since: Optional[float],
+        until: Optional[float],
+    ) -> Dict[str, int]:
+        """Money in the same window that the guard's currency cannot see."""
+
+        totals = getattr(self.repository, "usage_totals", None)
+        if totals is None:
+            # A repository that cannot report buckets cannot be cross-checked;
+            # every shipped adapter implements this method.
+            return {}
+        foreign: Dict[str, int] = {}
+        for row in totals(tenant_id, since=since, until=until, group_by="model"):
+            code = normalize_currency(row.get("currency") or "usd")
+            spent = int(row.get("cost_micros") or 0)
+            if code is None or code == self.currency or spent <= 0:
+                continue
+            foreign[code] = foreign.get(code, 0) + spent
+        return foreign
+
+    def _refuse_a_foreign_currency_zero(
+        self,
+        tenant_id: str,
+        scope: str,
+        since: Optional[float],
+        until: Optional[float],
+        spent: int,
+    ) -> None:
+        """A zero in the guard's currency must not hide money in another one.
+
+        The guard defaults to ``usd``. A deployment whose ledger is billed in
+        ``gbp`` therefore reads 0 in every window, and a tenant far over its
+        limit is never stopped -- silent in the dangerous direction. When the
+        guard's own currency has no spend but the window holds another, the
+        guard refuses to report a number it cannot stand behind instead of
+        reporting zero.
+        """
+
+        if spent:
+            return
+        foreign = self._foreign_currency_spend(tenant_id, since, until)
+        if not foreign:
+            return
+        codes = sorted(foreign)
+        fields = {
+            "tenant_id": tenant_id,
+            "scope": scope,
+            "currency": self.currency,
+            "ledger_currencies": codes,
+            "period": self.period,
+        }
+        if self.metrics is not None:
+            self.metrics.inc(
+                "lares_budget_currency_mismatch_total", labels={"scope": scope}
+            )
+        if self.mode != "reject":
+            # observe mode promises not to block a turn; the warning is the
+            # signal, and a staged rollout still gets it.
+            LOGGER.warning(
+                "budget currency has no spend while the ledger holds another: "
+                "the limit is not being enforced",
+                extra={"fields": fields},
+            )
+            return
+        raise BudgetCurrencyMismatch(
+            f"budget currency {self.currency!r} has no spend in this "
+            f"{self.period} but the ledger holds {', '.join(codes)}; the limit "
+            "would never be enforced. Set LARES_BUDGET_CURRENCY to the billed "
+            f"currency, or stop billing in {', '.join(codes)}",
+            extra=fields,
+        )
 
     def _prune_locked(self, monotonic: float) -> None:
         """Drop expired keys and bound the cache.
