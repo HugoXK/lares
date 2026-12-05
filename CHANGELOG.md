@@ -36,6 +36,15 @@ record.
   a malformed invoice (unknown/missing/repeated columns, sub-micro or negative
   cost, bad currency, or an invoice period that is not the requested window).
   Read-only: the ledger is never rewritten from an invoice.
+- **Embedding cache (#59, first layer)**: `App` keeps embedding vectors in a
+  process-local, tenant-scoped cache keyed by `sha256(model version, text)`, so
+  a repeated turn does not pay the provider again. Bounded by
+  `LARES_CACHE_ENTRIES` (default 512), `LARES_CACHE_TTL` (default 300 s; `0`
+  means never expire) and switchable with `LARES_CACHE_EMBEDDINGS`; eviction is
+  LRU on a monotonic clock. Concurrent misses for the same texts collapse into
+  one provider call and every caller receives that result. A hit is still
+  served while the embedding circuit breaker is open, and a provider failure is
+  counted once per flight rather than once per waiter.
 - **Queue audit and claim-wait latency (#58)**: `lares audit jobs [--tenant]
   [--json]` prints depth per state, pending depth per priority, the oldest
   pending wait, and the dead-letter count. `Repository.job_aging()` returns
