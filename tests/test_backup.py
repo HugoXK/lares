@@ -9,9 +9,12 @@ a file-copy implementation fails that test, which is the point.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -26,7 +29,9 @@ from lares.backup import (
 from lares.repository import SCHEMA_VERSION, SqliteRepository
 
 
-class BackupTests(unittest.TestCase):
+class _SnapshotFixture(unittest.TestCase):
+    """A seeded database, a private output path, and a CLI runner per test."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -77,6 +82,16 @@ class BackupTests(unittest.TestCase):
     def _snapshot_db(self) -> str:
         return os.path.join(self.out, SQLITE_DATA_NAME)
 
+    def _cli(self, argv):
+        from lares import cli
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+
+class BackupTests(_SnapshotFixture):
     def test_snapshot_records_schema_counts_and_a_manifest_hash(self):
         self._seed(messages=7)
 
@@ -171,3 +186,80 @@ class BackupTests(unittest.TestCase):
         with self.assertRaises(BackupError) as missing:
             snapshot(absent, self.out)
         self.assertIn("does not exist", str(missing.exception))
+
+
+class BackupArtifactTests(_SnapshotFixture):
+    """What the manifest says, what the directory exposes, and what the CLI shows."""
+
+    def test_the_manifest_redacts_the_source_to_scheme_and_basename(self):
+        manifest = self._take()
+
+        self.assertEqual(manifest["source"], "sqlite:///lares.db")
+        self.assertNotIn(self.root, manifest["source"])
+        with open(os.path.join(self.out, MANIFEST_NAME), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["source"], "sqlite:///lares.db")
+
+    def test_the_snapshot_directory_and_files_are_private(self):
+        self._take()
+
+        directory = stat.S_IMODE(os.stat(self.out).st_mode)
+        manifest_mode = stat.S_IMODE(
+            os.stat(os.path.join(self.out, MANIFEST_NAME)).st_mode
+        )
+        data_mode = stat.S_IMODE(os.stat(self._snapshot_db()).st_mode)
+        self.assertEqual(directory, 0o700)
+        self.assertEqual(manifest_mode, 0o600)
+        self.assertEqual(data_mode, 0o600)
+
+    def test_an_existing_shared_out_directory_is_refused(self):
+        os.makedirs(self.out)
+        os.chmod(self.out, 0o755)
+        try:
+            with self.assertRaises(BackupError) as refused:
+                self._take()
+            self.assertIn("group/world accessible", str(refused.exception))
+            self.assertFalse(os.path.exists(self._snapshot_db()))
+        finally:
+            os.chmod(self.out, 0o700)
+
+    def test_an_existing_file_as_out_is_a_clean_error(self):
+        os.makedirs(self.root, exist_ok=True)
+        with open(self.out, "w", encoding="utf-8") as handle:
+            handle.write("not a directory")
+
+        with self.assertRaises(BackupError) as refused:
+            self._take()
+
+        self.assertIn("snapshot directory", str(refused.exception))
+
+    def test_the_two_manifest_timestamps_agree_on_microseconds(self):
+        manifest = self._take(now=1234.5)
+
+        self.assertEqual(manifest["created_at"], 1234.5)
+        self.assertEqual(manifest["created_at_iso"], "1970-01-01T00:20:34.500000+00:00")
+
+    def test_the_cli_human_output_reports_the_hashes_not_a_fake_ok(self):
+        code, out, err = self._cli(
+            ["backup", "snapshot", "--database", "sqlite:///" + self.database,
+             "--out", self.out]
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("ok ", out.splitlines()[0] if out.splitlines() else "")
+        self.assertIn("data_sha256", out)
+        self.assertIn("manifest_hash", out)
+        self.assertIn("schema_version", out)
+
+    def test_the_cli_refuses_an_existing_file_as_out_without_a_traceback(self):
+        with open(self.out, "w", encoding="utf-8") as handle:
+            handle.write("not a directory")
+
+        code, out, err = self._cli(
+            ["backup", "snapshot", "--database", "sqlite:///" + self.database,
+             "--out", self.out]
+        )
+
+        self.assertEqual(code, 1)
+        self.assertIn("backup failed", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")

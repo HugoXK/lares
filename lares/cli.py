@@ -1906,13 +1906,35 @@ def _backup(args: argparse.Namespace) -> int:
     except BackupError as error:
         print(f"backup failed: {error}", file=sys.stderr)
         return 1
+    except OSError as error:
+        print(f"backup failed: {error}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
-    else:
-        print(f"ok               {report.get('ok', True)}")
-        for key in ("path", "snapshot", "schema_version", "created_at", "wal_lsn"):
-            if key in report:
-                print(f"{key:<16} {report[key]}")
+        return 0
+    # ``ok`` belongs to the actions that report a verdict (verify, drill); a
+    # snapshot either wrote a manifest or raised, so printing a fabricated
+    # True here would be the one thing an operator cannot check.
+    if "ok" in report:
+        print(f"{'ok':<16} {report['ok']}")
+    for key in (
+        "kind",
+        "format",
+        "schema_version",
+        "created_at",
+        "created_at_iso",
+        "data_file",
+        "data_size",
+        "data_sha256",
+        "manifest_hash",
+        "wal_lsn",
+        "snapshot",
+        "tables_compared",
+        "rows_compared",
+        "elapsed_seconds",
+    ):
+        if key in report:
+            print(f"{key:<16} {report[key]}")
     return 0 if report.get("ok", True) else 1
 
 
@@ -1924,7 +1946,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     subparsers = parser.add_subparsers(dest="command")
 
     backup_parser = subparsers.add_parser(
-        "backup", help="snapshot, verify, or drill a database backup"
+        "backup", help="take a consistent database snapshot"
     )
     backup_sub = backup_parser.add_subparsers(dest="action")
     backup_snapshot = backup_sub.add_parser(

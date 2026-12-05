@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -72,7 +73,19 @@ def snapshot(database: str, out_dir: str, *, now: Optional[float] = None) -> Dic
     database = os.fspath(database)
     out_dir = os.fspath(out_dir)
     created_at = time.time() if now is None else float(now)
-    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    try:
+        os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise BackupError(f"cannot use {out_dir} as a snapshot directory: {exc}")
+    mode = stat.S_IMODE(os.stat(out_dir).st_mode)
+    if mode & 0o077:
+        # The copy inside is private, but a group/world-traversable directory
+        # would still expose its name and its metadata; refuse instead of
+        # silently re-permissioning a directory the operator chose.
+        raise BackupError(
+            f"snapshot directory {out_dir} is group/world accessible "
+            f"(mode {mode:04o}); choose a private directory or chmod 700 it"
+        )
     if _is_postgres(database):
         raise BackupError(
             "postgres snapshots need the postgres arm; this build snapshots "
@@ -96,6 +109,13 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
     out_dir = os.path.abspath(out_dir)
     data_path = os.path.join(out_dir, SQLITE_DATA_NAME)
     temporary = data_path + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    # ``sqlite3.connect`` would create the file with the process umask (0644 on
+    # most hosts), so the copy would be readable for the whole backup on a
+    # shared filesystem. Create it private first; SQLite opens the empty file.
+    descriptor = os.open(
+        temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+    )
+    os.close(descriptor)
 
     source: Optional[sqlite3.Connection] = None
     destination: Optional[sqlite3.Connection] = None
@@ -126,6 +146,11 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
         if source is not None:
             source.close()
 
+    # Read the digest from the temporary this call wrote: after the rename a
+    # concurrent snapshot into the same --out could have replaced it, and the
+    # manifest must describe *this* copy.
+    data_size = os.path.getsize(temporary)
+    data_sha256 = _file_sha256(temporary)
     os.replace(temporary, data_path)
     os.chmod(data_path, 0o600)
     manifest = {
@@ -133,15 +158,15 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
         "kind": "sqlite",
         "created_at": created_at,
         "created_at_iso": _isoformat(created_at),
-        "source": "sqlite:///" + os.path.abspath(path),
+        "source": _redact_source(database),
         "schema_version": schema_version,
         "row_counts": row_counts,
         "content_hash": content_hash,
         "table_hashes": table_hashes,
         "wal_lsn": None,
         "data_file": SQLITE_DATA_NAME,
-        "data_size": os.path.getsize(data_path),
-        "data_sha256": _file_sha256(data_path),
+        "data_size": data_size,
+        "data_sha256": data_sha256,
     }
     return _write_manifest(out_dir, manifest)
 
@@ -302,11 +327,11 @@ def _is_postgres(database: str) -> bool:
     return database.strip().startswith(("postgresql://", "postgres://"))
 
 def _redact_source(database: str) -> str:
-    """Keep the manifest useful without writing a password into it."""
+    """Keep the manifest useful without a host path or a password in it."""
 
+    if not _is_postgres(database):
+        return "sqlite:///" + os.path.basename(_sqlite_path(database))
     parsed = urlsplit(database)
-    if parsed.scheme not in ("postgresql", "postgres"):
-        return database
     netloc = parsed.netloc
     if "@" in netloc:
         userinfo, _, host = netloc.rpartition("@")
@@ -342,11 +367,9 @@ def _file_sha256(path: str) -> str:
     return digest.hexdigest()
 
 def _isoformat(timestamp: float) -> str:
-    return (
-        datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-    )
+    return datetime.datetime.fromtimestamp(
+        timestamp, datetime.timezone.utc
+    ).isoformat()
 
 def _quote_sqlite(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
