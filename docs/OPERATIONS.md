@@ -692,7 +692,10 @@ raises `budget_currency_mismatch` naming both currencies and writes no
 rejection row -- no limit was compared. `observe` mode keeps its promise not to
 block a turn and logs a warning plus `lares_budget_currency_mismatch_total`
 instead, which is also how a typo'd `LARES_BUDGET_CURRENCY` (`xyz`) surfaces
-instead of guarding an empty currency forever.
+instead of guarding an empty currency forever. The cross-check follows the scope
+being checked, so a character that has spent nothing is not refused because a
+*different* character was billed in another currency; the tenant scope still
+sees every character's rows.
 
 Enforcement is a cached `SUM(cost_micros)` over the current window
 (`LARES_BUDGET_CACHE_SECONDS`, default 2s), taken *before* the user turn is

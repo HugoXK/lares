@@ -68,6 +68,11 @@ class CountingRepository(InMemoryRepository):
     def __init__(self):
         super().__init__()
         self.spend_calls = 0
+        self.totals_calls = 0
+
+    def usage_totals(self, *args, **kwargs):
+        self.totals_calls += 1
+        return super().usage_totals(*args, **kwargs)
 
     def usage_spend(
         self, tenant_id, character_id=None, since=None, until=None,
@@ -389,15 +394,17 @@ class BudgetCurrencyMismatchTests(unittest.TestCase):
         guard.attach_metrics(self.metrics)
         return guard
 
-    def check(self, guard):
-        return guard.check(
-            tenant_id="default",
-            character_id="chr_1",
-            user_id="keeper",
-            conversation_id="conv_1",
-            turn_id="1",
-            now=NOW,
-        )
+    def check(self, guard, **kwargs):
+        values = {
+            "tenant_id": "default",
+            "character_id": "chr_1",
+            "user_id": "keeper",
+            "conversation_id": "conv_1",
+            "turn_id": "1",
+            "now": NOW,
+        }
+        values.update(kwargs)
+        return guard.check(**values)
 
     def test_a_gbp_only_ledger_refuses_to_read_zero_usd(self):
         # The seat's probe: 5000 micros billed in gbp, a usd guard with a 1000
@@ -446,6 +453,50 @@ class BudgetCurrencyMismatchTests(unittest.TestCase):
             any("currency" in line for line in captured.output), captured.output
         )
         self.assertIn("lares_budget_currency_mismatch_total", self.metrics.render())
+
+    def test_a_character_that_spent_nothing_is_not_refused(self):
+        # F-a: the foreign read is scope-blind if it is tenant-wide, so a brand
+        # new character was refused with a 500 because another character had a
+        # gbp row. A character that spent nothing has nothing to mismatch.
+        seed_spend(self.repo, 900, currency="usd", character="chr_1")
+        seed_spend(
+            self.repo, 100, currency="gbp", character="chr_2", created_at=NOW + 1
+        )
+        guard = self.guard(
+            tenant_limit_micros=10**9, character_limit_micros=1000
+        )
+
+        self.check(guard, character_id="chr_1")
+        self.check(guard, character_id="chr_new")
+        with self.assertRaises(BudgetCurrencyMismatch) as raised:
+            self.check(guard, character_id="chr_2")
+        self.assertEqual(raised.exception.extra["ledger_currencies"], ["gbp"])
+
+    def test_the_tenant_scope_still_sees_every_character(self):
+        seed_spend(self.repo, 900, currency="usd", character="chr_1")
+        seed_spend(
+            self.repo, 100, currency="gbp", character="chr_2", created_at=NOW + 1
+        )
+        # The tenant-level guard reads the tenant, not one character: usd has
+        # spend there, so the tenant limit is enforceable and unchanged.
+        self.check(self.guard(tenant_limit_micros=10**9))
+
+    def test_the_foreign_read_is_cached_beside_the_spend(self):
+        counting = CountingRepository()
+        seed_spend(counting, 5000, currency="gbp")
+        guard = BudgetGuard(
+            counting,
+            mode="reject",
+            period="total",
+            tenant_limit_micros=1000,
+            cache_seconds=60.0,
+            clock=lambda: NOW,
+        )
+        for _ in range(3):
+            with self.assertRaises(BudgetCurrencyMismatch):
+                guard.check(tenant_id="default", character_id="chr_1", now=NOW)
+        # One read of the buckets, reused while the spend cache is warm.
+        self.assertEqual(counting.totals_calls, 1)
 
     def test_the_refusal_names_every_foreign_currency(self):
         seed_spend(self.repo, 5000, currency="gbp")

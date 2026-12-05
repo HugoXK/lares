@@ -101,6 +101,13 @@ class BudgetGuard:
         self._cache: Dict[
             Tuple[str, str, str, Optional[float], str], Tuple[float, int]
         ] = {}
+        # The cross-currency read answers the same window question as _spent,
+        # so it sits behind the same clock and the same TTL: a service that
+        # bills in one currency re-reads the buckets once per turn otherwise.
+        self._foreign_cache: Dict[
+            Tuple[str, str, str, Optional[float], Optional[float]],
+            Tuple[float, Dict[str, int]],
+        ] = {}
         self._lock = threading.Lock()
 
     @property
@@ -138,7 +145,7 @@ class BudgetGuard:
         for scope, limit, scope_id in scopes:
             spent = self._spent(tenant_id, scope, scope_id, since)
             self._refuse_a_foreign_currency_zero(
-                tenant_id, scope, since, reset_at, spent
+                tenant_id, scope, scope_id, since, reset_at, spent
             )
             if spent < limit:
                 continue
@@ -279,29 +286,53 @@ class BudgetGuard:
     def _foreign_currency_spend(
         self,
         tenant_id: str,
+        scope: str,
+        scope_id: Optional[str],
         since: Optional[float],
         until: Optional[float],
     ) -> Dict[str, int]:
-        """Money in the same window that the guard's currency cannot see."""
+        """Money in the same window that the guard's currency cannot see.
 
+        The read follows the scope being checked. A tenant-wide read under a
+        character scope would turn "this character has spent nothing" into
+        "some other character was billed in gbp", and refuse a brand new
+        character with a 500 in a ledger that is allowed to mix currencies.
+        """
+
+        key = (tenant_id, scope, scope_id or "", since, until)
+        monotonic = time.monotonic()
+        with self._lock:
+            cached = self._foreign_cache.get(key)
+            if cached is not None and cached[0] > monotonic:
+                return cached[1]
         totals = getattr(self.repository, "usage_totals", None)
         if totals is None:
             # A repository that cannot report buckets cannot be cross-checked;
             # every shipped adapter implements this method.
             return {}
+        group_by = "character" if scope == "character" else "model"
         foreign: Dict[str, int] = {}
-        for row in totals(tenant_id, since=since, until=until, group_by="model"):
+        for row in totals(tenant_id, since=since, until=until, group_by=group_by):
+            if scope == "character" and str(row.get("group") or "") != str(scope_id):
+                continue
             code = normalize_currency(row.get("currency") or "usd")
             spent = int(row.get("cost_micros") or 0)
             if code is None or code == self.currency or spent <= 0:
                 continue
             foreign[code] = foreign.get(code, 0) + spent
+        with self._lock:
+            self._prune_locked(monotonic)
+            self._foreign_cache[key] = (
+                monotonic + self.cache_seconds,
+                dict(foreign),
+            )
         return foreign
 
     def _refuse_a_foreign_currency_zero(
         self,
         tenant_id: str,
         scope: str,
+        scope_id: Optional[str],
         since: Optional[float],
         until: Optional[float],
         spent: int,
@@ -318,7 +349,9 @@ class BudgetGuard:
 
         if spent:
             return
-        foreign = self._foreign_currency_spend(tenant_id, since, until)
+        foreign = self._foreign_currency_spend(
+            tenant_id, scope, scope_id, since, until
+        )
         if not foreign:
             return
         codes = sorted(foreign)
@@ -363,11 +396,19 @@ class BudgetGuard:
         ]
         for key in expired:
             self._cache.pop(key, None)
-        if len(self._cache) < self._MAX_CACHE_ENTRIES:
-            return
-        overflow = len(self._cache) - self._MAX_CACHE_ENTRIES + 1
-        for key in list(self._cache)[:overflow]:
-            self._cache.pop(key, None)
+        expired = [
+            key
+            for key, (expiry, _) in self._foreign_cache.items()
+            if expiry <= monotonic
+        ]
+        for key in expired:
+            self._foreign_cache.pop(key, None)
+        for cache in (self._cache, self._foreign_cache):
+            if len(cache) < self._MAX_CACHE_ENTRIES:
+                continue
+            overflow = len(cache) - self._MAX_CACHE_ENTRIES + 1
+            for key in list(cache)[:overflow]:
+                cache.pop(key, None)
 
     def _record_rejection(
         self,
