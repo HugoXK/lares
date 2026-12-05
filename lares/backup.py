@@ -1,0 +1,403 @@
+"""Consistent SQLite snapshots of a Lares database (#64 / P60, first slice).
+
+A snapshot is one directory: ``snapshot.json`` (the manifest) plus one data
+file, copied through SQLite's online-backup API so a concurrent writer cannot
+tear the copy. The manifest records the format version, the source redacted
+down to scheme and basename, the schema version, per-table row counts and the
+SHA-256 of the data file — the facts a later ``verify`` needs to prove the copy
+rather than trust it.
+
+The data file is **content-addressed** (``snapshot-<sha256>.db``) and the
+manifest is written **after** it: a manifest can therefore never name bytes a
+concurrent snapshot replaced underneath it, because the name *is* the digest
+and an existing name is never overwritten with different content. Two snapshots
+taken into the same ``--out`` leave two blobs and one manifest that describes
+the later one; the earlier blob stays readable for whoever already holds its
+manifest. A crash between the two renames leaves an unreferenced blob, never a
+manifest pointing at a missing or wrong file.
+
+A directory written by an older build still holds ``snapshot.db`` and a
+manifest whose ``data_file`` names it; that pair keeps working because every
+reader resolves the file through ``data_file`` rather than guessing a name, so
+the upgrade creates no second naming scheme and no ``snapshot.db`` alias. A new
+snapshot into that same directory adds its own ``snapshot-<sha256>.db``,
+repoints ``snapshot.json`` at it, and leaves the old blob in place untouched —
+delete it when its manifest is no longer needed.
+
+The module is stdlib only.
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+import time
+import uuid
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
+
+BACKUP_FORMAT = 1
+
+MANIFEST_NAME = "snapshot.json"
+
+SQLITE_DATA_PREFIX = "snapshot-"
+SQLITE_DATA_SUFFIX = ".db"
+
+POSTGRES_DATA_NAME = "snapshot.dump"
+
+_STAMP_COLUMNS = (
+    "updated_at",
+    "created_at",
+    "last_accessed_at",
+    "last_interaction_at",
+    "occurred_at",
+    "applied_at",
+    "effective_at",
+    "fatigue_updated_at",
+)
+
+TableSpec = Tuple[str, List[str], List[str]]
+RowsFetcher = Callable[[str, Sequence[str]], Iterable[Sequence[Any]]]
+
+
+class BackupError(Exception):
+    """A snapshot could not be taken, restored, or proven.
+
+    ``result`` is the partially built verification result when the failure is a
+    content mismatch. The CLI can print it and the drill can record it without
+    parsing the message; structural failures (missing file, absent ``pg_dump``)
+    leave it ``None``.
+    """
+
+    def __init__(self, message: str, *, result: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.result = result
+        self.mismatches: List[Dict[str, Any]] = (
+            list(result.get("mismatches", [])) if result else []
+        )
+
+def sqlite_data_name(digest: str) -> str:
+    """The content-addressed file name of a SQLite snapshot blob."""
+
+    return f"{SQLITE_DATA_PREFIX}{digest}{SQLITE_DATA_SUFFIX}"
+
+
+def snapshot(database: str, out_dir: str, *, now: Optional[float] = None) -> Dict[str, Any]:
+    """Take one consistent snapshot and return its manifest.
+
+    Writes ``<out_dir>/snapshot.json`` plus one content-addressed data file
+    (``snapshot-<sha256>.db`` for SQLite; the Postgres arm names its own).
+    ``now`` pins ``created_at`` for tests and for a drill that wants a
+    deterministic report; production callers omit it.
+    """
+
+    database = os.fspath(database)
+    out_dir = os.fspath(out_dir)
+    created_at = time.time() if now is None else float(now)
+    try:
+        os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise BackupError(f"cannot use {out_dir} as a snapshot directory: {exc}")
+    mode = stat.S_IMODE(os.stat(out_dir).st_mode)
+    if mode & 0o077:
+        # The copy inside is private, but a group/world-traversable directory
+        # would still expose its name and its metadata; refuse instead of
+        # silently re-permissioning a directory the operator chose.
+        raise BackupError(
+            f"snapshot directory {out_dir} is group/world accessible "
+            f"(mode {mode:04o}); choose a private directory or chmod 700 it"
+        )
+    if _is_postgres(database):
+        raise BackupError(
+            "postgres snapshots need the postgres arm; this build snapshots "
+            "SQLite only"
+        )
+    return _snapshot_sqlite(database, out_dir, created_at)
+
+def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str, Any]:
+    path = _sqlite_path(database)
+    if path == ":memory:":
+        raise BackupError(
+            "cannot snapshot an in-memory database: there is no file for a "
+            "later restore to open; run the service on a file-backed SQLite "
+            "database or Postgres"
+        )
+    if not os.path.exists(path):
+        raise BackupError(f"SQLite database does not exist: {path}")
+    if not os.path.isfile(path):
+        raise BackupError(f"SQLite database path is not a file: {path}")
+
+    out_dir = os.path.abspath(out_dir)
+    temporary = os.path.join(
+        out_dir, f"{SQLITE_DATA_PREFIX}tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    )
+    # ``sqlite3.connect`` would create the file with the process umask (0644 on
+    # most hosts), so the copy would be readable for the whole backup on a
+    # shared filesystem. Create it private first; SQLite opens the empty file.
+    descriptor = os.open(
+        temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+    )
+    os.close(descriptor)
+
+    source: Optional[sqlite3.Connection] = None
+    destination: Optional[sqlite3.Connection] = None
+    try:
+        source = sqlite3.connect(path, timeout=10.0)
+        destination = sqlite3.connect(temporary)
+        source.execute("PRAGMA busy_timeout=10000")
+        # ``pages`` keeps each locked step short; ``sleep`` lets a concurrent
+        # writer finish instead of starving it. The API restarts the copy if
+        # the source changes, which is the whole point of not using copyfile().
+        source.backup(destination, pages=256, sleep=0.01)
+        integrity = _sqlite_integrity(destination)
+        if integrity != "ok":
+            raise BackupError(
+                "SQLite backup failed PRAGMA integrity_check: " + integrity
+            )
+        schema_version = _sqlite_schema_version(destination)
+        row_counts, content_hash, table_hashes, _total = _sqlite_metrics(destination)
+    except BackupError:
+        _remove_quietly(temporary)
+        raise
+    except sqlite3.Error as exc:
+        _remove_quietly(temporary)
+        raise BackupError(f"cannot take a consistent SQLite backup: {exc}") from exc
+    finally:
+        if destination is not None:
+            destination.close()
+        if source is not None:
+            source.close()
+
+    # The digest is read from the temporary this call wrote, and it *names* the
+    # promoted file, so no later snapshot can make the manifest describe
+    # someone else's bytes: the same name always means the same content.
+    data_size = os.path.getsize(temporary)
+    data_sha256 = _file_sha256(temporary)
+    data_name = sqlite_data_name(data_sha256)
+    data_path = os.path.join(out_dir, data_name)
+    os.replace(temporary, data_path)
+    os.chmod(data_path, 0o600)
+    manifest = {
+        "format": BACKUP_FORMAT,
+        "kind": "sqlite",
+        "created_at": created_at,
+        "created_at_iso": _isoformat(created_at),
+        "source": _redact_source(database),
+        "schema_version": schema_version,
+        "row_counts": row_counts,
+        "content_hash": content_hash,
+        "table_hashes": table_hashes,
+        "wal_lsn": None,
+        "data_file": data_name,
+        "data_size": data_size,
+        "data_sha256": data_sha256,
+    }
+    return _write_manifest(out_dir, manifest)
+
+def _sqlite_path(database: str) -> str:
+    """Resolve the URL forms the CLI accepts to a filesystem path."""
+
+    value = database.strip()
+    if value in ("memory", ":memory:", "sqlite:///:memory:"):
+        return ":memory:"
+    if value.startswith("sqlite:///"):
+        return value[len("sqlite:///") :]
+    return value
+
+def _sqlite_integrity(connection: sqlite3.Connection) -> str:
+    rows = [str(row[0]) for row in connection.execute("PRAGMA integrity_check")]
+    return "ok" if rows == ["ok"] else "; ".join(rows)
+
+def _sqlite_schema_version(connection: sqlite3.Connection) -> int:
+    try:
+        row = connection.execute(
+            "SELECT MAX(version) AS version FROM schema_migrations"
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return 0
+        raise
+    return int(row[0] or 0) if row else 0
+
+def _sqlite_metrics(
+    connection: sqlite3.Connection,
+) -> Tuple[Dict[str, int], str, Dict[str, str], int]:
+    specs: List[TableSpec] = []
+    names = [
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    ]
+    for name in names:
+        info = connection.execute(
+            "PRAGMA table_info(" + _quote_sqlite(name) + ")"
+        ).fetchall()
+        columns = [str(row[1]) for row in info]
+        primary_key = [
+            str(row[1])
+            for row in sorted(
+                (row for row in info if int(row[5]) > 0),
+                key=lambda row: int(row[5]),
+            )
+        ]
+        specs.append((name, columns, primary_key))
+
+    def fetch(table: str, order: Sequence[str]) -> Iterable[Sequence[Any]]:
+        sql = "SELECT * FROM " + _quote_sqlite(table)
+        if order:
+            sql += " ORDER BY " + ", ".join(_quote_sqlite(name) for name in order)
+        return connection.execute(sql)
+
+    return _metrics(specs, fetch)
+
+def _identity_columns(columns: Sequence[str], primary_key: Sequence[str]) -> List[str]:
+    if primary_key:
+        return list(primary_key)
+    if "id" in columns:
+        return ["id"]
+    # A table with no key at all still has to hash deterministically; using
+    # every column as its own identity is the only honest fallback.
+    return list(columns)
+
+def _hash_line(parts: Sequence[Any]) -> bytes:
+    return (
+        json.dumps(
+            parts,
+            default=str,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+def _write_manifest(out_dir: str, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    manifest = dict(manifest)
+    manifest["manifest_hash"] = _manifest_hash(manifest)
+    _write_json_atomic(os.path.join(out_dir, MANIFEST_NAME), manifest)
+    return manifest
+
+def _manifest_hash(manifest: Dict[str, Any]) -> str:
+    payload = json.dumps(
+        manifest,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+def _metrics(
+    specs: Sequence[TableSpec], fetch: RowsFetcher
+) -> Tuple[Dict[str, int], str, Dict[str, str], int]:
+    """Hash the ordered rows of every table once.
+
+    ``content_hash`` follows the card's cheap triple. ``table_hashes`` hashes
+    the full row so an edit to a payload column is still attributable to one
+    table. Both are computed from the restored copy, never from the live
+    database, so a concurrent writer cannot make a good snapshot look bad.
+    """
+
+    content = hashlib.sha256()
+    counts: Dict[str, int] = {}
+    table_hashes: Dict[str, str] = {}
+    total = 0
+
+    for table, columns, primary_key in specs:
+        identity = _identity_columns(columns, primary_key)
+        stamp = next((name for name in _STAMP_COLUMNS if name in columns), None)
+        index = {name: position for position, name in enumerate(columns)}
+        table_hash = hashlib.sha256()
+        count = 0
+        for row in fetch(table, identity):
+            values = list(row)
+            content.update(
+                _hash_line(
+                    [
+                        table,
+                        [values[index[name]] for name in identity],
+                        values[index[stamp]] if stamp is not None else None,
+                    ]
+                )
+            )
+            table_hash.update(_hash_line(values))
+            count += 1
+        counts[table] = count
+        table_hashes[table] = table_hash.hexdigest()
+        total += count
+
+    return counts, content.hexdigest(), table_hashes, total
+
+
+def _write_json_atomic(path: str, payload: Dict[str, Any]) -> None:
+    path = os.path.abspath(path)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    temporary = path + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+def _is_postgres(database: str) -> bool:
+    return database.strip().startswith(("postgresql://", "postgres://"))
+
+def _redact_source(database: str) -> str:
+    """Keep the manifest useful without a host path or a password in it."""
+
+    if not _is_postgres(database):
+        return "sqlite:///" + os.path.basename(_sqlite_path(database))
+    parsed = urlsplit(database)
+    netloc = parsed.netloc
+    if "@" in netloc:
+        userinfo, _, host = netloc.rpartition("@")
+        if ":" in userinfo:
+            user, _, _password = userinfo.partition(":")
+            netloc = f"{user}:***@{host}"
+    pairs = []
+    for part in parsed.query.split("&"):
+        if not part:
+            continue
+        name = part.partition("=")[0]
+        if "password" in name.lower():
+            part = name + "=***"
+        pairs.append(part)
+    query = "&".join(pairs)
+    # ``urlunsplit`` collapses ``scheme:///db`` to ``scheme:/db``; keep the
+    # empty authority so the redacted DSN is still a DSN the client accepts.
+    url = f"{parsed.scheme}://{netloc}{parsed.path}"
+    if query:
+        url += "?" + query
+    if parsed.fragment:
+        url += "#" + parsed.fragment
+    return url
+
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as exc:
+        raise BackupError(f"cannot hash {path}: {exc}")
+    return digest.hexdigest()
+
+def _isoformat(timestamp: float) -> str:
+    return datetime.datetime.fromtimestamp(
+        timestamp, datetime.timezone.utc
+    ).isoformat()
+
+def _quote_sqlite(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'

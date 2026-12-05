@@ -2056,6 +2056,59 @@ def _audit_memory(args: argparse.Namespace) -> int:
     return 0
 
 
+def _backup(args: argparse.Namespace) -> int:
+    """Take one consistent database snapshot."""
+
+    from .backup import BackupError, snapshot
+
+    try:
+        if args.action == "snapshot":
+            report = snapshot(args.database, args.out)
+        else:
+            print("usage: lares backup {snapshot}", file=sys.stderr)
+            return 2
+    except BackupError as error:
+        print(f"backup failed: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"backup failed: {error}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    # ``ok`` belongs to the actions that report a verdict (verify, drill); a
+    # snapshot either wrote a manifest or raised, so printing a fabricated
+    # True here would be the one thing an operator cannot check.
+    report = dict(report)
+    if "data_file" in report and getattr(args, "out", None):
+        # The manifest stores the bare name; an operator reading the human
+        # output needs the file they can open, not a name to join by hand.
+        report["data_file"] = os.path.join(
+            os.path.abspath(args.out), report["data_file"]
+        )
+    if "ok" in report:
+        print(f"{'ok':<16} {report['ok']}")
+    for key in (
+        "kind",
+        "format",
+        "schema_version",
+        "created_at",
+        "created_at_iso",
+        "data_file",
+        "data_size",
+        "data_sha256",
+        "manifest_hash",
+        "wal_lsn",
+        "snapshot",
+        "tables_compared",
+        "rows_compared",
+        "elapsed_seconds",
+    ):
+        if key in report:
+            print(f"{key:<16} {report[key]}")
+    return 0 if report.get("ok", True) else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
@@ -2063,6 +2116,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     subparsers = parser.add_subparsers(dest="command")
 
+    backup_parser = subparsers.add_parser(
+        "backup", help="take a consistent database snapshot"
+    )
+    backup_sub = backup_parser.add_subparsers(dest="action")
+    backup_snapshot = backup_sub.add_parser(
+        "snapshot", help="write a consistent snapshot plus its manifest"
+    )
+    backup_snapshot.add_argument("--database", required=True)
+    backup_snapshot.add_argument("--out", required=True)
+    backup_snapshot.add_argument("--json", action="store_true")
     subparsers.add_parser("demo", help="run the end-to-end reference demo")
     ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
     ask_parser.add_argument("query", nargs="+")
@@ -2893,6 +2956,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 75
         return 0
+    if args.command == "backup":
+        return _backup(args)
+
     if args.command == "doctor":
         import json
 
