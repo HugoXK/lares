@@ -23,6 +23,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 
 from lares.backup import (
     MANIFEST_NAME,
@@ -637,6 +638,162 @@ class PruneTests(_SnapshotFixture):
         self.assertFalse(os.path.exists(old_tmp))
         self.assertTrue(os.path.exists(new_tmp))
         self.assertTrue(os.path.exists(os.path.join(self.out, second["data_file"])))
+
+
+class PruneRaceTests(_SnapshotFixture):
+    """A sweep must never leave the published manifest naming a removed blob.
+
+    The hazard is specific to content addressing: "the old blob" and "the new
+    blob" can be the same path, because the name *is* the digest. A sweep that
+    decided a path was stale before the publisher re-promoted it would remove
+    the file the fresh manifest names. These tests force that interleaving
+    instead of hoping for it.
+    """
+
+    FAR = 25 * 60 * 60.0
+
+    def _two_snapshots(self):
+        self._seed()
+        first = self._take()
+        connection = sqlite3.connect(self.database)
+        try:
+            connection.execute(
+                "INSERT INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "VALUES ('msg-later', 'conv-1', 'assistant', 'later', 99, NULL, 500.0, '{}')"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        second = self._take()
+        self.assertNotEqual(first["data_file"], second["data_file"])
+        # Back to the state whose content hash is `first`: the next snapshot of
+        # this database promotes the *same* name, which is what a sweep can race.
+        connection = sqlite3.connect(self.database)
+        try:
+            connection.execute("DELETE FROM messages WHERE id = 'msg-later'")
+            connection.commit()
+        finally:
+            connection.close()
+        return first, second
+
+    def _age(self, path, seconds):
+        stamped = time.time() - seconds
+        os.utime(path, (stamped, stamped))
+
+    def _manifest(self):
+        with open(os.path.join(self.out, MANIFEST_NAME), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def _stale_lock(self):
+        lock = os.path.join(self.out, ".snapshot.lock")
+        with open(lock, "w", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()} {time.time() - 3600:.3f}\n")
+        return lock
+
+    def test_a_blob_re_promoted_during_the_sweep_is_not_deleted(self):
+        from lares import backup
+
+        first, _second = self._two_snapshots()
+        manifest = self._manifest()
+        blob = os.path.join(self.out, first["data_file"])
+        self._age(blob, self.FAR)
+        state = {"republished": False}
+        real_lstat = os.lstat
+
+        def lstat_then_republish(path):
+            info = real_lstat(path)
+            if path == blob and not state["republished"]:
+                state["republished"] = True
+                # What a concurrent snapshot does, injected after the sweep has
+                # stat'ed the old inode: same bytes, same name, fresh mtime, and
+                # a manifest that names it again.
+                temporary = os.path.join(self.out, f"snapshot-tmp-{os.getpid()}-cafe")
+                with open(blob, "rb") as source, open(temporary, "wb") as target:
+                    target.write(source.read())
+                os.replace(temporary, blob)
+                republished = dict(
+                    manifest,
+                    data_file=first["data_file"],
+                    data_size=first["data_size"],
+                    data_sha256=first["data_sha256"],
+                )
+                backup._write_manifest(self.out, republished)
+            return info
+
+        with mock.patch("os.lstat", lstat_then_republish):
+            report = backup.prune(self.out, delete=True)
+
+        self.assertTrue(state["republished"], "the interleaving never ran")
+        published = self._manifest()
+        self.assertTrue(
+            os.path.exists(os.path.join(self.out, published["data_file"])),
+            "the published manifest names a file the sweep removed",
+        )
+        self.assertEqual(
+            report["deleted"], [], "the sweep removed a blob that was re-promoted"
+        )
+        self.assertIn(blob, report["skipped"])
+
+    def test_snapshot_publishes_under_the_sweep_lock(self):
+        from lares import backup
+
+        calls = []
+        real_acquire = backup._acquire_lock
+
+        def spy(out_dir, **kwargs):
+            calls.append(dict(kwargs))
+            return real_acquire(out_dir, **kwargs)
+
+        self._seed()
+        with mock.patch.object(backup, "_acquire_lock", spy):
+            manifest = self._take()
+
+        self.assertTrue(calls, "snapshot published without taking the sweep lock")
+        self.assertGreater(calls[0].get("wait_seconds", 0.0), 0.0)
+        self.assertTrue(os.path.exists(self._data_path(manifest)))
+
+    def test_a_snapshot_breaks_a_stale_lock_and_publishes(self):
+        self._seed()
+        os.makedirs(self.out, mode=0o700, exist_ok=True)
+        lock = self._stale_lock()
+
+        manifest = self._take()
+
+        self.assertTrue(os.path.exists(self._data_path(manifest)))
+        self.assertFalse(os.path.exists(lock), "the snapshot leaked its lock")
+
+    def test_report_only_and_dry_run_leave_a_stale_lock_alone(self):
+        from lares import backup
+
+        self._seed()
+        manifest = self._take()
+        self._age(self._data_path(manifest), self.FAR)
+        lock = self._stale_lock()
+
+        for kwargs in ({"dry_run": True}, {}):
+            report = backup.prune(self.out, stale_lock_seconds=0, **kwargs)
+            self.assertEqual(report["deleted"], [])
+            self.assertTrue(
+                os.path.exists(lock), "a report-only run removed the stale lock"
+            )
+            self.assertNotIn(lock, report["candidates"])
+
+    def test_an_abandoned_manifest_temporary_is_reclaimed(self):
+        from lares import backup
+
+        self._seed()
+        manifest = self._take()
+        abandoned = os.path.join(self.out, "snapshot.json.tmp-4242-deadbeef")
+        with open(abandoned, "w", encoding="utf-8") as handle:
+            handle.write('{"partial": ')
+        self._age(abandoned, 2 * 60 * 60)
+
+        report = backup.prune(self.out, delete=True)
+
+        self.assertIn(abandoned, report["deleted"])
+        self.assertFalse(os.path.exists(abandoned))
+        self.assertTrue(os.path.exists(self._data_path(manifest)))
 
 
 class PruneProcessTests(_SnapshotFixture):

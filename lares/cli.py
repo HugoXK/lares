@@ -2146,6 +2146,11 @@ def _backup(args: argparse.Namespace) -> int:
         )
         for path in report["candidates"]:
             print(path)
+        if report.get("skipped"):
+            print(
+                f"{len(report['skipped'])} candidate(s) kept: re-checked just "
+                "before removal and no longer stale or unreferenced"
+            )
         if (
             report["candidates"]
             and not report["deleted"]
