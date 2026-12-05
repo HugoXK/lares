@@ -508,6 +508,14 @@ Status codes: `400` bad request, `401` unauthenticated, `403` policy blocked,
 `404` not found, `409` conflict, `413` body too large, `429` rate limited,
 `500` internal, `502` model provider error.
 
+A `429` with `code: "overloaded"` comes from admission control, not the rate
+limiter: `reason` names the bound (`global`, `tenant`, or `saturated` when the
+shed ceiling refused it) and `retry_after` is inside the error object, mirrored
+on the `Retry-After` header. It covers every route that spends a model turn —
+`POST /v1/conversations/{id}/messages`, `.../regenerate`, the native stream
+(`?stream=1`) and both arms of `POST /v1/chat/completions` — while read routes
+stay available.
+
 Successful message and completion responses also carry `X-Lares-Turn-Id`
 (`<conversation_id>:<turn>`) and `X-Lares-Trace-Id`. Errors on the
 OpenAI-compatible route additionally carry `type` and `param` members.

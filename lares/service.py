@@ -97,6 +97,7 @@ from .grounding import (
     ground_reply,
 )
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
+from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
 )
@@ -639,6 +640,10 @@ class App:
             1.0, max(0.0, float(trace_sample_rate))
         )
         self.cache = Cache(metrics=self.metrics)
+        # Admission control and the degradation ladder (#60). Owned by the App
+        # because the ladder has to see the same clock the turns are timed
+        # with; a fresh controller per request could never converge.
+        self.loadshed = LoadShedder(metrics=self.metrics, clock=self._clock)
         self._embed_lock = threading.Lock()
         self._embed_failures = 0
         self._embed_open_until = 0.0
@@ -2469,7 +2474,9 @@ class App:
             self._authorise_key(
                 "POST", ["v1", "conversations", conversation_id, "stream"]
             )
-            return self.stream_message(conversation_id, payload, now=now)
+            return self._shedded_stream(
+                lambda: self.stream_message(conversation_id, payload, now=now)
+            )
         except Exception:
             self.clear_principal()
             raise
@@ -3024,8 +3031,11 @@ class App:
         set_principal(principal)
         try:
             self._authorise_key("POST", ["v1", "chat", "completions"])
-            handle = self._open_chat_completions_stream(
-                body, abort_check=abort_check, now=now
+            handle = self._shedded_stream(
+                lambda: self._open_chat_completions_stream(
+                    body, abort_check=abort_check, now=now
+                ),
+                compat=True,
             )
         except BaseException:
             self.clear_principal()
@@ -5462,6 +5472,104 @@ class App:
         return stored
 
     # -------------------------------------------------------------------- meta
+    def _overload_error(
+        self, overloaded: Overloaded, *, compat: bool = False
+    ) -> ApiError:
+        """The 429 in the documented envelope, in whichever shape the route speaks.
+
+        ``docs/API.md`` promises ``{"error": {"code", "message"}}`` on every
+        error; the OpenAI-compatible route additionally carries
+        ``type``/``param`` because that is what an SDK client reads. The retry
+        advice rides inside the envelope so the body and the ``Retry-After``
+        header come from one number.
+        """
+
+        extra: Dict[str, Any] = {
+            "reason": overloaded.reason,
+            "retry_after": overloaded.retry_after,
+        }
+        if compat:
+            extra["type"] = openai_compat.error_type(429)
+            extra["param"] = None
+        return ApiError(
+            429, "overloaded", "the service is at capacity; retry shortly", extra
+        )
+
+    def _shedded_turn(self, call: Any, *, compat: bool = False) -> Any:
+        """Run one model turn behind admission control (#60).
+
+        Every route that costs a model turn goes through here or through
+        ``_shedded_stream``. Read routes, ``/health``, ``/ready`` and
+        ``/metrics`` never do: shedding a read would hide data rather than
+        protect the expensive path.
+
+        The release and the latency record are bookkeeping: ``LoadShedder``
+        contains its own metric calls, so neither can raise here and replace
+        the turn's result or mask the model's exception. That is why they are
+        called without a guard of their own.
+        """
+
+        tenant = current_tenant()
+        try:
+            self.loadshed.admit(tenant)
+        except Overloaded as overloaded:
+            return 429, self._overload_error(overloaded, compat=compat).to_payload()
+        started = time.perf_counter()
+        try:
+            return 200, call()
+        finally:
+            self.loadshed.release(tenant)
+            self.loadshed.record(time.perf_counter() - started)
+
+    def _shedded_stream(
+        self, opener: Callable[[], StreamHandle], *, compat: bool = False
+    ) -> StreamHandle:
+        """Start a streaming turn behind the same cap, release at the last frame.
+
+        The slot is taken before the opener runs, because the prelude persists
+        the user message: a turn that is going to be refused must be refused
+        before it writes anything. It is released when the frame iterator ends
+        or is closed, which is what the server does in a ``finally`` even when
+        the peer disconnects mid-stream — a slot held by a dead stream would
+        narrow the service for the rest of the process's life.
+        """
+
+        tenant = current_tenant()
+        try:
+            self.loadshed.admit(tenant)
+        except Overloaded as overloaded:
+            raise self._overload_error(overloaded, compat=compat) from None
+        started = time.perf_counter()
+        released = False
+
+        def finish() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            self.loadshed.release(tenant)
+            self.loadshed.record(time.perf_counter() - started)
+
+        try:
+            handle = opener()
+        except BaseException:
+            finish()
+            raise
+        if handle.meta.get("aborted"):
+            # The server answers 499 and never iterates these events.
+            finish()
+            return handle
+        events = handle.events
+
+        def owned() -> Iterator[Any]:
+            try:
+                yield from events
+            finally:
+                finish()
+
+        handle.events = owned()
+        return handle
+
     def health(self) -> Dict[str, Any]:
         stats = self.repo.stats()
         return {
@@ -5469,6 +5577,7 @@ class App:
             "version": __version__,
             "auth": bool(self.token or self.auth_secret),
             "gateway": self._engine_name(),
+            "degraded": self.loadshed.phase(),
             **stats,
         }
 
@@ -5588,7 +5697,9 @@ class App:
                 return 200, self.screen_text(body)
 
             if method == "POST" and parts == ["v1", "chat", "completions"]:
-                return 200, self.chat_completions(body)
+                return self._shedded_turn(
+                    lambda: self.chat_completions(body), compat=True
+                )
 
             if method == "GET" and parts == ["v1", "characters"]:
                 items, next_cursor = paginate(
@@ -5679,7 +5790,7 @@ class App:
                 and parts[:2] == ["v1", "conversations"]
                 and parts[3] == "messages"
             ):
-                return 200, self.post_message(parts[2], body)
+                return self._shedded_turn(lambda: self.post_message(parts[2], body))
 
             if (
                 method == "POST"
@@ -5687,7 +5798,7 @@ class App:
                 and parts[:2] == ["v1", "conversations"]
                 and parts[3] == "regenerate"
             ):
-                return 200, self.regenerate(parts[2], body)
+                return self._shedded_turn(lambda: self.regenerate(parts[2], body))
 
             if (
                 method == "POST"
