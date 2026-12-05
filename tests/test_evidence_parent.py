@@ -1,5 +1,6 @@
 """The bundle-only head contract (#329 follow-up)."""
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,6 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 
 from check_evidence_bundle import resolve_parent_commit  # noqa: E402
-
 from lares.evidence import build_bundle, load_key, write_bundle  # noqa: E402
 
 KEY = "00112233445566778899aabbccddeeff"
@@ -70,8 +70,20 @@ class BundleOnlyHeadTests(unittest.TestCase):
         self.assertIn("bundle-only", error)
         self.assertIn("code.py", error)
 
-    def test_a_head_that_does_not_match_the_event_is_refused(self):
+    def test_a_head_that_renames_code_into_the_bundle_is_refused(self):
+        # Rename detection would report only the destination, which sits inside
+        # the allowed prefix: the head would pass while the pinned tree no
+        # longer contains the code. `--no-renames` makes the deletion visible.
         self.add_bundle()
+        os.rename(self.root / "code.py", self.root / "evidence" / "7" / "code.py")
+        head = commit_all(self.root, "move code into the bundle")
+        commit, error = resolve_parent_commit("evidence/7", head, cwd=self.root)
+        self.assertIsNone(commit)
+        self.assertIn("bundle-only", error)
+        self.assertIn("code.py", error)
+
+    def test_a_head_that_does_not_match_the_event_is_refused(self):
+        head = self.add_bundle()
         commit, error = resolve_parent_commit("evidence/7", "f" * 40, cwd=self.root)
         self.assertIsNone(commit)
         self.assertIn("event head", error)

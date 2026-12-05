@@ -121,7 +121,14 @@ def resolve_parent_commit(
         )
     changed = [
         name
-        for name in _git("diff", "--name-only", parent, head_sha, cwd=cwd).splitlines()
+        # `--no-renames` is load-bearing: with default rename detection a file moved
+    # out of the code into the bundle directory is reported only under its new
+    # name, which is inside the allowed prefix, so the head would be accepted
+    # even though the pinned tree lost code. Disabling detection reports the
+    # deletion at its old path and the containment check refuses it.
+    for name in _git(
+        "diff", "--name-only", "--no-renames", parent, head_sha, cwd=cwd
+    ).splitlines()
         if name
     ]
     prefix = relative.rstrip("/") + "/"
