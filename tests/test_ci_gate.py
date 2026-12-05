@@ -160,6 +160,14 @@ class WorkflowWiringTests(unittest.TestCase):
         job = self.text.split("  evidence:\n", 1)[1]
         self.assertIn('--commit "$PR_HEAD_SHA"', job)
 
+    def test_the_evidence_run_line_fails_closed_without_the_key(self):
+        # A runner without the secret used to exit 0 here, so a green evidence
+        # job proved that zero bundles were verified (#351). CI asks for the
+        # strict outcome explicitly, and the opt-in skip never appears here.
+        job = self.text.split("  evidence:\n", 1)[1]
+        self.assertIn("--require-key", job)
+        self.assertNotIn("--allow-skip-key", self.text)
+
     def test_the_job_gets_the_evidence_key(self):
         # Without it `lares evidence verify` fails on `key` and the gate can
         # never pass - #349 shipped exactly that bug.

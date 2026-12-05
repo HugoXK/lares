@@ -18,8 +18,10 @@ It is runnable locally, which is the point:
 
     PR_BODY="$(cat body.md)" python3 scripts/check_evidence_bundle.py --required 329
 
-Exit status is 1 when the gate fails, 0 otherwise, and each run prints one
-``evidence gate: pass|fail (field)`` headline followed by the reason.
+Exit status is 1 when the gate fails, 0 only for an explicit skip, and each run
+prints one ``evidence gate: pass|fail|skip (field)`` headline followed by the
+reason. A runner without ``LARES_EVIDENCE_KEY`` fails closed; ``--allow-skip-key``
+is the only way to record a skip instead, and CI never passes it.
 """
 
 from __future__ import annotations
@@ -193,18 +195,47 @@ def operator_key_present() -> bool:
     )
 
 
-def skip_line(body: str, required: Set[int]) -> str:
-    """The third outcome: the gate cannot run here, so it does not decide."""
+def on_actions() -> bool:
+    """Whether this process is a GitHub Actions step (and may emit annotations)."""
+
+    return (os.environ.get("GITHUB_ACTIONS") or "").strip().lower() == "true"
+
+
+def key_line(body: str, required: Set[int], *, allow_skip: bool) -> str:
+    """The no-key outcome: fail closed, or an explicit, warned-about skip."""
 
     named = ", ".join(f"#{number}" for number in sorted(required))
     path = bundle_path(body)
     where = f"the bundle at `{path}`" if path else "no bundle (the PR body names none)"
+    if allow_skip:
+        return (
+            f"evidence gate: skip (key)\n"
+            f"neither {KEY_ENV} nor {KEY_FILE_ENV} is set in this environment, so "
+            f"{where} cannot be verified - {named} stay unverified and this run is "
+            f"not evidence of verification. Skipped because --allow-skip-key was "
+            f"passed; CI never passes it, so a green check there means the bundle "
+            f"was actually verified."
+        )
     return (
-        f"evidence gate: skip (key)\n"
+        f"evidence gate: fail (key)\n"
         f"neither {KEY_ENV} nor {KEY_FILE_ENV} is set in this environment, so "
-        f"{where} cannot be verified - {named} stay unverified and this run is "
-        f"not evidence of verification. Pass --require-key to make a missing key "
-        f"a failure instead, as the release check does."
+        f"{where} cannot be verified - {named} stay unverified. The gate fails "
+        f"closed because a check that verified nothing must not be green; rerun "
+        f"where the key is available, or pass --allow-skip-key to record an "
+        f"explicit skip instead of a verdict."
+    )
+
+
+def skip_annotation(body: str, required: Set[int]) -> str:
+    """A one-line Actions warning, so the skipped run is visible in the PR UI."""
+
+    named = ", ".join(f"#{number}" for number in sorted(required))
+    path = bundle_path(body)
+    where = f"`{path}`" if path else "no bundle"
+    return (
+        f"::warning title=evidence gate skipped (key)::"
+        f"no {KEY_ENV}/{KEY_FILE_ENV} in this environment, so {where} was not "
+        f"verified - {named} stay unverified (explicit --allow-skip-key)"
     )
 
 
@@ -219,10 +250,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--body", default=None, help="PR body file (default: environment)")
-    parser.add_argument(
+    key_mode = parser.add_mutually_exclusive_group()
+    key_mode.add_argument(
         "--require-key",
         action="store_true",
-        help="fail when the operator key is absent instead of skipping (release check)",
+        help="fail when the operator key is absent (the default; kept for "
+        "callers that already pass it)",
+    )
+    key_mode.add_argument(
+        "--allow-skip-key",
+        action="store_true",
+        help="record an explicit skip, not a pass, when the operator key is "
+        "absent; CI never passes this",
     )
     args = parser.parse_args(argv)
 
@@ -251,9 +290,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # `verdict()` rather than inside it: the pure function keeps deciding
     # pass/fail, and "this runner cannot verify anything" stops being reported
     # as a red gate on every PR that closes an audit:required card (#351).
-    if required and not args.require_key and not operator_key_present():
-        print(skip_line(body, required))
-        return 0
+    if required and not operator_key_present():
+        print(key_line(body, required, allow_skip=args.allow_skip_key))
+        if args.allow_skip_key:
+            if on_actions():
+                print(skip_annotation(body, required))
+            return 0
+        return 1
 
     result = verdict(
         body,
