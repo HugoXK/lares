@@ -7,7 +7,7 @@ a small, typed API for enqueue/claim/complete/fail/recover.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .observability import Metrics, series
 from .repository import Repository
@@ -31,7 +31,10 @@ class JobQueue:
         current = time.time() if now is None else now
         return self.repository.enqueue_job(
             {
-                "tenant_id": tenant_id,
+                # Normalised here, once: the worker already treats a missing
+                # tenant as "default", and a store that keeps "" would be a
+                # second spelling the skip filter could not match (#58 review).
+                "tenant_id": tenant_id or "default",
                 "type": job_type,
                 "payload": dict(payload or {}),
                 "max_attempts": max(1, int(max_attempts)),
@@ -42,10 +45,14 @@ class JobQueue:
         )
 
     def claim(
-        self, *, lease: float = 300.0, now: Optional[float] = None
+        self,
+        *,
+        lease: float = 300.0,
+        now: Optional[float] = None,
+        skip_tenants: Sequence[str] = (),
     ) -> Optional[Dict[str, Any]]:
         return self.repository.claim_job(
-            time.time() if now is None else now, lease
+            time.time() if now is None else now, lease, skip_tenants
         )
 
     def complete(self, job: Dict[str, Any]) -> None:
@@ -86,6 +93,10 @@ class JobQueue:
 #: the pending backlog only. Deliberately not a counter — see
 #: :func:`emit_queue_metrics`.
 QUEUE_DEPTH = "lares_queue_depth"
+#: How long the oldest pending job has waited, in seconds (#58).
+OLDEST_JOB_AGE = "lares_oldest_job_age_seconds"
+#: Rows that exhausted their attempts and wait for replay (#58).
+DEAD_LETTER_DEPTH = "lares_dead_letter_depth"
 
 
 def queue_depth_series(stats: Mapping[str, int]) -> Dict[str, float]:
@@ -124,5 +135,17 @@ def emit_queue_metrics(metrics: Metrics, repository: Repository) -> None:
     with a job leased, which is exactly the case the number exists to show.
     """
 
-    metrics.replace_family(QUEUE_DEPTH, queue_depth_series(repository.job_stats()))
+    stats = repository.job_stats()
+    metrics.replace_family(QUEUE_DEPTH, queue_depth_series(stats))
+    # The two numbers a depth cannot express: how long the head of the queue
+    # has waited (an age, which is a property of the backlog, not of a job) and
+    # how much gave up. Named as P55 asks, so the card's contract and the code
+    # agree on one spelling (#58).
+    aging = repository.job_aging()
+    oldest = aging["oldest_pending"]
+    metrics.gauge(
+        OLDEST_JOB_AGE,
+        0.0 if oldest is None else max(0.0, time.time() - float(oldest)),
+    )
+    metrics.gauge(DEAD_LETTER_DEPTH, float(stats.get("dead", 0)))
 

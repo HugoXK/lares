@@ -2,6 +2,7 @@ import http.client
 import threading
 import time
 import unittest
+from unittest import mock
 
 from lares.jobs import QUEUE_DEPTH, emit_queue_metrics, queue_depth_series
 from lares.observability import Metrics
@@ -157,5 +158,42 @@ class ClaimWaitHistogramTests(unittest.TestCase):
         report = worker.tick(now=42.0)
         self.assertEqual(report["processed"], 1)
         rendered = app.metrics.render()
-        self.assertIn("lares_queue_claim_wait_seconds_count 1", rendered)
-        self.assertIn("lares_queue_claim_wait_seconds_sum 42", rendered)
+        self.assertIn("lares_claim_latency_seconds_count 1", rendered)
+        self.assertIn("lares_claim_latency_seconds_sum 42", rendered)
+
+
+class QueueGaugeTests(unittest.TestCase):
+    def test_a_scrape_reports_the_age_of_the_head_and_the_dead_letters(self):
+        app = App()
+        doomed = app.repo.enqueue_job(
+            {"type": "noop", "payload": {}, "available_at": 0.0,
+             "created_at": 0.0, "tenant_id": "acme", "max_attempts": 1}
+        )
+        app.repo.enqueue_job(
+            {"type": "noop", "payload": {}, "available_at": 0.0,
+             "created_at": 10.0, "tenant_id": "acme"}
+        )
+        # A job only becomes dead after it was claimed and then failed; failing
+        # a pending job would just reschedule it.
+        app.repo.claim_job(1000.0)
+        app.repo.fail_job(doomed["id"], "boom", retry_at=0.0)
+        self.assertEqual(app.repo.job_stats()["dead"], 1)
+
+        metrics = Metrics()
+        with mock.patch("lares.jobs.time.time", return_value=90.0):
+            emit_queue_metrics(metrics, app.repo)
+        rendered = metrics.render()
+        # The head of the queue is the surviving job, created at 10.0, so the
+        # age at the patched clock is 80 — not 90, which is what the claimed
+        # (and now dead) job's timestamp would have produced.
+        self.assertIn("lares_oldest_job_age_seconds 80", rendered)
+        self.assertIn("lares_dead_letter_depth 1", rendered)
+
+    def test_an_empty_queue_reports_zero_age_rather_than_a_missing_series(self):
+        # Zero, not absent: "nothing waiting" is a fact an alert can read, and
+        # a missing series would read as "metrics broken" instead.
+        metrics = Metrics()
+        emit_queue_metrics(metrics, App().repo)
+        rendered = metrics.render()
+        self.assertIn("lares_oldest_job_age_seconds 0", rendered)
+        self.assertIn("lares_dead_letter_depth 0", rendered)
