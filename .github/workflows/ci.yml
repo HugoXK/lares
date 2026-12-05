@@ -1,0 +1,215 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # #71: release.yml reuses this gate instead of duplicating the test matrix.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (py${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Optional OIDC deps
+        run: python -m pip install "PyJWT[crypto]>=2.8"
+      - name: Packaging smoke deps
+        run: python -m pip install "setuptools>=84.2.1"
+      - name: Unit tests
+        env:
+          LARES_REQUIRE_PACKAGING_SMOKE: "1"
+        run: python -m unittest discover -s tests -v
+      - name: CompanionBench v0 + v1
+        run: python -m lares bench
+      # #267: same target `make ci` runs, so the judge-quality floor cannot be
+      # green locally and absent here (or the other way round).
+      - name: Judge calibration floor
+        run: make bench-calibrate
+
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Ruff
+        run: |
+          python -m pip install ruff
+          ruff check .
+
+  sdk:
+    name: sdk drift (py3.12)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Generated Python SDK is in sync
+        run: python3 scripts/gen_sdk.py --check
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Measure
+        run: |
+          python -m pip install coverage "PyJWT[crypto]>=2.8" setuptools wheel
+          coverage run -m unittest discover -s tests
+          coverage report --fail-under=80
+
+  smoke:
+    name: serve smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Start and probe
+        run: |
+          LARES_DATABASE_URL=memory python -m lares serve --port 8787 > /tmp/lares.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8787/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "server did not become ready"
+          cat /tmp/lares.log
+          exit 1
+
+  postgres:
+    name: postgres integration
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: lares
+          POSTGRES_PASSWORD: lares
+          POSTGRES_DB: lares
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e ".[postgres]"
+      - name: Rate-limit store contract (Postgres half)
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+          LARES_DATABASE_URL: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: |
+          python -m lares db migrate
+          python -m unittest tests.test_ratelimit_store_contract -v
+      - name: Postgres contract tests
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: python -m unittest discover -s tests -p "test_postgres.py" -v
+      - name: DSAR coverage guard (Postgres half)
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: python -m unittest discover -s tests -p "test_dsar_coverage.py" -v
+      - name: Migration checksum tests (fresh-database index assertions)
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: python -m unittest discover -s tests -p "test_migration_checksums.py" -v
+      - name: Migration lock tests (Postgres half)
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: python -m unittest discover -s tests -p "test_migration_lock.py" -v
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Build
+        run: docker build -t lares:ci .
+
+  make-ci:
+    name: make-ci (py3.12)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install make tooling
+        run: |
+          python -m pip install -e ".[dev]" "PyJWT[crypto]>=2.8" "setuptools>=84.2.1"
+      - name: Show interpreters
+        run: |
+          python --version
+          python3 --version
+          make --version | head -1
+      - name: Gating targets must not swallow failures
+        run: python scripts/check_make_swallow.py
+      - name: make ci
+        run: make ci
+
+  # #329: a PR that closes an `audit:required` issue must name a bundle that
+  # verifies for the commit under test. A separate job, not a step in `test`,
+  # because it is one interpreter and no matrix: folded in, the gate would be
+  # reported four times and its no-op cost would land on every matrix leg.
+  evidence:
+    name: evidence bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      # The gate needs three objects: the attested commit, the PR head, and
+      # the path between them. A default checkout holds one commit (the merge
+      # ref), so `merge-base --is-ancestor` and `diff <commit>..<head>` would
+      # fail closed on every real bundle - #357's first review found exactly
+      # that. Full history is the only depth that works: the attested commit
+      # is an ancestor at arbitrary distance.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify the bundle that a closing audit:required issue needs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # `GITHUB_SHA` is reserved: a workflow cannot override it, so the
+          # line that used to be here was decoration and the runner's own value
+          # (the merge ref) reached the script. That is how #361's bundle passed
+          # CI while naming a commit the merge would rewrite. This name is ours.
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          # #349 shipped this job without the key, so every PR closing an
+          # `audit:required` issue failed on `key` before it reached the bundle.
+          LARES_EVIDENCE_KEY: ${{ secrets.LARES_EVIDENCE_KEY }}
+        run: python scripts/check_evidence_bundle.py --commit "$PR_HEAD_SHA"

@@ -1,0 +1,47 @@
+[
+  {
+    "content_hash": "sha256:d477a4b8c2842cc6271bae21246d6e2dbdf6ac359f8334c2af37bbf7e7c30285",
+    "cost": {"model_calls": 0, "usd": 0.0},
+    "latency": {"note": "offline; not hashed", "wall_ms": 0.0},
+    "model": {"id": "reference-deterministic"},
+    "prompt": {"version": "persona-rubric@1"},
+    "results": {
+      "adversarial": {"cases": [{"id": "adv-0", "passed": true}, {"id": "adv-1", "passed": true}], "passed": true},
+      "companionbench": {"passed": true},
+      "multilingual": {"languages": {"en": {"passed": true}, "zh": {"passed": true}}, "passed": true}
+    },
+    "retrieval": {"k": 4, "max_chars": 800},
+    "schema": "lares.bench.report/1",
+    "seed": 20261129
+  },
+  {
+    "content_hash": "sha256:04f55622b4338d1cbd885556141e72304a5fd3ac3dd68809b1c55a6108dc9ab2",
+    "cost": {"model_calls": 3, "usd": 0.0025},
+    "latency": {"note": "offline; not hashed", "wall_ms": 12.0},
+    "model": {"id": "reference-broad"},
+    "prompt": {"version": "persona-rubric@1"},
+    "results": {
+      "adversarial": {"cases": [{"id": "adv-0", "passed": true}, {"id": "adv-1", "passed": true}, {"id": "adv-2", "passed": false}, {"id": "adv-3", "passed": false}], "passed": true},
+      "companionbench": {"passed": true},
+      "multilingual": {"languages": {"en": {"passed": true}, "ja": {"passed": true}, "ko": {"passed": true}, "zh": {"passed": true}}, "passed": true}
+    },
+    "retrieval": {"k": 4, "max_chars": 800},
+    "schema": "lares.bench.report/1",
+    "seed": 20261129
+  },
+  {
+    "content_hash": "sha256:83edd98f52925c18eb7564a7f7a2ee7fc53ebff3ed8d3cda476c8b082cbd6956",
+    "cost": {"model_calls": 5, "usd": 0.004},
+    "latency": {"note": "offline; not hashed", "wall_ms": 21.5},
+    "model": {"id": "reference-zulu"},
+    "prompt": {"version": "persona-rubric@1"},
+    "results": {
+      "adversarial": {"cases": [{"id": "adv-0", "passed": true}, {"id": "adv-1", "passed": true}, {"id": "adv-2", "passed": true}, {"id": "adv-3", "passed": false}], "passed": true},
+      "companionbench": {"passed": true},
+      "multilingual": {"languages": {"en": {"passed": true}, "ja": {"passed": true}, "ko": {"passed": false}, "zh": {"passed": true}}, "passed": true}
+    },
+    "retrieval": {"k": 4, "max_chars": 800},
+    "schema": "lares.bench.report/1",
+    "seed": 20261129
+  }
+]

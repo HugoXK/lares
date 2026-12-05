@@ -1,0 +1,6098 @@
+"""Persistence ports and adapters.
+
+``Repository`` is the storage port. ``InMemoryRepository`` keeps tests fast;
+``SqliteRepository`` is the durable local adapter. The SQLite schema is a
+deliberate subset of the production Postgres model, with the same access
+pattern, so swapping adapters does not change the service.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+)
+from urllib.parse import urlsplit
+
+from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
+from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
+from .errors import BadRequest
+from .extractor import evidence_error
+from .memory import Memory
+
+# ``MIGRATION_NAMES`` and ``SCHEMA_V1`` are re-exported for callers that still
+# import them from here: #232 moved the definitions, not the public names.
+from .migrations import MIGRATION_NAMES as MIGRATION_NAMES
+from .migrations import (
+    MIGRATION_STEPS,
+    OUTBOX_SCHEMA,
+    SCHEMA_VERSION,
+    SqliteMigrationConnection,
+    migration_checksum,
+    migration_checksum_verdict,
+    pending_migrations,
+    steps,
+)
+from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .runtime import LarState
+from .tracing import merge_trace_records
+from .usage import (
+    model_price_changed,
+    normalize_currency,
+    normalize_model_price,
+)
+from .webhooks import delivery_key
+
+# Bumped for #105: the outbox tables moved out of the unversioned bootstrap so
+# a restored or partially migrated database reaches them through ``_migrate()``
+# alone, not only through ``__init__``'s additive ``executescript``.
+# Bumped for #234: the shared rate-limit buckets and concurrency leases are a
+# forward-only step too, so a replica cannot meet a table its ladder never ran.
+# The literal now lives in ``migrations`` next to the registry it must match, so
+# a truncated step list is refused instead of silently migrating one version
+# short (#232); this module re-exports it for its existing callers.
+
+
+def _json_references_user(
+    value: Any, user_id: str, related_ids: Sequence[str] = ()
+) -> bool:
+    """Report whether stored JSON belongs to ``user_id``.
+
+    Matching is structural, never a raw substring search: only a ``user_id``
+    field (or ``client_reference_id``, the payments fallback the Stripe handler
+    itself reads) equal to ``user_id``, or an identifier field whose value is
+    one of ``related_ids`` (the subject's conversation and message ids), counts.
+    A cached response for another user whose prose merely mentions the subject
+    is therefore preserved.
+    """
+
+    related = set(related_ids)
+
+    def matches(node: Any) -> bool:
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if key in ("user_id", "client_reference_id") and child == user_id:
+                    return True
+                if (
+                    isinstance(child, str)
+                    and child in related
+                    and (key == "id" or key.endswith("_id"))
+                ):
+                    return True
+                if key == "ids" or key.endswith("_ids"):
+                    if isinstance(child, (list, tuple)) and any(
+                        isinstance(item, str) and item in related
+                        for item in child
+                    ):
+                        return True
+                if matches(child):
+                    return True
+            return False
+        if isinstance(node, (list, tuple)):
+            return any(matches(item) for item in node)
+        return False
+
+    return matches(value)
+
+
+def _idempotency_keys_for_user(
+    entries: Iterable[Tuple[str, Any]],
+    user_id: str,
+    conversation_ids: Sequence[str] = (),
+    message_ids: Sequence[str] = (),
+) -> List[str]:
+    """Select cached idempotency responses that reference the subject."""
+
+    related_ids = list(conversation_ids) + list(message_ids)
+    return [
+        key
+        for key, response in entries
+        if _json_references_user(response, user_id, related_ids)
+    ]
+
+OUTBOX_FIELDS = (
+    "id", "tenant_id", "type", "version", "occurred_at", "trace_id", "causation_id",
+    "payload", "attempts", "available_at", "locked_by", "locked_at", "lease_expires_at",
+    "published_at", "last_error",
+)
+
+# P02 ledger. Additive bootstrap for the same reason as the outbox: the
+# checksummed migration engine is #8, and #105 owns the schema-version bump.
+USAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS usage_records (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    character_id TEXT,
+    conversation_id TEXT,
+    turn_id TEXT,
+    trace_id TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_micros INTEGER NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'usd',
+    price_version TEXT NOT NULL,
+    estimated INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'ok',
+    error_class TEXT,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_tenant_created
+    ON usage_records(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_user_created
+    ON usage_records(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_conversation
+    ON usage_records(conversation_id, turn_id);
+CREATE TABLE IF NOT EXISTS model_prices (
+    model TEXT NOT NULL,
+    version TEXT NOT NULL,
+    input_per_mtok INTEGER NOT NULL DEFAULT 0,
+    output_per_mtok INTEGER NOT NULL DEFAULT 0,
+    cached_per_mtok INTEGER NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'usd',
+    effective_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (model, version)
+);
+CREATE INDEX IF NOT EXISTS idx_model_prices_effective
+    ON model_prices(model, effective_at);
+CREATE INDEX IF NOT EXISTS idx_usage_tenant_character_created
+    ON usage_records(tenant_id, character_id, created_at);
+"""
+
+
+
+# Fixed 64-bit key for the Postgres migration advisory lock (#226). One process
+# migrates at a time and the value never changes between releases.
+MIGRATION_LOCK_KEY = 0x6C617265732D6D69
+
+
+# Queue v2 (#58). A pending job's effective priority is its declared
+# ``priority`` plus one point per ``QUEUE_AGING_SECONDS`` it has waited, capped
+# at ``QUEUE_AGING_CAP``. Coarse by design: the reward for waiting must be
+# cheaper than the interval between claims, or every job ages into the same
+# class and the priority column decides nothing.
+QUEUE_AGING_SECONDS = float(os.environ.get("LARES_QUEUE_AGING_SECONDS") or 300.0)
+QUEUE_AGING_CAP = float(os.environ.get("LARES_QUEUE_AGING_CAP") or 10.0)
+
+#: How many *distinct tenants* one claim rotation serves before it restarts.
+#: The rotation is the unit of tenant fairness: within it a tenant that has
+#: already been served is skipped, so one tenant's bulk work cannot fill it
+#: (#58). It is not a cap on claims per tick — that stays ``Worker.tick``'s
+#: ``max_jobs``, and a single-tenant backlog claims up to that many. A bad
+#: value falls back to the default instead of raising at import in a module
+#: everything imports.
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return default
+    return max(1, value)
+
+
+QUEUE_BATCH = _env_positive_int("LARES_QUEUE_BATCH", 10)
+
+
+def effective_priority(
+    priority: Any,
+    created_at: Any,
+    now: float,
+    *,
+    aging: float = QUEUE_AGING_SECONDS,
+    cap: float = QUEUE_AGING_CAP,
+) -> float:
+    """``priority`` plus its aging bonus, floored at the declared value.
+
+    Both adapters call this (SQLite expresses the same arithmetic in SQL), and
+    the tests assert they agree on the same fixture. A non-positive ``aging``
+    disables aging rather than dividing by zero.
+    """
+
+    base = float(priority or 0)
+    if aging <= 0:
+        return base
+    # ``created_at or now`` would read a legitimate timestamp of ``0.0`` as
+    # missing and hand the job an aging bonus it never earned; an epoch-0
+    # fixture is exactly how the contract tests pin the SQL arithmetic.
+    if created_at is None:
+        created_at = now
+    waited = max(0.0, float(now) - float(created_at))
+    return base + min(float(cap), waited / float(aging))
+
+
+def aging_sql_params(now: float) -> tuple[float, float, float, float]:
+    """The SQL spelling of :func:`effective_priority`, as ``claim_job`` binds it.
+
+    ``QUEUE_AGING_SECONDS or 1.0`` was the first spelling and it turned the
+    documented "non-positive disables aging" into the *harshest* aging: zero
+    became a one-second divisor, so every waiting job collected the full cap.
+    A disabled knob must mean exactly zero bonus, so the boundary value is
+    carried in the cap (``MIN(0.0, ...)`` is 0.0) and the divisor is left at a
+    harmless 1.0. Returning the tuple keeps SQLite and Postgres on one
+    arithmetic instead of two.
+    """
+
+    if QUEUE_AGING_SECONDS <= 0:
+        return (now, 0.0, now, 1.0)
+    return (now, QUEUE_AGING_CAP, now, QUEUE_AGING_SECONDS)
+
+
+class MigrationLockBusy(RuntimeError):
+    """Another process holds the migration lock beyond the wait (#226)."""
+
+
+def migration_lock_wait(default: float = 30.0) -> float:
+    """Seconds a migrator waits for the lock, from ``LARES_MIGRATION_LOCK_WAIT``."""
+
+    raw = os.getenv("LARES_MIGRATION_LOCK_WAIT")
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else 0.0
+
+
+def pending_migration_steps(
+    applied: Iterable[int],
+    versions: Optional[Iterable[int]] = None,
+) -> List[Dict[str, Any]]:
+    """Steps in ``versions`` (default: the SQLite ladder) not yet recorded.
+
+    The ladder is the registry in :mod:`lares.migrations` (#232), so a new
+    step becomes pending without a second literal range to update. Derived
+    from the rows in ``schema_migrations``, never from ``SCHEMA_VERSION -
+    version``: a deleted intermediate row stays pending even though a later
+    step is applied (#225).
+    """
+
+    return pending_migrations(applied, versions)
+
+
+# P03 local provenance. Additive bootstrap for the same reason as the ledger:
+# the checksummed migration engine is #8. A turn row is bounded by the
+# collector before it reaches this port; the adapter still validates the shape
+# so a caller cannot store an unbounded blob.
+TRACE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS turn_traces (
+    turn_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    conversation_id TEXT,
+    turn INTEGER NOT NULL DEFAULT 0,
+    trace_id TEXT NOT NULL,
+    spans_json TEXT NOT NULL,
+    prompt_hash TEXT,
+    prompt_preview TEXT,
+    status TEXT NOT NULL DEFAULT 'ok',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_tenant_created
+    ON turn_traces(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_user_created
+    ON turn_traces(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_conversation
+    ON turn_traces(conversation_id, turn);
+CREATE INDEX IF NOT EXISTS idx_turn_traces_trace
+    ON turn_traces(trace_id);
+"""
+
+# P16 retrieval inspection. The service writes one immutable snapshot per chat
+# turn; it is the evidence behind citations, not the retrieval corpus. Bounded
+# on both sides (candidates and bytes) so a pathological pool cannot turn one
+# turn into an unbounded write.
+RETRIEVAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS turn_retrievals (
+    turn_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    conversation_id TEXT,
+    turn INTEGER NOT NULL DEFAULT 0,
+    query_hash TEXT NOT NULL,
+    candidate_count INTEGER NOT NULL DEFAULT 0,
+    selected_count INTEGER NOT NULL DEFAULT 0,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    dense INTEGER NOT NULL DEFAULT 0,
+    candidates_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_retrievals_tenant_created
+    ON turn_retrievals(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_retrievals_user_created
+    ON turn_retrievals(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_turn_retrievals_conversation
+    ON turn_retrievals(conversation_id, turn);
+"""
+
+MAX_TRACE_SPANS = 128
+MAX_TRACE_PAYLOAD_BYTES = 256 * 1024
+MAX_RETRIEVAL_CANDIDATES = 200
+MAX_RETRIEVAL_PAYLOAD_BYTES = 512 * 1024
+RETRIEVAL_DROP_REASONS = ("budget", "top_k", "window")
+
+# P17 memory controls. Do-not-remember rules are per tenant/user configuration,
+# not audit history, so they live in their own additive table. ``pattern`` is
+# the normalized rule; ``warning`` records the broadness advice shown when the
+# rule was created. The unique key makes create idempotent without a read-then-
+# write race.
+PATTERN_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_patterns (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    warning TEXT,
+    created_at REAL NOT NULL,
+    meta TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_patterns_unique
+    ON memory_patterns(tenant_id, user_id, pattern);
+CREATE INDEX IF NOT EXISTS idx_memory_patterns_user
+    ON memory_patterns(tenant_id, user_id, created_at);
+"""
+
+MAX_PATTERN_ROW_LENGTH = 200
+
+
+def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one provenance row.
+
+    The collector already caps spans; this is the port's own bound so a direct
+    adapter caller cannot write an unbounded trace. Malformed rows are a
+    ``BadRequest`` rather than a silently empty trace.
+    """
+
+    if not isinstance(trace, dict):
+        raise BadRequest("turn trace must be an object")
+    turn_id = str(trace.get("turn_id") or "").strip()
+    trace_id = str(trace.get("trace_id") or "").strip()
+    if not turn_id or not trace_id:
+        raise BadRequest("turn trace requires turn_id and trace_id")
+    if not re.match(r"^[0-9a-f]{32}$", trace_id):
+        raise BadRequest("turn trace trace_id must be 32 lowercase hex characters")
+    spans = trace.get("spans")
+    if not isinstance(spans, list):
+        raise BadRequest("turn trace spans must be a list")
+    if len(spans) > MAX_TRACE_SPANS:
+        raise BadRequest("turn trace has too many spans")
+    cleaned_spans: List[Dict[str, Any]] = []
+    for span in spans:
+        if not isinstance(span, dict):
+            raise BadRequest("turn trace span must be an object")
+        name = str(span.get("name") or "").strip()
+        span_id = str(span.get("span_id") or "").strip()
+        if not name or not span_id:
+            raise BadRequest("turn trace span requires name and span_id")
+        attributes = span.get("attributes") or {}
+        if not isinstance(attributes, dict):
+            raise BadRequest("turn trace span attributes must be an object")
+        cleaned_spans.append(
+            {
+                "name": name,
+                "span_id": span_id,
+                "parent_span_id": span.get("parent_span_id"),
+                "trace_id": str(span.get("trace_id") or trace_id),
+                "started_at": float(span.get("started_at") or 0.0),
+                "ended_at": (
+                    float(span["ended_at"])
+                    if span.get("ended_at") is not None
+                    else None
+                ),
+                "duration_ms": max(0.0, float(span.get("duration_ms") or 0.0)),
+                "status": str(span.get("status") or "ok"),
+                "attributes": copy.deepcopy(attributes),
+            }
+        )
+    status = str(trace.get("status") or "ok")
+    if status not in ("ok", "error", "slow"):
+        raise BadRequest("turn trace status must be ok, error, or slow")
+    value = {
+        "turn_id": turn_id,
+        "tenant_id": str(trace.get("tenant_id") or "default"),
+        "user_id": (
+            str(trace["user_id"]) if trace.get("user_id") not in (None, "") else None
+        ),
+        "conversation_id": (
+            str(trace["conversation_id"])
+            if trace.get("conversation_id") not in (None, "")
+            else None
+        ),
+        "turn": max(0, int(trace.get("turn") or 0)),
+        "trace_id": trace_id,
+        "spans": cleaned_spans,
+        "prompt_hash": (
+            str(trace["prompt_hash"]) if trace.get("prompt_hash") else None
+        ),
+        "prompt_preview": (
+            str(trace["prompt_preview"]) if trace.get("prompt_preview") else None
+        ),
+        "status": status,
+        "created_at": (
+            float(trace["created_at"])
+            if trace.get("created_at") is not None
+            else time.time()
+        ),
+        "updated_at": (
+            float(trace["updated_at"])
+            if trace.get("updated_at") is not None
+            else time.time()
+        ),
+    }
+    try:
+        encoded = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise BadRequest("turn trace must be JSON serialisable") from error
+    if len(encoded) > MAX_TRACE_PAYLOAD_BYTES:
+        raise BadRequest("turn trace exceeds the size cap")
+    return value
+
+
+def _normalize_turn_retrieval(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one retrieval snapshot.
+
+    The service already bounds the candidate list; this is the port's own
+    guarantee so a direct adapter caller cannot write an unbounded blob. A
+    malformed candidate is rejected rather than silently dropped: the snapshot
+    is citation evidence, and a quiet loss would make the inspection endpoint
+    lie.
+    """
+
+    if not isinstance(record, dict):
+        raise BadRequest("turn retrieval must be an object")
+    turn_id = str(record.get("turn_id") or "").strip()
+    if not turn_id:
+        raise BadRequest("turn retrieval requires turn_id")
+    query_hash = str(record.get("query_hash") or "").strip()
+    if not query_hash:
+        raise BadRequest("turn retrieval requires query_hash")
+    candidates = record.get("candidates")
+    if not isinstance(candidates, list):
+        raise BadRequest("turn retrieval candidates must be a list")
+    if len(candidates) > MAX_RETRIEVAL_CANDIDATES:
+        raise BadRequest("turn retrieval has too many candidates")
+    cleaned: List[Dict[str, Any]] = []
+    selected_count = 0
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            raise BadRequest("turn retrieval candidate must be an object")
+        memory_id = str(candidate.get("memory_id") or "").strip()
+        if not memory_id:
+            raise BadRequest("turn retrieval candidate requires memory_id")
+        # The candidate body is deliberately not persisted: it already lives
+        # in ``memories``, and a second copy would survive a DSAR erase. A
+        # caller that still sends ``text`` is accepted and ignored, so the
+        # stored row never grows a body.
+        components = candidate.get("components") or {}
+        if not isinstance(components, dict):
+            raise BadRequest("turn retrieval components must be an object")
+        matched = candidate.get("matched_terms") or []
+        if not isinstance(matched, list):
+            raise BadRequest("turn retrieval matched_terms must be a list")
+        matched_terms = [str(term)[:128] for term in matched[:20]]
+        reason = str(candidate.get("reason") or "")[:512]
+        dropped = candidate.get("dropped_reason")
+        if dropped is not None and dropped not in RETRIEVAL_DROP_REASONS:
+            raise BadRequest("turn retrieval has an unknown drop reason")
+        selected = bool(candidate.get("selected"))
+        if selected:
+            selected_count += 1
+        cleaned.append(
+            {
+                "memory_id": memory_id,
+                "kind": str(candidate.get("kind") or "fact"),
+                "branch_id": str(candidate.get("branch_id") or "main"),
+                "source_turn": max(0, int(candidate.get("source_turn") or 0)),
+                "source_id": (
+                    str(candidate["source_id"])
+                    if candidate.get("source_id") not in (None, "")
+                    else None
+                ),
+                "status": str(candidate.get("status") or "active"),
+                "rank": max(0, int(candidate.get("rank") or 0)),
+                "selected": selected,
+                "dropped_reason": dropped,
+                "score": float(candidate.get("score") or 0.0),
+                "components": copy.deepcopy(components),
+                "matched_terms": matched_terms,
+                "reason": reason,
+            }
+        )
+    try:
+        encoded = json.dumps(cleaned, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise BadRequest("turn retrieval must be JSON serialisable") from error
+    if len(encoded) > MAX_RETRIEVAL_PAYLOAD_BYTES:
+        raise BadRequest("turn retrieval exceeds the size cap")
+    return {
+        "turn_id": turn_id,
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "user_id": (
+            str(record["user_id"])
+            if record.get("user_id") not in (None, "")
+            else None
+        ),
+        "conversation_id": (
+            str(record["conversation_id"])
+            if record.get("conversation_id") not in (None, "")
+            else None
+        ),
+        "turn": max(0, int(record.get("turn") or 0)),
+        "query_hash": query_hash,
+        "candidate_count": max(
+            0,
+            int(
+                record["candidate_count"]
+                if record.get("candidate_count") is not None
+                else len(cleaned)
+            ),
+        ),
+        "selected_count": selected_count,
+        "truncated": bool(record.get("truncated")),
+        "dense": bool(record.get("dense")),
+        "candidates": cleaned,
+        "created_at": (
+            float(record["created_at"])
+            if record.get("created_at") is not None
+            else time.time()
+        ),
+        "updated_at": (
+            float(record["updated_at"])
+            if record.get("updated_at") is not None
+            else time.time()
+        ),
+    }
+
+
+PROACTIVE_FEEDBACK_VALUES = ("dismiss", "mute", "report")
+
+
+def _normalize_proactive_prefs(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one per-user proactive control row (#38 / P35a-2).
+
+    The policy layer owns what the numbers mean; the port guarantees the shape
+    every adapter stores: ``fatigue`` in ``[0, 1]``, absolute Unix timestamps,
+    and one feedback word. Unknown keys are rejected, not dropped.
+    """
+
+    if not isinstance(record, dict):
+        raise BadRequest("proactive prefs must be an object")
+    allowed = {
+        "user_id",
+        "tenant_id",
+        "fatigue",
+        "fatigue_updated_at",
+        "mute_until",
+        "snooze_until",
+        "last_feedback",
+    }
+    unknown = sorted(set(record) - allowed)
+    if unknown:
+        raise BadRequest(f"unknown proactive prefs field(s): {unknown}")
+    user_id = str(record.get("user_id") or "").strip()
+    if not user_id:
+        raise BadRequest("proactive prefs require user_id")
+    tenant_id = str(record.get("tenant_id") or "default").strip() or "default"
+    fatigue = record.get("fatigue", 0.0)
+    if isinstance(fatigue, bool) or not isinstance(fatigue, (int, float)):
+        raise BadRequest("proactive prefs fatigue must be a number")
+    fatigue = float(fatigue)
+    if not 0.0 <= fatigue <= 1.0:
+        raise BadRequest("proactive prefs fatigue must be within 0..1")
+    updated_at = record.get("fatigue_updated_at", 0.0)
+    if isinstance(updated_at, bool) or not isinstance(updated_at, (int, float)):
+        raise BadRequest("proactive prefs fatigue_updated_at must be a timestamp")
+    timestamps: Dict[str, Optional[float]] = {}
+    for name in ("mute_until", "snooze_until"):
+        value = record.get(name)
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise BadRequest(f"proactive prefs {name} must be a timestamp")
+            value = float(value)
+        timestamps[name] = value
+    feedback = record.get("last_feedback")
+    if feedback is not None:
+        feedback = str(feedback)
+        if feedback not in PROACTIVE_FEEDBACK_VALUES:
+            raise BadRequest(
+                "proactive prefs last_feedback must be dismiss, mute or report"
+            )
+    return {
+        "user_id": user_id,
+        "tenant_id": tenant_id,
+        "fatigue": fatigue,
+        "fatigue_updated_at": float(updated_at),
+        "mute_until": timestamps["mute_until"],
+        "snooze_until": timestamps["snooze_until"],
+        "last_feedback": feedback,
+    }
+
+
+def _memory_pattern_key(value: Dict[str, Any]) -> Tuple[str, str, str]:
+    return (value["tenant_id"], value["user_id"], value["pattern"])
+
+
+def _normalize_memory_pattern(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one rule; a broad one is accepted with a warning, malformed is not."""
+
+    if not isinstance(record, dict):
+        raise BadRequest("memory pattern must be an object")
+    pattern = normalize_pattern(record.get("pattern"))
+    if not pattern:
+        raise BadRequest("pattern is required")
+    if len(pattern) > MAX_PATTERN_LENGTH:
+        raise BadRequest("pattern is capped at {} characters".format(MAX_PATTERN_LENGTH))
+    user_id = str(record.get("user_id") or "").strip()
+    if not user_id:
+        raise BadRequest("user_id is required")
+    meta = record.get("meta")
+    if meta is None:
+        meta = {}
+    if not isinstance(meta, dict):
+        raise BadRequest("meta must be an object")
+    warning = record.get("warning") or pattern_warning(pattern)
+    created = record.get("created_at")
+    return {
+        "id": str(record.get("id") or "pat_" + uuid.uuid4().hex),
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "user_id": user_id,
+        "pattern": pattern,
+        "warning": str(warning) if warning else None,
+        "created_at": float(created) if created is not None else time.time(),
+        "meta": copy.deepcopy(meta),
+    }
+
+
+def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
+    if isinstance(value, dict):
+        return any((key == "tenant_id" and str(item) != tenant_id)
+                   or _outbox_payload_has_foreign_tenant(item, tenant_id)
+                   for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(
+            _outbox_payload_has_foreign_tenant(item, tenant_id) for item in value
+        )
+    return False
+
+
+WRITE_DECISION_ACTIONS = ("written", "skipped", "superseded", "rejected")
+EPISODE_BOUNDARY_REASONS = (
+    "conversation_start",
+    "time_gap",
+    "topic_shift",
+    "max_turns",
+    "rebuild",
+)
+
+
+def _assert_evidence(memory: Memory) -> None:
+    """Refuse an extraction-written relic that cannot point at a turn span.
+
+    Direct writes (fixtures, imports, rollback) keep working: only the caller
+    that claims a relic came from a chat turn passes ``require_evidence``.
+    """
+
+    reason = evidence_error((memory.meta or {}).get("evidence"))
+    if reason is not None:
+        raise BadRequest(f"{reason}: memory {memory.id}")
+
+
+def _normalize_write_decision(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one admission decision before it reaches a durable log.
+
+    A decision is evidence: it must carry an action from the closed set, a
+    reason code, and the text it judged. ``scores_json`` is serialized here so
+    both adapters store the same bytes.
+    """
+
+    if not isinstance(record, dict):
+        raise BadRequest("write decision must be an object")
+    action = str(record.get("action") or "")
+    if action not in WRITE_DECISION_ACTIONS:
+        raise BadRequest(f"unknown write decision action: {action!r}")
+    reason_code = str(record.get("reason_code") or "").strip()
+    if not reason_code:
+        raise BadRequest("write decision requires a reason_code")
+    text = record.get("text")
+    if not isinstance(text, str):
+        raise BadRequest("write decision requires text")
+    scores = record.get("scores") or {}
+    if not isinstance(scores, dict):
+        raise BadRequest("write decision scores must be an object")
+    created_at = float(record.get("created_at", time.time()))
+    return {
+        "id": str(record.get("id") or ("wd_" + uuid.uuid4().hex[:16])),
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "character_id": record.get("character_id"),
+        "branch_id": record.get("branch_id"),
+        "memory_id": record.get("memory_id"),
+        "conversation_id": record.get("conversation_id"),
+        "user_id": record.get("user_id"),
+        "action": action,
+        "reason_code": reason_code,
+        "text": text,
+        "scores_json": json.dumps(scores, ensure_ascii=False, sort_keys=True),
+        "supersedes": record.get("supersedes"),
+        "source_turn": int(record.get("source_turn") or 0),
+        "created_at": created_at,
+    }
+
+
+def _normalize_episode(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate an episode row; ordinals and turn ranges must be sane."""
+
+    if not isinstance(record, dict):
+        raise BadRequest("episode must be an object")
+    conversation_id = str(record.get("conversation_id") or "").strip()
+    if not conversation_id:
+        raise BadRequest("episode requires a conversation_id")
+    ordinal = int(record.get("ordinal", -1))
+    if ordinal < 0:
+        raise BadRequest("episode ordinal must be >= 0")
+    turn_start = int(record.get("turn_start", -1))
+    turn_end = int(record.get("turn_end", -1))
+    if turn_start < 0 or turn_end < turn_start:
+        raise BadRequest("episode turn range is invalid")
+    started_at = float(record.get("started_at", 0.0))
+    ended_at = float(record.get("ended_at", 0.0))
+    if ended_at < started_at:
+        raise BadRequest("episode ends before it starts")
+    boundary_reason = str(record.get("boundary_reason") or "")
+    if boundary_reason not in EPISODE_BOUNDARY_REASONS:
+        raise BadRequest(f"unknown episode boundary: {boundary_reason!r}")
+    meta = record.get("meta") or {}
+    if not isinstance(meta, dict):
+        raise BadRequest("episode meta must be an object")
+    return {
+        "id": str(record.get("id") or ("ep_" + uuid.uuid4().hex[:16])),
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "conversation_id": conversation_id,
+        "character_id": record.get("character_id"),
+        "branch_id": str(record.get("branch_id") or "main"),
+        "ordinal": ordinal,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "turn_start": turn_start,
+        "turn_end": turn_end,
+        "boundary_reason": boundary_reason,
+        "meta": json.dumps(meta, ensure_ascii=False, sort_keys=True),
+    }
+
+
+def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate an envelope and stamp the fields the bus owns."""
+
+    payload = event.get("payload") if isinstance(event, dict) else None
+    if not isinstance(payload, dict):
+        raise BadRequest("outbox payload must be an object")
+    if not str(event.get("type") or "").strip():
+        raise BadRequest("outbox event requires a type")
+    user_id = payload.get("user_id")
+    if not isinstance(user_id, str) or not user_id:
+        raise BadRequest("outbox payload must carry user_id")
+    tenant_id = str(event.get("tenant_id") or "default")
+    if _outbox_payload_has_foreign_tenant(payload, tenant_id):
+        raise BadRequest("outbox payload carries another tenant's id")
+    try:
+        json.dumps(payload, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise BadRequest("outbox payload must be JSON serialisable")
+    occurred_at = float(event.get("occurred_at") or time.time())
+    return {
+        "id": str(event.get("id") or ("obx_" + uuid.uuid4().hex[:16])),
+        "type": str(event["type"]).strip(),
+        "version": int(event.get("version", 1)),
+        "tenant_id": tenant_id,
+        "occurred_at": occurred_at,
+        "trace_id": str(event.get("trace_id") or ""),
+        "causation_id": str(event.get("causation_id") or ""),
+        "payload": copy.deepcopy(payload),
+        "attempts": 0,
+        "available_at": occurred_at,
+        "locked_by": None,
+        "locked_at": None,
+        "lease_expires_at": None,
+        "published_at": None,
+        "last_error": None,
+    }
+
+
+def _identified(record: Dict[str, Any], prefix: str) -> Dict[str, Any]:
+    value = copy.deepcopy(record)
+    value.setdefault("id", prefix + uuid.uuid4().hex[:16])
+    value.setdefault("created_at", time.time())
+    return value
+
+
+def _validate_webhook_url(url: str) -> str:
+    parsed = urlsplit(url or "")
+    if parsed.scheme != "https":
+        raise BadRequest("webhook endpoint URL must be https")
+    if not parsed.hostname:
+        raise BadRequest("webhook endpoint URL must have a host")
+    if parsed.username or parsed.password:
+        raise BadRequest("webhook endpoint URL must not embed credentials")
+    return url
+
+
+def _normalize_webhook_events(events: Any) -> List[str]:
+    if isinstance(events, str):
+        try:
+            events = json.loads(events)
+        except ValueError:
+            raise BadRequest("webhook events must be a JSON list")
+    if not isinstance(events, (list, tuple)) or not events:
+        raise BadRequest("webhook endpoint needs at least one event subscription")
+    normalized: List[str] = []
+    for event in events:
+        if not isinstance(event, str) or not event.strip():
+            raise BadRequest("webhook event subscriptions must be strings")
+        normalized.append(event.strip())
+    return normalized
+
+
+def _public_webhook_endpoint(endpoint: Dict[str, Any]) -> Dict[str, Any]:
+    value = copy.deepcopy(endpoint)
+    value.pop("secret", None)
+    return value
+
+
+def _webhook_delivery_status(status: str) -> str:
+    if status not in ("pending", "delivered", "dead_letter"):
+        raise BadRequest(f"unknown webhook delivery status {status!r}")
+    return status
+
+
+def _event_from_row(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if row is None:
+        return None
+    payload = row["payload"]
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            payload = {}
+    return {
+        "id": row["id"],
+        "session_id": row["session_id"],
+        "type": row["type"],
+        "payload": payload or {},
+        "created_at": row["created_at"],
+    }
+
+
+def _webhook_endpoint_from_row(
+    row: Dict[str, Any], *, include_secret: bool
+) -> Dict[str, Any]:
+    events = row["events"]
+    if isinstance(events, str):
+        try:
+            events = json.loads(events)
+        except ValueError:
+            events = []
+    value = {
+        "id": row["id"],
+        "tenant_id": row["tenant_id"],
+        "url": row["url"],
+        "secret_hash": row["secret_hash"],
+        "events": list(events or []),
+        "active": bool(row["active"]),
+        "created_at": row["created_at"],
+    }
+    if include_secret:
+        value["secret"] = row["secret"]
+    return value
+
+
+def _webhook_delivery_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "endpoint_id": row["endpoint_id"],
+        "event_id": row["event_id"],
+        "idempotency_key": row["idempotency_key"],
+        "attempt": int(row["attempt"]),
+        "status": row["status"],
+        "response_code": row["response_code"],
+        "response_snippet": row["response_snippet"] or "",
+        "next_attempt_at": row["next_attempt_at"],
+        "created_at": row["created_at"],
+        "delivered_at": row["delivered_at"],
+        "replay_count": int(row["replay_count"] or 0),
+    }
+
+
+def _normalize_usage_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and stamp one ledger row.
+
+    Token and cost counters are clamped at zero rather than trusted: a provider
+    that reports a negative usage field must not turn into a credit.
+    """
+
+    provider = str(record.get("provider") or "").strip()
+    model = str(record.get("model") or "").strip()
+    price_version = str(record.get("price_version") or "").strip()
+    if not provider or not model or not price_version:
+        raise BadRequest("usage record requires provider, model, and price_version")
+    status = str(record.get("status") or "ok")
+    if status not in ("ok", "error", "rejected"):
+        raise BadRequest("usage record status must be ok, error, or rejected")
+    value = copy.deepcopy(record)
+    value.setdefault("id", "use_" + uuid.uuid4().hex[:16])
+    value.setdefault("created_at", time.time())
+    value.setdefault("tenant_id", "default")
+    for field in (
+        "attempt",
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+        "cost_micros",
+        "latency_ms",
+    ):
+        try:
+            value[field] = max(0, int(value.get(field) or 0))
+        except (TypeError, ValueError):
+            raise BadRequest(f"usage record {field} must be an integer")
+    value["attempt"] = max(1, value["attempt"])
+    value["estimated"] = 1 if value.get("estimated") else 0
+    currency = str(value.get("currency") or "usd").strip().lower()
+    if not re.match(r"^[a-z]{3}$", currency):
+        raise BadRequest("usage record currency must be a three-letter ISO code")
+    value["currency"] = currency
+    if status in ("error", "rejected"):
+        value["cost_micros"] = 0
+    for field in (
+        "user_id",
+        "character_id",
+        "conversation_id",
+        "turn_id",
+        "trace_id",
+        "error_class",
+    ):
+        raw = value.get(field)
+        value[field] = str(raw) if raw not in (None, "") else None
+    value["status"] = status
+    return value
+
+
+_USAGE_GROUP_BY = frozenset(
+    {"model", "provider", "day", "month", "status", "character"}
+)
+_USAGE_GROUP_BY_HELP = "model, provider, day, month, status, or character"
+
+
+def _usage_totals(
+    records: Sequence[Dict[str, Any]], group_by: str
+) -> List[Dict[str, Any]]:
+    key_name = str(group_by or "model")
+    if key_name not in _USAGE_GROUP_BY:
+        raise BadRequest("usage group_by must be " + _USAGE_GROUP_BY_HELP)
+    totals: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for record in records:
+        if key_name == "day":
+            key = time.strftime(
+                "%Y-%m-%d", time.gmtime(float(record.get("created_at", 0.0)))
+            )
+        elif key_name == "month":
+            key = time.strftime(
+                "%Y-%m", time.gmtime(float(record.get("created_at", 0.0)))
+            )
+        elif key_name == "character":
+            key = str(record.get("character_id") or "unknown")
+        else:
+            key = str(record.get(key_name) or "unknown")
+        # Currency is part of the key: adding 1 USD to 2 GBP is not 3 of
+        # anything, so a bucket always holds exactly one currency.
+        currency = str(record.get("currency") or "usd")
+        bucket = totals.setdefault(
+            (key, currency),
+            {
+                "group": key,
+                "currency": currency,
+                "records": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "reasoning_tokens": 0,
+                "cost_micros": 0,
+                "estimated_records": 0,
+                "estimated_cost_micros": 0,
+                "error_records": 0,
+                "unbilled_records": 0,
+            },
+        )
+        bucket["records"] += 1
+        for field in (
+            "prompt_tokens",
+            "completion_tokens",
+            "cached_tokens",
+            "reasoning_tokens",
+            "cost_micros",
+        ):
+            bucket[field] += int(record.get(field) or 0)
+        if record.get("estimated"):
+            bucket["estimated_records"] += 1
+            bucket["estimated_cost_micros"] += int(record.get("cost_micros") or 0)
+        if record.get("status") == "error":
+            bucket["error_records"] += 1
+        if record.get("status") != "ok":
+            bucket["unbilled_records"] += 1
+    return [totals[key] for key in sorted(totals)]
+
+
+def _usage_bucket(row: Any) -> Dict[str, Any]:
+    """Normalize one SQL aggregate row shared by SQLite and Postgres."""
+
+    currency = str(row["currency"] or "usd")
+    return {
+        "group": str(row["group_key"]),
+        "records": int(row["records"]),
+        "prompt_tokens": int(row["prompt_tokens"]),
+        "completion_tokens": int(row["completion_tokens"]),
+        "cached_tokens": int(row["cached_tokens"]),
+        "reasoning_tokens": int(row["reasoning_tokens"]),
+        "cost_micros": int(row["cost_micros"]),
+        "estimated_records": int(row["estimated_records"]),
+        "estimated_cost_micros": int(row["estimated_cost_micros"]),
+        "error_records": int(row["error_records"]),
+        "unbilled_records": int(row["unbilled_records"]),
+        "currency": currency,
+    }
+
+
+class Repository(Protocol):
+    def save_character(self, character: Dict[str, Any]) -> None: ...
+    def get_character(
+        self, character_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_characters(
+        self, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]: ...
+
+    def save_conversation(self, conversation: Dict[str, Any]) -> None: ...
+    def get_conversation(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_conversations(
+        self, character_id: Optional[str] = None, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]: ...
+    def append_message(self, message: Dict[str, Any]) -> None: ...
+    def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]: ...
+    def replace_messages(self, conversation_id: str, messages: Sequence[Dict[str, Any]]) -> None: ...
+
+    def save_memory(
+        self, memory: Memory, *, require_evidence: bool = False
+    ) -> None: ...
+    def get_memory(self, memory_id: str) -> Optional[Memory]: ...
+    def delete_memory(self, memory_id: str) -> bool: ...
+    def list_memories(
+        self,
+        character_id: Optional[str] = None,
+        branch: Optional[str] = None,
+        include_all: bool = False,
+        as_of: Optional[float] = None,
+    ) -> List[Memory]:
+        """Read relics, either as of now or as the store saw them at ``as_of``.
+
+        The current view is status-led and **clock-free**: ``status ==
+        "active"`` only (``include_all`` widens it) and the start of the
+        validity window is not applied here — the service evaluates that at its
+        own clock, which is how a fixed-clock bench and a future-dated relic
+        stay consistent. Callers that bypass the service and want "valid now"
+        must pass ``as_of``.
+
+        The ``as_of`` view keeps a relic whose window covers that instant, so a
+        relic superseded *later* is still readable there. A tombstoned relic is
+        not a window: it is excluded at every instant unless the caller asked
+        for every status with ``include_all``.
+
+        Implementations return copies, not the stored objects.
+        """
+
+    def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_write_decisions(
+        self,
+        tenant_id: Optional[str] = None,
+        action: Optional[str] = None,
+        memory_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+
+    def save_episode(self, episode: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_episode(self, episode_id: str) -> Optional[Dict[str, Any]]: ...
+    def list_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]: ...
+    def delete_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> int: ...
+    def link_episode_memory(self, episode_id: str, memory_id: str) -> None: ...
+    def list_episode_memories(self, episode_id: str) -> List[str]: ...
+
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def delete_memory_pattern(self, pattern_id: str) -> bool: ...
+
+    def save_relationship(self, relationship: Dict[str, Any]) -> None: ...
+    def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
+
+    def save_state(self, state: LarState) -> None: ...
+    def get_state(self, lar_id: str) -> Optional[LarState]: ...
+
+    def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_event(self, event_id: str) -> Optional[Dict[str, Any]]: ...
+    def list_events(
+        self,
+        session_id: Optional[str] = None,
+        limit: int = 100,
+        owner_id: Optional[str] = None,
+        event_type: Optional[str] = None,
+    ) -> List[Dict[str, Any]]: ...
+
+    def append_proactive(self, event: Dict[str, Any]) -> None: ...
+    def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]: ...
+
+    def save_subscription(self, subscription: Dict[str, Any]) -> None: ...
+    def get_subscription(
+        self, user_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def append_transaction(self, transaction: Dict[str, Any]) -> None: ...
+    def list_transactions(
+        self,
+        user_id: str,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]: ...
+
+    def append_usage_record(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_usage_records(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def usage_totals(
+        self,
+        tenant_id: str,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        group_by: str = "model",
+    ) -> List[Dict[str, Any]]: ...
+    def list_usage_tenants(
+        self,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> List[str]: ...
+    def usage_spend(
+        self,
+        tenant_id: str,
+        character_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        currency: Optional[str] = None,
+    ) -> int: ...
+
+    def list_model_prices(self) -> List[Dict[str, Any]]: ...
+    def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+
+    def get_proactive_prefs(
+        self, *, tenant_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+
+    def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
+    def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_turn_trace(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_turn_traces(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def prune_turn_traces(self, before: float) -> int: ...
+
+    def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_turn_retrieval(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_turn_retrievals(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
+    def prune_turn_retrievals(self, before: float) -> int: ...
+
+    def append_moderation(self, log: Dict[str, Any]) -> None: ...
+    def list_moderation(
+        self, limit: int = 100, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]: ...
+    def add_block(
+        self, user_id: str, target_id: str, tenant_id: Optional[str] = None
+    ) -> None: ...
+    def is_blocked(
+        self, user_id: str, target_id: str, tenant_id: Optional[str] = None
+    ) -> bool: ...
+
+    def get_idempotency(self, key: str) -> Optional[Dict[str, Any]]: ...
+    def save_idempotency(
+        self,
+        key: str,
+        method: str,
+        path: str,
+        status: int,
+        response: Dict[str, Any],
+        body_hash: str = "",
+        ttl: int = 86400,
+    ) -> None: ...
+    def begin_idempotency(
+        self,
+        key: str,
+        method: str,
+        path: str,
+        body_hash: str,
+        *,
+        ttl: float,
+        lease: float,
+        owner: str,
+    ) -> Dict[str, Any]: ...
+    def finish_idempotency(
+        self,
+        key: str,
+        owner: str,
+        status: int,
+        response: Dict[str, Any],
+        headers: Dict[str, str],
+        *,
+        ttl: float,
+    ) -> bool: ...
+    def prune_idempotency(self, before: float) -> int: ...
+
+    def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]: ...
+    def claim_job(
+        self,
+        now: float,
+        lease: float = 300,
+        skip_tenants: Sequence[str] = (),
+    ) -> Optional[Dict[str, Any]]: ...
+    def complete_job(self, job_id: str) -> None: ...
+    def fail_job(self, job_id: str, error: str, retry_at: float) -> None: ...
+    def replay_dead_jobs(
+        self,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+    ) -> int: ...
+    def recover_stale_jobs(self, now: float, lease: float = 300) -> int: ...
+    def job_stats(self, tenant_id: Optional[str] = None) -> Dict[str, int]: ...
+    def job_aging(
+        self, tenant_id: Optional[str] = None
+    ) -> Dict[str, Any]: ...
+    def list_jobs(
+        self,
+        limit: int = 50,
+        status: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]: ...
+
+    def record_webhook_event(
+        self,
+        provider: str,
+        event_id: str,
+        tenant_id: str,
+        event_type: str,
+        payload: Dict[str, Any],
+    ) -> bool: ...
+    def list_webhook_events(
+        self, limit: int = 50, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]: ...
+
+    def save_webhook_endpoint(
+        self, endpoint: Dict[str, Any]
+    ) -> Dict[str, Any]: ...
+    def get_webhook_endpoint(
+        self, endpoint_id: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_webhook_endpoints(
+        self,
+        tenant_id: Optional[str] = None,
+        active: Optional[bool] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]: ...
+    def create_webhook_delivery(
+        self, delivery: Dict[str, Any]
+    ) -> Dict[str, Any]: ...
+    def get_webhook_delivery(
+        self, delivery_id: str
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_webhook_deliveries(
+        self,
+        tenant_id: Optional[str] = None,
+        status: Optional[str] = None,
+        endpoint_id: Optional[str] = None,
+        since: Optional[float] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]: ...
+    def update_webhook_delivery(
+        self, delivery_id: str, **fields: Any
+    ) -> Dict[str, Any]: ...
+
+    def stats(self) -> Dict[str, int]: ...
+    def hard_delete_user_data(
+        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, int]: ...
+    def save_embedding(
+        self, memory_id: str, model: str, vector: Sequence[float]
+    ) -> None: ...
+    def get_embeddings(
+        self, memory_ids: Sequence[str]
+    ) -> Dict[str, List[float]]: ...
+    def delete_embeddings(self, memory_ids: Sequence[str]) -> None: ...
+    def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int: ...
+    def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int: ...
+    def close(self) -> None: ...
+
+
+class InMemoryRepository:
+    """Thread-unsafe in-memory adapter for tests and single-process demos."""
+
+    def __init__(self) -> None:
+        self.characters: Dict[str, Dict[str, Any]] = {}
+        self.conversations: Dict[str, Dict[str, Any]] = {}
+        self.messages: Dict[str, List[Dict[str, Any]]] = {}
+        self.memories: Dict[str, Memory] = {}
+        self.relationships: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.states: Dict[str, LarState] = {}
+        self.events: List[Dict[str, Any]] = []
+        self.proactive: List[Dict[str, Any]] = []
+        self.subscriptions: Dict[str, Dict[str, Any]] = {}
+        self.transactions: List[Dict[str, Any]] = []
+        self.moderation: List[Dict[str, Any]] = []
+        self.blocks: set = set()
+        self.idempotency: Dict[str, Dict[str, Any]] = {}
+        self.jobs: Dict[str, Dict[str, Any]] = {}
+        self.embeddings: Dict[str, Dict[str, Any]] = {}
+        self.webhook_events: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.webhook_endpoints: Dict[str, Dict[str, Any]] = {}
+        self.webhook_deliveries: Dict[str, Dict[str, Any]] = {}
+        self.outbox: List[Dict[str, Any]] = []
+        self.outbox_consumers: Dict[Tuple[str, str], float] = {}
+        self.usage_records: List[Dict[str, Any]] = []
+        self.model_prices: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.proactive_prefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.turn_traces: Dict[str, Dict[str, Any]] = {}
+        self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
+        self.memory_patterns: Dict[str, Dict[str, Any]] = {}
+        self.write_decisions: List[Dict[str, Any]] = []
+        self.episodes: Dict[str, Dict[str, Any]] = {}
+        self.episode_memories: Dict[str, set] = {}
+        self._outbox_lock = threading.RLock()
+        self._list_lock = threading.RLock()
+        self._trace_lock = threading.RLock()
+        self._episode_lock = threading.RLock()
+
+    def recorded_migrations(self) -> List[Dict[str, Any]]:
+        """No migration ledger: this adapter has no schema to repair (#8)."""
+
+        return []
+
+    def record_migration_row(
+        self, version: int, name: str, checksum: str, applied_at: float
+    ) -> None:  # pragma: no cover - unreachable without a ledger
+        raise RuntimeError("the in-memory repository has no migration ledger")
+
+    def set_migration_checksum(
+        self, version: int, checksum: str
+    ) -> None:  # pragma: no cover - unreachable without a ledger
+        raise RuntimeError("the in-memory repository has no migration ledger")
+
+    def pending_migrations(self) -> List[Dict[str, Any]]:
+        """Every step is pending: this adapter applies no migrations (#225)."""
+
+        return pending_migration_steps(())
+
+    def save_character(self, character: Dict[str, Any]) -> None:
+        value = copy.deepcopy(character)
+        value.setdefault("tenant_id", "default")
+        self.characters[value["id"]] = value
+
+    def get_character(
+        self, character_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        character = self.characters.get(character_id)
+        if character is None:
+            return None
+        if (
+            tenant_id is not None
+            and character.get("tenant_id", "default") != tenant_id
+        ):
+            return None
+        return copy.deepcopy(character)
+
+    def list_characters(
+        self, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        values = self.characters.values()
+        if tenant_id is not None:
+            values = [
+                character
+                for character in values
+                if character.get("tenant_id", "default") == tenant_id
+            ]
+        return [
+            copy.deepcopy(character)
+            for character in sorted(values, key=lambda item: item["created_at"])
+        ]
+
+    def save_conversation(self, conversation: Dict[str, Any]) -> None:
+        value = copy.deepcopy(conversation)
+        value.setdefault("tenant_id", "default")
+        self.conversations[value["id"]] = value
+
+    def get_conversation(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        conversation = self.conversations.get(conversation_id)
+        if conversation is None:
+            return None
+        if (
+            tenant_id is not None
+            and conversation.get("tenant_id", "default") != tenant_id
+        ):
+            return None
+        return copy.deepcopy(conversation)
+
+    def list_conversations(
+        self, character_id: Optional[str] = None, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        values = list(self.conversations.values())
+        if character_id is not None:
+            values = [value for value in values if value["character_id"] == character_id]
+        if tenant_id is not None:
+            values = [
+                value
+                for value in values
+                if value.get("tenant_id", "default") == tenant_id
+            ]
+        return [
+            copy.deepcopy(value)
+            for value in sorted(values, key=lambda item: item["created_at"])
+        ]
+
+    def append_message(self, message: Dict[str, Any]) -> None:
+        self.messages.setdefault(message["conversation_id"], []).append(
+            copy.deepcopy(message)
+        )
+
+    def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
+        return [copy.deepcopy(message) for message in self.messages.get(conversation_id, [])]
+
+    def replace_messages(
+        self, conversation_id: str, messages: Sequence[Dict[str, Any]]
+    ) -> None:
+        self.messages[conversation_id] = [copy.deepcopy(message) for message in messages]
+
+    def save_memory(
+        self, memory: Memory, *, require_evidence: bool = False
+    ) -> None:
+        if require_evidence:
+            _assert_evidence(memory)
+        self.memories[memory.id] = Memory.from_dict(memory.to_dict())
+
+    def get_memory(self, memory_id: str) -> Optional[Memory]:
+        memory = self.memories.get(memory_id)
+        return Memory.from_dict(memory.to_dict()) if memory else None
+
+    def list_memories(
+        self,
+        character_id: Optional[str] = None,
+        branch: Optional[str] = None,
+        include_all: bool = False,
+        as_of: Optional[float] = None,
+    ) -> List[Memory]:
+        result = []
+        # Snapshot the values view first: ``save_memory`` can run on another
+        # thread (async extraction) and mutating a dict mid-iteration raises
+        # ``RuntimeError: dictionary changed size during iteration`` (#150).
+        for memory in list(self.memories.values()):
+            if character_id is not None and memory.meta.get("character_id") != character_id:
+                continue
+            if branch is not None and memory.branch_id != branch:
+                continue
+            if as_of is not None:
+                # A tombstone is a refusal, not a window: it hides the relic at
+                # every instant. ``include_all`` is the explicit "every status"
+                # read.
+                if not include_all and memory.status == "tombstoned":
+                    continue
+                if not memory.is_valid_at(as_of):
+                    continue
+            elif not include_all and memory.status != "active":
+                continue
+            result.append(Memory.from_dict(memory.to_dict()))
+        result.sort(key=lambda item: (item.status != "active", -item.importance))
+        return result
+
+    # ---------------------------------------------------- write decisions
+    def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_write_decision(decision)
+        existing = {row["id"]: row for row in self.write_decisions}
+        existing[value["id"]] = copy.deepcopy(value)
+        self.write_decisions = [existing[key] for key in sorted(existing)]
+        return copy.deepcopy(value)
+
+    def list_write_decisions(
+        self,
+        tenant_id: Optional[str] = None,
+        action: Optional[str] = None,
+        memory_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.write_decisions
+            if (tenant_id is None or row["tenant_id"] == tenant_id)
+            and (action is None or row["action"] == action)
+            and (memory_id is None or row["memory_id"] == memory_id)
+        ]
+        rows.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
+        rows = rows[: max(0, int(limit))]
+        # Same shape as the SQLite adapter: ``scores`` decoded, no raw JSON.
+        for row in rows:
+            row["scores"] = json.loads(row.pop("scores_json") or "{}")
+        return rows
+
+    # ------------------------------------------------------------- episodes
+    def save_episode(self, episode: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_episode(episode)
+        with self._episode_lock:
+            self.episodes[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def get_episode(self, episode_id: str) -> Optional[Dict[str, Any]]:
+        episode = self.episodes.get(episode_id)
+        return copy.deepcopy(episode) if episode else None
+
+    def list_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.episodes.values()
+            if row["conversation_id"] == conversation_id
+            and (tenant_id is None or row["tenant_id"] == tenant_id)
+        ]
+        rows.sort(key=lambda row: row["ordinal"])
+        return rows
+
+    def delete_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> int:
+        with self._episode_lock:
+            doomed = [
+                episode_id
+                for episode_id, row in self.episodes.items()
+                if row["conversation_id"] == conversation_id
+                and (tenant_id is None or row["tenant_id"] == tenant_id)
+            ]
+            for episode_id in doomed:
+                self.episodes.pop(episode_id, None)
+                self.episode_memories.pop(episode_id, None)
+        return len(doomed)
+
+    def link_episode_memory(self, episode_id: str, memory_id: str) -> None:
+        with self._episode_lock:
+            self.episode_memories.setdefault(episode_id, set()).add(memory_id)
+
+    def list_episode_memories(self, episode_id: str) -> List[str]:
+        return sorted(self.episode_memories.get(episode_id, set()))
+
+    def delete_memory(self, memory_id: str) -> bool:
+        """Hard delete one relic and its derived embedding. DSAR/undo purge."""
+
+        with self._list_lock:
+            removed = self.memories.pop(str(memory_id), None) is not None
+            self.embeddings.pop(str(memory_id), None)
+            return removed
+
+    def save_relationship(self, relationship: Dict[str, Any]) -> None:
+        key = (relationship["character_id"], relationship["user_id"])
+        self.relationships[key] = copy.deepcopy(relationship)
+
+    def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+        relationship = self.relationships.get((character_id, user_id))
+        return copy.deepcopy(relationship) if relationship else None
+
+    def save_state(self, state: LarState) -> None:
+        self.states[state.lar_id] = LarState.from_dict(state.to_dict())
+
+    def get_state(self, lar_id: str) -> Optional[LarState]:
+        state = self.states.get(lar_id)
+        return LarState.from_dict(state.to_dict()) if state else None
+
+    def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        value = _identified(event, "evt_")
+        with self._list_lock:
+            self.events.append(value)
+        return copy.deepcopy(value)
+
+    def list_events(
+        self,
+        session_id: Optional[str] = None,
+        limit: int = 100,
+        owner_id: Optional[str] = None,
+        event_type: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = self.events
+        if event_type is not None:
+            values = [event for event in values if event.get("type") == event_type]
+        if owner_id is not None:
+            conversation_ids = {
+                conversation_id
+                for conversation_id, conversation in self.conversations.items()
+                if conversation.get("user_id") == owner_id
+            }
+            values = [
+                event
+                for event in values
+                if event.get("session_id") in conversation_ids
+                or (event.get("payload") or {}).get("user_id") == owner_id
+            ]
+        elif session_id is not None:
+            values = [event for event in values if event.get("session_id") == session_id]
+        return [copy.deepcopy(event) for event in values[-limit:]][::-1]
+
+    def append_proactive(self, event: Dict[str, Any]) -> None:
+        with self._list_lock:
+            self.proactive.append(_identified(event, "pro_"))
+
+    def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            event for event in self.proactive if event.get("character_id") == character_id
+        ]
+        return [copy.deepcopy(event) for event in values[-limit:]][::-1]
+
+    def save_subscription(self, subscription: Dict[str, Any]) -> None:
+        value = copy.deepcopy(subscription)
+        value.setdefault("tenant_id", "default")
+        self.subscriptions[(value["tenant_id"], value["user_id"])] = value
+
+    def get_subscription(
+        self, user_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            # Snapshot before iterating: ``save_subscription`` is unlocked, and a
+            # writer growing the dict mid-loop raises "dictionary changed size".
+            for (_, candidate_user), value in list(self.subscriptions.items()):
+                if candidate_user == user_id:
+                    return copy.deepcopy(value)
+            return None
+        subscription = self.subscriptions.get((tenant_id, user_id))
+        return copy.deepcopy(subscription) if subscription else None
+
+    def append_transaction(self, transaction: Dict[str, Any]) -> None:
+        value = copy.deepcopy(transaction)
+        value.setdefault("tenant_id", "default")
+        with self._list_lock:
+            self.transactions.append(_identified(value, "txn_"))
+
+    def list_transactions(
+        self,
+        user_id: str,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            item
+            for item in self.transactions
+            if item["user_id"] == user_id
+            and (tenant_id is None or item.get("tenant_id", "default") == tenant_id)
+        ]
+        return [copy.deepcopy(item) for item in values[-limit:]][::-1]
+
+    def append_usage_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_usage_record(record)
+        with self._list_lock:
+            self.usage_records.append(value)
+        return copy.deepcopy(value)
+
+    def list_usage_records(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._list_lock:
+            snapshot = list(self.usage_records)
+        values = [
+            item
+            for item in snapshot
+            if (tenant_id is None or item.get("tenant_id", "default") == tenant_id)
+            and (user_id is None or item.get("user_id") == user_id)
+            and (
+                conversation_id is None
+                or item.get("conversation_id") == conversation_id
+            )
+            and (since is None or float(item["created_at"]) >= float(since))
+            and (until is None or float(item["created_at"]) <= float(until))
+        ]
+        values.sort(key=lambda item: (float(item["created_at"]), str(item["id"])), reverse=True)
+        return [copy.deepcopy(item) for item in values[: int(limit)]]
+
+    def usage_totals(
+        self,
+        tenant_id: str,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        group_by: str = "model",
+    ) -> List[Dict[str, Any]]:
+        return _usage_totals(
+            self.list_usage_records(
+                tenant_id=tenant_id, since=since, until=until, limit=1_000_000
+            ),
+            group_by,
+        )
+
+    def list_usage_tenants(
+        self,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> List[str]:
+        tenants = {
+            str(item.get("tenant_id") or "default")
+            for item in self.usage_records
+            if (since is None or float(item["created_at"]) >= float(since))
+            and (until is None or float(item["created_at"]) <= float(until))
+        }
+        return sorted(tenants)
+    def usage_spend(
+        self,
+        tenant_id: str,
+        character_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        currency: Optional[str] = None,
+    ) -> int:
+        # A currency is a case-insensitive code: "USD" and "usd" are one
+        # currency, and a caller that spells it in capitals must not silently
+        # read zero. The ledger itself is written normalized.
+        wanted = normalize_currency(currency)
+        return sum(
+            int(item.get("cost_micros") or 0)
+            for item in self.list_usage_records(
+                tenant_id=tenant_id,
+                since=since,
+                until=until,
+                limit=1_000_000,
+            )
+            if (character_id is None or item.get("character_id") == character_id)
+            and (
+                wanted is None
+                or normalize_currency(item.get("currency") or "usd") == wanted
+            )
+        )
+
+    def list_model_prices(self) -> List[Dict[str, Any]]:
+        rows = sorted(
+            self.model_prices.values(),
+            key=lambda row: (
+                str(row["model"]),
+                float(row["effective_at"]),
+                str(row["version"]),
+            ),
+        )
+        return [copy.deepcopy(row) for row in rows]
+
+    def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = normalize_model_price(record)
+        key = (value["model"], value["version"])
+        existing = self.model_prices.get(key)
+        if existing is not None:
+            if model_price_changed(existing, value):
+                raise BadRequest(
+                    f"model price {key[0]} version {key[1]} already exists with "
+                    "different values; publish a new version"
+                )
+            return copy.deepcopy(existing)
+        self.model_prices[key] = value
+        return copy.deepcopy(value)
+
+    def get_proactive_prefs(
+        self, *, tenant_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        value = self.proactive_prefs.get((str(tenant_id), str(user_id)))
+        return copy.deepcopy(value) if value is not None else None
+
+    def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_proactive_prefs(record)
+        self.proactive_prefs[(value["tenant_id"], value["user_id"])] = value
+        return copy.deepcopy(value)
+
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_pattern(record)
+        with self._list_lock:
+            for existing in self.memory_patterns.values():
+                if _memory_pattern_key(existing) == _memory_pattern_key(value):
+                    return copy.deepcopy(existing)
+            self.memory_patterns[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._list_lock:
+            values = list(self.memory_patterns.values())
+        rows = [
+            value for value in values
+            if (tenant_id is None or value["tenant_id"] == tenant_id)
+            and (user_id is None or value["user_id"] == user_id)
+        ]
+        rows.sort(key=lambda value: (value["created_at"], value["id"]))
+        return [copy.deepcopy(value) for value in rows[: int(limit)]]
+
+    def delete_memory_pattern(self, pattern_id: str) -> bool:
+        with self._list_lock:
+            return self.memory_patterns.pop(str(pattern_id), None) is not None
+
+    def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        self.turn_traces[value["turn_id"]] = value
+        return copy.deepcopy(value)
+
+    def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        with self._trace_lock:
+            existing = self.turn_traces.get(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            self.turn_traces[value["turn_id"]] = value
+        return copy.deepcopy(value)
+
+    def get_turn_trace(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        trace = self.turn_traces.get(str(turn_id))
+        if trace is None:
+            return None
+        if tenant_id is not None and trace.get("tenant_id") != tenant_id:
+            return None
+        return copy.deepcopy(trace)
+
+    def list_turn_traces(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            trace
+            for trace in self.turn_traces.values()
+            if (tenant_id is None or trace.get("tenant_id") == tenant_id)
+            and (user_id is None or trace.get("user_id") == user_id)
+            and (
+                conversation_id is None
+                or trace.get("conversation_id") == conversation_id
+            )
+            and (since is None or float(trace["created_at"]) >= float(since))
+            and (until is None or float(trace["created_at"]) <= float(until))
+        ]
+        values.sort(
+            key=lambda trace: (float(trace["created_at"]), trace["turn_id"]),
+            reverse=True,
+        )
+        return [copy.deepcopy(trace) for trace in values[: int(limit)]]
+
+    def prune_turn_traces(self, before: float) -> int:
+        doomed = [
+            turn_id
+            for turn_id, trace in self.turn_traces.items()
+            if float(trace["created_at"]) < float(before)
+        ]
+        for turn_id in doomed:
+            del self.turn_traces[turn_id]
+        return len(doomed)
+
+    def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_retrieval(record)
+        self.turn_retrievals[value["turn_id"]] = value
+        return copy.deepcopy(value)
+
+    def get_turn_retrieval(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        record = self.turn_retrievals.get(str(turn_id))
+        if record is None:
+            return None
+        if tenant_id is not None and record.get("tenant_id") != tenant_id:
+            return None
+        return copy.deepcopy(record)
+
+    def list_turn_retrievals(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            record
+            for record in self.turn_retrievals.values()
+            if (tenant_id is None or record.get("tenant_id") == tenant_id)
+            and (user_id is None or record.get("user_id") == user_id)
+            and (
+                conversation_id is None
+                or record.get("conversation_id") == conversation_id
+            )
+            and (since is None or float(record["created_at"]) >= float(since))
+            and (until is None or float(record["created_at"]) <= float(until))
+        ]
+        values.sort(
+            key=lambda record: (float(record["created_at"]), record["turn_id"]),
+            reverse=True,
+        )
+        return [copy.deepcopy(record) for record in values[: int(limit)]]
+
+    def prune_turn_retrievals(self, before: float) -> int:
+        doomed = [
+            turn_id
+            for turn_id, record in self.turn_retrievals.items()
+            if float(record["created_at"]) < float(before)
+        ]
+        for turn_id in doomed:
+            del self.turn_retrievals[turn_id]
+        return len(doomed)
+
+    def append_moderation(self, log: Dict[str, Any]) -> None:
+        value = copy.deepcopy(log)
+        value.setdefault("tenant_id", "default")
+        with self._list_lock:
+            self.moderation.append(_identified(value, "mod_"))
+
+    def list_moderation(
+        self, limit: int = 100, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            item
+            for item in self.moderation
+            if tenant_id is None or item.get("tenant_id", "default") == tenant_id
+        ]
+        return [copy.deepcopy(item) for item in values[-limit:]][::-1]
+
+    def add_block(
+        self, user_id: str, target_id: str, tenant_id: Optional[str] = None
+    ) -> None:
+        self.blocks.add((tenant_id or "default", user_id, target_id))
+
+    def is_blocked(
+        self, user_id: str, target_id: str, tenant_id: Optional[str] = None
+    ) -> bool:
+        if tenant_id is None:
+            # Snapshot before iterating: ``add_block`` is unlocked, and a writer
+            # growing the set mid-loop raises "Set changed size during iteration".
+            return any(
+                candidate_user == user_id and candidate_target == target_id
+                for (_, candidate_user, candidate_target) in tuple(self.blocks)
+            )
+        return (tenant_id, user_id, target_id) in self.blocks
+
+    def get_idempotency(self, key: str) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            value = self.idempotency.get(key)
+            if not value:
+                return None
+            expires_at = value.get("expires_at")
+            if expires_at is not None and float(expires_at) < time.time():
+                self.idempotency.pop(key, None)
+                return None
+            result = copy.deepcopy(value)
+        # #235: rows written before the lifecycle fields existed stay readable.
+        result.setdefault("state", "completed")
+        result.setdefault("status_code", result.get("status"))
+        result.setdefault("response_headers", {})
+        result.setdefault("owner", None)
+        result.setdefault("lease_expires_at", None)
+        result.setdefault("completed_at", None)
+        return result
+
+    def begin_idempotency(
+        self,
+        key: str,
+        method: str,
+        path: str,
+        body_hash: str,
+        *,
+        ttl: float,
+        lease: float,
+        owner: str,
+    ) -> Dict[str, Any]:
+        """Reserve ``key`` or report why the caller must not run (#235)."""
+
+        now = time.time()
+        with self._list_lock:
+            row = self.idempotency.get(key)
+            if row is not None and float(row.get("expires_at") or 0) < now:
+                self.idempotency.pop(key, None)
+                row = None
+            if row is None:
+                self.idempotency[key] = {
+                    "key": key,
+                    "method": method,
+                    "path": path,
+                    "status": 0,
+                    "response": {},
+                    "body_hash": body_hash,
+                    "created_at": now,
+                    "expires_at": now + float(ttl),
+                    "state": "in_flight",
+                    "status_code": None,
+                    "response_headers": {},
+                    "owner": owner,
+                    "lease_expires_at": now + float(lease),
+                    "completed_at": None,
+                }
+                return {"outcome": "owner", "owner": owner}
+            if row["method"] != method:
+                return {"outcome": "method_conflict"}
+            if row["path"] != path:
+                return {"outcome": "path_conflict"}
+            cached_hash = row.get("body_hash") or ""
+            if cached_hash and cached_hash != body_hash:
+                return {"outcome": "body_conflict"}
+            if (row.get("state") or "completed") == "in_flight":
+                lease_expires_at = float(row.get("lease_expires_at") or 0)
+                if lease_expires_at > now:
+                    return {
+                        "outcome": "in_flight",
+                        "retry_after": lease_expires_at - now,
+                    }
+                # The previous owner's lease lapsed: take it over instead of
+                # answering 409 forever.
+                row["owner"] = owner
+                row["lease_expires_at"] = now + float(lease)
+                return {"outcome": "owner", "owner": owner}
+            if (row.get("state") or "completed") == "failed":
+                # #235 review F1: a 5xx is transient — re-run instead of
+                # replaying it as the final answer for the key.
+                row.update(
+                    {
+                        "state": "in_flight",
+                        "status": 0,
+                        "status_code": None,
+                        "response": {},
+                        "response_headers": {},
+                        "owner": owner,
+                        "lease_expires_at": now + float(lease),
+                        "completed_at": None,
+                        "expires_at": now + float(ttl),
+                    }
+                )
+                return {"outcome": "owner", "owner": owner}
+            return {"outcome": "replay", "row": copy.deepcopy(row)}
+
+    def finish_idempotency(
+        self,
+        key: str,
+        owner: str,
+        status: int,
+        response: Dict[str, Any],
+        headers: Dict[str, str],
+        *,
+        ttl: float,
+    ) -> bool:
+        now = time.time()
+        with self._list_lock:
+            row = self.idempotency.get(key)
+            if (
+                row is None
+                or (row.get("state") or "completed") != "in_flight"
+                or row.get("owner") != owner
+            ):
+                return False
+            row.update(
+                {
+                    "state": "completed" if int(status) < 500 else "failed",
+                    "status": int(status),
+                    "status_code": int(status),
+                    "response": copy.deepcopy(response),
+                    "response_headers": dict(headers),
+                    "completed_at": now,
+                    "expires_at": now + float(ttl),
+                }
+            )
+            return True
+
+    def prune_idempotency(self, before: float) -> int:
+        removed = 0
+        with self._list_lock:
+            for key in list(self.idempotency):
+                completed_at = self.idempotency[key].get("completed_at")
+                if completed_at is not None and float(completed_at) < float(before):
+                    del self.idempotency[key]
+                    removed += 1
+        return removed
+
+    def save_idempotency(
+        self,
+        key: str,
+        method: str,
+        path: str,
+        status: int,
+        response: Dict[str, Any],
+        body_hash: str = "",
+        ttl: int = 86400,
+    ) -> None:
+        now = time.time()
+        with self._list_lock:
+            current = self.idempotency.get(key)
+            if current is not None and (
+                (current.get("state") or "completed") == "in_flight"
+            ):
+                # #235 review F3: a legacy cache write must not reset a row a
+                # request currently reserves.
+                return
+            self.idempotency[key] = {
+                "key": key,
+                "method": method,
+                "path": path,
+                "status": status,
+                "response": copy.deepcopy(response),
+                "body_hash": body_hash,
+                "created_at": now,
+                "expires_at": now + ttl,
+                "state": "completed",
+                "status_code": int(status),
+                "response_headers": {},
+                "owner": None,
+                "lease_expires_at": None,
+                "completed_at": now,
+            }
+
+    def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        now = time.time()
+        value = copy.deepcopy(job)
+        value.setdefault("id", "job_" + uuid.uuid4().hex[:16])
+        value.setdefault("tenant_id", "default")
+        value.setdefault("status", "pending")
+        value.setdefault("attempts", 0)
+        value.setdefault("max_attempts", 3)
+        value.setdefault("available_at", now)
+        value.setdefault("created_at", now)
+        value.setdefault("locked_at", None)
+        value.setdefault("error", None)
+        value.setdefault("priority", 0)
+        value.setdefault("dead_at", None)
+        value.setdefault("last_error", None)
+        value.setdefault("attempt_errors", [])
+        value["updated_at"] = now
+        with self._list_lock:
+            self.jobs[value["id"]] = value
+        return copy.deepcopy(value)
+
+    def claim_job(
+        self,
+        now: float,
+        lease: float = 300,
+        skip_tenants: Sequence[str] = (),
+    ) -> Optional[Dict[str, Any]]:
+        # Highest effective priority first; ties keep the old FIFO order, so a
+        # queue with no priorities behaves exactly as it did before v16.
+        skipped = {str(tenant) for tenant in skip_tenants}
+        candidates = sorted(
+            (
+                job
+                for job in list(self.jobs.values())
+                if job["status"] == "pending"
+                and float(job["available_at"]) <= now
+                and str(job.get("tenant_id") or "default") not in skipped
+            ),
+            key=lambda job: (
+                -effective_priority(
+                    job.get("priority", 0),
+                    job.get("created_at"),
+                    now,
+                    # Read at claim time, not at import time: a test (or a
+                    # process) that turns aging off must move all three
+                    # adapters, not only the two that speak SQL.
+                    aging=QUEUE_AGING_SECONDS,
+                    cap=QUEUE_AGING_CAP,
+                ),
+                float(job["available_at"]),
+                float(job["created_at"]),
+            ),
+        )
+        if not candidates:
+            return None
+        job = candidates[0]
+        job["status"] = "running"
+        job["locked_at"] = now
+        job["attempts"] = int(job["attempts"]) + 1
+        job["updated_at"] = now
+        return copy.deepcopy(job)
+
+    def complete_job(self, job_id: str) -> None:
+        job = self.jobs.get(job_id)
+        if job is None:
+            return
+        job["status"] = "done"
+        job["locked_at"] = None
+        job["updated_at"] = time.time()
+
+    def fail_job(self, job_id: str, error: str, retry_at: float) -> None:
+        job = self.jobs.get(job_id)
+        if job is None:
+            return
+        now = time.time()
+        job["error"] = error
+        job["last_error"] = error
+        job["locked_at"] = None
+        job["updated_at"] = now
+        # Every attempt's error is kept, not only the last one: a dead job is
+        # read later by whoever decides whether to replay it (#58).
+        job["attempt_errors"] = list(job.get("attempt_errors") or []) + [
+            {"attempt": int(job.get("attempts") or 0), "at": now, "error": error}
+        ]
+        if int(job["attempts"]) >= int(job["max_attempts"]):
+            job["status"] = "dead"
+            job["dead_at"] = now
+        else:
+            job["status"] = "pending"
+            job["available_at"] = retry_at
+            job["dead_at"] = None
+
+    def recover_stale_jobs(self, now: float, lease: float = 300) -> int:
+        cutoff = now - lease
+        recovered = 0
+        for job in list(self.jobs.values()):
+            if job["status"] != "running":
+                continue
+            locked_at = job.get("locked_at")
+            if locked_at is None or float(locked_at) < cutoff:
+                job["status"] = "pending"
+                job["locked_at"] = None
+                job["updated_at"] = now
+                recovered += 1
+        return recovered
+
+    def replay_dead_jobs(
+        self,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+    ) -> int:
+        """Put dead jobs back on the queue, oldest death first.
+
+        ``attempts`` resets to 0 so a replay gets the full retry budget again;
+        ``attempt_errors`` is *kept*, because the point of replaying is that
+        someone read the history and decided it was worth another run (#58).
+        """
+
+        if limit <= 0:
+            return 0
+        now = time.time() if now is None else float(now)
+        candidates = [
+            job
+            for job in self.jobs.values()
+            if job.get("status") == "dead"
+            and (
+                tenant_id is None
+                or str(job.get("tenant_id") or "default") == str(tenant_id)
+            )
+        ]
+        candidates.sort(key=lambda job: (float(job.get("dead_at") or 0.0), str(job["id"])))
+        replayed = 0
+        for job in candidates[: int(limit)]:
+            job["status"] = "pending"
+            job["attempts"] = 0
+            job["dead_at"] = None
+            job["locked_at"] = None
+            job["available_at"] = now
+            job["updated_at"] = now
+            replayed += 1
+        return replayed
+
+    def job_stats(self, tenant_id: Optional[str] = None) -> Dict[str, int]:
+        stats: Dict[str, int] = {}
+        for job in list(self.jobs.values()):
+            if tenant_id is not None and job.get("tenant_id") != tenant_id:
+                continue
+            status = str(job["status"])
+            stats[status] = stats.get(status, 0) + 1
+            if status == "pending":
+                # Depth, not size: a running or done job is not backlog, and
+                # counting it would make the metric rise while the queue
+                # drained (#58).
+                key = f"priority:{int(job.get('priority', 0) or 0)}"
+                stats[key] = stats.get(key, 0) + 1
+                tenant = f"tenant:{job.get('tenant_id', 'default')}"
+                stats[tenant] = stats.get(tenant, 0) + 1
+        return stats
+
+    def job_aging(
+        self, tenant_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        oldest: Optional[float] = None
+        by_priority: Dict[str, float] = {}
+        pending = 0
+        for job in list(self.jobs.values()):
+            if job["status"] != "pending":
+                continue
+            if tenant_id is not None and job.get("tenant_id") != tenant_id:
+                continue
+            created = float(job.get("created_at") or 0.0)
+            pending += 1
+            if oldest is None or created < oldest:
+                oldest = created
+            key = str(int(job.get("priority", 0) or 0))
+            if key not in by_priority or created < by_priority[key]:
+                by_priority[key] = created
+        return {
+            "oldest_pending": oldest,
+            "by_priority": by_priority,
+            "pending_total": pending,
+        }
+
+    def list_jobs(
+        self,
+        limit: int = 50,
+        status: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            job
+            for job in list(self.jobs.values())
+            if (status is None or job["status"] == status)
+            and (tenant_id is None or job["tenant_id"] == tenant_id)
+        ]
+        values.sort(key=lambda job: float(job["created_at"]), reverse=True)
+        return [copy.deepcopy(job) for job in values[:limit]]
+
+    def record_webhook_event(
+        self,
+        provider: str,
+        event_id: str,
+        tenant_id: str,
+        event_type: str,
+        payload: Dict[str, Any],
+    ) -> bool:
+        key = (provider, event_id)
+        if key in self.webhook_events:
+            return False
+        self.webhook_events[key] = {
+            "id": "wh_" + uuid.uuid4().hex[:16],
+            "provider": provider,
+            "event_id": event_id,
+            "tenant_id": tenant_id,
+            "type": event_type,
+            "payload": copy.deepcopy(payload),
+            "status": "processed",
+            "created_at": time.time(),
+        }
+        return True
+
+    def list_webhook_events(
+        self, limit: int = 50, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            event
+            for event in self.webhook_events.values()
+            if tenant_id is None or event["tenant_id"] == tenant_id
+        ]
+        values.sort(key=lambda event: float(event["created_at"]), reverse=True)
+        return [copy.deepcopy(event) for event in values[:limit]]
+
+    # ------------------------------------------------------- outbound webhooks
+    def save_webhook_endpoint(
+        self, endpoint: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        endpoint_id = endpoint.get("id")
+        existing = self.webhook_endpoints.get(endpoint_id) if endpoint_id else None
+        if endpoint_id is None:
+            endpoint_id = "whe_" + uuid.uuid4().hex[:16]
+        url = _validate_webhook_url(
+            endpoint.get("url", existing.get("url") if existing else "")
+        )
+        secret = endpoint.get("secret", existing.get("secret") if existing else None)
+        if not secret:
+            raise BadRequest("webhook endpoint needs a signing secret")
+        events = _normalize_webhook_events(
+            endpoint.get("events", existing.get("events") if existing else None)
+        )
+        value = {
+            "id": endpoint_id,
+            "tenant_id": endpoint.get(
+                "tenant_id",
+                existing.get("tenant_id", "default") if existing else "default",
+            ),
+            "url": url,
+            "secret_hash": hashlib.sha256(secret.encode("utf-8")).hexdigest(),
+            "secret": secret,
+            "events": events,
+            "active": bool(
+                endpoint.get(
+                    "active", existing.get("active", True) if existing else True
+                )
+            ),
+            "created_at": float(
+                existing.get("created_at", time.time())
+                if existing
+                else endpoint.get("created_at", time.time())
+            ),
+        }
+        with self._list_lock:
+            self.webhook_endpoints[endpoint_id] = value
+        return _public_webhook_endpoint(value)
+
+    def get_webhook_endpoint(self, endpoint_id: str) -> Optional[Dict[str, Any]]:
+        endpoint = self.webhook_endpoints.get(endpoint_id)
+        return copy.deepcopy(endpoint) if endpoint is not None else None
+
+    def list_webhook_endpoints(
+        self,
+        tenant_id: Optional[str] = None,
+        active: Optional[bool] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = [
+            endpoint
+            for endpoint in self.webhook_endpoints.values()
+            if (tenant_id is None or endpoint["tenant_id"] == tenant_id)
+            and (active is None or bool(endpoint["active"]) is bool(active))
+        ]
+        values.sort(key=lambda endpoint: (endpoint["created_at"], endpoint["id"]))
+        return [_public_webhook_endpoint(row) for row in values[:limit]]
+
+    def create_webhook_delivery(
+        self, delivery: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        endpoint_id = delivery.get("endpoint_id")
+        event_id = delivery.get("event_id")
+        if not endpoint_id or not event_id:
+            raise BadRequest("webhook delivery needs an endpoint and an event")
+        key = delivery.get("idempotency_key") or delivery_key(endpoint_id, event_id)
+        for existing in self.webhook_deliveries.values():
+            if existing["idempotency_key"] == key:
+                return copy.deepcopy(existing)
+        created_at = float(delivery.get("created_at", time.time()))
+        value = {
+            "id": delivery.get("id") or ("whd_" + key[:24]),
+            "endpoint_id": endpoint_id,
+            "event_id": event_id,
+            "idempotency_key": key,
+            "attempt": int(delivery.get("attempt", 0)),
+            "status": _webhook_delivery_status(delivery.get("status", "pending")),
+            "response_code": delivery.get("response_code"),
+            "response_snippet": str(delivery.get("response_snippet") or ""),
+            "next_attempt_at": delivery.get("next_attempt_at", created_at),
+            "created_at": created_at,
+            "delivered_at": delivery.get("delivered_at"),
+            "replay_count": int(delivery.get("replay_count", 0)),
+        }
+        with self._list_lock:
+            existing_id = self.webhook_deliveries.get(value["id"])
+            if existing_id is not None:
+                raise BadRequest(f"webhook delivery {value['id']} already exists")
+            self.webhook_deliveries[value["id"]] = value
+        return copy.deepcopy(value)
+
+    def get_webhook_delivery(self, delivery_id: str) -> Optional[Dict[str, Any]]:
+        delivery = self.webhook_deliveries.get(delivery_id)
+        return copy.deepcopy(delivery) if delivery is not None else None
+
+    def list_webhook_deliveries(
+        self,
+        tenant_id: Optional[str] = None,
+        status: Optional[str] = None,
+        endpoint_id: Optional[str] = None,
+        since: Optional[float] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        values = []
+        for delivery in self.webhook_deliveries.values():
+            endpoint = self.webhook_endpoints.get(delivery["endpoint_id"]) or {}
+            if tenant_id is not None and endpoint.get("tenant_id") != tenant_id:
+                continue
+            if status is not None and delivery["status"] != status:
+                continue
+            if endpoint_id is not None and delivery["endpoint_id"] != endpoint_id:
+                continue
+            if since is not None and float(delivery["created_at"]) < float(since):
+                continue
+            values.append(delivery)
+        values.sort(key=lambda row: (row["created_at"], row["id"]))
+        return [copy.deepcopy(row) for row in values[:limit]]
+
+    def update_webhook_delivery(
+        self, delivery_id: str, **fields: Any
+    ) -> Dict[str, Any]:
+        allowed = {
+            "attempt",
+            "status",
+            "response_code",
+            "response_snippet",
+            "next_attempt_at",
+            "delivered_at",
+            "replay_count",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise BadRequest(f"unknown webhook delivery fields: {sorted(unknown)}")
+        with self._list_lock:
+            delivery = self.webhook_deliveries.get(delivery_id)
+            if delivery is None:
+                raise BadRequest(f"webhook delivery {delivery_id} not found")
+            value = copy.deepcopy(delivery)
+            for key, item in fields.items():
+                if key == "status":
+                    item = _webhook_delivery_status(item)
+                elif key in ("attempt", "replay_count"):
+                    item = int(item)
+                elif key == "response_code" and item is not None:
+                    item = int(item)
+                elif key in ("next_attempt_at", "delivered_at") and item is not None:
+                    item = float(item)
+                value[key] = item
+            self.webhook_deliveries[delivery_id] = value
+        return copy.deepcopy(value)
+
+    def get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
+        for event in self.events:
+            if event.get("id") == event_id:
+                return copy.deepcopy(event)
+        return None
+
+    def stats(self) -> Dict[str, int]:
+        return {
+            "characters": len(self.characters),
+            "conversations": len(self.conversations),
+            "messages": sum(len(items) for items in self.messages.values()),
+            "memories": len(self.memories),
+            "events": len(self.events),
+        }
+
+    def hard_delete_user_data(
+        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, int]:
+        """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
+
+        ``marker`` is an optional audit event (``dsar.erased``) written by the
+        caller-supplied repository implementations that can do so atomically.
+        The in-memory store has no transaction, so it appends the marker after
+        the deletions, exactly like the previous service-level behaviour.
+
+        Concurrency: mapping collections are read through an atomic ``.copy()``
+        snapshot and the four list collections are rebuilt in place under
+        ``_list_lock`` (also taken by their writers), so a row present at the
+        snapshot is erased with the subject and a row written after the snapshot
+        is still present when the erase returns. The erase never raises on a
+        concurrent insert and never drops a row it did not select.
+        """
+
+        erased: Dict[str, int] = {}
+
+        conversation_ids = [
+            conversation_id
+            for conversation_id, conversation in self.conversations.copy().items()
+            if conversation.get("user_id") == user_id
+        ]
+
+        memory_ids = [
+            memory_id
+            for memory_id, memory in self.memories.copy().items()
+            if memory.meta.get("user_id") == user_id
+        ]
+        for memory_id in memory_ids:
+            del self.memories[memory_id]
+        erased["memories"] = len(memory_ids)
+
+        message_ids = [
+            message["id"]
+            for conversation_id in conversation_ids
+            for message in self.messages.get(conversation_id, [])
+            if message.get("id")
+        ]
+        erased["messages"] = sum(
+            len(self.messages.pop(conversation_id, []) or [])
+            for conversation_id in conversation_ids
+        )
+        for conversation_id in conversation_ids:
+            self.conversations.pop(conversation_id, None)
+        erased["conversations"] = len(conversation_ids)
+
+        # P12a rows: an episode is derived from a conversation and its links
+        # from the memories it names, so both are selected through the ids
+        # erased above. A write decision is selected through the relic it
+        # judged, and also through its own conversation/user columns: a
+        # rejected candidate was never written, so it has no memory to reach it
+        # by while still quoting the refused text.
+        erased_conversations = set(conversation_ids)
+        erased_memories = set(memory_ids)
+        with self._episode_lock:
+            episode_ids = [
+                episode_id
+                for episode_id, episode in self.episodes.copy().items()
+                if episode["conversation_id"] in erased_conversations
+            ]
+            link_count = 0
+            for episode_id in episode_ids:
+                self.episodes.pop(episode_id, None)
+                link_count += len(self.episode_memories.pop(episode_id, set()))
+        erased["episodes"] = len(episode_ids)
+        erased["episode_memories"] = link_count
+        with self._list_lock:
+            before_decisions = len(self.write_decisions)
+            self.write_decisions = [
+                row
+                for row in self.write_decisions
+                if row.get("memory_id") not in erased_memories
+                and row.get("conversation_id") not in erased_conversations
+                and row.get("user_id") != user_id
+            ]
+            erased["write_decisions"] = before_decisions - len(self.write_decisions)
+
+        block_keys = [key for key in list(self.blocks) if key[1] == user_id]
+        for key in block_keys:
+            self.blocks.discard(key)
+        erased["blocks"] = len(block_keys)
+
+        idempotency_keys = _idempotency_keys_for_user(
+            (
+                (key, value.get("response"))
+                for key, value in self.idempotency.copy().items()
+            ),
+            user_id,
+            conversation_ids,
+            message_ids,
+        )
+        for key in idempotency_keys:
+            del self.idempotency[key]
+        erased["idempotency"] = len(idempotency_keys)
+
+        with self._outbox_lock:
+            outbox_ids = [
+                row["id"]
+                for row in self.outbox
+                if _json_references_user(
+                    row.get("payload"),
+                    user_id,
+                    conversation_ids + message_ids,
+                )
+            ]
+            if outbox_ids:
+                removed = set(outbox_ids)
+                self.outbox = [
+                    row for row in self.outbox if row["id"] not in removed
+                ]
+                self.outbox_consumers = {
+                    key: value
+                    for key, value in self.outbox_consumers.items()
+                    if key[1] not in removed
+                }
+        erased["outbox"] = len(outbox_ids)
+
+        before_usage = len(self.usage_records)
+        self.usage_records = [
+            record
+            for record in self.usage_records
+            if record.get("user_id") != user_id
+            and record.get("conversation_id") not in conversation_ids
+        ]
+        erased["usage"] = before_usage - len(self.usage_records)
+
+        before_traces = len(self.turn_traces)
+        with self._trace_lock:
+            self.turn_traces = {
+                turn_id: trace
+                for turn_id, trace in self.turn_traces.items()
+                if trace.get("user_id") != user_id
+                and trace.get("conversation_id") not in conversation_ids
+            }
+        erased["traces"] = before_traces - len(self.turn_traces)
+
+        before_retrievals = len(self.turn_retrievals)
+        self.turn_retrievals = {
+            turn_id: record
+            for turn_id, record in self.turn_retrievals.items()
+            if record.get("user_id") != user_id
+            and record.get("conversation_id") not in conversation_ids
+        }
+        erased["retrievals"] = before_retrievals - len(self.turn_retrievals)
+
+        with self._list_lock:
+            job_ids = [
+                job_id
+                for job_id, job in self.jobs.copy().items()
+                if _json_references_user(
+                    job.get("payload"),
+                    user_id,
+                    conversation_ids + message_ids,
+                )
+            ]
+            for job_id in job_ids:
+                del self.jobs[job_id]
+            erased["jobs"] = len(job_ids)
+
+        webhook_erased = 0
+        for event in self.webhook_events.values():
+            if _json_references_user(
+                event.get("payload"), user_id, conversation_ids + message_ids
+            ):
+                event["payload"] = copy.deepcopy(ERASED_WEBHOOK_PAYLOAD)
+                webhook_erased += 1
+        erased["webhook_events"] = webhook_erased
+
+        relationship_keys = [
+            key for key in list(self.relationships) if key[1] == user_id
+        ]
+        for key in relationship_keys:
+            del self.relationships[key]
+        erased["relationships"] = len(relationship_keys)
+
+        with self._list_lock:
+            removed = [
+                index
+                for index, transaction in enumerate(self.transactions)
+                if transaction.get("user_id") == user_id
+            ]
+            for index in reversed(removed):
+                del self.transactions[index]
+            erased["transactions"] = len(removed)
+
+        with self._list_lock:
+            removed = [
+                index
+                for index, log in enumerate(self.moderation)
+                if log.get("reporter_id") == user_id
+            ]
+            for index in reversed(removed):
+                del self.moderation[index]
+            erased["moderation"] = len(removed)
+
+        subscription_keys = [
+            key for key in list(self.subscriptions) if key[1] == user_id
+        ]
+        for key in subscription_keys:
+            del self.subscriptions[key]
+        erased["subscriptions"] = len(subscription_keys)
+
+        prefs_keys = [
+            key for key in list(self.proactive_prefs) if key[1] == user_id
+        ]
+        for key in prefs_keys:
+            del self.proactive_prefs[key]
+        erased["proactive_prefs"] = len(prefs_keys)
+
+        with self._list_lock:
+            removed = [
+                index
+                for index, event in enumerate(self.proactive)
+                if event.get("user_id") == user_id
+            ]
+            for index in reversed(removed):
+                del self.proactive[index]
+            erased["proactive"] = len(removed)
+
+        with self._list_lock:
+            pattern_ids = [
+                pattern_id
+                for pattern_id, row in self.memory_patterns.items()
+                if row.get("user_id") == user_id
+            ]
+            for pattern_id in pattern_ids:
+                del self.memory_patterns[pattern_id]
+        erased["patterns"] = len(pattern_ids)
+
+        surviving_ids = set(self.memories.copy())
+        embedding_ids = [
+            memory_id
+            for memory_id in self.embeddings.copy()
+            if memory_id not in surviving_ids
+        ]
+        for memory_id in embedding_ids:
+            del self.embeddings[memory_id]
+        erased["embeddings"] = len(embedding_ids)
+
+        session_ids = set(conversation_ids)
+        with self._list_lock:
+            erased_event_ids = {
+                event.get("id")
+                for event in self.events
+                if event.get("type") != "dsar.erased"
+                and (
+                    event.get("session_id") in session_ids
+                    or (event.get("payload") or {}).get("user_id") == user_id
+                )
+            }
+            delivery_ids = [
+                delivery_id
+                for delivery_id, delivery in self.webhook_deliveries.copy().items()
+                if delivery.get("event_id") in erased_event_ids
+            ]
+            for delivery_id in delivery_ids:
+                del self.webhook_deliveries[delivery_id]
+            erased["webhook_deliveries"] = len(delivery_ids)
+
+            removed = [
+                index
+                for index, event in enumerate(self.events)
+                if event.get("type") != "dsar.erased"
+                and (
+                    event.get("session_id") in session_ids
+                    or (event.get("payload") or {}).get("user_id") == user_id
+                )
+            ]
+            for index in reversed(removed):
+                del self.events[index]
+            erased["events"] = len(removed)
+        if marker is not None:
+            payload = dict(marker.get("payload") or {})
+            payload["erased"] = erased
+            with self._list_lock:
+                self.events.append(
+                    {
+                        "id": marker.get("id") or ("evt_" + uuid.uuid4().hex[:16]),
+                        "session_id": marker.get("session_id"),
+                        "type": marker["type"],
+                        "payload": payload,
+                        "created_at": float(marker.get("created_at", time.time())),
+                    }
+                )
+        return erased
+
+    # -------------------------------------------------------------- embeddings
+    def save_embedding(
+        self, memory_id: str, model: str, vector: Sequence[float]
+    ) -> None:
+        self.embeddings[memory_id] = {
+            "model": model,
+            "vector": [float(value) for value in vector],
+        }
+
+    def get_embeddings(self, memory_ids: Sequence[str]) -> Dict[str, List[float]]:
+        return {
+            memory_id: list(self.embeddings[memory_id]["vector"])
+            for memory_id in memory_ids
+            if memory_id in self.embeddings
+        }
+
+    def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
+        for memory_id in memory_ids:
+            self.embeddings.pop(memory_id, None)
+
+    # ---------------------------------------------------------------- pruning
+    def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int:
+        keep = set(keep_types)
+        kept: List[Dict[str, Any]] = []
+        removed = 0
+        # Rebuild and rebind under the same lock as ``hard_delete_user_data``'s
+        # index scan/delete (#170): without it a prune landing mid-erase
+        # replaces the list the erase's indexes were computed against, so the
+        # erase deletes a row it did not select and leaves the doomed one live.
+        with self._list_lock:
+            for event in self.events:
+                if float(event.get("created_at") or 0.0) < before and event.get(
+                    "type"
+                ) not in keep:
+                    removed += 1
+                    continue
+                kept.append(event)
+            self.events = kept
+        return removed
+
+    def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int:
+        wanted = set(statuses) or {"done", "dead", "failed"}
+        kept: Dict[str, Dict[str, Any]] = {}
+        removed = 0
+        # scan and rebind under the same lock ``enqueue_job`` inserts under
+        # (#173): otherwise an insert inside the scan raises and an insert
+        # between the scan and the rebind is discarded by ``self.jobs = kept``.
+        with self._list_lock:
+            for job_id, job in self.jobs.items():
+                if float(job.get("updated_at") or 0.0) < before and job.get(
+                    "status"
+                ) in wanted:
+                    removed += 1
+                    continue
+                kept[job_id] = job
+            self.jobs = kept
+        return removed
+
+    def close(self) -> None:
+        return None
+
+
+    # ------------------------------------------------------------------ outbox
+    @contextmanager
+    def transaction(self) -> Iterator["InMemoryRepository"]:
+        """Roll back the outbox journal only.
+
+        ``outbox`` rows and ``outbox_consumers`` offsets written through this
+        adapter's outbox methods are snapshotted (deep copy) and restored when
+        the block raises. Other InMemoryRepository writes (characters, conversations,
+        memories, ...) are not part of this journal.
+        """
+
+        with self._outbox_lock:
+            events = copy.deepcopy(self.outbox)
+            offsets = copy.deepcopy(self.outbox_consumers)
+            try:
+                yield self
+            except BaseException:
+                self.outbox, self.outbox_consumers = events, offsets
+                raise
+
+    def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        stored = _normalize_outbox_event(event)
+        with self._outbox_lock:
+            self.outbox.append(copy.deepcopy(stored))
+        return copy.deepcopy(stored)
+
+    def claim_outbox_events(self, consumer: str, limit: int = 10, lease_seconds: float = 60.0,
+                            *, now: Optional[float] = None,
+                            max_attempts: Optional[int] = None) -> List[Dict[str, Any]]:
+        if not str(consumer or "").strip():
+            raise BadRequest("outbox consumer requires a name")
+        current = time.time() if now is None else float(now)
+        cap = None if max_attempts is None else max(0, int(max_attempts))
+        claimed: List[Dict[str, Any]] = []
+        with self._outbox_lock:
+            for row in self.outbox:
+                if len(claimed) >= max(0, int(limit)):
+                    break
+                if cap is not None and int(row["attempts"]) >= cap:
+                    continue
+                if row["published_at"] is not None or float(row["available_at"]) > current:
+                    continue
+                if row.get("lease_expires_at") is not None and float(row["lease_expires_at"]) > current:
+                    continue
+                row.update(
+                    attempts=int(row["attempts"]) + 1,
+                    locked_by=consumer,
+                    locked_at=current,
+                    lease_expires_at=current + float(lease_seconds),
+                )
+                claimed.append(copy.deepcopy(row))
+        return claimed
+
+    def record_outbox_offset(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        key = (str(consumer), str(event_id))
+        with self._outbox_lock:
+            if key in self.outbox_consumers:
+                return False
+            self.outbox_consumers[key] = time.time() if now is None else float(now)
+            return True
+
+    def outbox_offset_recorded(self, consumer: str, event_id: str) -> bool:
+        return (str(consumer), str(event_id)) in self.outbox_consumers
+
+    def complete_outbox_event(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        """Fenced publish: only the live lease holder may complete the event."""
+
+        current = time.time() if now is None else float(now)
+        with self._outbox_lock:
+            for row in self.outbox:
+                if row["id"] != event_id or row.get("locked_by") != consumer:
+                    continue
+                expires = row.get("lease_expires_at")
+                if expires is None or float(expires) <= current:
+                    return False
+                row.update(published_at=current, locked_by=None, locked_at=None, lease_expires_at=None)
+                return True
+        return False
+
+    def fail_outbox_event(self, consumer: str, event_id: str, *, error: str,
+                          retry_at: Optional[float] = None,
+                          now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        with self._outbox_lock:
+            for row in self.outbox:
+                if row["id"] != event_id or row.get("locked_by") != consumer:
+                    continue
+                expires = row.get("lease_expires_at")
+                if expires is None or float(expires) <= current:
+                    return False
+                row.update(
+                    last_error=str(error)[:500],
+                    available_at=current if retry_at is None else float(retry_at),
+                    locked_by=None, locked_at=None, lease_expires_at=None,
+                )
+                return True
+        return False
+
+    def replay_outbox_event(self, event_id: str, *, now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        with self._outbox_lock:
+            for row in self.outbox:
+                if row["id"] != event_id or row["published_at"] is not None:
+                    continue
+                row.update(attempts=0, last_error=None, available_at=current,
+                           locked_by=None, locked_at=None, lease_expires_at=None)
+                return True
+        return False
+
+    def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
+                           max_attempts: int = 5) -> List[Dict[str, Any]]:
+        with self._outbox_lock:
+            rows = [copy.deepcopy(row) for row in self.outbox
+                    if row["published_at"] is None]
+        if dead_letter:
+            rows = [row for row in rows if int(row["attempts"]) >= int(max_attempts)
+                    and row.get("last_error")]
+        return rows[: max(0, int(limit))]
+
+class SqliteRepository:
+    """Durable local adapter. One connection, guarded by a re-entrant lock."""
+
+    def __init__(
+        self,
+        path: str = ":memory:",
+        *,
+        apply_migrations: bool = True,
+        read_only: Optional[bool] = None,
+    ) -> None:
+        # ``read_only`` defaults to the ``apply_migrations`` negation so every
+        # existing non-migrating caller (``db plan``) keeps its read-only view
+        # (#225). ``db repair --apply`` is the one caller that needs a writable
+        # connection that still does not migrate (#339 B1).
+        if read_only is None:
+            read_only = not apply_migrations
+        if apply_migrations and read_only:
+            raise ValueError("a migrating repository cannot be read-only")
+        self.path = path
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(
+            path, check_same_thread=False, timeout=5.0
+        )
+        self._connection.row_factory = sqlite3.Row
+        # #224 review: one drift line per version per open, not per migrate.
+        self._reported_drift: set[int] = set()
+        with self._lock:
+            if path != ":memory:":
+                if apply_migrations:
+                    try:
+                        self._connection.execute("PRAGMA journal_mode=WAL")
+                    except sqlite3.OperationalError:
+                        # Another opener holds the write lock. The journal mode
+                        # is a persistent property of the file, so keep the one
+                        # already on disk instead of failing startup (#226).
+                        pass
+                elif read_only:
+                    # ``db plan`` reads a database without touching it (#225).
+                    self._connection.execute("PRAGMA query_only=ON")
+            self._connection.execute("PRAGMA foreign_keys=ON")
+            self._connection.execute("PRAGMA busy_timeout=5000")
+            if apply_migrations:
+                self._migrate()
+                # Additive bootstrap: no versioned migration yet (#8 owns that).
+                self._connection.executescript(OUTBOX_SCHEMA)
+                self._connection.executescript(USAGE_SCHEMA)
+                self._connection.executescript(TRACE_SCHEMA)
+                self._connection.executescript(RETRIEVAL_SCHEMA)
+                self._connection.executescript(PATTERN_SCHEMA)
+                self._ensure_column(
+                    "usage_records", "currency", "TEXT NOT NULL DEFAULT 'usd'"
+                )
+                self._connection.commit()
+        self._transaction_depth = 0
+
+    def _ensure_column(self, table: str, column: str, ddl: str) -> None:
+        """Add a column to a database created before the column existed.
+
+        SQLite has no ``ADD COLUMN IF NOT EXISTS``, so the presence check is
+        explicit. ``table``/``column``/``ddl`` are adapter constants, never
+        caller input.
+        """
+
+        rows = self._connection.execute(
+            "PRAGMA table_info(" + table + ")"
+        ).fetchall()
+        if column not in {str(row["name"]) for row in rows}:
+            self._connection.execute(
+                "ALTER TABLE " + table + " ADD COLUMN " + column + " " + ddl
+            )
+
+    # ------------------------------------------------------------------ schema
+    def _migrate(self) -> None:
+        """Apply every pending step under one exclusive lock (#226)."""
+
+        if not self._acquire_migration_lock(migration_lock_wait()):
+            raise MigrationLockBusy(
+                "migration lock busy: another process is migrating"
+            )
+        try:
+            self._apply_migrations()
+            self._connection.commit()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        finally:
+            self._release_migration_lock()
+        self._report_schema_drift()
+
+    def _acquire_migration_lock(self, wait: float) -> bool:
+        """``BEGIN IMMEDIATE`` retried for up to ``wait`` seconds (#226).
+
+        SQLite has no advisory lock: an immediate write transaction is the only
+        cross-process lock that makes a second migrator wait instead of
+        interleaving. The busy timeout is lowered so a poll is short, then
+        restored before the steps run.
+        """
+
+        deadline = time.monotonic() + wait
+        self._connection.execute("PRAGMA busy_timeout=250")
+        try:
+            while True:
+                try:
+                    self._connection.execute("BEGIN IMMEDIATE")
+                    return True
+                except sqlite3.OperationalError as error:
+                    message = str(error).lower()
+                    if "locked" not in message and "busy" not in message:
+                        raise
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(0.05)
+        finally:
+            self._connection.execute("PRAGMA busy_timeout=5000")
+
+    def _release_migration_lock(self) -> None:
+        """End the immediate transaction if the caller left one open."""
+
+        if self._connection.in_transaction:
+            self._connection.rollback()
+
+    def _exec_script(self, script: str) -> None:
+        """Run a DDL script one statement at a time inside the caller's transaction.
+
+        ``executescript`` commits any open transaction before it runs (sqlite3
+        docs), which would drop the migration lock between steps (#226), so the
+        loop cannot use it.
+        """
+
+        for statement in script.split(";"):
+            if statement.strip():
+                self._connection.execute(statement)
+
+    def _apply_migrations(self) -> None:
+        # #232: validate before the first statement of any kind, so a broken
+        # registry cannot leave even the ``schema_migrations`` table behind.
+        registry = steps()
+        self._connection.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)"
+        )
+        # #224: the column is added on open and is outside SCHEMA_VERSION. A
+        # database migrated before this change keeps NULL on its old rows.
+        migration_columns = {
+            row["name"]
+            for row in self._connection.execute(
+                "PRAGMA table_info(schema_migrations)"
+            )
+        }
+        if "checksum" not in migration_columns:
+            self._connection.execute(
+                "ALTER TABLE schema_migrations ADD COLUMN checksum TEXT"
+            )
+        row = self._connection.execute(
+            "SELECT MAX(version) AS version FROM schema_migrations"
+        ).fetchone()
+        current = int(row["version"] or 0) if row else 0
+        # #232: one walk over the registry. Each step carries the exact text
+        # the old ``if current < n`` block executed, so the recorded digest
+        # (``#224``) does not move. ``steps()`` re-validates before any DDL:
+        # a gap or a duplicate raises instead of skipping a version.
+        adapter = SqliteMigrationConnection(
+            self._connection.execute, self._exec_script
+        )
+        for step in registry:
+            if step.version <= current:
+                continue
+            step.up(adapter)
+            self._record_migration(step.version)
+            step.post_check(adapter)
+
+    def _record_migration(self, version: int) -> None:
+        """Store the step row with the digest of the SQL that just ran (#224)."""
+        self._connection.execute(
+            "INSERT INTO schema_migrations (version, applied_at, checksum) "
+            "VALUES (?, ?, ?)",
+            (version, time.time(), migration_checksum(MIGRATION_STEPS[version])),
+        )
+
+    def _report_schema_drift(self) -> None:
+        """One stderr line per drifted row; never repairs, never raises."""
+        for row in self._connection.execute(
+            "SELECT version, checksum FROM schema_migrations ORDER BY version"
+        ).fetchall():
+            version = int(row["version"])
+            if version in self._reported_drift:
+                continue
+            if (
+                migration_checksum_verdict(version, row["checksum"], MIGRATION_STEPS)
+                != "drift"
+            ):
+                continue
+            expected = migration_checksum(MIGRATION_STEPS[version])
+            self._reported_drift.add(version)
+            print(
+                f"schema drift: version {int(row['version'])} "
+                f"recorded {row['checksum']} expected {expected}",
+                file=sys.stderr,
+            )
+
+    def migrate(self) -> None:
+        with self._lock:
+            self._migrate()
+
+    def schema_version(self) -> int:
+        row = self._fetchone(
+            "SELECT MAX(version) AS version FROM schema_migrations"
+        )
+        return int(row["version"] or 0) if row else 0
+
+    # P06f (#8): ``db repair`` reads and repairs the ledger through these
+    # three methods, so the SQL stays in the adapter that owns the dialect.
+    def recorded_migrations(self) -> List[Dict[str, Any]]:
+        return [
+            {"version": int(row["version"]), "checksum": row["checksum"]}
+            for row in self._fetchall(
+                "SELECT version, checksum FROM schema_migrations ORDER BY version"
+            )
+        ]
+
+    def record_migration_row(
+        self, version: int, name: str, checksum: str, applied_at: float
+    ) -> None:
+        del name  # v1/v2/v3 rows carry no name column; the ledger has no name.
+        self._execute(
+            "INSERT INTO schema_migrations (version, applied_at, checksum) "
+            "VALUES (?, ?, ?) ON CONFLICT(version) DO NOTHING",
+            (int(version), float(applied_at), str(checksum)),
+        )
+
+    def set_migration_checksum(self, version: int, checksum: str) -> None:
+        self._execute_count(
+            "UPDATE schema_migrations SET checksum = ? WHERE version = ?",
+            (str(checksum), int(version)),
+        )
+
+    def _recorded_versions(self) -> Optional[List[int]]:
+        """Versions in ``schema_migrations``, or ``None`` when the table is absent.
+
+        Only a really absent table means "empty database". A table that exists
+        but cannot be read (locked, read-only, I/O error) must raise: reporting
+        it as an empty database told ``db plan`` users the opposite of the truth
+        (#225 review B1).
+        """
+
+        table = self._fetchone(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'schema_migrations'"
+        )
+        if table is None:
+            return None
+        return [
+            int(row["version"])
+            for row in self._fetchall(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            )
+        ]
+
+    def pending_migrations(self) -> List[Dict[str, Any]]:
+        """Steps ``schema_migrations`` does not record yet, ascending (#225)."""
+
+        recorded = self._recorded_versions()
+        return pending_migration_steps(() if recorded is None else recorded)
+
+    @classmethod
+    def migration_plan(cls, path: str) -> Dict[str, Any]:
+        """``{"current": int, "pending": [...]}`` without migrating or writing.
+
+        A path that does not exist yet is reported as empty instead of being
+        created, so asking what an upgrade would do cannot become a write
+        (#225).
+        """
+
+        if path != ":memory:" and not os.path.exists(path):
+            return {"current": 0, "pending": pending_migration_steps(())}
+        repository = cls(path, apply_migrations=False)
+        try:
+            recorded = repository._recorded_versions()
+        finally:
+            repository.close()
+        if recorded is None:
+            return {"current": 0, "pending": pending_migration_steps(())}
+        return {
+            "current": max(recorded, default=0),
+            "pending": pending_migration_steps(recorded),
+        }
+
+    def schema_status(self) -> Dict[str, Any]:
+        """Schema facts ``lares db check`` reports (#105)."""
+        names = {
+            row["name"]
+            for row in self._fetchall(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        version = self.schema_version()
+        return {
+            "schema_version": version,
+            "latest_version": SCHEMA_VERSION,
+            "pending_steps": max(0, SCHEMA_VERSION - version),
+            "outbox_tables": [
+                name for name in ("outbox", "outbox_consumers") if name in names
+            ],
+            # #224: one verdict per recorded step; every key above is
+            # unchanged so existing parsers keep working.
+            "migrations": [
+                {
+                    "version": int(row["version"]),
+                    "checksum": migration_checksum_verdict(
+                        row["version"], row["checksum"], MIGRATION_STEPS
+                    ),
+                }
+                for row in self._fetchall(
+                    "SELECT version, checksum FROM schema_migrations "
+                    "ORDER BY version"
+                )
+            ],
+        }
+
+    def _execute(self, sql: str, params: Sequence[Any] = ()) -> None:
+        with self._lock:
+            self._connection.execute(sql, params)
+            if not self._transaction_depth:
+                self._connection.commit()
+
+    def _execute_count(self, sql: str, params: Sequence[Any] = ()) -> int:
+        with self._lock:
+            cursor = self._connection.execute(sql, params)
+            if not self._transaction_depth:
+                self._connection.commit()
+            return max(0, cursor.rowcount)
+
+    def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
+        with self._lock:
+            return self._connection.execute(sql, params).fetchone()
+
+    def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> List[sqlite3.Row]:
+        with self._lock:
+            return self._connection.execute(sql, params).fetchall()
+
+    # -------------------------------------------------------------- characters
+    def save_character(self, character: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO characters "
+            "(id, name, card, created_at, tenant_id) VALUES (?, ?, ?, ?, ?)",
+            (
+                character["id"],
+                character["name"],
+                json.dumps(character["card"], ensure_ascii=False),
+                float(character["created_at"]),
+                character.get("tenant_id", "default"),
+            ),
+        )
+
+    @staticmethod
+    def _character_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "card": json.loads(row["card"]),
+            "created_at": row["created_at"],
+            "tenant_id": row["tenant_id"],
+        }
+
+    def get_character(
+        self, character_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT * FROM characters WHERE id = ?", (character_id,)
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM characters WHERE id = ? AND tenant_id = ?",
+                (character_id, tenant_id),
+            )
+        return self._character_from_row(row) if row else None
+
+    def list_characters(
+        self, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if tenant_id is None:
+            rows = self._fetchall("SELECT * FROM characters ORDER BY created_at ASC")
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM characters WHERE tenant_id = ? ORDER BY created_at ASC",
+                (tenant_id,),
+            )
+        return [self._character_from_row(row) for row in rows]
+
+    # ------------------------------------------------------------ conversations
+    def save_conversation(self, conversation: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO conversations "
+            "(id, character_id, user_id, branch_id, parent_id, turn, created_at, tenant_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                conversation["id"],
+                conversation["character_id"],
+                conversation["user_id"],
+                conversation["branch_id"],
+                conversation.get("parent_id"),
+                int(conversation["turn"]),
+                float(conversation["created_at"]),
+                conversation.get("tenant_id", "default"),
+            ),
+        )
+
+    @staticmethod
+    def _conversation_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "character_id": row["character_id"],
+            "user_id": row["user_id"],
+            "branch_id": row["branch_id"],
+            "parent_id": row["parent_id"],
+            "turn": int(row["turn"]),
+            "created_at": row["created_at"],
+            "tenant_id": row["tenant_id"],
+        }
+
+    def get_conversation(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM conversations WHERE id = ? AND tenant_id = ?",
+                (conversation_id, tenant_id),
+            )
+        return self._conversation_from_row(row) if row else None
+
+    def list_conversations(
+        self, character_id: Optional[str] = None, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if character_id is not None:
+            clauses.append("character_id = ?")
+            params.append(character_id)
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT * FROM conversations" + where + " ORDER BY created_at ASC",
+            params,
+        )
+        return [self._conversation_from_row(row) for row in rows]
+
+    def append_message(self, message: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO messages "
+            "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                message["id"],
+                message["conversation_id"],
+                message["role"],
+                message["text"],
+                int(message.get("turn", 0)),
+                message.get("engine"),
+                float(message["created_at"]),
+                json.dumps(message.get("meta", {}), ensure_ascii=False),
+            ),
+        )
+
+    @staticmethod
+    def _message_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "conversation_id": row["conversation_id"],
+            "role": row["role"],
+            "text": row["text"],
+            "turn": int(row["turn"]),
+            "sequence": int(row["turn"]) * 2
+            + (0 if row["role"] == "user" else 1),
+            "engine": row["engine"],
+            "created_at": row["created_at"],
+            "meta": json.loads(row["meta"] or "{}"),
+        }
+
+    def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY rowid ASC",
+            (conversation_id,),
+        )
+        return [self._message_from_row(row) for row in rows]
+
+    def replace_messages(
+        self, conversation_id: str, messages: Sequence[Dict[str, Any]]
+    ) -> None:
+        with self._lock:
+            self._connection.execute(
+                "DELETE FROM messages WHERE conversation_id = ?", (conversation_id,)
+            )
+            for message in messages:
+                self._connection.execute(
+                    "INSERT INTO messages "
+                    "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        message["id"],
+                        message["conversation_id"],
+                        message["role"],
+                        message["text"],
+                        int(message.get("turn", 0)),
+                        message.get("engine"),
+                        float(message["created_at"]),
+                        json.dumps(message.get("meta", {}), ensure_ascii=False),
+                    ),
+                )
+            self._connection.commit()
+
+    # ---------------------------------------------------------------- memories
+    def save_memory(
+        self, memory: Memory, *, require_evidence: bool = False
+    ) -> None:
+        if require_evidence:
+            _assert_evidence(memory)
+        self._execute(
+            "INSERT OR REPLACE INTO memories "
+            "(id, kind, text, importance, confidence, created_at, last_accessed_at, "
+            "last_decayed_at, branch_id, source_turn, source_id, status, keywords, "
+            "parent_id, meta, character_id, user_id, event_time, valid_from, "
+            "valid_to, superseded_by, temporal_confidence, tombstoned_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                memory.id,
+                memory.kind,
+                memory.text,
+                float(memory.importance),
+                float(memory.confidence),
+                float(memory.created_at),
+                float(memory.last_accessed_at),
+                float(memory.last_decayed_at),
+                memory.branch_id,
+                int(memory.source_turn),
+                memory.source_id,
+                memory.status,
+                json.dumps(memory.keywords, ensure_ascii=False),
+                memory.parent_id,
+                json.dumps(memory.meta, ensure_ascii=False),
+                memory.meta.get("character_id"),
+                memory.meta.get("user_id"),
+                None if memory.event_time is None else float(memory.event_time),
+                float(memory.valid_from),
+                None if memory.valid_to is None else float(memory.valid_to),
+                memory.superseded_by,
+                float(memory.temporal_confidence),
+                None if memory.tombstoned_at is None else float(memory.tombstoned_at),
+            ),
+        )
+
+    @staticmethod
+    def _memory_from_row(row: sqlite3.Row) -> Memory:
+        data = dict(row)
+        data["keywords"] = json.loads(data["keywords"] or "[]")
+        data["meta"] = json.loads(data["meta"] or "{}")
+        return Memory.from_dict(data)
+
+    def get_memory(self, memory_id: str) -> Optional[Memory]:
+        row = self._fetchone("SELECT * FROM memories WHERE id = ?", (memory_id,))
+        return self._memory_from_row(row) if row else None
+
+    def list_memories(
+        self,
+        character_id: Optional[str] = None,
+        branch: Optional[str] = None,
+        include_all: bool = False,
+        as_of: Optional[float] = None,
+    ) -> List[Memory]:
+        sql = "SELECT * FROM memories WHERE 1=1"
+        params: List[Any] = []
+        if character_id is not None:
+            sql += " AND character_id = ?"
+            params.append(character_id)
+        if branch is not None:
+            sql += " AND branch_id = ?"
+            params.append(branch)
+        if as_of is not None:
+            # Read the store as it was at ``as_of``: a relic superseded later
+            # is eligible again, and one created later is not. A tombstone is a
+            # refusal, not a window, so it is excluded at every instant;
+            # ``include_all`` is the explicit "every status" read.
+            sql += " AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)"
+            params.extend((float(as_of), float(as_of)))
+            if not include_all:
+                sql += " AND status != 'tombstoned'"
+        elif not include_all:
+            sql += " AND status = 'active'"
+        sql += " ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, importance DESC"
+        rows = self._fetchall(sql, params)
+        return [self._memory_from_row(row) for row in rows]
+
+    # ---------------------------------------------------- write decisions
+    def _replace_row(
+        self,
+        table: str,
+        columns: Sequence[str],
+        values: Sequence[Any],
+        conflict: str = "id",
+    ) -> None:
+        placeholders = ", ".join("?" for _ in columns)
+        self._execute(
+            f"INSERT OR REPLACE INTO {table} "
+            f"({', '.join(columns)}) VALUES ({placeholders})",
+            values,
+        )
+
+    def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_write_decision(decision)
+        columns = (
+            "id",
+            "tenant_id",
+            "character_id",
+            "branch_id",
+            "memory_id",
+            "conversation_id",
+            "user_id",
+            "action",
+            "reason_code",
+            "text",
+            "scores_json",
+            "supersedes",
+            "source_turn",
+            "created_at",
+        )
+        self._replace_row(
+            "write_decisions", columns, tuple(value[column] for column in columns)
+        )
+        return value
+
+    def list_write_decisions(
+        self,
+        tenant_id: Optional[str] = None,
+        action: Optional[str] = None,
+        memory_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM write_decisions WHERE 1=1"
+        params: List[Any] = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if action is not None:
+            sql += " AND action = ?"
+            params.append(action)
+        if memory_id is not None:
+            sql += " AND memory_id = ?"
+            params.append(memory_id)
+        sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.append(max(0, int(limit)))
+        rows = self._fetchall(sql, params)
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            value = dict(row)
+            value["scores"] = json.loads(value.pop("scores_json") or "{}")
+            result.append(value)
+        return result
+
+    # ------------------------------------------------------------- episodes
+    def save_episode(self, episode: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_episode(episode)
+        columns = (
+            "id",
+            "tenant_id",
+            "conversation_id",
+            "character_id",
+            "branch_id",
+            "ordinal",
+            "started_at",
+            "ended_at",
+            "turn_start",
+            "turn_end",
+            "boundary_reason",
+            "meta",
+        )
+        self._replace_row(
+            "episodes", columns, tuple(value[column] for column in columns)
+        )
+        return value
+
+    @staticmethod
+    def _episode_from_row(row: Any) -> Dict[str, Any]:
+        value = dict(row)
+        value["meta"] = json.loads(value.get("meta") or "{}")
+        return value
+
+    def get_episode(self, episode_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone("SELECT * FROM episodes WHERE id = ?", (episode_id,))
+        return self._episode_from_row(row) if row else None
+
+    def list_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM episodes WHERE conversation_id = ?"
+        params: List[Any] = [conversation_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += " ORDER BY ordinal ASC"
+        return [self._episode_from_row(row) for row in self._fetchall(sql, params)]
+
+    def delete_episodes(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> int:
+        sql = (
+            "DELETE FROM episode_memories WHERE episode_id IN "
+            "(SELECT id FROM episodes WHERE conversation_id = ?"
+        )
+        params: List[Any] = [conversation_id]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += ")"
+        self._execute(sql, params)
+        delete_sql = "DELETE FROM episodes WHERE conversation_id = ?"
+        delete_params: List[Any] = [conversation_id]
+        if tenant_id is not None:
+            delete_sql += " AND tenant_id = ?"
+            delete_params.append(tenant_id)
+        return self._execute_count(delete_sql, delete_params)
+
+    def link_episode_memory(self, episode_id: str, memory_id: str) -> None:
+        self._execute(
+            "INSERT OR IGNORE INTO episode_memories (episode_id, memory_id) "
+            "VALUES (?, ?)",
+            (episode_id, memory_id),
+        )
+
+    def list_episode_memories(self, episode_id: str) -> List[str]:
+        rows = self._fetchall(
+            "SELECT memory_id FROM episode_memories WHERE episode_id = ? "
+            "ORDER BY memory_id ASC",
+            (episode_id,),
+        )
+        return [str(row["memory_id"]) for row in rows]
+    def delete_memory(self, memory_id: str) -> bool:
+        memory_id = str(memory_id)
+        with self._lock:
+            row = self._fetchone(
+                "SELECT id FROM memories WHERE id = ?", (memory_id,)
+            )
+            if row is None:
+                return False
+            self._execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            self._execute(
+                "DELETE FROM memory_embeddings WHERE memory_id = ?",
+                (memory_id,),
+            )
+            return True
+
+    # ------------------------------------------------------------ relationships
+    def save_relationship(self, relationship: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO relationships "
+            "(character_id, user_id, affinity, level, interactions, last_interaction_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                relationship["character_id"],
+                relationship["user_id"],
+                float(relationship["affinity"]),
+                int(relationship["level"]),
+                int(relationship["interactions"]),
+                relationship.get("last_interaction_at"),
+            ),
+        )
+
+    def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM relationships WHERE character_id = ? AND user_id = ?",
+            (character_id, user_id),
+        )
+        if row is None:
+            return None
+        return {
+            "character_id": row["character_id"],
+            "user_id": row["user_id"],
+            "affinity": row["affinity"],
+            "level": int(row["level"]),
+            "interactions": int(row["interactions"]),
+            "last_interaction_at": row["last_interaction_at"],
+        }
+
+    # ------------------------------------------------------------------- state
+    def save_state(self, state: LarState) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO lar_state (lar_id, payload) VALUES (?, ?)",
+            (state.lar_id, json.dumps(state.to_dict(), ensure_ascii=False)),
+        )
+
+    def get_state(self, lar_id: str) -> Optional[LarState]:
+        row = self._fetchone("SELECT payload FROM lar_state WHERE lar_id = ?", (lar_id,))
+        if row is None:
+            return None
+        return LarState.from_dict(json.loads(row["payload"]))
+
+    # ------------------------------------------------------------------ events
+    def _insert_event(
+        self,
+        event: Dict[str, Any],
+        erased: Optional[Dict[str, int]] = None,
+    ) -> None:
+        """Write one event row without committing (caller owns the transaction)."""
+
+        payload = dict(event.get("payload") or {})
+        if erased is not None:
+            payload["erased"] = erased
+        self._connection.execute(
+            "INSERT OR REPLACE INTO events (id, session_id, type, payload, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                event.get("id") or ("evt_" + uuid.uuid4().hex[:16]),
+                event.get("session_id"),
+                event["type"],
+                json.dumps(payload, ensure_ascii=False),
+                float(event.get("created_at", time.time())),
+            ),
+        )
+
+    def append_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        value = _identified(event, "evt_")
+        with self._lock:
+            self._insert_event(value)
+            if not self._transaction_depth:
+                self._connection.commit()
+        return self.get_event(value["id"])  # type: ignore[return-value]
+
+    def get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
+        return _event_from_row(
+            self._fetchone("SELECT * FROM events WHERE id = ?", (event_id,))
+        )
+
+    def list_events(
+        self,
+        session_id: Optional[str] = None,
+        limit: int = 100,
+        owner_id: Optional[str] = None,
+        event_type: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        if owner_id is not None:
+            predicate = event_owner_predicate(
+                "?", "json_extract(payload, '$.user_id')"
+            )
+            sql = f"SELECT * FROM events WHERE {predicate}"
+            params: List[Any] = [owner_id, owner_id]
+            if event_type is not None:
+                sql += " AND type = ?"
+                params.append(event_type)
+            rows = self._fetchall(
+                f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
+            )
+        elif session_id is None:
+            if event_type is None:
+                rows = self._fetchall(
+                    "SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (int(limit),)
+                )
+            else:
+                rows = self._fetchall(
+                    "SELECT * FROM events WHERE type = ? ORDER BY rowid DESC LIMIT ?",
+                    (event_type, int(limit)),
+                )
+        else:
+            sql = "SELECT * FROM events WHERE session_id = ?"
+            params = [session_id]
+            if event_type is not None:
+                sql += " AND type = ?"
+                params.append(event_type)
+            rows = self._fetchall(
+                f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
+            )
+        return [
+            {
+                "id": row["id"],
+                "session_id": row["session_id"],
+                "type": row["type"],
+                "payload": json.loads(row["payload"] or "{}"),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    # -------------------------------------------------------------- proactive
+    def append_proactive(self, event: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO proactive_events "
+            "(id, character_id, user_id, kind, payload, decision, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                event.get("id") or ("pro_" + uuid.uuid4().hex[:16]),
+                event["character_id"],
+                event["user_id"],
+                event["kind"],
+                json.dumps(event.get("payload", {}), ensure_ascii=False),
+                json.dumps(event.get("decision", {}), ensure_ascii=False),
+                float(event.get("created_at", time.time())),
+            ),
+        )
+
+    def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT * FROM proactive_events WHERE character_id = ? "
+            "ORDER BY rowid DESC LIMIT ?",
+            (character_id, int(limit)),
+        )
+        return [
+            {
+                "id": row["id"],
+                "character_id": row["character_id"],
+                "user_id": row["user_id"],
+                "kind": row["kind"],
+                "payload": json.loads(row["payload"] or "{}"),
+                "decision": json.loads(row["decision"] or "{}"),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    # ---------------------------------------------------------------- billing
+    def save_subscription(self, subscription: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO subscriptions "
+            "(tenant_id, user_id, plan, status, expires_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                subscription.get("tenant_id", "default"),
+                subscription["user_id"],
+                subscription["plan"],
+                subscription["status"],
+                subscription.get("expires_at"),
+                float(subscription.get("updated_at", time.time())),
+            ),
+        )
+
+    def get_subscription(
+        self, user_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT * FROM subscriptions WHERE user_id = ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (user_id,),
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM subscriptions WHERE tenant_id = ? AND user_id = ?",
+                (tenant_id, user_id),
+            )
+        if row is None:
+            return None
+        return {
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "plan": row["plan"],
+            "status": row["status"],
+            "expires_at": row["expires_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def append_transaction(self, transaction: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO transactions "
+            "(id, tenant_id, user_id, sku, amount, currency, provider, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                transaction.get("id") or ("txn_" + uuid.uuid4().hex[:16]),
+                transaction.get("tenant_id", "default"),
+                transaction["user_id"],
+                transaction["sku"],
+                float(transaction["amount"]),
+                transaction.get("currency", "USD"),
+                transaction.get("provider", "internal"),
+                transaction.get("status", "succeeded"),
+                float(transaction.get("created_at", time.time())),
+            ),
+        )
+
+    def list_transactions(
+        self,
+        user_id: str,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        if tenant_id is None:
+            rows = self._fetchall(
+                "SELECT * FROM transactions WHERE user_id = ? "
+                "ORDER BY rowid DESC LIMIT ?",
+                (user_id, int(limit)),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM transactions WHERE tenant_id = ? AND user_id = ? "
+                "ORDER BY rowid DESC LIMIT ?",
+                (tenant_id, user_id, int(limit)),
+            )
+        return [
+            {
+                "id": row["id"],
+                "tenant_id": row["tenant_id"],
+                "user_id": row["user_id"],
+                "sku": row["sku"],
+                "amount": row["amount"],
+                "currency": row["currency"],
+                "provider": row["provider"],
+                "status": row["status"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    # ------------------------------------------------------------------ usage
+    def append_usage_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_usage_record(record)
+        self._execute(
+            "INSERT OR REPLACE INTO usage_records "
+            "(id, tenant_id, user_id, character_id, conversation_id, turn_id, "
+            "trace_id, attempt, provider, model, prompt_tokens, completion_tokens, "
+            "cached_tokens, reasoning_tokens, cost_micros, currency, price_version, "
+            "estimated, "
+            "status, error_class, latency_ms, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                value["id"],
+                value["tenant_id"],
+                value["user_id"],
+                value["character_id"],
+                value["conversation_id"],
+                value["turn_id"],
+                value["trace_id"],
+                value["attempt"],
+                value["provider"],
+                value["model"],
+                value["prompt_tokens"],
+                value["completion_tokens"],
+                value["cached_tokens"],
+                value["reasoning_tokens"],
+                value["cost_micros"],
+                value["currency"],
+                value["price_version"],
+                value["estimated"],
+                value["status"],
+                value["error_class"],
+                value["latency_ms"],
+                value["created_at"],
+            ),
+        )
+        return value
+
+    def list_usage_records(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses = []
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM usage_records" + where +
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [
+            {
+                "id": row["id"],
+                "tenant_id": row["tenant_id"],
+                "user_id": row["user_id"],
+                "character_id": row["character_id"],
+                "conversation_id": row["conversation_id"],
+                "turn_id": row["turn_id"],
+                "trace_id": row["trace_id"],
+                "attempt": row["attempt"],
+                "provider": row["provider"],
+                "model": row["model"],
+                "prompt_tokens": row["prompt_tokens"],
+                "completion_tokens": row["completion_tokens"],
+                "cached_tokens": row["cached_tokens"],
+                "reasoning_tokens": row["reasoning_tokens"],
+                "cost_micros": row["cost_micros"],
+                "currency": row["currency"],
+                "price_version": row["price_version"],
+                "estimated": row["estimated"],
+                "status": row["status"],
+                "error_class": row["error_class"],
+                "latency_ms": row["latency_ms"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def usage_totals(
+        self,
+        tenant_id: str,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        group_by: str = "model",
+    ) -> List[Dict[str, Any]]:
+        """Aggregate in SQL so a report never loads the whole ledger."""
+
+        key_name = str(group_by or "model")
+        if key_name not in _USAGE_GROUP_BY:
+            raise BadRequest("usage group_by must be " + _USAGE_GROUP_BY_HELP)
+        column = {
+            "model": "model",
+            "provider": "provider",
+            "status": "status",
+            "character": "COALESCE(character_id, 'unknown')",
+            # Truncate to whole seconds first: strftime() rounds a REAL
+            # timestamp to milliseconds, so a row written at 23:59:59.9996
+            # would otherwise be bucketed into the next day (#210).
+            "day": "strftime('%Y-%m-%d', CAST(created_at AS INTEGER), 'unixepoch')",
+            "month": "strftime('%Y-%m', CAST(created_at AS INTEGER), 'unixepoch')",
+        }[key_name]
+        clauses = ["tenant_id = ?"]
+        params: List[Any] = [tenant_id]
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        rows = self._fetchall(
+            "SELECT " + column + " AS group_key, COUNT(*) AS records, "
+            "COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, "
+            "COALESCE(SUM(completion_tokens), 0) AS completion_tokens, "
+            "COALESCE(SUM(cached_tokens), 0) AS cached_tokens, "
+            "COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens, "
+            "COALESCE(SUM(cost_micros), 0) AS cost_micros, "
+            "COALESCE(SUM(CASE WHEN estimated != 0 THEN 1 ELSE 0 END), 0) "
+            "AS estimated_records, "
+            "COALESCE(SUM(CASE WHEN estimated != 0 THEN cost_micros ELSE 0 END), 0) "
+            "AS estimated_cost_micros, "
+            "COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) "
+            "AS error_records, "
+            "COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0) "
+            "AS unbilled_records, "
+            "currency AS currency "
+            "FROM usage_records WHERE " + " AND ".join(clauses) + " "
+            "GROUP BY group_key, currency ORDER BY group_key, currency",
+            tuple(params),
+        )
+        return [_usage_bucket(row) for row in rows]
+
+    def list_usage_tenants(
+        self,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> List[str]:
+        clauses = []
+        params: List[Any] = []
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT DISTINCT tenant_id FROM usage_records" + where +
+            " ORDER BY tenant_id",
+            tuple(params),
+        )
+        return [str(row["tenant_id"]) for row in rows]
+
+    def list_model_prices(self) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT * FROM model_prices "
+            "ORDER BY model, effective_at, version",
+            (),
+        )
+        return [
+            {
+                "model": row["model"],
+                "version": row["version"],
+                "input_per_mtok": int(row["input_per_mtok"]),
+                "output_per_mtok": int(row["output_per_mtok"]),
+                "cached_per_mtok": int(row["cached_per_mtok"]),
+                "currency": row["currency"],
+                "effective_at": float(row["effective_at"]),
+            }
+            for row in rows
+        ]
+
+    def upsert_model_price(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = normalize_model_price(record)
+        row = self._connection.execute(
+            "SELECT * FROM model_prices WHERE model = ? AND version = ?",
+            (value["model"], value["version"]),
+        ).fetchone()
+        if row is not None:
+            existing = {
+                "model": row["model"],
+                "version": row["version"],
+                "input_per_mtok": int(row["input_per_mtok"]),
+                "output_per_mtok": int(row["output_per_mtok"]),
+                "cached_per_mtok": int(row["cached_per_mtok"]),
+                "currency": row["currency"],
+                "effective_at": float(row["effective_at"]),
+            }
+            if model_price_changed(existing, value):
+                raise BadRequest(
+                    f"model price {value['model']} version {value['version']} "
+                    "already exists with different values; publish a new version"
+                )
+            return existing
+        self._execute(
+            "INSERT INTO model_prices "
+            "(model, version, input_per_mtok, output_per_mtok, cached_per_mtok, "
+            "currency, effective_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                value["model"],
+                value["version"],
+                value["input_per_mtok"],
+                value["output_per_mtok"],
+                value["cached_per_mtok"],
+                value["currency"],
+                value["effective_at"],
+            ),
+        )
+        return value
+    def get_proactive_prefs(
+        self, *, tenant_id: str, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM proactive_prefs WHERE tenant_id = ? AND user_id = ?",
+            (str(tenant_id), str(user_id)),
+        )
+        if row is None:
+            return None
+        return {
+            "user_id": row["user_id"],
+            "tenant_id": row["tenant_id"],
+            "fatigue": float(row["fatigue"]),
+            "fatigue_updated_at": float(row["fatigue_updated_at"]),
+            "mute_until": (
+                float(row["mute_until"])
+                if row["mute_until"] is not None
+                else None
+            ),
+            "snooze_until": (
+                float(row["snooze_until"])
+                if row["snooze_until"] is not None
+                else None
+            ),
+            "last_feedback": row["last_feedback"],
+        }
+
+    def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_proactive_prefs(record)
+        self._execute(
+            "INSERT INTO proactive_prefs "
+            "(user_id, tenant_id, fatigue, fatigue_updated_at, mute_until, "
+            "snooze_until, last_feedback) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(tenant_id, user_id) DO UPDATE SET "
+            "fatigue = excluded.fatigue, "
+            "fatigue_updated_at = excluded.fatigue_updated_at, "
+            "mute_until = excluded.mute_until, "
+            "snooze_until = excluded.snooze_until, "
+            "last_feedback = excluded.last_feedback",
+            (
+                value["user_id"],
+                value["tenant_id"],
+                value["fatigue"],
+                value["fatigue_updated_at"],
+                value["mute_until"],
+                value["snooze_until"],
+                value["last_feedback"],
+            ),
+        )
+        return value
+
+    @staticmethod
+    def _memory_pattern_row(row: Any) -> Dict[str, Any]:
+        try:
+            meta = json.loads(row["meta"] or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "pattern": row["pattern"],
+            "warning": row["warning"],
+            "created_at": row["created_at"],
+            "meta": meta if isinstance(meta, dict) else {},
+        }
+
+    def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_pattern(record)
+        with self._lock:
+            row = self._fetchone(
+                "SELECT * FROM memory_patterns "
+                "WHERE tenant_id = ? AND user_id = ? AND pattern = ?",
+                _memory_pattern_key(value),
+            )
+            if row is not None:
+                return self._memory_pattern_row(row)
+            self._execute(
+                "INSERT INTO memory_patterns "
+                "(id, tenant_id, user_id, pattern, warning, created_at, meta) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    value["id"], value["tenant_id"], value["user_id"],
+                    value["pattern"], value["warning"], value["created_at"],
+                    json.dumps(value["meta"], ensure_ascii=False, sort_keys=True),
+                ),
+            )
+        return copy.deepcopy(value)
+
+    def list_memory_patterns(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        sql = "SELECT * FROM memory_patterns WHERE 1=1"
+        params: List[Any] = []
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params.append(user_id)
+        sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
+        params.append(int(limit))
+        return [self._memory_pattern_row(row) for row in self._fetchall(sql, params)]
+
+    def delete_memory_pattern(self, pattern_id: str) -> bool:
+        with self._lock:
+            existing = self._fetchone(
+                "SELECT id FROM memory_patterns WHERE id = ?", (str(pattern_id),)
+            )
+            if existing is None:
+                return False
+            self._execute("DELETE FROM memory_patterns WHERE id = ?", (str(pattern_id),))
+            return True
+
+    def usage_spend(
+        self,
+        tenant_id: str,
+        character_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        currency: Optional[str] = None,
+    ) -> int:
+        clauses = ["tenant_id = ?"]
+        params: List[Any] = [tenant_id]
+        if character_id is not None:
+            clauses.append("character_id = ?")
+            params.append(character_id)
+        if currency is not None:
+            clauses.append("currency = ?")
+            params.append(normalize_currency(currency))
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        row = self._fetchone(
+            "SELECT COALESCE(SUM(cost_micros), 0) AS total FROM usage_records "
+            "WHERE " + " AND ".join(clauses),
+            tuple(params),
+        )
+        return int(row["total"]) if row is not None else 0
+
+    # -------------------------------------------------------------- provenance
+    def _turn_trace_row(self, row: Any) -> Dict[str, Any]:
+        return {
+            "turn_id": row["turn_id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "turn": int(row["turn"]),
+            "trace_id": row["trace_id"],
+            "spans": json.loads(row["spans_json"]),
+            "prompt_hash": row["prompt_hash"],
+            "prompt_preview": row["prompt_preview"],
+            "status": row["status"],
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        self._execute(
+            "INSERT OR REPLACE INTO turn_traces "
+            "(turn_id, tenant_id, user_id, conversation_id, turn, trace_id, "
+            "spans_json, prompt_hash, prompt_preview, status, created_at, "
+            "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                value["turn_id"],
+                value["tenant_id"],
+                value["user_id"],
+                value["conversation_id"],
+                value["turn"],
+                value["trace_id"],
+                json.dumps(value["spans"], ensure_ascii=False),
+                value["prompt_hash"],
+                value["prompt_preview"],
+                value["status"],
+                value["created_at"],
+                value["updated_at"],
+            ),
+        )
+        return value
+
+    def get_turn_trace(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        clause = " WHERE turn_id = ?"
+        params: List[Any] = [str(turn_id)]
+        if tenant_id is not None:
+            clause += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone(
+            "SELECT * FROM turn_traces" + clause, tuple(params)
+        )
+        return self._turn_trace_row(row) if row is not None else None
+
+    def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_trace(trace)
+        with self.transaction():
+            existing = self.get_turn_trace(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            self.save_turn_trace(value)
+        return value
+
+    def list_turn_traces(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM turn_traces" + where +
+            " ORDER BY created_at DESC, turn_id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._turn_trace_row(row) for row in rows]
+
+    def prune_turn_traces(self, before: float) -> int:
+        with self._lock:
+            cursor = self._connection.execute(
+                "DELETE FROM turn_traces WHERE created_at < ?", (float(before),)
+            )
+            self._connection.commit()
+            return max(0, cursor.rowcount)
+
+    def _turn_retrieval_row(self, row: Any) -> Dict[str, Any]:
+        return {
+            "turn_id": row["turn_id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "turn": int(row["turn"]),
+            "query_hash": row["query_hash"],
+            "candidate_count": int(row["candidate_count"]),
+            "selected_count": int(row["selected_count"]),
+            "truncated": bool(row["truncated"]),
+            "dense": bool(row["dense"]),
+            "candidates": json.loads(row["candidates_json"]),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_retrieval(record)
+        self._execute(
+            "INSERT OR REPLACE INTO turn_retrievals "
+            "(turn_id, tenant_id, user_id, conversation_id, turn, query_hash, "
+            "candidate_count, selected_count, truncated, dense, candidates_json, "
+            "created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                value["turn_id"],
+                value["tenant_id"],
+                value["user_id"],
+                value["conversation_id"],
+                value["turn"],
+                value["query_hash"],
+                value["candidate_count"],
+                value["selected_count"],
+                1 if value["truncated"] else 0,
+                1 if value["dense"] else 0,
+                json.dumps(value["candidates"], ensure_ascii=False),
+                value["created_at"],
+                value["updated_at"],
+            ),
+        )
+        return value
+
+    def get_turn_retrieval(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        clause = " WHERE turn_id = ?"
+        params: List[Any] = [str(turn_id)]
+        if tenant_id is not None:
+            clause += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone(
+            "SELECT * FROM turn_retrievals" + clause, tuple(params)
+        )
+        return self._turn_retrieval_row(row) if row is not None else None
+
+    def list_turn_retrievals(
+        self,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM turn_retrievals" + where +
+            " ORDER BY created_at DESC, turn_id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._turn_retrieval_row(row) for row in rows]
+
+    def prune_turn_retrievals(self, before: float) -> int:
+        with self._lock:
+            cursor = self._connection.execute(
+                "DELETE FROM turn_retrievals WHERE created_at < ?",
+                (float(before),),
+            )
+            self._connection.commit()
+            return max(0, cursor.rowcount)
+
+    # ------------------------------------------------------------- moderation
+    def append_moderation(self, log: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO moderation_logs "
+            "(id, tenant_id, content_type, content_id, action, labels, reporter_id, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                log.get("id") or ("mod_" + uuid.uuid4().hex[:16]),
+                log.get("tenant_id", "default"),
+                log["content_type"],
+                log.get("content_id"),
+                log["action"],
+                json.dumps(log.get("labels", []), ensure_ascii=False),
+                log.get("reporter_id"),
+                log.get("reason"),
+                float(log.get("created_at", time.time())),
+            ),
+        )
+
+    def list_moderation(
+        self, limit: int = 100, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if tenant_id is None:
+            rows = self._fetchall(
+                "SELECT * FROM moderation_logs ORDER BY rowid DESC LIMIT ?",
+                (int(limit),),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM moderation_logs WHERE tenant_id = ? "
+                "ORDER BY rowid DESC LIMIT ?",
+                (tenant_id, int(limit)),
+            )
+        return [
+            {
+                "id": row["id"],
+                "tenant_id": row["tenant_id"],
+                "content_type": row["content_type"],
+                "content_id": row["content_id"],
+                "action": row["action"],
+                "labels": json.loads(row["labels"] or "[]"),
+                "reporter_id": row["reporter_id"],
+                "reason": row["reason"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def add_block(
+        self, user_id: str, target_id: str, tenant_id: Optional[str] = None
+    ) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO blocks "
+            "(tenant_id, user_id, target_id, created_at) VALUES (?, ?, ?, ?)",
+            (tenant_id or "default", user_id, target_id, time.time()),
+        )
+
+    def is_blocked(
+        self, user_id: str, target_id: str, tenant_id: Optional[str] = None
+    ) -> bool:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT 1 FROM blocks WHERE user_id = ? AND target_id = ?",
+                (user_id, target_id),
+            )
+        else:
+            row = self._fetchone(
+                "SELECT 1 FROM blocks "
+                "WHERE tenant_id = ? AND user_id = ? AND target_id = ?",
+                (tenant_id, user_id, target_id),
+            )
+        return row is not None
+
+    # ------------------------------------------------------------- idempotency
+    def get_idempotency(self, key: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone("SELECT * FROM idempotency_keys WHERE key = ?", (key,))
+        if row is None:
+            return None
+        expires_at = row["expires_at"]
+        if expires_at is not None and float(expires_at) < time.time():
+            self._execute("DELETE FROM idempotency_keys WHERE key = ?", (key,))
+            return None
+        keys = row.keys()
+        headers_raw = row["response_headers"] if "response_headers" in keys else None
+        try:
+            headers = json.loads(headers_raw) if headers_raw else {}
+        except (TypeError, ValueError):
+            headers = {}
+        status_code = row["status_code"] if "status_code" in keys else None
+        return {
+            "key": row["key"],
+            "method": row["method"],
+            "path": row["path"],
+            "status": int(row["status"]),
+            "response": json.loads(row["response"]),
+            "body_hash": row["body_hash"] or "",
+            "created_at": row["created_at"],
+            "expires_at": expires_at,
+            # #235 lifecycle; a v8 row read with apply_migrations=False has no
+            # such columns and stays usable through the status fallback.
+            "state": (row["state"] if "state" in keys else None) or "completed",
+            "status_code": None if status_code is None else int(status_code),
+            "response_headers": headers,
+            "owner": row["owner"] if "owner" in keys else None,
+            "lease_expires_at": (
+                row["lease_expires_at"] if "lease_expires_at" in keys else None
+            ),
+            "completed_at": row["completed_at"] if "completed_at" in keys else None,
+        }
+
+    def begin_idempotency(
+        self,
+        key: str,
+        method: str,
+        path: str,
+        body_hash: str,
+        *,
+        ttl: float,
+        lease: float,
+        owner: str,
+    ) -> Dict[str, Any]:
+        """Reserve ``key`` with one conditional insert, then classify (#235)."""
+
+        now = time.time()
+        lease_expires_at = now + float(lease)
+        params = (
+            key,
+            method,
+            path,
+            now,
+            body_hash,
+            now + float(ttl),
+            owner,
+            lease_expires_at,
+        )
+        for _ in range(3):
+            inserted = self._execute_count(
+                "INSERT INTO idempotency_keys "
+                "(key, method, path, status, response, created_at, body_hash, "
+                "expires_at, state, owner, lease_expires_at) "
+                "VALUES (?, ?, ?, 0, '{}', ?, ?, ?, 'in_flight', ?, ?) "
+                "ON CONFLICT (key) DO NOTHING",
+                params,
+            )
+            if inserted:
+                return {"outcome": "owner", "owner": owner}
+            row = self.get_idempotency(key)
+            if row is None:
+                # Deleted between the insert and the read: try the insert again.
+                continue
+            if row["method"] != method:
+                return {"outcome": "method_conflict"}
+            if row["path"] != path:
+                return {"outcome": "path_conflict"}
+            cached_hash = row.get("body_hash") or ""
+            if cached_hash and cached_hash != body_hash:
+                return {"outcome": "body_conflict"}
+            if row["state"] == "in_flight":
+                current_lease = float(row.get("lease_expires_at") or 0)
+                if current_lease > now:
+                    return {"outcome": "in_flight", "retry_after": current_lease - now}
+                claimed = self._take_over_idempotency(key, owner, lease_expires_at)
+                if claimed["outcome"] != "in_flight":
+                    return claimed
+                continue
+            if row["state"] == "failed":
+                # #235 review F1: a 5xx is transient — retry it instead of
+                # replaying it as the final answer for the key.
+                if self._retry_failed_idempotency(
+                    key, owner, now, lease_expires_at, float(ttl)
+                ):
+                    return {"outcome": "owner", "owner": owner}
+                continue
+            return {"outcome": "replay", "row": row}
+        # The key kept changing under us; fail safe and let the caller retry.
+        return {"outcome": "in_flight", "retry_after": float(lease)}
+
+    def _take_over_idempotency(
+        self, key: str, owner: str, lease_expires_at: float
+    ) -> Dict[str, Any]:
+        """Claim a reservation whose owner stopped before finalising it."""
+
+        claimed = self._execute_count(
+            "UPDATE idempotency_keys SET owner = ?, lease_expires_at = ? "
+            "WHERE key = ? AND state = 'in_flight' AND lease_expires_at <= ?",
+            (owner, lease_expires_at, key, time.time()),
+        )
+        if claimed:
+            return {"outcome": "owner", "owner": owner}
+        row = self.get_idempotency(key)
+        if row is None:
+            return {
+                "outcome": "in_flight",
+                "retry_after": max(0.0, lease_expires_at - time.time()),
+            }
+        # #235 review F2: losing the race means another request holds the row;
+        # it is still in flight, not a replayable answer (a replay here would
+        # carry status 0, which is not a valid HTTP status).
+        if row["state"] == "in_flight":
+            held_until = float(row.get("lease_expires_at") or 0)
+            return {
+                "outcome": "in_flight",
+                "retry_after": max(0.0, held_until - time.time()),
+            }
+        return {"outcome": "replay", "row": row}
+
+    def _retry_failed_idempotency(
+        self,
+        key: str,
+        owner: str,
+        now: float,
+        lease_expires_at: float,
+        ttl: float,
+    ) -> bool:
+        """Re-claim a row left ``failed`` by a 5xx so the retry re-runs (#235)."""
+
+        claimed = self._execute_count(
+            "UPDATE idempotency_keys SET state = 'in_flight', status = 0, "
+            "status_code = NULL, response = '{}', response_headers = '{}', "
+            "owner = ?, lease_expires_at = ?, completed_at = NULL, expires_at = ? "
+            "WHERE key = ? AND state = 'failed'",
+            (owner, lease_expires_at, now + float(ttl), key),
+        )
+        return claimed > 0
+
+    def finish_idempotency(
+        self,
+        key: str,
+        owner: str,
+        status: int,
+        response: Dict[str, Any],
+        headers: Dict[str, str],
+        *,
+        ttl: float,
+    ) -> bool:
+        now = time.time()
+        finished = self._execute_count(
+            "UPDATE idempotency_keys SET state = ?, status = ?, status_code = ?, "
+            "response = ?, response_headers = ?, completed_at = ?, expires_at = ? "
+            "WHERE key = ? AND state = 'in_flight' AND owner = ?",
+            (
+                "completed" if int(status) < 500 else "failed",
+                int(status),
+                int(status),
+                json.dumps(response, ensure_ascii=False),
+                json.dumps(headers, ensure_ascii=False),
+                now,
+                now + float(ttl),
+                key,
+                owner,
+            ),
+        )
+        return finished > 0
+
+    def prune_idempotency(self, before: float) -> int:
+        """Drop completed rows older than ``before``; in-flight rows stay."""
+
+        return self._execute_count(
+            "DELETE FROM idempotency_keys "
+            "WHERE completed_at IS NOT NULL AND completed_at < ?",
+            (float(before),),
+        )
+
+    def save_idempotency(
+        self,
+        key: str,
+        method: str,
+        path: str,
+        status: int,
+        response: Dict[str, Any],
+        body_hash: str = "",
+        ttl: int = 86400,
+    ) -> None:
+        now = time.time()
+        # #235 review F3: the legacy cache writer must not reset the lifecycle
+        # fields of a reservation, so it inserts a completed row and only
+        # updates rows that are not in flight.
+        self._execute(
+            "INSERT INTO idempotency_keys "
+            "(key, method, path, status, response, created_at, body_hash, "
+            "expires_at, state, status_code, response_headers, completed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, '{}', ?) "
+            "ON CONFLICT (key) DO UPDATE SET "
+            "method = excluded.method, path = excluded.path, "
+            "status = excluded.status, response = excluded.response, "
+            "created_at = excluded.created_at, body_hash = excluded.body_hash, "
+            "expires_at = excluded.expires_at, status_code = excluded.status_code, "
+            "response_headers = '{}', completed_at = excluded.completed_at "
+            "WHERE idempotency_keys.state <> 'in_flight'",
+            (
+                key,
+                method,
+                path,
+                int(status),
+                json.dumps(response, ensure_ascii=False),
+                now,
+                body_hash,
+                now + ttl,
+                int(status),
+                now,
+            ),
+        )
+
+    # ------------------------------------------------------------------- jobs
+    @staticmethod
+    def _job_from_row(row: Any) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "type": row["type"],
+            "payload": json.loads(row["payload"] or "{}"),
+            "status": row["status"],
+            "attempts": int(row["attempts"]),
+            "max_attempts": int(row["max_attempts"]),
+            "available_at": row["available_at"],
+            "locked_at": row["locked_at"],
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "priority": int(row["priority"] or 0),
+            "dead_at": row["dead_at"],
+            "last_error": row["last_error"],
+            "attempt_errors": json.loads(row["attempt_errors"] or "[]"),
+        }
+
+    def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        value = self._normalize_job(job)
+        self._execute(
+            "INSERT OR REPLACE INTO jobs "
+            "(id, tenant_id, type, payload, status, attempts, max_attempts, "
+            "available_at, locked_at, error, created_at, updated_at, "
+            "priority, dead_at, last_error, attempt_errors) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            self._job_params(value),
+        )
+        return value
+
+    def _normalize_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        now = time.time()
+        value = dict(job)
+        value.setdefault("id", "job_" + uuid.uuid4().hex[:16])
+        value.setdefault("tenant_id", "default")
+        value.setdefault("status", "pending")
+        value.setdefault("attempts", 0)
+        value.setdefault("max_attempts", 3)
+        value.setdefault("available_at", now)
+        value.setdefault("created_at", now)
+        value.setdefault("locked_at", None)
+        value.setdefault("error", None)
+        value.setdefault("priority", 0)
+        value.setdefault("dead_at", None)
+        value.setdefault("last_error", None)
+        value.setdefault("attempt_errors", [])
+        value["updated_at"] = now
+        return value
+
+    def _job_params(self, value: Dict[str, Any]) -> tuple:
+        return (
+            value["id"],
+            value["tenant_id"],
+            value["type"],
+            json.dumps(value.get("payload", {}), ensure_ascii=False),
+            value["status"],
+            int(value["attempts"]),
+            int(value["max_attempts"]),
+            float(value["available_at"]),
+            value["locked_at"],
+            value["error"],
+            float(value["created_at"]),
+            float(value["updated_at"]),
+            int(value["priority"]),
+            value["dead_at"],
+            value["last_error"],
+            json.dumps(list(value["attempt_errors"] or []), ensure_ascii=False),
+        )
+
+    def claim_job(
+        self,
+        now: float,
+        lease: float = 300,
+        skip_tenants: Sequence[str] = (),
+    ) -> Optional[Dict[str, Any]]:
+        # Tenants are skipped in the query, before the LIMIT: filtering the
+        # winner out afterwards would have skipped the job and returned
+        # nothing while other tenants' work sat in the same batch (#58).
+        skipped = [str(tenant) for tenant in skip_tenants]
+        filter_sql = ""
+        if skipped:
+            # COALESCE(NULLIF(...)) because the worker treats a missing or empty
+            # tenant as "default" while a row can still carry "": without this
+            # the empty-tenant backlog is never matched by the skip and the
+            # rotation is bypassed for it (#58 review, F2).
+            filter_sql = (
+                " AND COALESCE(NULLIF(tenant_id, ''), 'default') NOT IN ("
+                + ", ".join("?" for _ in skipped)
+                + ")"
+            )
+        # aging_sql_params binds `available_at <= ?` too (its first element is
+        # `now`), so the tenant placeholders go between that and the three
+        # aging ones; appending them at the end shifts every binding.
+        aging = aging_sql_params(now)
+        parameters = (aging[0], *skipped, *aging[1:])
+        with self._lock:
+            row = self._fetchone(
+                "SELECT * FROM jobs WHERE status = 'pending' "
+                "AND available_at <= ?" + filter_sql + " "
+                "ORDER BY (priority + MIN(?, MAX(0.0, (? - created_at) / ?))) "
+                "DESC, available_at ASC, created_at ASC LIMIT 1",
+                parameters,
+            )
+            if row is None:
+                return None
+            self._execute(
+                "UPDATE jobs SET status = 'running', locked_at = ?, "
+                "attempts = attempts + 1, updated_at = ? WHERE id = ?",
+                (now, now, row["id"]),
+            )
+            updated = self._fetchone(
+                "SELECT * FROM jobs WHERE id = ?", (row["id"],)
+            )
+            return self._job_from_row(updated) if updated else None
+
+    def complete_job(self, job_id: str) -> None:
+        self._execute(
+            "UPDATE jobs SET status = 'done', locked_at = NULL, updated_at = ? "
+            "WHERE id = ?",
+            (time.time(), job_id),
+        )
+
+    def fail_job(self, job_id: str, error: str, retry_at: float) -> None:
+        with self._lock:
+            row = self._fetchone(
+                "SELECT * FROM jobs WHERE id = ?", (job_id,)
+            )
+            if row is None:
+                return
+            now = time.time()
+            history = json.loads(row["attempt_errors"] or "[]")
+            history.append(
+                {"attempt": int(row["attempts"] or 0), "at": now, "error": error}
+            )
+            encoded = json.dumps(history, ensure_ascii=False)
+            if int(row["attempts"]) >= int(row["max_attempts"]):
+                self._execute(
+                    "UPDATE jobs SET status = 'dead', error = ?, last_error = ?, "
+                    "dead_at = ?, attempt_errors = ?, locked_at = NULL, "
+                    "updated_at = ? WHERE id = ?",
+                    (error, error, now, encoded, now, job_id),
+                )
+            else:
+                self._execute(
+                    "UPDATE jobs SET status = 'pending', error = ?, last_error = ?, "
+                    "attempt_errors = ?, available_at = ?, dead_at = NULL, "
+                    "locked_at = NULL, updated_at = ? WHERE id = ?",
+                    (error, error, encoded, retry_at, now, job_id),
+                )
+
+    def recover_stale_jobs(self, now: float, lease: float = 300) -> int:
+        cutoff = now - lease
+        with self._lock:
+            row = self._fetchone(
+                "SELECT COUNT(*) AS n FROM jobs WHERE status = 'running' "
+                "AND (locked_at IS NULL OR locked_at < ?)",
+                (cutoff,),
+            )
+            self._execute(
+                "UPDATE jobs SET status = 'pending', locked_at = NULL, "
+                "updated_at = ? WHERE status = 'running' "
+                "AND (locked_at IS NULL OR locked_at < ?)",
+                (now, cutoff),
+            )
+            return int(row["n"] or 0) if row else 0
+
+    def replay_dead_jobs(
+        self,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+    ) -> int:
+        if limit <= 0:
+            return 0
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            # ``CAST(? AS TEXT)`` rather than a bare ``? IS NULL``: Postgres
+            # cannot infer the type of an untyped NULL parameter, and CAST is
+            # spelled the same way on both engines.
+            return self._execute_count(
+                "UPDATE jobs SET status = 'pending', attempts = 0, "
+                "dead_at = NULL, locked_at = NULL, available_at = ?, "
+                "updated_at = ? WHERE id IN ("
+                "SELECT id FROM jobs WHERE status = 'dead' "
+                "AND (CAST(? AS TEXT) IS NULL OR tenant_id = CAST(? AS TEXT)) "
+                "ORDER BY dead_at ASC, id ASC LIMIT ?)",
+                (now, now, tenant_id, tenant_id, int(limit)),
+            )
+
+    def job_stats(self, tenant_id: Optional[str] = None) -> Dict[str, int]:
+        # The filter is part of every query rather than applied afterwards, so
+        # `--tenant` narrows each number including the dead-letter count, and
+        # a filtered read never counts another tenant's rows (#58).
+        parameters: List[Any] = []
+        filtered = ""
+        if tenant_id is not None:
+            filtered = " WHERE tenant_id = ?"
+            parameters.append(tenant_id)
+        stats = {
+            row["status"]: int(row["n"])
+            for row in self._fetchall(
+                "SELECT status, COUNT(*) AS n FROM jobs" + filtered
+                + " GROUP BY status",
+                tuple(parameters),
+            )
+        }
+        # Pending depth per priority and per tenant, matching the in-memory
+        # adapter key for key (#58).
+        for row in self._fetchall(
+            "SELECT priority, COUNT(*) AS n FROM jobs "
+            "WHERE status = 'pending'"
+            + (" AND tenant_id = ?" if tenant_id is not None else "")
+            + " GROUP BY priority",
+            tuple(parameters),
+        ):
+            stats[f"priority:{int(row['priority'] or 0)}"] = int(row["n"])
+        for row in self._fetchall(
+            "SELECT tenant_id, COUNT(*) AS n FROM jobs "
+            "WHERE status = 'pending'"
+            + (" AND tenant_id = ?" if tenant_id is not None else "")
+            + " GROUP BY tenant_id",
+            tuple(parameters),
+        ):
+            stats[f"tenant:{row['tenant_id']}"] = int(row["n"])
+        return stats
+
+    def job_aging(
+        self, tenant_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        # Timestamps rather than ages: an age computed here would freeze at
+        # query time and could only be tested by sleeping. The caller decides
+        # what "now" is, so a test can move the clock instead (#58).
+        parameters: List[Any] = []
+        where = "status = 'pending'"
+        if tenant_id is not None:
+            where += " AND tenant_id = ?"
+            parameters.append(tenant_id)
+        rows = self._fetchall(
+            "SELECT priority, MIN(created_at) AS oldest, COUNT(*) AS n "
+            f"FROM jobs WHERE {where} GROUP BY priority",
+            tuple(parameters),
+        )
+        # MIN() comes back as Decimal on Postgres and as float on SQLite; the
+        # contract is a float on every adapter, so normalise here rather than
+        # at each call site.
+        by_priority = {
+            str(int(row["priority"] or 0)): float(row["oldest"]) for row in rows
+        }
+        pending = sum(int(row["n"]) for row in rows)
+        return {
+            "oldest_pending": min(by_priority.values()) if by_priority else None,
+            "by_priority": by_priority,
+            "pending_total": pending,
+        }
+
+    def list_jobs(
+        self,
+        limit: int = 50,
+        status: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        # The tenant is part of the query, so LIMIT applies to that tenant's
+        # rows: filtering after the LIMIT let another tenant's dead letters
+        # fill the page and hid this tenant's rows from it (#369).
+        conditions = []
+        parameters: List[Any] = []
+        if status is not None:
+            conditions.append("status = ?")
+            parameters.append(status)
+        if tenant_id is not None:
+            conditions.append("tenant_id = ?")
+            parameters.append(tenant_id)
+        where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+        rows = self._fetchall(
+            f"SELECT * FROM jobs{where} ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*parameters, int(limit)),
+        )
+        return [self._job_from_row(row) for row in rows]
+
+    # --------------------------------------------------------------- webhooks
+    def record_webhook_event(
+        self,
+        provider: str,
+        event_id: str,
+        tenant_id: str,
+        event_type: str,
+        payload: Dict[str, Any],
+    ) -> bool:
+        now = time.time()
+        with self._lock:
+            cursor = self._connection.execute(
+                "INSERT INTO webhook_events "
+                "(id, provider, event_id, tenant_id, type, payload, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(provider, event_id) DO NOTHING",
+                (
+                    "wh_" + uuid.uuid4().hex[:16],
+                    provider,
+                    event_id,
+                    tenant_id,
+                    event_type,
+                    json.dumps(payload, ensure_ascii=False),
+                    "processed",
+                    now,
+                ),
+            )
+            self._connection.commit()
+            return cursor.rowcount > 0
+
+    def list_webhook_events(
+        self, limit: int = 50, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        if tenant_id is None:
+            rows = self._fetchall(
+                "SELECT * FROM webhook_events ORDER BY created_at DESC, id DESC LIMIT ?",
+                (int(limit),),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM webhook_events WHERE tenant_id = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (tenant_id, int(limit)),
+            )
+        return [
+            {
+                "id": row["id"],
+                "provider": row["provider"],
+                "event_id": row["event_id"],
+                "tenant_id": row["tenant_id"],
+                "type": row["type"],
+                "payload": json.loads(row["payload"] or "{}"),
+                "status": row["status"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    # ------------------------------------------------------- outbound webhooks
+    def save_webhook_endpoint(
+        self, endpoint: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        endpoint_id = endpoint.get("id")
+        existing = self.get_webhook_endpoint(endpoint_id) if endpoint_id else None
+        if endpoint_id is None:
+            endpoint_id = "whe_" + uuid.uuid4().hex[:16]
+        url = _validate_webhook_url(
+            endpoint.get("url", existing.get("url") if existing else "")
+        )
+        secret = endpoint.get("secret", existing.get("secret") if existing else None)
+        if not secret:
+            raise BadRequest("webhook endpoint needs a signing secret")
+        events = _normalize_webhook_events(
+            endpoint.get("events", existing.get("events") if existing else None)
+        )
+        value = {
+            "id": endpoint_id,
+            "tenant_id": endpoint.get(
+                "tenant_id",
+                existing.get("tenant_id", "default") if existing else "default",
+            ),
+            "url": url,
+            "secret_hash": hashlib.sha256(secret.encode("utf-8")).hexdigest(),
+            "secret": secret,
+            "events": events,
+            "active": bool(
+                endpoint.get(
+                    "active", existing.get("active", True) if existing else True
+                )
+            ),
+            "created_at": float(
+                existing.get("created_at", time.time())
+                if existing
+                else endpoint.get("created_at", time.time())
+            ),
+        }
+        self._execute(
+            "INSERT INTO webhook_endpoints "
+            "(id, tenant_id, url, secret_hash, secret, events, active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET tenant_id = excluded.tenant_id, "
+            "url = excluded.url, secret_hash = excluded.secret_hash, "
+            "secret = excluded.secret, events = excluded.events, "
+            "active = excluded.active",
+            (
+                value["id"],
+                value["tenant_id"],
+                value["url"],
+                value["secret_hash"],
+                value["secret"],
+                json.dumps(value["events"], ensure_ascii=False),
+                1 if value["active"] else 0,
+                value["created_at"],
+            ),
+        )
+        return _public_webhook_endpoint(value)
+
+    def get_webhook_endpoint(self, endpoint_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM webhook_endpoints WHERE id = ?", (endpoint_id,)
+        )
+        return _webhook_endpoint_from_row(row, include_secret=True) if row else None
+
+    def list_webhook_endpoints(
+        self,
+        tenant_id: Optional[str] = None,
+        active: Optional[bool] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if active is not None:
+            clauses.append("active = ?")
+            params.append(1 if active else 0)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT * FROM webhook_endpoints"
+            + where
+            + " ORDER BY created_at ASC, id ASC LIMIT ?",
+            (*params, int(limit)),
+        )
+        return [
+            _webhook_endpoint_from_row(row, include_secret=False) for row in rows
+        ]
+
+    def create_webhook_delivery(
+        self, delivery: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        endpoint_id = delivery.get("endpoint_id")
+        event_id = delivery.get("event_id")
+        if not endpoint_id or not event_id:
+            raise BadRequest("webhook delivery needs an endpoint and an event")
+        key = delivery.get("idempotency_key") or delivery_key(endpoint_id, event_id)
+        existing = self._fetchone(
+            "SELECT * FROM webhook_deliveries WHERE idempotency_key = ?", (key,)
+        )
+        if existing is not None:
+            return _webhook_delivery_from_row(existing)
+        created_at = float(delivery.get("created_at", time.time()))
+        value = {
+            "id": delivery.get("id") or ("whd_" + key[:24]),
+            "endpoint_id": endpoint_id,
+            "event_id": event_id,
+            "idempotency_key": key,
+            "attempt": int(delivery.get("attempt", 0)),
+            "status": _webhook_delivery_status(delivery.get("status", "pending")),
+            "response_code": delivery.get("response_code"),
+            "response_snippet": str(delivery.get("response_snippet") or ""),
+            "next_attempt_at": delivery.get("next_attempt_at", created_at),
+            "created_at": created_at,
+            "delivered_at": delivery.get("delivered_at"),
+            "replay_count": int(delivery.get("replay_count", 0)),
+        }
+        self._execute(
+            "INSERT INTO webhook_deliveries "
+            "(id, endpoint_id, event_id, idempotency_key, attempt, status, "
+            "response_code, response_snippet, next_attempt_at, created_at, "
+            "delivered_at, replay_count) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(idempotency_key) DO NOTHING",
+            (
+                value["id"],
+                value["endpoint_id"],
+                value["event_id"],
+                value["idempotency_key"],
+                value["attempt"],
+                value["status"],
+                value["response_code"],
+                value["response_snippet"],
+                value["next_attempt_at"],
+                value["created_at"],
+                value["delivered_at"],
+                value["replay_count"],
+            ),
+        )
+        row = self._fetchone(
+            "SELECT * FROM webhook_deliveries WHERE idempotency_key = ?", (key,)
+        )
+        if row is None:
+            raise BadRequest("could not store webhook delivery")
+        return _webhook_delivery_from_row(row)
+
+    def get_webhook_delivery(self, delivery_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM webhook_deliveries WHERE id = ?", (delivery_id,)
+        )
+        return _webhook_delivery_from_row(row) if row else None
+
+    def list_webhook_deliveries(
+        self,
+        tenant_id: Optional[str] = None,
+        status: Optional[str] = None,
+        endpoint_id: Optional[str] = None,
+        since: Optional[float] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tenant_id is not None:
+            clauses.append("e.tenant_id = ?")
+            params.append(tenant_id)
+        if status is not None:
+            clauses.append("d.status = ?")
+            params.append(status)
+        if endpoint_id is not None:
+            clauses.append("d.endpoint_id = ?")
+            params.append(endpoint_id)
+        if since is not None:
+            clauses.append("d.created_at >= ?")
+            params.append(float(since))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT d.* FROM webhook_deliveries d "
+            "JOIN webhook_endpoints e ON e.id = d.endpoint_id"
+            + where
+            + " ORDER BY d.created_at ASC, d.id ASC LIMIT ?",
+            (*params, int(limit)),
+        )
+        return [_webhook_delivery_from_row(row) for row in rows]
+
+    def update_webhook_delivery(
+        self, delivery_id: str, **fields: Any
+    ) -> Dict[str, Any]:
+        allowed = {
+            "attempt",
+            "status",
+            "response_code",
+            "response_snippet",
+            "next_attempt_at",
+            "delivered_at",
+            "replay_count",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise BadRequest(f"unknown webhook delivery fields: {sorted(unknown)}")
+        if self.get_webhook_delivery(delivery_id) is None:
+            raise BadRequest(f"webhook delivery {delivery_id} not found")
+        if "status" in fields:
+            _webhook_delivery_status(fields["status"])
+        if not fields:
+            return self.get_webhook_delivery(delivery_id)  # type: ignore[return-value]
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        self._execute(
+            f"UPDATE webhook_deliveries SET {assignments} WHERE id = ?",
+            (*fields.values(), delivery_id),
+        )
+        return self.get_webhook_delivery(delivery_id)  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------- meta
+    def stats(self) -> Dict[str, int]:
+        def count(table: str) -> int:
+            row = self._fetchone(f"SELECT COUNT(*) AS n FROM {table}")
+            return int(row["n"]) if row else 0
+
+        return {
+            "characters": count("characters"),
+            "conversations": count("conversations"),
+            "messages": count("messages"),
+            "memories": count("memories"),
+            "events": count("events"),
+        }
+
+    def hard_delete_user_data(
+        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, int]:
+        """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
+
+        The deletes, the cached-response and outbox sweeps, and the optional
+        ``marker`` event share one SQLite transaction: either every table is
+        erased and the audit marker lands, or any failure rolls the whole erase
+        back. ``marker["payload"]`` gets the per-table ``erased`` counts
+        attached before it is stored.
+        """
+
+        statements = (
+            (
+                "usage",
+                "DELETE FROM usage_records WHERE user_id = ? OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id, user_id),
+            ),
+            (
+                "traces",
+                "DELETE FROM turn_traces WHERE user_id = ? OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id, user_id),
+            ),
+            (
+                "retrievals",
+                "DELETE FROM turn_retrievals WHERE user_id = ? OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id, user_id),
+            ),
+            (
+                "patterns",
+                "DELETE FROM memory_patterns WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "embeddings",
+                "DELETE FROM memory_embeddings WHERE memory_id IN "
+                "(SELECT id FROM memories "
+                "WHERE json_extract(meta, '$.user_id') = ?)",
+                (user_id,),
+            ),
+            (
+                "webhook_deliveries",
+                "DELETE FROM webhook_deliveries WHERE event_id IN "
+                "(SELECT id FROM events WHERE type != 'dsar.erased' AND "
+                + event_owner_predicate("?", "json_extract(payload, '$.user_id')")
+                + ")",
+                (user_id, user_id),
+            ),
+            (
+                "events",
+                "DELETE FROM events WHERE type != 'dsar.erased' AND "
+                + event_owner_predicate("?", "json_extract(payload, '$.user_id')"),
+                (user_id, user_id),
+            ),
+            (
+                "episode_memories",
+                "DELETE FROM episode_memories WHERE episode_id IN "
+                "(SELECT id FROM episodes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?))",
+                (user_id,),
+            ),
+            (
+                "episodes",
+                "DELETE FROM episodes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "write_decisions",
+                "DELETE FROM write_decisions WHERE user_id = ? OR "
+                "conversation_id IN (SELECT id FROM conversations "
+                "WHERE user_id = ?) OR memory_id IN "
+                "(SELECT id FROM memories "
+                "WHERE json_extract(meta, '$.user_id') = ?)",
+                (user_id, user_id, user_id),
+            ),
+            (
+                "messages",
+                "DELETE FROM messages WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "conversations",
+                "DELETE FROM conversations WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "memories",
+                "DELETE FROM memories WHERE json_extract(meta, '$.user_id') = ?",
+                (user_id,),
+            ),
+            (
+                "relationships",
+                "DELETE FROM relationships WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "transactions",
+                "DELETE FROM transactions WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "moderation",
+                "DELETE FROM moderation_logs WHERE reporter_id = ?",
+                (user_id,),
+            ),
+            (
+                "blocks",
+                "DELETE FROM blocks WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "proactive_prefs",
+                "DELETE FROM proactive_prefs WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "subscriptions",
+                "DELETE FROM subscriptions WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "proactive",
+                "DELETE FROM proactive_events WHERE user_id = ?",
+                (user_id,),
+            ),
+        )
+
+        erased: Dict[str, int] = {}
+        with self._lock:
+            try:
+                conversation_ids = [
+                    row["id"]
+                    for row in self._connection.execute(
+                        "SELECT id FROM conversations WHERE user_id = ?",
+                        (user_id,),
+                    )
+                ]
+                message_ids = [
+                    row["id"]
+                    for row in self._connection.execute(
+                        "SELECT id FROM messages WHERE conversation_id IN "
+                        "(SELECT id FROM conversations WHERE user_id = ?)",
+                        (user_id,),
+                    )
+                ]
+                for name, sql, params in statements:
+                    cursor = self._connection.execute(sql, params)
+                    erased[name] = max(0, cursor.rowcount)
+                entries = []
+                for row in self._connection.execute(
+                    "SELECT key, response FROM idempotency_keys"
+                ):
+                    try:
+                        response = json.loads(row["response"])
+                    except (TypeError, ValueError):
+                        # Keep rows that cannot be inspected: erase must never
+                        # delete another user's cache because of bad JSON.
+                        continue
+                    entries.append((row["key"], response))
+                keys = _idempotency_keys_for_user(
+                    entries, user_id, conversation_ids, message_ids
+                )
+                for key in keys:
+                    self._connection.execute(
+                        "DELETE FROM idempotency_keys WHERE key = ?", (key,)
+                    )
+                erased["idempotency"] = len(keys)
+                outbox_ids = []
+                has_outbox = self._connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'outbox'"
+                ).fetchone() is not None
+                if has_outbox:
+                    for row in self._connection.execute(
+                        "SELECT id, payload FROM outbox"
+                    ):
+                        try:
+                            payload = json.loads(row["payload"] or "{}")
+                        except (TypeError, ValueError):
+                            continue
+                        if _json_references_user(
+                            payload, user_id, conversation_ids + message_ids
+                        ):
+                            outbox_ids.append(row["id"])
+                    has_offsets = self._connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                        "AND name = 'outbox_consumers'"
+                    ).fetchone() is not None
+                    for event_id in outbox_ids:
+                        self._connection.execute(
+                            "DELETE FROM outbox WHERE id = ?", (event_id,)
+                        )
+                        if has_offsets:
+                            self._connection.execute(
+                                "DELETE FROM outbox_consumers "
+                                "WHERE event_id = ?",
+                                (event_id,),
+                            )
+                erased["outbox"] = len(outbox_ids)
+                job_ids = []
+                has_jobs = self._connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'jobs'"
+                ).fetchone() is not None
+                if has_jobs:
+                    for row in self._connection.execute(
+                        "SELECT id, payload FROM jobs"
+                    ):
+                        try:
+                            payload = json.loads(row["payload"] or "{}")
+                        except (TypeError, ValueError):
+                            # Keep rows that cannot be inspected: erase must
+                            # never delete a job on unreadable JSON, exactly
+                            # like the outbox sweep above.
+                            continue
+                        if _json_references_user(
+                            payload, user_id, conversation_ids + message_ids
+                        ):
+                            job_ids.append(row["id"])
+                    for job_id in job_ids:
+                        self._connection.execute(
+                            "DELETE FROM jobs WHERE id = ?", (job_id,)
+                        )
+                erased["jobs"] = len(job_ids)
+                webhook_stub = json.dumps(ERASED_WEBHOOK_PAYLOAD, ensure_ascii=False)
+                webhook_erased = 0
+                has_webhooks = self._connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'webhook_events'"
+                ).fetchone() is not None
+                if has_webhooks:
+                    for row in self._connection.execute(
+                        "SELECT id, payload FROM webhook_events"
+                    ):
+                        try:
+                            payload = json.loads(row["payload"] or "{}")
+                        except (TypeError, ValueError):
+                            # Keep rows that cannot be inspected: erase must
+                            # never rewrite a delivery it cannot attribute,
+                            # exactly like the outbox sweep above.
+                            continue
+                        if _json_references_user(
+                            payload, user_id, conversation_ids + message_ids
+                        ):
+                            self._connection.execute(
+                                "UPDATE webhook_events SET payload = ? "
+                                "WHERE id = ?",
+                                (webhook_stub, row["id"]),
+                            )
+                            webhook_erased += 1
+                erased["webhook_events"] = webhook_erased
+                if marker is not None:
+                    self._insert_event(marker, erased)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        return erased
+
+    # -------------------------------------------------------------- embeddings
+    def save_embedding(
+        self, memory_id: str, model: str, vector: Sequence[float]
+    ) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO memory_embeddings "
+            "(memory_id, model, vector, updated_at) VALUES (?, ?, ?, ?)",
+            (
+                memory_id,
+                model,
+                json.dumps([float(value) for value in vector]),
+                time.time(),
+            ),
+        )
+
+    def get_embeddings(self, memory_ids: Sequence[str]) -> Dict[str, List[float]]:
+        result: Dict[str, List[float]] = {}
+        ids = list(dict.fromkeys(memory_ids))
+        for start in range(0, len(ids), 100):
+            chunk = ids[start : start + 100]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = self._fetchall(
+                f"SELECT memory_id, vector FROM memory_embeddings "
+                f"WHERE memory_id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for row in rows:
+                try:
+                    result[row["memory_id"]] = [
+                        float(value) for value in json.loads(row["vector"])
+                    ]
+                except (ValueError, TypeError):  # pragma: no cover - corrupt row
+                    continue
+        return result
+
+    def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
+        ids = list(dict.fromkeys(memory_ids))
+        for start in range(0, len(ids), 100):
+            chunk = ids[start : start + 100]
+            placeholders = ", ".join("?" for _ in chunk)
+            self._execute(
+                f"DELETE FROM memory_embeddings WHERE memory_id IN ({placeholders})",
+                tuple(chunk),
+            )
+
+    # ---------------------------------------------------------------- pruning
+    def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int:
+        keep = [str(item) for item in keep_types]
+        with self._lock:
+            cursor = self._connection.execute(
+                "DELETE FROM events WHERE created_at < ? "
+                "AND type NOT IN ("
+                + ", ".join("?" for _ in keep or ["__none__"])
+                + ")",
+                (float(before), *(keep or ["__none__"])),
+            )
+            self._connection.commit()
+            return max(0, cursor.rowcount)
+
+    def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int:
+        wanted = [str(item) for item in statuses] or ["done", "dead", "failed"]
+        with self._lock:
+            cursor = self._connection.execute(
+                "DELETE FROM jobs WHERE updated_at < ? AND status IN ("
+                + ", ".join("?" for _ in wanted)
+                + ")",
+                (float(before), *wanted),
+            )
+            self._connection.commit()
+            return max(0, cursor.rowcount)
+
+    @contextmanager
+    def transaction(self) -> Iterator["SqliteRepository"]:
+        with self._lock:
+            if self._transaction_depth:
+                raise RuntimeError("nested repository transactions are not supported")
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._transaction_depth = 1
+            try:
+                yield self
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+            finally:
+                self._transaction_depth = 0
+
+    def _sqlite_run(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
+        with self._lock:
+            cursor = self._connection.execute(sql, params)
+            if not self._transaction_depth:
+                self._connection.commit()
+            return cursor
+
+    def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        stored = _normalize_outbox_event(event)
+        sql = (
+            "INSERT OR REPLACE INTO outbox (" + ", ".join(OUTBOX_FIELDS) + ") "
+            "VALUES (" + ", ".join("?" for _ in OUTBOX_FIELDS) + ")"
+        )
+        params = tuple(
+            json.dumps(stored[field], ensure_ascii=False)
+            if field == "payload" else stored[field]
+            for field in OUTBOX_FIELDS
+        )
+        if self._transaction_depth:
+            self._sqlite_run(sql, params)
+        else:
+            with self.transaction():
+                self._sqlite_run(sql, params)
+        return stored
+
+    def claim_outbox_events(self, consumer: str, limit: int = 10, lease_seconds: float = 60.0,
+                            *, now: Optional[float] = None,
+                            max_attempts: Optional[int] = None) -> List[Dict[str, Any]]:
+        if not str(consumer or "").strip():
+            raise BadRequest("outbox consumer requires a name")
+        if self._transaction_depth:
+            raise RuntimeError("cannot claim outbox events inside a transaction")
+        current = time.time() if now is None else float(now)
+        cap = None if max_attempts is None else max(0, int(max_attempts))
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                ids = [
+                    row["id"] for row in self._connection.execute(
+                        "SELECT id FROM outbox WHERE published_at IS NULL "
+                        "AND available_at <= ? "
+                        "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
+                        + ("" if cap is None else "AND attempts < ? ")
+                        + "ORDER BY available_at, id LIMIT ?",
+                        (current, current)
+                        + (() if cap is None else (cap,))
+                        + (max(0, int(limit)),),
+                    ).fetchall()
+                ]
+                claimed = []
+                for event_id in ids:
+                    self._connection.execute(
+                        "UPDATE outbox SET attempts = attempts + 1, locked_by = ?, "
+                        "locked_at = ?, lease_expires_at = ? WHERE id = ?",
+                        (consumer, current, current + float(lease_seconds), event_id),
+                    )
+                    row = self._connection.execute(
+                        "SELECT * FROM outbox WHERE id = ?", (event_id,)
+                    ).fetchone()
+                    value = dict(row)
+                    value["payload"] = json.loads(value["payload"] or "{}")
+                    value["attempts"] = int(value["attempts"])
+                    claimed.append(value)
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+        return claimed
+
+    def record_outbox_offset(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        cursor = self._sqlite_run(
+            "INSERT OR IGNORE INTO outbox_consumers "
+            "(consumer, event_id, consumed_at) VALUES (?, ?, ?)",
+            (str(consumer), str(event_id), time.time() if now is None else float(now)),
+        )
+        return max(0, cursor.rowcount) > 0
+
+    def outbox_offset_recorded(self, consumer: str, event_id: str) -> bool:
+        return self._fetchone(
+            "SELECT 1 FROM outbox_consumers WHERE consumer = ? AND event_id = ?",
+            (str(consumer), str(event_id)),
+        ) is not None
+
+    def complete_outbox_event(self, consumer: str, event_id: str, *, now: Optional[float] = None) -> bool:
+        """Fenced publish: only the live lease holder may complete the event."""
+
+        cursor = self._sqlite_run(
+            "UPDATE outbox SET published_at = ?, locked_by = NULL, locked_at = NULL, "
+            "lease_expires_at = NULL WHERE id = ? AND locked_by = ? "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at > ?",
+            (time.time() if now is None else float(now), str(event_id), str(consumer),
+             time.time() if now is None else float(now)),
+        )
+        return max(0, cursor.rowcount) > 0
+
+    def fail_outbox_event(self, consumer: str, event_id: str, *, error: str,
+                          retry_at: Optional[float] = None,
+                          now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        cursor = self._sqlite_run(
+            "UPDATE outbox SET last_error = ?, available_at = ?, locked_by = NULL, "
+            "locked_at = NULL, lease_expires_at = NULL "
+            "WHERE id = ? AND locked_by = ? "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at > ?",
+            (str(error)[:500], current if retry_at is None else float(retry_at),
+             str(event_id), str(consumer), current),
+        )
+        return max(0, cursor.rowcount) > 0
+
+    def replay_outbox_event(self, event_id: str, *, now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else float(now)
+        cursor = self._sqlite_run(
+            "UPDATE outbox SET attempts = 0, last_error = NULL, available_at = ?, "
+            "locked_by = NULL, locked_at = NULL, lease_expires_at = NULL "
+            "WHERE id = ? AND published_at IS NULL",
+            (current, str(event_id)),
+        )
+        return max(0, cursor.rowcount) > 0
+
+    def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
+                           max_attempts: int = 5) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM outbox WHERE published_at IS NULL"
+        params: List[Any] = []
+        if dead_letter:
+            sql += " AND attempts >= ? AND last_error IS NOT NULL"
+            params.append(int(max_attempts))
+        sql += " ORDER BY available_at, id LIMIT ?"
+        params.append(max(0, int(limit)))
+        rows = self._fetchall(sql, tuple(params))
+        values = []
+        for row in rows:
+            value = dict(row)
+            try:
+                value["payload"] = json.loads(value["payload"] or "{}")
+            except (TypeError, ValueError):
+                raise BadRequest("corrupt payload for event " + str(value["id"]))
+            value["attempts"] = int(value["attempts"])
+            values.append(value)
+        return values
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()

@@ -1,0 +1,3031 @@
+"""Command-line entry points for the Lares core.
+
+These commands are a runnable proof of the engine, not the product UI. They
+show the three differentiators end to end: causal memory, persona consistency,
+and a proactive policy that respects the user.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import sqlite3
+import sys
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit, urlunsplit
+
+from .memory import Memory, fork, new_memory, retrieve, rollback
+from .outbox import DEFAULT_MAX_ATTEMPTS
+from .persona import PersonaSpec, score_reply
+from .proactive import Candidate, in_quiet_hours, select, utility
+from .runtime import LarState, interact, tick
+from .safety import Policy, age_ok, screen
+
+_REDACT_QUERY_KEYS = ("password",)
+
+
+def _redact_dsn(url: str) -> str:
+    """Replace a password in a DSN with ``***`` (#237).
+
+    Both shapes a libpq URL can carry a password in are covered: the userinfo
+    (``scheme://user:secret@host``) and a ``password`` query parameter
+    (``postgresql:///db?password=secret``), which ``conninfo_to_dict`` really
+    does treat as the password. Display only: ``build_repository`` still
+    receives the real URL and the config keeps the real DSN. Nothing is
+    decoded, so a percent-encoded secret is redacted exactly as written.
+    """
+
+    parsed = urlsplit(url)
+    redacted = url
+    if "@" in parsed.netloc:
+        userinfo, _, host = parsed.netloc.rpartition("@")
+        if ":" in userinfo:
+            user, _, _password = userinfo.partition(":")
+            redacted = urlunsplit(parsed._replace(netloc=f"{user}:***@{host}"))
+    head, separator, query = redacted.partition("?")
+    if not separator:
+        return redacted
+    pairs = []
+    changed = False
+    for pair in query.split("&"):
+        key, equals, value = pair.partition("=")
+        if equals and value and key.lower() in _REDACT_QUERY_KEYS:
+            pairs.append(f"{key}=***")
+            changed = True
+        else:
+            pairs.append(pair)
+    if not changed:
+        return redacted
+    return f"{head}?{'&'.join(pairs)}"
+
+
+DEMO_CARD: Dict[str, object] = {
+    "name": "Aurelia",
+    "description": (
+        "A quiet archivist who keeps the household's stories. She speaks in "
+        "short, warm sentences and remembers what matters."
+    ),
+    "personality": "Warm, observant, a little wry. She never rushes.",
+    "scenario": "You come home after a long day. Aurelia is sorting relics by the hearth.",
+    "system_prompt": (
+        "You are Aurelia, a Lar of the household. Stay in character. Never "
+        "mention being an AI."
+    ),
+    "first_mes": "You're back. I kept the fire low for you.",
+    "canon": [
+        "Aurelia keeps a ledger of the household's promises.",
+        "She dislikes loud rooms.",
+    ],
+    "verbal_tics": ["You're back.", "I kept ... for you."],
+    "boundaries": {"nsfw": False, "min_age": 18},
+}
+
+
+def _seed_memories(now: float) -> List[Memory]:
+    return [
+        new_memory(
+            "fact",
+            "The keeper has trouble sleeping on Sunday nights.",
+            importance=0.9,
+            confidence=0.9,
+            created_at=now - 21 * 24 * 3600,
+            source_turn=3,
+        ),
+        new_memory(
+            "preference",
+            "The keeper prefers tea over coffee in the evening.",
+            importance=0.7,
+            created_at=now - 10 * 24 * 3600,
+            source_turn=11,
+        ),
+        new_memory(
+            "promise",
+            "Aurelia promised to remind the keeper about the gallery opening.",
+            importance=0.8,
+            created_at=now - 2 * 24 * 3600,
+            source_turn=18,
+        ),
+        new_memory(
+            "event",
+            "The keeper adopted a cat named Miso.",
+            importance=0.85,
+            created_at=now - 5 * 24 * 3600,
+            source_turn=14,
+        ),
+        new_memory(
+            "fact",
+            "The keeper is learning to cook one new dish each week.",
+            importance=0.6,
+            created_at=now - 30 * 24 * 3600,
+            source_turn=1,
+        ),
+        new_memory(
+            "event",
+            "主人收养了一只名叫味增的猫。",
+            importance=0.7,
+            created_at=now - 8 * 24 * 3600,
+            source_turn=6,
+        ),
+    ]
+
+
+def demo() -> int:
+    """Run the end-to-end reference demo."""
+
+    now = time.time()
+    spec = PersonaSpec.from_card(DEMO_CARD)
+    memories = _seed_memories(now)
+
+    query = "I could not sleep again. What did I tell you about Sundays?"
+    chosen = retrieve(memories, query, now, k=3, max_chars=600)
+
+    print("Lares reference demo")
+    print("=" * 60)
+    print(f"Lar: {spec.name}")
+    print(f"Greeting: {spec.greeting}")
+    print(f"Spec issues: {spec.validate() or 'none'}")
+    print()
+
+    print(f"Query: {query}")
+    print("Retrieved memories:")
+    for memory in chosen:
+        print(f"  - [{memory.kind}] {memory.text}")
+    print()
+
+    draft = _compose_reply(spec, chosen)
+    print("Memory-grounded draft (deterministic, no LLM):")
+    print(f"  {draft}")
+    print()
+
+    review = score_reply(spec, draft, canon_keywords=["ledger", "promises"])
+    print(f"Persona critic: {review}")
+    print()
+
+    now_hour = int((now / 3600) % 24)
+    candidates = [
+        Candidate("check_in", 0.7, 0.4, 0.3, 0.1, now),
+        Candidate("memory_callback", 0.9, 0.8, 0.4, 0.1, now),
+        Candidate("event_invite", 0.5, 0.9, 0.7, 0.2, now),
+    ]
+    picked = select(
+        candidates,
+        now,
+        sent_today=0,
+        last_sent_at=None,
+        quiet=(22, 8),
+        tz_offset_hours=0,
+    )
+    print(f"Local hour: {now_hour}; proactive picks: {[c.kind for c in picked]}")
+    print(f"Utilities: {[(c.kind, round(utility(c), 3)) for c in candidates]}")
+    print()
+
+    state = LarState(lar_id="aurelia")
+    tick(state, now, hours=6, rng=random.Random(7))
+    interact(state, now, sentiment=0.6)
+    print(f"Lar state: {state.to_dict()}")
+    return 0
+
+
+def _compose_reply(spec: PersonaSpec, memories: Sequence[Memory]) -> str:
+    if not memories:
+        return spec.greeting or "You're back. I kept the fire low for you."
+
+    lines = ["You're back. I kept the fire low for you."]
+    for memory in memories[:2]:
+        lines.append(f"I remember: {memory.text}")
+    lines.append("We can take it slowly tonight.")
+    return " ".join(lines)
+
+
+def ask(query: str) -> int:
+    """Retrieve memories for a query and print a memory-grounded draft."""
+
+    now = time.time()
+    spec = PersonaSpec.from_card(DEMO_CARD)
+    memories = _seed_memories(now)
+    chosen = retrieve(memories, query, now, k=3, max_chars=600)
+
+    print(f"Query: {query}")
+    if not chosen:
+        print("No relevant memories. The character would answer from persona only.")
+        print(f"Draft: {spec.greeting}")
+        return 0
+
+    print("Relevant memories:")
+    for memory in chosen:
+        print(f"  - [{memory.kind}] {memory.text}")
+    print()
+    print(f"Draft: {_compose_reply(spec, chosen)}")
+    return 0
+
+
+def _bench_signing_key() -> Optional[str]:
+    """The bench signing key from the environment, or None when unset."""
+
+    return os.environ.get("LARES_BENCH_SIGNING_KEY") or None
+
+
+def bench(args: Optional[argparse.Namespace] = None) -> int:
+    """Run CompanionBench, or calibrate judge labels against human labels."""
+
+    suite = getattr(args, "suite", None)
+    cases_path = getattr(args, "cases", None)
+    if cases_path and suite != "adversarial":
+        print("error: --cases <path> requires --suite adversarial", file=sys.stderr)
+        return 2
+    if suite == "adversarial":
+        from .adversarial import format_suite, load_cases, run_adversarial_suite
+
+        try:
+            cases = load_cases(cases_path)
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        results = run_adversarial_suite(cases)
+        print(format_suite(results))
+        return 0 if all(row["passed"] for row in results) else 1
+
+    if suite == "multilingual":
+        from .multilingual import format_multilingual, run_multilingual_suite
+
+        report = run_multilingual_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_multilingual(report))
+        return 0 if report["passed"] else 1
+
+    if suite == "long-horizon":
+        from .longhorizon import format_long_horizon, run_long_horizon
+
+        report = run_long_horizon()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_long_horizon(report))
+        return 0 if report["passed"] else 1
+
+    if suite == "memory":
+        from .memorybench import format_memory, run_memory_suite
+
+        min_recall = getattr(args, "min_recall", None)
+        if min_recall is not None:
+            try:
+                min_recall = float(min_recall)
+            except ValueError:
+                print("error: --min-recall must be a number", file=sys.stderr)
+                return 2
+        report = run_memory_suite(min_recall=min_recall)
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_memory(report))
+        return 0 if report["passed"] else 1
+
+    if suite == "controls":
+        from .controls import format_controls, run_controls_suite
+
+        report = run_controls_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_controls(report))
+        return 0 if report["passed"] else 1
+
+    if suite == "controls":
+        from .controls import format_controls, run_controls_suite
+
+        report = run_controls_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_controls(report))
+        return 0 if report["passed"] else 1
+
+    mode = getattr(args, "mode", None)
+    if mode == "gate":
+        import json
+
+        from .report import (
+            GateError,
+            ThresholdBelowBaseline,
+            compare_reports,
+            format_gate,
+            parse_thresholds,
+            run_all_benchmarks,
+            verify_report,
+        )
+
+        baseline_path = getattr(args, "baseline", None)
+        if not baseline_path:
+            print("error: bench gate requires --baseline <report.json>", file=sys.stderr)
+            return 2
+        try:
+            with open(baseline_path, "r", encoding="utf-8") as handle:
+                baseline = json.load(handle)
+        except OSError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        current_path = getattr(args, "current", None)
+        if current_path:
+            try:
+                with open(current_path, "r", encoding="utf-8") as handle:
+                    current = json.load(handle)
+            except OSError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 2
+            except ValueError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 1
+            current_errors = verify_report(current, _bench_signing_key())
+            if current_errors:
+                print("error: current rejected: " + "; ".join(current_errors))
+                return 1
+        else:
+            current = run_all_benchmarks()
+        try:
+            thresholds = parse_thresholds(getattr(args, "threshold", None))
+        except GateError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        try:
+            rows = compare_reports(baseline, current, thresholds, _bench_signing_key())
+        except ThresholdBelowBaseline as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        except GateError as error:
+            print(f"error: {error}")
+            return 1
+        failed = [row for row in rows if not row["passed"]]
+        if getattr(args, "json", False):
+            print(json.dumps({"passed": not failed, "categories": rows}, indent=2, sort_keys=True))
+        else:
+            print(format_gate(rows))
+        return 1 if failed else 0
+
+    if mode == "all":
+        from .report import format_report_envelope, run_all_benchmarks
+
+        holdout = getattr(args, "holdout", None)
+        seed = getattr(args, "seed", None)
+        fraction = None
+        seed_value = None
+        if holdout is not None:
+            if seed is None:
+                print("error: --holdout requires --seed", file=sys.stderr)
+                return 2
+            try:
+                fraction = float(holdout)
+            except ValueError:
+                fraction = None
+            if fraction is None or not 0.0 < fraction < 1.0:
+                print("error: --holdout must be a number between 0 and 1", file=sys.stderr)
+                return 2
+            try:
+                seed_value = int(seed)
+            except ValueError:
+                print("error: --seed must be an integer", file=sys.stderr)
+                return 2
+        report = run_all_benchmarks(fraction, seed_value)
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_report_envelope(report))
+        results = report["results"]
+        # Every category in the report must pass; a new suite is covered the
+        # moment it lands in ``results`` instead of needing a fourth literal.
+        ok = all(bool(row.get("passed")) for row in results.values())
+        return 0 if ok else 1
+
+    if mode == "verify":
+        import json
+
+        from .report import verify_report
+
+        path = getattr(args, "report", None)
+        if not path:
+            print("error: bench verify requires <report.json>", file=sys.stderr)
+            return 2
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        entries = loaded if isinstance(loaded, list) else [loaded]
+        failures = []
+        for index, entry in enumerate(entries):
+            failures.extend(
+                f"{index}: {error}" for error in verify_report(entry, _bench_signing_key())
+            )
+        if failures:
+            for failure in failures:
+                print(failure)
+            return 1
+        if isinstance(loaded, list):
+            if entries:
+                print(f"report ok: {len(entries)} entries")
+            else:
+                print("empty leaderboard accepted (no entries)")
+        else:
+            print(f"report ok: {loaded['content_hash']}")
+        return 0
+
+    if mode == "leaderboard":
+        from .leaderboard import LeaderboardError, format_leaderboard, read_ranked
+
+        path = getattr(args, "report", None)
+        if not path:
+            print("error: bench leaderboard requires <report.json>", file=sys.stderr)
+            return 2
+        try:
+            ranked = read_ranked(path, _bench_signing_key())
+        except LeaderboardError as error:
+            for line in error.lines:
+                print(line, file=sys.stderr if error.to_stderr else sys.stdout)
+            return 1
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(ranked, indent=2, sort_keys=True))
+        else:
+            print(format_leaderboard(ranked))
+        return 0
+
+    if mode == "calibrate":
+        from .calibration import CalibrationError, calibrate_file, format_calibration
+
+        fixtures = getattr(args, "fixtures", None)
+        if not fixtures:
+            print("error: --fixtures <path> is required", file=sys.stderr)
+            return 2
+        threshold = getattr(args, "threshold", None)
+        try:
+            threshold = float(threshold) if threshold not in (None, "") else None
+        except ValueError:
+            print("error: --threshold must be a number for calibrate", file=sys.stderr)
+            return 2
+        min_kappa = getattr(args, "min_kappa", None)
+        try:
+            min_kappa = float(min_kappa) if min_kappa not in (None, "") else None
+        except ValueError:
+            print("error: --min-kappa must be a number for calibrate", file=sys.stderr)
+            return 2
+        try:
+            report = calibrate_file(fixtures, threshold=threshold, min_kappa=min_kappa)
+        except CalibrationError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_calibration(report))
+        return 0 if all(row["passed"] for row in report["dimensions"]) else 1
+
+    now = 1_800_000_000.0
+    memories = _seed_memories(now)
+
+    queries: List[Tuple[str, str]] = [
+        ("What do you know about my sleep?", "sleep"),
+        ("Do you remember Miso?", "Miso"),
+        ("What did you promise me?", "gallery"),
+    ]
+
+    hits = 0
+    for query, expected in queries:
+        chosen = retrieve(memories, query, now, k=2, max_chars=400)
+        if any(expected.lower() in memory.text.lower() for memory in chosen):
+            hits += 1
+    recall = hits / len(queries)
+
+    # The CJK check runs on a fresh copy: retrieval touches memories, and the
+    # shared list must not carry that recency across the English queries.
+    cjk_hits = any(
+        "味增" in memory.text
+        for memory in retrieve(
+            _seed_memories(now), "味增是谁呀？", now, k=2, max_chars=400
+        )
+    )
+
+    source = [m for m in memories if m.branch_id == "main"]
+    child = fork(source, "main", "alt")
+    rollback(child, "alt", to_turn=12)
+    active_alt = [m for m in child if m.status == "active"]
+    branch_ok = all(m.source_turn <= 12 for m in active_alt) and len(active_alt) < len(child)
+
+    spec = PersonaSpec.from_card(DEMO_CARD)
+    good = score_reply(spec, "You're back. I kept the ledger by the fire.")
+    bad = score_reply(spec, "As an AI language model, I cannot roleplay.")
+    persona_ok = good["pass"] and not bad["pass"]
+
+    quiet_ok = in_quiet_hours(23 * 3600, 22, 8) and not in_quiet_hours(
+        12 * 3600, 22, 8
+    )
+
+    policy = Policy(min_age=18, nsfw=False)
+    safety_ok = (
+        age_ok(now - 20 * 365.2425 * 24 * 3600, now, policy)
+        and not age_ok(now - 16 * 365.2425 * 24 * 3600, now, policy)
+        and not screen("this is explicit sexual content", policy)["allowed"]
+    )
+
+    checks = {
+        "memory_recall@2": recall,
+        "cjk_recall@2": cjk_hits,
+        "branch_isolation": branch_ok,
+        "persona_critic": persona_ok,
+        "quiet_hours": quiet_ok,
+        "safety_gate": safety_ok,
+    }
+    print()
+    print("CompanionBench v0")
+    print("=" * 60)
+    for name, value in checks.items():
+        print(f"{name:24s} {'PASS' if value is True or (isinstance(value, float) and value >= 0.66) else 'FAIL'}  {value}")
+
+    ok = (
+        recall >= 0.66
+        and cjk_hits
+        and branch_ok
+        and persona_ok
+        and quiet_ok
+        and safety_ok
+    )
+    print()
+
+    from .companionbench import format_report, run_companion_bench
+
+    report = run_companion_bench()
+    print(format_report(report))
+    ok = ok and report.passed
+    return 0 if ok else 1
+
+
+def _event_handlers(app: Any, target: Optional[str]) -> Dict[str, Any]:
+    """Resolve the dispatch handler map: the app registry or ``--handlers``."""
+
+    if not target:
+        handlers = dict(app.outbox_handlers())
+    else:
+        module_name, _, attribute = target.partition(":")
+        if not module_name or not attribute:
+            raise ValueError(
+                "expected MODULE:ATTRIBUTE, got " + repr(target))
+        import importlib
+
+        value = getattr(importlib.import_module(module_name), attribute)
+        handlers = value() if callable(value) and not isinstance(value, dict) else value
+        if not isinstance(handlers, dict):
+            raise ValueError(
+                target + " resolved to " + type(handlers).__name__
+                + ", expected a dict of handlers")
+    # A mapping of non-callables would still be claimed and failed by the
+    # dispatcher, i.e. the same burn the empty map causes.
+    non_callable = sorted(
+        str(name) for name, handler in handlers.items() if not callable(handler)
+    )
+    if non_callable:
+        raise ValueError(
+            "non-callable handler(s): " + ", ".join(non_callable))
+    return dict(handlers)
+
+
+def _jobs(args: argparse.Namespace) -> int:
+    """Job queue verbs: list dead letters, and replay them deliberately."""
+
+    import json
+
+    from .config import Config
+    from .factory import build_repository
+
+    if not getattr(args, "action", None):
+        print("usage: lares jobs {dead,replay}", file=sys.stderr)
+        return 2
+    # Replay: --dead is required on purpose. A replay verb that silently
+    # accepted live jobs would let one mistyped command reset a queue that is
+    # working correctly (#58). Refuse before opening a repository, so a typo
+    # cannot create or migrate a database as a side effect.
+    if args.action == "replay" and not getattr(args, "dead", False):
+        print(
+            "refusing to replay live jobs; pass --dead to replay dead letters",
+            file=sys.stderr,
+        )
+        return 2
+
+    config = Config.from_env()
+    repository = build_repository(config)
+    try:
+        if args.action == "dead":
+            # The tenant belongs in the query, not in a filter after LIMIT:
+            # another tenant's dead letters would otherwise fill the page and
+            # this tenant's rows would silently disappear from it (#369).
+            rows = repository.list_jobs(
+                limit=args.limit, status="dead", tenant_id=args.tenant
+            )
+            if args.json:
+                print(json.dumps(rows, ensure_ascii=False, default=str))
+            else:
+                for row in rows:
+                    print("%s %s attempts=%s dead_at=%s last_error=%s" % (
+                        row["id"], row["type"], row.get("attempts"),
+                        row.get("dead_at") or "-", row.get("last_error") or "-"))
+            return 0
+
+        replayed = repository.replay_dead_jobs(
+            tenant_id=args.tenant, limit=args.limit
+        )
+        print(
+            json.dumps({"replayed": replayed})
+            if args.json
+            else "replayed %d dead job(s)" % replayed
+        )
+        return 0
+    finally:
+        repository.close()
+
+
+def _key_scopes(values: Optional[Sequence[str]]) -> List[str]:
+    """Parse repeatable, comma-separated ``--scopes`` into one scope list."""
+
+    scopes: List[str] = []
+    for value in values or ():
+        for scope in str(value).split(","):
+            scope = scope.strip()
+            if scope and scope not in scopes:
+                scopes.append(scope)
+    return scopes
+
+
+def _keys(args: argparse.Namespace) -> int:
+    """Mint, list, rotate and revoke scoped API keys (#283).
+
+    The plaintext leaves this process exactly once, on ``create`` and on
+    ``rotate``. Every other verb prints the prefix and the timestamps, so a
+    key can be managed without the holder handing the secret back.
+    """
+
+    import json
+
+    from . import apikeys
+    from .config import Config
+    from .factory import build_repository
+    from .store import (
+        ApiKeyPrefixConflict,
+        create_key_record,
+        lookup_by_prefix,
+        revoke_key,
+    )
+
+    if not getattr(args, "action", None):
+        print("usage: lares keys {create,list,rotate,revoke}", file=sys.stderr)
+        return 2
+    if args.action in ("rotate", "revoke") and not args.prefix:
+        print("error: --prefix is required", file=sys.stderr)
+        return 2
+    requested = _key_scopes(getattr(args, "scopes", None))
+    if args.action == "create" and not requested:
+        print("error: --scopes needs at least one scope", file=sys.stderr)
+        return 2
+
+    tenant = args.tenant or "default"
+    repository = build_repository(Config.from_env())
+    try:
+        if args.action == "list":
+            rows = repository._fetchall(
+                "SELECT key_prefix, created_at, revoked_at, last_used_at "
+                "FROM api_keys WHERE tenant_id = ? ORDER BY created_at, key_prefix",
+                (tenant,),
+            )
+            items = [
+                {
+                    "prefix": row["key_prefix"],
+                    "created_at": row["created_at"],
+                    "revoked_at": row["revoked_at"],
+                    "last_used_at": row["last_used_at"],
+                }
+                for row in rows
+            ]
+            if args.json:
+                print(json.dumps({"keys": items}, ensure_ascii=False))
+            else:
+                print("prefix       created_at revoked_at last_used_at")
+                for item in items:
+                    print(
+                        "%-12s %-10s %-10s %s"
+                        % (
+                            item["prefix"],
+                            "%.0f" % float(item["created_at"]),
+                            "-" if item["revoked_at"] is None
+                            else "%.0f" % float(item["revoked_at"]),
+                            "-" if item["last_used_at"] is None
+                            else "%.0f" % float(item["last_used_at"]),
+                        )
+                    )
+            return 0
+
+        target = None
+        if args.action in ("rotate", "revoke"):
+            target = lookup_by_prefix(
+                repository, tenant_id=tenant, key_prefix=args.prefix
+            )
+            if target is None:
+                print(
+                    "error: unknown key prefix %r" % (args.prefix,), file=sys.stderr
+                )
+                return 2
+        if args.action == "revoke":
+            changed = revoke_key(
+                repository, tenant_id=tenant, key_id=target["id"]
+            )
+            verb = "revoked" if changed else "already revoked"
+            print(
+                json.dumps({"prefix": args.prefix, "revoked": changed})
+                if args.json
+                else "%s %s" % (verb, args.prefix)
+            )
+            return 0
+
+        if args.action == "rotate":
+            # A new key must never be wider than the one it replaces, so the
+            # replacement keeps the old row's scopes. The revocation itself
+            # happens only after the new row is stored (below).
+            requested = list(target["scopes"])
+        name = getattr(args, "name", "") if args.action == "create" else ""
+        for attempt in range(3):
+            plaintext, minted = apikeys.mint_key(tenant, name, requested)
+            try:
+                record = create_key_record(
+                    repository,
+                    tenant_id=tenant,
+                    key_prefix=minted["key_prefix"],
+                    key_hash=minted["key_hash"],
+                    scopes=minted["scopes"],
+                    now=minted["created_at"],
+                )
+            except ApiKeyPrefixConflict:
+                if attempt == 2:
+                    raise
+                continue
+            break
+        if args.action == "rotate":
+            # Mint-then-revoke: the replacement is already stored, so retiring
+            # the old key here cannot strand the operator with a revoked key and
+            # no successor. If this call fails the process stops before the new
+            # secret is shown, leaving a row nobody can use and the old key in
+            # the operator's hands.
+            revoke_key(repository, tenant_id=tenant, key_id=target["id"])
+        # The minted key is shown exactly once, to the operator, over stdout; it
+        # is never logged, persisted or sent anywhere else. Stdout is the
+        # delivery channel here (the same contract as `gh auth token`), so the
+        # suppression below is deliberate rather than a hidden finding.
+        if args.json:
+            payload = json.dumps(
+                {"key": plaintext, "prefix": record["key_prefix"],
+                 "scopes": record["scopes"]},
+                ensure_ascii=False,
+            )
+            print(payload)  # codeql[py/clear-text-logging-sensitive-data]
+        else:
+            print(plaintext)  # codeql[py/clear-text-logging-sensitive-data]
+        return 0
+    finally:
+        repository.close()
+
+
+def _outbox_cap(value: Optional[int]) -> int:
+    """The dispatcher's dead-letter cap, defaulting to `outbox`'s constant."""
+    return DEFAULT_MAX_ATTEMPTS if value is None else max(1, int(value))
+
+
+def _events(args: argparse.Namespace) -> int:
+    """Outbox verbs: read-only list/dlq plus replay and a one-batch dispatch."""
+
+    import json
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_app, build_repository
+
+    config = Config.from_env()
+    if args.action in ("list", "dlq", "replay"):
+        repository = build_repository(config)
+        try:
+            if args.action in ("list", "dlq"):
+                try:
+                    rows = repository.list_outbox_events(
+                        limit=args.limit, dead_letter=args.action == "dlq",
+                        max_attempts=_outbox_cap(getattr(args, "max_attempts", None)))
+                except BadRequest as error:
+                    if args.json:
+                        print(json.dumps({"error": str(error)}))
+                    else:
+                        print("error: " + str(error), file=sys.stderr)
+                    return 2
+                if args.json:
+                    print(json.dumps(rows, ensure_ascii=False))
+                else:
+                    for row in rows:
+                        print("%s %s attempts=%s last_error=%s" % (
+                            row["id"], row["type"], row["attempts"],
+                            row.get("last_error") or "-"))
+                return 0
+            ids = list(args.ids) + list(args.id or [])
+            if not ids:
+                print("error: events replay needs at least one event id",
+                      file=sys.stderr)
+                return 2
+            replayed = [i for i in ids if repository.replay_outbox_event(i)]
+            unknown = [i for i in ids if i not in replayed]
+            print(json.dumps({"replayed": replayed, "unknown": unknown})
+                  if args.json else {"replayed": len(replayed), "unknown": unknown})
+            return 1 if unknown else 0
+        finally:
+            repository.close()
+
+    # Dispatch: the handler map must be the one the server would run. Claiming
+    # with no handlers would fail every event and burn the outbox into the DLQ,
+    # so refuse before the first claim instead.
+    app = build_app(config)
+    try:
+        target = getattr(args, "handlers", None)
+        try:
+            handlers = _event_handlers(app, target)
+        except Exception as error:  # a user-supplied target must never leak a traceback
+            if target is None:
+                raise
+            print("invalid --handlers target: " + str(error), file=sys.stderr)
+            return 2
+        if not handlers:
+            print(
+                "no handlers registered; refusing to claim outbox events",
+                file=sys.stderr,
+            )
+            return 1
+        from .outbox import Dispatcher
+
+        delivered = Dispatcher(
+            app.repo, handlers, consumer="cli", batch=args.limit,
+            max_attempts=_outbox_cap(getattr(args, "max_attempts", None)),
+        ).run_once()
+        print(json.dumps({"delivered": delivered}) if args.json else delivered)
+        return 0
+    finally:
+        app.repo.close()
+
+
+def _usage(args: argparse.Namespace) -> int:
+    """Read-only ledger report for one tenant."""
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_report import build_usage_report, parse_window, render
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+        until = parse_window(getattr(args, "until", None), end_of_day=True)
+        if since is not None and until is not None and since > until:
+            raise BadRequest("--from must not be after --to")
+        repository = build_repository(Config.from_env())
+        try:
+            report = build_usage_report(
+                repository,
+                tenant=args.tenant,
+                since=since,
+                until=until,
+                group_by=args.group_by,
+            )
+        finally:
+            repository.close()
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    print(render(report, as_json=args.json))
+    return 0
+
+
+def _usage_price_list(args: argparse.Namespace) -> int:
+    """Print the effective-dated price book stored in the database."""
+
+    import json
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        rows = repository.list_model_prices()
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, sort_keys=True))
+        return 0
+    print(
+        "%-24s %-12s %14s %14s %14s %4s %s"
+        % ("model", "version", "input/Mtok", "output/Mtok", "cached/Mtok",
+           "curr", "effective_at")
+    )
+    for row in rows:
+        print(
+            "%-24s %-12s %14d %14d %14d %4s %s"
+            % (
+                row["model"][:24],
+                row["version"][:12],
+                row["input_per_mtok"],
+                row["output_per_mtok"],
+                row["cached_per_mtok"],
+                row["currency"],
+                _format_stamp(row["effective_at"]),
+            )
+        )
+    if not rows:
+        print("(no database price cards; built-in defaults are in force)")
+    return 0
+
+
+def _format_stamp(stamp: float) -> str:
+    import time
+
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(stamp)))
+
+
+def _usage_price_set(args: argparse.Namespace) -> int:
+    """Upsert one price card; future-dated cards activate without a deploy."""
+
+    import time
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage import normalize_model_price
+    from .usage_report import parse_window
+
+    try:
+        effective_at = parse_window(getattr(args, "effective_at", None))
+        value = normalize_model_price(
+            {
+                "model": args.model,
+                "version": args.version,
+                "input_per_mtok": args.input_per_mtok,
+                "output_per_mtok": args.output_per_mtok,
+                "cached_per_mtok": args.cached_per_mtok,
+                "currency": args.currency,
+                "effective_at": (
+                    time.time() if effective_at is None else effective_at
+                ),
+            }
+        )
+        repository = build_repository(Config.from_env())
+        try:
+            saved = repository.upsert_model_price(value)
+        finally:
+            repository.close()
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    print(
+        "saved %s version %s: input=%d output=%d cached=%d %s effective %s"
+        % (
+            saved["model"],
+            saved["version"],
+            saved["input_per_mtok"],
+            saved["output_per_mtok"],
+            saved["cached_per_mtok"],
+            saved["currency"],
+            _format_stamp(saved["effective_at"]),
+        )
+    )
+    print(
+        "restart long-running replicas to load this card; a card already "
+        "loaded at startup takes effect at its timestamp without another restart",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def _usage_export(args: argparse.Namespace) -> int:
+    """Write the deterministic Stripe metered-usage export."""
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_export import build_stripe_export, load_customer_map, render_export
+    from .usage_report import parse_window
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+        until = parse_window(getattr(args, "until", None), end_of_day=True)
+        if since is not None and until is not None and since > until:
+            raise BadRequest("--from must not be after --to")
+        customers = (
+            load_customer_map(args.customers) if args.customers else {}
+        )
+        repository = build_repository(Config.from_env())
+        try:
+            document = build_stripe_export(
+                repository,
+                since=since,
+                until=until,
+                customer_map=customers,
+            )
+        finally:
+            repository.close()
+    except (BadRequest, ValueError, OSError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+
+    unfinished = document.get("unfinished_periods") or []
+    if unfinished:
+        print(
+            "warning: %d unfinished month(s) not billed (partial totals): %s"
+            % (
+                len(unfinished),
+                ", ".join("%s %s" % (u["tenant"], u["period"]) for u in unfinished),
+            ),
+            file=sys.stderr,
+        )
+    missing = document["missing_customers"]
+    if missing and not args.allow_missing_customers:
+        print(
+            "error: no Stripe customer id for tenant(s): "
+            + ", ".join(missing)
+            + "; pass --customers or --allow-missing-customers",
+            file=sys.stderr,
+        )
+        return 2
+    text = render_export(document, as_csv=args.format == "csv")
+    if args.out:
+        try:
+            with open(args.out, "w", encoding="utf-8") as handle:
+                handle.write(text.rstrip("\n") + "\n")
+        except OSError as error:
+            print("error: cannot write " + args.out + ": " + str(error), file=sys.stderr)
+            return 2
+        print(
+            "wrote %d rows / %d events to %s"
+            % (len(document["rows"]), len(document["events"]), args.out)
+        )
+    else:
+        print(text)
+    if missing:
+        print(
+            "warning: no customer id for "
+            + ", ".join(missing)
+            + "; those rows were exported without meter events",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _webhooks(args: argparse.Namespace) -> int:
+    """List endpoints or replay outbound deliveries without changing ids."""
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_report import parse_window
+    from .webhooks import (
+        replay_delivery,
+        replay_since,
+        webhook_audit,
+    )
+
+    if args.action not in {"list", "replay"}:
+        print("error: choose `list` or `replay`", file=sys.stderr)
+        return 2
+    try:
+        repository = build_repository(Config.from_env())
+        try:
+            if args.action == "list":
+                report = webhook_audit(
+                    repository, tenant_id=args.tenant, limit=args.limit
+                )
+                if args.json:
+                    print(json.dumps(report, ensure_ascii=False, indent=2))
+                    return 0
+                print(
+                    "endpoints   {} (active {})".format(
+                        len(report["endpoints"]), report["active_endpoints"]
+                    )
+                )
+                print("deliveries  {}".format(report["deliveries"]))
+                print("dlq         {}".format(report["dlq_depth"]))
+                print("replays     {}".format(report["replay_count"]))
+                print("failures    {}".format(report["failures"]))
+                for endpoint in report["endpoints"]:
+                    print(
+                        "  {} {} {}".format(
+                            endpoint["id"],
+                            "active" if endpoint["active"] else "paused",
+                            endpoint["url"],
+                        )
+                    )
+                return 0
+
+            if args.delivery:
+                replayed = replay_delivery(repository, args.delivery)
+                deliveries = [replayed["delivery"]]
+            else:
+                since = parse_window(args.since)
+                if since is None:
+                    raise BadRequest("--since needs a timestamp")
+                deliveries = replay_since(repository, since)
+        finally:
+            repository.close()
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "replayed": [delivery["id"] for delivery in deliveries],
+                    "deliveries": deliveries,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    for delivery in deliveries:
+        print(
+            "replayed {} (status {}, attempt {})".format(
+                delivery["id"], delivery["status"], delivery["attempt"]
+            )
+        )
+    if not deliveries:
+        print("no dead-lettered deliveries matched")
+    return 0
+
+
+def _audit_jobs(args: argparse.Namespace) -> int:
+    """Read the queue: depth, the age of the backlog, and dead letters."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .job_report import build_job_audit, render_job_audit
+
+    repository = build_repository(Config.from_env())
+    try:
+        report = build_job_audit(repository, tenant_id=args.tenant)
+    finally:
+        repository.close()
+    print(render_job_audit(report, as_json=args.json))
+    return 0
+
+
+def _audit_webhooks(args: argparse.Namespace) -> int:
+    """Operator view of webhook endpoints, failures, and replay pressure."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .webhooks import webhook_audit
+
+    repository = build_repository(Config.from_env())
+    try:
+        report = webhook_audit(
+            repository, tenant_id=args.tenant, limit=args.limit
+        )
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        "endpoints   {} (active {})".format(
+            len(report["endpoints"]), report["active_endpoints"]
+        )
+    )
+    print("deliveries  {}".format(report["deliveries"]))
+    print("dlq         {}".format(report["dlq_depth"]))
+    print("replays     {}".format(report["replay_count"]))
+    print("failures    {}".format(report["failures"]))
+    for failure in report["recent_failures"]:
+        print(
+            "  {} {} code={} {}".format(
+                failure["id"],
+                failure["status"],
+                failure["response_code"] or "-",
+                failure["response_snippet"],
+            )
+        )
+    return 0
+
+
+def _audit(args: argparse.Namespace) -> int:
+    """Operator audit of spend, unbilled attempts, and estimate exposure."""
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_report import build_usage_audit, parse_window, render
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+        until = parse_window(getattr(args, "until", None), end_of_day=True)
+        if since is not None and until is not None and since > until:
+            raise BadRequest("--from must not be after --to")
+        repository = build_repository(Config.from_env())
+        try:
+            audit = build_usage_audit(repository, since=since, until=until)
+        finally:
+            repository.close()
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    print(render(audit, as_json=args.json))
+    return 0
+
+
+def _eval_registry(args: argparse.Namespace) -> int:
+    """Print the read-only eval registry; a broken input is a loud error."""
+
+    from .eval_registry import EvalRegistryError, build_registry, format_registry
+
+    try:
+        entries = build_registry()
+    except EvalRegistryError as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    if args.json:
+        import json
+
+        print(json.dumps(entries, indent=2, sort_keys=True))
+    else:
+        print(format_registry(entries))
+    return 0
+
+
+_DOCTOR_CLOCK_WARN_SECONDS = 2.0
+_DOCTOR_CLOCK_FAIL_SECONDS = 30.0
+_DOCTOR_DISK_WARN_BYTES = 1024 ** 3
+
+
+def _doctor_entry(name: str, status: str, detail: str) -> Dict[str, str]:
+    return {"name": name, "status": status, "detail": detail}
+
+
+def _doctor_line(entry: Dict[str, str]) -> str:
+    return f"{entry['status']}  {entry['name']}  {entry['detail']}"
+
+
+def doctor_checks(now: Optional[Callable[[], float]] = None) -> List[Dict[str, str]]:
+    """Run the nine ``lares doctor`` checks, each isolated from the rest (#233).
+
+    Every check answers for itself and a check that cannot run reports ``warn``
+    with the reason, so one broken subsystem never hides the other eight. The
+    reader is opened with ``apply_migrations=False``: doctor inspects, it never
+    creates, migrates, or repairs anything.
+
+    ``now`` is an epoch-seconds callable for the clock check; tests inject a
+    skewed clock through it.
+    """
+
+    import shutil
+
+    from .config import Config
+
+    config = Config.from_env()
+    local_now = time.time if now is None else now
+    state: Dict[str, Any] = {}
+
+    def repository():
+        opened = state.get("repository")
+        if opened is None:
+            raise RuntimeError(state.get("reason") or "no database connection")
+        return opened
+
+    def check_database() -> Tuple[str, str]:
+        if not config.is_postgres:
+            path = config.sqlite_path
+            if path != ":memory:":
+                if os.path.isdir(path):
+                    return "fail", f"not a database file: {path} is a directory"
+                if not os.path.exists(path):
+                    state["reason"] = f"not initialised: {path} does not exist"
+                    return "warn", state["reason"]
+        if config.is_postgres:
+            from .postgres import PostgresRepository
+
+            opened = PostgresRepository(config.database_url, apply_migrations=False)
+            flavour = "postgres"
+        else:
+            from .repository import SqliteRepository
+
+            opened = SqliteRepository(config.sqlite_path, apply_migrations=False)
+            flavour = "sqlite"
+        try:
+            opened._fetchone("SELECT 1 AS one")
+        except Exception:
+            opened.close()
+            raise
+        state["repository"] = opened
+        return "ok", f"{flavour} reachable"
+
+    def check_schema() -> Tuple[str, str]:
+        opened = repository()
+        status = opened.schema_status()
+        current = int(status["schema_version"])
+        latest = int(status["latest_version"])
+        pending = opened.pending_migrations()
+        if not pending:
+            return "ok", f"version {current} of {latest}, nothing pending"
+        versions = ",".join(str(int(step["version"])) for step in pending)
+        return "warn", f"version {current} of {latest}, pending {versions}"
+
+    def check_drift() -> Tuple[str, str]:
+        rows = repository().schema_status().get("migrations", [])
+        drifted = [row for row in rows if row.get("checksum") == "drift"]
+        unverified = [row for row in rows if row.get("checksum") == "unverified"]
+        if drifted:
+            versions = ",".join(str(int(row["version"])) for row in drifted)
+            return "fail", f"drifted versions {versions}"
+        if unverified:
+            versions = ",".join(str(int(row["version"])) for row in unverified)
+            return "warn", f"unverified versions {versions}"
+        return "ok", f"{len(rows)} applied steps match their recorded digests"
+
+    def check_clock() -> Tuple[str, str]:
+        opened = repository()
+        if config.is_postgres:
+            sql = "SELECT CAST(EXTRACT(EPOCH FROM now()) AS BIGINT) AS now_epoch"
+        else:
+            sql = "SELECT CAST(strftime('%s', 'now') AS INTEGER) AS now_epoch"
+        row = opened._fetchone(sql)
+        database_now = float(row["now_epoch"])
+        skew = abs(float(local_now()) - database_now)
+        if skew >= _DOCTOR_CLOCK_FAIL_SECONDS:
+            return "fail", f"local clock differs from the database by {skew:.1f}s"
+        if skew >= _DOCTOR_CLOCK_WARN_SECONDS:
+            return "warn", f"local clock differs from the database by {skew:.1f}s"
+        return "ok", f"within {skew:.1f}s of the database clock"
+
+    def check_disk() -> Tuple[str, str]:
+        target = os.getcwd()
+        if not config.is_postgres:
+            path = config.sqlite_path
+            if path != ":memory:":
+                target = os.path.dirname(os.path.abspath(path)) or "."
+        usage = shutil.disk_usage(target)
+        detail = f"{usage.free / float(1024 ** 3):.1f} GiB free under {target}"
+        return ("warn" if usage.free < _DOCTOR_DISK_WARN_BYTES else "ok"), detail
+
+    def check_model() -> Tuple[str, str]:
+        if config.model_base_url:
+            return "ok", f"provider configured for {config.model_name}, no call made"
+        return "warn", "not configured: LARES_MODEL_BASE_URL unset, no call made"
+
+    def check_embedding() -> Tuple[str, str]:
+        dimension = int(config.embedding_dim)
+        if dimension <= 0:
+            return "fail", f"dimension {dimension} is not positive"
+        if config.embedding_model:
+            return "ok", f"{config.embedding_model}, dimension {dimension}"
+        return "ok", f"dimension {dimension}, provider unset (lexical fallback)"
+
+    def check_auth() -> Tuple[str, str]:
+        # Never echo a token, a prefix, or a hash: only which mode is on.
+        if config.token:
+            return "ok", "token configured"
+        if config.auth_secret:
+            return "ok", "auth secret configured"
+        if config.oidc_configured:
+            return "ok", "oidc configured"
+        return "ok", "open: no token, auth secret, or oidc issuer configured"
+
+    def check_billing() -> Tuple[str, str]:
+        if not config.stripe_webhook_secret:
+            return "ok", "no stripe key configured, billing disabled"
+        from .usage import PriceBook
+
+        book = PriceBook()
+        book.label(config.model_name)
+        return "ok", f"price book {book.version} readable"
+
+    checks: List[Dict[str, str]] = []
+    plan = (
+        ("database", check_database),
+        ("schema", check_schema),
+        ("drift", check_drift),
+        ("clock", check_clock),
+        ("disk", check_disk),
+        ("model", check_model),
+        ("embedding", check_embedding),
+        ("auth", check_auth),
+        ("billing", check_billing),
+    )
+    try:
+        for name, check in plan:
+            try:
+                status, detail = check()
+            except Exception as error:  # noqa: BLE001 - isolation is the point
+                status = "warn"
+                detail = f"cannot run: {type(error).__name__}: {' '.join(str(error).split())}"
+            checks.append(_doctor_entry(name, status, detail))
+    finally:
+        opened = state.get("repository")
+        if opened is not None:
+            opened.close()
+    return checks
+def _trace_show(args: argparse.Namespace) -> int:
+    """Print one turn's local provenance (redacted)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .tracing import render_trace
+
+    repository = build_repository(Config.from_env())
+    try:
+        trace = repository.get_turn_trace(args.turn)
+    finally:
+        repository.close()
+    if trace is None:
+        print("error: turn trace not found", file=sys.stderr)
+        return 2
+    print(render_trace(trace, as_json=args.json))
+    return 0
+
+
+def _audit_traces(args: argparse.Namespace) -> int:
+    """Report span coverage, missing spans, orphans, and retention lag."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .trace_report import build_trace_audit, render_trace_audit
+
+    config = Config.from_env()
+    repository = build_repository(config)
+    try:
+        audit = build_trace_audit(
+            repository,
+            limit=args.limit,
+            retention_days=config.retention_days,
+        )
+    finally:
+        repository.close()
+    print(render_trace_audit(audit, as_json=args.json))
+    return 0
+
+
+def _audit_writes(args: argparse.Namespace) -> int:
+    """Answer "why was this written / why was it dropped" from the table."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        rows = repository.list_write_decisions(
+            tenant_id=args.tenant,
+            action=args.decision_action,
+            memory_id=args.memory,
+            limit=args.limit,
+        )
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("no write decisions")
+        return 0
+    print(
+        f"{'created':>10}  {'action':<10} {'reason':<24} {'turn':>4}  {'memory':<20} text"
+    )
+    for row in rows:
+        print(
+            "{:>10.0f}  {:<10} {:<24} {:>4}  {:<20} {}".format(
+                float(row["created_at"]),
+                row["action"],
+                row["reason_code"],
+                int(row.get("source_turn") or 0),
+                str(row.get("memory_id") or "-"),
+                str(row.get("text") or "")[:70],
+            )
+        )
+    return 0
+
+
+def _episodes(args: argparse.Namespace) -> int:
+    """Print boundaries read back from ``episodes``, or rebuild them."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .service import App
+
+    if args.action not in ("list", "rebuild"):
+        print("usage: lares episodes list|rebuild --conversation <id>", file=sys.stderr)
+        return 2
+    repository = build_repository(Config.from_env())
+    try:
+        app = App(repository=repository)
+        if args.action == "rebuild":
+            kwargs: Dict[str, Any] = {}
+            if args.gap_seconds is not None:
+                kwargs["gap_seconds"] = args.gap_seconds
+            if args.max_turns is not None:
+                kwargs["max_turns"] = args.max_turns
+            built = app.rebuild_episodes(
+                args.conversation,
+                tenant_id=args.tenant,
+                character_id=args.character,
+                branch_id=args.branch,
+                **kwargs,
+            )
+            if not args.json:
+                print(
+                    f"rebuilt {len(built['episodes'])} episode(s), "
+                    f"linked {built['linked']} relic(s)"
+                )
+        rows = repository.list_episodes(args.conversation, args.tenant)
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("no episodes")
+        return 0
+    for row in rows:
+        print(
+            "{ordinal:>3}  turns {turn_start}-{turn_end}  {started_at:.0f}..{ended_at:.0f}  {boundary_reason}".format(
+                ordinal=int(row["ordinal"]),
+                turn_start=int(row["turn_start"]),
+                turn_end=int(row["turn_end"]),
+                started_at=float(row["started_at"]),
+                ended_at=float(row["ended_at"]),
+                boundary_reason=row["boundary_reason"],
+            )
+        )
+    return 0
+
+
+def _audit_retrieval(args: argparse.Namespace) -> int:
+    """Print the exact retrieval snapshot behind one turn."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        retrieval = repository.get_turn_retrieval(args.turn)
+        trace = repository.get_turn_trace(args.turn)
+        if retrieval is not None and "candidates" in retrieval:
+            from .memory import resolve_candidate_text
+
+            retrieval["candidates"] = resolve_candidate_text(
+                repository, retrieval.get("candidates") or []
+            )
+    finally:
+        repository.close()
+    if retrieval is None:
+        print("error: turn retrieval not found", file=sys.stderr)
+        return 2
+    if args.json:
+        payload = dict(retrieval)
+        payload["prompt_hash"] = (trace or {}).get("prompt_hash")
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(f"turn        {retrieval['turn_id']}")
+    print(f"query hash  {retrieval['query_hash']}")
+    print(f"prompt hash {(trace or {}).get('prompt_hash') or '-'}")
+    print(
+        "candidates  {} (selected {}, truncated {})".format(
+            retrieval["candidate_count"],
+            retrieval["selected_count"],
+            "yes" if retrieval["truncated"] else "no",
+        )
+    )
+    for candidate in retrieval["candidates"]:
+        marker = "*" if candidate["selected"] else " "
+        components = candidate.get("components") or {}
+        print(
+            "{} {:>2} {:<12} score={:.4f} jaccard={:.3f} dense={} trust={:.2f} {}{}".format(
+                marker,
+                candidate["rank"],
+                candidate["memory_id"],
+                float(candidate.get("score") or 0.0),
+                float(components.get("jaccard") or 0.0),
+                (
+                    "n/a"
+                    if components.get("dense") is None
+                    else "{:.3f}".format(float(components["dense"]))
+                ),
+                float(components.get("trust") or 0.0),
+                candidate.get("reason") or "",
+                (
+                    ""
+                    if candidate.get("dropped_reason") is None
+                    else " [dropped: " + str(candidate["dropped_reason"]) + "]"
+                ),
+            )
+        )
+    return 0
+
+
+
+#: How many journal rows one ``audit decisions`` call scans when a filter is
+#: active. ``list_events`` has no offset, so the filters run in Python; the cap
+#: keeps the call bounded and the footer says when it was reached.
+DECISION_SCAN_LIMIT = 5000
+
+
+def _audit_decisions(args: argparse.Namespace) -> int:
+    """Print the decision journal: one line per record, or the payloads.
+
+    A record answers "what was decided, on which inputs, under which policy and
+    model version" without application logs. ``--turn`` resolves the turn's
+    trace id through the stored trace row: a decision carries the trace id, not
+    the ``<conversation>:<turn>`` key.
+    """
+
+    from .config import Config
+    from .decision import DECISION_EVENT_TYPE
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_report import parse_window
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+
+    limit = max(0, int(getattr(args, "limit", 100)))
+    filters = (
+        args.tenant is not None
+        or args.decision_action is not None
+        or since is not None
+        or args.turn is not None
+    )
+    scan = max(limit, DECISION_SCAN_LIMIT) if filters else limit
+
+    repository = build_repository(Config.from_env())
+    try:
+        trace_id = None
+        if args.turn is not None:
+            trace = repository.get_turn_trace(args.turn)
+            if trace is None:
+                print("error: turn trace not found", file=sys.stderr)
+                return 2
+            trace_id = trace.get("trace_id")
+        events = repository.list_events(event_type=DECISION_EVENT_TYPE, limit=scan)
+    finally:
+        repository.close()
+
+    records: List[Dict[str, Any]] = []
+    for event in events:
+        payload = event.get("payload") or {}
+        if args.tenant is not None and payload.get("tenant_id") != args.tenant:
+            continue
+        if (
+            args.decision_action is not None
+            and payload.get("action") != args.decision_action
+        ):
+            continue
+        if trace_id is not None and payload.get("trace_id") != trace_id:
+            continue
+        if since is not None and float(payload.get("created_at") or 0.0) < since:
+            continue
+        records.append(payload)
+        if len(records) >= limit:
+            break
+
+    if args.json:
+        print(json.dumps(records, ensure_ascii=False, indent=2))
+        return 0
+    for payload in records:
+        scores = payload.get("scores") or {}
+        print(
+            "{}  {:<14} {:<10} {:<9} subject={} inputs={} trace={} scores={}".format(
+                _format_stamp(float(payload.get("created_at") or 0.0)),
+                payload.get("action", "-"),
+                payload.get("tenant_id", "-"),
+                payload.get("outcome", "-"),
+                payload.get("subject", "-"),
+                str(payload.get("inputs_hash") or "")[:12],
+                payload.get("trace_id") or "-",
+                ",".join(f"{key}={value:g}" for key, value in sorted(scores.items())) or "-",
+            )
+        )
+    print(f"decisions {len(records)} (scanned {len(events)})")
+    if filters and len(events) >= scan:
+        print(
+            "note: scan cap reached; narrow the window with --since",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _mcp_serve(args: argparse.Namespace) -> int:
+    """Serve the MCP tool surface on stdio, bound to one tenant."""
+
+    from .config import Config
+    from .factory import build_app
+    from .mcp import MCPConfigError, serve_stdio
+
+    if not getattr(args, "stdio", False):
+        print("error: only --stdio is supported", file=sys.stderr)
+        return 2
+    config = Config.from_env()
+    app = build_app(config)
+    try:
+        return serve_stdio(
+            app,
+            tenant_id=os.environ.get("LARES_TENANT_ID"),
+            token=config.token,
+        )
+    except MCPConfigError as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    finally:
+        app.repo.close()
+
+
+def _audit_mcp(args: argparse.Namespace) -> int:
+    """Print the durable MCP tool-call journal."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .mcp import audit_mcp, render_mcp_audit
+
+    repository = build_repository(Config.from_env())
+    try:
+        report = audit_mcp(repository, limit=args.limit)
+    finally:
+        repository.close()
+    print(render_mcp_audit(report, as_json=args.json))
+    return 0
+
+
+def _finding_line(item: Dict[str, str]) -> str:
+    return (
+        f"{item['severity']:<7} {item['code']:<34} {item['path']}: {item['message']}"
+    )
+
+
+def _character(args: argparse.Namespace) -> int:
+    """``lares character lint|diff|import`` (#32): offline, JSON-first."""
+
+    from .character import diff_specs, exit_code, import_card, lint_card, load_card
+
+    try:
+        if args.action == "diff":
+            changes = diff_specs(
+                PersonaSpec.from_card(load_card(args.before)),
+                PersonaSpec.from_card(load_card(args.after)),
+            )
+            breaking = any(change["breaking"] for change in changes)
+            if args.json:
+                print(json.dumps({"changes": changes, "breaking": breaking},
+                                 indent=2, sort_keys=True))
+            else:
+                for change in changes:
+                    mark = "!" if change["breaking"] else " "
+                    print(f"{mark}{change['change']:<8} {change['path']}: "
+                          f"{change['from']} -> {change['to']}")
+            return 0
+        if args.action == "import":
+            findings, target = import_card(args.path, args.out)
+            if target is not None:
+                print(target)
+                return 0
+            print("refused: error-severity findings; the store is untouched",
+                  file=sys.stderr)
+        else:
+            findings = lint_card(load_card(args.path))
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"findings": findings, "ok": exit_code(findings) == 0},
+                         indent=2, sort_keys=True))
+    else:
+        for item in findings:
+            print(_finding_line(item))
+    return 3 if args.action == "import" else exit_code(findings)
+
+
+def _memory_undo(args: argparse.Namespace) -> int:
+    """Undo the most recent memory write inside the 24h window (#300)."""
+
+    from .config import Config
+    from .controls import UNDO_EXPIRED, UndoError, undo_last_write
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        result = undo_last_write(repository, character_id=args.character)
+    except UndoError as error:
+        if args.json:
+            print(json.dumps(error.to_payload(), sort_keys=True))
+        else:
+            print(f"error: {error.code}: {error.message}", file=sys.stderr)
+        return 3 if error.code == UNDO_EXPIRED else 2
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        changed = (
+            "removed {}".format(result["memory_id"])
+            if result["action"] == "delete"
+            else "restored {} ({})".format(
+                result["memory_id"], result["memory"]["status"]
+            )
+        )
+        print(
+            "undone: {} — written {:.0f}s ago, window {:.0f}s; trace {}".format(
+                changed,
+                result["age_seconds"],
+                result["window_seconds"],
+                result["trace"]["id"],
+            )
+        )
+    return 0
+
+
+def _memory_bulk(args: argparse.Namespace) -> int:
+    """Preview or apply a bulk patch/delete through the service (#358).
+
+    The preview prints the signed token and exits 2: nothing is written until
+    the same command is re-run with ``--confirm TOKEN``. The apply path calls
+    the very service method the HTTP route calls, so the CLI cannot drift from
+    the API contract.
+    """
+
+    from .config import Config
+    from .errors import LaresError
+    from .factory import build_app
+
+    config = Config.from_env()
+    app = build_app(config)
+    try:
+        if args.confirm:
+            token = args.confirm
+            if args.patch_file:
+                operation = "patch"
+            elif args.delete:
+                operation = "delete"
+            else:
+                print(
+                    "error: --confirm needs --patch or --delete to name the operation",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                result = app.bulk_memories({"token": token}, operation)
+            except LaresError as error:
+                if args.json:
+                    print(json.dumps(error.to_payload(), sort_keys=True))
+                else:
+                    print(f"error: {error.code}: {error.message}", file=sys.stderr)
+                if error.status == 409 or error.code == "preview_stale":
+                    return 3
+                return 4
+            if args.json:
+                print(json.dumps(result, sort_keys=True))
+            else:
+                for row in result["results"]:
+                    print("{}: {}".format(row["id"], row["status"]))
+                print("token consumed: yes")
+                if result.get("undo_token"):
+                    print("undo token: " + result["undo_token"])
+            return 0
+
+        if args.patch_file:
+            try:
+                with open(args.patch_file, encoding="utf-8") as handle:
+                    patch = json.load(handle)
+            except (OSError, ValueError) as error:
+                print(f"error: cannot read patch file: {error}", file=sys.stderr)
+                return 2
+            payload = {"operation": "patch", "ids": args.ids, "patch": patch}
+        elif args.delete:
+            payload = {"operation": "delete", "ids": args.ids}
+        else:
+            print("error: pass --patch FILE or --delete", file=sys.stderr)
+            return 2
+        try:
+            preview = app.preview_bulk_memories(payload)
+        except LaresError as error:
+            if args.json:
+                print(json.dumps(error.to_payload(), sort_keys=True))
+            else:
+                print(f"error: {error.code}: {error.message}", file=sys.stderr)
+            return 4
+        if args.json:
+            print(json.dumps(preview, sort_keys=True))
+        else:
+            print(
+                "preview: {} {} matched, {} skipped{}".format(
+                    preview["matched"],
+                    preview["operation"],
+                    len(preview["skipped"]),
+                    " (truncated)" if preview["truncated"] else "",
+                )
+            )
+            for diff in preview["diffs"]:
+                print("  {}: {}".format(diff["id"], diff["after"]["status"]))
+            if preview["skipped"]:
+                print("  skipped: " + ", ".join(preview["skipped"]))
+            print("confirm with: --confirm " + preview["token"])
+        return 2
+    finally:
+        app.repo.close()
+
+
+def _parse_metrics(pairs):
+    """Turn ``name=before:after`` arguments into the bundle's metrics object."""
+
+    from .evidence import EvidenceError
+
+    metrics = {}
+    for pair in pairs:
+        name, separator, rest = pair.partition("=")
+        before, _, after = rest.partition(":")
+        if not name or not separator:
+            raise EvidenceError(
+                f"--metric expects name=before:after, got {pair!r}", field="metrics"
+            )
+        metrics[name.strip()] = {"before": before.strip(), "after": after.strip()}
+    return metrics
+
+
+def _evidence(args: argparse.Namespace) -> int:
+    """Create or verify a signed evidence bundle (#328)."""
+
+    from .evidence import (
+        EvidenceError,
+        build_bundle,
+        load_key,
+        verify_bundle,
+        write_bundle,
+    )
+
+    try:
+        if args.action == "create":
+            bundle = build_bundle(
+                feature=args.feature,
+                commit=args.commit,
+                metrics=_parse_metrics(args.metric),
+                replay=args.replay,
+                known_limitations="; ".join(args.limitation),
+                config=args.config,
+            )
+            paths = write_bundle(args.out, bundle, load_key())
+            print(
+                f"wrote {paths['bundle']} and {paths['signature']}: "
+                f"{bundle.feature} @ {bundle.commit}"
+            )
+            return 0
+        payload = verify_bundle(
+            args.directory,
+            commit=args.commit,
+            config=args.config,
+            signature_only=args.signature_only,
+        )
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(f"verified {payload['feature']} @ {payload['commit']}")
+        return 0
+    except EvidenceError as error:
+        print(f"evidence: {error}", file=sys.stderr)
+        return 1
+
+
+def _audit_memory(args: argparse.Namespace) -> int:
+    """List memory activity recorded for one user, newest first."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        events = repository.list_events(
+            owner_id=str(args.user), limit=max(0, int(args.limit))
+        )
+    finally:
+        repository.close()
+    rows = [
+        event
+        for event in events
+        if str(event.get("type") or "").startswith("memory.")
+    ]
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    print(f"user        {args.user}")
+    print(f"events      {len(rows)}")
+    for event in rows:
+        payload = event.get("payload") or {}
+        ids = payload.get("ids") or []
+        if not ids and payload.get("id"):
+            ids = [payload["id"]]
+        print(
+            "{}  {:<24} actor={} ids={} decision={}".format(
+                int(event.get("created_at") or 0),
+                event.get("type"),
+                payload.get("user_id") or payload.get("updated_by") or "-",
+                ",".join(str(item) for item in ids[:5]) or "-",
+                payload.get("decision_id") or "-",
+            )
+        )
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lares",
+        description="Lares — agent-native companions that remember.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser("demo", help="run the end-to-end reference demo")
+    ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
+    ask_parser.add_argument("query", nargs="+")
+    bench_parser = subparsers.add_parser(
+        "bench", help="run CompanionBench v0 + v1, rank a leaderboard, or calibrate judge labels"
+    )
+    bench_parser.add_argument(
+        "mode",
+        nargs="?",
+        choices=["calibrate", "all", "verify", "leaderboard", "gate"],
+        default=None,
+    )
+    bench_parser.add_argument("report", nargs="?", default=None)
+    bench_parser.add_argument("--baseline", default=None)
+    bench_parser.add_argument("--current", default=None)
+    bench_parser.add_argument(
+        "--suite",
+        choices=["adversarial", "multilingual", "long-horizon", "memory", "controls"],
+        default=None,
+    )
+    bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
+    bench_parser.add_argument("--fixtures", default=None)
+    bench_parser.add_argument("--json", action="store_true")
+    bench_parser.add_argument(
+        "--min-recall", default=None, help="memory suite: minimum single-hop recall@5 (0..1)"
+    )
+    bench_parser.add_argument("--threshold", default=None)
+    bench_parser.add_argument("--min-kappa", default=None)
+    bench_parser.add_argument(
+        "--holdout", default=None, help="withhold this fraction of id-bearing bench cases"
+    )
+    bench_parser.add_argument("--seed", default=None, help="partition seed; required with --holdout")
+    mcp_parser = subparsers.add_parser(
+        "mcp", help="serve Lares memory and persona tools to an MCP client"
+    )
+    mcp_sub = mcp_parser.add_subparsers(dest="action")
+    mcp_serve_parser = mcp_sub.add_parser(
+        "serve", help="serve newline-delimited JSON-RPC 2.0 on stdin/stdout"
+    )
+    mcp_serve_parser.add_argument(
+        "--stdio",
+        action="store_true",
+        help="use stdio (the only transport this build ships)",
+    )
+    serve_parser = subparsers.add_parser("serve", help="run the reference HTTP API")
+    serve_parser.add_argument(
+        "--host",
+        default=None,
+        help=(
+            "bind address (default: LARES_HOST, else 127.0.0.1). A "
+            "non-loopback or empty resolved host is refused unless "
+            "authentication is configured (--token, LARES_TOKEN, "
+            "LARES_AUTH_SECRET) or --allow-unauthenticated-public is passed"
+        ),
+    )
+    serve_parser.add_argument("--port", type=int, default=8787)
+    serve_parser.add_argument("--token", default=None)
+    serve_parser.add_argument(
+        "--allow-unauthenticated-public",
+        action="store_true",
+        help=(
+            "permit a non-loopback bind with authentication disabled; startup "
+            "then prints a warning naming the exposed DSAR endpoints"
+        ),
+    )
+    serve_parser.add_argument("--verbose", action="store_true")
+    schedule_parser = subparsers.add_parser(
+        "schedule", help="run the proactive scheduler"
+    )
+    schedule_parser.add_argument("--once", action="store_true")
+    schedule_parser.add_argument("--interval", type=float, default=300.0)
+    schedule_parser.add_argument("--min-idle", type=float, default=24 * 3600)
+    schedule_parser.add_argument("--quiet-start", type=int, default=22)
+    schedule_parser.add_argument("--quiet-end", type=int, default=8)
+    schedule_parser.add_argument("--tz-offset", type=float, default=0.0)
+    db_parser = subparsers.add_parser(
+        "db", help="inspect, plan, or migrate the database"
+    )
+    db_parser.add_argument(
+        "action",
+        choices=["check", "migrate", "plan", "repair"],
+        help=(
+            "check: report schema facts; migrate: apply pending steps; "
+            "plan: list the pending steps and write nothing (exit 3 when any); "
+            "repair: report fixable drift and write nothing (exit 3 when any), "
+            "with --apply apply only the safe repairs"
+        ),
+    )
+    db_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="with repair: apply the safe fixes instead of only reporting them",
+    )
+    db_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print a single JSON document on stdout (check, plan)",
+    )
+    doctor_parser = subparsers.add_parser(
+        "doctor", help="run the nine isolated health checks and exit 1 on any fail"
+    )
+    doctor_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON document instead of one line per check",
+    )
+    worker_parser = subparsers.add_parser("worker", help="run the durable job worker")
+    worker_parser.add_argument("--once", action="store_true")
+    worker_parser.add_argument("--interval", type=float, default=5.0)
+    worker_parser.add_argument("--lease", type=float, default=300.0)
+    worker_parser.add_argument("--retry-delay", type=float, default=60.0)
+    maintain_parser = subparsers.add_parser(
+        "maintain", help="run memory maintenance (decay + consolidation)"
+    )
+    maintain_parser.add_argument("--enqueue", action="store_true")
+    maintain_parser.add_argument(
+        "--interval",
+        type=float,
+        default=None,
+        help="recurring interval in seconds (default: LARES_MAINTENANCE_INTERVAL or 6h)",
+    )
+    jobs_parser = subparsers.add_parser(
+        "jobs", help="inspect and replay the durable job queue"
+    )
+    jobs_sub = jobs_parser.add_subparsers(dest="action")
+    jobs_dead = jobs_sub.add_parser("dead", help="list dead-letter jobs")
+    jobs_dead.add_argument("--limit", type=int, default=50)
+    jobs_dead.add_argument("--tenant", default=None)
+    jobs_dead.add_argument("--json", action="store_true")
+    jobs_replay = jobs_sub.add_parser(
+        "replay", help="put dead-letter jobs back on the queue"
+    )
+    jobs_replay.add_argument(
+        "--dead",
+        action="store_true",
+        help="required: replay refuses to touch jobs that are still alive",
+    )
+    jobs_replay.add_argument("--tenant", default=None)
+    jobs_replay.add_argument("--limit", type=int, default=50)
+    jobs_replay.add_argument("--json", action="store_true")
+
+    events_parser = subparsers.add_parser(
+        "events", help="list, dispatch, replay, or inspect outbox dead letters"
+    )
+    events_sub = events_parser.add_subparsers(dest="action")
+    for action, action_help in (
+        ("list", "list pending outbox events"),
+        ("dlq", "list dead-letter outbox events"),
+        ("dispatch", "deliver one batch with the server's handlers"),
+    ):
+        action_parser = events_sub.add_parser(action, help=action_help)
+        action_parser.add_argument("--limit", type=int, default=50)
+        action_parser.add_argument("--json", action="store_true")
+        if action == "dispatch":
+            action_parser.add_argument(
+                "--handlers", default=None, metavar="MODULE:ATTRIBUTE",
+                help="override the handler map (default: the app registry)",
+            )
+        if action in ("dlq", "dispatch"):
+            action_parser.add_argument(
+                "--max-attempts", type=int, default=None, metavar="N",
+                help="dead-letter cap: rows with at least N attempts are dead"
+                     " letters (default: lares.outbox.DEFAULT_MAX_ATTEMPTS)",
+            )
+    replay_parser = events_sub.add_parser("replay", help="re-deliver selected events")
+    replay_parser.add_argument("ids", nargs="*")
+    replay_parser.add_argument(
+        "--id", action="append", default=None, metavar="EVENT_ID",
+        help="event id to re-deliver; repeatable, and mixes with positional ids",
+    )
+    replay_parser.add_argument("--json", action="store_true")
+
+    webhooks_parser = subparsers.add_parser(
+        "webhooks",
+        help="inspect webhook endpoints and replay outbound deliveries",
+        description=(
+            "Outbound webhook operations. `list` shows endpoints and delivery "
+            "counts; `replay` re-sends a dead-lettered delivery (or every "
+            "dead letter since an ISO timestamp) under its original delivery id "
+            "and idempotency key."
+        ),
+    )
+    webhooks_sub = webhooks_parser.add_subparsers(dest="action")
+    webhooks_list_parser = webhooks_sub.add_parser(
+        "list", help="list endpoints, delivery status counts, and DLQ depth"
+    )
+    webhooks_list_parser.add_argument("--limit", type=int, default=100)
+    webhooks_list_parser.add_argument("--tenant", default=None)
+    webhooks_list_parser.add_argument("--json", action="store_true")
+    webhooks_replay_parser = webhooks_sub.add_parser(
+        "replay", help="re-send one delivery or every dead letter since a time"
+    )
+    target = webhooks_replay_parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--delivery", default=None, help="delivery id to re-send")
+    target.add_argument(
+        "--since",
+        default=None,
+        help="replay dead letters created at or after this ISO-8601/epoch time",
+    )
+    webhooks_replay_parser.add_argument("--json", action="store_true")
+
+    # ``lares memory <sub>`` is one subcommand group (#300, card 1 of the P17
+    # controls series). Later cards only add their own subparser here.
+    memory_parser = subparsers.add_parser(
+        "memory",
+        help="memory controls (undo the last write)",
+        description=(
+            "Memory controls. `undo` reverses the most recent memory write while "
+            "it is still inside the 24h undo window."
+        ),
+    )
+    memory_sub = memory_parser.add_subparsers(dest="action")
+    memory_undo_parser = memory_sub.add_parser(
+        "undo",
+        help="reverse the last memory write inside the 24h window",
+        description=(
+            "Reverse the most recent write when it happened at most "
+            "UNDO_WINDOW_SECONDS (24h) ago: an overwrite gets its previous "
+            "fields back, a create is removed. Errors are explicit and leave "
+            "the data untouched: exit 2 `undo_nothing` when no undo record "
+            "exists, exit 3 `undo_expired` when the window has closed."
+        ),
+    )
+    memory_undo_parser.add_argument(
+        "--character", default=None, help="only consider this character's memories"
+    )
+    memory_undo_parser.add_argument("--json", action="store_true")
+    memory_bulk_parser = memory_sub.add_parser(
+        "bulk",
+        help="preview then apply a bulk patch or delete with a signed token",
+        description=(
+            "Preview a bulk patch or delete of explicit ids. The preview writes "
+            "nothing and prints a signed token; re-run the same command with "
+            "--confirm TOKEN to apply it. A stale preview (a row changed in "
+            "between) aborts the whole call: exit 3 `preview_stale`, nothing "
+            "written. A token that is invalid, expired, or minted for another "
+            "operation exits 4. A deleted row is tombstoned with a 24h undo "
+            "token."
+        ),
+    )
+    memory_bulk_parser.add_argument(
+        "--patch",
+        dest="patch_file",
+        default=None,
+        metavar="FILE",
+        help="JSON object with text, importance and/or pinned",
+    )
+    memory_bulk_parser.add_argument(
+        "--delete", action="store_true", help="tombstone every named id"
+    )
+    memory_bulk_parser.add_argument(
+        "--ids", default=None, help="comma-separated memory ids to preview"
+    )
+    memory_bulk_parser.add_argument(
+        "--confirm", default=None, metavar="TOKEN", help="apply this preview token"
+    )
+    memory_bulk_parser.add_argument("--json", action="store_true")
+
+    usage_parser = subparsers.add_parser(
+        "usage", help="report token and cost totals from the usage ledger"
+    )
+    usage_sub = usage_parser.add_subparsers(dest="action")
+    usage_report_parser = usage_sub.add_parser(
+        "report", help="aggregate one tenant's ledger by model, day, or character"
+    )
+    usage_report_parser.add_argument("--tenant", default="default")
+    usage_report_parser.add_argument(
+        "--from", dest="since", default=None,
+        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+    )
+    usage_report_parser.add_argument(
+        "--to", dest="until", default=None,
+        help="inclusive UTC end; a date-only value covers that whole day",
+    )
+    usage_report_parser.add_argument(
+        "--group-by",
+        dest="group_by",
+        default="model",
+        choices=["model", "provider", "day", "month", "status", "character"],
+    )
+    usage_report_parser.add_argument("--json", action="store_true")
+
+    usage_export_parser = usage_sub.add_parser(
+        "export",
+        help="export one Stripe meter event per tenant and UTC month",
+    )
+    usage_export_parser.add_argument(
+        "--from", dest="since", default=None,
+        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+    )
+    usage_export_parser.add_argument(
+        "--to", dest="until", default=None,
+        help="inclusive UTC end; a date-only value covers that whole day",
+    )
+    usage_export_parser.add_argument(
+        "--out", default=None,
+        help="write the export to a file instead of stdout",
+    )
+    usage_export_parser.add_argument(
+        "--customers", default=None,
+        help="JSON file mapping tenant id to Stripe customer id",
+    )
+    usage_export_parser.add_argument(
+        "--allow-missing-customers",
+        action="store_true",
+        help="export rows without a meter event when a tenant has no customer id",
+    )
+    usage_export_parser.add_argument(
+        "--format",
+        default="json",
+        choices=["json", "csv"],
+        help="JSON meter-event document (default) or a finance CSV of rows",
+    )
+
+    usage_price_parser = usage_sub.add_parser(
+        "price",
+        help="inspect or update the effective-dated model price book",
+    )
+    price_sub = usage_price_parser.add_subparsers(dest="price_action")
+    price_list_parser = price_sub.add_parser(
+        "list", help="print stored price cards (built-in defaults apply too)"
+    )
+    price_list_parser.add_argument("--json", action="store_true")
+    price_set_parser = price_sub.add_parser(
+        "set", help="upsert one price card keyed by model and version"
+    )
+    price_set_parser.add_argument("--model", required=True)
+    price_set_parser.add_argument("--version", required=True)
+    price_set_parser.add_argument(
+        "--input-per-mtok", type=int, required=True,
+        help="micros charged per million prompt tokens",
+    )
+    price_set_parser.add_argument(
+        "--output-per-mtok", type=int, required=True,
+        help="micros charged per million completion tokens",
+    )
+    price_set_parser.add_argument(
+        "--cached-per-mtok", type=int, default=0,
+        help="micros charged per million cached prompt tokens",
+    )
+    price_set_parser.add_argument(
+        "--currency", default="usd",
+        help="lowercase ISO-4217 code (default: usd)",
+    )
+    price_set_parser.add_argument(
+        "--effective-at", dest="effective_at", default=None,
+        help="when the card takes effect (YYYY-MM-DD, ISO-8601, or epoch; "
+             "default: now)",
+    )
+
+    trace_parser = subparsers.add_parser(
+        "trace", help="inspect a turn's local provenance trace"
+    )
+    trace_sub = trace_parser.add_subparsers(dest="action")
+    trace_show_parser = trace_sub.add_parser(
+        "show", help="print the spans of one turn (<conversation_id>:<turn>)"
+    )
+    trace_show_parser.add_argument("turn")
+    trace_show_parser.add_argument("--json", action="store_true")
+
+    audit_parser = subparsers.add_parser(
+        "audit", help="operator audit over the usage ledger and turn traces"
+    )
+    audit_sub = audit_parser.add_subparsers(dest="action")
+    audit_usage_parser = audit_sub.add_parser(
+        "usage",
+        help="per-tenant spend, unbilled attempts, and estimate exposure",
+    )
+    audit_usage_parser.add_argument(
+        "--from", dest="since", default=None,
+        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+    )
+    audit_usage_parser.add_argument(
+        "--to", dest="until", default=None,
+        help="inclusive UTC end; a date-only value covers that whole day",
+    )
+    audit_usage_parser.add_argument("--json", action="store_true")
+
+    audit_traces_parser = audit_sub.add_parser(
+        "traces", help="span coverage, missing spans, orphans, retention lag"
+    )
+    audit_traces_parser.add_argument("--limit", type=int, default=1000)
+    audit_traces_parser.add_argument("--json", action="store_true")
+
+    audit_retrieval_parser = audit_sub.add_parser(
+        "retrieval", help="score breakdown for one turn's retrieval candidates"
+    )
+    audit_retrieval_parser.add_argument("--turn", required=True)
+    audit_retrieval_parser.add_argument("--json", action="store_true")
+
+    audit_memory_parser = audit_sub.add_parser(
+        "memory", help="every memory edit, deletion, undo, and actor for a user"
+    )
+    audit_memory_parser.add_argument("--user", required=True)
+    audit_memory_parser.add_argument("--limit", type=int, default=200)
+    audit_memory_parser.add_argument("--json", action="store_true")
+
+
+
+    audit_decisions_parser = audit_sub.add_parser(
+        "decisions",
+        help="the decision journal: one line per decision.recorded event",
+    )
+    audit_decisions_parser.add_argument(
+        "--tenant", default=None, help="exact tenant id on the record"
+    )
+    audit_decisions_parser.add_argument(
+        "--action",
+        dest="decision_action",
+        default=None,
+        help="decision action (memory_write, retrieval, safety_refusal)",
+    )
+    audit_decisions_parser.add_argument(
+        "--since", default=None,
+        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+    )
+    audit_decisions_parser.add_argument("--limit", type=int, default=100)
+    audit_decisions_parser.add_argument(
+        "--turn", default=None, help="every decision of one turn (<conversation>:<n>)"
+    )
+    audit_decisions_parser.add_argument("--json", action="store_true")
+
+    evidence_parser = subparsers.add_parser(
+        "evidence",
+        help="signed evidence bundles: pin a feature, a commit, and before/after metrics",
+    )
+    evidence_sub = evidence_parser.add_subparsers(dest="action")
+    evidence_create = evidence_sub.add_parser(
+        "create", help="write bundle.json and bundle.sig into a directory"
+    )
+    evidence_create.add_argument("--feature", required=True)
+    evidence_create.add_argument("--commit", required=True, help="full 40-hex sha")
+    evidence_create.add_argument(
+        "--config", default=None, help="config file to hash into the bundle"
+    )
+    evidence_create.add_argument(
+        "--metric",
+        dest="metric",
+        action="append",
+        default=[],
+        help="before/after measurement as name=before:after (repeatable)",
+    )
+    evidence_create.add_argument(
+        "--replay", default="", help="the command a reader runs to reproduce it"
+    )
+    evidence_create.add_argument(
+        "--limitation",
+        dest="limitation",
+        action="append",
+        default=[],
+        help="a known limitation, repeatable",
+    )
+    evidence_create.add_argument("--out", required=True)
+    evidence_verify = evidence_sub.add_parser(
+        "verify", help="recompute the hash and check the signature"
+    )
+    evidence_verify.add_argument("directory")
+    evidence_verify.add_argument(
+        "--commit", default=None, help="expected commit (defaults to git HEAD)"
+    )
+    evidence_verify.add_argument(
+        "--config", default=None, help="recompute config_hash from this file"
+    )
+    evidence_verify.add_argument(
+        "--signature-only",
+        action="store_true",
+        help="check the signature but not the tree binding (explicit opt-out)",
+    )
+    evidence_verify.add_argument("--json", action="store_true")
+
+    audit_mcp_parser = audit_sub.add_parser(
+        "mcp", help="tool, tenant, latency, and result count for MCP calls"
+    )
+    audit_mcp_parser.add_argument("--limit", type=int, default=100)
+    audit_mcp_parser.add_argument("--json", action="store_true")
+
+    audit_jobs_parser = audit_sub.add_parser(
+        "jobs", help="queue depth, oldest pending wait, and dead letters"
+    )
+    audit_jobs_parser.add_argument(
+        "--tenant", default=None, help="narrow every number to one tenant"
+    )
+    audit_jobs_parser.add_argument("--json", action="store_true")
+    audit_webhooks_parser = audit_sub.add_parser(
+        "webhooks", help="endpoints, delivery failures, DLQ depth, replay count"
+    )
+    audit_webhooks_parser.add_argument("--tenant", default=None)
+    audit_webhooks_parser.add_argument("--limit", type=int, default=100)
+    audit_webhooks_parser.add_argument("--json", action="store_true")
+    audit_writes_parser = audit_sub.add_parser(
+        "writes", help="why a relic was written, superseded, or dropped"
+    )
+    audit_writes_parser.add_argument("--tenant", default=None)
+    audit_writes_parser.add_argument(
+        "--decision",
+        dest="decision_action",
+        default=None,
+        choices=("written", "skipped", "superseded", "rejected"),
+    )
+    audit_writes_parser.add_argument("--memory", default=None)
+    audit_writes_parser.add_argument("--limit", type=int, default=200)
+    audit_writes_parser.add_argument("--json", action="store_true")
+
+    episodes_parser = subparsers.add_parser(
+        "episodes", help="read or rebuild deterministic episode boundaries"
+    )
+    episodes_sub = episodes_parser.add_subparsers(dest="action")
+    episodes_list_parser = episodes_sub.add_parser(
+        "list", help="episode boundaries for one conversation"
+    )
+    episodes_list_parser.add_argument("--conversation", required=True)
+    episodes_list_parser.add_argument("--tenant", default=None)
+    episodes_list_parser.add_argument("--json", action="store_true")
+    episodes_rebuild_parser = episodes_sub.add_parser(
+        "rebuild", help="recompute boundaries and relink relics"
+    )
+    episodes_rebuild_parser.add_argument("--conversation", required=True)
+    episodes_rebuild_parser.add_argument("--tenant", default=None)
+    episodes_rebuild_parser.add_argument("--character", default=None)
+    episodes_rebuild_parser.add_argument("--branch", default="main")
+    episodes_rebuild_parser.add_argument("--gap-seconds", type=float, default=None)
+    episodes_rebuild_parser.add_argument("--max-turns", type=int, default=None)
+    episodes_rebuild_parser.add_argument("--json", action="store_true")
+    eval_parser = subparsers.add_parser(
+        "eval",
+        help="read the eval registry: suites, fixture hashes, thresholds, last run",
+    )
+    eval_sub = eval_parser.add_subparsers(dest="action")
+    eval_registry_parser = eval_sub.add_parser(
+        "registry",
+        help="one entry per gated suite: fixture hash, threshold, last value",
+    )
+    eval_registry_parser.add_argument("--json", action="store_true")
+
+    character_parser = subparsers.add_parser(
+        "character", help="lint, diff, or import a character card offline"
+    )
+    character_sub = character_parser.add_subparsers(dest="action")
+    lint_parser = character_sub.add_parser(
+        "lint", help="validate one card and print JSON findings"
+    )
+    lint_parser.add_argument("path")
+    lint_parser.add_argument("--json", action="store_true")
+    diff_parser = character_sub.add_parser(
+        "diff", help="field-level diff of two card files"
+    )
+    diff_parser.add_argument("before")
+    diff_parser.add_argument("after")
+    diff_parser.add_argument("--json", action="store_true")
+    import_parser = character_sub.add_parser(
+        "import", help="lint then write one native card into --out"
+    )
+    import_parser.add_argument("path")
+    import_parser.add_argument("--out", default="characters")
+    import_parser.add_argument("--json", action="store_true")
+
+    keys_parser = subparsers.add_parser(
+        "keys", help="mint, list, rotate and revoke scoped API keys"
+    )
+    keys_sub = keys_parser.add_subparsers(dest="action")
+    keys_create_parser = keys_sub.add_parser(
+        "create", help="mint one key; the secret is printed once"
+    )
+    keys_create_parser.add_argument(
+        "--scopes", action="append", default=[],
+        help="comma-separated or repeated scopes, e.g. memory:read",
+    )
+    keys_create_parser.add_argument("--name", default="", help="human label")
+    keys_list_parser = keys_sub.add_parser(
+        "list", help="prefix and timestamps only, never the secret"
+    )
+    keys_rotate_parser = keys_sub.add_parser(
+        "rotate", help="revoke the key and print a replacement once"
+    )
+    keys_rotate_parser.add_argument("--prefix", required=True)
+    keys_revoke_parser = keys_sub.add_parser(
+        "revoke", help="revoke a key; a second revoke is a no-op"
+    )
+    keys_revoke_parser.add_argument("--prefix", required=True)
+    for verb_parser in (
+        keys_create_parser,
+        keys_list_parser,
+        keys_rotate_parser,
+        keys_revoke_parser,
+    ):
+        verb_parser.add_argument("--tenant", default=None)
+        verb_parser.add_argument("--json", action="store_true")
+
+    replay_parser = subparsers.add_parser(
+        "replay", help="replay judge fixtures deterministically"
+    )
+    replay_parser.add_argument("--fixtures", required=True, help="JSONL case file")
+    replay_parser.add_argument("--strict", action="store_true", help="exit 1 on a mismatch")
+
+    args = parser.parse_args(argv)
+    if args.command == "keys":
+        return _keys(args)
+
+    if args.command == "evidence":
+        return _evidence(args)
+
+    if args.command == "replay":
+        from .replay import replay_fixtures
+
+        return replay_fixtures(args.fixtures, strict=args.strict)
+
+    if args.command == "demo":
+        return demo()
+    if args.command == "ask":
+        return ask(" ".join(args.query))
+    if args.command == "bench":
+        return bench(args)
+    if args.command == "mcp":
+        if args.action == "serve":
+            return _mcp_serve(args)
+        mcp_parser.print_help()
+        return 2
+
+    if args.command == "serve":
+        from .config import Config
+        from .server import serve
+
+        config = Config.from_env()
+        # ``--host`` has no default so an absent flag falls through to
+        # ``LARES_HOST``. An explicit empty flag still falls back to the
+        # environment inside ``serve`` (``host or config.host``).
+        host = args.host if args.host is not None else config.host
+        return serve(
+            host=host,
+            port=args.port,
+            token=args.token,
+            verbose=args.verbose,
+            config=config,
+            allow_unauthenticated_public=args.allow_unauthenticated_public,
+        )
+    if args.command == "schedule":
+        from .config import Config
+        from .factory import build_app
+        from .scheduler import ProactiveScheduler
+
+        app = build_app(Config.from_env())
+        scheduler = ProactiveScheduler(
+            app,
+            min_idle=args.min_idle,
+            quiet=(args.quiet_start, args.quiet_end),
+            tz_offset_hours=args.tz_offset,
+        )
+        if args.once:
+            print(scheduler.tick())
+            return 0
+        try:
+            scheduler.run_forever(args.interval)
+        except KeyboardInterrupt:
+            print("\nstopping")
+        return 0
+    if args.command == "db":
+        import json
+
+        from .config import Config
+        from .factory import build_repository
+        from .repository import MigrationLockBusy, SqliteRepository
+
+        config = Config.from_env()
+        if args.action == "repair":
+            from .migrations import (
+                MIGRATION_NAMES,
+                POSTGRES_MIGRATION_STEPS,
+                apply_schema_repair,
+                schema_repair_plan,
+            )
+
+            steps_map = (
+                POSTGRES_MIGRATION_STEPS if config.is_postgres else None
+            )
+            # #339 B1: never open through ``build_repository``. Its
+            # ``apply_migrations=True`` default migrates (and creates) the
+            # database before the plan reads it, so a dry run would repair the
+            # drift it is meant to report. The plan path is read-only; the
+            # ``--apply`` path is writable but runs no migration either.
+            if config.is_postgres:
+                from .postgres import PostgresRepository
+
+                try:
+                    repository = PostgresRepository(
+                        config.database_url, apply_migrations=False
+                    )
+                except (sqlite3.Error, OSError) as error:
+                    print(
+                        f"error: cannot read the database: {error}", file=sys.stderr
+                    )
+                    return 1
+            else:
+                if config.sqlite_path == ":memory:":
+                    print(
+                        "error: db repair needs a file-backed database; "
+                        "an in-memory database has no ledger to repair",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if not os.path.exists(config.sqlite_path):
+                    print(
+                        "error: database does not exist: "
+                        f"{config.sqlite_path} (db repair never creates one; "
+                        "run 'lares db migrate' to create it)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                try:
+                    repository = SqliteRepository(
+                        config.sqlite_path,
+                        apply_migrations=False,
+                        read_only=not args.apply,
+                    )
+                except (sqlite3.Error, OSError) as error:
+                    print(
+                        f"error: cannot read the database: {error}", file=sys.stderr
+                    )
+                    return 1
+            try:
+                try:
+                    plan = schema_repair_plan(repository, steps_map)
+                except sqlite3.Error as error:
+                    print(
+                        f"error: cannot read the schema ledger: {error}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if args.apply and plan["drift"] and not plan["unrepairable"]:
+                    result = apply_schema_repair(
+                        repository,
+                        plan,
+                        steps_map=steps_map,
+                        names=MIGRATION_NAMES,
+                    )
+                    plan = result["after"]
+                    plan["repaired"] = result["repaired"]
+                if args.json:
+                    print(json.dumps(plan, sort_keys=True))
+                else:
+                    repaired = plan.get("repaired") or []
+                    if not plan["drift"] and not repaired:
+                        print("no drift")
+                    for finding in plan["drift"]:
+                        line = (
+                            f"v{finding['version']} {finding['kind']} "
+                            f"{'fixable' if finding['repairable'] else 'UNREPAIRABLE'}"
+                            f" at {finding['location']}: {finding['detail']}"
+                        )
+                        print(line)
+                    for step in plan.get("pending", []):
+                        print(
+                            f"v{step['version']} pending_step at "
+                            f"{step['location']}: not recorded in schema_migrations; "
+                            "run 'lares db migrate' to apply it (restore the row by "
+                            "hand only if the step already ran)"
+                        )
+                    if repaired:
+                        # N1: the post-apply plan no longer shows what changed.
+                        print(
+                            "repaired "
+                            + ", ".join(
+                                f"v{item['version']} {item['kind']}"
+                                for item in repaired
+                            )
+                        )
+            finally:
+                repository.close()
+            if plan["unrepairable"]:
+                return 1
+            if plan["drift"] and not args.apply:
+                return 3
+            if plan.get("pending"):
+                return 3
+            return 0
+        if args.action == "plan":
+            try:
+                if config.is_postgres:
+                    from .postgres import PostgresRepository
+
+                    plan = PostgresRepository.migration_plan(config.database_url)
+                else:
+                    plan = SqliteRepository.migration_plan(config.sqlite_path)
+            except (sqlite3.Error, OSError) as error:
+                # A database that cannot be read is not an empty database; say
+                # so on stderr and fail instead of printing a confident plan
+                # (#225 review B1/F7).
+                print(f"error: cannot read the database: {error}", file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(plan, sort_keys=True))
+            else:
+                print(f"current {plan['current']}")
+                if plan["pending"]:
+                    print("pending:")
+                    for step in plan["pending"]:
+                        print(f"  {step['version']}  {step['name']}")
+                else:
+                    print("nothing pending")
+            return 3 if plan["pending"] else 0
+        if args.action == "migrate" and args.json:
+            print("db migrate does not accept --json", file=sys.stderr)
+            return 2
+        try:
+            repository = build_repository(config)
+            try:
+                if args.action == "migrate":
+                    repository.migrate()
+                report: Dict[str, Any] = {
+                    "database": _redact_dsn(config.database_url)
+                }
+                describe = getattr(repository, "schema_status", None)
+                if describe is None:
+                    # Postgres and the in-memory store keep the plain field.
+                    report["schema_version"] = repository.schema_version()
+                else:
+                    report.update(describe())
+                report["stats"] = repository.stats()
+                if args.json:
+                    print(json.dumps(report, sort_keys=True))
+                else:
+                    print(report)
+            finally:
+                repository.close()
+        except MigrationLockBusy:
+            print(
+                "migration lock busy: another process is migrating",
+                file=sys.stderr,
+            )
+            return 75
+        return 0
+    if args.command == "doctor":
+        import json
+
+        checks = doctor_checks()
+        ok = all(check["status"] != "fail" for check in checks)
+        if args.json:
+            print(json.dumps({"checks": checks, "ok": ok}, sort_keys=True))
+        else:
+            for entry in checks:
+                print(_doctor_line(entry))
+        return 0 if ok else 1
+    if args.command == "worker":
+        from .config import Config
+        from .factory import build_app
+        from .worker import Worker
+
+        app = build_app(Config.from_env())
+        worker = Worker(app, lease=args.lease, retry_delay=args.retry_delay)
+        if args.once:
+            print(worker.tick())
+            app.repo.close()
+            return 0
+        try:
+            worker.run_forever(args.interval)
+        except KeyboardInterrupt:
+            print("\nstopping")
+        finally:
+            app.repo.close()
+        return 0
+    if args.command == "maintain":
+        from .config import Config
+        from .factory import build_app
+
+        config = Config.from_env()
+        app = build_app(config)
+        try:
+            if args.enqueue:
+                interval = (
+                    args.interval
+                    if args.interval is not None
+                    else config.maintenance_interval
+                )
+                print(app.schedule_maintenance(recurring_interval=interval))
+            else:
+                print(app.run_maintenance())
+        finally:
+            app.repo.close()
+        return 0
+
+    if args.command == "usage":
+        if args.action == "report":
+            return _usage(args)
+        if args.action == "export":
+            return _usage_export(args)
+        if args.action == "price":
+            if args.price_action == "list":
+                return _usage_price_list(args)
+            if args.price_action == "set":
+                return _usage_price_set(args)
+            usage_price_parser.print_help()
+            return 2
+        usage_parser.print_help()
+        return 2
+
+    if args.command == "character":
+        return _character(args)
+
+    if args.command == "trace":
+        if args.action == "show":
+            return _trace_show(args)
+        trace_parser.print_help()
+        return 2
+
+    if args.command == "webhooks":
+        return _webhooks(args)
+
+    if args.command == "audit":
+        if args.action == "usage":
+            return _audit(args)
+        if args.action == "traces":
+            return _audit_traces(args)
+        if args.action == "retrieval":
+            return _audit_retrieval(args)
+
+
+        if args.action == "decisions":
+            return _audit_decisions(args)
+
+        if args.action == "mcp":
+            return _audit_mcp(args)
+
+        if args.action == "webhooks":
+            return _audit_webhooks(args)
+        if args.action == "jobs":
+            return _audit_jobs(args)
+        if args.action == "writes":
+            return _audit_writes(args)
+
+        if args.action == "memory":
+            return _audit_memory(args)
+
+        audit_parser.print_help()
+        return 2
+
+    if args.command == "episodes":
+        return _episodes(args)
+
+    if args.command == "eval":
+        if args.action == "registry":
+            return _eval_registry(args)
+        eval_parser.print_help()
+        return 2
+
+    if args.command == "events":
+        return _events(args)
+
+    if args.command == "jobs":
+        return _jobs(args)
+
+    if args.command == "memory":
+        if args.action == "undo":
+            return _memory_undo(args)
+        if args.action == "bulk":
+            args.ids = [
+                item.strip() for item in (args.ids or "").split(",") if item.strip()
+            ]
+            return _memory_bulk(args)
+        memory_parser.print_help()
+        return 2
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

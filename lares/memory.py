@@ -1,0 +1,1301 @@
+"""Causal memory: scoring, decay, branch isolation, and retrieval.
+
+Memories are append-only in the product; this module provides the pure
+mechanics the runtime and tests share. The reference implementation keeps the
+scoring deterministic and dependency-free so it can be replayed.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import re
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
+
+KINDS = ("fact", "event", "preference", "promise", "relationship")
+STATUSES = ("active", "superseded", "tombstoned")
+SCOPES = ("user_profile", "character", "conversation", "world")
+
+# The undo journal lives in the record's existing ``meta`` field (#300), so a
+# write can be reversed inside a bounded window without a new column: it keeps
+# the write instant and a snapshot of the record before that write (``None``
+# when the write created the record).
+UNDO_META_KEY = "undo"
+
+_WORD_RE = re.compile(r"[a-z0-9']+")
+_CJK_RE = re.compile(
+    "[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+"
+)
+_STOP = frozenset(
+    "a an and are as at be but by for from had has have he her hers him his i if "
+    "in into is it its me my no not of on or our she so than that the their them "
+    "then there they this to was we were what when where which who will with you your".split()
+)
+
+DEFAULT_WEIGHTS = (0.6, 0.25, 0.15)
+DEFAULT_HALF_LIFE = 7 * 24 * 3600
+EMBEDDING_BLEND = 0.5
+
+# Provenance tiers from P16. The tier is informational until P18's write
+# admission turns it into an admission decision; citations expose it so the
+# reader can see why a relic was trusted. Unknown tiers fall back to the
+# extractor baseline rather than silently claiming the highest trust.
+TRUST_SCORES = {
+    "user_authored": 1.0,
+    "user_confirmed": 0.95,
+    "extracted": 0.8,
+    "imported": 0.5,
+    "external": 0.3,
+}
+DEFAULT_TRUST_TIER = "extracted"
+
+# A retrieval snapshot is evidence, not a second copy of the memory corpus.
+# Text is capped per candidate and candidates per turn so a pathological pool
+# cannot turn one chat turn into an unbounded write.
+MAX_RETRIEVAL_CANDIDATES = 200
+MAX_CANDIDATE_TEXT = 2000
+
+
+def memory_scope(memory: "Memory") -> str:
+    """Resolve a relic's scope from its explicit tag or its provenance.
+
+    Scope is derived, not a new column: a relic imported with
+    ``meta["scope"]`` keeps that scope, conversation-owned relics are
+    ``conversation``, explicit world relics are ``world``, and everything else
+    belongs to the character. This keeps existing rows readable without a
+    migration and makes the bulk filters honest about what they select.
+    """
+
+    declared = str(memory.meta.get("scope") or "").strip().lower()
+    if declared in SCOPES:
+        return declared
+    if memory.meta.get("conversation_id"):
+        return "conversation"
+    if memory.meta.get("world") or memory.meta.get("world_id"):
+        return "world"
+    return "character"
+
+
+def memory_scope_id(memory: "Memory") -> Optional[str]:
+    """The owner id for the relic's scope, when it has one."""
+
+    scope = memory_scope(memory)
+    if scope == "conversation":
+        return (
+            memory.meta.get("scope_id")
+            or memory.meta.get("conversation_id")
+        )
+    if scope == "world":
+        return str(memory.meta.get("scope_id") or memory.meta.get("world_id") or "world")
+    if scope == "user_profile":
+        return memory.meta.get("scope_id") or memory.meta.get("user_id")
+    return memory.meta.get("scope_id") or memory.meta.get("character_id")
+
+
+def cosine(left: Sequence[float], right: Sequence[float]) -> float:
+    """Cosine similarity of two vectors; ``0.0`` when undefined."""
+
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    dot = 0.0
+    norm_left = 0.0
+    norm_right = 0.0
+    for a, b in zip(left, right):
+        dot += a * b
+        norm_left += a * a
+        norm_right += b * b
+    if norm_left <= 0.0 or norm_right <= 0.0:
+        return 0.0
+    return max(-1.0, min(1.0, dot / math.sqrt(norm_left * norm_right)))
+
+
+def _stem(word: str) -> str:
+    """A deliberately small stemmer for deterministic keyword matching."""
+
+    for suffix in ("ing", "ed", "es", "s"):
+        if len(word) > len(suffix) + 2 and word.endswith(suffix):
+            stem = word[: -len(suffix)]
+            if len(stem) >= 3:
+                return stem
+    return word
+
+
+def _cjk_tokens(run: str) -> List[str]:
+    """Deterministic character bigrams for a run of CJK characters."""
+
+    if len(run) == 1:
+        return [run]
+    return [run[index : index + 2] for index in range(len(run) - 1)]
+
+
+def tokens(text: str) -> List[str]:
+    """Tokenize and lightly stem text for keyword scoring.
+
+    Latin text is tokenized by word and lightly stemmed; CJK text is tokenized
+    into character bigrams so relevance works for Chinese, Japanese, and Korean
+    without third-party segmenters. The result stays deterministic.
+    """
+
+    lowered = (text or "").lower()
+    result: List[str] = [
+        _stem(word)
+        for word in _WORD_RE.findall(lowered)
+        if word not in _STOP
+    ]
+    for run in _CJK_RE.findall(lowered):
+        result.extend(_cjk_tokens(run))
+    return result
+
+
+def _token_set(text: str) -> Set[str]:
+    return set(tokens(text))
+
+
+def _query_bigrams(query: str) -> List[str]:
+    return [
+        bigram
+        for run in _CJK_RE.findall((query or "").lower())
+        for bigram in _cjk_tokens(run)
+    ]
+
+
+def _relevance_from_tokens(
+    query_tokens: Set[str],
+    memory_tokens: Set[str],
+    memory_text: str,
+    query_bigrams: Sequence[str],
+) -> float:
+    if not query_tokens or not memory_tokens:
+        return 0.0
+    score = len(query_tokens & memory_tokens) / len(query_tokens | memory_tokens)
+    lowered = (memory_text or "").lower()
+    for bigram in query_bigrams:
+        if bigram in lowered:
+            score = max(score, 0.8)
+            break
+    return score
+
+
+def relevance(query: str, memory: "Memory") -> float:
+    """Jaccard similarity, with a substring boost for CJK bigrams."""
+
+    memory_tokens = set(memory.keywords) | _token_set(memory.text)
+    return _relevance_from_tokens(
+        _token_set(query), memory_tokens, memory.text, _query_bigrams(query)
+    )
+
+
+def recency(memory: "Memory", now: float, half_life: float = DEFAULT_HALF_LIFE) -> float:
+    """Exponential recency in ``[0, 1]``."""
+
+    if half_life <= 0:
+        return 0.0
+    age = max(0.0, now - memory.last_accessed_at)
+    return 0.5 ** (age / half_life)
+
+
+def importance(memory: "Memory") -> float:
+    return max(0.0, min(1.0, memory.importance))
+
+
+def blended_relevance(
+    query: str,
+    memory: "Memory",
+    *,
+    query_embedding: Optional[Sequence[float]] = None,
+    embeddings: Optional[Mapping[str, Sequence[float]]] = None,
+) -> float:
+    """Token relevance, blended with vector similarity when both exist.
+
+    Without embeddings the score is the plain Jaccard relevance, so retrieval
+    behaviour is unchanged for callers that do not provide vectors.
+    """
+
+    base = relevance(query, memory)
+    if query_embedding is None:
+        return base
+    vector = (embeddings or {}).get(memory.id)
+    if not vector or len(vector) != len(query_embedding):
+        return base
+    return (1.0 - EMBEDDING_BLEND) * base + EMBEDDING_BLEND * cosine(
+        query_embedding, vector
+    )
+
+
+def score(
+    memory: "Memory",
+    query: str,
+    now: float,
+    *,
+    weights: Sequence[float] = DEFAULT_WEIGHTS,
+    half_life: float = DEFAULT_HALF_LIFE,
+    query_embedding: Optional[Sequence[float]] = None,
+    embeddings: Optional[Mapping[str, Sequence[float]]] = None,
+) -> float:
+    """Hybrid score: relevance + importance + recency (+ vector similarity)."""
+
+    w_relevance, w_importance, w_recency = weights
+    return (
+        w_relevance
+        * blended_relevance(
+            query,
+            memory,
+            query_embedding=query_embedding,
+            embeddings=embeddings,
+        )
+        + w_importance * importance(memory)
+        + w_recency * recency(memory, now, half_life)
+    )
+
+
+def trust(memory: "Memory") -> float:
+    """Numeric trust for a relic's provenance tier.
+
+    ``meta.source_trust`` is written by the admission path (P18). Until then an
+    unlabelled relic is treated as ``extracted`` — the extractor produced it
+    from the user's own turn, so it is neither user-authored nor external.
+    """
+
+    tier = str(memory.meta.get("source_trust") or DEFAULT_TRUST_TIER)
+    return TRUST_SCORES.get(tier, TRUST_SCORES[DEFAULT_TRUST_TIER])
+
+
+def _matched_terms_from_tokens(
+    query_tokens: Set[str],
+    memory_tokens: Set[str],
+    *,
+    limit: int = 20,
+) -> List[str]:
+    return sorted(query_tokens & memory_tokens)[: max(0, int(limit))]
+
+
+def matched_terms(
+    query: str,
+    memory: "Memory",
+    *,
+    limit: int = 20,
+) -> List[str]:
+    """Query tokens that actually occur in the relic, bounded for the payload."""
+
+    memory_tokens = set(memory.keywords) | _token_set(memory.text)
+    return _matched_terms_from_tokens(
+        _token_set(query), memory_tokens, limit=limit
+    )
+
+
+def _components_from_tokens(
+    memory: "Memory",
+    now: float,
+    *,
+    query_tokens: Set[str],
+    query_bigrams: Sequence[str],
+    memory_tokens: Set[str],
+    weights: Sequence[float],
+    half_life: float,
+    query_embedding: Optional[Sequence[float]],
+    embeddings: Optional[Mapping[str, Sequence[float]]],
+) -> Dict[str, Any]:
+    jaccard = _relevance_from_tokens(
+        query_tokens, memory_tokens, memory.text, query_bigrams
+    )
+    dense: Optional[float] = None
+    vector = (embeddings or {}).get(memory.id)
+    if (
+        query_embedding is not None
+        and vector
+        and len(vector) == len(query_embedding)
+    ):
+        # Exactly ``blended_relevance``: no clamp. A clamped cosine makes the
+        # snapshot score disagree with ``score()`` (and re-orders the ranking)
+        # for any negative similarity, which is a behaviour change P18 does
+        # not get to make.
+        dense = cosine(query_embedding, vector)
+    blended = (
+        jaccard
+        if dense is None
+        else (1.0 - EMBEDDING_BLEND) * jaccard + EMBEDDING_BLEND * dense
+    )
+    w_relevance, w_importance, w_recency = weights
+    imp = importance(memory)
+    rec = recency(memory, now, half_life)
+    total = w_relevance * blended + w_importance * imp + w_recency * rec
+    return {
+        "jaccard": round(jaccard, 6),
+        "dense": None if dense is None else round(dense, 6),
+        "graph": None,
+        "relevance": round(blended, 6),
+        "importance": round(imp, 6),
+        "recency": round(rec, 6),
+        "trust": round(trust(memory), 6),
+        "weights": {
+            "relevance": w_relevance,
+            "importance": w_importance,
+            "recency": w_recency,
+        },
+        "score": round(total, 6),
+    }, total
+
+
+def score_components(
+    memory: "Memory",
+    query: str,
+    now: float,
+    *,
+    weights: Sequence[float] = DEFAULT_WEIGHTS,
+    half_life: float = DEFAULT_HALF_LIFE,
+    query_embedding: Optional[Sequence[float]] = None,
+    embeddings: Optional[Mapping[str, Sequence[float]]] = None,
+) -> Dict[str, Any]:
+    """Return every input to :func:`score`, so a citation is reproducible.
+
+    ``score`` is kept as the single arithmetic truth; this function computes
+    the same value from the same inputs and exposes the parts. ``graph`` is
+    ``None`` until a graph signal exists, and ``trust`` is informational: P16
+    surfaces it without feeding it into ranking, so retrieval behaviour is
+    unchanged from the pre-citation engine.
+    """
+
+    components, _ = _components_from_tokens(
+        memory,
+        now,
+        query_tokens=_token_set(query),
+        query_bigrams=_query_bigrams(query),
+        memory_tokens=set(memory.keywords) | _token_set(memory.text),
+        weights=weights,
+        half_life=half_life,
+        query_embedding=query_embedding,
+        embeddings=embeddings,
+    )
+    return components
+
+
+def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> str:
+    parts: List[str] = []
+    if matched:
+        parts.append(
+            "matched {} query term{}".format(
+                len(matched), "" if len(matched) == 1 else "s"
+            )
+        )
+    else:
+        parts.append("no lexical overlap")
+    if components.get("dense") is not None:
+        parts.append("dense similarity {:.3f}".format(float(components["dense"])))
+    parts.append("importance {:.3f}".format(float(components["importance"])))
+    parts.append("recency {:.3f}".format(float(components["recency"])))
+    return "; ".join(parts)
+
+
+def rank_candidates(
+    memories: Iterable[Memory],
+    query: str,
+    now: float,
+    *,
+    k: int = 8,
+    max_chars: int = 2000,
+    branch: Optional[str] = None,
+    weights: Sequence[float] = DEFAULT_WEIGHTS,
+    half_life: float = DEFAULT_HALF_LIFE,
+    query_embedding: Optional[Sequence[float]] = None,
+    embeddings: Optional[Mapping[str, Sequence[float]]] = None,
+    candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
+    as_of: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Rank the pool and record why each candidate was selected or dropped.
+
+    Selection is byte-for-byte the pre-citation algorithm: rank by score then
+    ``created_at``, consider only the top ``k * 4`` window, skip a candidate
+    that would overflow ``max_chars`` once something is selected, and stop at
+    ``k``. The returned rows are the inspection payload; selected memories are
+    touched exactly as before.
+
+    With ``as_of`` the pool is read as the store saw it at that instant: a
+    relic is eligible when its validity window covers ``as_of`` (so a relic
+    superseded later is still eligible, and one created later is not), rather
+    than when its status is currently ``active``. A tombstone is a refusal, not
+    a window: a tombstoned relic is excluded at every instant, so a historical
+    read cannot resurrect what the user asked to delete. ``tombstoned_at``
+    records when it went, not how far recall reaches; ``include_all`` is the
+    explicit every-status read.
+    """
+
+    pool = [
+        memory
+        for memory in memories
+        if (
+            (
+                memory.status != "tombstoned"
+                and memory.is_valid_at(as_of)
+            )
+            if as_of is not None
+            else (
+                memory.status == "active"
+                and memory.valid_from <= now
+            )
+        )
+        and (branch is None or memory.branch_id == branch)
+    ]
+    query_tokens = _token_set(query)
+    query_bigrams = _query_bigrams(query)
+    rows: List[Dict[str, Any]] = []
+    for memory in pool:
+        memory_tokens = set(memory.keywords) | _token_set(memory.text)
+        components, raw_score = _components_from_tokens(
+            memory,
+            now,
+            query_tokens=query_tokens,
+            query_bigrams=query_bigrams,
+            memory_tokens=memory_tokens,
+            weights=weights,
+            half_life=half_life,
+            query_embedding=query_embedding,
+            embeddings=embeddings,
+        )
+        rows.append(
+            {
+                "memory": memory,
+                "score": components["score"],
+                # The exact value ``score()`` returns: sorting on this keeps
+                # the ranking byte-identical, while ``components["score"]``
+                # stays the rounded number a citation shows.
+                "score_raw": raw_score,
+                "components": components,
+                "matched": _matched_terms_from_tokens(
+                    query_tokens, memory_tokens
+                ),
+                "created_at": memory.created_at,
+            }
+        )
+    rows.sort(key=lambda row: (row["score_raw"], row["created_at"]), reverse=True)
+
+    window = rows[: max(0, int(k) * 4)]
+    for row in rows[len(window):]:
+        row["dropped_reason"] = "window"
+    selected_ids: Set[str] = set()
+    used = 0
+    stopped = False
+    for row in window:
+        memory = row["memory"]
+        if stopped:
+            row["dropped_reason"] = "top_k"
+            continue
+        cost = len(memory.text)
+        if selected_ids and used + cost > max_chars:
+            row["dropped_reason"] = "budget"
+            continue
+        selected_ids.add(memory.id)
+        used += cost
+        memory.touch(now)
+        row["dropped_reason"] = None
+        if len(selected_ids) >= k:
+            stopped = True
+
+    # ``candidate_limit`` bounds the inspection payload, not the ranking: the
+    # selection above ran over the whole ranked pool exactly as the
+    # pre-citation engine did, so a limit can never change what is retrieved.
+    rank_of = {id(row): index + 1 for index, row in enumerate(rows)}
+    limit = max(0, int(candidate_limit))
+    payload_rows = rows[:limit]
+    if limit < len(rows):
+        payload_rows = payload_rows + [
+            row for row in rows[limit:] if row["memory"].id in selected_ids
+        ]
+
+    candidates: List[Dict[str, Any]] = []
+    for row in payload_rows:
+        memory = row["memory"]
+        matched = row["matched"]
+        text = memory.text or ""
+        candidates.append(
+            {
+                "memory_id": memory.id,
+                "kind": memory.kind,
+                "text": text[:MAX_CANDIDATE_TEXT],
+                "text_truncated": len(text) > MAX_CANDIDATE_TEXT,
+                "branch_id": memory.branch_id,
+                "source_turn": int(memory.source_turn or 0),
+                "source_id": memory.source_id,
+                "status": memory.status,
+                "rank": rank_of[id(row)],
+                "selected": memory.id in selected_ids,
+                "dropped_reason": row.get("dropped_reason"),
+                "score": row["score"],
+                "components": dict(row["components"]),
+                "matched_terms": matched,
+                "reason": _citation_reason(row["components"], matched),
+            }
+        )
+    return candidates
+
+
+def retrieve_with_candidates(
+    memories: Iterable[Memory],
+    query: str,
+    now: float,
+    *,
+    k: int = 8,
+    max_chars: int = 2000,
+    branch: Optional[str] = None,
+    weights: Sequence[float] = DEFAULT_WEIGHTS,
+    half_life: float = DEFAULT_HALF_LIFE,
+    query_embedding: Optional[Sequence[float]] = None,
+    embeddings: Optional[Mapping[str, Sequence[float]]] = None,
+    candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
+    as_of: Optional[float] = None,
+) -> tuple[List[Memory], List[Dict[str, Any]]]:
+    """Retrieve memories and return the full inspection payload with them."""
+
+    pool = list(memories)
+    candidates = rank_candidates(
+        pool,
+        query,
+        now,
+        k=k,
+        max_chars=max_chars,
+        branch=branch,
+        weights=weights,
+        half_life=half_life,
+        query_embedding=query_embedding,
+        embeddings=embeddings,
+        candidate_limit=candidate_limit,
+        as_of=as_of,
+    )
+    by_id = {memory.id: memory for memory in pool}
+    selected = [
+        by_id[str(candidate["memory_id"])]
+        for candidate in sorted(
+            candidates, key=lambda candidate: int(candidate["rank"])
+        )
+        if candidate.get("selected") and str(candidate["memory_id"]) in by_id
+    ]
+    return selected, candidates
+
+
+@dataclass
+class Memory:
+    """A single memory record."""
+
+    id: str
+    kind: str
+    text: str
+    importance: float = 0.5
+    confidence: float = 0.8
+    created_at: float = field(default_factory=time.time)
+    last_accessed_at: float = 0.0
+    last_decayed_at: float = 0.0
+    branch_id: str = "main"
+    source_turn: int = 0
+    source_id: Optional[str] = None
+    status: str = "active"
+    keywords: List[str] = field(default_factory=list)
+    parent_id: Optional[str] = None
+    meta: Dict[str, Any] = field(default_factory=dict)
+    # P10a temporal window. ``event_time`` is when the claimed thing happened
+    # (None when the speaker did not say); ``valid_from``/``valid_to`` are the
+    # half-open interval this relic is believed true in. ``valid_to`` is None
+    # while the relic is current and is set exactly once, by supersession.
+    event_time: Optional[float] = None
+    valid_from: Optional[float] = None
+    valid_to: Optional[float] = None
+    superseded_by: Optional[str] = None
+    temporal_confidence: float = 0.0
+    # When the user deleted the relic. A tombstone is a refusal from an instant
+    # on, not a window: a historical read before it still answers what the store
+    # believed then, and every read at or after it must not return the row. NULL
+    # on active/superseded rows and on rows tombstoned before this column existed.
+    tombstoned_at: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in KINDS:
+            raise ValueError(f"unknown memory kind: {self.kind!r}")
+        if self.status not in STATUSES:
+            raise ValueError(f"unknown memory status: {self.status!r}")
+        if not self.keywords:
+            self.keywords = tokens(self.text)
+        if not self.last_accessed_at:
+            self.last_accessed_at = self.created_at
+        if not self.last_decayed_at:
+            self.last_decayed_at = self.created_at
+        if self.valid_from is None:
+            # A backfilled (pre-v15) row has no event time; its creation
+            # instant is the honest start of the window, so nothing is
+            # fabricated. A row with an event time is true from then on.
+            self.valid_from = (
+                self.event_time
+                if self.event_time is not None
+                else self.created_at
+            )
+        if self.valid_to is not None and self.valid_to < self.valid_from:
+            raise ValueError(
+                "memory window ends before it starts: "
+                f"{self.valid_to!r} < {self.valid_from!r}"
+            )
+        if not 0.0 <= float(self.temporal_confidence) <= 1.0:
+            raise ValueError(
+                "temporal_confidence must be within [0, 1]: "
+                f"{self.temporal_confidence!r}"
+            )
+        if self.status == "superseded" and not self.superseded_by:
+            # ``meta`` carried the pointer before v15; keep reading it so an
+            # old row and a new one answer the same question.
+            self.superseded_by = self.meta.get("superseded_by")
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        data["scope"] = memory_scope(self)
+        data["scope_id"] = memory_scope_id(self)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Memory":
+        allowed = {field_name for field_name in cls.__dataclass_fields__}
+        return cls(**{key: value for key, value in data.items() if key in allowed})
+
+    def touch(self, now: float) -> None:
+        self.last_accessed_at = now
+
+    def is_valid_at(self, instant: float) -> bool:
+        """True when ``instant`` falls inside this relic's validity window."""
+
+        if self.valid_from > instant:
+            return False
+        return self.valid_to is None or instant < self.valid_to
+
+    def close_window(self, *, at: float, superseded_by: str) -> None:
+        """End the window at ``at`` and point at the relic that replaced it."""
+
+        if at < self.valid_from:
+            raise ValueError(
+                "cannot end a memory window before it starts: "
+                f"{at!r} < {self.valid_from!r}"
+            )
+        if self.valid_to is not None and self.valid_to != at:
+            raise ValueError(
+                f"memory {self.id} is already closed at {self.valid_to!r}"
+            )
+        self.valid_to = at
+        self.superseded_by = superseded_by
+        self.status = "superseded"
+        self.meta["superseded_by"] = superseded_by
+
+
+def new_memory(kind: str, text: str, **kwargs: Any) -> Memory:
+    """Create a memory with a fresh id."""
+
+    kwargs.setdefault("id", uuid.uuid4().hex)
+    return Memory(kind=kind, text=text, **kwargs)
+
+
+def resolve_candidate_text(
+    repository: Any, candidates: Sequence[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Attach display text to stored retrieval candidates from ``memories``.
+
+    The persisted snapshot keeps ranks, scores, matched terms and the
+    select/drop decision, but not the memory body: the body already lives in
+    ``memories`` and a second copy would survive a DSAR erase of the memory.
+    A candidate whose memory no longer exists (erased, deleted, or from an
+    older tenant) or is no longer ``active`` (tombstoned by a correction or a
+    delete) reports ``text=None`` rather than resurrecting stored text: the
+    retrieval row is evidence of the ranking, not a bypass around the live
+    memory's status.
+    """
+
+    resolved: List[Dict[str, Any]] = []
+    for candidate in candidates:
+        row = dict(candidate)
+        memory_id = str(row.get("memory_id") or "").strip()
+        memory = repository.get_memory(memory_id) if memory_id else None
+        active = (
+            memory is not None
+            and str(getattr(memory, "status", "active") or "active") == "active"
+        )
+        text = (memory.text or "") if active and memory is not None else None
+        row["text"] = None if text is None else text[:MAX_CANDIDATE_TEXT]
+        row["text_truncated"] = text is not None and len(text) > MAX_CANDIDATE_TEXT
+        resolved.append(row)
+    return resolved
+
+
+def retrieve(
+    memories: Iterable[Memory],
+    query: str,
+    now: float,
+    *,
+    k: int = 8,
+    max_chars: int = 2000,
+    branch: Optional[str] = None,
+    weights: Sequence[float] = DEFAULT_WEIGHTS,
+    half_life: float = DEFAULT_HALF_LIFE,
+    query_embedding: Optional[Sequence[float]] = None,
+    embeddings: Optional[Mapping[str, Sequence[float]]] = None,
+) -> List[Memory]:
+    """Retrieve a budgeted set of active memories for a query.
+
+    ``max_chars`` models the context budget. Selected memories are touched so
+    recency reflects actual use. When ``query_embedding`` and per-memory
+    ``embeddings`` are supplied, relevance blends token overlap with vector
+    similarity.
+    """
+
+    selected, _ = retrieve_with_candidates(
+        memories,
+        query,
+        now,
+        k=k,
+        max_chars=max_chars,
+        branch=branch,
+        weights=weights,
+        half_life=half_life,
+        query_embedding=query_embedding,
+        embeddings=embeddings,
+    )
+    return selected
+
+
+def decay(
+    memory: Memory,
+    now: float,
+    half_life: float = DEFAULT_HALF_LIFE,
+    *,
+    floor: float = 0.05,
+) -> Memory:
+    """Apply time-based decay since the last decay, never below ``floor``.
+
+    Pinned memories (``meta.pinned``) never decay; the keeper has marked them
+    as permanent.
+    """
+
+    if half_life > 0 and not memory.meta.get("pinned"):
+        elapsed = max(0.0, now - memory.last_decayed_at)
+        factor = 0.5 ** (elapsed / half_life)
+        memory.importance = max(floor, memory.importance * factor)
+        memory.last_decayed_at = now
+    return memory
+
+
+def fork(
+    memories: Iterable[Memory],
+    from_branch: str,
+    to_branch: str,
+) -> List[Memory]:
+    """Copy active memories into a new branch (copy-on-write)."""
+
+    if not from_branch or not to_branch or from_branch == to_branch:
+        raise ValueError("fork requires two distinct branch ids")
+
+    clones: List[Memory] = []
+    for memory in memories:
+        if memory.branch_id != from_branch or memory.status != "active":
+            continue
+        clones.append(
+            Memory(
+                id=uuid.uuid4().hex,
+                kind=memory.kind,
+                text=memory.text,
+                importance=memory.importance,
+                confidence=memory.confidence,
+                created_at=memory.created_at,
+                last_accessed_at=memory.last_accessed_at,
+                last_decayed_at=memory.last_decayed_at,
+                branch_id=to_branch,
+                source_turn=memory.source_turn,
+                source_id=memory.source_id,
+                status="active",
+                keywords=list(memory.keywords),
+                parent_id=memory.id,
+                meta=dict(memory.meta),
+            )
+        )
+    return clones
+
+
+def rollback(
+    memories: Iterable[Memory],
+    branch: str,
+    to_turn: int,
+    *,
+    reason: str = "branch rollback",
+) -> List[Memory]:
+    """Tombstone memories on ``branch`` written after ``to_turn``."""
+
+    changed: List[Memory] = []
+    for memory in memories:
+        if (
+            memory.branch_id == branch
+            and memory.status == "active"
+            and memory.source_turn > to_turn
+        ):
+            memory.status = "tombstoned"
+            memory.meta["tombstone_reason"] = reason
+            changed.append(memory)
+    return changed
+
+
+def undo_snapshot(memory: Memory) -> Dict[str, Any]:
+    """Values :func:`restore_undo_snapshot` puts back, without the journal."""
+
+    snapshot = memory.to_dict()
+    snapshot.pop("id", None)
+    snapshot["meta"] = {
+        key: value for key, value in memory.meta.items() if key != UNDO_META_KEY
+    }
+    return snapshot
+
+
+def restore_undo_snapshot(memory: Memory, snapshot: Mapping[str, Any]) -> Memory:
+    """Put a snapshot back onto ``memory`` (the id is never rewritten)."""
+
+    for name, value in snapshot.items():
+        if name != "id" and name in Memory.__dataclass_fields__:
+            setattr(memory, name, copy.deepcopy(value))
+    return memory
+
+
+def tombstone(
+    memory: Memory,
+    *,
+    reason: str = "user correction",
+    now: Optional[float] = None,
+) -> Memory:
+    """Mark a memory as tombstoned without deleting its history.
+
+    The write is journaled so the undo window can restore it. Tombstoning an
+    already tombstoned record is a no-op: a repeated delete must not overwrite
+    the journal of the original write.
+    """
+
+    if memory.status == "tombstoned":
+        return memory
+    deleted_at = time.time() if now is None else float(now)
+    memory.meta[UNDO_META_KEY] = {
+        "written_at": deleted_at,
+        "before": undo_snapshot(memory),
+    }
+    memory.status = "tombstoned"
+    memory.tombstoned_at = deleted_at
+    memory.meta["tombstone_reason"] = reason
+    return memory
+
+
+# ------------------------------------------------------------------ write plan
+
+_NORMALIZE_RE = re.compile(
+    r"[^a-z0-9\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+"
+)
+
+# Longest markers first so multi-word and negated forms win over single words.
+_POLARITY_NEGATIVE = (
+    "don't like",
+    "do not like",
+    "not like",
+    "no longer",
+    "can't stand",
+    "cannot stand",
+    "hate",
+    "dislike",
+    "不再喜欢",
+    "不再爱",
+    "不喜欢",
+    "不爱",
+    "讨厌",
+    "不再",
+)
+_POLARITY_POSITIVE = (
+    "like",
+    "love",
+    "prefer",
+    "enjoy",
+    "favorite",
+    "favourite",
+    "喜欢",
+    "最爱",
+    "爱",
+)
+_ALL_MARKERS = tuple(
+    sorted(_POLARITY_NEGATIVE + _POLARITY_POSITIVE, key=len, reverse=True)
+)
+
+NEAR_DUP_THRESHOLD = 0.8
+
+
+def _normalize(text: str) -> str:
+    lowered = (text or "").lower()
+    stripped = _NORMALIZE_RE.sub(" ", lowered)
+    return " ".join(stripped.split())
+
+
+def _polarity(text: str) -> Optional[int]:
+    """Preference polarity: ``+1`` positive, ``-1`` negative, ``None`` unknown."""
+
+    lowered = (text or "").lower()
+    for marker in _POLARITY_NEGATIVE:
+        if marker in lowered:
+            return -1
+    for marker in _POLARITY_POSITIVE:
+        if marker in lowered:
+            return 1
+    return None
+
+
+def _object_tokens(text: str) -> Set[str]:
+    stripped = (text or "").lower()
+    for marker in _ALL_MARKERS:
+        stripped = stripped.replace(marker, " ")
+    return set(tokens(stripped))
+
+
+def _jaccard(left: Set[str], right: Set[str]) -> float:
+    if not left or not right:
+        return 0.0
+    return len(left & right) / len(left | right)
+
+
+@dataclass
+class WriteDecision:
+    """One admission outcome, recorded so a write can be explained later.
+
+    ``action`` is ``written``, ``skipped``, ``superseded`` or ``rejected``;
+    ``reason_code`` is the machine-readable why; ``scores`` keeps the numbers
+    the decision was made on. A rejected candidate carries no ``memory_id`` --
+    nothing was stored, which is exactly the fact the log has to preserve.
+    """
+
+    action: str
+    reason_code: str
+    text: str
+    memory_id: Optional[str] = None
+    supersedes: Optional[str] = None
+    scores: Dict[str, float] = field(default_factory=dict)
+    source_turn: int = 0
+
+
+@dataclass
+class WritePlan:
+    """The reconciliation outcome for a batch of memory candidates."""
+
+    writes: List[Memory] = field(default_factory=list)
+    superseded: List[Memory] = field(default_factory=list)
+    refreshed: List[Memory] = field(default_factory=list)
+    skipped: List[Dict[str, Any]] = field(default_factory=list)
+    decisions: List[WriteDecision] = field(default_factory=list)
+
+
+_DECISION_ACTIONS = ("written", "skipped", "superseded", "rejected")
+_TRUSTED_CORRECTION_TIERS = ("user_authored", "user_confirmed")
+
+
+def _candidate_memory(
+    candidate: Mapping[str, Any],
+    *,
+    branch_id: str,
+    source_turn: int,
+    source_id: Optional[str],
+    created_at: float,
+    meta: Dict[str, Any],
+) -> Memory:
+    """Validate one candidate and build its pending relic.
+
+    Raises ``ValueError`` when the candidate cannot honestly become a memory;
+    the caller turns that into a ``rejected`` decision instead of failing the
+    turn. The extractor is a plug-in now, so its output is untrusted input.
+    """
+
+    kind = candidate.get("kind", "fact")
+    if kind not in KINDS:
+        raise ValueError(f"unknown_kind:{kind!r}")
+    text = candidate.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("empty_text")
+    importance = candidate.get("importance", 0.5)
+    confidence = candidate.get("confidence", 0.6)
+    temporal_confidence = candidate.get("temporal_confidence", 0.0)
+    try:
+        importance = float(importance)
+        confidence = float(confidence)
+        temporal_confidence = float(temporal_confidence)
+    except (TypeError, ValueError):
+        raise ValueError("score_not_numeric") from None
+    if not 0.0 <= importance <= 1.0 or not 0.0 <= confidence <= 1.0:
+        raise ValueError("score_out_of_range")
+    if not 0.0 <= temporal_confidence <= 1.0:
+        raise ValueError("temporal_confidence_out_of_range")
+    event_time = candidate.get("event_time")
+    if event_time is not None:
+        try:
+            event_time = float(event_time)
+        except (TypeError, ValueError):
+            raise ValueError("event_time_not_numeric") from None
+    candidate_meta = dict(meta)
+    for key in (
+        "evidence",
+        "trust_tier",
+        "explicit_correction",
+        "pinned",
+        "corrects_id",
+    ):
+        if key in candidate:
+            candidate_meta[key] = candidate[key]
+    return new_memory(
+        str(kind),
+        text.strip(),
+        importance=importance,
+        confidence=confidence,
+        created_at=created_at,
+        branch_id=branch_id,
+        source_turn=source_turn,
+        source_id=source_id,
+        meta=candidate_meta,
+        event_time=event_time,
+        temporal_confidence=temporal_confidence,
+    )
+
+
+def plan_writes(
+    existing: Iterable[Memory],
+    candidates: Iterable[Dict[str, Any]],
+    *,
+    branch_id: str = "main",
+    source_turn: int = 0,
+    source_id: Optional[str] = None,
+    created_at: Optional[float] = None,
+    meta: Optional[Dict[str, Any]] = None,
+) -> WritePlan:
+    """Decide what to write, dedupe, and supersede on contradiction.
+
+    Deterministic write pipeline per MEMORY.md §3:
+
+    - a candidate that cannot become a memory (unknown kind, blank text, a
+      score outside [0, 1]) is rejected and recorded, never partially written;
+    - exact or near-duplicate of an active memory of the same kind is skipped
+      and the existing memory's importance/confidence is refreshed;
+    - a preference flip (``I like X`` later ``I hate X``) supersedes the old
+      relic instead of leaving both active, and the old relic's temporal
+      window is closed at the new relic's ``valid_from``;
+    - a pinned relic is never superseded by an automatic extraction; only an
+      explicit user correction (trust tier ``user_authored`` or
+      ``user_confirmed``) can replace it;
+    - everything else is a new write.
+
+    Superseding is an append-only status change; nothing is deleted. Every
+    candidate -- including a rejected one -- yields exactly one admission
+    decision in ``plan.decisions``.
+    """
+
+    base_meta = dict(meta or {})
+    plan = WritePlan()
+    now = created_at if created_at is not None else time.time()
+
+    pool: List[Memory] = [
+        memory for memory in existing if memory.status == "active"
+    ]
+    batch_ids: Set[int] = set()
+
+    for candidate in candidates:
+        raw = dict(candidate)
+        try:
+            pending = _candidate_memory(
+                raw,
+                branch_id=branch_id,
+                source_turn=source_turn,
+                source_id=source_id,
+                created_at=now,
+                meta=base_meta,
+            )
+        except (TypeError, ValueError) as exc:
+            plan.decisions.append(
+                WriteDecision(
+                    action="rejected",
+                    reason_code=str(exc).split(":")[0] or "invalid_candidate",
+                    text=str(raw.get("text") or ""),
+                    scores={},
+                    source_turn=source_turn,
+                )
+            )
+            continue
+
+        duplicate: Optional[Memory] = None
+        duplicate_overlap = 0.0
+        for other in pool:
+            if other.kind != pending.kind:
+                continue
+            if _normalize(other.text) == _normalize(pending.text):
+                duplicate = other
+                duplicate_overlap = 1.0
+                break
+            other_tokens = set(other.keywords) | _token_set(other.text)
+            overlap = _jaccard(_token_set(pending.text), other_tokens)
+            if overlap >= NEAR_DUP_THRESHOLD:
+                duplicate = other
+                duplicate_overlap = overlap
+                break
+
+        contradictions: List[Memory] = []
+        if duplicate is None:
+            corrected = pending.meta.get("corrects_id")
+            if isinstance(corrected, str) and corrected:
+                for other in pool:
+                    if other.id == corrected:
+                        contradictions.append(other)
+                        break
+        if duplicate is None and pending.kind == "preference":
+            polarity = _polarity(pending.text)
+            if polarity is not None:
+                pending_objects = _object_tokens(pending.text)
+                for other in pool:
+                    if other.kind != "preference":
+                        continue
+                    other_polarity = _polarity(other.text)
+                    if other_polarity is None or other_polarity == polarity:
+                        continue
+                    if _object_tokens(other.text) & pending_objects:
+                        contradictions.append(other)
+
+        if duplicate is not None:
+            duplicate.importance = max(duplicate.importance, pending.importance)
+            duplicate.confidence = max(duplicate.confidence, pending.confidence)
+            duplicate.meta["dedup_refresh"] = True
+            if duplicate not in plan.refreshed:
+                plan.refreshed.append(duplicate)
+            plan.skipped.append(
+                {"text": pending.text, "reason": "duplicate"}
+            )
+            plan.decisions.append(
+                WriteDecision(
+                    action="skipped",
+                    reason_code=(
+                        "duplicate_exact"
+                        if duplicate_overlap >= 1.0
+                        else "duplicate_near"
+                    ),
+                    text=pending.text,
+                    memory_id=duplicate.id,
+                    scores={"overlap": round(duplicate_overlap, 6)},
+                    source_turn=source_turn,
+                )
+            )
+            continue
+
+        explicit_correction = bool(pending.meta.get("explicit_correction")) and (
+            str(pending.meta.get("trust_tier") or "") in _TRUSTED_CORRECTION_TIERS
+        )
+        closable = [
+            old
+            for old in contradictions
+            if not (old.meta.get("pinned") and not explicit_correction)
+        ]
+        # A contradiction may only close a window that can actually be closed.
+        # Two shapes cannot be closed: a candidate explicitly dated before the
+        # window of the relic it contradicts (closing there would end the old
+        # memory before it starts), and a relic another candidate in this same
+        # batch already closed at a different instant. Refusing here keeps the
+        # write path total instead of letting ``close_window`` raise out of it
+        # (that used to turn a batch of contradictions into an HTTP 500); the
+        # statement is kept as a rejected decision and the batch still lands
+        # its winning candidate.
+        close_at_by_id = {
+            id(old): max(pending.valid_from, old.valid_from) for old in closable
+        }
+        predated = [
+            old
+            for old in closable
+            if pending.event_time is not None and pending.valid_from < old.valid_from
+        ]
+        closed_elsewhere = [
+            old
+            for old in closable
+            if old.valid_to is not None
+            and old.valid_to != close_at_by_id[id(old)]
+        ]
+        if predated or closed_elsewhere:
+            scores: Dict[str, float] = {
+                "event_time": round(float(pending.valid_from), 6)
+            }
+            if predated:
+                scores["window_start"] = round(
+                    float(min(old.valid_from for old in predated)), 6
+                )
+            if closed_elsewhere:
+                scores["window_end"] = round(
+                    float(min(old.valid_to for old in closed_elsewhere)), 6
+                )
+                scores["closing_at"] = round(
+                    float(min(close_at_by_id[id(old)] for old in closed_elsewhere)),
+                    6,
+                )
+            plan.decisions.append(
+                WriteDecision(
+                    action="rejected",
+                    reason_code="event_time_before_window",
+                    text=pending.text,
+                    scores=scores,
+                    source_turn=source_turn,
+                )
+            )
+            continue
+        superseded_here: List[Memory] = []
+        kept_pinned: List[Memory] = []
+        for old in contradictions:
+            if old.meta.get("pinned") and not explicit_correction:
+                kept_pinned.append(old)
+                continue
+            if id(old) in batch_ids and old in plan.writes:
+                plan.writes.remove(old)
+            # An implicit ``now`` candidate can still contradict a relic whose
+            # window was dated in the future: that relic was never true, so its
+            # window closes at its own start instead of before it.
+            close_at = max(pending.valid_from, old.valid_from)
+            old.close_window(at=close_at, superseded_by=pending.id)
+            old.meta["supersede_reason"] = "contradiction"
+            pending.meta.setdefault("contradicts", []).append(old.id)
+            if old not in plan.superseded:
+                plan.superseded.append(old)
+                superseded_here.append(old)
+            plan.decisions.append(
+                WriteDecision(
+                    action="superseded",
+                    reason_code=(
+                        "user_correction" if explicit_correction else "preference_flip"
+                    ),
+                    text=old.text,
+                    memory_id=old.id,
+                    supersedes=pending.id,
+                    scores={
+                        "valid_to": float(old.valid_to or 0.0),
+                        "clamped": close_at != pending.valid_from,
+                    },
+                    source_turn=source_turn,
+                )
+            )
+
+        plan.writes.append(pending)
+        pool.append(pending)
+        batch_ids.add(id(pending))
+        if superseded_here:
+            reason_code = "user_correction" if explicit_correction else "contradiction"
+        elif kept_pinned:
+            reason_code = "pinned_retained"
+        else:
+            reason_code = "new"
+        plan.decisions.append(
+            WriteDecision(
+                action="written",
+                reason_code=reason_code,
+                text=pending.text,
+                memory_id=pending.id,
+                supersedes=(
+                    superseded_here[0].id if superseded_here else None
+                ),
+                scores={
+                    "importance": round(pending.importance, 6),
+                    "confidence": round(pending.confidence, 6),
+                    "temporal_confidence": round(pending.temporal_confidence, 6),
+                },
+                source_turn=source_turn,
+            )
+        )
+
+    return plan

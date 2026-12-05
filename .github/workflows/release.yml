@@ -1,0 +1,238 @@
+name: Release
+
+# One tag -> gated artifacts: sdist + wheel, a multi-arch image, an SBOM, SLSA
+# provenance, a cosign signature, a PyPI trusted-publish, and a GitHub release.
+# The CI gate is the reusable ci.yml, so releases never duplicate the tests.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: tag to publish, e.g. v0.1.0 (defaults to the ref name)
+        required: false
+        type: string
+
+env:
+  # A dispatch retries a tag whose publish run failed; a tag push uses the tag.
+  VERSION: ${{ inputs.version || github.ref_name }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: CI gate
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build sdist, wheel, SBOM
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build tools
+        run: python -m pip install "build>=1.2" "cyclonedx-bom>=4.1"
+      - name: Build sdist and wheel
+        run: python -m build --sdist --wheel --outdir dist
+      - name: CycloneDX SBOM
+        run: |
+          mkdir -p sbom
+          cyclonedx-py environment --output-file sbom/lares.cdx.json
+      - name: Release assets from the tree
+        run: |
+          mkdir -p release-assets
+          cp lares/openapi.json release-assets/openapi.json
+          python -m lares bench --json > release-assets/bench-report.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: sbom
+          path: sbom/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: release-assets
+          path: release-assets/
+
+  image:
+    name: Multi-arch image
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3.12.0
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - id: meta
+        name: Lowercase the image name
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.name }}:${{ env.VERSION }}
+          provenance: mode=max
+          sbom: true
+
+  attest:
+    name: Provenance attestations
+    needs: [build, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dist
+          path: dist/
+      - name: Attest the wheel and sdist
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2.4.0
+        with:
+          subject-path: dist/*
+      - id: meta
+        name: Lowercase the image name
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      # `push-to-registry` talks to GHCR from this runner; a login in another
+      # job does not carry over, and without one the action fails with
+      # 'No credentials found for registry ghcr.io'.
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Attest the image digest
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2.4.0
+        with:
+          subject-name: ${{ steps.meta.outputs.name }}
+          subject-digest: ${{ needs.image.outputs.digest }}
+          push-to-registry: true
+
+  sign:
+    name: Sign the image digest
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac  # v3.9.1
+      - name: Keyless signature (OIDC, no long-lived key)
+        run: cosign sign --yes ghcr.io/${GITHUB_REPOSITORY,,}@${{ needs.image.outputs.digest }}
+
+  stable:
+    name: Stable release guard
+    needs: gate
+    runs-on: ubuntu-24.04
+    outputs:
+      stable: ${{ steps.check.outputs.stable }}
+    steps:
+      - id: check
+        name: Refuse pre-releases
+        env:
+          # A dispatch may retry a tag, not rename one: `inputs.version` is only
+          # accepted when it is the ref's own name, so `VERSION` can never make
+          # a branch look like a tag.
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ -n "${REQUESTED_VERSION}" && "${REQUESTED_VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "::error::inputs.version '${REQUESTED_VERSION}' does not match the ref '${GITHUB_REF_NAME}'; a dispatch retries a tag, it cannot name an arbitrary one"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::not a stable tag; build and image ran, publish is skipped"
+          fi
+
+  publish-pypi:
+    name: Publish to PyPI (trusted publishing)
+    needs: [gate, build, attest, sign, stable]
+    if: needs.stable.outputs.stable == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dist
+          path: dist/
+      - name: Publish (OIDC, no API token)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+
+  report-pypi:
+    name: Report the PyPI outcome
+    needs: [publish-pypi]
+    # Runs even when the upload failed or was skipped, because that is exactly
+    # the case this job exists to make visible.
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Write the PyPI outcome to the run summary
+        run: |
+          {
+            echo "## PyPI publish: ${{ needs.publish-pypi.result }}"
+            echo
+            echo "The GitHub Release is created by the release job, which does"
+            echo "not wait for PyPI. A refused or failed upload is reported here"
+            echo "and never skips the Release the release planner reads."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Attach artifacts to the release
+    # PyPI is a report, not a gate: the planner reads GitHub Releases, so a
+    # refused upload must be visible without skipping the Release itself.
+    needs: [build, attest, sign, stable]
+    if: needs.stable.outputs.stable == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # Name each artifact the job publishes. A bare download pulls every
+      # artifact in the run, including buildx's cache; a flake downloading
+      # that cache killed a release whose dist/sbom/assets had arrived.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dist
+          path: artifacts/dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: sbom
+          path: artifacts/sbom
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: release-assets
+          path: artifacts/release-assets
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${GITHUB_REF_NAME}" --verify-tag --repo "${GITHUB_REPOSITORY}" --generate-notes artifacts/dist/* artifacts/sbom/* artifacts/release-assets/*

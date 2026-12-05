@@ -1,0 +1,53 @@
+services:
+  lares:
+    build: .
+    image: lares:local
+    ports:
+      - "8787:8787"
+    environment:
+      LARES_HOST: 0.0.0.0
+      LARES_PORT: "8787"
+      LARES_DATABASE_URL: sqlite:////data/lares.db
+      LARES_LOG_JSON: "true"
+      # LARES_TOKEN: change-me
+      # LARES_AUTH_SECRET: change-me
+      # LARES_MODEL_BASE_URL: https://api.deepseek.com/v1
+      # LARES_MODEL_API_KEY: change-me
+      # LARES_MODEL_NAME: deepseek-chat
+      # Postgres profile:
+      # LARES_DATABASE_URL: postgresql://lares:lares@postgres:5432/lares
+    volumes:
+      - lares-data:/data
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["lares", "worker", "--interval", "5"]
+    profiles: ["worker"]
+    environment:
+      LARES_DATABASE_URL: sqlite:////data/lares.db
+      LARES_LOG_JSON: "true"
+      # For Postgres, use:
+      # LARES_DATABASE_URL: postgresql://lares:lares@postgres:5432/lares
+    volumes:
+      - lares-data:/data
+    depends_on:
+      - lares
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: lares
+      POSTGRES_PASSWORD: lares
+      POSTGRES_DB: lares
+    ports:
+      - "5432:5432"
+    volumes:
+      - lares-pg:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  lares-data:
+  lares-pg:
