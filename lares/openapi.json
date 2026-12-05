@@ -1413,7 +1413,7 @@
         },
         "responses": {
           "200": {
-            "description": "Per-id results (updated for patch, deleted or not_found for delete) plus token_consumed."
+            "description": "Per-id results (updated for patch, deleted or not_found for delete) plus token_replay_safe: replaying the token cannot apply twice (a delete converges on not_found; a patch reports preview_stale)."
           },
           "400": {
             "description": "invalid_token: the token is missing, malformed, or minted for another operation."
@@ -1456,7 +1456,7 @@
         },
         "responses": {
           "200": {
-            "description": "Per-id results (updated for patch, deleted or not_found for delete) plus token_consumed."
+            "description": "Per-id results (updated for patch, deleted or not_found for delete) plus token_replay_safe: replaying the token cannot apply twice (a delete converges on not_found; a patch reports preview_stale)."
           },
           "400": {
             "description": "invalid_token: the token is missing, malformed, or minted for another operation."
@@ -1495,7 +1495,49 @@
                     "maxLength": 200
                   },
                   "selector": {
-                    "type": "object"
+                    "type": "object",
+                    "description": "Filter for the relics the topic match may sweep. Only the documented keys are accepted; any other key is 400 bad_request. The status is always forced to active.",
+                    "additionalProperties": false,
+                    "properties": {
+                      "character_id": {
+                        "type": "string",
+                        "description": "Restrict the pool to one character's relics."
+                      },
+                      "scope": {
+                        "type": "string",
+                        "enum": [
+                          "user_profile",
+                          "character",
+                          "conversation",
+                          "world"
+                        ],
+                        "description": "Only relics in this scope."
+                      },
+                      "scope_id": {
+                        "type": "string",
+                        "description": "Only relics owned by this scope id."
+                      },
+                      "text_contains": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "Case-insensitive substring filter."
+                      },
+                      "pinned": {
+                        "type": "boolean",
+                        "description": "Only pinned (or only unpinned) relics."
+                      },
+                      "kinds": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Only these memory kinds."
+                      },
+                      "branch": {
+                        "type": "string",
+                        "description": "Only relics on this branch."
+                      }
+                    }
                   },
                   "threshold": {
                     "type": "number",
@@ -1544,7 +1586,49 @@
                     "type": "string"
                   },
                   "selector": {
-                    "type": "object"
+                    "type": "object",
+                    "description": "Filter for the relics the topic match may sweep. Only the documented keys are accepted; any other key is 400 bad_request. The status is always forced to active.",
+                    "additionalProperties": false,
+                    "properties": {
+                      "character_id": {
+                        "type": "string",
+                        "description": "Restrict the pool to one character's relics."
+                      },
+                      "scope": {
+                        "type": "string",
+                        "enum": [
+                          "user_profile",
+                          "character",
+                          "conversation",
+                          "world"
+                        ],
+                        "description": "Only relics in this scope."
+                      },
+                      "scope_id": {
+                        "type": "string",
+                        "description": "Only relics owned by this scope id."
+                      },
+                      "text_contains": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "Case-insensitive substring filter."
+                      },
+                      "pinned": {
+                        "type": "boolean",
+                        "description": "Only pinned (or only unpinned) relics."
+                      },
+                      "kinds": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Only these memory kinds."
+                      },
+                      "branch": {
+                        "type": "string",
+                        "description": "Only relics on this branch."
+                      }
+                    }
                   },
                   "threshold": {
                     "type": "number"
@@ -1583,7 +1667,7 @@
           "memories"
         ],
         "summary": "Undo a soft delete inside the 24-hour window",
-        "description": "Restores every tombstone carrying the token and reports expired ids separately. If no row is restorable the response is 410 undo_expired with the expired ids and an audit decision id.",
+        "description": "Restores every tombstone carrying the token inside the 24-hour window, one row at a time. The response reports each row as restored, expired, or failed; a failed row stays tombstoned and can be retried with the same token. When nothing was restored the answer is 410 undo_expired (all expired) or 500 undo_failed (every restorable row failed), with the ids, per-row results, and an audit decision id.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1605,10 +1689,13 @@
         },
         "responses": {
           "200": {
-            "description": "Restored ids and expired ids"
+            "description": "Per-row results (restored / expired / failed) and the decision id."
           },
           "410": {
-            "description": "undo_expired with expired ids"
+            "description": "undo_expired with the expired ids and per-row results."
+          },
+          "500": {
+            "description": "undo_failed: every restorable row failed; failed_ids and per-row results are returned."
           }
         }
       }

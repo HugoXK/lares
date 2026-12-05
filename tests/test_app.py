@@ -898,7 +898,7 @@ class MemoryControlsTests(unittest.TestCase):
             applied["results"],
             [{"id": memory_id, "status": "updated"} for memory_id in ids],
         )
-        self.assertTrue(applied["token_consumed"])
+        self.assertTrue(applied["token_replay_safe"])
         self.assertNotIn("undo_token", applied)
         for memory_id in ids:
             memory = self.app.repo.get_memory(memory_id)
@@ -974,6 +974,123 @@ class MemoryControlsTests(unittest.TestCase):
             self.app.undo_memories({"undo_token": undo_token})
         self.assertEqual(error.exception.status, 410)
         self.assertEqual(error.exception.code, "undo_expired")
+
+    def test_undo_reports_a_row_that_fails_mid_loop_and_keeps_it_tombstoned(self):
+        before = self._snapshot()
+        ids = sorted(before)
+        _, preview = self._preview(operation="delete", ids=ids)
+        applied = self._execute("DELETE", preview["token"])[1]
+        undo_token = applied["undo_token"]
+        real_save = self.app.repo.save_memory
+
+        def flaky_save(memory, **kwargs):
+            if memory.id == ids[1]:
+                raise RuntimeError("disk full")
+            return real_save(memory, **kwargs)
+
+        with mock.patch.object(
+            self.app.repo, "save_memory", side_effect=flaky_save
+        ):
+            undone = self.app.undo_memories({"undo_token": undo_token})
+
+        self.assertEqual(undone["restored"], len(ids) - 1)
+        self.assertEqual(undone["failed"], 1)
+        self.assertEqual(undone["failed_ids"], [ids[1]])
+        self.assertEqual(
+            {row["id"]: row["status"] for row in undone["results"]},
+            {
+                memory_id: ("failed" if memory_id == ids[1] else "restored")
+                for memory_id in ids
+            },
+        )
+
+        # The failed row is untouched: still tombstoned, still carrying the
+        # token, and never visible in a half-restored state.
+        failed = self.app.repo.get_memory(ids[1])
+        self.assertEqual(failed.status, "tombstoned")
+        self.assertEqual(failed.meta["undo_token"], undo_token)
+        self.assertEqual(failed.meta["previous_status"], "active")
+        for memory_id in ids:
+            if memory_id == ids[1]:
+                continue
+            self.assertEqual(
+                self.app.repo.get_memory(memory_id).to_dict(), before[memory_id]
+            )
+
+        # Replaying the same token restores only the row that failed.
+        again = self.app.undo_memories({"undo_token": undo_token})
+        self.assertEqual(again["restored"], 1)
+        self.assertEqual(again["restored_ids"], [ids[1]])
+        self.assertEqual(again["failed"], 0)
+        self.assertEqual(self._snapshot(), before, "exact pre-delete state")
+
+    def test_undo_reports_a_total_failure_as_500_and_leaves_every_row_tombstoned(self):
+        before = self._snapshot()
+        ids = sorted(before)
+        _, preview = self._preview(operation="delete", ids=ids)
+        undo_token = self._execute("DELETE", preview["token"])[1]["undo_token"]
+
+        def always_fail(memory, **kwargs):
+            raise OSError("database is locked")
+
+        with mock.patch.object(
+            self.app.repo, "save_memory", side_effect=always_fail
+        ):
+            with self.assertRaises(ApiError) as error:
+                self.app.undo_memories({"undo_token": undo_token})
+
+        self.assertEqual(error.exception.status, 500)
+        self.assertEqual(error.exception.code, "undo_failed")
+        self.assertEqual(sorted(error.exception.extra["failed_ids"]), ids)
+        self.assertEqual(
+            [row["status"] for row in error.exception.extra["results"]],
+            ["failed"] * len(ids),
+        )
+        for memory_id in ids:
+            row = self.app.repo.get_memory(memory_id)
+            self.assertEqual(row.status, "tombstoned")
+            self.assertEqual(row.meta["undo_token"], undo_token)
+
+        # The token is still usable once the adapter recovers.
+        recovered = self.app.undo_memories({"undo_token": undo_token})
+        self.assertEqual(recovered["restored"], len(ids))
+        self.assertEqual(self._snapshot(), before)
+
+    def test_forget_topic_selector_documents_exactly_the_accepted_keys(self):
+        from lares import service as service_module
+
+        expected = set(service_module.FORGET_TOPIC_SELECTOR_KEYS)
+        _, spec = self.app.dispatch("GET", "/openapi.json")
+        for path in (
+            "/v1/memories/forget-topic/preview",
+            "/v1/memories/forget-topic",
+        ):
+            selector = spec["paths"][path]["post"]["requestBody"]["content"][
+                "application/json"
+            ]["schema"]["properties"]["selector"]
+            self.assertEqual(set(selector["properties"]), expected, path)
+            self.assertFalse(selector["additionalProperties"], path)
+            for name in expected:
+                self.assertTrue(
+                    selector["properties"][name].get("description"), name
+                )
+
+        from pathlib import Path
+
+        docs = (
+            Path(__file__).resolve().parents[1] / "docs" / "API.md"
+        ).read_text(encoding="utf-8")
+        for name in expected:
+            self.assertIn("`{}`".format(name), docs, name)
+
+        status, body = self.app.dispatch(
+            "POST",
+            "/v1/memories/forget-topic/preview",
+            {"topic": "Miso", "selector": {"tag": "cat"}},
+            self.headers,
+        )
+        self.assertEqual((status, body["error"]["code"]), (400, "bad_request"))
+        self.assertIn("tag", body["error"]["message"])
 
     def test_a_replayed_delete_token_converges_on_not_found(self):
         ids = sorted(self._snapshot())

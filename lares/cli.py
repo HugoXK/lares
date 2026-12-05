@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
 from .memory import Memory, fork, new_memory, retrieve, rollback
+from .outbox import DEFAULT_MAX_ATTEMPTS
 from .persona import PersonaSpec, score_reply
 from .proactive import Candidate, in_quiet_hours, select, utility
 from .runtime import LarState, interact, tick
@@ -609,6 +610,11 @@ def _event_handlers(app: Any, target: Optional[str]) -> Dict[str, Any]:
     return dict(handlers)
 
 
+def _outbox_cap(value: Optional[int]) -> int:
+    """The dispatcher's dead-letter cap, defaulting to `outbox`'s constant."""
+    return DEFAULT_MAX_ATTEMPTS if value is None else max(1, int(value))
+
+
 def _events(args: argparse.Namespace) -> int:
     """Outbox verbs: read-only list/dlq plus replay and a one-batch dispatch."""
 
@@ -625,7 +631,8 @@ def _events(args: argparse.Namespace) -> int:
             if args.action in ("list", "dlq"):
                 try:
                     rows = repository.list_outbox_events(
-                        limit=args.limit, dead_letter=args.action == "dlq")
+                        limit=args.limit, dead_letter=args.action == "dlq",
+                        max_attempts=_outbox_cap(getattr(args, "max_attempts", None)))
                 except BadRequest as error:
                     if args.json:
                         print(json.dumps({"error": str(error)}))
@@ -640,8 +647,13 @@ def _events(args: argparse.Namespace) -> int:
                             row["id"], row["type"], row["attempts"],
                             row.get("last_error") or "-"))
                 return 0
-            replayed = [i for i in args.ids if repository.replay_outbox_event(i)]
-            unknown = [i for i in args.ids if i not in replayed]
+            ids = list(args.ids) + list(args.id or [])
+            if not ids:
+                print("error: events replay needs at least one event id",
+                      file=sys.stderr)
+                return 2
+            replayed = [i for i in ids if repository.replay_outbox_event(i)]
+            unknown = [i for i in ids if i not in replayed]
             print(json.dumps({"replayed": replayed, "unknown": unknown})
                   if args.json else {"replayed": len(replayed), "unknown": unknown})
             return 1 if unknown else 0
@@ -670,7 +682,8 @@ def _events(args: argparse.Namespace) -> int:
         from .outbox import Dispatcher
 
         delivered = Dispatcher(
-            app.repo, handlers, consumer="cli", batch=args.limit
+            app.repo, handlers, consumer="cli", batch=args.limit,
+            max_attempts=_outbox_cap(getattr(args, "max_attempts", None)),
         ).run_once()
         print(json.dumps({"delivered": delivered}) if args.json else delivered)
         return 0
@@ -1970,8 +1983,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "--handlers", default=None, metavar="MODULE:ATTRIBUTE",
                 help="override the handler map (default: the app registry)",
             )
+        if action in ("dlq", "dispatch"):
+            action_parser.add_argument(
+                "--max-attempts", type=int, default=None, metavar="N",
+                help="dead-letter cap: rows with at least N attempts are dead"
+                     " letters (default: lares.outbox.DEFAULT_MAX_ATTEMPTS)",
+            )
     replay_parser = events_sub.add_parser("replay", help="re-deliver selected events")
-    replay_parser.add_argument("ids", nargs="+")
+    replay_parser.add_argument("ids", nargs="*")
+    replay_parser.add_argument(
+        "--id", action="append", default=None, metavar="EVENT_ID",
+        help="event id to re-deliver; repeatable, and mixes with positional ids",
+    )
     replay_parser.add_argument("--json", action="store_true")
 
     webhooks_parser = subparsers.add_parser(
@@ -2351,9 +2374,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     import_parser.add_argument("--out", default="characters")
     import_parser.add_argument("--json", action="store_true")
 
+    replay_parser = subparsers.add_parser(
+        "replay", help="replay judge fixtures deterministically"
+    )
+    replay_parser.add_argument("--fixtures", required=True, help="JSONL case file")
+    replay_parser.add_argument("--strict", action="store_true", help="exit 1 on a mismatch")
+
     args = parser.parse_args(argv)
     if args.command == "evidence":
         return _evidence(args)
+
+    if args.command == "replay":
+        from .replay import replay_fixtures
+
+        return replay_fixtures(args.fixtures, strict=args.strict)
 
     if args.command == "demo":
         return demo()
