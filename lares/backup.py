@@ -71,7 +71,6 @@ DEFAULT_BLOB_GRACE_SECONDS = 24 * 60 * 60.0
 DEFAULT_TMP_GRACE_SECONDS = 60 * 60.0
 #: A lock older than this is considered abandoned and may be broken.
 DEFAULT_LOCK_STALE_SECONDS = 10 * 60.0
-SNAPSHOT_LOCK_WAIT_SECONDS = 5.0
 
 _BLOB_NAME = re.compile(r"^snapshot-[0-9a-f]{64}\.(?:db|dump)$")
 _TMP_NAME = re.compile(r"^snapshot(?:-|\.dump\.)tmp-[^/]*$")
@@ -224,22 +223,24 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
     }
     # Promote and publish under the same lock the sweep deletes under: a sweep
     # that is between its stat pass and its unlinks cannot be interleaved with a
-    # manifest that names the path it is about to remove. The wait is bounded,
-    # because publishing the backup matters more than sweep politeness; past the
-    # bound the sweep's own re-check is what protects this file.
+    # manifest that names the path it is about to remove. There is no bounded
+    # fallback: a snapshot that cannot get the lock waits, breaking only a
+    # stale one, because publishing without it is what lets a sweep remove the
+    # blob that ``snapshot.json`` is about to name.
     token = _acquire_lock(
         out_dir,
         now=None,
         stale_seconds=DEFAULT_LOCK_STALE_SECONDS,
-        wait_seconds=SNAPSHOT_LOCK_WAIT_SECONDS,
+        wait_seconds=None,
     )
+    if token is None:  # pragma: no cover - ``wait_seconds=None`` cannot time out
+        raise BackupError(f"cannot acquire the snapshot lock in {out_dir}")
     try:
         os.replace(temporary, data_path)
         os.chmod(data_path, 0o600)
         return _write_manifest(out_dir, manifest)
     finally:
-        if token is not None:
-            _release_lock(out_dir, token)
+        _release_lock(out_dir, token)
 
 def _sqlite_path(database: str) -> str:
     """Resolve the URL forms the CLI accepts to a filesystem path."""
@@ -562,6 +563,14 @@ def prune(
         report["candidates"] = candidates
         if token is not None:
             for path in candidates:
+                if not _lock_owned(out_dir, token):
+                    # A newer run replaced the lock while this sweep was in its
+                    # delete loop: this run is older than the stale threshold and
+                    # has been taken over. Stop immediately, keep what is left,
+                    # and leave the new owner's lock alone (``_release_lock``
+                    # sees it is not ours).
+                    report["locked"] = True
+                    break
                 if not _still_reclaimable(
                     out_dir, path, now=now_value, grace=grace, tmp_grace=tmp_grace
                 ):
@@ -649,22 +658,39 @@ def _lock_path(out_dir: str) -> str:
     return os.path.join(out_dir, LOCK_NAME)
 
 
+def _lock_owned(out_dir: str, token: str) -> bool:
+    """True while the lock file still holds exactly this run's payload."""
+
+    try:
+        with open(_lock_path(out_dir), "r", encoding="utf-8") as handle:
+            return handle.read() == token
+    except OSError:
+        return False
+
+
 def _acquire_lock(
     out_dir: str,
     *,
     now: Optional[float] = None,
     stale_seconds: float = DEFAULT_LOCK_STALE_SECONDS,
-    wait_seconds: float = 0.0,
+    wait_seconds: Optional[float] = 0.0,
 ) -> Optional[str]:
     """Create the sweep lock, breaking one only when it is demonstrably stale.
 
-    ``wait_seconds`` is how long to keep retrying against a live holder, zero
-    meaning "give up at once". Returns the payload we wrote (used to release
-    only our own lock), or ``None`` when another run holds it.
+    ``wait_seconds`` is how long to keep retrying against a live holder: zero
+    means "give up at once" and ``None`` means "retry until acquired". A
+    publisher uses ``None`` because publishing without the lock is worse than
+    waiting for a sweep. Returns the payload we wrote (used to release only our
+    own lock), or ``None`` when a finite wait elapsed with another run holding
+    it.
     """
 
     path = _lock_path(out_dir)
-    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    deadline = (
+        None
+        if wait_seconds is None
+        else time.monotonic() + max(0.0, float(wait_seconds))
+    )
     while True:
         moment = time.time() if now is None else now
         payload = f"{os.getpid()} {moment:.3f}\n"
@@ -674,10 +700,13 @@ def _acquire_lock(
             if _lock_is_stale(path, now=moment, stale_seconds=stale_seconds):
                 try:
                     os.unlink(path)
+                except FileNotFoundError:
+                    continue
                 except OSError:
-                    return None
-                continue
-            if time.monotonic() >= deadline:
+                    pass
+                else:
+                    continue
+            if deadline is not None and time.monotonic() >= deadline:
                 return None
             time.sleep(0.02)
             continue

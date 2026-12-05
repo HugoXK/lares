@@ -222,23 +222,31 @@ class BackupTests(_SnapshotFixture):
         from lares import backup
 
         real_write = backup._write_manifest
+        real_acquire = backup._acquire_lock
         gate = threading.Event()
         paused = threading.Event()
         manifests = {}
         failures = []
 
-        def controlled(out_dir, manifest):
-            # Hold the first snapshot between promoting its blob and publishing
-            # its manifest, so the second snapshot finishes and publishes
-            # first — the interleaving a racy layout cannot survive.
+        def controlled_acquire(out_dir, **kwargs):
+            # The lock now serialises promote-and-publish, so pause the slow
+            # snapshot before it takes the lock: its blob (older bytes) is
+            # already staged, the fast snapshot finishes and publishes, and the
+            # slow one then publishes last. That is the interleaving a racy
+            # layout cannot survive.
             if threading.current_thread().name == "slow":
                 paused.set()
                 gate.wait(10.0)
+            return real_acquire(out_dir, **kwargs)
+
+        def controlled_write(out_dir, manifest):
             written = real_write(out_dir, manifest)
             manifests[threading.current_thread().name] = written
             return written
 
-        backup._write_manifest = controlled
+        backup._acquire_lock = controlled_acquire
+        backup._write_manifest = controlled_write
+        self.addCleanup(setattr, backup, "_acquire_lock", real_acquire)
         self.addCleanup(setattr, backup, "_write_manifest", real_write)
 
         def slow():
@@ -251,7 +259,7 @@ class BackupTests(_SnapshotFixture):
         thread.start()
         try:
             self.assertTrue(
-                paused.wait(10.0), "the slow snapshot never reached its manifest"
+                paused.wait(10.0), "the slow snapshot never reached the lock"
             )
             connection = sqlite3.connect(self.database)
             try:
@@ -739,19 +747,133 @@ class PruneRaceTests(_SnapshotFixture):
         from lares import backup
 
         calls = []
+        tokens = []
+        published_under_lock = []
         real_acquire = backup._acquire_lock
+        real_write = backup._write_manifest
 
-        def spy(out_dir, **kwargs):
+        def acquire_spy(out_dir, **kwargs):
             calls.append(dict(kwargs))
-            return real_acquire(out_dir, **kwargs)
+            token = real_acquire(out_dir, **kwargs)
+            tokens.append(token)
+            return token
+
+        def write_spy(out_dir, manifest):
+            with open(
+                os.path.join(out_dir, ".snapshot.lock"), encoding="utf-8"
+            ) as handle:
+                held = handle.read()
+            published_under_lock.append(held in tokens)
+            return real_write(out_dir, manifest)
 
         self._seed()
-        with mock.patch.object(backup, "_acquire_lock", spy):
+        with mock.patch.object(backup, "_acquire_lock", acquire_spy), mock.patch.object(
+            backup, "_write_manifest", write_spy
+        ):
             manifest = self._take()
 
         self.assertTrue(calls, "snapshot published without taking the sweep lock")
-        self.assertGreater(calls[0].get("wait_seconds", 0.0), 0.0)
+        self.assertIsNone(
+            calls[0].get("wait_seconds"),
+            "snapshot must wait for the lock instead of giving up after a bound",
+        )
+        self.assertEqual(
+            published_under_lock,
+            [True],
+            "the manifest was published without holding the lock",
+        )
         self.assertTrue(os.path.exists(self._data_path(manifest)))
+
+    def test_a_slow_sweep_cannot_remove_the_blob_a_waiting_snapshot_publishes(self):
+        from lares import backup
+
+        first, _second = self._two_snapshots()
+        blob = os.path.join(self.out, first["data_file"])
+        # Put the live database back to the exact bytes of the first snapshot so
+        # the concurrent snapshot promotes the same content-addressed name the
+        # sweep has already decided is stale.
+        with open(blob, "rb") as source, open(self.database, "wb") as target:
+            target.write(source.read())
+        self._age(blob, self.FAR)
+        entered = threading.Event()
+        state = {"paused": False}
+        real_remove = os.remove
+        failures = []
+
+        def slow_remove(path):
+            if path == blob and not state["paused"]:
+                state["paused"] = True
+                entered.set()
+                time.sleep(6.0)
+            return real_remove(path)
+
+        def sweep():
+            try:
+                backup.prune(self.out, delete=True)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                failures.append(exc)
+
+        with mock.patch("os.remove", slow_remove):
+            thread = threading.Thread(target=sweep)
+            thread.start()
+            try:
+                self.assertTrue(
+                    entered.wait(5.0), "the sweep never reached its delete loop"
+                )
+                manifest = self._take()
+            finally:
+                thread.join(15.0)
+
+        self.assertFalse(thread.is_alive(), "the sweep did not finish")
+        self.assertEqual(failures, [])
+        self.assertEqual(manifest["data_file"], first["data_file"])
+        published = self._manifest()
+        self.assertTrue(
+            os.path.exists(os.path.join(self.out, published["data_file"])),
+            "the published manifest names a blob the sweep removed",
+        )
+
+    def test_a_sweep_stops_after_the_lock_is_taken_over_mid_loop(self):
+        from lares import backup
+
+        first, _second = self._two_snapshots()
+        blob = os.path.join(self.out, first["data_file"])
+        self._age(blob, self.FAR)
+        remaining = os.path.join(self.out, "snapshot-tmp-1-takeover")
+        with open(remaining, "w", encoding="utf-8") as handle:
+            handle.write("stale temporary")
+        self._age(remaining, 2 * 60 * 60)
+        new_payload = f"{os.getpid() + 1} 1.000\n"
+        state = {"took_over": False}
+        real_remove = os.remove
+
+        def takeover_remove(path):
+            result = real_remove(path)
+            if not state["took_over"]:
+                state["took_over"] = True
+                with open(
+                    os.path.join(self.out, ".snapshot.lock"),
+                    "w",
+                    encoding="utf-8",
+                ) as handle:
+                    handle.write(new_payload)
+            return result
+
+        with mock.patch("os.remove", takeover_remove):
+            report = backup.prune(self.out, delete=True)
+
+        self.assertTrue(state["took_over"], "the sweep never deleted anything")
+        self.assertTrue(report.get("locked"), "the sweep did not notice the takeover")
+        self.assertEqual(report["deleted"], [blob])
+        self.assertTrue(
+            os.path.exists(remaining),
+            "the sweep kept deleting after another run took the lock",
+        )
+        self.assertFalse(os.path.exists(blob))
+        with open(
+            os.path.join(self.out, ".snapshot.lock"), encoding="utf-8"
+        ) as handle:
+            self.assertEqual(handle.read(), new_payload, "the sweep removed the new lock")
 
     def test_a_snapshot_breaks_a_stale_lock_and_publishes(self):
         self._seed()
