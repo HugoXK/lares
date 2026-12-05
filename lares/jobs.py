@@ -72,6 +72,10 @@ class JobQueue:
         return self.repository.job_stats()
 
     def list(
-        self, *, limit: int = 50, status: Optional[str] = None
+        self,
+        *,
+        limit: int = 50,
+        status: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        return self.repository.list_jobs(limit, status)
+        return self.repository.list_jobs(limit, status, tenant_id)

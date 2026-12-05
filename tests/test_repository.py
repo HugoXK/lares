@@ -738,6 +738,55 @@ class RepositoryContract:
         self.assertEqual(stats["done"], 1)
         self.assertNotIn("priority:0", stats)
 
+    def test_exhausted_job_becomes_dead_with_its_whole_history(self):
+        job = self.repo.enqueue_job(
+            {"type": "x", "payload": {"k": 1}, "available_at": 0.0,
+             "created_at": 0.0, "max_attempts": 1}
+        )
+        self.repo.claim_job(0.0)
+        self.repo.fail_job(job["id"], "boom", 0.0)
+        stats = self.repo.job_stats()
+        self.assertEqual(stats["dead"], 1)
+        self.assertNotIn("failed", stats)
+        dead = self.repo.list_jobs(status="dead")[0]
+        self.assertEqual(dead["last_error"], "boom")
+        self.assertEqual(len(dead["attempt_errors"]), 1)
+        self.assertEqual(dead["attempt_errors"][0]["error"], "boom")
+        self.assertGreater(dead["dead_at"], 0)
+        # The payload survives: a dead job is replayable, not a tombstone.
+        self.assertEqual(dead["payload"], {"k": 1})
+
+    def test_replay_puts_dead_jobs_back_with_a_fresh_attempt_budget(self):
+        job = self.repo.enqueue_job(
+            {"type": "x", "payload": {}, "available_at": 0.0,
+             "created_at": 0.0, "max_attempts": 1, "tenant_id": "acme"}
+        )
+        other = self.repo.enqueue_job(
+            {"type": "y", "payload": {}, "available_at": 0.0,
+             "created_at": 0.0, "max_attempts": 1, "tenant_id": "other"}
+        )
+        for job_id in (job["id"], other["id"]):
+            self.repo.claim_job(0.0)
+            self.repo.fail_job(job_id, "boom", 0.0)
+        self.assertEqual(self.repo.job_stats()["dead"], 2)
+        # Tenant scoping: replaying acme must not revive someone else's job.
+        self.assertEqual(self.repo.replay_dead_jobs(tenant_id="acme", now=50.0), 1)
+        stats = self.repo.job_stats()
+        self.assertEqual(stats["dead"], 1)
+        self.assertEqual(stats["pending"], 1)
+        replayed = self.repo.list_jobs(status="pending")[0]
+        self.assertEqual(replayed["id"], job["id"])
+        self.assertEqual(replayed["attempts"], 0)
+        self.assertIsNone(replayed["dead_at"])
+        # History is kept: the replay decision was informed by it.
+        self.assertEqual(len(replayed["attempt_errors"]), 1)
+        # A replayed job claims again, which is the whole point.
+        self.assertEqual(self.repo.claim_job(50.0)["id"], job["id"])
+
+    def test_replaying_zero_dead_jobs_is_not_an_error(self):
+        self.assertEqual(self.repo.replay_dead_jobs(limit=10, now=1.0), 0)
+        self.assertEqual(self.repo.replay_dead_jobs(limit=0, now=1.0), 0)
+
     def test_idempotency_and_stats(self):
         self.repo.save_idempotency(
             "key", "POST", "/v1/x", 201, {"ok": True}, body_hash="hash"

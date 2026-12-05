@@ -76,7 +76,7 @@ class WorkerTests(unittest.TestCase):
         self.queue.enqueue("nope", {}, max_attempts=1)
         result = self.worker.tick()
         self.assertEqual(result["failed"], 1)
-        self.assertEqual(self.queue.stats().get("failed"), 1)
+        self.assertEqual(self.queue.stats().get("dead"), 1)
 
 
 if __name__ == "__main__":

@@ -1301,10 +1301,19 @@ class Repository(Protocol):
     ) -> Optional[Dict[str, Any]]: ...
     def complete_job(self, job_id: str) -> None: ...
     def fail_job(self, job_id: str, error: str, retry_at: float) -> None: ...
+    def replay_dead_jobs(
+        self,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+    ) -> int: ...
     def recover_stale_jobs(self, now: float, lease: float = 300) -> int: ...
     def job_stats(self) -> Dict[str, int]: ...
     def list_jobs(
-        self, limit: int = 50, status: Optional[str] = None
+        self,
+        limit: int = 50,
+        status: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]: ...
 
     def record_webhook_event(
@@ -2267,14 +2276,23 @@ class InMemoryRepository:
         job = self.jobs.get(job_id)
         if job is None:
             return
+        now = time.time()
         job["error"] = error
+        job["last_error"] = error
         job["locked_at"] = None
-        job["updated_at"] = time.time()
+        job["updated_at"] = now
+        # Every attempt's error is kept, not only the last one: a dead job is
+        # read later by whoever decides whether to replay it (#58).
+        job["attempt_errors"] = list(job.get("attempt_errors") or []) + [
+            {"attempt": int(job.get("attempts") or 0), "at": now, "error": error}
+        ]
         if int(job["attempts"]) >= int(job["max_attempts"]):
-            job["status"] = "failed"
+            job["status"] = "dead"
+            job["dead_at"] = now
         else:
             job["status"] = "pending"
             job["available_at"] = retry_at
+            job["dead_at"] = None
 
     def recover_stale_jobs(self, now: float, lease: float = 300) -> int:
         cutoff = now - lease
@@ -2289,6 +2307,43 @@ class InMemoryRepository:
                 job["updated_at"] = now
                 recovered += 1
         return recovered
+
+    def replay_dead_jobs(
+        self,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+    ) -> int:
+        """Put dead jobs back on the queue, oldest death first.
+
+        ``attempts`` resets to 0 so a replay gets the full retry budget again;
+        ``attempt_errors`` is *kept*, because the point of replaying is that
+        someone read the history and decided it was worth another run (#58).
+        """
+
+        if limit <= 0:
+            return 0
+        now = time.time() if now is None else float(now)
+        candidates = [
+            job
+            for job in self.jobs.values()
+            if job.get("status") == "dead"
+            and (
+                tenant_id is None
+                or str(job.get("tenant_id") or "default") == str(tenant_id)
+            )
+        ]
+        candidates.sort(key=lambda job: (float(job.get("dead_at") or 0.0), str(job["id"])))
+        replayed = 0
+        for job in candidates[: int(limit)]:
+            job["status"] = "pending"
+            job["attempts"] = 0
+            job["dead_at"] = None
+            job["locked_at"] = None
+            job["available_at"] = now
+            job["updated_at"] = now
+            replayed += 1
+        return replayed
 
     def job_stats(self) -> Dict[str, int]:
         stats: Dict[str, int] = {}
@@ -2306,14 +2361,18 @@ class InMemoryRepository:
         return stats
 
     def list_jobs(
-        self, limit: int = 50, status: Optional[str] = None
+        self,
+        limit: int = 50,
+        status: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
         values = [
             job
             for job in list(self.jobs.values())
-            if status is None or job["status"] == status
+            if (status is None or job["status"] == status)
+            and (tenant_id is None or job["tenant_id"] == tenant_id)
         ]
         values.sort(key=lambda job: float(job["created_at"]), reverse=True)
         return [copy.deepcopy(job) for job in values[:limit]]
@@ -2857,7 +2916,7 @@ class InMemoryRepository:
         return removed
 
     def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int:
-        wanted = set(statuses) or {"done", "failed"}
+        wanted = set(statuses) or {"done", "dead", "failed"}
         kept: Dict[str, Dict[str, Any]] = {}
         removed = 0
         # scan and rebind under the same lock ``enqueue_job`` inserts under
@@ -5010,17 +5069,25 @@ class SqliteRepository:
             )
             if row is None:
                 return
+            now = time.time()
+            history = json.loads(row["attempt_errors"] or "[]")
+            history.append(
+                {"attempt": int(row["attempts"] or 0), "at": now, "error": error}
+            )
+            encoded = json.dumps(history, ensure_ascii=False)
             if int(row["attempts"]) >= int(row["max_attempts"]):
                 self._execute(
-                    "UPDATE jobs SET status = 'failed', error = ?, "
-                    "locked_at = NULL, updated_at = ? WHERE id = ?",
-                    (error, time.time(), job_id),
+                    "UPDATE jobs SET status = 'dead', error = ?, last_error = ?, "
+                    "dead_at = ?, attempt_errors = ?, locked_at = NULL, "
+                    "updated_at = ? WHERE id = ?",
+                    (error, error, now, encoded, now, job_id),
                 )
             else:
                 self._execute(
-                    "UPDATE jobs SET status = 'pending', error = ?, "
-                    "available_at = ?, locked_at = NULL, updated_at = ? WHERE id = ?",
-                    (error, retry_at, time.time(), job_id),
+                    "UPDATE jobs SET status = 'pending', error = ?, last_error = ?, "
+                    "attempt_errors = ?, available_at = ?, dead_at = NULL, "
+                    "locked_at = NULL, updated_at = ? WHERE id = ?",
+                    (error, error, encoded, retry_at, now, job_id),
                 )
 
     def recover_stale_jobs(self, now: float, lease: float = 300) -> int:
@@ -5038,6 +5105,29 @@ class SqliteRepository:
                 (now, cutoff),
             )
             return int(row["n"] or 0) if row else 0
+
+    def replay_dead_jobs(
+        self,
+        tenant_id: Optional[str] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+    ) -> int:
+        if limit <= 0:
+            return 0
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            # ``CAST(? AS TEXT)`` rather than a bare ``? IS NULL``: Postgres
+            # cannot infer the type of an untyped NULL parameter, and CAST is
+            # spelled the same way on both engines.
+            return self._execute_count(
+                "UPDATE jobs SET status = 'pending', attempts = 0, "
+                "dead_at = NULL, locked_at = NULL, available_at = ?, "
+                "updated_at = ? WHERE id IN ("
+                "SELECT id FROM jobs WHERE status = 'dead' "
+                "AND (CAST(? AS TEXT) IS NULL OR tenant_id = CAST(? AS TEXT)) "
+                "ORDER BY dead_at ASC, id ASC LIMIT ?)",
+                (now, now, tenant_id, tenant_id, int(limit)),
+            )
 
     def job_stats(self) -> Dict[str, int]:
         stats = {
@@ -5061,21 +5151,29 @@ class SqliteRepository:
         return stats
 
     def list_jobs(
-        self, limit: int = 50, status: Optional[str] = None
+        self,
+        limit: int = 50,
+        status: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
-        if status is None:
-            rows = self._fetchall(
-                "SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT ?",
-                (int(limit),),
-            )
-        else:
-            rows = self._fetchall(
-                "SELECT * FROM jobs WHERE status = ? "
-                "ORDER BY created_at DESC, id DESC LIMIT ?",
-                (status, int(limit)),
-            )
+        # The tenant is part of the query, so LIMIT applies to that tenant's
+        # rows: filtering after the LIMIT let another tenant's dead letters
+        # fill the page and hid this tenant's rows from it (#369).
+        conditions = []
+        parameters: List[Any] = []
+        if status is not None:
+            conditions.append("status = ?")
+            parameters.append(status)
+        if tenant_id is not None:
+            conditions.append("tenant_id = ?")
+            parameters.append(tenant_id)
+        where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+        rows = self._fetchall(
+            f"SELECT * FROM jobs{where} ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*parameters, int(limit)),
+        )
         return [self._job_from_row(row) for row in rows]
 
     # --------------------------------------------------------------- webhooks
@@ -5693,7 +5791,7 @@ class SqliteRepository:
             return max(0, cursor.rowcount)
 
     def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int:
-        wanted = [str(item) for item in statuses] or ["done", "failed"]
+        wanted = [str(item) for item in statuses] or ["done", "dead", "failed"]
         with self._lock:
             cursor = self._connection.execute(
                 "DELETE FROM jobs WHERE updated_at < ? AND status IN ("
