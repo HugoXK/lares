@@ -36,6 +36,21 @@ record.
   the counters it stands on. `FaultyGateway` refuses to build unless
   `LARES_CHAOS=1` is set, so a drill cannot reach a deployment by accident. One
   seed reproduces one fingerprint; wall-clock durations stay out of it.
+- **Snapshots and restore verification (#64)**: `lares backup snapshot
+  --database <url|path> --out <dir>` copies a SQLite database through the
+  online-backup API, never a file copy of a live database, and runs
+  `PRAGMA integrity_check` on the copy. `snapshot.json` beside it records the
+  format, the redacted source, the schema version, per-table row counts, a
+  per-table row hash, a content hash over `(table, id, timestamp)` and the
+  SHA-256 of the data file; the manifest is hashed too, so a hand edit shows.
+  `lares backup verify --snapshot <dir> [--target <db>]` restores the copy into
+  a scratch database, re-checks integrity and the recorded migration digests,
+  recomputes every recorded number from the restored rows, and exits non-zero
+  naming the table and the row count that differ. `--target` refuses a snapshot
+  whose schema version is not the target's, before any restore starts; a
+  Postgres target is read through the Postgres arm, password in the
+  environment rather than on the command line, and a Postgres dump is proven by
+  its digest plus `pg_restore --list`.
 - **Currency-safe ledger aggregation (#4)**: a ledger row already carries the
   currency of the price card that billed it; `usage_totals`, `lares usage
   report`, and `lares audit usage` now key every bucket by

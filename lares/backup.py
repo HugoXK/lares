@@ -1,4 +1,4 @@
-"""Consistent SQLite snapshots of a Lares database (#64 / P60, first slice).
+"""Consistent SQLite snapshots of a Lares database and their verifier (#64 / P60).
 
 A snapshot is one directory: ``snapshot.json`` (the manifest) plus one data
 file, copied through SQLite's online-backup API so a concurrent writer cannot
@@ -34,22 +34,30 @@ because the snapshot that wrote it may be the one in flight. It refuses to
 run at all when the authority — ``snapshot.json`` — is missing, unparsable,
 or names a file that is not there, so a prune can never run blind.
 
+``verify`` never trusts the manifest: it restores the copy into a scratch
+database and recomputes every recorded number, naming the table that differs.
+
 The module is stdlib only.
 """
 
 from __future__ import annotations
 
+import csv
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
+import tempfile
 import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 BACKUP_FORMAT = 1
 
@@ -58,7 +66,8 @@ MANIFEST_NAME = "snapshot.json"
 SQLITE_DATA_PREFIX = "snapshot-"
 SQLITE_DATA_SUFFIX = ".db"
 
-POSTGRES_DATA_NAME = "snapshot.dump"
+POSTGRES_DATA_PREFIX = "snapshot-"
+POSTGRES_DATA_SUFFIX = ".dump"
 
 LOCK_NAME = ".snapshot.lock"
 
@@ -139,11 +148,410 @@ def snapshot(database: str, out_dir: str, *, now: Optional[float] = None) -> Dic
             f"(mode {mode:04o}); choose a private directory or chmod 700 it"
         )
     if _is_postgres(database):
-        raise BackupError(
-            "postgres snapshots need the postgres arm; this build snapshots "
-            "SQLite only"
-        )
+        return _snapshot_postgres(database, out_dir, created_at)
     return _snapshot_sqlite(database, out_dir, created_at)
+
+def verify(
+    snapshot_dir: str,
+    *,
+    target: Optional[str] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Prove a snapshot restores, and that the restore matches its manifest.
+
+    The copy is restored into a scratch database, never over the source, and
+    every recorded number is recomputed from the restored rows. ``target`` is
+    the database an operator intends to restore into: its schema version is
+    compared, so a v7 snapshot handed to a v16 database fails here instead of
+    halfway through a restore. A Postgres target is read through the arm that
+    took the snapshot, password in the environment; a Postgres dump is proven by
+    its digest plus ``pg_restore --list``, which needs no server.
+
+    Raises :class:`BackupError` with ``result`` set to the report when anything
+    does not match; returns the report when everything does.
+    """
+
+    started = time.monotonic() if now is None else float(now)
+    snapshot_dir = os.path.abspath(os.fspath(snapshot_dir))
+    manifest = _load_manifest(snapshot_dir)
+    report: Dict[str, Any] = {
+        "ok": True,
+        "snapshot": snapshot_dir,
+        "kind": manifest.get("kind"),
+        "format": manifest.get("format"),
+        "schema_version": None,
+        # A DSN target must not go through ``abspath``: it garbles it, and prints the password.
+        "target": None,
+        "tables_compared": 0,
+        "rows_compared": 0,
+        "pending_steps": 0,
+        "restored": False,
+        "mismatches": [],
+        "manifest_hash": manifest.get("manifest_hash"),
+        "data_sha256": None,
+        "elapsed_seconds": 0.0,
+    }
+    if target is not None:
+        report["target"] = _target_label(target)
+
+    data_path = _snapshot_data_path(snapshot_dir, manifest, report)
+    if manifest.get("kind") == "postgres":
+        _verify_postgres_dump(data_path, report)
+    else:
+        _verify_sqlite_copy(data_path, manifest, report)
+    _verify_target(manifest, report, target)
+
+    if report["mismatches"]:
+        report["ok"] = False
+        raise BackupError(_verify_message(report), result=report)
+
+    if now is None:
+        report["elapsed_seconds"] = round(time.monotonic() - started, 6)
+    else:
+        report["elapsed_seconds"] = 0.0
+    return report
+
+
+def _target_label(target: Any) -> str:
+    """Name a restore target in a report: a path in full, a DSN with no secret."""
+
+    label = os.fspath(target)
+    return _redact_source(label) if _is_postgres(label) else os.path.abspath(label)
+
+
+def describe_mismatch(mismatch: Dict[str, Any]) -> str:
+    """One line an operator can act on: which table, which fact, which way."""
+
+    table = mismatch.get("table")
+    field = mismatch.get("field")
+    where = f"{table}.{field}" if table else field
+    return (
+        f"{where}: manifest says {mismatch.get('expected')!r}, "
+        f"the restored copy says {mismatch.get('actual')!r}"
+    )
+
+
+def _record_mismatch(
+    report: Dict[str, Any],
+    kind: str,
+    field: str,
+    expected: Any,
+    actual: Any,
+    *,
+    table: Optional[str] = None,
+) -> Dict[str, Any]:
+    mismatch = {
+        "kind": kind,
+        "field": field,
+        "table": table,
+        "expected": expected,
+        "actual": actual,
+    }
+    report["mismatches"].append(mismatch)
+    return mismatch
+
+
+def _verify_message(report: Dict[str, Any]) -> str:
+    shown = [describe_mismatch(item) for item in report["mismatches"][:3]]
+    rest = len(report["mismatches"]) - len(shown)
+    message = "verify failed: " + "; ".join(shown)
+    return message + (f" (+{rest} more)" if rest > 0 else "")
+
+
+def _load_manifest(snapshot_dir: str) -> Dict[str, Any]:
+    path = os.path.join(snapshot_dir, MANIFEST_NAME)
+    if not os.path.isfile(path):
+        raise BackupError(f"no snapshot manifest at {path}")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise BackupError(f"cannot read the snapshot manifest at {path}: {exc}")
+    if not isinstance(manifest, dict):
+        raise BackupError(f"the snapshot manifest at {path} is not an object")
+    stored = manifest.get("manifest_hash")
+    if not isinstance(stored, str):
+        raise BackupError(f"the snapshot manifest at {path} carries no manifest_hash")
+    actual = _manifest_hash({key: value for key, value in manifest.items() if key != "manifest_hash"})
+    if actual != stored:
+        # A hand-edited manifest makes every other number untrustworthy, so this
+        # is the one mismatch that stops the check instead of accumulating.
+        raise BackupError(
+            "verify failed: snapshot.json.manifest_hash: the manifest was edited "
+            f"after it was written (recorded {stored[:12]}…, content {actual[:12]}…)",
+            result={
+                "ok": False,
+                "snapshot": snapshot_dir,
+                "mismatches": [
+                    {
+                        "kind": "manifest",
+                        "field": "manifest_hash",
+                        "table": None,
+                        "expected": stored,
+                        "actual": actual,
+                    }
+                ],
+            },
+        )
+    if manifest.get("format") != BACKUP_FORMAT:
+        raise BackupError(
+            "snapshot format "
+            f"{manifest.get('format')!r} is not supported by this build "
+            f"(format {BACKUP_FORMAT})"
+        )
+    return manifest
+
+
+def _snapshot_data_path(
+    snapshot_dir: str, manifest: Dict[str, Any], report: Dict[str, Any]
+) -> str:
+    name = manifest.get("data_file")
+    if not isinstance(name, str) or not name or os.path.basename(name) != name:
+        raise BackupError(f"the snapshot manifest names an unusable data file: {name!r}")
+    path = os.path.join(snapshot_dir, name)
+    if not os.path.isfile(path):
+        raise BackupError(f"the snapshot manifest names {name} but it is not there")
+    report["data_sha256"] = _file_sha256(path)
+    size = os.path.getsize(path)
+    if report["data_sha256"] != manifest.get("data_sha256"):
+        _record_mismatch(
+            report, "data_file", "data_sha256", manifest.get("data_sha256"), report["data_sha256"]
+        )
+    if size != manifest.get("data_size"):
+        _record_mismatch(report, "data_file", "data_size", manifest.get("data_size"), size)
+    return path
+
+
+def _verify_sqlite_copy(
+    data_path: str, manifest: Dict[str, Any], report: Dict[str, Any]
+) -> None:
+    scratch_dir = tempfile.mkdtemp(prefix="lares-verify-")
+    try:
+        restored_path = os.path.join(scratch_dir, "restore.db")
+        _restore_sqlite(data_path, restored_path)
+        report["restored"] = True
+        connection = sqlite3.connect(restored_path)
+        # A corrupt copy can raise from the integrity check itself
+        # (``database disk image is malformed``) rather than return that text,
+        # and one bad page also makes the row walk raise. Both are recorded as
+        # the integrity mismatch: the report already carries the recorded
+        # ``data_sha256`` that sent the operator here, and a raw traceback would
+        # lose it.
+        readable = True
+        metrics: Optional[Tuple[Any, ...]] = None
+        restored_version: Optional[int] = None
+        try:
+            try:
+                integrity = _sqlite_integrity(connection)
+                if integrity != "ok":
+                    _record_mismatch(
+                        report, "integrity", "integrity_check", "ok", integrity
+                    )
+                restored_version = _sqlite_schema_version(connection)
+                report["schema_version"] = restored_version
+                metrics = _sqlite_metrics(connection)
+            except sqlite3.Error as exc:
+                readable = False
+                _record_mismatch(
+                    report,
+                    "integrity",
+                    "integrity_check",
+                    "ok",
+                    f"unreadable: {exc}",
+                )
+        finally:
+            connection.close()
+        if readable and restored_version is not None:
+            _verify_schema(manifest, report, restored_version)
+            _verify_migrations(restored_path, report)
+        if metrics is not None:
+            counts, content_hash, table_hashes, _total = metrics
+            _verify_metrics(manifest, report, counts, content_hash, table_hashes)
+    finally:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+
+
+def _restore_sqlite(data_path: str, restored_path: str) -> None:
+    """Copy the snapshot into a scratch database through SQLite itself.
+
+    Opening the file and copying it is the restore we actually want to prove:
+    a truncated or hand-edited file fails here, before any table is compared.
+    """
+
+    source: Optional[sqlite3.Connection] = None
+    destination: Optional[sqlite3.Connection] = None
+    try:
+        source = sqlite3.connect(
+            "file:" + data_path + "?mode=ro", uri=True, timeout=10.0
+        )
+        destination = sqlite3.connect(restored_path)
+        source.backup(destination, pages=256, sleep=0.01)
+    except sqlite3.Error as exc:
+        raise BackupError(
+            f"the snapshot data file is not a readable SQLite database: {exc}"
+        ) from exc
+    finally:
+        if destination is not None:
+            destination.close()
+        if source is not None:
+            source.close()
+
+
+def _verify_schema(
+    manifest: Dict[str, Any], report: Dict[str, Any], restored_version: int
+) -> None:
+    claimed = manifest.get("schema_version")
+    if claimed != restored_version:
+        _record_mismatch(
+            report, "schema", "schema_version", claimed, restored_version
+        )
+    from .migrations import SCHEMA_VERSION
+
+    if restored_version > SCHEMA_VERSION:
+        _record_mismatch(
+            report,
+            "schema",
+            "schema_version",
+            SCHEMA_VERSION,
+            restored_version,
+        )
+    report["pending_steps"] = max(0, SCHEMA_VERSION - restored_version)
+
+
+def _verify_migrations(restored_path: str, report: Dict[str, Any]) -> None:
+    """Run the schema half of ``lares db check`` against the restored copy."""
+
+    from .repository import SqliteRepository
+
+    opened = SqliteRepository(restored_path, apply_migrations=False)
+    try:
+        status = opened.schema_status()
+    finally:
+        opened.close()
+    drifted = [
+        int(row["version"])
+        for row in status.get("migrations", [])
+        if row.get("checksum") == "drift"
+    ]
+    if drifted:
+        _record_mismatch(
+            report,
+            "migration",
+            "checksum",
+            "recorded digests match this build",
+            "drifted versions " + ",".join(str(version) for version in drifted),
+        )
+
+
+def _verify_metrics(
+    manifest: Dict[str, Any],
+    report: Dict[str, Any],
+    counts: Dict[str, int],
+    content_hash: str,
+    table_hashes: Dict[str, str],
+) -> None:
+    expected_counts = manifest.get("row_counts") or {}
+    expected_hashes = manifest.get("table_hashes") or {}
+    tables = sorted(set(expected_counts) | set(counts))
+    for table in tables:
+        if expected_counts.get(table) != counts.get(table):
+            _record_mismatch(
+                report,
+                "table",
+                "row_count",
+                expected_counts.get(table),
+                counts.get(table),
+                table=table,
+            )
+    for table in tables:
+        if expected_hashes.get(table) != table_hashes.get(table):
+            _record_mismatch(
+                report,
+                "table",
+                "table_hash",
+                expected_hashes.get(table),
+                table_hashes.get(table),
+                table=table,
+            )
+    if manifest.get("content_hash") != content_hash:
+        _record_mismatch(
+            report, "table", "content_hash", manifest.get("content_hash"), content_hash
+        )
+    report["tables_compared"] = len(tables)
+    report["rows_compared"] = sum(counts.values())
+
+
+def _verify_postgres_dump(data_path: str, report: Dict[str, Any]) -> None:
+    """A Postgres snapshot is a custom-format dump; prove it is listable."""
+
+    pg_restore = shutil.which("pg_restore")
+    if pg_restore is None:
+        # "Nothing failed, but nothing was restored either" is not a pass: a
+        # report that says ok must rest on a check that actually ran. Record it
+        # as a mismatch so verify() raises the documented BackupError and the
+        # CLI exits non-zero instead of printing a green it never measured.
+        report["restored"] = False
+        report["note"] = "pg_restore is not installed; the dump was not listed"
+        _record_mismatch(
+            report,
+            "restore",
+            "pg_restore",
+            "pg_restore on PATH",
+            "not installed",
+        )
+        return
+    listing = subprocess.run(
+        [pg_restore, "--list", data_path],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if listing.returncode != 0:
+        detail = " ".join((listing.stderr or "").split())[:200]
+        raise BackupError(f"pg_restore cannot read the snapshot dump: {detail}")
+    report["restored"] = True
+    report["dump_entries"] = sum(
+        1 for line in listing.stdout.splitlines() if line and line[0].isdigit()
+    )
+
+
+def _verify_target(
+    manifest: Dict[str, Any], report: Dict[str, Any], target: Optional[str]
+) -> None:
+    """Refuse a snapshot whose schema does not match the database it targets."""
+
+    if not target:
+        return
+    target = os.fspath(target)
+    expected = report.get("schema_version")
+    if expected is None:
+        expected = manifest.get("schema_version")
+    if _is_postgres(target):
+        # Read through the arm the previous slice added; password in env only.
+        conninfo, password = _pg_split_dsn(target)
+        version = _pg_schema_version(conninfo, _pg_env(password))
+        if version != expected:
+            mismatch = _record_mismatch(
+                report, "target", "target.schema_version", expected, version
+            )
+            mismatch["target"] = _redact_source(target)
+        return
+    from .repository import SqliteRepository
+
+    path = _sqlite_path(target)
+    if not os.path.exists(path):
+        raise BackupError(f"the restore target does not exist: {path}")
+    opened = SqliteRepository(path, apply_migrations=False)
+    try:
+        version = int(opened.schema_version())
+    finally:
+        opened.close()
+    if version != expected:
+        mismatch = _record_mismatch(
+            report, "target", "target.schema_version", expected, version
+        )
+        mismatch["target"] = os.path.abspath(path)
+
 
 def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str, Any]:
     path = _sqlite_path(database)
@@ -241,6 +649,264 @@ def _snapshot_sqlite(database: str, out_dir: str, created_at: float) -> Dict[str
         return _write_manifest(out_dir, manifest)
     finally:
         _release_lock(out_dir, token)
+
+def postgres_data_name(digest: str) -> str:
+    """The content-addressed file name of a Postgres dump blob."""
+
+    return f"{POSTGRES_DATA_PREFIX}{digest}{POSTGRES_DATA_SUFFIX}"
+
+
+def _pg_split_dsn(database: str) -> Tuple[str, Optional[str]]:
+    """Split a libpq URI into a password-free conninfo and the password.
+
+    ``pg_dump``/``psql`` read the password from ``PGPASSWORD``; passing the full
+    DSN as an argument would leave ``user:password@host`` readable in
+    ``/proc/<pid>/cmdline`` for the lifetime of the child, which is the one
+    place a backup tool must not put a credential.
+    """
+
+    parsed = urlsplit(database)
+    password: Optional[str] = None
+    netloc = parsed.netloc
+    if "@" in netloc:
+        userinfo, _, host = netloc.rpartition("@")
+        if ":" in userinfo:
+            user, _, raw = userinfo.partition(":")
+            password = unquote(raw)
+            userinfo = user
+        netloc = f"{userinfo}@{host}"
+    else:
+        netloc = parsed.netloc
+    query = parsed.query
+    if query:
+        pairs = [part for part in query.split("&") if part]
+        pairs = [
+            part
+            for part in pairs
+            if part.partition("=")[0].lower() not in ("password", "passfile")
+        ]
+        query = "&".join(pairs)
+    safe = f"{parsed.scheme}://{netloc}{parsed.path}"
+    if query:
+        safe += "?" + query
+    return safe, password
+
+
+def _pg_env(password: Optional[str] = None) -> Dict[str, str]:
+    env = dict(os.environ)
+    # psql can otherwise sit on a password prompt forever; a CI or cron drill
+    # must fail with an error instead of hanging until the RTO is missed.
+    env.setdefault("PGCONNECT_TIMEOUT", "5")
+    if password is not None:
+        env["PGPASSWORD"] = password
+    return env
+
+
+def _snapshot_postgres(
+    database: str, out_dir: str, created_at: float
+) -> Dict[str, Any]:
+    pg_dump = shutil.which("pg_dump")
+    if pg_dump is None:
+        raise BackupError(
+            "pg_dump not found: install the PostgreSQL client tools to snapshot "
+            "a postgresql:// database"
+        )
+
+    out_dir = os.path.abspath(out_dir)
+    temporary = os.path.join(
+        out_dir, f"{POSTGRES_DATA_PREFIX}tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    )
+    dsn, password = _pg_split_dsn(database)
+    env = _pg_env(password)
+
+    try:
+        wal_lsn = _pg_scalar(dsn, "SELECT pg_current_wal_lsn()::text", env)
+        completed = subprocess.run(
+            [pg_dump, "--format=custom", "--file", temporary, dsn],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip()
+            raise BackupError(
+                "pg_dump failed: " + (detail or f"exit {completed.returncode}")
+            )
+        # The LSN after the dump bounds the window the dump can be replayed to;
+        # the first one is the safe PITR floor for a physical base backup that
+        # started before this snapshot.
+        wal_lsn_after = _pg_scalar(dsn, "SELECT pg_current_wal_lsn()::text", env)
+        data_size = os.path.getsize(temporary)
+        data_sha256 = _file_sha256(temporary)
+        data_name = postgres_data_name(data_sha256)
+        data_path = os.path.join(out_dir, data_name)
+        # Metrics are read before the dump is promoted: they are database
+        # queries that can fail, and a failure here must not leave a published
+        # blob that no manifest names. Promotion happens under the sweep lock,
+        # below, so the window it holds the lock stays as small as the two
+        # filesystem calls it actually covers.
+        row_counts, content_hash, table_hashes = _pg_metrics(dsn, env)
+        schema_version = _pg_schema_version(dsn, env)
+    except Exception:
+        _remove_quietly(temporary)
+        raise
+
+    manifest = {
+        "format": BACKUP_FORMAT,
+        "kind": "postgres",
+        "created_at": created_at,
+        "created_at_iso": _isoformat(created_at),
+        "source": _redact_source(database),
+        "schema_version": schema_version,
+        "row_counts": row_counts,
+        "content_hash": content_hash,
+        "table_hashes": table_hashes,
+        # Named exactly as the card asks: a PITR target is only known if the
+        # operator can read one LSN out of the manifest.
+        "wal_lsn": wal_lsn,
+        "wal_lsn_after": wal_lsn_after,
+        "data_file": data_name,
+        "data_size": data_size,
+        "data_sha256": data_sha256,
+    }
+    # Promote and publish under the same lock the sweep deletes under, exactly
+    # as the SQLite arm does: a sweep that is between its stat pass and its
+    # unlinks cannot be interleaved with a manifest that names the path it is
+    # about to remove. There is no bounded fallback — a snapshot that cannot
+    # get the lock waits, breaking only a stale one.
+    token = _acquire_lock(
+        out_dir,
+        now=None,
+        stale_seconds=DEFAULT_LOCK_STALE_SECONDS,
+        wait_seconds=None,
+    )
+    if token is None:  # pragma: no cover - ``wait_seconds=None`` cannot time out
+        _remove_quietly(temporary)
+        raise BackupError(f"cannot acquire the snapshot lock in {out_dir}")
+    try:
+        try:
+            os.replace(temporary, data_path)
+            os.chmod(data_path, 0o600)
+        except Exception:
+            _remove_quietly(temporary)
+            raise
+        return _write_manifest(out_dir, manifest)
+    finally:
+        _release_lock(out_dir, token)
+
+
+def _pg_rows(dsn: str, sql: str, env: Dict[str, str]) -> List[List[str]]:
+    psql = shutil.which("psql")
+    if psql is None:
+        raise BackupError("psql not found: install the PostgreSQL client tools")
+    completed = subprocess.run(
+        [
+            psql,
+            "--csv",
+            "-X",
+            "-t",
+            "-w",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-P",
+            "null=\\N",
+            dsn,
+            "-c",
+            sql,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise BackupError(
+            "psql query failed: " + (detail or f"exit {completed.returncode}")
+        )
+    reader = csv.reader(io.StringIO(completed.stdout))
+    return [list(row) for row in reader if row]
+
+
+def _pg_scalar(dsn: str, sql: str, env: Dict[str, str]) -> str:
+    rows = _pg_rows(dsn, sql, env)
+    if not rows or not rows[0]:
+        return ""
+    return rows[0][0]
+
+
+def _pg_schema_version(dsn: str, env: Dict[str, str]) -> int:
+    exists = _pg_scalar(dsn, "SELECT to_regclass('schema_migrations') IS NOT NULL", env)
+    if exists not in ("t", "true"):
+        return 0
+    value = _pg_scalar(
+        dsn, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations", env
+    )
+    return int(value or 0)
+
+
+def _pg_metrics(
+    dsn: str, env: Dict[str, str]
+) -> Tuple[Dict[str, int], str, Dict[str, str]]:
+    specs: List[TableSpec] = []
+    tables = [
+        row[0]
+        for row in _pg_rows(
+            dsn,
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' "
+            "ORDER BY table_name",
+            env,
+        )
+    ]
+    for table in tables:
+        literal = _pg_literal(table)
+        columns = [
+            row[0]
+            for row in _pg_rows(
+                dsn,
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                f"AND table_name = {literal} ORDER BY ordinal_position",
+                env,
+            )
+        ]
+        primary_key = [
+            row[0]
+            for row in _pg_rows(
+                dsn,
+                "SELECT kcu.column_name FROM information_schema.table_constraints tc "
+                "JOIN information_schema.key_column_usage kcu "
+                "ON tc.constraint_name = kcu.constraint_name "
+                "AND tc.table_schema = kcu.table_schema "
+                "AND tc.table_name = kcu.table_name "
+                "WHERE tc.table_schema = current_schema() "
+                f"AND tc.table_name = {literal} "
+                "AND tc.constraint_type = 'PRIMARY KEY' "
+                "ORDER BY kcu.ordinal_position",
+                env,
+            )
+        ]
+        specs.append((table, columns, primary_key))
+
+    def fetch(table: str, order: Sequence[str]) -> Iterable[Sequence[Any]]:
+        sql = "SELECT * FROM " + _quote_pg(table)
+        if order:
+            sql += " ORDER BY " + ", ".join(_quote_pg(name) for name in order)
+        return _pg_rows(dsn, sql, env)
+
+    counts, content_hash, table_hashes, _total = _metrics(specs, fetch)
+    return counts, content_hash, table_hashes
+
+
+def _quote_pg(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _pg_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
 
 def _sqlite_path(database: str) -> str:
     """Resolve the URL forms the CLI accepts to a filesystem path."""

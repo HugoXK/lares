@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -23,6 +24,7 @@ import textwrap
 import threading
 import time
 import unittest
+import uuid
 from unittest import mock
 
 from lares.backup import (
@@ -31,6 +33,10 @@ from lares.backup import (
     snapshot,
 )
 from lares.repository import SCHEMA_VERSION, SqliteRepository
+
+PG_DSN = os.getenv("LARES_TEST_POSTGRES_DSN") or os.getenv("LARES_TEST_POSTGRES")
+PG_TOOLS = ("pg_dump", "psql", "createdb", "dropdb", "pg_restore")
+PG_READY = bool(PG_DSN) and all(shutil.which(tool) for tool in PG_TOOLS)
 
 
 class _SnapshotFixture(unittest.TestCase):
@@ -982,3 +988,266 @@ class PruneProcessTests(_SnapshotFixture):
         self.assertTrue(os.path.exists(temporary), "a sweep deleted a live temporary")
         self.assertTrue(os.path.exists(os.path.join(self.out, second["data_file"])))
         self.assertIn(os.path.basename(temporary), os.listdir(self.out))
+class PostgresSnapshotArgumentTests(_SnapshotFixture):
+    """The Postgres arm's contract with the operating system, not with a server."""
+
+    def test_the_snapshot_refuses_postgres_without_pg_dump_and_names_the_tool(self):
+        dsn = "postgresql://user:supersecret@localhost:5432/lares"
+        with mock.patch("lares.backup.shutil.which", return_value=None):
+            with self.assertRaises(BackupError) as caught:
+                snapshot(dsn, self.out)
+        message = str(caught.exception)
+        self.assertIn("pg_dump", message)
+        self.assertNotIn("supersecret", message)
+
+    def test_the_password_travels_in_the_environment_never_in_argv(self):
+        dsn = "postgresql://user:supersecret@db.example:5432/lares"
+        calls = []
+
+        class _Failed:
+            returncode = 1
+            stdout = ""
+            stderr = "connection refused"
+
+        def fake_run(command, **kwargs):
+            calls.append((list(command), dict(kwargs.get("env") or {})))
+            return _Failed()
+
+        with mock.patch("lares.backup.shutil.which", return_value="/usr/bin/pg-tool"):
+            with mock.patch("lares.backup.subprocess.run", side_effect=fake_run):
+                with self.assertRaises(BackupError):
+                    snapshot(dsn, self.out)
+
+        self.assertTrue(calls, "neither psql nor pg_dump was invoked")
+        for command, environment in calls:
+            self.assertNotIn(
+                "supersecret",
+                " ".join(command),
+                "the password is readable in /proc/<pid>/cmdline",
+            )
+            self.assertNotIn("supersecret", environment.get("PGPASSFILE", ""))
+            self.assertEqual(environment.get("PGPASSWORD"), "supersecret")
+            self.assertEqual(environment.get("PGCONNECT_TIMEOUT"), "5")
+        self.assertFalse(
+            os.path.exists(os.path.join(self.out, MANIFEST_NAME)),
+            "a failed snapshot must not publish a manifest",
+        )
+
+    def test_a_password_is_absent_from_the_manifest_it_writes(self):
+        # The manifest's ``source`` is the DSN with the password redacted; a
+        # drill report that quotes it must not leak the credential either.
+        dsn = "postgresql://user:supersecret@db.example:5432/lares?sslmode=require"
+        with mock.patch("lares.backup.shutil.which", return_value=None):
+            with self.assertRaises(BackupError):
+                snapshot(dsn, self.out)
+        self.assertEqual(os.listdir(self.out), [])
+
+    def test_postgres_snapshot_publishes_under_the_sweep_lock(self):
+        # The same invariant as the SQLite arm: a sweep between its stat pass
+        # and its unlinks must not interleave with a manifest that names the
+        # path the sweep is about to remove. A Postgres arm that promotes the
+        # dump and writes the manifest without the lock breaks it silently.
+        from lares import backup
+
+        dsn = "postgresql://user:supersecret@db.example:5432/lares"
+        calls = []
+        tokens = []
+        published_under_lock = []
+        real_acquire = backup._acquire_lock
+        real_write = backup._write_manifest
+
+        def acquire_spy(out_dir, **kwargs):
+            calls.append(dict(kwargs))
+            token = real_acquire(out_dir, **kwargs)
+            tokens.append(token)
+            return token
+
+        def write_spy(out_dir, manifest):
+            with open(
+                os.path.join(out_dir, backup.LOCK_NAME), encoding="utf-8"
+            ) as handle:
+                held = handle.read()
+            published_under_lock.append(held in tokens)
+            return real_write(out_dir, manifest)
+
+        class _Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(command, **kwargs):
+            if "--file" in command:
+                path = command[command.index("--file") + 1]
+                with open(path, "wb") as handle:
+                    handle.write(b"PGDMP fake dump")
+            return _Done()
+
+        with mock.patch(
+            "lares.backup.shutil.which", return_value="/usr/bin/pg-tool"
+        ), mock.patch(
+            "lares.backup.subprocess.run", side_effect=fake_run
+        ), mock.patch.object(
+            backup, "_pg_scalar", return_value="0/1"
+        ), mock.patch.object(
+            backup, "_pg_metrics", return_value=({}, "", {})
+        ), mock.patch.object(
+            backup, "_pg_schema_version", return_value=SCHEMA_VERSION
+        ), mock.patch.object(
+            backup, "_acquire_lock", acquire_spy
+        ), mock.patch.object(
+            backup, "_write_manifest", write_spy
+        ):
+            manifest = backup.snapshot(dsn, self.out)
+
+        self.assertTrue(
+            calls, "the Postgres arm published without taking the sweep lock"
+        )
+        self.assertIsNone(
+            calls[0].get("wait_seconds"),
+            "snapshot must wait for the lock instead of giving up after a bound",
+        )
+        self.assertEqual(
+            published_under_lock,
+            [True],
+            "the Postgres manifest was published without holding the lock",
+        )
+        self.assertTrue(os.path.exists(os.path.join(self.out, manifest["data_file"])))
+
+    def test_a_metrics_failure_publishes_no_blob(self):
+        # Metrics are read after the dump is written; if the publish happened
+        # first, a metrics error would leave a blob behind with no manifest
+        # naming it. Read the metrics before promoting the dump instead.
+        from lares import backup
+
+        dsn = "postgresql://user:supersecret@db.example:5432/lares"
+
+        class _Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(command, **kwargs):
+            if "--file" in command:
+                path = command[command.index("--file") + 1]
+                with open(path, "wb") as handle:
+                    handle.write(b"PGDMP fake dump")
+            return _Done()
+
+        def broken_metrics(dsn, env):
+            raise BackupError("metrics read failed")
+
+        with mock.patch(
+            "lares.backup.shutil.which", return_value="/usr/bin/pg-tool"
+        ), mock.patch(
+            "lares.backup.subprocess.run", side_effect=fake_run
+        ), mock.patch.object(
+            backup, "_pg_scalar", return_value="0/1"
+        ), mock.patch.object(
+            backup, "_pg_metrics", side_effect=broken_metrics
+        ):
+            with self.assertRaises(BackupError):
+                backup.snapshot(dsn, self.out)
+
+        self.assertEqual(
+            os.listdir(self.out),
+            [],
+            "a failed Postgres snapshot left a published blob (or its temporary)",
+        )
+
+
+def _database_named(dsn: str, name: str) -> str:
+    """Point a password-free conninfo at another database on the same server."""
+
+    base, _query = dsn.split("?", 1) if "?" in dsn else (dsn, "")
+    server, _slash, _old = base.rpartition("/")
+    return f"{server}/{name}"
+
+
+@unittest.skipUnless(
+    PG_READY,
+    "pg_dump/psql/createdb/dropdb/pg_restore and LARES_TEST_POSTGRES_DSN are required",
+)
+class PostgresBackupTests(unittest.TestCase):
+    """The Postgres arm against a real server: snapshot, then restore and compare."""
+
+    @classmethod
+    def setUpClass(cls):
+        from lares import backup
+
+        cls.dsn, cls.password = backup._pg_split_dsn(PG_DSN)
+        cls.env = backup._pg_env(cls.password)
+        cls.admin = _database_named(cls.dsn, "postgres")
+        # A developer laptop can have the client tools without a server; a
+        # connection failure is a skip, not a red suite.
+        try:
+            probe = subprocess.run(
+                [shutil.which("psql"), cls.dsn, "-X", "-t", "-A", "-w", "-c", "SELECT 1"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                env=cls.env,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise unittest.SkipTest(f"PostgreSQL test server is unreachable: {exc}")
+        if probe.returncode != 0:
+            raise unittest.SkipTest(
+                "PostgreSQL test server is unreachable: "
+                + (probe.stderr or probe.stdout or "").strip()[:200]
+            )
+
+    def _run(self, command):
+        completed = subprocess.run(
+            command, capture_output=True, text=True, check=False, env=self.env
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            (completed.stderr or completed.stdout or "").strip()[:400],
+        )
+        return completed
+
+    def test_snapshot_records_wal_lsn_and_restores_into_a_fresh_database(self):
+        from lares import backup
+
+        out = os.path.join(tempfile.mkdtemp(), "pg-snapshot")
+        self.addCleanup(shutil.rmtree, os.path.dirname(out), True)
+        os.makedirs(out, mode=0o700)
+
+        manifest = snapshot(PG_DSN, out)
+
+        self.assertEqual(manifest["kind"], "postgres")
+        self.assertTrue(manifest["wal_lsn"], "no WAL position in the manifest")
+        self.assertTrue(manifest["wal_lsn_after"])
+        self.assertTrue(manifest["source"].startswith("postgresql://"))
+        blob = os.path.join(out, manifest["data_file"])
+        self.assertTrue(os.path.isfile(blob))
+        with open(blob, "rb") as handle:
+            self.assertEqual(
+                hashlib.sha256(handle.read()).hexdigest(), manifest["data_sha256"]
+            )
+
+        # The name promises a round trip; prove it, rather than asserting that
+        # the manifest has the right fields.
+        restored = "lares_restore_" + uuid.uuid4().hex[:8]
+        self.addCleanup(
+            self._run,
+            [shutil.which("dropdb"), "--maintenance-db", self.admin, restored],
+        )
+        self._run([shutil.which("createdb"), "--maintenance-db", self.admin, restored])
+        self._run(
+            [
+                shutil.which("pg_restore"),
+                "--no-owner",
+                "--dbname",
+                _database_named(self.dsn, restored),
+                blob,
+            ]
+        )
+
+        counts, content_hash, table_hashes = backup._pg_metrics(
+            _database_named(self.dsn, restored), self.env
+        )
+        self.assertEqual(counts, manifest["row_counts"])
+        self.assertEqual(content_hash, manifest["content_hash"])
+        self.assertEqual(table_hashes, manifest["table_hashes"])
