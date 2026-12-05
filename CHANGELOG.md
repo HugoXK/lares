@@ -5,6 +5,19 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Persisted tenant deficits (#58)**: `v17` adds `queue_tenants`, and
+  `claim_job` on all three adapters now orders by
+  `priority + aging + deficit`. Every claim rotation credits each tenant that
+  still has pending work and every claim spends a credit, so a tenant served in
+  the last rotation ranks behind one that was not — across ticks and across
+  workers, which the in-memory `served` list could never do. The balance is
+  clamped at zero (a debt, never a bank), `LARES_QUEUE_DRR=0` restores the pure
+  rotation, and a database that has not migrated to `v17` claims exactly as
+  before. The rotation shipped in `#386` is unchanged and still does its job
+  inside one batch; this is the part that survives the process. Balances are
+  dropped with the backlog they belong to, and `PostgresRepository.reset()` now
+  truncates every table the ladder creates — its hand-written list had drifted,
+  and the new table is what made the leak between contract tests visible.
 - **Snapshot prune (#393)**: `lares backup prune --out DIR` reclaims
   content-addressed blobs no manifest names any more, plus temporaries from a
   crashed snapshot, and deletes nothing unless `--prune` (or

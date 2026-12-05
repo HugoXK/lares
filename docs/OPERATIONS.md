@@ -498,9 +498,20 @@ one rotation a tenant that has already been served is skipped, so a tenant
 holding a hundred jobs cannot fill it while another tenant's single job waits;
 with a single-tenant backlog a rotation is therefore one claim, and the tick
 keeps going to `max_jobs`. When only served tenants remain, a new rotation
-starts rather than the tick ending early. This is
-within-batch tenant exclusion, not persisted deficit round robin — DRR needs
-per-tenant counters that survive the tick, which means a schema change.
+starts rather than the tick ending early.
+
+`LARES_QUEUE_DRR` (default on, and only once the database is at `v17`) layers
+persisted tenant deficits under that rotation: `queue_tenants` holds one row per
+tenant, each rotation hands every tenant with pending work one credit, and each
+claim spends one. A tenant that has just been served therefore ranks behind a
+tenant that has not, across tick boundaries and across processes — the rotation
+only remembers one batch, the table remembers the debt. The balance is clamped
+at zero and never banks past it, and a tenant's row is dropped as soon as it has
+no pending work — the debt belongs to the backlog, not to the tenant forever. So
+this is fairness (a tenant cannot be starved by another's backlog) and not a
+throughput mechanism: it buys no extra claims, and `max_jobs` still bounds the
+tick. Set `LARES_QUEUE_DRR=0` to fall back to
+the pure rotation; dropping the table loses fairness, never work.
 The cap is what keeps priority meaningful — without it every backlog eventually
 outranks a fresh urgent job. Queue a job with
 `JobQueue.enqueue(..., priority=5)`; an empty or default priority reproduces
