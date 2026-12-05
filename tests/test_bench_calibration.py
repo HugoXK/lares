@@ -14,6 +14,7 @@ from lares.cli import main
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "judge_labels.jsonl")
 FIXTURE_LANG = os.path.join(os.path.dirname(__file__), "fixtures", "judge_labels_lang.jsonl")
+FIXTURE_300 = os.path.join(os.path.dirname(__file__), "fixtures", "judge_labels_v2.jsonl")
 LANGUAGE_FIELDS = [
     "abstained", "agreement", "answered", "ci_high", "ci_low",
     "insufficient_n", "kappa", "total",
@@ -59,6 +60,48 @@ class FixtureTests(unittest.TestCase):
                 os.unlink(path)
         with self.assertRaises(calibration.CalibrationError):
             calibration.load_cases("/nonexistent.jsonl")
+
+class CorpusGuardTests(unittest.TestCase):
+    """#260: 300+ labelled cases, unique, in-vocabulary, and balanced."""
+
+    def test_shipped_corpus_has_300_labelled_cases_with_label_balance(self):
+        cases = calibration.load_cases(FIXTURE_300)
+        report = calibration.validate_corpus(cases)
+        self.assertEqual(report["total"], len(cases))
+        self.assertGreaterEqual(report["total"], 300)
+        self.assertEqual(report["unique_ids"], report["total"])
+        self.assertTrue(all(count >= 60 for count in report["dimensions"].values()))
+        balance = report["balance"]
+        self.assertGreaterEqual(balance["disagreement_share"], 0.08)
+        for dimension, row in balance["dimensions"].items():
+            self.assertGreaterEqual(row["total"], 60, dimension)
+            self.assertEqual(sum(row["labels"].values()), row["total"])
+            self.assertTrue(set(row["labels"]) <= calibration.DIMENSION_LABELS[dimension])
+
+        calibrated = calibration.calibrate_file(FIXTURE_300, min_kappa=0.6)
+        self.assertEqual(calibration.failing_rows(calibrated), [])
+        for row in calibrated["dimensions"]:
+            self.assertGreaterEqual(row["answered"], calibration.MIN_ANSWERED_FOR_FLOOR)
+            self.assertGreaterEqual(row["kappa"], 0.6)
+
+    def test_validator_refuses_duplicates_bad_labels_and_thin_dimensions(self):
+        base = calibration.Case("a", "warmth", "warm", "warm", 0.9)
+        bad = [
+            ([base, base], "duplicate", 1, 1),
+            ([calibration.Case("b", "warmth", "sassy", "warm", 0.9)], "human_label", 1, 1),
+            ([calibration.Case("c", "warmth", "warm", "sassy", 0.9)], "judge_label", 1, 1),
+            ([calibration.Case("d", "vibes", "warm", "warm", 0.9)], "unknown dimension", 1, 1),
+            ([base], "below 2", 1, 2),
+            ([], "at least 2", 2, 1),
+        ]
+        for cases, needle, minimum, per_dimension in bad:
+            with self.subTest(needle=needle), self.assertRaisesRegex(
+                calibration.CalibrationError, needle
+            ):
+                calibration.validate_corpus(
+                    cases, minimum=minimum, minimum_per_dimension=per_dimension
+                )
+
 
 class KappaTests(unittest.TestCase):
     def test_perfect_and_chance_agreement(self):

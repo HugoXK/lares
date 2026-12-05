@@ -122,12 +122,20 @@ class WorkflowPinTests(unittest.TestCase):
         rather than a synthetic fixture: same bytes, one line put back to a
         movable tag.
         """
-        sha = "c94ce9fb468520275223c153574b00df6fe4bcc9"
         source = os.path.join(WORKFLOWS, "release.yml")
         with open(source, encoding="utf-8") as handle:
             text = handle.read()
-        pinned = f"docker/login-action@{sha}  # v3.7.0"
-        self.assertIn(pinned, text, "mutation anchor is missing")
+        # Derive the anchor instead of storing one literal: a grouped bump
+        # rewrites sha and comment, and a hard-coded pair turns that bump into
+        # a red matrix on this one assertion. Exactly one login-action pin must
+        # exist in release.yml - zero means the guard lost its anchor, several
+        # mean it does not know which line it mutated.
+        matches = re.findall(
+            r"docker/login-action@([0-9a-f]{40})\s+#\s*(v[0-9.]+)", text
+        )
+        self.assertEqual(len(matches), 1, matches)
+        sha, version = matches[0]
+        pinned = f"docker/login-action@{sha}  # {version}"
         with tempfile.TemporaryDirectory() as tmp:
             for name in os.listdir(WORKFLOWS):
                 if not name.endswith((".yml", ".yaml")):

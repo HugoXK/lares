@@ -1079,23 +1079,29 @@ class _CachedQueueReads:
     counting, so a scrape still reflects traffic immediately. Depth and age can
     be up to ``ttl`` stale, which is inside Prometheus' own scrape interval and
     is the trade this exists to make.
+
+    The lock makes a miss single-flight: a burst of concurrent scrapes waits for
+    one aggregate read instead of each doing its own, which is the same
+    unauthenticated amplification with fewer requests.
     """
 
     def __init__(self, repository: Any, ttl: float = QUEUE_METRICS_TTL) -> None:
         self._repository = repository
         self._ttl = ttl
+        self._lock = threading.Lock()
         self._snapshot: Optional[Tuple[float, Dict[str, Any], Dict[str, Any]]] = None
 
     def _current(self) -> Tuple[float, Dict[str, Any], Dict[str, Any]]:
-        now = time.monotonic()
-        snapshot = self._snapshot
-        if snapshot is not None and now - snapshot[0] < self._ttl:
-            return snapshot
-        # Both reads happen on a miss, so one scrape is one snapshot even
-        # though ``emit_queue_metrics`` asks for them separately.
-        fresh = (now, self._repository.job_stats(), self._repository.job_aging())
-        self._snapshot = fresh
-        return fresh
+        with self._lock:
+            now = time.monotonic()
+            snapshot = self._snapshot
+            if snapshot is not None and now - snapshot[0] < self._ttl:
+                return snapshot
+            # Both reads happen on a miss, so one scrape is one snapshot even
+            # though ``emit_queue_metrics`` asks for them separately.
+            fresh = (now, self._repository.job_stats(), self._repository.job_aging())
+            self._snapshot = fresh
+            return fresh
 
     def matches(self, repository: Any) -> bool:
         return self._repository is repository

@@ -18,6 +18,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_PORT` | `8787` | bind port |
 | `LARES_DATABASE_URL` | `sqlite:///lares.db` | `memory`, a path, `sqlite:///path`, or `postgresql://...` |
 | `LARES_TOKEN` | unset | static bearer token (also the MCP bearer token) |
+| `LARES_REQUIRE_API_KEYS` | unset | `1` refuses every authenticated route while `api_keys` is empty (401); any unrecognised value is treated as `1` so a typo fails closed |
 | `LARES_TENANT_ID` | unset | required tenant binding for `lares mcp serve`; never a tool argument |
 | `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens |
 | `LARES_LOG_LEVEL` | `INFO` | log level |
