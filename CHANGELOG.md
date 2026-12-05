@@ -28,6 +28,14 @@ record.
   summary is renamed to the card's `lares_claim_latency_seconds`. One name per
   measurement, and the old name is gone rather than aliased, so a dashboard
   cannot quietly keep reading two spellings of the same number.
+- **Invoice reconciliation (#390, slice 2 of #4)**: `lares usage reconcile`
+  compares a provider invoice CSV with the ledger, triple by
+  `(tenant, currency, model)` rather than a grand total. It reads
+  `usage_totals` once, reports differences and both missing directions in
+  separate sections, and exits `0` within tolerance, `1` on a mismatch, `2` on
+  a malformed invoice (unknown/missing/repeated columns, sub-micro or negative
+  cost, bad currency, or an invoice period that is not the requested window).
+  Read-only: the ledger is never rewritten from an invoice.
 - **Queue audit and claim-wait latency (#58)**: `lares audit jobs [--tenant]
   [--json]` prints depth per state, pending depth per priority, the oldest
   pending wait, and the dead-letter count. `Repository.job_aging()` returns

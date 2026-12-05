@@ -673,6 +673,35 @@ total, so re-running an export for the same window sends the same events.
 Aggregation runs in SQL for SQLite and Postgres, so a report never loads the
 ledger into the process.
 
+### Invoice reconciliation
+
+`lares usage reconcile` compares a provider invoice with the same ledger
+aggregation `usage report` prints. It is read-only and advisory: the ledger is
+never rewritten from an invoice, because that would destroy the record of what
+was actually billed at the time.
+
+```bash
+lares usage reconcile --tenant acme --invoice 2026-11-invoice.csv   --from 2026-11-01 --to 2026-11-30 --tolerance-micros 0
+```
+
+The unit of comparison is `(tenant, currency, model)`, never a grand total, so
+two errors of opposite sign in two models cannot cancel into a pass. The ledger
+side is exactly one `usage_totals(..., group_by="model")` read.
+
+The invoice is a strict CSV: UTF-8 with an optional BOM, CRLF or LF, blank lines
+skipped, and exactly the columns
+`model,prompt_tokens,completion_tokens,cost,currency,period_start,period_end`.
+An unknown or missing column, a repeat, a wrong field count, a negative or
+sub-micro `cost`, an unknown currency code, a period that changes mid-file, or
+a stated period that is not the requested `--from`/`--to` window is refused
+(exit `2`) instead of being coerced or ignored. Timestamps are UTC instants, so
+an invoice written with an offset passes only when it names the same instants.
+
+Exit codes are distinct: `0` within tolerance, `1` differences found (including
+a ledger triple with no invoice line and an invoice line with no ledger row,
+reported in separate sections), `2` malformed invoice or bad arguments. A
+mismatch is a report for an operator, not a gate on any request.
+
 DSAR erase deletes the subject's ledger rows and export includes them, so the
 ledger is part of the data subject contract, not an operator-only side table.
 

@@ -924,6 +924,56 @@ def _usage(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usage_reconcile(args: argparse.Namespace) -> int:
+    """Read-only reconciliation of a provider invoice against the ledger."""
+
+    from pathlib import Path
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .usage_reconcile import (
+        build_reconciliation,
+        check_period,
+        parse_invoice,
+        render_reconciliation,
+    )
+    from .usage_report import parse_window
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+        until = parse_window(getattr(args, "until", None), end_of_day=True)
+        if since is not None and until is not None and since > until:
+            raise BadRequest("--from must not be after --to")
+        tolerance = int(getattr(args, "tolerance_micros", 0) or 0)
+        if tolerance < 0:
+            raise BadRequest("--tolerance-micros must not be negative")
+        path = Path(args.invoice)
+        try:
+            payload = path.read_bytes()
+        except OSError as error:
+            raise BadRequest(f"cannot read invoice {str(path)!r}: {error}") from error
+        invoice = parse_invoice(payload)
+        check_period(invoice, since=since, until=until)
+        repository = build_repository(Config.from_env())
+        try:
+            result = build_reconciliation(
+                repository,
+                tenant=args.tenant,
+                invoice=invoice,
+                since=since,
+                until=until,
+                tolerance_micros=tolerance,
+            )
+        finally:
+            repository.close()
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    print(render_reconciliation(result, as_json=args.json))
+    return 0 if result["ok"] else 1
+
+
 def _usage_price_list(args: argparse.Namespace) -> int:
     """Print the effective-dated price book stored in the database."""
 
@@ -2377,6 +2427,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="JSON meter-event document (default) or a finance CSV of rows",
     )
 
+    usage_reconcile_parser = usage_sub.add_parser(
+        "reconcile",
+        help="compare a provider invoice with the usage ledger (read-only)",
+    )
+    usage_reconcile_parser.add_argument(
+        "--invoice", required=True,
+        help="invoice CSV: " + "model,prompt_tokens,completion_tokens,"
+        "cost,currency,period_start,period_end",
+    )
+    usage_reconcile_parser.add_argument("--tenant", default="default")
+    usage_reconcile_parser.add_argument(
+        "--from", dest="since", default=None, required=True,
+        help="inclusive UTC window start; must equal the invoice period_start",
+    )
+    usage_reconcile_parser.add_argument(
+        "--to", dest="until", default=None, required=True,
+        help="inclusive UTC window end; must equal the invoice period_end",
+    )
+    usage_reconcile_parser.add_argument(
+        "--tolerance-micros", dest="tolerance_micros", type=int, default=0,
+        help="allowed absolute delta per (currency, model) triple (default 0)",
+    )
+    usage_reconcile_parser.add_argument("--json", action="store_true")
+
     usage_price_parser = usage_sub.add_parser(
         "price",
         help="inspect or update the effective-dated model price book",
@@ -2947,6 +3021,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _usage(args)
         if args.action == "export":
             return _usage_export(args)
+        if args.action == "reconcile":
+            return _usage_reconcile(args)
         if args.action == "price":
             if args.price_action == "list":
                 return _usage_price_list(args)
