@@ -797,11 +797,9 @@ def _keys(args: argparse.Namespace) -> int:
                  "scopes": record["scopes"]},
                 ensure_ascii=False,
             )
-            # codeql[py/clear-text-logging-sensitive-data]
-            print(payload)
+            print(payload)  # codeql[py/clear-text-logging-sensitive-data]
         else:
-            # codeql[py/clear-text-logging-sensitive-data]
-            print(plaintext)
+            print(plaintext)  # codeql[py/clear-text-logging-sensitive-data]
         return 0
     finally:
         repository.close()
