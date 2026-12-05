@@ -53,6 +53,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -229,6 +230,291 @@ def describe_mismatch(mismatch: Dict[str, Any]) -> str:
         f"{where}: manifest says {mismatch.get('expected')!r}, "
         f"the restored copy says {mismatch.get('actual')!r}"
     )
+
+
+DRILL_FORMAT = 1
+
+#: Targets from the roadmap card (P60): a drill reports the actuals against them.
+RTO_TARGET_SECONDS = 3600.0
+
+RPO_TARGET_SECONDS = 300.0
+
+#: Environment names carrying credentials. ``PGPASSWORD`` is the concrete
+#: non-``LARES_`` name the Postgres client reads, so it is covered by PASSWORD;
+#: URL/DSN catch connection strings that embed a password.
+_SECRET_MARKERS = ("URL", "DSN", "KEY", "SECRET", "TOKEN", "PASSWORD")
+
+#: A keys-free restore that hangs is a failure, not a slow success.
+RESTORE_TIMEOUT_SECONDS = 300.0
+
+
+def drill(
+    snapshot_dir: Optional[str] = None,
+    *,
+    database: Optional[str] = None,
+    out_dir: Optional[str] = None,
+    target: Optional[str] = None,
+    report_path: Optional[str] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Prove one SQLite snapshot restores, on the clock, and write the artifact.
+
+    ``snapshot_dir`` drills an existing snapshot; ``database`` plus ``out_dir``
+    takes a fresh one first and drills that, which is the shape a scheduled
+    drill uses. The report is the quarterly artifact the card asks for: restore
+    elapsed, rows compared, every mismatch, the RPO actual against the card's
+    target, and the outcome of restoring with no key material in the environment
+    (this build stores plaintext, so the outcome records the fact instead of
+    assuming it; #49's encryption is what will make it a real test).
+
+    ``restore_seconds`` is the scratch restore and comparison, not the runbook's
+    RTO; RTO runs from starting a real restore to a clean ``lares db check`` and
+    is recorded by the exercise (``rto_measured`` is false here). A Postgres
+    snapshot is refused because the verifier only lists the dump and cannot
+    prove a restore yet.
+
+    A mismatch does not stop the artifact from being written — the report is
+    what the next drill is compared against — but the call still raises
+    :class:`BackupError` so a machine check fails on the same fact.
+    """
+
+    started = time.monotonic() if now is None else float(now)
+    started_wall = time.time() if now is None else float(now)
+    if snapshot_dir is None and database is None:
+        raise BackupError("a drill needs --snapshot or --database with --out")
+    if snapshot_dir is not None and database is not None:
+        raise BackupError("a drill takes either --snapshot or --database, not both")
+    if database is not None and out_dir is None:
+        raise BackupError("a drill from --database also needs --out")
+
+    snapshot_seconds = 0.0
+    if database is not None:
+        snapshot_started = time.monotonic()
+        snapshot(database, out_dir)
+        if now is None:
+            snapshot_seconds = time.monotonic() - snapshot_started
+        snapshot_dir = out_dir
+    snapshot_dir = os.path.abspath(os.fspath(snapshot_dir))
+
+    report: Dict[str, Any] = {
+        "format": DRILL_FORMAT,
+        "ok": False,
+        "snapshot": snapshot_dir,
+        "kind": None,
+        "created_at": None,
+        "schema_version": None,
+        "manifest_hash": None,
+        "data_sha256": None,
+        "snapshot_seconds": round(snapshot_seconds, 6),
+        "restore_seconds": 0.0,
+        "drill_seconds": 0.0,
+        # The runbook defines RTO as "start restoring" to "the service serves
+        # with lares db check clean". This drill times only the scratch restore
+        # and comparison, so it must not report that number as RTO.
+        "rto_seconds": None,
+        "rto_measured": False,
+        "rto_note": (
+            "not measured: restore_seconds is the scratch restore and "
+            "comparison; RTO runs from starting the real restore to a clean "
+            "`lares db check`"
+        ),
+        "rpo_seconds": 0.0,
+        "rto_target_seconds": RTO_TARGET_SECONDS,
+        "rpo_target_seconds": RPO_TARGET_SECONDS,
+        "within_rto": None,
+        "within_rpo": False,
+        "restored": False,
+        "note": None,
+        "tables_compared": 0,
+        "rows_compared": 0,
+        "pending_steps": 0,
+        "restore_without_keys": None,
+        "mismatches": [],
+        "error": None,
+        "report": os.path.abspath(os.fspath(report_path)) if report_path else None,
+    }
+
+    manifest = _load_manifest(snapshot_dir)
+    report["kind"] = manifest.get("kind") or "sqlite"
+    report["created_at"] = manifest.get("created_at")
+    report["manifest_hash"] = manifest.get("manifest_hash")
+
+    if report["kind"] == "postgres":
+        # #388's verifier only runs ``pg_restore --list`` for a Postgres dump:
+        # it never restores into a scratch database or compares rows. A drill
+        # built on it would write a green quarterly artifact for a backup that
+        # was never restored, so refuse until the verifier proves a restore
+        # (``restored`` true and a non-zero row/table comparison).
+        reason = (
+            "the postgres arm is not drilled in this build: the verifier only "
+            "lists the dump, so it cannot prove a restore or compare rows; "
+            "drill a SQLite snapshot, or use the physical-backup PITR path in "
+            "docs/RUNBOOK-BACKUP.md"
+        )
+        report["ok"] = False
+        report["restored"] = False
+        report["note"] = reason
+        report["error"] = reason
+        created_at = report.get("created_at")
+        if isinstance(created_at, (int, float)):
+            report["rpo_seconds"] = round(max(0.0, started_wall - float(created_at)), 6)
+        report["within_rpo"] = report["rpo_seconds"] <= RPO_TARGET_SECONDS
+        if now is None:
+            report["drill_seconds"] = round(time.monotonic() - started, 6)
+        if report_path:
+            _write_report(report_path, report)
+        raise BackupError(reason, result=report)
+
+    restore_started = time.monotonic()
+    failure_message: Optional[str] = None
+    try:
+        verification = verify(snapshot_dir, target=target)
+    except BackupError as failure:
+        verification = failure.result or {
+            "ok": False,
+            "mismatches": [],
+            "rows_compared": 0,
+            "tables_compared": 0,
+            "restored": False,
+            "note": None,
+        }
+        failure_message = str(failure)
+    if now is None:
+        report["restore_seconds"] = round(time.monotonic() - restore_started, 6)
+    report["schema_version"] = verification.get("schema_version")
+    report["data_sha256"] = verification.get("data_sha256")
+    report["restored"] = bool(verification.get("restored", False))
+    report["note"] = verification.get("note")
+    report["tables_compared"] = verification.get("tables_compared", 0)
+    report["rows_compared"] = verification.get("rows_compared", 0)
+    report["pending_steps"] = verification.get("pending_steps", 0)
+    report["mismatches"] = list(verification.get("mismatches", []))
+    report["error"] = failure_message
+    report["ok"] = (
+        bool(verification.get("ok", True))
+        and report["restored"]
+        and not report["mismatches"]
+    )
+    report["restore_without_keys"] = _restore_without_keys(snapshot_dir, target)
+    report["ok"] = report["ok"] and bool(report["restore_without_keys"]["ok"])
+
+    created_at = report.get("created_at")
+    if isinstance(created_at, (int, float)):
+        report["rpo_seconds"] = round(max(0.0, started_wall - float(created_at)), 6)
+    report["within_rpo"] = report["rpo_seconds"] <= RPO_TARGET_SECONDS
+    if now is None:
+        report["drill_seconds"] = round(time.monotonic() - started, 6)
+
+    if report_path:
+        _write_report(report_path, report)
+    if not report["ok"]:
+        raise BackupError(
+            failure_message or _drill_message(report), result=report
+        )
+    return report
+
+
+def _drill_message(report: Dict[str, Any]) -> str:
+    """Why the drill failed when verify itself was clean (the keys-free leg)."""
+
+    keys = report.get("restore_without_keys") or {}
+    if keys.get("ok"):
+        return "drill failed"
+    detail = keys.get("error") or "an unknown error"
+    return f"drill failed: restoring with no key material failed: {detail}"
+
+
+def _is_secret_name(name: str) -> bool:
+    """True for environment names that can carry a credential.
+
+    The match is deliberately broader than ``LARES_*``: the Postgres client
+    reads ``PGPASSWORD``, and connection strings may live in ``DATABASE_URL``.
+    Names without URL/DSN/key/secret/token/password are left alone so the child
+    still has PATH, PYTHONPATH and the rest of the environment it needs.
+    """
+
+    upper = name.upper()
+    return any(marker in upper for marker in _SECRET_MARKERS)
+
+
+def _restore_without_keys(
+    snapshot_dir: str, target: Optional[str]
+) -> Dict[str, Any]:
+    """Restore the snapshot in a subprocess whose environment has no secrets.
+
+    That is a real check, not a slogan: the child process is this build's own
+    verifier, so it only passes if the restore path never reads key material.
+    The scrubbed names are reported, because "it worked" is worthless unless
+    the operator can see what was removed.
+    """
+
+    kept = {
+        name: value
+        for name, value in os.environ.items()
+        if not _is_secret_name(name)
+    }
+    scrubbed = sorted(set(os.environ) - set(kept))
+    env = dict(kept)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env["PYTHONPATH"] = root + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    script = (
+        "import json, sys\n"
+        "from lares.backup import verify\n"
+        "report = verify(sys.argv[1], target=(sys.argv[2] or None))\n"
+        "print(json.dumps({'ok': bool(report.get('ok')), "
+        "'rows_compared': report.get('rows_compared', 0)}))\n"
+    )
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", script, snapshot_dir, target or ""],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=RESTORE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "scrubbed": scrubbed,
+            "rows_compared": 0,
+            "error": f"the keys-free restore did not finish within {RESTORE_TIMEOUT_SECONDS}s",
+        }
+    if completed.returncode != 0:
+        detail = " ".join((completed.stderr or "").split())[-300:]
+        return {
+            "ok": False,
+            "scrubbed": scrubbed,
+            "rows_compared": 0,
+            "error": detail or f"the keys-free restore exited {completed.returncode}",
+        }
+    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    try:
+        payload = json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        payload = {}
+    return {
+        "ok": bool(payload.get("ok")),
+        "scrubbed": scrubbed,
+        "rows_compared": int(payload.get("rows_compared", 0)),
+        "error": None,
+    }
+
+
+def _write_report(report_path: str, report: Dict[str, Any]) -> None:
+    """Write the artifact atomically: a half-written report is worse than none."""
+
+    destination = os.path.abspath(os.fspath(report_path))
+    directory = os.path.dirname(destination)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary = destination + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, ensure_ascii=False, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(temporary, destination)
 
 
 def _record_mismatch(
@@ -733,9 +1019,10 @@ def _snapshot_postgres(
             raise BackupError(
                 "pg_dump failed: " + (detail or f"exit {completed.returncode}")
             )
-        # The LSN after the dump bounds the window the dump can be replayed to;
-        # the first one is the safe PITR floor for a physical base backup that
-        # started before this snapshot.
+        # Both LSNs label where the logical dump sits in the WAL stream. They
+        # are not a PITR base: a pg_dump archive has no backup_label/control
+        # file, so WAL cannot be replayed onto it. Point-in-time recovery needs
+        # a physical base backup (pg_basebackup/pgBackRest) plus the WAL archive.
         wal_lsn_after = _pg_scalar(dsn, "SELECT pg_current_wal_lsn()::text", env)
         data_size = os.path.getsize(temporary)
         data_sha256 = _file_sha256(temporary)
@@ -762,8 +1049,9 @@ def _snapshot_postgres(
         "row_counts": row_counts,
         "content_hash": content_hash,
         "table_hashes": table_hashes,
-        # Named exactly as the card asks: a PITR target is only known if the
-        # operator can read one LSN out of the manifest.
+        # Named exactly as the card asks: the dump's starting WAL position is
+        # recorded for reference. It does not make this logical dump a base for
+        # WAL replay; see the PITR section in docs/RUNBOOK-BACKUP.md.
         "wal_lsn": wal_lsn,
         "wal_lsn_after": wal_lsn_after,
         "data_file": data_name,

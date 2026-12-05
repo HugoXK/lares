@@ -1293,6 +1293,16 @@ fresh snapshot. A Postgres snapshot is verified by its digest plus
 `pg_restore --list`; a Postgres `--target` is compared through the same arm,
 with the password supplied in `PGPASSWORD` rather than on the command line.
 
+`lares backup drill --snapshot <dir> --report <file>` restores a SQLite snapshot,
+times the scratch restore and comparison, and records the RPO actual plus the
+keys-free restore outcome; the artifact is the input to the quarterly drill. It
+does not measure the runbook's RTO (start the real restore, then a clean `lares db
+check`), so `rto_measured` is false and `restore_seconds` is only a lower bound.
+A Postgres snapshot is refused by the drill in this build because the verifier
+only lists the dump. The full procedure — targets, Postgres logical-dump limits
+and the physical-backup PITR path, key location, and the restore-without-keys
+failure mode — is in [RUNBOOK-BACKUP.md](RUNBOOK-BACKUP.md).
+
 For Postgres, use your managed backup/PITR. Test restore regularly.
 
 A backup carries what the database carries: outbound webhook signing secrets
