@@ -2057,18 +2057,22 @@ def _audit_memory(args: argparse.Namespace) -> int:
 
 
 def _backup(args: argparse.Namespace) -> int:
-    """Take one consistent database snapshot."""
+    """Take one consistent snapshot, or prove that one restores."""
 
-    from .backup import BackupError, snapshot
+    from .backup import BackupError, describe_mismatch, snapshot, verify
 
     try:
         if args.action == "snapshot":
             report = snapshot(args.database, args.out)
+        elif args.action == "verify":
+            report = verify(args.snapshot, target=args.target)
         else:
-            print("usage: lares backup {snapshot}", file=sys.stderr)
+            print("usage: lares backup {snapshot,verify}", file=sys.stderr)
             return 2
     except BackupError as error:
         print(f"backup failed: {error}", file=sys.stderr)
+        for mismatch in error.mismatches[:10]:
+            print(f"  {describe_mismatch(mismatch)}", file=sys.stderr)
         return 1
     except OSError as error:
         print(f"backup failed: {error}", file=sys.stderr)
@@ -2126,6 +2130,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     backup_snapshot.add_argument("--database", required=True)
     backup_snapshot.add_argument("--out", required=True)
     backup_snapshot.add_argument("--json", action="store_true")
+    backup_verify = backup_sub.add_parser(
+        "verify", help="restore a snapshot into a scratch database and prove it"
+    )
+    backup_verify.add_argument("--snapshot", required=True)
+    backup_verify.add_argument(
+        "--target",
+        default=None,
+        help="database the snapshot will be restored into; its schema must match",
+    )
+    backup_verify.add_argument("--json", action="store_true")
     subparsers.add_parser("demo", help="run the end-to-end reference demo")
     ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
     ask_parser.add_argument("query", nargs="+")
