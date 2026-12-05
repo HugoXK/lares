@@ -1218,22 +1218,36 @@ PR_BODY="$(cat body.md)" python3 scripts/check_evidence_bundle.py --required 329
 
 `.github/workflows/merge-gate.yml` runs `scripts/merge_gate.py` on every event
 that can change a merge verdict: a push, a review submitted or dismissed, a
-label change, or a draft toggle. It reads the PR through the REST API and
-prints one `PASS`/`FAIL` line per rule, then `MERGE-GATE PASS|FAIL at <sha>`:
+label change, a draft toggle, and a comment created, edited or deleted (`R2`
+and `R3` read comments, so a later `Security: void` must invalidate the earlier
+green). It reads the PR through the REST API and prints one `PASS`/`FAIL` line
+per rule, then `MERGE-GATE PASS|FAIL at <sha>`:
 
-- `R1 seats` - every tier needs at least one `APPROVED` review at the head sha
-  from a repo owner, member or collaborator (`MERGE_GATE_ALLOWLIST` may name
-  further logins); unknown or missing associations never count, and a PR
-  without any `risk:*` label fails closed because its tier is undecidable.
-  `risk:T3` needs two distinct such approvals.
-- `R2 security` - `risk:T3` plus `area:security|auth|secrets|deploy` needs a
-  `Security:` comment naming the full head sha, not superseded by
-  `Security: void`.
-- `R3 owner` - `risk:T3` needs `Owner approval — <head sha> — by ...`; short
-  prefixes and other shas do not count.
+- `R1 seats` - the tier is exactly one of the documented, case-sensitive
+  labels `risk:T1`, `risk:T2`, `risk:T3`; no risk label, an unknown one or two
+  of them fails closed as undecidable. Every tier needs at least one
+  `APPROVED` review at the head sha from a repo owner, member or collaborator
+  (`MERGE_GATE_ALLOWLIST` may name further logins); missing or unknown
+  associations never count. `risk:T3` needs two distinct such approvals.
+- `R2 security` - `risk:T3` plus `area:security|auth|secrets|deploy` needs an
+  explicit clearance from an authorised account naming the full head sha:
+  `Security: no blocker at <sha>` or `Security: CLEAR at <sha>`. A veto
+  (`Security: BLOCKED at <sha>`), any other phrasing and `Security: void`
+  supersede an earlier clearance; a comment about another sha is ignored.
+- `R3 owner` - `risk:T3` needs `Owner approval — <head sha> — by ...` from the
+  repo owner (`author_association: OWNER`) or a login named in
+  `MERGE_GATE_OWNER_LOGINS`; a member with write access cannot write it, and
+  short prefixes or other shas do not count.
 - `R4 ordering` - a `CHANGES_REQUESTED` at the head sha after the newest
-  `APPROVED` at that sha fails.
+  `APPROVED` at that sha fails. Only an authorised reviewer's change request
+  counts, so an outside account cannot pin a PR red.
 - `R5 state` - not draft, has `state:merge-ready`, lacks `state:hold`.
+
+Every payload is validated before the rules run: a missing or unparseable
+required field (review state, commit id, timestamp, login, label name, the
+`draft`/`merged` flags) prints `FAIL R0 input:` and exits non-zero, on a merged
+PR too. An API error prints `FAIL R0 api:` and exits non-zero. There is no path
+that treats unreadable data as a pass.
 
 A merged PR has no labels left to gate, so `R5 state` prints
 `n/a (merged; nothing left to gate)` and the run exits 0 when `R1`-`R4` pass;

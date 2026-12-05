@@ -9,11 +9,14 @@ Exit 0 only when all five pass; the last printed line is
     GITHUB_TOKEN=... python3 scripts/merge_gate.py --repo owner/name --pr 123
 
 The API reader is injectable (``fetcher``) so the tests never touch network.
+Every payload the rules read is validated first: a missing or unparseable
+required field is a FAIL, never a silently skipped item.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -21,13 +24,25 @@ import sys
 import urllib.request
 
 BASE = "https://api.github.com"
+SHA = re.compile(r"^[0-9a-f]{40}$")
 OWNER_ROW = re.compile(r"^Owner approval — ([0-9a-f]{40}) — by ")
+# Only an explicit clearance clears a sensitive area. "Security: BLOCKED",
+# "Security: reviewed …" and every other phrasing stay FAIL.
+SECURITY_CLEAR = re.compile(r"^Security:\s*(?:no blocker|CLEAR)\b", re.IGNORECASE)
 SENSITIVE = {"area:security", "area:auth", "area:secrets", "area:deploy"}
 # A review only counts from an identity that has write access to this repo.
 # COLLABORATOR is the association the review account carries here (HugoXK-bot);
 # random contributors arrive as CONTRIBUTOR/NONE and never count.
 ALLOWED = {"OWNER", "MEMBER", "COLLABORATOR"}
 ALLOWLIST = {name for name in os.environ.get("MERGE_GATE_ALLOWLIST", "").split(",") if name}
+# The Owner row is stricter than a review: the repo owner, or an explicitly
+# named Chief/Owner login. A member with write access cannot write it.
+OWNER_LOGINS = {
+    name for name in os.environ.get("MERGE_GATE_OWNER_LOGINS", "").split(",") if name
+}
+# The documented risk labels, matched case-sensitively. Anything else is an
+# undecidable tier, not a T1/T2 default.
+RISK_TIERS = {"risk:T1": 1, "risk:T2": 1, "risk:T3": 2}
 
 
 def authorised(item):
@@ -36,6 +51,14 @@ def authorised(item):
     if item.get("author_association") in ALLOWED:
         return True
     return bool(user.get("login")) and user["login"] in ALLOWLIST
+
+
+def owner_authorised(item):
+    """The Owner row is written by the repo owner or a named Owner/Chief login."""
+    login = str((item.get("user") or {}).get("login") or "")
+    if item.get("author_association") == "OWNER":
+        return True
+    return bool(login) and login in OWNER_LOGINS
 
 
 def http_json(url, token):
@@ -79,12 +102,93 @@ def collect(fetch, repo, number):
     )
 
 
+def _text(item, key, where):
+    value = item.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{where}: missing {key}")
+    return value
+
+
+def _sha(item, key, where):
+    value = _text(item, key, where)
+    if not SHA.fullmatch(value):
+        raise ValueError(f"{where}: {key} is not a full 40-hex commit sha")
+    return value
+
+
+def _stamp(item, where):
+    value = item.get("submitted_at") or item.get("created_at")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{where}: missing submitted_at/created_at")
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{where}: unparseable timestamp {value!r}") from exc
+
+
+def _login(item, where):
+    user = item.get("user")
+    if not isinstance(user, dict):
+        raise ValueError(f"{where}: missing user")
+    if not isinstance(user.get("login"), str) or not user["login"].strip():
+        raise ValueError(f"{where}: missing user.login")
+    return user["login"]
+
+
+def validate(pr, reviews, comments):
+    """Fail closed on a payload the rules cannot read, before any rule runs."""
+    if not isinstance(pr, dict):
+        raise ValueError("pull request payload is not an object")
+    head = pr.get("head")
+    if not isinstance(head, dict):
+        raise ValueError("pull request: missing head")
+    _sha(head, "sha", "pull request head")
+    labels = pr.get("labels")
+    if not isinstance(labels, list):
+        raise ValueError("pull request: missing labels")
+    for index, label in enumerate(labels):
+        if not isinstance(label, dict):
+            raise ValueError(f"label[{index}]: not an object")
+        if not isinstance(label.get("name"), str) or not label["name"].strip():
+            raise ValueError(f"label[{index}]: missing name")
+    for key in ("draft", "merged"):
+        if not isinstance(pr.get(key), bool):
+            raise ValueError(f"pull request: {key} is not a boolean")
+    if not isinstance(reviews, list):
+        raise ValueError("reviews payload is not a list")
+    for index, item in enumerate(reviews):
+        where = f"review[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where}: not an object")
+        _text(item, "state", where)
+        _sha(item, "commit_id", where)
+        _stamp(item, where)
+        _login(item, where)
+    if not isinstance(comments, list):
+        raise ValueError("comments payload is not a list")
+    for index, item in enumerate(comments):
+        where = f"comment[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where}: not an object")
+        _text(item, "body", where)
+        _stamp(item, where)
+        _login(item, where)
+
+
 def labels_of(pr):
     return {label["name"] for label in pr.get("labels") or []}
 
 
 def when(item):
-    return item.get("submitted_at") or item.get("created_at") or ""
+    return _stamp(item, "item")
+
+
+def tier_of(labels):
+    """The single documented risk tier, or ``None`` when it is undecidable."""
+    risk = sorted(name for name in labels if name.startswith("risk:"))
+    if len(risk) != 1 or risk[0] not in RISK_TIERS:
+        return None, risk
+    return risk[0], risk
 
 
 def approved_at(reviews, sha):
@@ -97,12 +201,19 @@ def approved_at(reviews, sha):
 
 
 def changes_at(reviews, sha):
-    found = [r for r in reviews if r.get("state") == "CHANGES_REQUESTED"]
-    return [r for r in found if r.get("commit_id") == sha]
+    """Only an authorised reviewer can pin a PR red."""
+    return [
+        r for r in reviews
+        if r.get("state") == "CHANGES_REQUESTED"
+        and r.get("commit_id") == sha
+        and authorised(r)
+    ]
 
 
 def owner_row(comments, sha):
     for comment in comments:
+        if not authorised(comment) or not owner_authorised(comment):
+            continue
         match = OWNER_ROW.match(comment.get("body") or "")
         if match and match.group(1) == sha:
             return comment
@@ -110,30 +221,44 @@ def owner_row(comments, sha):
 
 
 def security_anchor(comments, sha):
-    """True when a ``Security:`` comment names the head and is not voided later."""
+    """True only for an explicit, un-voided clearance from an authorised account.
+
+    Every ``Security:`` comment that names the head sets the state: a clearance
+    form sets it true, a veto (``BLOCKED``), an unknown phrasing or
+    ``Security: void`` sets it false. A comment about another sha is ignored.
+    """
     naming = re.compile(rf"(?<![0-9a-f]){sha}(?![0-9a-f])")
     anchored = False
     for comment in sorted(comments, key=when):
-        body = comment.get("body") or ""
+        if not authorised(comment):
+            continue
+        body = (comment.get("body") or "").strip()
+        if not body.startswith("Security:"):
+            continue
         if "Security: void" in body:
             anchored = False
-        elif body.lstrip().startswith("Security:") and naming.search(body):
-            anchored = True
+            continue
+        if not naming.search(body):
+            continue
+        anchored = bool(SECURITY_CLEAR.match(body))
     return anchored
 
 
 def evaluate(pr, reviews, comments):
     """Return ``[(ok, rule, reason), ...]`` for the five rules."""
+    validate(pr, reviews, comments)
     head = pr["head"]["sha"]
     labels = labels_of(pr)
-    t3 = "risk:T3" in labels
+    tier, risk = tier_of(labels)
+    t3 = tier == "risk:T3"
     out = []
 
-    seats = {r["user"]["login"] for r in approved_at(reviews, head)}
-    if not any(name.startswith("risk:") for name in labels):
-        out.append((False, "R1 seats", "no risk:* label; tier undecidable"))
+    if tier is None:
+        detail = ", ".join(risk) if risk else "no risk:* label"
+        out.append((False, "R1 seats", f"tier undecidable ({detail})"))
     else:
-        need = 2 if t3 else 1
+        need = RISK_TIERS[tier]
+        seats = {r["user"]["login"] for r in approved_at(reviews, head)}
         out.append((len(seats) >= need, "R1 seats",
                     f"{len(seats)} distinct authorised APPROVED at head (need {need})"))
 
@@ -141,16 +266,16 @@ def evaluate(pr, reviews, comments):
     if t3 and sensitive:
         anchored = security_anchor(comments, head)
         out.append((anchored, "R2 security",
-                    "Security: anchor names the head" if anchored
-                    else "no un-voided Security: comment naming the head"))
+                    "explicit Security: clearance at the head" if anchored
+                    else "no explicit, un-voided Security: clearance at the head"))
     else:
         out.append((True, "R2 security", "n/a (not T3 + sensitive area)"))
 
     if t3:
         row = owner_row(comments, head)
         out.append((bool(row), "R3 owner",
-                    "Owner approval row matches the head" if row
-                    else "no 'Owner approval — <head> — by ' comment"))
+                    "Owner row at the head from the repo owner" if row
+                    else "no 'Owner approval — <head> — by ' comment from the Owner"))
     else:
         out.append((True, "R3 owner", "n/a (not risk:T3)"))
 
@@ -168,12 +293,12 @@ def evaluate(pr, reviews, comments):
     else:
         out.append((True, "R4 ordering", "no CHANGES_REQUESTED at head"))
 
-    if pr.get("merged"):
+    if pr["merged"]:
         out.append((True, "R5 state", "n/a (merged; nothing left to gate)"))
     else:
         missing = "state:merge-ready" not in labels
         held = "state:hold" in labels
-        draft = bool(pr.get("draft"))
+        draft = pr["draft"]
         ok = not (draft or missing or held)
         reason = "draft" if draft else ""
         reason += ("; missing state:merge-ready" if missing else "")
@@ -190,8 +315,12 @@ def main(argv=None, fetcher=None):
     fetch = fetcher or rest_fetcher(os.environ["GITHUB_TOKEN"])
     try:
         pr, reviews, comments = collect(fetch, args.repo, args.pr)
-        head = pr["head"]["sha"]
         results = evaluate(pr, reviews, comments)
+        head = pr["head"]["sha"]
+    except ValueError as exc:
+        print(f"FAIL R0 input: {exc}")
+        print("MERGE-GATE FAIL at unknown (invalid payload)")
+        return 1
     except Exception as exc:  # noqa: BLE001 - a gate must fail closed
         print(f"FAIL R0 api: {type(exc).__name__}: {exc}")
         print(f"MERGE-GATE FAIL at unknown ({type(exc).__name__})")
