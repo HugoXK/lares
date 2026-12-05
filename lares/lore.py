@@ -13,12 +13,35 @@ from typing import Any, Dict, List
 
 
 def _as_keys(value: Any) -> List[str]:
-    """V2 spells ``keys`` (a list); V1 spells ``key``, often a string."""
+    """V2 spells ``keys`` (a list); V1 spells ``key``, often a string.
 
-    if value is None:
+    The card is untrusted input, so a stray scalar or object is not a crash:
+    only strings in a list or tuple survive, stripped and non-empty.
+    """
+
+    if isinstance(value, str):
+        values: List[Any] = [value]
+    elif isinstance(value, (list, tuple)):
+        values = list(value)
+    else:
         return []
-    values = [value] if isinstance(value, str) else list(value)
-    return [str(item) for item in values if str(item).strip()]
+    return [item.strip() for item in values if isinstance(item, str) and item.strip()]
+
+
+def _as_enabled(raw: Dict[str, Any]) -> int:
+    """Honour ``enabled``, then ``disabled``/``disable``; default to active.
+
+    V2 cards carry ``enabled`` while SillyTavern exports write ``disable`` and
+    older books write ``disabled``. An explicit ``enabled`` wins even when the
+    other spellings are absent (or present).
+    """
+
+    if "enabled" in raw:
+        return 1 if raw.get("enabled") else 0
+    for field in ("disabled", "disable"):
+        if field in raw:
+            return 0 if raw.get(field) else 1
+    return 1
 
 
 def _as_int(value: Any) -> int:
@@ -78,7 +101,7 @@ def entries_from_card(card: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "priority": _as_int(raw.get("insertion_order")),
                 "position": _as_position(raw.get("position")),
                 "recursive": 1 if raw.get("recursive") else 0,
-                "enabled": 0 if raw.get("disabled") else 1,
+                "enabled": _as_enabled(raw),
                 "embedding": None if embedding is None else [
                     float(value) for value in embedding
                 ],
