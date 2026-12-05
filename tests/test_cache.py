@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 import time
 import unittest
-from typing import Any, List
+from typing import Any, Dict, List, Optional
 
 from lares.auth import reset_principal, set_principal
 from lares.cache import (
@@ -19,6 +19,8 @@ from lares.cache import (
     CacheConfig,
     CacheKey,
     LruCache,
+    SingleFlight,
+    SingleFlightFailure,
     embedding_digest,
 )
 from lares.embeddings import DeterministicEmbedder
@@ -147,6 +149,195 @@ class SingleFlightTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(computed), 1)
         self.assertEqual(results, ["value"] * 6)
+
+
+class _GateLock:
+    """A real lock that can hold one named thread between waking and reading.
+
+    The defect this pins is a window, not a slow provider: the waiter has been
+    woken but has not yet taken the guard, and a newer flight for the same key
+    replaces the slot under it. A gate on the acquisition makes that window
+    deterministic instead of hoping for a scheduling accident.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._paused: Optional[str] = None
+        self.reached = threading.Event()
+        self.release = threading.Event()
+
+    def pause(self, thread_name: str) -> None:
+        self._paused = thread_name
+        self.reached.clear()
+
+    def __enter__(self) -> "_GateLock":
+        if self._paused is not None and self._paused == threading.current_thread().name:
+            self._paused = None
+            self.reached.set()
+            self.release.wait(10.0)
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *_exc_info: Any) -> bool:
+        self._lock.release()
+        return False
+
+
+def _wait_until(predicate, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.001)
+    return False
+
+
+class SingleFlightRaceTests(unittest.TestCase):
+    """A waiter that wakes up late must still get *its* flight's outcome."""
+
+    def setUp(self):
+        self.gate = _GateLock()
+        self.flight = SingleFlight(lock_factory=lambda: self.gate)
+
+    def _start_first_flight(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def factory() -> str:
+            started.set()
+            release.wait(10.0)
+            return "v1"
+
+        thread = threading.Thread(
+            target=lambda: self.flight.run("k", factory), name="leader", daemon=True
+        )
+        thread.start()
+        self.assertTrue(started.wait(10.0), "the first flight never started")
+        return thread, release
+
+    def _start_waiter(self, outcomes: Dict[str, Any], errors: List[BaseException]):
+        def call() -> None:
+            try:
+                outcomes["waiter"] = self.flight.run("k", lambda: "never used")
+            except BaseException as exc:  # noqa: BLE001 - asserted by the test
+                errors.append(exc)
+
+        thread = threading.Thread(target=call, name="waiter", daemon=True)
+        thread.start()
+        self.assertTrue(
+            _wait_until(lambda: self.flight._slots.get("k", {}).get("waiters") == 1),
+            "the waiter never registered against the flight",
+        )
+        return thread
+
+    def test_a_waiter_reads_its_own_result_when_a_newer_flight_finished(self):
+        leader, release_first = self._start_first_flight()
+        outcomes: Dict[str, Any] = {}
+        errors: List[BaseException] = []
+        waiter = self._start_waiter(outcomes, errors)
+
+        self.gate.pause("waiter")
+        release_first.set()
+        self.assertTrue(self.gate.reached.wait(10.0), "the waiter never woke up")
+        # A whole second flight for the same key starts and finishes while the
+        # waiter is awake but not yet inside the guard.
+        self.assertEqual(self.flight.run("k", lambda: "v2"), "v2")
+        self.gate.release.set()
+
+        waiter.join(10.0)
+        leader.join(10.0)
+        self.assertEqual(errors, [], "a late waiter was told its flight had failed")
+        self.assertEqual(outcomes, {"waiter": "v1"})
+
+    def test_a_waiter_never_mistakes_a_newer_unfinished_flight_for_a_failure(self):
+        leader, release_first = self._start_first_flight()
+        outcomes: Dict[str, Any] = {}
+        errors: List[BaseException] = []
+        waiter = self._start_waiter(outcomes, errors)
+
+        second_started = threading.Event()
+        release_second = threading.Event()
+
+        def second_factory() -> str:
+            second_started.set()
+            release_second.wait(10.0)
+            return "v2"
+
+        second = threading.Thread(
+            target=lambda: self.flight.run("k", second_factory),
+            name="second",
+            daemon=True,
+        )
+        self.gate.pause("waiter")
+        release_first.set()
+        self.assertTrue(self.gate.reached.wait(10.0), "the waiter never woke up")
+        second.start()
+        self.assertTrue(second_started.wait(10.0), "the second flight never started")
+        # The newer flight is in flight: its slot is the one the key names, and
+        # it is not done. A waiter that re-reads the key sees ``done=False``.
+        self.gate.release.set()
+
+        waiter.join(10.0)
+        release_second.set()
+        second.join(10.0)
+        leader.join(10.0)
+        self.assertEqual(errors, [], "a late waiter was handed a phantom failure")
+        self.assertEqual(outcomes, {"waiter": "v1"})
+
+    def test_an_older_waiter_does_not_delete_a_newer_flights_slot(self):
+        self.assertEqual(self.flight.run("k", lambda: "only"), "only")
+
+        self.assertEqual(self.flight._slots, {})
+        self.assertEqual(self.flight._waiting, {})
+
+    def test_a_leader_failure_reaches_every_waiter_once(self):
+        boom = RuntimeError("provider down")
+        errors: List[BaseException] = []
+        started = threading.Event()
+        release = threading.Event()
+
+        def factory() -> str:
+            started.set()
+            release.wait(10.0)
+            raise boom
+
+        leader_errors: List[BaseException] = []
+
+        def lead() -> None:
+            try:
+                self.flight.run("k", factory)
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                leader_errors.append(exc)
+
+        leader = threading.Thread(target=lead, name="leader", daemon=True)
+        leader.start()
+        self.assertTrue(started.wait(10.0))
+        waiters = []
+        for index in range(2):
+            def call() -> None:
+                try:
+                    self.flight.run("k", lambda: "never used")
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    errors.append(exc)
+
+            thread = threading.Thread(target=call, name=f"waiter-{index}", daemon=True)
+            thread.start()
+            waiters.append(thread)
+        self.assertTrue(
+            _wait_until(lambda: self.flight._slots["k"]["waiters"] == 2),
+            "the waiters never registered",
+        )
+        release.set()
+        for thread in waiters:
+            thread.join(10.0)
+        leader.join(10.0)
+
+        self.assertEqual(len(leader_errors), 1, "the leader's own call raised once")
+        self.assertEqual(len(errors), 2)
+        for exc in errors:
+            self.assertIsInstance(exc, SingleFlightFailure)
+            self.assertIs(exc.cause, boom)
+        self.assertEqual(self.flight._slots, {})
 
 
 class EmbeddingCacheTests(unittest.TestCase):

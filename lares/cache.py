@@ -224,49 +224,69 @@ class SingleFlight:
     the last waiter has read it, so a flight that nobody waits on leaves
     nothing behind. Waiters never re-run the factory and never pop the result
     out from under each other.
+
+    A waiter holds the slot *object* it registered against, not the key: while
+    it sleeps the key may be taken over by a newer flight for the same key, and
+    reading the key again would hand the waiter the newer flight's outcome — or
+    nothing at all, which used to look like a provider failure and could open
+    the embedding breaker. Cleanup is identity-checked for the same reason, so
+    an older waiter cannot delete a newer flight's slot. ``lock_factory`` exists
+    so a test can hold a thread between waking and reading; production never
+    passes it.
     """
 
-    def __init__(self) -> None:
-        self._guard = threading.Lock()
+    def __init__(
+        self,
+        *,
+        lock_factory: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        self._guard = (lock_factory or threading.Lock)()
         self._waiting: Dict[Hashable, threading.Event] = {}
         self._slots: Dict[Hashable, Dict[str, Any]] = {}
 
-    def _publish(self, key: Hashable, *, ok: bool, value: Any, error: Any) -> None:
-        slot = self._slots.get(key)
+    def _clear(self, key: Hashable, slot: Dict[str, Any]) -> None:
+        """Drop ``key`` only when it still names ``slot`` (never a newer flight)."""
+
+        if self._slots.get(key) is slot:
+            self._slots.pop(key, None)
+
+    def _publish(
+        self, key: Hashable, slot: Dict[str, Any], *, ok: bool, value: Any, error: Any
+    ) -> None:
         self._waiting.pop(key, None)
-        if slot is None:
-            return
         slot.update({"done": True, "ok": ok, "value": value, "error": error})
         if slot["waiters"] == 0:
-            self._slots.pop(key, None)
+            self._clear(key, slot)
 
     def run(self, key: Hashable, factory: Callable[[], Any]) -> Any:
         with self._guard:
             event = self._waiting.get(key)
             if event is None:
                 event = threading.Event()
-                self._waiting[key] = event
-                self._slots[key] = {
+                slot: Dict[str, Any] = {
                     "waiters": 0,
                     "done": False,
                     "ok": False,
                     "value": None,
                     "error": None,
                 }
+                self._waiting[key] = event
+                self._slots[key] = slot
                 leader = True
             else:
                 leader = False
-                self._slots[key]["waiters"] += 1
+                # Capture the slot this waiter belongs to while the guard is
+                # held: a newer flight for the same key may replace the mapping
+                # before this thread wakes up.
+                slot = self._slots[key]
+                slot["waiters"] += 1
         if not leader:
             event.wait()
             with self._guard:
-                slot = self._slots.get(key)
-                if slot is None:
-                    raise RuntimeError("single-flight result was already collected")
                 ok, value, error = slot["ok"], slot["value"], slot["error"]
                 slot["waiters"] -= 1
                 if slot["done"] and slot["waiters"] == 0:
-                    self._slots.pop(key, None)
+                    self._clear(key, slot)
             if ok:
                 return value
             raise SingleFlightFailure(error)
@@ -274,11 +294,11 @@ class SingleFlight:
             value = factory()
         except BaseException as error:
             with self._guard:
-                self._publish(key, ok=False, value=None, error=error)
+                self._publish(key, slot, ok=False, value=None, error=error)
             event.set()
             raise
         with self._guard:
-            self._publish(key, ok=True, value=value, error=None)
+            self._publish(key, slot, ok=True, value=value, error=None)
         event.set()
         return value
 
