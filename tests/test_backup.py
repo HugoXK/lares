@@ -16,7 +16,10 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -413,3 +416,284 @@ class BackupArtifactTests(_SnapshotFixture):
         self.assertIn("backup failed", err)
         self.assertNotIn("Traceback", err)
         self.assertEqual(out, "")
+
+
+class PruneTests(_SnapshotFixture):
+    """Reclaiming unreferenced blobs (#393) — default off, grace-bounded.
+
+    The grace window is measured on the blob's own mtime, never on a remembered
+    timestamp: a blob promoted moments ago is untouchable for the full window
+    even when it is already unreferenced, because a snapshot may still be in
+    flight writing it.
+    """
+
+    FAR = 25 * 60 * 60.0  # older than the one-day grace
+
+    def _take_twice(self):
+        self._seed()
+        first = self._take()
+        connection = sqlite3.connect(self.database)
+        try:
+            connection.execute(
+                "INSERT INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("msg-extra", "conv-1", "assistant", "later", 99, None, 199.0, "{}"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        second = self._take()
+        self.assertNotEqual(first["data_file"], second["data_file"])
+        return first, second
+
+    def _age(self, name, seconds):
+        stamped = time.time() - seconds
+        os.utime(os.path.join(self.out, name), (stamped, stamped))
+
+    def _names(self):
+        return set(os.listdir(self.out))
+
+    # -- condition 1: grace is measured on the blob's own mtime -------------
+
+    def test_a_blob_younger_than_the_grace_window_is_never_deleted(self):
+        self._take_twice()
+
+        from lares.backup import prune
+
+        report = prune(self.out, delete=True)
+
+        self.assertEqual(report["deleted"], [])
+        self.assertEqual(len([n for n in self._names() if n.endswith(".db")]), 2)
+
+    def test_an_unreferenced_blob_past_the_grace_window_is_deleted(self):
+        first, second = self._take_twice()
+        self._age(first["data_file"], self.FAR)
+
+        from lares.backup import prune
+
+        report = prune(self.out, delete=True)
+
+        self.assertEqual(report["deleted"], [os.path.join(self.out, first["data_file"])])
+        names = self._names()
+        self.assertNotIn(first["data_file"], names)
+        self.assertIn(second["data_file"], names)
+        self.assertIn(MANIFEST_NAME, names)
+
+    # -- condition 2: fail closed on an unreadable authority ----------------
+
+    def test_a_missing_manifest_deletes_nothing_and_raises(self):
+        os.makedirs(self.out, mode=0o700, exist_ok=True)
+        blob = os.path.join(self.out, "snapshot-" + "a" * 64 + ".db")
+        with open(blob, "w", encoding="utf-8") as handle:
+            handle.write("bytes")
+        self._age(os.path.basename(blob), self.FAR)
+
+        from lares.backup import prune
+
+        with self.assertRaises(BackupError):
+            prune(self.out, delete=True)
+        self.assertTrue(os.path.exists(blob))
+
+    def test_an_unparsable_manifest_deletes_nothing_and_raises(self):
+        self._seed()
+        self._take()
+        with open(os.path.join(self.out, MANIFEST_NAME), "w", encoding="utf-8") as h:
+            h.write("{not json")
+
+        from lares.backup import prune
+
+        with self.assertRaises(BackupError):
+            prune(self.out, delete=True)
+        self.assertEqual(len([n for n in self._names() if n.endswith(".db")]), 1)
+
+    def test_a_manifest_naming_a_missing_file_deletes_nothing_and_raises(self):
+        self._seed()
+        manifest = self._take()
+        os.remove(os.path.join(self.out, manifest["data_file"]))
+
+        from lares.backup import prune
+
+        with self.assertRaises(BackupError):
+            prune(self.out, delete=True)
+
+    # -- condition 3: default off; snapshot never prunes --------------------
+
+    def test_the_snapshot_command_never_prunes_as_a_side_effect(self):
+        first, _second = self._take_twice()
+        self._age(first["data_file"], self.FAR)
+
+        self._take()
+
+        self.assertIn(first["data_file"], self._names())
+
+    def test_prune_without_the_flag_deletes_nothing(self):
+        first, _second = self._take_twice()
+        self._age(first["data_file"], self.FAR)
+
+        code, out, err = self._cli(["backup", "prune", "--out", self.out])
+
+        self.assertEqual(code, 0, err)
+        self.assertIn(first["data_file"], self._names())
+        self.assertIn("candidate", out)
+
+    def test_prune_dry_run_lists_but_deletes_nothing(self):
+        first, _second = self._take_twice()
+        self._age(first["data_file"], self.FAR)
+
+        code, out, err = self._cli(
+            ["backup", "prune", "--out", self.out, "--prune", "--dry-run"]
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertIn(first["data_file"], self._names())
+        self.assertIn(first["data_file"], out)
+
+    def test_prune_with_the_flag_deletes_the_old_blob(self):
+        first, second = self._take_twice()
+        self._age(first["data_file"], self.FAR)
+
+        code, out, err = self._cli(
+            ["backup", "prune", "--out", self.out, "--prune"]
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(first["data_file"], self._names())
+        self.assertIn(second["data_file"], self._names())
+
+    def test_the_environment_can_enable_deletion_as_well(self):
+        first, _second = self._take_twice()
+        self._age(first["data_file"], self.FAR)
+
+        old = os.environ.get("LARES_BACKUP_PRUNE")
+        os.environ["LARES_BACKUP_PRUNE"] = "1"
+        try:
+            code, _out, err = self._cli(["backup", "prune", "--out", self.out])
+        finally:
+            if old is None:
+                os.environ.pop("LARES_BACKUP_PRUNE", None)
+            else:
+                os.environ["LARES_BACKUP_PRUNE"] = old
+
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(first["data_file"], self._names())
+
+    # -- condition 4: a live run loses nothing ------------------------------
+
+    def test_a_live_lock_makes_the_sweep_skip_without_failing(self):
+        first, second = self._take_twice()
+        self._age(first["data_file"], self.FAR)
+        lock = os.path.join(self.out, ".snapshot.lock")
+        with open(lock, "w", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()} {time.time():.3f}\n")
+
+        from lares.backup import prune
+
+        report = prune(self.out, delete=True)
+
+        self.assertTrue(report.get("locked"))
+        self.assertEqual(report["deleted"], [])
+        self.assertIn(first["data_file"], self._names())
+        self.assertIn(second["data_file"], self._names())
+
+    def test_a_stale_lock_is_taken_over_but_live_files_survive(self):
+        first, second = self._take_twice()
+        self._age(first["data_file"], self.FAR)
+        now = time.time()
+        lock = os.path.join(self.out, ".snapshot.lock")
+        with open(lock, "w", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()} {now - 11 * 60:.3f}\n")
+        # A snapshot in flight: a fresh temporary and a freshly promoted blob.
+        temporary = os.path.join(self.out, f"snapshot-tmp-{os.getpid()}-deadbeef")
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write("in flight")
+        fresh = os.path.join(self.out, second["data_file"])
+        os.utime(fresh, (now, now))
+
+        from lares.backup import prune
+
+        report = prune(self.out, delete=True, now=now)
+
+        self.assertFalse(report.get("locked"))
+        self.assertIn(os.path.basename(temporary), self._names())
+        self.assertIn(second["data_file"], self._names())
+        self.assertIn(os.path.join(self.out, first["data_file"]), report["deleted"])
+
+    def test_a_stale_temporary_file_is_swept_but_a_live_one_is_not(self):
+        first, second = self._take_twice()
+        self._age(first["data_file"], self.FAR)
+        old_tmp = os.path.join(self.out, "snapshot-tmp-1-aaaa")
+        new_tmp = os.path.join(self.out, "snapshot-tmp-2-bbbb")
+        for path in (old_tmp, new_tmp):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("x")
+        self._age(os.path.basename(old_tmp), 2 * 60 * 60)
+
+        from lares.backup import prune
+
+        report = prune(self.out, delete=True)
+
+        self.assertIn(old_tmp, report["deleted"])
+        self.assertFalse(os.path.exists(old_tmp))
+        self.assertTrue(os.path.exists(new_tmp))
+        self.assertTrue(os.path.exists(os.path.join(self.out, second["data_file"])))
+
+
+class PruneProcessTests(_SnapshotFixture):
+    """A sweep in a second process must not touch a live writer's files (#393)."""
+
+    def test_a_second_process_sweeping_mid_write_cannot_delete_its_files(self):
+        self._seed()
+        first = self._take()
+        connection = sqlite3.connect(self.database)
+        try:
+            connection.execute(
+                "INSERT INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "VALUES ('msg-live', 'conv-1', 'user', 'live', 7, NULL, 100.0, '{}')"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        second = self._take()
+        stamped = time.time() - 25 * 60 * 60
+        os.utime(
+            os.path.join(self.out, first["data_file"]), (stamped, stamped)
+        )
+
+        child = textwrap.dedent(
+            """
+            import os, sys, time
+            out = sys.argv[1]
+            lock = os.path.join(out, ".snapshot.lock")
+            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(descriptor, f"{os.getpid()} {time.time():.3f}\\n".encode())
+            os.close(descriptor)
+            temporary = os.path.join(out, "snapshot-tmp-live-writer")
+            with open(temporary, "w", encoding="utf-8") as handle:
+                handle.write("a dump in flight")
+            print("ready", flush=True)
+            time.sleep(30)
+            """
+        )
+        writer = subprocess.Popen(
+            [sys.executable, "-c", child, self.out],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(writer.stdout.close)
+        self.addCleanup(writer.wait)
+        self.addCleanup(writer.kill)
+        self.assertEqual(writer.stdout.readline().strip(), "ready")
+        temporary = os.path.join(self.out, "snapshot-tmp-live-writer")
+
+        from lares.backup import prune
+
+        # stale_lock_seconds=0 forces the takeover the finding describes.
+        report = prune(self.out, delete=True, stale_lock_seconds=0)
+
+        self.assertFalse(report.get("locked"))
+        self.assertIn(os.path.join(self.out, first["data_file"]), report["deleted"])
+        self.assertTrue(os.path.exists(temporary), "a sweep deleted a live temporary")
+        self.assertTrue(os.path.exists(os.path.join(self.out, second["data_file"])))
+        self.assertIn(os.path.basename(temporary), os.listdir(self.out))
