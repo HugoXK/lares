@@ -56,7 +56,10 @@ class EvidenceGateSkipTest(unittest.TestCase):
         environment = {
             key: value
             for key, value in os.environ.items()
-            if key not in (KEY_ENV, KEY_FILE_ENV)
+            # The runner's own environment is scrubbed too: CI sets
+            # GITHUB_ACTIONS=true, so a test that means "outside Actions" and
+            # one that means "inside" must each say so rather than inherit it.
+            if key not in (KEY_ENV, KEY_FILE_ENV, "GITHUB_ACTIONS")
         }
         environment.update(env or {})
         out = io.StringIO()
