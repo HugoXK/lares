@@ -66,6 +66,33 @@ class ModelTimeoutScenarioTests(ChaosEnvironment, unittest.TestCase):
             broken.violations,
         )
 
+    def test_a_wrong_turn_assistant_row_fails_the_scenario(self):
+        report = chaos.model_timeout_no_duplicate_turn(
+            seed=7, wrong_assistant_turn=True
+        )
+
+        self.assertFalse(report.ok, "the ghost row on the timed-out turn passed")
+        timed_out_turn = report.exercised["timed_out_turns"][0]
+        self.assertTrue(
+            any(
+                "timed-out turn" in item and str(timed_out_turn) in item
+                for item in report.violations
+            ),
+            report.violations,
+        )
+        self.assertEqual(report.exercised["complete_turns"], 0)
+
+    def test_a_duplicate_user_turn_fails_the_scenario(self):
+        report = chaos.model_timeout_no_duplicate_turn(
+            seed=7, duplicate_user_turn=True
+        )
+
+        self.assertFalse(report.ok, "a duplicate user turn passed")
+        self.assertTrue(
+            any("share one turn" in item for item in report.violations),
+            report.violations,
+        )
+
     def test_exercised_counters_are_non_zero(self):
         report = run("model_timeout_no_duplicate_turn", seed=3)[0]
 
@@ -80,6 +107,20 @@ class ModelTimeoutScenarioTests(ChaosEnvironment, unittest.TestCase):
         ):
             self.assertGreater(report.exercised[name], 0, name)
         self.assertNotEqual(report.parameters, {})
+        # The scenario never streams, so no partial chunk can exist or persist.
+        self.assertEqual(report.exercised["partial_chunks"], 0)
+        self.assertEqual(report.exercised["model_partial_streams"], 0)
+
+    def test_a_run_leaves_no_temporary_directory(self):
+        import glob
+        import tempfile
+
+        before = set(glob.glob(os.path.join(tempfile.gettempdir(), "lares-chaos-*")))
+        report = chaos.model_timeout_no_duplicate_turn(seed=7)
+
+        self.assertTrue(report.ok, report.violations)
+        after = set(glob.glob(os.path.join(tempfile.gettempdir(), "lares-chaos-*")))
+        self.assertEqual(after - before, set())
 
 
 class DeterminismTests(ChaosEnvironment, unittest.TestCase):

@@ -379,6 +379,11 @@ LARES_CHAOS=1 lares chaos run --scenario model_timeout_no_duplicate_turn \
     --seed 13 --json --report chaos.json
 ```
 
+`--report PATH` also writes the JSON document to `PATH`. An existing file is
+overwritten without prompting, so point it at a scratch path unless you mean to
+replace the previous artifact; a missing parent directory is an error (`exit 1`)
+because the drill never creates directories.
+
 A drill exits `0` only when every scenario passed *and* the fault was actually
 exercised: the report carries counters (`model_calls`, `model_errors`,
 `assistant_rows`, ...) and a run that never failed a call is a violation, not a
@@ -387,9 +392,12 @@ fingerprint, are identical between runs; wall-clock durations are the only part
 allowed to move.
 
 `model_timeout_no_duplicate_turn` times out the model call and asserts the retry
-leaves exactly one user row and one assistant row for the turn, with the
-returned reply identical to the persisted text. Its broken twin writes the
-assistant row before the model answers, and is what the negative test turns red.
+leaves one user row per turn and exactly one assistant row, on the successful
+user turn, with the returned reply identical to the persisted text. No assistant
+row may sit on a timed-out turn, and the drill never streams, so no partial
+chunk can be persisted. Its broken twin writes the assistant row before the
+model answers; the negative tests also move the assistant row onto the timed-out
+turn and duplicate a user turn, and each mutant must turn the verdict red.
 
 ## Database checks and migrations
 

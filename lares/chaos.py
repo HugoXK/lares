@@ -17,6 +17,7 @@ import random
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
@@ -157,26 +158,45 @@ class ScenarioReport:
         return document
 
 
-def _sandbox_app(gateway: Any) -> Any:
-    """A throwaway SQLite app: its files live under a temporary directory."""
+@contextmanager
+def _sandbox_app(gateway: Any) -> Iterator[Any]:
+    """A throwaway SQLite app under a temporary directory the run owns.
+
+    The repository is closed before the directory disappears, and the directory
+    is removed even when the scenario raises: a drill leaves no ``lares-chaos-*``
+    tree behind.
+    """
 
     from .repository import SqliteRepository
     from .service import App
 
-    root = tempfile.mkdtemp(prefix="lares-chaos-")
-    app = App(
-        repository=SqliteRepository(os.path.join(root, "lares.db")),
-        gateway=gateway,
-        trace_enabled=False,
-    )
-    card = {
-        "name": "Aurelia",
-        "description": "A quiet archivist.",
-        "system_prompt": "You are Aurelia.",
-        "canon": ["Aurelia keeps the ledger."],
-    }
-    character = app.create_character(card)
-    return app, app.create_conversation({"character_id": character["id"]})
+    with tempfile.TemporaryDirectory(prefix="lares-chaos-") as root:
+        app = App(
+            repository=SqliteRepository(os.path.join(root, "lares.db")),
+            gateway=gateway,
+            trace_enabled=False,
+        )
+        try:
+            card = {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+            character = app.create_character(card)
+            yield app, app.create_conversation({"character_id": character["id"]})
+        finally:
+            app.repo.close()
+
+
+def _move_assistant_rows(app: Any, conversation_id: str, turn: int) -> None:
+    """Test mutant: put every assistant row on ``turn``, the reported ghost."""
+
+    rows = [dict(row) for row in _rows(app, conversation_id)]
+    for row in rows:
+        if row.get("role") == "assistant":
+            row["turn"] = int(turn)
+    app.repo.replace_messages(conversation_id, rows)
 
 
 def _rows(app: Any, conversation_id: str) -> List[Dict[str, Any]]:
@@ -206,7 +226,12 @@ def _break_before_the_model_call(app: Any) -> None:
 
 
 def model_timeout_no_duplicate_turn(
-    seed: int = 0, *, broken: bool = False, environ: Optional[Environ] = None
+    seed: int = 0,
+    *,
+    broken: bool = False,
+    wrong_assistant_turn: bool = False,
+    duplicate_user_turn: bool = False,
+    environ: Optional[Environ] = None,
 ) -> ScenarioReport:
     """A model timeout must leave no assistant reply and no duplicate turn."""
 
@@ -215,78 +240,143 @@ def model_timeout_no_duplicate_turn(
     started = time.monotonic()
     fault = fault_for_seed(seed)
     gateway = FaultyGateway(DeterministicGateway(), fault, environ=environ)
-    app, conversation = _sandbox_app(gateway)
-    conversation_id = conversation["id"]
-    if broken:
-        _break_before_the_model_call(app)
-    violations: List[str] = []
-    timed_out = 0
-    recovery_seconds = 0.0
-    result: Dict[str, Any] = {}
-    succeeded = False
-    # The seed decides how many calls fail, so the retry budget follows the fault
-    # instead of being a magic number that fits one seed.
-    for _attempt in range(fault.fail_calls + 1):
-        attempt_started = time.monotonic()
-        try:
-            result = app.post_message(conversation_id, {"text": "Are you there?"})
-        except TimeoutError:
-            timed_out += 1
-            lingering = [r for r in _rows(app, conversation_id) if r.get("role") == "assistant"]
-            if lingering:
-                violations.append(f"a timed-out turn left {len(lingering)} assistant row(s)")
-            if any(row.get("text") == "" for row in lingering):
-                violations.append("an empty assistant reply was persisted")
-        except Exception as error:  # a wrong exception type is a violation
-            violations.append(
-                f"the injected timeout surfaced as {type(error).__name__}: {error}"
-            )
-            break
-        else:
-            succeeded = True
-            recovery_seconds = max(0.0, time.monotonic() - attempt_started)
-            break
+    with _sandbox_app(gateway) as (app, conversation):
+        conversation_id = conversation["id"]
+        if broken:
+            _break_before_the_model_call(app)
+        violations: List[str] = []
+        timed_out = 0
+        timed_out_turns: set = set()
+        recovery_seconds = 0.0
+        result: Dict[str, Any] = {}
+        succeeded = False
+        # The seed decides how many calls fail, so the retry budget follows the
+        # fault instead of being a magic number that fits one seed.
+        for _attempt in range(fault.fail_calls + 1):
+            attempt_started = time.monotonic()
+            try:
+                result = app.post_message(conversation_id, {"text": "Are you there?"})
+            except TimeoutError:
+                timed_out += 1
+                failed_rows = _rows(app, conversation_id)
+                failed_users = [
+                    row for row in failed_rows if row.get("role") == "user"
+                ]
+                if failed_users:
+                    timed_out_turns.add(int(failed_users[-1]["turn"]))
+                lingering = [
+                    row for row in failed_rows if row.get("role") == "assistant"
+                ]
+                if lingering:
+                    violations.append(
+                        f"a timed-out turn left {len(lingering)} assistant row(s)"
+                    )
+                if any(row.get("text") == "" for row in lingering):
+                    violations.append("an empty assistant reply was persisted")
+            except Exception as error:  # a wrong exception type is a violation
+                violations.append(
+                    f"the injected timeout surfaced as {type(error).__name__}: {error}"
+                )
+                break
+            else:
+                succeeded = True
+                recovery_seconds = max(0.0, time.monotonic() - attempt_started)
+                break
 
-    rows = _rows(app, conversation_id)
-    users = [row for row in rows if row.get("role") == "user"]
-    assistants = [row for row in rows if row.get("role") == "assistant"]
-    expected_users = fault.fail_calls + 1 if succeeded else timed_out
-    if len(users) != len({row.get("turn") for row in users}):
-        violations.append("two user rows share one turn")
-    if len(users) != expected_users:
-        violations.append(f"expected {expected_users} user row(s), found {len(users)}")
-    if succeeded and len(assistants) != 1:
-        violations.append(f"a completed turn left {len(assistants)} assistant row(s)")
-    elif succeeded and result.get("reply") != assistants[0].get("text"):
-        violations.append("the returned reply is not the row that was persisted")
-    elif not succeeded and assistants:
-        violations.append("a failed run persisted an assistant reply")
-    if gateway.calls < 2 or gateway.errors < 1:
-        violations.append(
-            f"the fault was not exercised ({gateway.calls} call(s), "
-            f"{gateway.errors} error(s))"
+        rows = _rows(app, conversation_id)
+        if succeeded and wrong_assistant_turn and timed_out_turns:
+            # Test mutant: the ghost row lands on a turn that already timed out.
+            _move_assistant_rows(app, conversation_id, min(timed_out_turns))
+            rows = _rows(app, conversation_id)
+        if succeeded and duplicate_user_turn:
+            # Test mutant: a second user row claims a turn that already exists.
+            users_seen = [row for row in rows if row.get("role") == "user"]
+            if users_seen:
+                app._append_message(
+                    conversation_id,
+                    "user",
+                    str(users_seen[-1].get("text") or ""),
+                    int(users_seen[-1]["turn"]),
+                )
+                rows = _rows(app, conversation_id)
+
+        users = [row for row in rows if row.get("role") == "user"]
+        user_turns = [row.get("turn") for row in users]
+        assistants = [row for row in rows if row.get("role") == "assistant"]
+        assistant_turns = [row.get("turn") for row in assistants]
+        expected_users = fault.fail_calls + 1 if succeeded else timed_out
+        if not succeeded:
+            timed_out_turns = set(user_turns)
+
+        if len(users) != len(set(user_turns)):
+            violations.append("two user rows share one turn")
+        if len(users) != expected_users:
+            violations.append(f"expected {expected_users} user row(s), found {len(users)}")
+        for turn in sorted(set(assistant_turns) & timed_out_turns):
+            violations.append(
+                f"an assistant row was persisted for timed-out turn {turn}"
+            )
+        if succeeded:
+            if len(assistants) != 1:
+                violations.append(
+                    f"a completed turn left {len(assistants)} assistant row(s)"
+                )
+            else:
+                completed_turn = users[-1].get("turn") if users else None
+                assistant_turn = assistants[0].get("turn")
+                if assistant_turn != completed_turn:
+                    violations.append(
+                        "the completed assistant row is on turn "
+                        f"{assistant_turn}, not the successful user turn "
+                        f"{completed_turn}"
+                    )
+            for row in assistants:
+                if row.get("text") != result.get("reply"):
+                    violations.append(
+                        "an assistant row carries text that is not the "
+                        "completed reply"
+                    )
+                    break
+        elif assistants:
+            violations.append("a failed run persisted an assistant reply")
+        if fault.partial_chunks or gateway.partial_streams:
+            violations.append(
+                "the scenario does not stream, but a partial chunk was produced"
+            )
+        if gateway.calls < 2 or gateway.errors < 1:
+            violations.append(
+                f"the fault was not exercised ({gateway.calls} call(s), "
+                f"{gateway.errors} error(s))"
+            )
+        if not succeeded:
+            violations.append("no turn completed, so the scenario proved nothing")
+        # A user turn counts as completed only when it is not one of the turns
+        # the fault killed; complete turns are the assistant rows on those.
+        completed_user_turns = set(user_turns) - timed_out_turns
+        complete_turns = sum(
+            1 for turn in assistant_turns if turn in completed_user_turns
         )
-    if not succeeded:
-        violations.append("no turn completed, so the scenario proved nothing")
-    exercised = dict(
-        gateway.exercised,
-        messages_total=len(rows),
-        user_rows=len(users),
-        assistant_rows=len(assistants),
-        complete_turns=len(assistants),
-        failed_attempts=timed_out,
-    )
-    return ScenarioReport(
-        scenario="model_timeout_no_duplicate_turn",
-        seed=seed,
-        ok=not violations,
-        invariants=list(INVARIANTS),
-        violations=violations,
-        exercised=exercised,
-        parameters=fault.as_dict(),
-        recovery_seconds=recovery_seconds,
-        duration_seconds=max(0.0, time.monotonic() - started),
-    )
+        exercised = dict(
+            gateway.exercised,
+            messages_total=len(rows),
+            user_rows=len(users),
+            assistant_rows=len(assistants),
+            complete_turns=complete_turns,
+            failed_attempts=timed_out,
+            timed_out_turns=sorted(timed_out_turns),
+            partial_chunks=fault.partial_chunks,
+        )
+        return ScenarioReport(
+            scenario="model_timeout_no_duplicate_turn",
+            seed=seed,
+            ok=not violations,
+            invariants=list(INVARIANTS),
+            violations=violations,
+            exercised=exercised,
+            parameters=fault.as_dict(),
+            recovery_seconds=recovery_seconds,
+            duration_seconds=max(0.0, time.monotonic() - started),
+        )
 
 
 SCENARIOS: Dict[str, Callable[..., ScenarioReport]] = {

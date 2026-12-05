@@ -2214,12 +2214,22 @@ def _chaos(args: argparse.Namespace) -> int:
     document = report_document(reports, seed=args.seed)
     payload = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)
     if args.report:
+        parent = os.path.dirname(os.path.abspath(args.report))
+        if not os.path.isdir(parent):
+            print(
+                f"chaos failed: report directory does not exist: {parent}",
+                file=sys.stderr,
+            )
+            return 1
+        replacing = os.path.exists(args.report)
         try:
             with open(args.report, "w", encoding="utf-8") as handle:
                 handle.write(payload + "\n")
         except OSError as error:
             print(f"chaos failed: {error}", file=sys.stderr)
             return 1
+        if replacing:
+            print(f"chaos: overwrote {args.report}", file=sys.stderr)
     if args.json:
         print(payload)
     else:
@@ -2270,7 +2280,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     chaos_run.add_argument("--scenario", default=None, help="scenario name")
     chaos_run.add_argument("--seed", type=int, default=0, help="determinism seed")
     chaos_run.add_argument("--json", action="store_true", help="emit JSON")
-    chaos_run.add_argument("--report", default=None, help="write the report here")
+    chaos_run.add_argument(
+        "--report",
+        default=None,
+        metavar="PATH",
+        help="write the report JSON to PATH, overwriting an existing file",
+    )
     subparsers.add_parser("demo", help="run the end-to-end reference demo")
     ask_parser = subparsers.add_parser("ask", help="retrieve memories for a query")
     ask_parser.add_argument("query", nargs="+")
