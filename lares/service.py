@@ -1225,18 +1225,29 @@ class App:
         plan.skipped.extend(rejected)
         return plan
 
-    def _admission_owner(self, record: ExtractionRecord) -> str:
-        """The subject this turn writes as, or a 403 before anything is stored.
+    def _admission_subject(self, user_id: str) -> str:
+        """The subject this turn may write as, or a 403 before anything runs.
 
         The conversation's ``user_id`` is caller-supplied; the principal is not.
-        Resolving here means a member whose conversation claims another subject
-        is refused before a memory row, a rule row or an event exists.
+        ``pattern_owner`` is the single producer of the subject, so write
+        admission and the rule routes cannot disagree about who owns a row.
         """
 
         try:
-            return pattern_owner(current_principal(), record.user_id)
+            return pattern_owner(current_principal(), user_id)
         except PatternOwnerError as exc:
             raise ApiError(403, exc.code, str(exc)) from exc
+
+    def _admission_owner(self, record: ExtractionRecord) -> str:
+        """Write admission for one extraction record (see ``_admission_subject``).
+
+        Chat turns are admitted in ``_chat_prelude`` before the turn is
+        persisted. This stays as the write-path check for the extraction paths
+        that build a record without a prelude (the async worker), and for a
+        turn whose principal context differs from the one that admitted it.
+        """
+
+        return self._admission_subject(record.user_id)
 
     def _patterns_for_user(self, user_id: str) -> List[Dict[str, Any]]:
         list_patterns = getattr(self.repo, "list_memory_patterns", None)
@@ -1255,6 +1266,11 @@ class App:
     def _apply_plan(
         self, plan: WritePlan, record: ExtractionRecord
     ) -> Dict[str, Any]:
+        # Resolve the subject before the first row is written. On the chat path
+        # `_chat_prelude` has already admitted this turn; this check covers the
+        # record-based paths (async extraction) and must not fire after a
+        # memory row exists.
+        owner = self._admission_owner(record)
         collector = current_collector()
         span_context = (
             collector.span("memory.write", {"turn": record.turn})
@@ -1309,7 +1325,7 @@ class App:
             )
             if plan.writes or suppressed:
                 payload: Dict[str, Any] = {
-                    "user_id": self._admission_owner(record),
+                    "user_id": owner,
                     "ids": [memory.id for memory in plan.writes],
                     "turn": record.turn,
                 }
@@ -2149,7 +2165,7 @@ class App:
         payload: Dict[str, Any],
         now: float,
     ) -> Dict[str, Any]:
-        """Shared chat-path prelude: validate, screen, persist the user turn."""
+        """Shared chat-path prelude: validate, screen, admit, persist the turn."""
 
         conversation = self._require_conversation(conversation_id)
         character = self._require_character(conversation["character_id"])
@@ -2181,6 +2197,11 @@ class App:
         # turn a self-harm message away. Everything else is gated before the
         # turn is persisted, so a 402 leaves no dangling user message.
         if verdict["action"] != "support":
+            # Admission control runs after the safety verdict and before the
+            # turn is persisted (#356): a principal that may not speak for this
+            # conversation's subject is refused with no new turn, message or
+            # event, and a self-harm turn still gets its reply above.
+            self._admission_subject(conversation["user_id"])
             self._check_budget(conversation, character, now)
 
         history = self._history(conversation_id)

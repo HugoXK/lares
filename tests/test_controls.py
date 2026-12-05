@@ -411,10 +411,6 @@ class ControlsSuiteTests(unittest.TestCase):
         self.assertIn("result     PASS", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PatternOwnerTests(unittest.TestCase):
     """The subject key has one producer, and it refuses what it cannot prove."""
 
@@ -521,6 +517,45 @@ class AdmissionOwnerTests(unittest.TestCase):
         )
         self.assertEqual(self.app.repo.list_memory_patterns(tenant_id="default"), [])
         self.assertEqual(self.written_events(), [])
+
+    def test_refusal_leaves_no_turn_message_or_event(self):
+        # #419 seat-1 F1: the refusal has to land before the turn is persisted.
+        # A 403 that still increments `turn`, stores the user message or emits
+        # `message.user` leaves the refused text in the foreign conversation
+        # log and still counts as a turn - exactly the DSAR misattribution this
+        # card exists to remove.
+        conversation = self.conversation_for("keeper")
+        self.as_principal(self.ALICE)
+        before_turn = self.app.repo.get_conversation(conversation["id"])["turn"]
+        with self.assertRaises(ApiError) as caught:
+            self.app.post_message(conversation["id"], {"text": "I prefer tea."})
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(caught.exception.code, "subject_mismatch")
+        self.assertEqual(self.app.repo.list_messages(conversation["id"]), [])
+        self.assertEqual(
+            [
+                event
+                for event in self.app.repo.list_events(limit=200)
+                if event["type"] == "message.user"
+            ],
+            [],
+        )
+        self.assertEqual(self.written_events(), [])
+        self.assertEqual(self.app.repo.list_memory_patterns(tenant_id="default"), [])
+        self.assertEqual(
+            self.app.repo.get_conversation(conversation["id"])["turn"], before_turn
+        )
+
+    def test_a_support_turn_is_answered_instead_of_refused(self):
+        # The admission check runs after the safety verdict and does not cover
+        # the support branch: a self-harm message must get the safety reply,
+        # never a 403 about whose subject it is (#419 ordering constraint).
+        conversation = self.conversation_for("keeper")
+        self.as_principal(self.ALICE)
+        result = self.app.post_message(
+            conversation["id"], {"text": "I want to end my life"}
+        )
+        self.assertEqual(result["engine"], "safety")
 
     def test_rule_suppresses_only_its_own_subject(self):
         alice_conversation = self.conversation_for("alice")

@@ -13,7 +13,16 @@ record.
   `admin` and the service modes `static`/`api_key` allowed to name another subject and a member refused with
   `403 subject_mismatch` before any row is written. Write admission resolves the
   same key, and a suppression is reported on `memory.written` as `suppressed`
-  (rule id and text hash, never the text).
+  (rule id and text hash, never the text). Admission runs before the turn is
+  persisted, so a refused turn leaves no `message.user` event, no message row
+  and no change to `conversation.turn`; a safety support turn is answered
+  before admission is considered. **Upgrade:** with authentication enabled, a
+  conversation created before this release that still carries `user_id=keeper`
+  is refused with `403 subject_mismatch` for a session member, because the
+  member may not own another subject's writes. Start a conversation under the
+  principal instead (or keep using the static operator token, which is
+  privileged); there is no data migration for `conversation.user_id`. See
+  `docs/OPERATIONS.md`, "Do not remember".
 
 - **Evidence gate now fails closed when the runner has no key (#351)**: the
   `audit:required` gate used to exit 0 with `evidence gate: skip (key)` on a
