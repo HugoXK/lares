@@ -787,15 +787,20 @@ def _keys(args: argparse.Namespace) -> int:
                     raise
                 continue
             break
+        # The minted key is shown exactly once, to the operator, over stdout; it
+        # is never logged, persisted or sent anywhere else. Stdout is the
+        # delivery channel here (the same contract as `gh auth token`), so the
+        # suppression below is deliberate rather than a hidden finding.
         if args.json:
-            print(
-                json.dumps(
-                    {"key": plaintext, "prefix": record["key_prefix"],
-                     "scopes": record["scopes"]},
-                    ensure_ascii=False,
-                )
+            payload = json.dumps(
+                {"key": plaintext, "prefix": record["key_prefix"],
+                 "scopes": record["scopes"]},
+                ensure_ascii=False,
             )
+            # codeql[py/clear-text-logging-sensitive-data]
+            print(payload)
         else:
+            # codeql[py/clear-text-logging-sensitive-data]
             print(plaintext)
         return 0
     finally:
