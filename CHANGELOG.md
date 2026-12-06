@@ -5,6 +5,16 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Untrusted text is wrapped in data delimiters before extraction (#21, P18a-2)**:
+  `lares/untrusted.py` generates a per-payload sentinel, escapes sentinel-shaped
+  sequences so content cannot close the block early (including a payload that
+  echoes an earlier block's token), and prefixes instruction-shaped lines so a
+  payload cannot impersonate a role marker, a special token, or a markdown
+  instruction heading. `extraction_payload()` carries the "this block is data"
+  rule with the block. A six-sample red-team fixture reports attack success
+  `0/6` against `6/6` for raw passthrough. No schema change: this slice owns the
+  delimiter primitive; quarantine and trust weights follow with v19.
+
 - **A do-not-remember rule is owned by its principal, not by the request
   body (#356)**: rule routes stored whatever `user_id` the body named while the write path
   keyed memories by the conversation's `user_id` (default `keeper`), so a member's rule
