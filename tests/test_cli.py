@@ -9,7 +9,7 @@ from unittest.mock import patch
 from lares import cli
 from lares.config import Config
 from lares.factory import build_repository
-from lares.repository import SqliteRepository
+from lares.repository import SCHEMA_VERSION, SqliteRepository
 from lares.service import App
 from lares.tracing import turn_key
 
@@ -59,7 +59,7 @@ class CliTests(unittest.TestCase):
             code = cli.main(["db", "check"])
         self.assertEqual(code, 0)
         output = buffer.getvalue()
-        self.assertIn("'schema_version': 18", output)
+        self.assertIn(f"'schema_version': {SCHEMA_VERSION}", output)
         self.assertIn("'pending_steps': 0", output)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
 

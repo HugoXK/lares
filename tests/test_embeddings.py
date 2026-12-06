@@ -9,7 +9,7 @@ from lares.embeddings import (
     cosine,
 )
 from lares.memory import DEFAULT_WEIGHTS, new_memory, score
-from lares.repository import InMemoryRepository, SqliteRepository
+from lares.repository import SCHEMA_VERSION, InMemoryRepository, SqliteRepository
 from lares.service import App
 
 
@@ -125,7 +125,7 @@ class RepositoryEmbeddingTests(unittest.TestCase):
         repo = SqliteRepository(":memory:")
         try:
             self._roundtrip(repo)
-            self.assertEqual(repo.schema_version(), 18)
+            self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
         finally:
             repo.close()
 

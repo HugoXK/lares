@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from lares import migrations
+from lares.memory import Memory
 from lares.migrations import (
     SCHEMA_VERSION,
     STEPS,
@@ -41,6 +42,7 @@ PINNED_DIGESTS = {
     16: "d2754794fd813b4390276df830b59db995009a9596aa8703ded0141a9640a37c",
     17: "1dba9b1b3203666418c650a5170d6d7ce13c72a3df9896770e669ef43fa24aee",
     18: "75c3a68e15ea724d30696f9e5652ee11062a63fd1ba8c745d002ba4a71f943c1",
+    19: "66563c8d3f8fcaaee198d8b53fadb0ec86fe6e3e789f02579b0bac25508c6744",
 }
 
 # The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
@@ -63,12 +65,13 @@ PINNED_POSTGRES_DIGESTS = {
     16: "658e39af8ef1d19cfa62465c83a0aa124b3252a6a64d1536b8bd6b835a3468eb",
     17: "2fe124adefb613110d72b085911ea917dc983709e968dcd0624b1a33a5355d18",
     18: "16e389576bf4359e80d4bfb33ccc9634df60e214d4125db6292da507cc26cc55",
+    19: "42e87cde73da1f2cd72636563e22b09026c479cda741385852eab2c7de3d7831",
 }
 
 
 class RegistryShapeTests(unittest.TestCase):
     def test_versions_are_contiguous_and_named(self):
-        self.assertEqual([step.version for step in STEPS], list(range(1, 19)))
+        self.assertEqual([step.version for step in STEPS], list(range(1, SCHEMA_VERSION + 1)))
         self.assertTrue(all(step.name.strip() for step in STEPS))
         self.assertEqual(len({step.name for step in STEPS}), len(STEPS))
 
@@ -116,7 +119,7 @@ class RegistryShapeTests(unittest.TestCase):
     def test_postgres_ladder_skips_the_sqlite_only_steps(self):
         self.assertEqual(
             [step.version for step in STEPS if step.postgres_statements],
-            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
             "v1 (core schema) and v8 (outbox) have no Postgres step",
         )
 
@@ -134,12 +137,13 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 16, "name": "job priority and dead letters"},
                 {"version": 17, "name": "queue tenant deficits"},
                 {"version": 18, "name": "lore entries"},
+                {"version": 19, "name": "memory scope, trust and embedding identity"},
             ],
         )
         self.assertEqual(pending_migrations(()), [
             {"version": step.version, "name": step.name} for step in STEPS
         ])
-        self.assertEqual(pending_migrations(range(1, 19)), [])
+        self.assertEqual(pending_migrations(list(range(1, SCHEMA_VERSION + 1))), [])
 
     def test_pending_can_be_narrowed_to_one_adapter_ladder(self):
         self.assertEqual(
@@ -198,6 +202,115 @@ class RegistryShapeTests(unittest.TestCase):
             validate_steps((STEPS[1], STEPS[0]))
 
 
+class MemoryTrustStepTests(unittest.TestCase):
+    """#403: the scope/trust columns are a one-time derivation of ``meta``.
+
+    The backfill is the interesting half. Undoing step 19 on a live database with
+    a row in it is the only way to see it run: the ladder re-applies the step and
+    the row that was written while the columns did not exist has to come out with
+    the values its ``meta`` already implied.
+    """
+
+    NEW_COLUMNS = (
+        ("memories", "scope"),
+        ("memories", "scope_id"),
+        ("memories", "source_trust"),
+        ("memories", "provenance_ref"),
+        ("memory_embeddings", "embedding_dim"),
+        ("memory_embeddings", "index_version"),
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "trust.db")
+
+    def _undo_step_19(self) -> None:
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        repo._connection.execute(
+            "DROP INDEX IF EXISTS idx_memories_scope"
+        )
+        repo._connection.execute("DROP INDEX IF EXISTS idx_memories_trust")
+        for table, column in self.NEW_COLUMNS:
+            repo._connection.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        repo._connection.execute("DELETE FROM schema_migrations WHERE version = 19")
+        repo._connection.commit()
+        repo.close()
+        self.addCleanup(lambda: None)
+
+    def test_step_19_can_be_replayed(self):
+        """A database whose recorded version lags its schema must not die.
+
+        SQLite has no ``ADD COLUMN IF NOT EXISTS``, so the step guards each
+        ``ALTER`` on ``PRAGMA table_info``; without that, replaying 19 over a
+        schema that already has the columns raises "duplicate column name".
+        """
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        step = next(item for item in migrations.STEPS if item.version == 19)
+        adapter = SqliteMigrationConnection(
+            repo._connection.execute, repo._exec_script
+        )
+        step.up(adapter)
+        step.up(adapter)
+        columns = {
+            row[1] for row in repo._connection.execute("PRAGMA table_info(memories)")
+        }
+        self.assertLessEqual(
+            {"scope", "scope_id", "source_trust", "provenance_ref"}, columns
+        )
+
+    def test_columns_exist_and_the_backfill_derives_them_from_meta(self):
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        repo.save_memory(
+            Memory(
+                id="mem_scope",
+                kind="fact",
+                text="likes tea",
+                meta={
+                    "scope": "conversation",
+                    "conversation_id": "conv_1",
+                    "source_trust": "imported",
+                    "provenance_ref": "chat:conv_1:2",
+                },
+            )
+        )
+        repo.save_memory(Memory(id="mem_plain", kind="fact", text="likes rain"))
+        repo.close()
+
+        self._undo_step_19()
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+
+        self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
+        columns = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA table_info(memories)")
+        }
+        self.assertLessEqual({"scope", "scope_id", "source_trust", "provenance_ref"}, columns)
+        embedding_columns = {
+            row[1]
+            for row in repo._connection.execute(
+                "PRAGMA table_info(memory_embeddings)"
+            )
+        }
+        self.assertLessEqual({"embedding_dim", "index_version"}, embedding_columns)
+
+        scoped = repo._connection.execute(
+            "SELECT scope, scope_id, source_trust, provenance_ref "
+            "FROM memories WHERE id = 'mem_scope'"
+        ).fetchone()
+        self.assertEqual(tuple(scoped), ("conversation", "conv_1", "imported", "chat:conv_1:2"))
+        plain = repo._connection.execute(
+            "SELECT scope, scope_id, source_trust, provenance_ref "
+            "FROM memories WHERE id = 'mem_plain'"
+        ).fetchone()
+        self.assertEqual(tuple(plain), ("character", "", "extracted", None))
+
+
 class PostgresTruncateCoverageTests(unittest.TestCase):
     """``reset()`` truncates a hand-written list; the list had drifted.
 
@@ -249,15 +362,17 @@ class LadderBehaviourTests(unittest.TestCase):
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-        self.assertEqual(versions, list(range(1, 19)))
-        self.assertEqual(repo.schema_version(), 18)
+        self.assertEqual(versions, list(range(1, SCHEMA_VERSION + 1)))
+        self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
         digests = [
             row["checksum"]
             for row in repo._fetchall(
                 "SELECT checksum FROM schema_migrations ORDER BY version"
             )
         ]
-        self.assertEqual(digests, [PINNED_DIGESTS[n] for n in range(1, 19)])
+        self.assertEqual(
+            digests, [PINNED_DIGESTS[n] for n in range(1, SCHEMA_VERSION + 1)]
+        )
         first_dump = self._dump(repo)
 
         reopened = SqliteRepository(self.path)
@@ -271,7 +386,7 @@ class LadderBehaviourTests(unittest.TestCase):
                     "SELECT version FROM schema_migrations ORDER BY version"
                 )
             ],
-            list(range(1, 19)),
+            list(range(1, SCHEMA_VERSION + 1)),
             "no step re-runs and no row is duplicated on reopen",
         )
 

@@ -471,7 +471,7 @@ class WebhookMigrationTests(unittest.TestCase):
             repo.migrate()
             self.assertEqual(
                 (SCHEMA_VERSION, repo.schema_version(), repo.pending_migrations()),
-                (18, 18, []),
+                (SCHEMA_VERSION, SCHEMA_VERSION, []),
             )
             self.assertIn("webhook_endpoints", self._tables(repo))
             self.assertIn("webhook_deliveries", self._tables(repo))
@@ -480,7 +480,8 @@ class WebhookMigrationTests(unittest.TestCase):
             reopened = SqliteRepository(path)
             self.addCleanup(reopened.close)
             self.assertEqual(
-                (reopened.schema_version(), reopened.pending_migrations()), (18, [])
+                (reopened.schema_version(), reopened.pending_migrations()),
+                (SCHEMA_VERSION, []),
             )
 
     def test_v14_step_is_checksummed_from_the_registry(self):

@@ -527,6 +527,99 @@ LORE_ENTRIES_INDEX_SQL = (
 POSTGRES_V18_LORE = (LORE_ENTRIES_TABLE_SQL, LORE_ENTRIES_INDEX_SQL)
 MIGRATION_V18_LORE = ";\n".join(POSTGRES_V18_LORE) + ";"
 
+# #403 (slice 1 of #372): the four facts a relic needs to be admitted and found
+# again without guessing - the scope that owns it, the id inside that scope, the
+# provenance tier that says how far it is trusted, and a reference back to the
+# source it came from. They were derivable from ``meta`` before, but a derivation
+# cannot be indexed, cannot be NOT NULL, and changes meaning the moment someone
+# edits ``meta``; retrieval orders by scope, so the column is the honest home. The
+# backfill below is that same derivation, run exactly once.
+#
+# ``scope_id`` carries ``''`` for a row that predates any owning id. That is a
+# sentinel, not a licence: a relic written from now on names its owner, so only
+# migrated rows can be ownerless and they stay readable.
+#
+# ``memory_embeddings`` gains the identity of the vector it stores: a stored
+# vector is comparable only to a query vector from the same model at the same
+# dimension, and ``index_version`` says which read path wrote it.
+_V19_MEMORY_TRUST_STATEMENTS = (
+    "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'character'",
+    "ALTER TABLE memories ADD COLUMN scope_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE memories ADD COLUMN source_trust TEXT NOT NULL "
+    "DEFAULT 'extracted'",
+    "ALTER TABLE memories ADD COLUMN provenance_ref TEXT",
+    "UPDATE memories SET scope = json_extract(meta, '$.scope') "
+    "WHERE json_extract(meta, '$.scope') IN "
+    "('user_profile', 'character', 'conversation', 'world')",
+    "UPDATE memories SET scope = 'world' WHERE scope = 'character' AND "
+    "(json_extract(meta, '$.world') IS NOT NULL "
+    "OR json_extract(meta, '$.world_id') IS NOT NULL)",
+    "UPDATE memories SET scope_id = COALESCE("
+    "NULLIF(json_extract(meta, '$.scope_id'), ''), "
+    "CASE scope "
+    "WHEN 'conversation' THEN json_extract(meta, '$.conversation_id') "
+    "WHEN 'world' THEN COALESCE(json_extract(meta, '$.world_id'), 'world') "
+    "WHEN 'user_profile' THEN json_extract(meta, '$.user_id') "
+    "ELSE character_id END, '') "
+    "WHERE scope_id = ''",
+    "UPDATE memories SET source_trust = json_extract(meta, '$.source_trust') "
+    "WHERE json_extract(meta, '$.source_trust') IN "
+    "('user_authored', 'user_confirmed', 'extracted', 'imported', 'external')",
+    "UPDATE memories SET provenance_ref = json_extract(meta, '$.provenance_ref') "
+    "WHERE provenance_ref IS NULL "
+    "AND json_extract(meta, '$.provenance_ref') IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_memories_scope "
+    "ON memories(scope, scope_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_trust ON memories(source_trust)",
+    "ALTER TABLE memory_embeddings ADD COLUMN embedding_dim INTEGER",
+    "ALTER TABLE memory_embeddings ADD COLUMN index_version TEXT",
+    "UPDATE memory_embeddings SET index_version = 'json' "
+    "WHERE index_version IS NULL",
+)
+# One script, not a tuple of statements: ``Migration.up`` hands
+# ``statements[0]`` to ``executescript``, so a multi-element tuple would run only
+# its first statement on SQLite and then record the step as applied.
+MIGRATION_V19_MEMORY_TRUST = ";\n".join(_V19_MEMORY_TRUST_STATEMENTS) + ";"
+
+POSTGRES_V19_MEMORY_TRUST = (
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
+    "DEFAULT 'character'",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope_id TEXT NOT NULL "
+    "DEFAULT ''",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS source_trust TEXT NOT NULL "
+    "DEFAULT 'extracted'",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS provenance_ref TEXT",
+    "UPDATE memories SET scope = (meta::jsonb ->> 'scope') "
+    "WHERE (meta::jsonb ->> 'scope') IN "
+    "('user_profile', 'character', 'conversation', 'world')",
+    "UPDATE memories SET scope = 'world' WHERE scope = 'character' AND "
+    "((meta::jsonb ->> 'world') IS NOT NULL "
+    "OR (meta::jsonb ->> 'world_id') IS NOT NULL)",
+    "UPDATE memories SET scope_id = COALESCE("
+    "NULLIF(meta::jsonb ->> 'scope_id', ''), "
+    "CASE scope "
+    "WHEN 'conversation' THEN (meta::jsonb ->> 'conversation_id') "
+    "WHEN 'world' THEN COALESCE(meta::jsonb ->> 'world_id', 'world') "
+    "WHEN 'user_profile' THEN (meta::jsonb ->> 'user_id') "
+    "ELSE character_id END, '') "
+    "WHERE scope_id = ''",
+    "UPDATE memories SET source_trust = (meta::jsonb ->> 'source_trust') "
+    "WHERE (meta::jsonb ->> 'source_trust') IN "
+    "('user_authored', 'user_confirmed', 'extracted', 'imported', 'external')",
+    "UPDATE memories SET provenance_ref = (meta::jsonb ->> 'provenance_ref') "
+    "WHERE provenance_ref IS NULL "
+    "AND (meta::jsonb ->> 'provenance_ref') IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_memories_scope "
+    "ON memories(scope, scope_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_trust ON memories(source_trust)",
+    "ALTER TABLE memory_embeddings "
+    "ADD COLUMN IF NOT EXISTS embedding_dim INTEGER",
+    "ALTER TABLE memory_embeddings "
+    "ADD COLUMN IF NOT EXISTS index_version TEXT",
+    "UPDATE memory_embeddings SET index_version = 'json' "
+    "WHERE index_version IS NULL",
+)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -618,6 +711,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "updated_at DOUBLE PRECISION NOT NULL DEFAULT 0)",
     ),
     18: POSTGRES_V18_LORE,
+    19: POSTGRES_V19_MEMORY_TRUST,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -888,6 +982,31 @@ def _sqlite_up_v16(conn: SqliteMigrationConnection) -> None:
         conn.execute(statement)
 
 
+def _sqlite_up_v19(conn: SqliteMigrationConnection) -> None:
+    """Add only missing v19 columns, then always backfill and index.
+
+    SQLite has no ``ADD COLUMN IF NOT EXISTS``, and a replayed fixture - a
+    database whose ``schema_migrations`` was rolled back over a schema that
+    already carries some of the columns - would otherwise die on
+    "duplicate column name". Each ``ALTER`` is therefore conditional on
+    ``PRAGMA table_info``, and the backfill runs unconditionally because it is
+    idempotent by construction (``WHERE scope_id = ''`` and friends).
+    """
+
+    present = {
+        "memories": _sqlite_columns(conn, "memories"),
+        "memory_embeddings": _sqlite_columns(conn, "memory_embeddings"),
+    }
+    for statement in _V19_MEMORY_TRUST_STATEMENTS:
+        if statement.startswith("ALTER TABLE"):
+            parts = statement.split()
+            table, column = parts[2], parts[5]
+            if column in present.get(table, set()):
+                continue
+            present.setdefault(table, set()).add(column)
+        conn.execute(statement)
+
+
 def _sqlite_up_v15(conn: SqliteMigrationConnection) -> None:
     """Add only missing v15 columns, then always backfill and build tables.
 
@@ -1116,7 +1235,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1221,6 +1340,13 @@ STEPS: Tuple[Migration, ...] = (
         "lore entries",
         (MIGRATION_V18_LORE,),
         POSTGRES_MIGRATION_STEPS[LORE_MIGRATION_VERSION],
+    ),
+    Migration(
+        19,
+        "memory scope, trust and embedding identity",
+        (MIGRATION_V19_MEMORY_TRUST,),
+        POSTGRES_MIGRATION_STEPS[19],
+        sqlite_up=_sqlite_up_v19,
     ),
 )
 

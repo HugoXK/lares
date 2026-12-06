@@ -34,6 +34,13 @@ record.
   shorter older turn can win against a long recent one. The same sections and
   budget always produce the same allocation, and sections are ordered
   most-stable-first so a provider's prompt cache can match the prefix.
+- **Memory scope, trust and provenance are columns, not JSON lookups (#403)**:
+  migration `19` adds `memories.scope`, `scope_id`, `source_trust`,
+  `provenance_ref` and `memory_embeddings.embedding_dim`, `index_version`, with a
+  one-time backfill that derives them from `meta` so an existing database keeps its
+  meaning. A derivation cannot be indexed, cannot be `NOT NULL`, and changes when
+  someone edits `meta`; retrieval orders by scope, so the column is the honest
+  home. `scope_id = ''` marks a row that predates any owning id.
 
 - **A rule whose subject is gone is visible instead of silently inert (#421)**:
   `GET /v1/memories/do-not-remember` returns `subject_present` per rule and the
