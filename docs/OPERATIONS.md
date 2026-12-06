@@ -1050,6 +1050,22 @@ Reads are tenant-scoped and return `404` for another tenant's turn. A snapshot
 write failure emits `lares_retrieval_dropped_total{reason="write_failed"}` and
 never fails the chat turn.
 
+`lares audit turn <id>` joins the same two rows for one turn: the stored trace
+record (status, `prompt_hash`, spans, `prompt_preview`) and the retrieval
+snapshot, with `prompt_hash`/`trace_id` read from the trace. It is the single
+command that answers "what did this turn store, and what did retrieval put in
+front of the model". `--tenant` defaults to `default`, matching
+`auth.current_tenant()`; a missing turn and another tenant's turn both exit `2`
+with the same message, and candidate display text is resolved inside the
+requested tenant only. A turn whose snapshot was pruned or never written still
+prints its record: text says `retrieval   none stored`, `--json` reports
+`"retrieval": null`, and the exit code stays `0`.
+
+```bash
+lares audit turn conv_abc:3
+lares audit turn conv_abc:3 --tenant acme --json
+```
+
 ### Decisions
 
 `decision.recorded` events are the audit trail the application logs are not: one
@@ -1336,9 +1352,12 @@ against a signed, short-lived token so the confirmed set cannot drift.
 
 ### Bulk patch and delete
 
-`POST /v1/memories/bulk/preview` names explicit ids (no filter language: at
-most 400 ids, at most 200 matched) and returns the matched count, bounded
-samples/diffs, and a confirmation token (`BULK_CONFIRM_TTL=300s`). The token
+`POST /v1/memories/bulk/preview` names explicit ids (at most 400 ids, at most
+200 matched) and returns the matched count, bounded samples/diffs, and a
+confirmation token (`BULK_CONFIRM_TTL=300s`). `scope` and `scope_id` may narrow
+the ids to one scope: an id outside it is skipped exactly like an invisible one,
+and an unknown `scope` is `400`. `scope_id` must be a non-empty, unpadded string
+of at most 256 characters; a padded or over-long value is a `400`. The token
 pins the exact ids and a content hash per row, so nothing can widen the set
 after the user saw it and a relic written between preview and confirmation is
 not swept in. `PATCH`/`DELETE /v1/memories/bulk` take only that token and apply

@@ -952,7 +952,10 @@ def new_memory(kind: str, text: str, **kwargs: Any) -> Memory:
 
 
 def resolve_candidate_text(
-    repository: Any, candidates: Sequence[Dict[str, Any]]
+    repository: Any,
+    candidates: Sequence[Dict[str, Any]],
+    *,
+    tenant_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Attach display text to stored retrieval candidates from ``memories``.
 
@@ -964,16 +967,19 @@ def resolve_candidate_text(
     delete) reports ``text=None`` rather than resurrecting stored text: the
     retrieval row is evidence of the ranking, not a bypass around the live
     memory's status.
+
+    ``tenant_id`` is optional and additive: ``None`` keeps the offline read
+    used by callers without a request claim. A caller that knows its tenant
+    passes it so a snapshot naming another tenant's memory id cannot render
+    that tenant's body.
     """
 
     resolved: List[Dict[str, Any]] = []
     for candidate in candidates:
         row = dict(candidate)
         memory_id = str(row.get("memory_id") or "").strip()
-        # Retrieval snapshots were tenant-checked when they were recorded,
-        # and this helper is also used offline by the CLI: no request claim.
         memory = (
-            repository.get_memory(memory_id, tenant_id=None)
+            repository.get_memory(memory_id, tenant_id=tenant_id)
             if memory_id
             else None
         )

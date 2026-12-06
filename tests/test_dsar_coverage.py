@@ -161,6 +161,17 @@ def _seed(repo, tag: str):
         )
     )
     repo.save_embedding(memory, "test", [0.1, 0.2])
+    # #462: one grant on the subject's relic, held by somebody else. Erasing the
+    # subject must remove it, because a permission over a deleted relic is a
+    # permission with nothing behind it.
+    repo.grant_share(
+        tenant_id="default",
+        memory_id=memory,
+        grantee_kind="character",
+        grantee_id="chr-grantee-" + tag,
+        granted_by=user,
+        now=1.0,
+    )
     # P12a rows: the episode belongs to this conversation, one link names the
     # subject's memory, and one write decision judged that memory's candidate.
     repo.save_episode(

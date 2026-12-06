@@ -96,6 +96,9 @@ class MCPEndToEndTests(unittest.TestCase):
                         "query": "tea",
                         "top_k": 3,
                         "budget_tokens": 200,
+                        # The relic below is conversation-scoped: a search that
+                        # does not name its conversation must not see it (#457).
+                        "conversation_id": conversation["id"],
                     },
                 },
                 3,
@@ -124,6 +127,8 @@ class MCPEndToEndTests(unittest.TestCase):
                     "arguments": {
                         "character_id": character["id"],
                         "query": "Miso",
+                        # Written into this conversation on the step before.
+                        "conversation_id": conversation["id"],
                     },
                 },
                 5,

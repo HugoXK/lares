@@ -218,6 +218,10 @@ class MemoryWriteRouteTests(unittest.TestCase):
                 "character_id": self.character["id"],
                 "query": "jasmine tea evening",
                 "top_k": 1,
+                # The write above landed in this conversation, so the read
+                # names it: an id-less read is not served conversation relics
+                # (#457).
+                "conversation_id": self.conversation["id"],
             },
         )
         self.assertEqual(status, 200, retrieved)

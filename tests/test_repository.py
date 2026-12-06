@@ -59,55 +59,77 @@ class RepositoryContract:
         self.repo.delete_embeddings(["mem_1"])
         self.assertEqual(self.repo.get_embeddings(["mem_1"]), {})
 
-    # -- #459: one tenant's table must not mix incomparable vectors ----------
-    def _embedding_owner(self, character_id: str, tenant_id: str = "default") -> str:
-        """A stored memory whose character belongs to ``tenant_id``."""
-
-        self.repo.save_character(
-            {
-                "id": character_id,
-                "name": character_id,
-                "card": {},
-                "created_at": 1.0,
-                "tenant_id": tenant_id,
-            }
-        )
-        memory = new_memory(
-            "fact", f"{character_id} fact", meta={"character_id": character_id}
-        )
-        self.repo.save_memory(memory)
-        return memory.id
-
     def test_embedding_write_rejects_dim_mismatch(self):
-        owner = self._embedding_owner("chr_dim")
-        self.repo.save_embedding(owner, "model-a", [0.1, 0.2])
-        with self.assertRaises(EmbeddingDimensionMismatch):
-            self.repo.save_embedding(owner, "model-a", [0.1, 0.2, 0.3])
+        self.repo.save_memory(new_memory("fact", "dim", id="mem_dim_a"))
+        self.repo.save_memory(new_memory("fact", "dim", id="mem_dim_b"))
+        self.repo.save_embedding("mem_dim_a", "model-a", [0.1, 0.2])
+        with self.assertRaises(EmbeddingDimensionMismatch) as raised:
+            self.repo.save_embedding("mem_dim_b", "model-a", [0.1, 0.2, 0.3])
+        self.assertEqual(raised.exception.stored_dim, 2)
+        self.assertEqual(raised.exception.offered_dim, 3)
+        # A rejected write must not leave the row behind.
+        self.assertEqual(
+            self.repo.get_embeddings(["mem_dim_a"]), {"mem_dim_a": [0.1, 0.2]}
+        )
+        self.assertEqual(self.repo.get_embeddings(["mem_dim_b"]), {})
 
     def test_embedding_write_rejects_model_mismatch(self):
-        owner = self._embedding_owner("chr_model")
-        self.repo.save_embedding(owner, "model-a", [0.1, 0.2])
-        with self.assertRaises(EmbeddingDimensionMismatch):
-            self.repo.save_embedding(owner, "model-b", [0.1, 0.2])
+        self.repo.save_memory(new_memory("fact", "model", id="mem_model_a"))
+        self.repo.save_memory(new_memory("fact", "model", id="mem_model_b"))
+        self.repo.save_embedding("mem_model_a", "model-a", [0.1, 0.2])
+        with self.assertRaises(EmbeddingDimensionMismatch) as raised:
+            self.repo.save_embedding("mem_model_b", "model-b", [0.3, 0.4])
+        self.assertEqual(raised.exception.stored_model, "model-a")
+        self.assertEqual(raised.exception.offered_model, "model-b")
+        self.assertEqual(raised.exception.stored_dim, 2)
+        self.assertEqual(raised.exception.offered_dim, 2)
 
     def test_embedding_write_accepts_matching_identity(self):
-        owner = self._embedding_owner("chr_same")
-        self.repo.save_embedding(owner, "model-a", [0.1, 0.2])
-        # Same identity: the write replaces the vector, it does not conflict.
-        self.repo.save_embedding(owner, "model-a", [0.3, 0.4])
-        self.assertEqual(self.repo.get_embeddings([owner]), {owner: [0.3, 0.4]})
+        self.repo.save_embedding("mem_ok_a", "model-a", [0.1, 0.2])
+        self.repo.save_embedding("mem_ok_b", "model-a", [0.3, 0.4])
+        self.repo.save_embedding("mem_ok_a", "model-a", [0.5, 0.6])
+        self.assertEqual(
+            self.repo.get_embeddings(["mem_ok_a", "mem_ok_b"]),
+            {"mem_ok_a": [0.5, 0.6], "mem_ok_b": [0.3, 0.4]},
+        )
 
     def test_mismatch_message_names_stored_and_offered(self):
-        owner = self._embedding_owner("chr_msg")
-        self.repo.save_embedding(owner, "model-a", [0.1, 0.2])
-        with self.assertRaises(EmbeddingDimensionMismatch) as caught:
-            self.repo.save_embedding(owner, "model-b", [0.1, 0.2, 0.3])
-        message = str(caught.exception)
-        for value in ("model-a", "model-b", "2", "3"):
-            self.assertIn(value, message)
-        self.assertEqual(caught.exception.stored_model, "model-a")
-        self.assertEqual(caught.exception.stored_dim, 2)
-        self.assertEqual(caught.exception.offered_dim, 3)
+        self.repo.save_memory(new_memory("fact", "msg", id="mem_msg_a"))
+        self.repo.save_memory(new_memory("fact", "msg", id="mem_msg_b"))
+        self.repo.save_embedding("mem_msg_a", "model-a", [0.1] * 8)
+        with self.assertRaises(EmbeddingDimensionMismatch) as raised:
+            self.repo.save_embedding("mem_msg_b", "model-a", [0.1] * 16)
+        message = str(raised.exception)
+        self.assertIn("model-a", message)
+        self.assertIn("8", message)
+        self.assertIn("16", message)
+
+    def test_embedding_write_ignores_another_tenants_identity(self):
+        # A row another tenant wrote must not block this tenant's write: the
+        # identity is per tenant, and the path is meta.character_id (#459).
+        for character_id, tenant_id in (("char_a", "tenant-a"), ("char_b", "tenant-b")):
+            self.repo.save_character(
+                {
+                    "id": character_id,
+                    "name": character_id,
+                    "card": {},
+                    "created_at": 1.0,
+                    "tenant_id": tenant_id,
+                }
+            )
+        memory_a = new_memory("fact", "a", meta={"character_id": "char_a"})
+        memory_b = new_memory("fact", "b", meta={"character_id": "char_b"})
+        self.repo.save_memory(memory_a)
+        self.repo.save_memory(memory_b)
+        self.repo.save_embedding(memory_a.id, "model-a", [0.1, 0.2])
+        self.repo.save_embedding(memory_b.id, "model-b", [0.1, 0.2, 0.3, 0.4])
+        self.assertEqual(
+            self.repo.get_embeddings([memory_a.id, memory_b.id]),
+            {
+                memory_a.id: [0.1, 0.2],
+                memory_b.id: [0.1, 0.2, 0.3, 0.4],
+            },
+        )
 
     # -- #460: the exact scan over the stored vectors -------------------------
     def _seed_vectors(
@@ -204,15 +226,6 @@ class RepositoryContract:
         self.repo.save_memory(second)
         with self.assertRaises(EmbeddingDimensionMismatch):
             self.repo.save_embedding(second.id, "model-a", [0.1, 0.2, 0.3])
-
-    def test_embedding_identity_is_per_tenant(self):
-        mine = self._embedding_owner("chr_a", tenant_id="tenant-a")
-        theirs = self._embedding_owner("chr_b", tenant_id="tenant-b")
-        self.repo.save_embedding(mine, "model-a", [0.1, 0.2])
-        # Another tenant's identity is not this tenant's business.
-        self.repo.save_embedding(theirs, "model-b", [0.1, 0.2, 0.3, 0.4])
-        with self.assertRaises(EmbeddingDimensionMismatch):
-            self.repo.save_embedding(mine, "model-b", [0.1, 0.2, 0.3, 0.4])
 
     def test_lore_entries_replace_all_and_keep_activation_order(self):
         # #31 slice 1: one contract for in-memory, SQLite and (by inheritance)
@@ -1607,7 +1620,262 @@ class RepositoryContract:
         self.assertIsNotNone(self.repo.get_idempotency("k-u1"))
 
 
-class InMemoryRepositoryTests(RepositoryContract, unittest.TestCase):
+class ShareContract:
+    """The share API, asserted for every adapter that claims to store it.
+
+    A share is a permission, not a copy: the relic keeps its own scope and
+    owner, and this row only says who else may read it. That is why revocation
+    is asserted to hide the grant rather than to touch anything the grantee
+    could otherwise see.
+    """
+
+    def share_tenant(self) -> str:
+        # Derived from the test id so an adapter that is not reset between
+        # tests still starts from a tenant no other test has written.
+        return "t_" + self.id().rsplit(".", 1)[-1]
+
+    def seed_relic(self, tenant: str, memory_id: str, user_id: str = "u1") -> str:
+        """A relic in ``tenant``: a grant must name something that exists."""
+
+        character_id = "lar_" + memory_id
+        self.repo.save_character(
+            {
+                "id": character_id,
+                "name": "Share Keeper",
+                "card": {"name": "Share Keeper"},
+                "created_at": 1.0,
+                "tenant_id": tenant,
+            }
+        )
+        self.repo.save_memory(
+            new_memory(
+                "fact",
+                "a relic that may be granted",
+                id=memory_id,
+                created_at=1.0,
+                meta={"character_id": character_id, "user_id": user_id},
+            )
+        )
+        return character_id
+
+    def test_a_grant_refuses_a_relic_its_tenant_cannot_resolve(self):
+        # #477 security block, defect 2: a grant is a permission over a relic
+        # that exists in the caller's tenant. Without this check a typo mints a
+        # permission for a relic that was never written.
+        tenant = self.share_tenant()
+        fields = dict(
+            tenant_id=tenant,
+            memory_id="mem_absent",
+            grantee_kind="character",
+            grantee_id="c2",
+            granted_by="u1",
+            now=10.0,
+        )
+        with self.assertRaises(KeyError):
+            self.repo.grant_share(**fields)
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
+
+        # A relic that exists in another tenant is just as unresolvable here.
+        self.seed_relic(tenant + "_other", "mem_elsewhere")
+        fields["memory_id"] = "mem_elsewhere"
+        with self.assertRaises(KeyError):
+            self.repo.grant_share(**fields)
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant + "_other"), [])
+
+    def test_a_grant_never_moves_between_tenants(self):
+        # #477 security block, defect 1: the unique key is (relic, grantee), so
+        # a second tenant's grant used to rewrite ``tenant_id`` and take the row
+        # over. The tenant is part of a grant's identity: the write is refused
+        # and the owning tenant's row keeps its writer and its timestamp.
+        owner = self.share_tenant()
+        other = owner + "_other"
+        self.seed_relic(owner, "mem_owned")
+        self.repo.grant_share(
+            tenant_id=owner,
+            memory_id="mem_owned",
+            grantee_kind="character",
+            grantee_id="c2",
+            granted_by="u1",
+            now=1.0,
+        )
+        with self.assertRaises(KeyError):
+            self.repo.grant_share(
+                tenant_id=other,
+                memory_id="mem_owned",
+                grantee_kind="character",
+                grantee_id="c2",
+                granted_by="u2",
+                now=2.0,
+            )
+        owned = self.repo.list_shares(tenant_id=owner)
+        self.assertEqual(len(owned), 1)
+        self.assertEqual(owned[0]["tenant_id"], owner)
+        self.assertEqual(owned[0]["granted_by"], "u1")
+        self.assertEqual(owned[0]["granted_at"], 1.0)
+        self.assertEqual(self.repo.list_shares(tenant_id=other), [])
+
+    def test_deleting_a_relic_deletes_its_grants(self):
+        # #477 security block, defect 3: ``delete_memory`` is the relic's hard
+        # erase, and a permission over a relic that no longer exists must not
+        # outlive it — not even in the ``include_revoked`` audit view.
+        tenant = self.share_tenant()
+        self.seed_relic(tenant, "mem_doomed")
+        self.seed_relic(tenant, "mem_bystander")
+        for memory_id in ("mem_doomed", "mem_bystander"):
+            self.repo.grant_share(
+                tenant_id=tenant,
+                memory_id=memory_id,
+                grantee_kind="character",
+                grantee_id="c2",
+                granted_by="u1",
+                now=1.0,
+            )
+        self.assertTrue(self.repo.delete_memory("mem_doomed"))
+        self.assertEqual(
+            self.repo.list_shares(
+                tenant_id=tenant, memory_id="mem_doomed", include_revoked=True
+            ),
+            [],
+        )
+        self.assertEqual(
+            len(self.repo.list_shares(tenant_id=tenant, memory_id="mem_bystander")),
+            1,
+        )
+        with self.assertRaises(KeyError):
+            self.repo.grant_share(
+                tenant_id=tenant,
+                memory_id="mem_doomed",
+                grantee_kind="character",
+                grantee_id="c2",
+                granted_by="u1",
+                now=3.0,
+            )
+
+    def test_erasing_a_subject_removes_the_grants_they_made(self):
+        # #477 erase parity: ADR 0011 says the erased subject's shares go with
+        # them. In-memory already dropped the grants the subject made on
+        # another owner's relic; the SQL adapters kept that row, so the same
+        # erase left one permission behind there and none in memory.
+        tenant = self.share_tenant()
+        self.seed_relic(tenant, "mem_other_owner", user_id="u2")
+        self.repo.grant_share(
+            tenant_id=tenant,
+            memory_id="mem_other_owner",
+            grantee_kind="character",
+            grantee_id="c2",
+            granted_by="u1",
+            now=1.0,
+        )
+        self.repo.grant_share(
+            tenant_id=tenant,
+            memory_id="mem_other_owner",
+            grantee_kind="user",
+            grantee_id="u1",
+            granted_by="u2",
+            now=2.0,
+        )
+        erased = self.repo.hard_delete_user_data("u1")
+        self.assertGreaterEqual(erased.get("shares", 0), 1)
+        # The relic is another owner's, so it survives; only the grants go.
+        self.assertIsNotNone(
+            self.repo.get_memory("mem_other_owner", tenant_id=tenant)
+        )
+        self.assertEqual(
+            self.repo.list_shares(tenant_id=tenant, include_revoked=True), []
+        )
+
+    def test_a_grant_is_listed_for_its_grantee_and_its_tenant(self):
+        tenant = self.share_tenant()
+        self.seed_relic(tenant, "mem_share_1")
+        self.repo.grant_share(
+            tenant_id=tenant,
+            memory_id="mem_share_1",
+            grantee_kind="character",
+            grantee_id="c2",
+            granted_by="u1",
+            now=10.0,
+        )
+        rows = self.repo.list_shares(tenant_id=tenant)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["memory_id"], "mem_share_1")
+        self.assertEqual(rows[0]["grantee_kind"], "character")
+        self.assertEqual(rows[0]["grantee_id"], "c2")
+        self.assertEqual(rows[0]["granted_by"], "u1")
+        self.assertEqual(rows[0]["granted_at"], 10.0)
+        self.assertIsNone(rows[0]["revoked_at"])
+        # Narrowing by the grantee finds it; narrowing by someone else does not.
+        self.assertEqual(
+            len(self.repo.list_shares(tenant_id=tenant, grantee_id="c2")), 1
+        )
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant, grantee_id="c3"), [])
+        # Another tenant sees nothing, even for the same relic and grantee.
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant + "_other"), [])
+        self.assertEqual(
+            self.repo.list_shares(tenant_id=tenant, memory_id="mem_other"), []
+        )
+
+    def test_a_revoked_grant_is_hidden_and_a_re_grant_revives_one_row(self):
+        tenant = self.share_tenant()
+        self.seed_relic(tenant, "mem_share_2")
+        grant = dict(
+            tenant_id=tenant,
+            memory_id="mem_share_2",
+            grantee_kind="user",
+            grantee_id="u9",
+            granted_by="u1",
+        )
+        self.repo.grant_share(**grant, now=1.0)
+        self.assertTrue(self.revoke(**grant, now=2.0))
+        # A second revoke changes nothing and says so: the caller that lost a
+        # race is told its revoke was the no-op, not that it revoked.
+        self.assertFalse(self.revoke(**grant, now=3.0))
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
+        revoked = self.repo.list_shares(tenant_id=tenant, include_revoked=True)
+        self.assertEqual(len(revoked), 1)
+        self.assertEqual(revoked[0]["revoked_at"], 2.0)
+
+        # Re-granting revives the same row instead of accumulating one per
+        # grant cycle, so "who may read this" stays one answer per grantee.
+        self.repo.grant_share(**grant, now=4.0)
+        live = self.repo.list_shares(tenant_id=tenant)
+        self.assertEqual(len(live), 1)
+        self.assertIsNone(live[0]["revoked_at"])
+        self.assertEqual(live[0]["granted_at"], 4.0)
+        self.assertEqual(
+            len(self.repo.list_shares(tenant_id=tenant, include_revoked=True)), 1
+        )
+
+    def revoke(self, **grant) -> bool:
+        return self.repo.revoke_share(
+            tenant_id=grant["tenant_id"],
+            memory_id=grant["memory_id"],
+            grantee_kind=grant["grantee_kind"],
+            grantee_id=grant["grantee_id"],
+            now=grant.get("now"),
+        )
+
+    def test_a_share_refuses_a_grant_nobody_can_match(self):
+        tenant = self.share_tenant()
+        for kwargs in (
+            dict(grantee_kind="world", grantee_id="w1"),
+            dict(grantee_kind="character", grantee_id=""),
+            dict(grantee_kind="character", grantee_id="c2", memory_id=""),
+            dict(grantee_kind="character", grantee_id="c2", tenant_id=""),
+        ):
+            fields = dict(
+                tenant_id=tenant,
+                memory_id="mem_share_3",
+                granted_by="u1",
+            )
+            fields.update(kwargs)
+            with self.assertRaises(ValueError, msg=repr(fields)):
+                self.repo.grant_share(**fields)
+        # The refusals wrote nothing.
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
+
+
+class InMemoryRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
     def make_repo(self):
         return InMemoryRepository()
 
@@ -1656,7 +1924,7 @@ class InMemoryListMemoriesRaceTests(unittest.TestCase):
         self.assertTrue(any(text.startswith("live ") for text in texts))
 
 
-class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
+class SqliteRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
     def make_repo(self):
         return SqliteRepository(":memory:")
 
@@ -2385,10 +2653,24 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         return conn, migrations.SqliteMigrationConnection(conn.execute, run_script)
 
     def test_the_newest_step_is_the_memory_trust_step_on_both_dialects(self):
-        step = migrations.STEPS[-1]
+        # The dialect-parity assertions below were written for v19's ALTERs, so
+        # they keep pointing at it by name; the *newest* step is asserted
+        # separately, which is what catches a step registered on one ladder only.
+        step = next(
+            item
+            for item in migrations.STEPS
+            if item.name == "memory scope, trust and embedding identity"
+        )
+        self.assertEqual(step.version, 19)
+        newest = migrations.STEPS[-1]
         self.assertEqual(
-            (step.version, step.name),
-            (migrations.SCHEMA_VERSION, "memory scope, trust and embedding identity"),
+            (newest.version, newest.name),
+            (migrations.SCHEMA_VERSION, "memory shares"),
+        )
+        self.assertEqual(
+            len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
+            len(newest.statements[0].split(";")) - 1,
+            "v20 must run the same three statements on both dialects",
         )
         lore = next(item for item in migrations.STEPS if item.name == "lore entries")
         self.assertEqual(lore.version, 18)

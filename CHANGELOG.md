@@ -29,6 +29,22 @@ record.
   installed; without it the JSON path answers and nothing raises. No DDL: the
   stored column stays TEXT and the JSON literal is cast for the comparison, so
   a typed vector column remains a later migration.
+- **`lares audit turn <id>` reads one turn as a record plus its retrieval (#18, P16b)**:
+  the additive CLI subcommand joins the tenant-filtered `turn_traces` row with the
+  `turn_retrievals` snapshot for the same turn id, so one command shows what the
+  turn stored (status, `prompt_hash`, spans, `prompt_preview`) and the ranked
+  candidates with the same score breakdown `audit retrieval` prints. `--json`
+  returns `{"turn": ..., "retrieval": ...}`; text prints the trace then the
+  retrieval block, rendered by a helper shared with `audit retrieval` (whose
+  output a characterisation test now pins byte for byte). `--tenant` defaults to
+  `default`, matching `auth.current_tenant()`; a missing turn and another
+  tenant's turn both exit `2` with the same message, while a stored turn whose
+  snapshot was pruned still exits `0` with `retrieval: null`. Candidate display
+  text is resolved with the requested tenant (`resolve_candidate_text` gained an
+  optional `tenant_id` kwarg; its default `None` keeps the offline call
+  unchanged), so a corrupt snapshot naming another tenant's memory id renders
+  `text: null` instead of that tenant's body. No schema change; rollback is a
+  revert of the CLI and helper commits.
 
 - **The memory suite is the fifth release-gate suite (#24, 21a-2)**:
   `run_all_benchmarks()` now runs `run_memory_suite()` with the fixed

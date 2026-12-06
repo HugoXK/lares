@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -198,6 +199,256 @@ class TraceCliTests(unittest.TestCase):
     def test_audit_retrieval_missing_turn_exits_2(self):
         code, _ = self._run(["audit", "retrieval", "--turn", "missing:1"])
         self.assertEqual(code, 2)
+
+    def test_audit_retrieval_text_output_is_stable(self):
+        """Pin the rendered retrieval block byte for byte (#18 P16b).
+
+        ``audit turn`` shares this renderer with ``audit retrieval``; the
+        fixture's random turn id and its derived prompt hash are the only
+        volatile tokens, so normalising those two proves the refactor does
+        not move a single other character.
+        """
+
+        code, output = self._run(["audit", "retrieval", "--turn", self.turn_id])
+        self.assertEqual(code, 0)
+        rendered = output.replace(self.turn_id, "<turn>")
+        rendered = re.sub(r"(?m)^prompt hash .+$", "prompt hash <hash>", rendered)
+        self.assertEqual(
+            rendered,
+            "turn        <turn>\n"
+            "query hash  " + "q" * 64 + "\n"
+            "prompt hash <hash>\n"
+            "candidates  1 (selected 1, truncated no)\n"
+            "*  1 mem_cli      score=0.9000 jaccard=0.500 dense=n/a "
+            "trust=0.80 matched 1 query term\n",
+        )
+
+    def _other_tenant_turn(self) -> str:
+        """Create a real turn, retrieval snapshot, and memory in tenant other."""
+
+        from lares.auth import reset_principal, set_principal
+
+        token = set_principal({"tenant_id": "other", "user_id": "keeper"})
+        try:
+            repository = SqliteRepository(self.path)
+            app = App(repository=repository)
+            character = app.create_character(
+                {"name": "Other", "system_prompt": "You are Other."}
+            )
+            conversation = app.create_conversation(
+                {"character_id": character["id"], "user_id": "keeper"}
+            )
+            app.post_message(
+                conversation["id"], {"text": "I prefer OTHER-TENANT-MARKER-77 tea."}
+            )
+            app.post_message(conversation["id"], {"text": "Do I like tea?"})
+            key = turn_key(conversation["id"], 2)
+            repository.close()
+        finally:
+            reset_principal(token)
+        return key
+
+    def test_audit_turn_renders_record_and_retrieval(self):
+        code, output = self._run(["audit", "turn", self.turn_id])
+        self.assertEqual(code, 0)
+        self.assertIn(f"turn       {self.turn_id}", output)
+        self.assertIn("candidates  1", output)
+        self.assertIn("mem_cli", output)
+        self.assertIn("matched 1 query term", output)
+
+    def test_audit_turn_json_joins_record_and_snapshot(self):
+        code, output = self._run(["audit", "turn", self.turn_id, "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(output)
+        self.assertEqual(payload["turn"]["turn_id"], self.turn_id)
+        self.assertTrue(payload["turn"]["trace_id"])
+        self.assertEqual(payload["retrieval"]["turn_id"], self.turn_id)
+        self.assertEqual(
+            payload["retrieval"]["prompt_hash"], payload["turn"]["prompt_hash"]
+        )
+        self.assertEqual(payload["retrieval"]["candidates"][0]["memory_id"], "mem_cli")
+
+    def test_audit_turn_missing_turn_exits_2(self):
+        code, output = self._run(["audit", "turn", "missing:1"])
+        self.assertEqual(code, 2)
+        self.assertIn("turn not found", self.errors)
+        self.assertEqual(output, "")
+
+    def test_audit_turn_does_not_serve_a_foreign_tenant(self):
+        key = self._other_tenant_turn()
+        code, output = self._run(["audit", "turn", key])
+        self.assertEqual(code, 2)
+        self.assertIn("turn not found", self.errors)
+        self.assertNotIn("OTHER-TENANT-MARKER-77", output + self.errors)
+
+    def test_audit_turn_serves_the_named_tenant(self):
+        key = self._other_tenant_turn()
+        code, output = self._run(
+            ["audit", "turn", key, "--tenant", "other", "--json"]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(output)
+        self.assertEqual(payload["retrieval"]["turn_id"], key)
+        texts = [
+            candidate["text"]
+            for candidate in payload["retrieval"]["candidates"]
+            if candidate.get("text")
+        ]
+        self.assertTrue(any("OTHER-TENANT-MARKER-77" in text for text in texts))
+
+    def test_audit_turn_hides_a_foreign_memory_body_in_a_corrupt_snapshot(self):
+        """A snapshot in tenant A cannot surface tenant B's memory body."""
+
+        key = self._other_tenant_turn()
+        repository = SqliteRepository(self.path)
+        try:
+            source = repository.get_turn_retrieval(key, tenant_id="other")
+            self.assertIsNotNone(source)
+            repository.save_turn_retrieval(
+                {
+                    **source,
+                    "turn_id": "conv_corrupt:1",
+                    "tenant_id": "default",
+                    "conversation_id": None,
+                }
+            )
+            repository.save_turn_trace(
+                {
+                    "turn_id": "conv_corrupt:1",
+                    "trace_id": "a" * 32,
+                    "tenant_id": "default",
+                    "conversation_id": None,
+                    "turn": 1,
+                    "status": "ok",
+                    "spans": [],
+                    "prompt_hash": "p" * 64,
+                    "created_at": 1.0,
+                }
+            )
+        finally:
+            repository.close()
+        code, output = self._run(["audit", "turn", "conv_corrupt:1", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(output)
+        self.assertNotIn("OTHER-TENANT-MARKER-77", output)
+        self.assertTrue(payload["retrieval"]["candidates"])
+        self.assertTrue(
+            all(
+                candidate["text"] is None
+                for candidate in payload["retrieval"]["candidates"]
+            )
+        )
+
+    def test_audit_turn_without_snapshot_still_prints_the_record(self):
+        repository = SqliteRepository(self.path)
+        try:
+            repository.save_turn_trace(
+                {
+                    "turn_id": "conv_bare:1",
+                    "trace_id": "b" * 32,
+                    "tenant_id": "default",
+                    "conversation_id": None,
+                    "turn": 1,
+                    "status": "ok",
+                    "spans": [],
+                    "prompt_hash": "p" * 64,
+                    "created_at": 1.0,
+                }
+            )
+        finally:
+            repository.close()
+        code, output = self._run(["audit", "turn", "conv_bare:1"])
+        self.assertEqual(code, 0)
+        self.assertIn("conv_bare:1", output)
+        self.assertIn("retrieval   none stored", output)
+        code, output = self._run(["audit", "turn", "conv_bare:1", "--json"])
+        payload = json.loads(output)
+        self.assertIsNone(payload["retrieval"])
+
+    def test_audit_turn_does_not_read_a_foreign_tenants_retrieval_row(self):
+        """The snapshot read is tenant-filtered on its own (#468 B1).
+
+        The trace lives in ``default``, so a gate that only checks the trace
+        passes; the snapshot for the *same* turn id belongs to ``outpost``.
+        Dropping ``tenant_id=args.tenant`` from the snapshot read (R1 M5)
+        prints that tenant's query hash, memory id and score and exits 0.
+        """
+
+        key = "conv_tenant_scope:1"
+        foreign_hash = "c0ffee" * 10 + "c0ff"
+        repository = SqliteRepository(self.path)
+        try:
+            repository.save_turn_trace(
+                {
+                    "turn_id": key,
+                    "trace_id": "c" * 32,
+                    "tenant_id": "default",
+                    "conversation_id": None,
+                    "turn": 1,
+                    "status": "ok",
+                    "spans": [],
+                    "prompt_hash": "p" * 64,
+                    "created_at": 1.0,
+                }
+            )
+            repository.save_turn_retrieval(
+                {
+                    "turn_id": key,
+                    "tenant_id": "outpost",
+                    "user_id": "keeper",
+                    "conversation_id": None,
+                    "turn": 1,
+                    "query_hash": foreign_hash,
+                    "candidate_count": 1,
+                    "selected_count": 1,
+                    "truncated": False,
+                    "dense": False,
+                    "candidates": [
+                        {
+                            "memory_id": "mem_acme_foreign",
+                            "kind": "fact",
+                            "text": "outpost's ledger code",
+                            "text_truncated": False,
+                            "branch_id": "main",
+                            "source_turn": 0,
+                            "source_id": None,
+                            "status": "active",
+                            "rank": 1,
+                            "selected": True,
+                            "dropped_reason": None,
+                            "score": 0.9,
+                            "components": {
+                                "jaccard": 0.5,
+                                "dense": None,
+                                "graph": None,
+                                "relevance": 0.5,
+                                "importance": 0.5,
+                                "recency": 1.0,
+                                "trust": 0.8,
+                            },
+                            "matched_terms": ["ledger"],
+                            "reason": "matched 1 query term",
+                        }
+                    ],
+                    "created_at": 1.0,
+                    "updated_at": 1.0,
+                }
+            )
+        finally:
+            repository.close()
+
+        code, output = self._run(["audit", "turn", key])
+        self.assertEqual(code, 0)
+        self.assertIn("retrieval   none stored", output)
+        self.assertNotIn(foreign_hash, output + self.errors)
+        self.assertNotIn("mem_acme_foreign", output + self.errors)
+
+        code, output = self._run(["audit", "turn", key, "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(output)
+        self.assertIsNone(payload["retrieval"])
+        self.assertNotIn(foreign_hash, output + self.errors)
+        self.assertNotIn("mem_acme_foreign", output + self.errors)
 
     def test_audit_memory_lists_the_subjects_activity(self):
         code, output = self._run(
