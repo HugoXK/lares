@@ -89,7 +89,9 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[15]["checksum"],
             "d2754794fd813b4390276df830b59db995009a9596aa8703ded0141a9640a37c",
         )
-        self.assertEqual(SCHEMA_VERSION, 19)
+        # v19 (#403/#423) and v20 (#462, memory shares) move the head on; this
+        # pin exists so a new step is recorded deliberately.
+        self.assertEqual(SCHEMA_VERSION, 20)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):
