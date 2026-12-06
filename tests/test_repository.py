@@ -12,7 +12,7 @@ from unittest import mock
 from lares import migrations, repository
 from lares.errors import BadRequest
 from lares.lore import entries_from_card
-from lares.memory import new_memory
+from lares.memory import admit_write, new_memory
 from lares.postgres import PostgresRepository
 from lares.repository import (
     SCHEMA_VERSION,
@@ -229,6 +229,44 @@ class RepositoryContract:
         self.assertEqual(self.repo.list_memories("lar_1", "main")[0].text, "tea")
         self.assertEqual(len(self.repo.list_memories()), 3)
         self.assertIsNotNone(self.repo.get_memory(main.id, tenant_id=None))
+
+    def test_a_quarantined_relic_is_hidden_until_released(self):
+        # #21 21b: quarantine is a status, not a hidden flag, so every default
+        # read filters it out without a second condition, and ``include_all`` is
+        # the audit read that still finds it.
+        now = 1_800_000_000.0
+        character = "lar_q_" + self.id().rsplit(".", 1)[-1]
+        memory = new_memory(
+            "fact",
+            "Imported card.",
+            created_at=now,
+            meta={"character_id": character, "source_trust": "imported"},
+        )
+        admit_write(memory)
+        self.assertEqual(memory.status, "quarantined")
+        self.repo.save_memory(memory)
+
+        self.assertEqual(self.repo.list_memories(character), [])
+        self.assertEqual(self.repo.list_memories(character, as_of=now + 1), [])
+        audit = self.repo.list_memories(character, include_all=True)
+        self.assertEqual([row.id for row in audit], [memory.id])
+        self.assertEqual(audit[0].status, "quarantined")
+        historical = self.repo.list_memories(
+            character, include_all=True, as_of=now + 1
+        )
+        self.assertEqual([row.id for row in historical], [memory.id])
+
+        # The documented rollback (#21 21b): re-statusing the row to ``active``
+        # makes it behave like any other active relic, with the tier it was
+        # written under still frozen in ``meta``.
+        memory.release(confirmed_by="operator")
+        self.repo.save_memory(memory)
+        visible = self.repo.list_memories(character)
+        self.assertEqual([row.id for row in visible], [memory.id])
+        self.assertEqual(visible[0].meta["source_trust"], "imported")
+        self.assertEqual(
+            visible[0].meta["quarantine"]["confirmed_by"], "operator"
+        )
 
     def test_relationship_and_state(self):
         relationship = {

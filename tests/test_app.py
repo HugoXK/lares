@@ -102,6 +102,7 @@ class AppTests(unittest.TestCase):
                 "importance",
                 "recency",
                 "trust",
+                "trust_factor",
                 "weights",
                 "score",
             },

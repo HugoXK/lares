@@ -17,7 +17,7 @@ A **relic** is a memory with provenance. It is not a string in a vector index.
 | `branch_id` | the timeline it belongs to |
 | `source_turn` | the turn that produced it |
 | `source_id` | the message id, for provenance |
-| `status` | `active`, `superseded`, `tombstoned` |
+| `status` | `active`, `superseded`, `tombstoned`, `quarantined` |
 | `keywords` | token cache |
 | `parent_id` | fork lineage |
 | `meta` | tombstone reason, corrections, tags |
@@ -34,6 +34,13 @@ score = 0.60 * relevance
   CJK).
 - **importance**: the stored weight.
 - **recency**: `0.5 ** (age / half_life)`, default half-life 7 days.
+- **trust factor**: the total is multiplied by the relic's provenance tier
+  relative to the extractor baseline — `min(1, TRUST_SCORES[tier] / 0.8)`, so
+  `extracted`, `user_confirmed` and `user_authored` are `1.0`, `imported` is
+  `0.625` and `external` is `0.375`. A relic whose tier is `imported` or
+  `external` is written `quarantined` and only reaches retrieval after an
+  explicit `release()`; releasing it keeps the tier, so the weight still
+  applies.
 
 When a query embedding and per-relic embeddings are available, relevance
 becomes a hybrid:

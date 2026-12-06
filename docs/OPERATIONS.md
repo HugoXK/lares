@@ -1008,13 +1008,27 @@ prompt are never stored — only a SHA-256 `query_hash`; `prompt_hash` is read
 from the turn trace when the snapshot is served.
 
 Components are `jaccard`, `dense` (null without embeddings), `graph` (null
-until a graph signal exists), `importance`, `recency`, and `trust` (from
-`meta.source_trust`, default `extracted`), plus the weights and the final
-`score`. `matched_terms` lists the query tokens that occurred in the relic;
-`reason` is a one-line summary. `selected` and `dropped_reason`
-(`budget`, `top_k`, `window`) explain the context budget. Ranking arithmetic is
-unchanged from the pre-citation engine: `trust` is exposed, not folded into
-the score until P18's admission work.
+until a graph signal exists), `importance`, `recency`, `trust` (from
+`meta.source_trust`, default `extracted`), and `trust_factor`, plus the weights
+and the final `score`. `trust_factor` is the multiplier the ranker actually
+applies — `min(1, trust / 0.8)`, so `extracted`/`user_confirmed`/`user_authored`
+are `1.0`, `imported` is `0.625`, and `external` is `0.375` — and `score_raw`
+carries the unrounded value `score()` returns for the same relic. `matched_terms`
+lists the query tokens that occurred in the relic; `reason` is a one-line
+summary. `selected` and `dropped_reason` (`budget`, `top_k`, `window`) explain
+the context budget.
+
+A write from an `imported` or `external` source is stored with status
+`quarantined`, not `active`: the default store read and both the live and
+`as_of` ranking paths skip it, so it cannot reach a prompt or a historical
+view. `include_all=True` still returns it for audit, and `Memory.release()`
+promotes it to `active` while keeping its tier (and therefore its weight) and
+recording `confirmed_by` under `meta.quarantine`. Rolling back the feature means
+reverting the code and running `UPDATE memories SET status = 'active' WHERE
+status = 'quarantined'`: the status is a value of the existing column, so no
+schema step and no data loss are involved. An older binary that does not know
+the value refuses to load such a row, which is why the rollback statement runs
+before the old build does.
 
 Snapshots are capped at 200 candidates and 512 KiB per turn; a larger pool is
 marked `truncated`. Display text longer than 2000 characters is truncated at

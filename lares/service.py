@@ -119,6 +119,7 @@ from .memory import (
     Memory,
     WriteDecision,
     WritePlan,
+    admit_write,
     fork,
     memory_scope,
     memory_scope_id,
@@ -1525,11 +1526,23 @@ class App:
                 self._memories_changed(record.tenant_id)
             saved: List[Memory] = []
             for memory in plan.writes:
+                # Admission freezes the provenance tier before the row exists
+                # and quarantines a source nobody watched the user produce
+                # (#21 21b). ``plan_writes`` already did this for the extraction
+                # path; re-running it here is idempotent and keeps the rule on
+                # the boundary where the row is actually written.
+                admit_write(memory, source_turn=record.turn)
                 # A relic the pipeline claims came from this turn must carry
                 # the span it was read from (P08a). An adapter that breaks the
-                # contract costs that candidate, never the chat turn.
+                # contract costs that candidate, never the chat turn. A
+                # quarantined write is the one exception: nothing to point at
+                # means nothing can join retrieval, but the candidate is still
+                # stored for review instead of being silently dropped.
                 reason = evidence_error((memory.meta or {}).get("evidence"))
-                if reason is not None:
+                quarantined_without_evidence = (
+                    memory.status == "quarantined" and reason == "evidence_missing"
+                )
+                if reason is not None and not quarantined_without_evidence:
                     plan.decisions = [
                         decision
                         for decision in plan.decisions
@@ -1548,7 +1561,9 @@ class App:
                         )
                     )
                     continue
-                self.repo.save_memory(memory, require_evidence=True)
+                self.repo.save_memory(
+                    memory, require_evidence=not quarantined_without_evidence
+                )
                 self._memories_changed(record.tenant_id)
                 saved.append(memory)
             plan.writes[:] = saved

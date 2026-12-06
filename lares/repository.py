@@ -1706,10 +1706,13 @@ class InMemoryRepository:
             if branch is not None and memory.branch_id != branch:
                 continue
             if as_of is not None:
-                # A tombstone is a refusal, not a window: it hides the relic at
-                # every instant. ``include_all`` is the explicit "every status"
-                # read.
-                if not include_all and memory.status == "tombstoned":
+                # A tombstone and a quarantined write are refusals, not windows:
+                # both hide the relic at every instant. ``include_all`` is the
+                # explicit "every status" read.
+                if not include_all and memory.status in (
+                    "tombstoned",
+                    "quarantined",
+                ):
                     continue
                 if not memory.is_valid_at(as_of):
                     continue
@@ -3937,13 +3940,14 @@ class SqliteRepository:
             params.append(branch)
         if as_of is not None:
             # Read the store as it was at ``as_of``: a relic superseded later
-            # is eligible again, and one created later is not. A tombstone is a
-            # refusal, not a window, so it is excluded at every instant;
-            # ``include_all`` is the explicit "every status" read.
+            # is eligible again, and one created later is not. A tombstone and
+            # a quarantined write are refusals, not windows, so both are
+            # excluded at every instant; ``include_all`` is the explicit
+            # "every status" read.
             sql += " AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)"
             params.extend((float(as_of), float(as_of)))
             if not include_all:
-                sql += " AND status != 'tombstoned'"
+                sql += " AND status NOT IN ('tombstoned', 'quarantined')"
         elif not include_all:
             sql += " AND status = 'active'"
         sql += " ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, importance DESC"

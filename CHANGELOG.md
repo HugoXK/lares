@@ -5,6 +5,30 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A write from an untrusted source is quarantined, and the tier now moves the
+  score (#21, P18b)**: `Memory.status` gains `quarantined`. A candidate that
+  declares `imported` or `external` provenance is stored under that status and
+  skipped by the default `list_memories` read and by both the live and `as_of`
+  ranking paths — it reaches no prompt and no historical view — while
+  `include_all=True` still returns it for audit. Admission (`admit_write()`)
+  resolves the tier once and freezes it into `meta.source_trust` before the row
+  is saved, so the v19 column, the ranker and the quarantine decision use the
+  same key; a quarantined candidate cannot dedupe into, refresh, or supersede an
+  active relic, and an evidence-less untrusted candidate is stored for review
+  instead of being rejected (a candidate whose evidence contradicts its span is
+  still rejected). `Memory.release(confirmed_by=...)` promotes a row to `active`,
+  records who confirmed it under `meta.quarantine`, and keeps the tier.
+  Retrieval multiplies the score by `trust_factor = min(1, trust/0.8)` —
+  `extracted`/`user_confirmed`/`user_authored` are `1.0`, `imported` `0.625`,
+  `external` `0.375` — applied once inside the shared scoring path and published
+  as its own component; the default store ranks exactly as before and
+  CompanionBench v0/v1 output is byte-identical. No schema change: the status is
+  a value of the existing column, so the rollback is a revert plus
+  `UPDATE memories SET status='active' WHERE status='quarantined'` (an older
+  binary refuses the new value, so run it before the old build). The extractor
+  still does not call `extraction_payload()`; that is slice 21c. See
+  `docs/adr/0010-quarantine-and-trust-weight.md`.
+
 - **Untrusted text is wrapped in data delimiters before extraction (#21, P18a-2)**:
   `lares/untrusted.py` generates a per-payload sentinel and escapes sentinel-shaped
   sequences so content cannot close the block early (including a payload that

@@ -108,7 +108,7 @@ Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住�
 
 ### 有因果形状的记忆
 
-- **Relic，不是字符串。** 每条记忆都有类型（`fact`、`event`、`preference`、`promise`、`relationship`）、重要度、置信度、来源（turn 与 message）、分支和状态（`active`、`superseded`、`tombstoned`）。见 [`lares/memory.py`](lares/memory.py)。
+- **Relic，不是字符串。** 每条记忆都有类型（`fact`、`event`、`preference`、`promise`、`relationship`）、重要度、置信度、来源（turn 与 message）、分支和状态（`active`、`superseded`、`tombstoned`、`quarantined`）。见 [`lares/memory.py`](lares/memory.py)。
 - **写入流水线，不是盲插。** 抽取出的候选会去重，矛盾的偏好会被 supersede——"我更喜欢茶"会替换"我更喜欢咖啡"，而不是并存（`plan_writes`）。
 - **混合检索。** 相关性结合关键词重叠、CJK 字符 bigram 和可选向量；最终分数再加重要度与近因，并在硬性上下文预算（`max_chars`）内截断。
 - **分支隔离。** fork 以 copy-on-write 复制活跃记忆；rollback 将目标 turn 之后写入的记忆全部 tombstone。被放弃的未来不可达，而不是靠提示词藏起来。
@@ -170,7 +170,7 @@ Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住�
 - **重要度** 与 **置信度**；
 - **来源** —— 产生它的 turn 和 message；
 - **分支** —— 它所属的时间线；
-- **状态** —— `active`、`superseded` 或 `tombstoned`。
+- **状态** —— `active`、`superseded`、`tombstoned` 或 `quarantined`。来自不可信来源（`imported`、`external`）的 relic 以 `quarantined` 写入：保存待审、不参与检索，直到有人显式 release。
 
 检索使用混合分数：
 
@@ -178,9 +178,11 @@ Lares 是一个 **agent-native 陪伴引擎**。它让一个角色同时保住�
 relevance = 0.5 × 关键词或 bigram 重叠
           + 0.5 × cosine(query, relic)        # 仅当向量存在
 
-score     = 0.60 × relevance
+score     = (0.60 × relevance
           + 0.25 × importance
-          + 0.15 × recency
+          + 0.15 × recency) × trust_factor
+
+trust_factor = min(1, 信任层得分 / 0.8)   # extracted 为基准
 ```
 
 检索会执行 **上下文预算**（`max_chars`），并 touch 返回的记忆，让近因反映"被使用"而不是"存在过"。
