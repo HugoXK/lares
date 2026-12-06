@@ -27,6 +27,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     Iterator,
     List,
     Mapping,
@@ -240,6 +241,30 @@ CHARS_PER_TOKEN = 4
 # The scopes a turn may read, narrowed by the reader's own ids so one
 # conversation's relic cannot take another conversation's ranking slot (#404).
 TURN_SCOPES = ("conversation", "character", "user_profile", "world")
+
+# A read that names no reader still reads the character, its profile and the
+# world; it does not read a conversation, because it cannot say which one
+# (#457). ``None`` used to mean "no filter" here, contradicting
+# ``visible_in_scope``, whose docstring says an absent id is unknown, not all.
+READERLESS_SCOPES = tuple(
+    scope for scope in TURN_SCOPES if scope != "conversation"
+)
+
+
+def retrieval_reader(
+    scopes: Iterable[str],
+    conversation_id: Optional[str],
+    user_id: Optional[str],
+) -> str:
+    """The identity a warm retrieval entry belongs to.
+
+    The scope set alone is too coarse: every chat turn reads ``TURN_SCOPES``,
+    so without the ids two conversations would share one entry.
+    """
+
+    return "\x1f".join(
+        (",".join(scopes), conversation_id or "", user_id or "")
+    )
 
 # A servable scorer record must carry every field of the Grounding schema.
 GROUNDING_RECORD_FIELDS = frozenset(
@@ -898,6 +923,7 @@ class App:
         *,
         k: int,
         max_chars: int,
+        reader: str = "",
     ) -> Optional[CacheKey]:
         """The key for this retrieval, or ``None`` when the layer is off.
 
@@ -921,6 +947,7 @@ class App:
                     index_version=self.cache.index_version(tenant),
                     k=k,
                     max_chars=max_chars,
+                    reader=reader,
                 ),
             )
         except Exception:  # pragma: no cover - defensive
@@ -1042,13 +1069,16 @@ class App:
         scopes = (
             TURN_SCOPES
             if conversation_id is not None or user_id is not None
-            else None
+            else READERLESS_SCOPES
         )
+        # The warm entry is keyed by who asked, not only by what was asked: a
+        # pool cached for one reader must never answer for another (#457).
+        reader = retrieval_reader(scopes, conversation_id, user_id)
         key = (
             None
-            if candidates_out is not None or scopes is not None
+            if candidates_out is not None
             else self._retrieval_key(
-                character_id, branch, text, k=k, max_chars=max_chars
+                character_id, branch, text, k=k, max_chars=max_chars, reader=reader
             )
         )
         warm = self._cached_retrieval(key, character_id, branch, now)
@@ -2024,7 +2054,7 @@ class App:
         scopes = (
             TURN_SCOPES
             if conversation_id is not None or user_id is not None
-            else None
+            else READERLESS_SCOPES
         )
         selected, candidates = retrieve_with_candidates(
             pool,

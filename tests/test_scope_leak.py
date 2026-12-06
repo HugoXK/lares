@@ -71,3 +71,66 @@ class ServiceReaderIsolationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReaderlessReadTests(unittest.TestCase):
+    """#457: a read that names no reader must not read anyone's conversation.
+
+    ``scopes=None`` used to mean "no filter", so ``POST /v1/retrieve`` without
+    ids served every conversation's relics while the predicate's own docstring
+    said an absent id means unknown, not all.
+    """
+
+    def setUp(self):
+        self.app = App(repository=InMemoryRepository(), clock=lambda: NOW)
+        self.character = self.app.create_character(
+            {"name": "Aurelia", "card": {"name": "Aurelia"}}
+        )
+        self.here = scoped("conv-1", self.character["id"])
+        self.there = scoped("conv-2", self.character["id"])
+        self.world = new_memory(
+            "fact",
+            "the household keeps a ledger",
+            created_at=NOW,
+            meta={
+                "scope": "character",
+                "scope_id": self.character["id"],
+                "character_id": self.character["id"],
+            },
+        )
+        for memory in (self.here, self.there, self.world):
+            self.app.repo.save_memory(memory)
+
+    def _served(self, **extra):
+        payload = self.app.retrieve(
+            {
+                "character_id": self.character["id"],
+                "query": "ledger password",
+                **extra,
+            }
+        )
+        return [str(item["id"]) for item in payload["relics"]]
+
+    def test_an_id_less_read_serves_no_conversation_relic(self):
+        served = self._served()
+        self.assertNotIn(self.here.id, served)
+        self.assertNotIn(self.there.id, served)
+
+    def test_an_id_less_read_still_serves_character_relics(self):
+        # The narrowing is by scope, not a blanket refusal: a read with no
+        # conversation identity still answers from what the character owns.
+        self.assertIn(self.world.id, self._served())
+
+    def test_naming_the_conversation_still_serves_its_own_relic(self):
+        served = self._served(conversation_id="conv-1")
+        self.assertIn(self.here.id, served)
+        self.assertNotIn(self.there.id, served)
+
+    def test_retrieve_as_of_is_narrowed_the_same_way(self):
+        result = self.app.retrieve_as_of(
+            self.character["id"], "main", "ledger password", NOW
+        )
+        served = [str(memory["id"]) for memory in result["memories"]]
+        self.assertNotIn(self.here.id, served)
+        self.assertNotIn(self.there.id, served)
+        self.assertIn(self.world.id, served)

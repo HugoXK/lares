@@ -105,12 +105,19 @@ def retrieval_digest(
     index_version: int = 0,
     k: int = 4,
     max_chars: int = 800,
+    reader: str = "",
 ) -> str:
     """``sha256`` of everything that changes a retrieval result.
 
     The tenant is the first field for the same reason it is a separate field on
     :class:`CacheKey`; ``index_version`` is the tenant epoch from
     :meth:`Cache.index_version`, so a write retires the entries it invalidates.
+
+    ``reader`` names who is asking: the scope set plus the conversation and user
+    ids a read was narrowed to (#457). Two readers asking the same words get
+    different entries, so a pool cached for one cannot answer for another; the
+    empty string is the readerless read, which sees the character, profile and
+    world only.
 
     The digest deliberately carries no clock reading: an entry's staleness is
     bounded by its TTL (``CacheConfig.ttl`` / ``LARES_CACHE_TTL``), so a hit can
@@ -127,6 +134,7 @@ def retrieval_digest(
             str(int(index_version)),
             str(int(k)),
             str(int(max_chars)),
+            str(reader),
         ]
     ).encode("utf-8")
     return hashlib.sha256(material).hexdigest()

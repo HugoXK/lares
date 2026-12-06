@@ -62,6 +62,10 @@ TOOLS: Tuple[Dict[str, Any], ...] = (
                     "maximum": 20000,
                 },
                 "branch": {"type": "string", "minLength": 1},
+                # The reader: a search that names its conversation sees that
+                # conversation's relics; one that does not is served the
+                # character, profile and world only (#457).
+                "conversation_id": {"type": "string", "minLength": 1},
             },
             "required": ["character_id", "query"],
             "additionalProperties": False,
@@ -527,7 +531,7 @@ class MCPStdioServer:
                 "character_id": arguments["character_id"],
                 "query": arguments["query"],
             }
-            for key in ("top_k", "budget_tokens", "branch"):
+            for key in ("top_k", "budget_tokens", "branch", "conversation_id"):
                 if key in arguments:
                     body[key] = arguments[key]
             payload = self._request("POST", "/v1/retrieve", body)
