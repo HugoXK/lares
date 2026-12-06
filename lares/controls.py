@@ -55,8 +55,59 @@ FORGET_TOPIC_MAX_CANDIDATES = 200
 UNDO_POLICY = "tombstone-undo"
 UNDO_POLICY_VERSION = "1"
 
+# Credentials whose ``sub`` is a service identity rather than a person, so they
+# may name the subject they act for instead of being refused for it.
+_SERVICE_MODES = frozenset({"static", "api_key"})
+
 # Accepted but flagged, since it would suppress nearly all later facts.
 _BROAD_WORDS = frozenset({"all", "anything", "every", "everything", "my", "the", "you"})
+
+
+class PatternOwnerError(ValueError):
+    """A rule's subject key could not be derived from this principal."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        self.code = code
+        super().__init__(message or code)
+
+
+def pattern_owner(
+    principal: Optional[Mapping[str, Any]],
+    requested_user_id: Optional[str] = None,
+) -> str:
+    """The subject a do-not-remember rule belongs to - the only producer.
+
+    A rule is enforced against the subject that wrote it, so the key has to come
+    from the authenticated principal, never from a body the caller controls. The
+    write path and the rule routes both ask this function, so the rule row and
+    ``meta["user_id"]`` cannot disagree about who owns a memory.
+
+    ``requested_user_id`` exists for the credentials that legitimately speak for
+    somebody else: an ``admin``, and the service modes ``static`` and ``api_key``
+    (an operator token, whose ``sub`` is ``service`` or ``apikey:<id>`` and is
+    not a personal identity at all). A person - a session or OIDC principal -
+    naming another subject is a refusal, not a silent reassignment. With no
+    principal at all (auth disabled) the requested id is kept, and ``keeper`` is
+    the default - the same value the conversation path defaults to, so an
+    unauthenticated turn is consistent.
+    """
+
+    visitor = principal or {}
+    subject = str(visitor.get("sub") or "").strip()
+    requested = "" if requested_user_id is None else str(requested_user_id).strip()
+    if not subject:
+        return requested or "keeper"
+    if not requested or requested == subject:
+        return subject
+    roles = visitor.get("roles") or []
+    mode = str(visitor.get("mode") or "")
+    privileged = "admin" in roles or mode in _SERVICE_MODES
+    if privileged:
+        return requested
+    raise PatternOwnerError(
+        "subject_mismatch",
+        f"principal '{subject}' may not own rules for '{requested}'",
+    )
 
 
 def normalize_pattern(text: str) -> str:

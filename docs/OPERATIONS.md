@@ -1299,6 +1299,28 @@ lares bench --suite controls
 pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
 subject's rules and DSAR export includes a `patterns` section.
 
+Admission runs at conversation creation and on every turn, before anything is
+stored: a principal that may not speak for the conversation's `user_id` gets
+`403 subject_mismatch` and nothing is written - no conversation row, no
+`message.user` event, no message row, no memory row, no rule row, and
+`conversation.turn` is unchanged. On the turn path the check runs after the
+safety verdict, so a self-harm turn still gets its support reply. The
+write path runs the same admission for extraction work that builds no turn
+(an async worker), so a rule and the memories it governs cannot disagree about
+their subject.
+
+**Upgrade note (authentication enabled).** Before this change a rule was keyed
+by the `user_id` in the request body while memories were keyed by the
+conversation's `user_id` (default `keeper`). Conversations created under that
+behaviour can still carry `user_id=keeper`; a session or OIDC principal
+(`member`) may not own `keeper`, so each turn on such a conversation now fails
+with `403 subject_mismatch` instead of writing to another subject. There is no
+migration and none is planned: create the conversation under the principal
+(omit `user_id`, which now follows it) and the rule it creates will match. The
+static operator token (`LARES_TOKEN`, an admin principal) may still name another
+subject, so operator scripts are unaffected, and turning authentication off
+restores the old body-named behaviour.
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the

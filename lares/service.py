@@ -71,9 +71,11 @@ from .controls import (
     UNDO_POLICY,
     UNDO_POLICY_VERSION,
     UNDO_WINDOW_SECONDS,
+    PatternOwnerError,
     match_topic,
     normalize_pattern,
     pattern_matches,
+    pattern_owner,
     pattern_tokens,
     pattern_warning,
     restore_tombstone,
@@ -1216,7 +1218,8 @@ class App:
             turn=record.turn,
             source_id=record.source_id,
         )
-        patterns = self._patterns_for_user(record.user_id)
+        owner = self._admission_owner(record)
+        patterns = self._patterns_for_user(owner)
         kept: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
         for candidate in candidates:
@@ -1252,11 +1255,38 @@ class App:
             ),
             meta={
                 "character_id": record.character_id,
-                "user_id": record.user_id,
+                # The resolved subject, not the conversation id: the write and
+                # the rule that governs it must carry the same owner or the rule
+                # can never match.
+                "user_id": owner,
             },
         )
         plan.skipped.extend(rejected)
         return plan
+
+    def _admission_subject(self, user_id: str) -> str:
+        """The subject this turn may write as, or a 403 before anything runs.
+
+        The conversation's ``user_id`` is caller-supplied; the principal is not.
+        ``pattern_owner`` is the single producer of the subject, so write
+        admission and the rule routes cannot disagree about who owns a row.
+        """
+
+        try:
+            return pattern_owner(current_principal(), user_id)
+        except PatternOwnerError as exc:
+            raise ApiError(403, exc.code, str(exc)) from exc
+
+    def _admission_owner(self, record: ExtractionRecord) -> str:
+        """Write admission for one extraction record (see ``_admission_subject``).
+
+        Chat turns are admitted in ``_chat_prelude`` before the turn is
+        persisted. This stays as the write-path check for the extraction paths
+        that build a record without a prelude (the async worker), and for a
+        turn whose principal context differs from the one that admitted it.
+        """
+
+        return self._admission_subject(record.user_id)
 
     def _patterns_for_user(self, user_id: str) -> List[Dict[str, Any]]:
         list_patterns = getattr(self.repo, "list_memory_patterns", None)
@@ -1275,6 +1305,11 @@ class App:
     def _apply_plan(
         self, plan: WritePlan, record: ExtractionRecord
     ) -> Dict[str, Any]:
+        # Resolve the subject before the first row is written. On the chat path
+        # `_chat_prelude` has already admitted this turn; this check covers the
+        # record-based paths (async extraction) and must not fire after a
+        # memory row exists.
+        owner = self._admission_owner(record)
         collector = current_collector()
         span_context = (
             collector.span("memory.write", {"turn": record.turn})
@@ -1316,14 +1351,30 @@ class App:
             self._link_episode_memories(record, plan.writes)
             self._embed_and_store(plan.writes)
 
-            if plan.writes:
+            suppressed = sorted(
+                (
+                    {
+                        "pattern_id": str(item.get("pattern_id") or ""),
+                        "text_hash": str(item.get("text_hash") or ""),
+                    }
+                    for item in plan.skipped
+                    if item.get("reason") == "do_not_remember"
+                ),
+                key=lambda entry: (entry["pattern_id"], entry["text_hash"]),
+            )
+            if plan.writes or suppressed:
+                payload: Dict[str, Any] = {
+                    "user_id": owner,
+                    "ids": [memory.id for memory in plan.writes],
+                    "turn": record.turn,
+                }
+                if suppressed:
+                    # Rule ids and hashes, never the candidate text: the point
+                    # of the rule is that the text is not kept.
+                    payload["suppressed"] = suppressed
                 self._append_event(
                     "memory.written",
-                    {
-                        "user_id": record.user_id,
-                        "ids": [memory.id for memory in plan.writes],
-                        "turn": record.turn,
-                    },
+                    payload,
                     session_id=record.conversation_id,
                 )
                 self._record_decisions(plan.writes, record)
@@ -1944,10 +1995,19 @@ class App:
     # ------------------------------------------------------------ conversations
     def create_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         character = self._require_character(str(payload.get("character_id") or ""))
+        # An omitted owner follows the principal, so the common case (a
+        # signed-in member who never names a user) produces a conversation the
+        # write path can admit. An explicit id is admitted here, before the row
+        # exists: this is the only other place a caller-chosen string becomes a
+        # stored subject, and leaving it to the first turn would store the row
+        # and then refuse every message into it.
+        owner = self._admission_subject(
+            str(payload.get("user_id") or pattern_owner(current_principal()))
+        )
         conversation = {
             "id": "conv_" + uuid.uuid4().hex[:12],
             "character_id": character["id"],
-            "user_id": str(payload.get("user_id") or "keeper"),
+            "user_id": owner,
             "branch_id": "main",
             "parent_id": None,
             "turn": 0,
@@ -2150,7 +2210,7 @@ class App:
         payload: Dict[str, Any],
         now: float,
     ) -> Dict[str, Any]:
-        """Shared chat-path prelude: validate, screen, persist the user turn."""
+        """Shared chat-path prelude: validate, screen, admit, persist the turn."""
 
         conversation = self._require_conversation(conversation_id)
         character = self._require_character(conversation["character_id"])
@@ -2182,6 +2242,11 @@ class App:
         # turn a self-harm message away. Everything else is gated before the
         # turn is persisted, so a 402 leaves no dangling user message.
         if verdict["action"] != "support":
+            # Admission control runs after the safety verdict and before the
+            # turn is persisted (#356): a principal that may not speak for this
+            # conversation's subject is refused with no new turn, message or
+            # event, and a self-harm turn still gets its reply above.
+            self._admission_subject(conversation["user_id"])
             self._check_budget(conversation, character, now)
 
         history = self._history(conversation_id)
@@ -4698,12 +4763,17 @@ class App:
 
     # ------------------------------------------------------- do-not-remember
     def _pattern_owner(self, payload: Optional[Dict[str, Any]] = None) -> str:
-        subject = current_principal().get("sub")
-        if subject:
-            return str(subject)
-        if payload is not None and payload.get("user_id"):
-            return str(payload["user_id"])
-        return "keeper"
+        """A rule's subject, via the single producer in ``controls``.
+
+        Delegation rather than a second copy: the rule routes and the write path
+        must not be able to disagree about which subject a rule belongs to.
+        """
+
+        requested = None if payload is None else payload.get("user_id")
+        try:
+            return pattern_owner(current_principal(), requested)
+        except PatternOwnerError as exc:
+            raise ApiError(403, exc.code, str(exc)) from exc
 
     def create_do_not_remember(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         pattern = require_str(

@@ -5,6 +5,26 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A do-not-remember rule is owned by its principal, not by the request
+  body (#356)**: rule routes stored whatever `user_id` the body named while the write path
+  keyed memories by the conversation's `user_id` (default `keeper`), so a member's rule
+  could match nothing. `lares/controls.py::pattern_owner()` is now the single producer of
+  a rule's subject — the authenticated `sub`, with `admin` and the service modes
+  `static`/`api_key` allowed to name another subject and a member refused with `403
+  subject_mismatch` before any row is written. Write admission resolves the same key, and
+  a suppression is reported on `memory.written` as `suppressed` (rule id and text hash,
+  never the text). Admission runs at conversation creation and before the turn is
+  persisted, so a refused create or turn leaves no row, no `message.user` event and no
+  change to `conversation.turn`; a safety support turn is answered before admission is
+  considered. **Upgrade:** with authentication enabled, a conversation created before this
+  release that still carries `user_id=keeper` is refused with `403 subject_mismatch` for a
+  session member, because the member may not own another subject's writes. Start a
+  conversation under the principal instead (or keep using the static operator token, which
+  is privileged); there is no data migration for `conversation.user_id`. See
+  `docs/OPERATIONS.md`, "Do not remember". An API key is a tenant credential, not a
+  per-user one: it may name any subject in its own tenant, so key holders hold the
+  tenant's scope (ADR 0003, addendum 2).
+
 - **Evidence gate now fails closed when the runner has no key (#351)**: the
   `audit:required` gate used to exit 0 with `evidence gate: skip (key)` on a
   runner without `LARES_EVIDENCE_KEY`, so a green `evidence` check proved that

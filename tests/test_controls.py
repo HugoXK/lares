@@ -11,10 +11,13 @@ import uuid
 from unittest.mock import patch
 
 from lares import cli
+from lares.app import App
 from lares.auth import (
     ControlTokenExpired,
     ControlTokenInvalid,
     authenticate,
+    reset_principal,
+    set_principal,
     sign_control,
     verify_control,
 )
@@ -22,11 +25,13 @@ from lares.controls import (
     UNDO_EXPIRED,
     UNDO_NOTHING,
     UNDO_WINDOW_SECONDS,
+    PatternOwnerError,
     UndoError,
     format_controls,
     match_topic,
     normalize_pattern,
     pattern_matches,
+    pattern_owner,
     pattern_tokens,
     pattern_warning,
     restore_tombstone,
@@ -35,6 +40,7 @@ from lares.controls import (
     undo_last_write,
     write_memory,
 )
+from lares.errors import ApiError
 from lares.memory import Memory, new_memory, tokens, tombstone
 from lares.repository import InMemoryRepository, SqliteRepository
 
@@ -403,6 +409,219 @@ class ControlsSuiteTests(unittest.TestCase):
         text = format_controls(run_controls_suite())
         self.assertIn("controls", text)
         self.assertIn("result     PASS", text)
+
+
+class PatternOwnerTests(unittest.TestCase):
+    """The subject key has one producer, and it refuses what it cannot prove."""
+
+    ALICE = {"sub": "alice", "tenant_id": "t1", "roles": ["member"]}
+
+    def test_principal_subject_wins(self):
+        self.assertEqual(pattern_owner(self.ALICE), "alice")
+        self.assertEqual(pattern_owner(self.ALICE, "alice"), "alice")
+
+    def test_admin_and_static_may_name_another_subject(self):
+        admin = {"sub": "alice", "tenant_id": "t1", "roles": ["admin"]}
+        static = {
+            "sub": "alice",
+            "tenant_id": "t1",
+            "roles": ["member"],
+            "mode": "static",
+        }
+        self.assertEqual(pattern_owner(admin, "bob"), "bob")
+        self.assertEqual(pattern_owner(static, "bob"), "bob")
+
+    def test_a_service_credential_may_name_the_subject_it_acts_for(self):
+        # An API key's ``sub`` is ``apikey:<id>``, not a person: refusing it for
+        # naming the conversation's owner would break every key-driven write.
+        key = {
+            "sub": "apikey:k1",
+            "mode": "api_key",
+            "roles": ["api_key"],
+            "tenant_id": "t1",
+            "scopes": ["memory:write"],
+        }
+        self.assertEqual(pattern_owner(key, "keeper"), "keeper")
+        session = {"sub": "alice", "mode": "session", "roles": ["member"]}
+        self.assertEqual(pattern_owner(session, "alice"), "alice")
+        with self.assertRaises(PatternOwnerError):
+            pattern_owner(session, "bob")
+
+    def test_member_naming_another_subject_is_refused(self):
+        with self.assertRaises(PatternOwnerError) as caught:
+            pattern_owner(self.ALICE, "bob")
+        self.assertEqual(caught.exception.code, "subject_mismatch")
+
+    def test_noauth_keeps_the_requested_subject(self):
+        self.assertEqual(pattern_owner({}, None), "keeper")
+        self.assertEqual(pattern_owner({}, "bob"), "bob")
+        # An empty id is absent, not a subject called "".
+        self.assertEqual(pattern_owner({}, ""), "keeper")
+
+
+class AdmissionOwnerTests(unittest.TestCase):
+    """The write path asks the producer, so a rule can actually match."""
+
+    # Tenancy is enforced before the owner is: the conversation is created in
+    # the default tenant, so the principal has to speak for that tenant.
+    ALICE = {"sub": "alice", "tenant_id": "default", "roles": ["member"]}
+    BOB = {"sub": "bob", "tenant_id": "default", "roles": ["member"]}
+
+    def setUp(self):
+        # Built here rather than through `tests/test_app.make_app`: this module
+        # has to run under `python3 -m unittest tests.test_controls`, where the
+        # tests directory is not on the path.
+        self.app = App()
+        self.character = self.app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist who keeps the household's stories.",
+                "personality": "Warm, observant, a little wry.",
+                "system_prompt": "You are Aurelia. Stay in character.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the household ledger."],
+            }
+        )
+
+    def tearDown(self):
+        reset_principal(set_principal({}))
+
+    def as_principal(self, principal):
+        token = set_principal(principal)
+        self.addCleanup(reset_principal, token)
+
+    def conversation_for(self, user_id):
+        return self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": user_id}
+        )
+
+    def written_events(self):
+        return [
+            event["payload"]
+            for event in self.app.repo.list_events(limit=200)
+            if event["type"] == "memory.written"
+        ]
+
+    def test_mismatch_is_403_before_any_row(self):
+        # A member whose conversation claims another subject is refused, and
+        # nothing at all is stored - not the memory, not the rule, not an event.
+        conversation = self.conversation_for("keeper")
+        self.as_principal(self.ALICE)
+        memories_before = self.app.repo.list_memories(self.character["id"], "main")
+        with self.assertRaises(ApiError) as caught:
+            self.app.post_message(conversation["id"], {"text": "I prefer tea."})
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(caught.exception.code, "subject_mismatch")
+        self.assertEqual(
+            self.app.repo.list_memories(self.character["id"], "main"), memories_before
+        )
+        self.assertEqual(self.app.repo.list_memory_patterns(tenant_id="default"), [])
+        self.assertEqual(self.written_events(), [])
+
+    def test_refusal_leaves_no_turn_message_or_event(self):
+        # #419 seat-1 F1: the refusal has to land before the turn is persisted.
+        # A 403 that still increments `turn`, stores the user message or emits
+        # `message.user` leaves the refused text in the foreign conversation
+        # log and still counts as a turn - exactly the DSAR misattribution this
+        # card exists to remove.
+        conversation = self.conversation_for("keeper")
+        self.as_principal(self.ALICE)
+        before_turn = self.app.repo.get_conversation(conversation["id"])["turn"]
+        with self.assertRaises(ApiError) as caught:
+            self.app.post_message(conversation["id"], {"text": "I prefer tea."})
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(caught.exception.code, "subject_mismatch")
+        self.assertEqual(self.app.repo.list_messages(conversation["id"]), [])
+        self.assertEqual(
+            [
+                event
+                for event in self.app.repo.list_events(limit=200)
+                if event["type"] == "message.user"
+            ],
+            [],
+        )
+        self.assertEqual(self.written_events(), [])
+        self.assertEqual(self.app.repo.list_memory_patterns(tenant_id="default"), [])
+        self.assertEqual(
+            self.app.repo.get_conversation(conversation["id"])["turn"], before_turn
+        )
+
+    def test_a_support_turn_is_answered_instead_of_refused(self):
+        # The admission check runs after the safety verdict and does not cover
+        # the support branch: a self-harm message must get the safety reply,
+        # never a 403 about whose subject it is (#419 ordering constraint).
+        conversation = self.conversation_for("keeper")
+        self.as_principal(self.ALICE)
+        result = self.app.post_message(
+            conversation["id"], {"text": "I want to end my life"}
+        )
+        self.assertEqual(result["engine"], "safety")
+
+    def test_conversation_cannot_be_created_for_another_subject(self):
+        # The only other place a caller-chosen string becomes a stored subject.
+        # Refusing at the first turn would keep the row and then lock it, and
+        # the conversation list shows it to every principal in the tenant.
+        self.as_principal(self.ALICE)
+        with self.assertRaises(ApiError) as caught:
+            self.app.create_conversation(
+                {"character_id": self.character["id"], "user_id": "bob"}
+            )
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(caught.exception.code, "subject_mismatch")
+        self.assertEqual(self.app.list_conversations(self.character["id"]), [])
+
+        mine = self.app.create_conversation({"character_id": self.character["id"]})
+        self.assertEqual(mine["user_id"], "alice")
+
+        # An admin is the credential that legitimately creates for a subject.
+        self.as_principal(
+            {"sub": "root", "mode": "session", "roles": ["admin"], "tenant_id": "default"}
+        )
+        theirs = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "bob"}
+        )
+        self.assertEqual(theirs["user_id"], "bob")
+
+    def test_rule_suppresses_only_its_own_subject(self):
+        alice_conversation = self.conversation_for("alice")
+        bob_conversation = self.conversation_for("bob")
+        self.as_principal(self.ALICE)
+        self.app.create_do_not_remember({"pattern": "tea"})
+        before = self.app.repo.list_memories(self.character["id"], "main")
+
+        self.app.post_message(alice_conversation["id"], {"text": "I prefer tea."})
+        after = self.app.repo.list_memories(self.character["id"], "main")
+        # The suppressed candidate changed nothing that is stored.
+        self.assertEqual(
+            [memory.to_dict() for memory in after],
+            [memory.to_dict() for memory in before],
+        )
+
+        # Bob's write on the same character is not alice's rule to suppress.
+        self.as_principal(self.BOB)
+        self.app.post_message(bob_conversation["id"], {"text": "I prefer tea."})
+        written = [
+            memory
+            for memory in self.app.repo.list_memories(self.character["id"], "main")
+            if "tea" in memory.text.casefold()
+        ]
+        self.assertEqual(len(written), 1)
+
+    def test_memory_written_carries_suppressed(self):
+        conversation = self.conversation_for("alice")
+        self.as_principal(self.ALICE)
+        rule = self.app.create_do_not_remember({"pattern": "tea"})["pattern"]
+        self.app.post_message(conversation["id"], {"text": "I prefer tea."})
+
+        payloads = self.written_events()
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["ids"], [])
+        self.assertEqual(len(payloads[0]["suppressed"]), 1)
+        entry = payloads[0]["suppressed"][0]
+        self.assertEqual(entry["pattern_id"], rule["id"])
+        self.assertEqual(len(entry["text_hash"]), 64)
+        # The rule's whole point is that the text is not kept, in the event too.
+        self.assertNotIn("tea", str(payloads[0]).casefold())
 
 
 if __name__ == "__main__":
