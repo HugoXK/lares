@@ -12,7 +12,6 @@ from lares.cli import main
 
 RESULTS = {
     "companionbench": {"passed": True},
-    "memory": {"passed": True},
     "adversarial": {
         "passed": True,
         "cases": [{"id": "a", "passed": True}, {"id": "b", "passed": True}],
@@ -23,6 +22,13 @@ RESULTS = {
     },
     "long-horizon": {"passed": True, "turns": 200},
 }
+
+# This fixture has to cover every *gated* category, and that set belongs to the
+# code, not to this file: a suite added to ``CATEGORY_THRESHOLDS`` joins the
+# fixture as a passing boolean row instead of needing another hand-written
+# literal here (#24 amendment 4).
+for _gated in bench_report.CATEGORY_THRESHOLDS:
+    RESULTS.setdefault(_gated, {"passed": True})
 
 
 def _run(argv):
@@ -57,6 +63,13 @@ def _gate(baseline, current=None, extra=()):
 
 
 class GateTests(unittest.TestCase):
+    def test_the_fixture_covers_every_gated_category(self):
+        self.assertGreaterEqual(
+            set(RESULTS), set(bench_report.CATEGORY_THRESHOLDS),
+            "RESULTS must carry a row for every gated category; a new suite "
+            "joins by adding its shape here, not by editing a count literal",
+        )
+
     def test_clean_current_passes_with_all_four_values(self):
         path = _write(_report())
         code, out, _ = _gate(path)

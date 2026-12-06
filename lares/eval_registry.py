@@ -22,7 +22,10 @@ too); a suite whose run was never recorded is left out rather than printed with
 ``last_value = None``, which would look like a measurement. Standalone suites
 outside the pinned baseline (``bench calibrate``) are therefore not listed —
 recording their runs is a separate change. The memory suite joined the gated
-set in 21a-2, so it is listed like the other four.
+set in 21a-2, so it is listed like the other four; its row's ``commit`` and
+``last_value`` come from the baseline that slice generated from its own diff on
+``aefb393d`` (that tree, not a merge commit — a merge sha cannot contain the
+numbers before it exists), and the gate's fixed seed is ``MEMORY_GATE_SEED``.
 """
 
 import hashlib

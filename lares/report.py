@@ -313,17 +313,16 @@ def category_scores(report: Dict[str, Any]) -> Dict[str, float]:
 def _suite_score(value: Any) -> float:
     """Score a suite that has no dedicated rule above, without inventing data.
 
-    A suite's own ``passed`` flag is the verdict; when the report only carries
-    item counts, the fraction of passing items is the best available measure. A
-    suite that states neither scores ``0.0`` so that a malformed row cannot buy
-    a pass by omission.
+    Measured items beat the aggregate flag: when a suite publishes a ``cases``
+    list (or per-language items), the fraction of passing items is the score, so
+    a report cannot claim ``passed: true`` over a failing case. A suite that
+    publishes no items falls back to its own ``passed`` flag, and one that
+    states neither scores ``0.0`` so that a malformed row cannot buy a pass by
+    omission.
     """
 
     if not isinstance(value, dict):
         return 0.0
-    passed = value.get("passed")
-    if isinstance(passed, bool):
-        return 1.0 if passed else 0.0
     items = value.get("cases")
     if not isinstance(items, list):
         languages = value.get("languages")
@@ -334,7 +333,8 @@ def _suite_score(value: Any) -> float:
             for item in items
         ]
         return sum(1 for flag in flags if flag) / len(flags)
-    return 0.0
+    passed = value.get("passed")
+    return 1.0 if passed is True else 0.0
 
 
 def parse_thresholds(text: Optional[str]) -> Dict[str, float]:
@@ -422,6 +422,31 @@ def format_gate(rows: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _memory_gate_block(report: Dict[str, Any]) -> Dict[str, Any]:
+    """The memory suite's gated row: self-describing and scored by case.
+
+    The suite's own report groups cases under ``categories``; the gate compares
+    suites through :func:`_suite_score`, which scores a published ``cases`` list
+    by the fraction that passed. Flattening the two categories here (and
+    publishing ``checks``) means the gate's memory number is a ratio of real
+    cases, not the suite's aggregate ``passed`` flag, and a reader of the
+    baseline can see which case moved it (#24 amendment 1/2).
+    """
+
+    cases = []
+    for category in ("single_hop", "abstention"):
+        for case in report["categories"][category]["cases"]:
+            cases.append({
+                "id": case["id"],
+                "category": category,
+                "passed": bool(case["passed"]),
+            })
+    block = dict(report)
+    block["checks"] = len(cases)
+    block["cases"] = cases
+    return block
+
+
 def run_all_benchmarks(
     holdout: Optional[float] = None,
     seed: Optional[int] = None,
@@ -458,7 +483,7 @@ def run_all_benchmarks(
         },
         "multilingual": run_multilingual_suite(multilingual_cases),
         "long-horizon": run_long_horizon(),
-        "memory": run_memory_suite(seed=MEMORY_GATE_SEED),
+        "memory": _memory_gate_block(run_memory_suite(seed=MEMORY_GATE_SEED)),
     }
     return build_report(
         results, key=os.environ.get("LARES_BENCH_SIGNING_KEY") or None, holdout=block
@@ -487,7 +512,4 @@ def format_report_envelope(report: Dict[str, Any]) -> str:
         "multilingual: %s" % ("PASS" if results["multilingual"].get("passed") else "FAIL"),
         "long-horizon: %s" % ("PASS" if results["long-horizon"].get("passed") else "FAIL"),
     ]
-    memory = results.get("memory")
-    if isinstance(memory, dict):
-        lines.append("memory: %s" % ("PASS" if memory.get("passed") else "FAIL"))
     return "\n".join(lines)

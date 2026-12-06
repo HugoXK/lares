@@ -514,9 +514,13 @@ puts the report under the `memory` key of the envelope, `benchmarks/thresholds.j
 gates it at `1.0`, and `benchmarks/pinned-baseline.json` records its score — so
 `make bench-gate` prints a `memory PASS/FAIL measured=… baseline=… threshold=…
 delta=…` row next to the four older suites and a memory regression exits `1` with
-`regression: memory`. The gate seed is a constant, not a CLI flag, so the same
-4-session/46-turn/58-check world is measured on every run and two runs are
-byte-identical (no wall clock is read on this path). The row costs ~0.1s locally,
+`regression: memory`. The block self-describes its `seed`, `turns` (46),
+`sessions` (4) and `checks` (58) and publishes a flat `cases` list of
+`{id, category, passed}`, so the gate's number is the fraction of passing cases
+rather than the suite's aggregate flag: a report can no longer say `passed: true`
+over a red case. The gate seed is a constant, not a CLI flag, so the same world
+is measured on every run; two `run_all_benchmarks()` calls return the identical
+`content_hash` (no wall clock is read on this path). The row costs ~0.3s locally,
 well inside the gate's budget. `--holdout` still does not partition memory (it is
 not in `holdout.PARTICIPATING`), so the gate always measures the whole world.
 `make ci` continues to run the suite through the full test suite as well.

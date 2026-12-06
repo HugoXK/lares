@@ -10,11 +10,18 @@ record.
   `MEMORY_GATE_SEED = 20261206` under the `memory` results key, so
   `make bench-gate` prints a `memory PASS/FAIL measured=… baseline=… threshold=…
   delta=…` row next to the untouched four and a memory regression exits `1` with
-  `regression: memory`. The row is the full 58-check world (4 sessions, 46 turns
-  at that seed, ~0.1s), deterministic to the byte because the suite reads no
-  clock and takes no CLI seed from the gate; two consecutive runs share one
-  content hash. `benchmarks/thresholds.json` and `benchmarks/pinned-baseline.json`
-  gain the `memory` category (four original scores unchanged at `1.000`), and
+  `regression: memory`. The block self-describes `seed`, `turns`, `sessions` and
+  `checks` (58) and publishes a flat `cases` list, so the gate scores the
+  fraction of passing cases instead of trusting the suite's aggregate `passed`
+  flag — a report saying `passed: true` over a red case now fails the gate
+  (measured `0.983`) instead of passing it. `_suite_score` prefers measured items
+  over that flag for exactly this reason. The row is the full 58-check world
+  (4 sessions, 46 turns at that seed, ~0.3s), deterministic because the suite
+  reads no clock and takes no CLI seed from the gate: two `run_all_benchmarks()`
+  calls return the identical `content_hash`.
+  `benchmarks/thresholds.json` and `benchmarks/pinned-baseline.json` gain the
+  `memory` category (four original scores unchanged at `1.000`; the baseline was
+  regenerated from this slice's diff on `aefb393d`, not from a merge sha), and
   `lares eval registry` lists it like the other four. `--holdout` still does not
   partition memory (`holdout.PARTICIPATING` unchanged). No schema change.
 - **A write from an untrusted source is quarantined, and the tier now moves the

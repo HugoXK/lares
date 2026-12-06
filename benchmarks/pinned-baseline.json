@@ -1,5 +1,5 @@
 {
-  "content_hash": "sha256:541111ba7ee3101265520657b48463872ce70c4bbcbf6499d9f7c7661265e847",
+  "content_hash": "sha256:696ece33bced8615627c3075f3752e223c0c4befd8dc8cf147bf909dde1e158d",
   "cost": {
     "model_calls": 0,
     "usd": 0.0
@@ -162,6 +162,298 @@
       "turns": 200
     },
     "memory": {
+      "cases": [
+        {
+          "category": "single_hop",
+          "id": "single-hop-mira-favourite-tea",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-mira-favourite-season",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-mira-hometown",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-toma-favourite-tea",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-toma-favourite-season",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-toma-pet",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-jun-favourite-tea",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-jun-favourite-season",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-jun-pet",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-sena-favourite-tea",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-sena-favourite-season",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-sena-hometown",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-kaito-favourite-tea",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-kaito-favourite-season",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-kaito-pet",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-nao-favourite-tea",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-nao-favourite-season",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-nao-hometown",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-rin-favourite-tea",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-rin-favourite-season",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-rin-pet",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-aya-favourite-tea",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-aya-favourite-season",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-aya-hometown",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-harbour-lane-coast",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-the-hill-shrine-coast",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-the-glasshouse-coast",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-the-west-pier-coast",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-the-puppet-parade-month",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-the-summer-blackout-month",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-the-harbour-race-month",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-the-first-snowfall-month",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-the-long-storm-month",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-the-lantern-festival-month",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-kaito-preference",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-sena-preference",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-toma-preference",
+          "passed": true
+        },
+        {
+          "category": "single_hop",
+          "id": "single-hop-rin-preference",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "abstain-nao-pet",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "abstain-mira-pet",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "abstain-aya-pet",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "abstain-kaito-hometown",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "abstain-rin-hometown",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "abstain-jun-hometown",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "abstain-toma-hometown",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "abstain-sena-pet",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-jun-favourite-colour",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-mira-favourite-colour",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-rin-favourite-colour",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-toma-favourite-colour",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-the-glasshouse-postcode",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-harbour-lane-postcode",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-the-hill-shrine-postcode",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-the-west-pier-postcode",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-nao-preference",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-mira-preference",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-jun-preference",
+          "passed": true
+        },
+        {
+          "category": "abstention",
+          "id": "trap-aya-preference",
+          "passed": true
+        }
+      ],
       "categories": {
         "abstention": {
           "accuracy": 1.0,
@@ -665,6 +957,7 @@
           "recall_at_5": 1.0
         }
       },
+      "checks": 58,
       "memories": 38,
       "model": "none",
       "passed": true,
