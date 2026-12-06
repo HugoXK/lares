@@ -69,10 +69,6 @@ class ServiceReaderIsolationTests(unittest.TestCase):
         self.assertIn(self.there.id, served)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ReaderlessReadTests(unittest.TestCase):
     """#457: a read that names no reader must not read anyone's conversation.
 
@@ -134,3 +130,7 @@ class ReaderlessReadTests(unittest.TestCase):
         self.assertNotIn(self.here.id, served)
         self.assertNotIn(self.there.id, served)
         self.assertIn(self.world.id, served)
+
+
+if __name__ == "__main__":
+    unittest.main()

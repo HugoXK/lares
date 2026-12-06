@@ -1063,7 +1063,8 @@ class App:
 
         ``conversation_id``/``user_id`` name the reader: when either is known
         the pool is narrowed by ``filter_visible`` before ranking, and the warm
-        layer is skipped because its key carries no reader (#404).
+        layer is keyed by that same reader, so a pool cached for one reader can
+        never answer for another (#404, #457).
         """
 
         scopes = (
