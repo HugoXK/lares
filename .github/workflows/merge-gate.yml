@@ -29,9 +29,46 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # The gate reads the PR through the API, so the only tree it needs is the
+      # one carrying the gate itself. That tree is the PR's **base** commit: the
+      # merge ref would hand the job the pull request's own copy of the script,
+      # which is the self-certification this job exists to prevent.
+      - name: Resolve the pull request's base commit
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -uo pipefail
+          if ! printf '%s' "${PR_NUMBER:-}" | grep -Eq '^[0-9]+$'; then
+            echo "FAIL R0 input: no pull request number in the event payload"
+            exit 1
+          fi
+          sha="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .base.sha 2>/dev/null || true)"
+          if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "FAIL R0 input: cannot resolve the pull request's base commit"
+            exit 1
+          fi
+          echo "base commit: $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          # Never the merge ref: this commit supplies both the script and its policy.
+          ref: ${{ steps.base.outputs.sha }}
           persist-credentials: false
+      - name: Verify the base copy carries the gate
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -uo pipefail
+          if [ ! -f scripts/merge_gate.py ]; then
+            echo "FAIL R0 input: scripts/merge_gate.py is absent at the base commit ${BASE_SHA:-unknown}"
+            exit 1
+          fi
+          if [ -f .github/agent/review-policy.json ] && ! python3 -c 'import json; json.load(open(".github/agent/review-policy.json"))' 2>/dev/null; then
+            echo "FAIL R0 config: .github/agent/review-policy.json is unreadable at the base commit"
+            exit 1
+          fi
       - name: Evaluate the five merge rules
         env:
           GITHUB_TOKEN: ${{ github.token }}
