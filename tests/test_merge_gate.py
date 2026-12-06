@@ -2,8 +2,12 @@
 
 import contextlib
 import io
+import json
+import os
 import pathlib
+import tempfile
 import unittest
+from unittest import mock
 
 from scripts.merge_gate import collect, evaluate, main
 
@@ -13,9 +17,11 @@ T3 = ("risk:T3", "state:merge-ready")
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-def review(login, state, sha=HEAD, at="2026-01-01T00:00:00Z", assoc="MEMBER"):
+def review(login, state, sha=HEAD, at="2026-01-01T00:00:00Z", assoc="MEMBER", body=""):
+    """A review payload as the API returns it: submitted_at and created_at."""
     return {"user": {"login": login}, "state": state, "commit_id": sha,
-            "submitted_at": at, "author_association": assoc}
+            "submitted_at": at, "created_at": at, "body": body,
+            "author_association": assoc}
 
 
 def comment(body, at="2026-01-01T00:00:00Z", login="owner", assoc="OWNER"):
@@ -23,13 +29,18 @@ def comment(body, at="2026-01-01T00:00:00Z", login="owner", assoc="OWNER"):
             "user": {"login": login}, "author_association": assoc}
 
 
-def payloads(labels=(), reviews=(), comments=(), draft=False, merged=False):
+def payloads(labels=(), reviews=(), comments=(), draft=False, merged=False,
+             head_at="2026-01-01T00:00:00Z"):
     return {
         "/repos/o/r/pulls/7": {
             "head": {"sha": HEAD},
             "labels": [{"name": n} for n in labels],
             "draft": draft,
             "merged": merged,
+        },
+        "/repos/o/r/commits/" + HEAD: {
+            "sha": HEAD,
+            "commit": {"committer": {"date": head_at}},
         },
         "/repos/o/r/pulls/7/reviews": list(reviews),
         "/repos/o/r/issues/7/comments": list(comments),
@@ -59,6 +70,16 @@ def two_seats():
 
 def owner_row(sha=HEAD):
     return comment(f"Owner approval — {sha} — by Owner")
+
+
+def seat_review(seat, of, login="bot", at="2026-01-01T00:01:00Z", state="APPROVED",
+                body_sha=HEAD):
+    """A verdict body as the review seats actually write it."""
+    body = (f"Verdict: {state} at {body_sha}\n"
+            f"Seat: {seat} of {of}\n"
+            f"Reviewer: HugoXK-bot\n"
+            f"Written-by: Lares Review Lead\n")
+    return review(login, state, at=at, assoc="COLLABORATOR", body=body)
 
 
 class MergeGateRuleTests(unittest.TestCase):
@@ -190,6 +211,141 @@ class MergeGateRuleTests(unittest.TestCase):
         self.assertIn("FAIL R1 seats:", out)
 
 
+class SeatDeclarationTests(unittest.TestCase):
+    """T3 counts declared seats; this repo's two seats share one login."""
+
+    def test_two_declared_seats_from_one_account_pass_t3(self):
+        reviews = [seat_review(1, 2, at="2026-01-01T00:01:00Z"),
+                   seat_review(2, 2, at="2026-01-01T00:02:00Z")]
+        rc, out = run_main(labels=T3, reviews=reviews, comments=[owner_row()])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS R1 seats: 2 distinct authorised APPROVED at head (need 2)", out)
+
+    def test_the_same_declared_seat_twice_is_one_seat(self):
+        reviews = [seat_review(1, 2, at="2026-01-01T00:01:00Z"),
+                   seat_review(1, 2, at="2026-01-01T00:02:00Z")]
+        rc, out = run_main(labels=T3, reviews=reviews, comments=[owner_row()])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R1 seats: 1 distinct authorised APPROVED at head (need 2)", out)
+
+    def test_one_account_with_no_declaration_is_still_one_seat(self):
+        reviews = [review("bot", "APPROVED", assoc="COLLABORATOR"),
+                   review("bot", "APPROVED", assoc="COLLABORATOR")]
+        result = status(run(labels=T3, reviews=reviews, comments=[owner_row()]))
+        self.assertFalse(result["R1 seats"])
+
+    def test_a_single_declared_seat_does_not_fill_t3(self):
+        reviews = [seat_review(1, 2, at="2026-01-01T00:01:00Z")]
+        result = status(run(labels=T3, reviews=reviews, comments=[owner_row()]))
+        self.assertFalse(result["R1 seats"])
+
+    def test_two_accounts_without_declarations_still_fill_two_seats(self):
+        rc, out = run_main(labels=T3, reviews=two_seats(), comments=[owner_row()])
+        self.assertEqual(rc, 0, out)
+
+    def test_the_policy_file_may_lower_the_t3_seat_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = pathlib.Path(tmp) / "review-policy.json"
+            policy.write_text(json.dumps({"t3Seats": 1}), encoding="utf-8")
+            data = payloads(labels=T3, reviews=[seat_review(1, 1)], comments=[owner_row()])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = main(["--repo", "o/r", "--pr", "7", "--policy", str(policy)],
+                          fetcher=lambda path: data[path])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("PASS R1 seats: 1 distinct authorised APPROVED at head (need 1)", out.getvalue())
+
+    def test_the_policy_may_allowlist_a_seat_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = pathlib.Path(tmp) / "review-policy.json"
+            policy.write_text(json.dumps({"seatLogins": ["seatbot"]}), encoding="utf-8")
+            data = payloads(labels=("risk:T2", "state:merge-ready"),
+                            reviews=[review("seatbot", "APPROVED", assoc="NONE")])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = main(["--repo", "o/r", "--pr", "7", "--policy", str(policy)],
+                          fetcher=lambda path: data[path])
+        self.assertEqual(rc, 0, out.getvalue())
+
+    def test_a_malformed_policy_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = pathlib.Path(tmp) / "review-policy.json"
+            policy.write_text(json.dumps({"t3Seats": 0}), encoding="utf-8")
+            data = payloads(labels=T3, reviews=two_seats(), comments=[owner_row()])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = main(["--repo", "o/r", "--pr", "7", "--policy", str(policy)],
+                          fetcher=lambda path: data[path])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R0 input: policy", out.getvalue())
+        self.assertIn("t3Seats must be a positive integer", out.getvalue())
+
+    def test_a_missing_explicit_policy_fails_closed(self):
+        data = payloads(labels=T3, reviews=two_seats(), comments=[owner_row()])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--repo", "o/r", "--pr", "7", "--policy", "/nonexistent/policy.json"],
+                      fetcher=lambda path: data[path])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R0 input: policy", out.getvalue())
+
+
+class ReviewBindingTests(unittest.TestCase):
+    """A review counts only when its bytes, its commit id and the head agree."""
+
+    def test_a_body_that_binds_another_sha_does_not_count(self):
+        stale = review("alice", "APPROVED", body=f"Verdict: PASS at {OTHER}")
+        rc, out = run_main(labels=("risk:T1", "state:merge-ready"), reviews=[stale])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R1 seats: 0 distinct", out)
+
+    def test_a_body_that_binds_the_head_counts(self):
+        fresh = review("alice", "APPROVED", body=f"Verdict: PASS at {HEAD}")
+        rc, out = run_main(labels=("risk:T1", "state:merge-ready"), reviews=[fresh])
+        self.assertEqual(rc, 0, out)
+
+    def test_a_review_submitted_before_the_head_commit_does_not_count(self):
+        early = review("alice", "APPROVED", at="2026-01-01T00:00:00Z",
+                       body=f"Verdict: PASS at {HEAD}")
+        rc, out = run_main(labels=("risk:T1", "state:merge-ready"), reviews=[early],
+                           head_at="2026-01-02T00:00:00Z")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R1 seats: 0 distinct", out)
+
+    def test_a_retargeted_change_request_does_not_pin_the_head_red(self):
+        retargeted = review("carol", "CHANGES_REQUESTED", at="2026-01-01T00:01:00Z",
+                            body=f"Verdict: REQUEST_CHANGES at {OTHER}")
+        fresh = review("alice", "APPROVED", at="2026-01-01T00:02:00Z")
+        result = status(run(labels=("risk:T2", "state:merge-ready"),
+                            reviews=[fresh, retargeted]))
+        self.assertTrue(result["R4 ordering"])
+
+    def test_a_head_commit_payload_that_disagrees_with_the_pr_fails(self):
+        data = payloads(labels=("risk:T1",), reviews=[review("alice", "APPROVED")])
+        data["/repos/o/r/commits/" + HEAD]["sha"] = OTHER
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--repo", "o/r", "--pr", "7"], fetcher=lambda path: data[path])
+        self.assertEqual(rc, 1)
+        self.assertIn("head commit: sha does not match the pull request head", out.getvalue())
+
+
+class OwnerRowFormTests(unittest.TestCase):
+    def test_the_canonical_owner_row_with_at_passes(self):
+        row = comment(f"Owner approval — {HEAD} at 2026-12-04T13:27:53Z")
+        rc, out = run_main(labels=T3, reviews=two_seats(), comments=[row])
+        self.assertEqual(rc, 0, out)
+
+    def test_the_delegated_owner_row_still_passes(self):
+        row = comment(f"Owner approval — {HEAD} — by Chief (delegated)")
+        rc, out = run_main(labels=T3, reviews=two_seats(), comments=[row])
+        self.assertEqual(rc, 0, out)
+
+    def test_a_canonical_row_for_another_sha_fails(self):
+        row = comment(f"Owner approval — {OTHER} at 2026-12-04T13:27:53Z")
+        self.assertFalse(status(run(labels=T3, reviews=two_seats(), comments=[row]))["R3 owner"])
+
+
 class AuthorisedIdentityTests(unittest.TestCase):
     """A write-access account can approve; only the Owner can write the Owner row."""
 
@@ -273,6 +429,14 @@ class MalformedPayloadTests(unittest.TestCase):
         out = self.fail_closed(labels=T3, reviews=two_seats() + [changes], comments=[owner_row()])
         self.assertIn("missing submitted_at", out)
 
+    def test_a_review_with_only_created_at_fails(self):
+        created_only = review("carol", "CHANGES_REQUESTED")
+        del created_only["submitted_at"]
+        self.assertIn("created_at", created_only)
+        out = self.fail_closed(labels=T3, reviews=two_seats() + [created_only],
+                               comments=[owner_row()])
+        self.assertIn("missing submitted_at", out)
+
     def test_a_review_without_a_commit_id_fails(self):
         broken = review("alice", "APPROVED")
         del broken["commit_id"]
@@ -296,6 +460,21 @@ class MalformedPayloadTests(unittest.TestCase):
             rc = main(["--repo", "o/r", "--pr", "7"], fetcher=lambda path: data[path])
         self.assertEqual(rc, 1)
         self.assertIn("draft is not a boolean", out.getvalue())
+
+
+class ConfigTests(unittest.TestCase):
+    """A run that cannot start says so; it never prints a traceback."""
+
+    def test_a_missing_token_fails_closed_with_a_config_line(self):
+        env = {key: value for key, value in os.environ.items() if key != "GITHUB_TOKEN"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True):
+            with contextlib.redirect_stdout(out):
+                rc = main(["--repo", "o/r", "--pr", "7"])
+        text = out.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL R0 config: GITHUB_TOKEN is not set", text)
+        self.assertEqual(text.strip().splitlines()[-1], "MERGE-GATE FAIL at unknown (config)")
 
 
 class RiskTierTests(unittest.TestCase):
@@ -333,6 +512,14 @@ class WorkflowTests(unittest.TestCase):
 
     def test_the_run_can_read_issue_comments(self):
         self.assertIn("issues: read", self.text())
+
+    def test_the_operations_docs_state_the_base_commit_execution(self):
+        # The checkout that enforces it ships in the follow-up pull request; this
+        # PR must still document the rule and the tracked exposure.
+        docs = (ROOT / "docs/OPERATIONS.md").read_text(encoding="utf-8")
+        self.assertIn("base** commit", docs)
+        self.assertIn("follow-up pull request", docs)
+        self.assertIn("rather than waived here", docs)
 
 
 if __name__ == "__main__":
