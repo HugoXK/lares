@@ -37,7 +37,13 @@ from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest, EmbeddingDimensionMismatch
 from .extractor import evidence_error
-from .memory import Memory, memory_scope, memory_scope_id, memory_trust_tier
+from .memory import (
+    Memory,
+    cosine,
+    memory_scope,
+    memory_scope_id,
+    memory_trust_tier,
+)
 
 # ``MIGRATION_NAMES`` and ``SCHEMA_V1`` are re-exported for callers that still
 # import them from here: #232 moved the definitions, not the public names.
@@ -788,6 +794,29 @@ def embedding_identity_conflict(
                 offered_dim=dim,
             )
     return None
+
+
+def rank_embedding_rows(
+    rows: Iterable[Tuple[str, Sequence[float]]], vector: Sequence[float], k: int
+) -> List[Dict[str, Any]]:
+    """Rank stored vectors against a query by cosine, descending.
+
+    The exact scan is the reference every later index has to agree with, so it
+    is one function: the adapters only supply the tenant's rows and the
+    ordering/tie-break cannot differ between them. Ties break on the memory id
+    so a re-run answers the same order.
+    """
+
+    limit = int(k)
+    if limit <= 0:
+        return []
+    query = [float(value) for value in vector]
+    scored = [
+        {"memory_id": str(memory_id), "score": cosine(query, [float(v) for v in values])}
+        for memory_id, values in rows
+    ]
+    scored.sort(key=lambda row: (-float(row["score"]), row["memory_id"]))
+    return scored[:limit]
 
 
 def _normalize_write_decision(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -1542,6 +1571,9 @@ class Repository(Protocol):
     def get_embeddings(
         self, memory_ids: Sequence[str]
     ) -> Dict[str, List[float]]: ...
+    def exact_embedding_scan(
+        self, tenant_id: str, vector: Sequence[float], k: int
+    ) -> List[Dict[str, Any]]: ...
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None: ...
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int: ...
     def save_lore_entries(
@@ -3192,6 +3224,16 @@ class InMemoryRepository:
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
         for memory_id in memory_ids:
             self.embeddings.pop(memory_id, None)
+
+    def exact_embedding_scan(
+        self, tenant_id: str, vector: Sequence[float], k: int
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            (memory_id, record.get("vector") or [])
+            for memory_id, record in list(self.embeddings.items())
+            if self._embedding_tenant(memory_id) == str(tenant_id)
+        ]
+        return rank_embedding_rows(rows, vector, k)
 
     # ------------------------------------------------------------------- lore
     def save_lore_entries(
@@ -6278,6 +6320,31 @@ class SqliteRepository:
                 except (ValueError, TypeError):  # pragma: no cover - corrupt row
                     continue
         return result
+
+    def exact_embedding_scan(
+        self, tenant_id: str, vector: Sequence[float], k: int
+    ) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT e.memory_id AS memory_id, e.vector AS vector "
+            "FROM memory_embeddings e "
+            "JOIN memories m ON m.id = e.memory_id "
+            "JOIN characters c ON c.id = m.character_id "
+            "WHERE c.tenant_id = ?",
+            (str(tenant_id),),
+        )
+        parsed = []
+        for row in rows:
+            try:
+                values = [
+                    float(value) for value in json.loads(row["vector"] or "[]")
+                ]
+            except (TypeError, ValueError):  # pragma: no cover - corrupt row
+                # A row that cannot be read is not a vector: it must not be
+                # silently ranked as zero similarity, or a broken write would
+                # outrank nothing and nobody would notice.
+                continue
+            parsed.append((row["memory_id"], values))
+        return rank_embedding_rows(parsed, vector, k)
 
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
         ids = list(dict.fromkeys(memory_ids))
