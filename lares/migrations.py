@@ -572,6 +572,47 @@ _V19_MEMORY_TRUST_STATEMENTS = (
 # its first statement on SQLite and then record the step as applied.
 MIGRATION_V19_MEMORY_TRUST = ";\n".join(_V19_MEMORY_TRUST_STATEMENTS) + ";"
 
+# v20 (#462): a share is a grant, not a copy. The relic keeps its own scope and
+# owner; the row here only says who else may read it. ``revoked_at`` is a
+# timestamp rather than a delete so a citation can still say what was readable
+# when it was recorded, and so an erase of the grantee cannot silently change
+# the past. ``UNIQUE`` covers a revoked row too: re-granting revives it (the
+# ``revoked_at`` clears) instead of accumulating one row per grant cycle.
+_V20_MEMORY_SHARES_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS memory_shares ("
+    "id TEXT PRIMARY KEY, "
+    "tenant_id TEXT NOT NULL, "
+    "memory_id TEXT NOT NULL, "
+    "grantee_kind TEXT NOT NULL, "
+    "grantee_id TEXT NOT NULL, "
+    "granted_by TEXT NOT NULL, "
+    "granted_at REAL NOT NULL, "
+    "revoked_at REAL, "
+    "UNIQUE (memory_id, grantee_kind, grantee_id))",
+    "CREATE INDEX IF NOT EXISTS idx_memory_shares_memory "
+    "ON memory_shares(tenant_id, memory_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_shares_grantee "
+    "ON memory_shares(tenant_id, grantee_kind, grantee_id)",
+)
+MIGRATION_V20_MEMORY_SHARES = ";\n".join(_V20_MEMORY_SHARES_STATEMENTS) + ";"
+
+POSTGRES_V20_MEMORY_SHARES = (
+    "CREATE TABLE IF NOT EXISTS memory_shares ("
+    "id TEXT PRIMARY KEY, "
+    "tenant_id TEXT NOT NULL, "
+    "memory_id TEXT NOT NULL, "
+    "grantee_kind TEXT NOT NULL, "
+    "grantee_id TEXT NOT NULL, "
+    "granted_by TEXT NOT NULL, "
+    "granted_at DOUBLE PRECISION NOT NULL, "
+    "revoked_at DOUBLE PRECISION, "
+    "UNIQUE (memory_id, grantee_kind, grantee_id))",
+    "CREATE INDEX IF NOT EXISTS idx_memory_shares_memory "
+    "ON memory_shares(tenant_id, memory_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_shares_grantee "
+    "ON memory_shares(tenant_id, grantee_kind, grantee_id)",
+)
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -681,6 +722,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     ),
     18: POSTGRES_V18_LORE,
     19: POSTGRES_V19_MEMORY_TRUST,
+    20: POSTGRES_V20_MEMORY_SHARES,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -1335,6 +1377,21 @@ def _queue_tenants_exists(conn: Any) -> None:
         )
 
 
+def _memory_shares_exist(conn: Any) -> None:
+    """v20 post-check: the step recorded last really built ``memory_shares``."""
+
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        names = {row[0] for row in rows}
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+    if "memory_shares" not in names:
+        raise RuntimeError("v20 did not build memory_shares")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -1356,7 +1413,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1469,6 +1526,13 @@ STEPS: Tuple[Migration, ...] = (
         POSTGRES_MIGRATION_STEPS[19],
         sqlite_up=_sqlite_up_v19,
         postgres_up=_backfill_v19_postgres,
+    ),
+    Migration(
+        20,
+        "memory shares",
+        (MIGRATION_V20_MEMORY_SHARES,),
+        POSTGRES_MIGRATION_STEPS[20],
+        check_fn=_memory_shares_exist,
     ),
 )
 

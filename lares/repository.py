@@ -1206,6 +1206,32 @@ def _lore_row(row: Any) -> Dict[str, Any]:
     }
 
 
+SHARE_GRANTEE_KINDS = ("user", "character")
+
+
+def _assert_share_fields(
+    tenant_id: str, memory_id: str, grantee_kind: str, grantee_id: str
+) -> None:
+    """Refuse a share that cannot be found again.
+
+    Every field is part of the row's identity, so an empty one is not a
+    permissive default: it would make a grant that no reader can match.
+    """
+
+    for name, value in (
+        ("tenant_id", tenant_id),
+        ("memory_id", memory_id),
+        ("grantee_id", grantee_id),
+    ):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{name} must be a non-empty string")
+    if grantee_kind not in SHARE_GRANTEE_KINDS:
+        raise ValueError(
+            f"grantee_kind must be one of {SHARE_GRANTEE_KINDS}, "
+            f"got {grantee_kind!r}"
+        )
+
+
 class Repository(Protocol):
     def save_character(self, character: Dict[str, Any]) -> None: ...
     def get_character(
@@ -1229,6 +1255,45 @@ class Repository(Protocol):
     def save_memory(
         self, memory: Memory, *, require_evidence: bool = False
     ) -> None: ...
+    def grant_share(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: str,
+        grantee_kind: str,
+        grantee_id: str,
+        granted_by: str,
+        now: Optional[float] = None,
+    ) -> None:
+        """Let ``grantee_id`` read one relic. A re-grant revives a revoked row."""
+
+    def revoke_share(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: str,
+        grantee_kind: str,
+        grantee_id: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Withdraw the grant; ``False`` when there was no live one to withdraw.
+
+        Revocation narrows who may read the relic. It never deletes the relic:
+        a share is a permission, not a copy, so nothing the grantee could read
+        is lost for its owner.
+        """
+
+    def list_shares(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: Optional[str] = None,
+        grantee_kind: Optional[str] = None,
+        grantee_id: Optional[str] = None,
+        include_revoked: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Shares of a tenant, narrowed by relic or by grantee."""
+
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
     ) -> Optional[Memory]: ...
@@ -1530,6 +1595,10 @@ class InMemoryRepository:
         self.conversations: Dict[str, Dict[str, Any]] = {}
         self.messages: Dict[str, List[Dict[str, Any]]] = {}
         self.memories: Dict[str, Memory] = {}
+        # (tenant, memory, kind, grantee) -> share row; a revoked row stays
+        # here with ``revoked_at`` set, because the grant's history is the
+        # record of what a citation saw, not the relic itself.
+        self.memory_shares: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
         self.relationships: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.states: Dict[str, LarState] = {}
         self.events: List[Dict[str, Any]] = []
@@ -1671,6 +1740,77 @@ class InMemoryRepository:
         if require_evidence:
             _assert_evidence(memory)
         self.memories[memory.id] = Memory.from_dict(memory.to_dict())
+
+    def grant_share(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: str,
+        grantee_kind: str,
+        grantee_id: str,
+        granted_by: str,
+        now: Optional[float] = None,
+    ) -> None:
+        _assert_share_fields(tenant_id, memory_id, grantee_kind, grantee_id)
+        key = (tenant_id, memory_id, grantee_kind, grantee_id)
+        stamp = time.time() if now is None else now
+        existing = self.memory_shares.get(key)
+        if existing is None:
+            self.memory_shares[key] = {
+                "id": uuid.uuid4().hex,
+                "tenant_id": tenant_id,
+                "memory_id": memory_id,
+                "grantee_kind": grantee_kind,
+                "grantee_id": grantee_id,
+                "granted_by": granted_by,
+                "granted_at": stamp,
+                "revoked_at": None,
+            }
+            return
+        existing["granted_by"] = granted_by
+        existing["granted_at"] = stamp
+        existing["revoked_at"] = None
+
+    def revoke_share(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: str,
+        grantee_kind: str,
+        grantee_id: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        _assert_share_fields(tenant_id, memory_id, grantee_kind, grantee_id)
+        row = self.memory_shares.get((tenant_id, memory_id, grantee_kind, grantee_id))
+        if row is None or row["revoked_at"] is not None:
+            return False
+        row["revoked_at"] = time.time() if now is None else now
+        return True
+
+    def list_shares(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: Optional[str] = None,
+        grantee_kind: Optional[str] = None,
+        grantee_id: Optional[str] = None,
+        include_revoked: bool = False,
+    ) -> List[Dict[str, Any]]:
+        rows = []
+        for row in self.memory_shares.values():
+            if row["tenant_id"] != tenant_id:
+                continue
+            if memory_id is not None and row["memory_id"] != memory_id:
+                continue
+            if grantee_kind is not None and row["grantee_kind"] != grantee_kind:
+                continue
+            if grantee_id is not None and row["grantee_id"] != grantee_id:
+                continue
+            if not include_revoked and row["revoked_at"] is not None:
+                continue
+            rows.append(dict(row))
+        rows.sort(key=lambda row: (row["granted_at"], row["id"]))
+        return rows
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -2864,6 +3004,21 @@ class InMemoryRepository:
             for memory_id, memory in self.memories.copy().items()
             if memory.meta.get("user_id") == user_id
         ]
+        # #462: a grant is deleted before its relic, and the subject's own
+        # grants go with it: "who else may read my relics" is their data.
+        stale_shares = [
+            key
+            for key, row in self.memory_shares.copy().items()
+            if (
+                row["grantee_kind"] == "user" and row["grantee_id"] == user_id
+            )
+            or row["memory_id"] in memory_ids
+            or row["granted_by"] == user_id
+        ]
+        for key in stale_shares:
+            del self.memory_shares[key]
+        erased["shares"] = len(stale_shares)
+
         for memory_id in memory_ids:
             del self.memories[memory_id]
         erased["memories"] = len(memory_ids)
@@ -3907,6 +4062,87 @@ class SqliteRepository:
             "SELECT tenant_id FROM characters WHERE id = ?", (character_id,)
         )
         return row["tenant_id"] if row is not None else None
+
+    def grant_share(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: str,
+        grantee_kind: str,
+        grantee_id: str,
+        granted_by: str,
+        now: Optional[float] = None,
+    ) -> None:
+        _assert_share_fields(tenant_id, memory_id, grantee_kind, grantee_id)
+        stamp = time.time() if now is None else now
+        self._execute(
+            "INSERT INTO memory_shares "
+            "(id, tenant_id, memory_id, grantee_kind, grantee_id, granted_by, "
+            "granted_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL) "
+            "ON CONFLICT (memory_id, grantee_kind, grantee_id) DO UPDATE SET "
+            "tenant_id = excluded.tenant_id, granted_by = excluded.granted_by, "
+            "granted_at = excluded.granted_at, revoked_at = NULL",
+            (
+                uuid.uuid4().hex,
+                tenant_id,
+                memory_id,
+                grantee_kind,
+                grantee_id,
+                granted_by,
+                stamp,
+            ),
+        )
+
+    def revoke_share(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: str,
+        grantee_kind: str,
+        grantee_id: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        _assert_share_fields(tenant_id, memory_id, grantee_kind, grantee_id)
+        stamp = time.time() if now is None else now
+        return (
+            self._execute_count(
+                "UPDATE memory_shares SET revoked_at = ? "
+                "WHERE tenant_id = ? AND memory_id = ? AND grantee_kind = ? "
+                "AND grantee_id = ? AND revoked_at IS NULL",
+                (stamp, tenant_id, memory_id, grantee_kind, grantee_id),
+            )
+            > 0
+        )
+
+    def list_shares(
+        self,
+        *,
+        tenant_id: str,
+        memory_id: Optional[str] = None,
+        grantee_kind: Optional[str] = None,
+        grantee_id: Optional[str] = None,
+        include_revoked: bool = False,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["tenant_id = ?"]
+        params: List[Any] = [tenant_id]
+        if memory_id is not None:
+            clauses.append("memory_id = ?")
+            params.append(memory_id)
+        if grantee_kind is not None:
+            clauses.append("grantee_kind = ?")
+            params.append(grantee_kind)
+        if grantee_id is not None:
+            clauses.append("grantee_id = ?")
+            params.append(grantee_id)
+        if not include_revoked:
+            clauses.append("revoked_at IS NULL")
+        rows = self._fetchall(
+            "SELECT * FROM memory_shares WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY granted_at, id",
+            tuple(params),
+        )
+        return [dict(row) for row in rows]
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -5996,6 +6232,18 @@ class SqliteRepository:
                 "conversations",
                 "DELETE FROM conversations WHERE user_id = ?",
                 (user_id,),
+            ),
+            # #462: a grant is a permission on a relic, never a copy of it, so
+            # it is deleted before the relic is: a share left pointing at a
+            # deleted memory would be a permission with nothing behind it. The
+            # grantee's own grants go too - the erase is of the person, and
+            # "who else may read my relics" is that person's data.
+            (
+                "shares",
+                "DELETE FROM memory_shares WHERE "
+                "(grantee_kind = 'user' AND grantee_id = ?) OR memory_id IN "
+                "(SELECT id FROM memories WHERE json_extract(meta, '$.user_id') = ?)",
+                (user_id, user_id),
             ),
             (
                 "memories",

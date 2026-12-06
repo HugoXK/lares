@@ -45,6 +45,9 @@ ERASE_COVERED: Dict[str, str] = {
     "episodes": "episodes",
     "episode_memories": "episode_memories",
     "memory_patterns": "patterns",
+    # #462: the erase statement removes the subject's own grants and every
+    # grant pointing at a relic it deletes, before the relic goes.
+    "memory_shares": "shares",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -122,6 +125,14 @@ EXPORT_SECTION_CAP = 1000
 # table -> one-line reason it is not in the export envelope.
 EXPORT_EXEMPTIONS: Dict[str, str] = {
     "messages": "nested under conversations: each conversation carries its own messages",
+    # #462: a grant is a permission on a relic, not content of its own. The
+    # relic a share points at is exported under `memories`, which is what the
+    # subject actually reads; a per-subject grant listing is `#464`'s addendum,
+    # and adding it here would report the same fact twice under two shapes.
+    "memory_shares": (
+        "permission rows over relic ids, not subject content; the relic is "
+        "exported under memories and #464 owns the per-subject grant listing"
+    ),
     # #234: counters and lease slots carry no subject content to return.
     "rate_limit_buckets": (
         "refilling counters over caller-chosen bucket keys; nothing here is a "
@@ -235,6 +246,11 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
     "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",
     "jobs": "jobs: erase clears them; a queued job is internal work, not part of the subject record",
+    "shares": (
+        "memory_shares: erase clears the subject's grants and any grant pointing "
+        "at a relic it deletes, but a grant is a permission rather than content, "
+        "so it has no section of its own (#462; the per-subject listing is #464)"
+    ),
     "proactive_prefs": (
         "proactive_prefs: erase clears the per-user controls; no list or export "
         "API exists yet, so there is no section to return (#38 P35a-3)"

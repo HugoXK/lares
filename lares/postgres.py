@@ -380,7 +380,7 @@ TRUNCATE_TABLES = (
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
-    "queue_tenants, lore_entries"
+    "queue_tenants, lore_entries, memory_shares"
 )
 
 
@@ -2401,6 +2401,14 @@ class PostgresRepository(SqliteRepository):
                 (user_id,),
             ),
             ("conversations", "DELETE FROM conversations WHERE user_id = %s", (user_id,)),
+            (
+                "shares",
+                "DELETE FROM memory_shares WHERE "
+                "(grantee_kind = 'user' AND grantee_id = %s) OR memory_id IN "
+                "(SELECT id FROM memories "
+                "WHERE (meta::jsonb ->> 'user_id') = %s)",
+                (user_id, user_id),
+            ),
             (
                 "memories",
                 "DELETE FROM memories WHERE (meta::jsonb ->> 'user_id') = %s",

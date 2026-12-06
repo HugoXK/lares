@@ -1452,7 +1452,109 @@ class RepositoryContract:
         self.assertIsNotNone(self.repo.get_idempotency("k-u1"))
 
 
-class InMemoryRepositoryTests(RepositoryContract, unittest.TestCase):
+class ShareContract:
+    """The share API, asserted for every adapter that claims to store it.
+
+    A share is a permission, not a copy: the relic keeps its own scope and
+    owner, and this row only says who else may read it. That is why revocation
+    is asserted to hide the grant rather than to touch anything the grantee
+    could otherwise see.
+    """
+
+    def share_tenant(self) -> str:
+        # Derived from the test id so an adapter that is not reset between
+        # tests still starts from a tenant no other test has written.
+        return "t_" + self.id().rsplit(".", 1)[-1]
+
+    def test_a_grant_is_listed_for_its_grantee_and_its_tenant(self):
+        tenant = self.share_tenant()
+        self.repo.grant_share(
+            tenant_id=tenant,
+            memory_id="mem_share_1",
+            grantee_kind="character",
+            grantee_id="c2",
+            granted_by="u1",
+            now=10.0,
+        )
+        rows = self.repo.list_shares(tenant_id=tenant)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["memory_id"], "mem_share_1")
+        self.assertEqual(rows[0]["grantee_kind"], "character")
+        self.assertEqual(rows[0]["grantee_id"], "c2")
+        self.assertEqual(rows[0]["granted_by"], "u1")
+        self.assertEqual(rows[0]["granted_at"], 10.0)
+        self.assertIsNone(rows[0]["revoked_at"])
+        # Narrowing by the grantee finds it; narrowing by someone else does not.
+        self.assertEqual(
+            len(self.repo.list_shares(tenant_id=tenant, grantee_id="c2")), 1
+        )
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant, grantee_id="c3"), [])
+        # Another tenant sees nothing, even for the same relic and grantee.
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant + "_other"), [])
+        self.assertEqual(
+            self.repo.list_shares(tenant_id=tenant, memory_id="mem_other"), []
+        )
+
+    def test_a_revoked_grant_is_hidden_and_a_re_grant_revives_one_row(self):
+        tenant = self.share_tenant()
+        grant = dict(
+            tenant_id=tenant,
+            memory_id="mem_share_2",
+            grantee_kind="user",
+            grantee_id="u9",
+            granted_by="u1",
+        )
+        self.repo.grant_share(**grant, now=1.0)
+        self.assertTrue(self.revoke(**grant, now=2.0))
+        # A second revoke changes nothing and says so: the caller that lost a
+        # race is told its revoke was the no-op, not that it revoked.
+        self.assertFalse(self.revoke(**grant, now=3.0))
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
+        revoked = self.repo.list_shares(tenant_id=tenant, include_revoked=True)
+        self.assertEqual(len(revoked), 1)
+        self.assertEqual(revoked[0]["revoked_at"], 2.0)
+
+        # Re-granting revives the same row instead of accumulating one per
+        # grant cycle, so "who may read this" stays one answer per grantee.
+        self.repo.grant_share(**grant, now=4.0)
+        live = self.repo.list_shares(tenant_id=tenant)
+        self.assertEqual(len(live), 1)
+        self.assertIsNone(live[0]["revoked_at"])
+        self.assertEqual(live[0]["granted_at"], 4.0)
+        self.assertEqual(
+            len(self.repo.list_shares(tenant_id=tenant, include_revoked=True)), 1
+        )
+
+    def revoke(self, **grant) -> bool:
+        return self.repo.revoke_share(
+            tenant_id=grant["tenant_id"],
+            memory_id=grant["memory_id"],
+            grantee_kind=grant["grantee_kind"],
+            grantee_id=grant["grantee_id"],
+            now=grant.get("now"),
+        )
+
+    def test_a_share_refuses_a_grant_nobody_can_match(self):
+        tenant = self.share_tenant()
+        for kwargs in (
+            dict(grantee_kind="world", grantee_id="w1"),
+            dict(grantee_kind="character", grantee_id=""),
+            dict(grantee_kind="character", grantee_id="c2", memory_id=""),
+            dict(grantee_kind="character", grantee_id="c2", tenant_id=""),
+        ):
+            fields = dict(
+                tenant_id=tenant,
+                memory_id="mem_share_3",
+                granted_by="u1",
+            )
+            fields.update(kwargs)
+            with self.assertRaises(ValueError, msg=repr(fields)):
+                self.repo.grant_share(**fields)
+        # The refusals wrote nothing.
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
+
+
+class InMemoryRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
     def make_repo(self):
         return InMemoryRepository()
 
@@ -1501,7 +1603,7 @@ class InMemoryListMemoriesRaceTests(unittest.TestCase):
         self.assertTrue(any(text.startswith("live ") for text in texts))
 
 
-class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
+class SqliteRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
     def make_repo(self):
         return SqliteRepository(":memory:")
 
@@ -2230,10 +2332,24 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         return conn, migrations.SqliteMigrationConnection(conn.execute, run_script)
 
     def test_the_newest_step_is_the_memory_trust_step_on_both_dialects(self):
-        step = migrations.STEPS[-1]
+        # The dialect-parity assertions below were written for v19's ALTERs, so
+        # they keep pointing at it by name; the *newest* step is asserted
+        # separately, which is what catches a step registered on one ladder only.
+        step = next(
+            item
+            for item in migrations.STEPS
+            if item.name == "memory scope, trust and embedding identity"
+        )
+        self.assertEqual(step.version, 19)
+        newest = migrations.STEPS[-1]
         self.assertEqual(
-            (step.version, step.name),
-            (migrations.SCHEMA_VERSION, "memory scope, trust and embedding identity"),
+            (newest.version, newest.name),
+            (migrations.SCHEMA_VERSION, "memory shares"),
+        )
+        self.assertEqual(
+            len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
+            len(newest.statements[0].split(";")) - 1,
+            "v20 must run the same three statements on both dialects",
         )
         lore = next(item for item in migrations.STEPS if item.name == "lore entries")
         self.assertEqual(lore.version, 18)
