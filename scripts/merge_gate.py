@@ -373,16 +373,17 @@ def security_state(comments, sha, policy=None):
     names the head or names no sha. A comment about another sha is ignored, and
     so is a void about another sha: a head-bound veto cannot be erased by a
     comment that does not name the head (#455). A full sha names the head
-    exactly; a shorter 7+ hex prefix counts as naming it too. This is the one body parser; R2
-    uses the tri-state so "no Security judgement" and "Security said no" cannot
-    be read as the same answer (#455).
+    exactly; a shorter 7+ hex prefix counts as naming it too when it carries a
+    hex letter, so dates and plain numbers do not read as shas. This is the one
+    body parser; R2 uses the tri-state so "no Security judgement" and "Security
+    said no" cannot be read as the same answer (#455).
     """
-    naming = re.compile(rf"(?<![0-9a-f]){sha}(?![0-9a-f])")
-    # Any sha-shaped token: a full 40-hex sha, or a shorter prefix carrying at
-    # least one hex letter (so dates and plain numbers do not read as shas).
-    # 12-hex prefixes are this repo's review convention, so a void naming one
-    # must be treated as naming another sha, not as a bare void.
-    any_sha = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
+    # One token scan for both paths. A 40-hex token names a commit exactly; a
+    # 7-39 hex prefix names one only when it carries a hex letter, so dates and
+    # plain numbers do not read as shas. 12-hex prefixes are this repo's review
+    # convention, so clearance and veto rows written at one must still count.
+    token = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
+    head = sha.lower()
     state = None
     for comment in sorted(comments, key=lambda item: comment_time(item)):
         if not authorised(comment, policy):
@@ -390,16 +391,14 @@ def security_state(comments, sha, policy=None):
         body = (comment.get("body") or "").strip()
         if not body.startswith("Security:"):
             continue
-        named = naming.search(body)
+        tokens = [tok for tok in token.findall(body.lower())
+                  if len(tok) == 40 or re.search(r"[a-f]", tok)]
+        named = any(head.startswith(tok) for tok in tokens)
         if "Security: void" in body:
             # A void is head-scoped like every other form: one that names
             # another sha must not erase a head-bound veto. A bare void names no
             # head, so it still clears the state.
-            foreign = any(
-                (len(tok) == 40 or re.search(r"[a-f]", tok)) and not sha.startswith(tok)
-                for tok in any_sha.findall(body.lower())
-            )
-            if named or not foreign:
+            if named or not tokens:
                 state = None
             continue
         if not named:

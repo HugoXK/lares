@@ -586,6 +586,44 @@ class VoidScopeTests(unittest.TestCase):
         self.assertFalse(status(result)["R2 security"])
         self.assertIn("Security: BLOCKED", self.r2(result)[2])
 
+    def test_a_short_prefix_clearance_at_the_head_counts(self):
+        # 12-hex prefixes are how this repo writes Security rows; a clearance
+        # at one must count on T3 + sensitive, not be dropped as "no comment".
+        comments = [
+            owner_row(),
+            comment(f"Security: no blocker at {HEAD[:12]}", at="2026-01-01T00:01:00Z"),
+        ]
+        self.assertIs(security_state(comments, HEAD), True)
+        result = run(labels=self.labels, reviews=two_seats(), comments=comments)
+        self.assertTrue(status(result)["R2 security"], self.r2(result)[2])
+
+    def test_a_short_prefix_veto_at_the_head_blocks(self):
+        comments = [
+            owner_row(),
+            comment(f"Security: BLOCKED at {HEAD[:12]}", at="2026-01-01T00:01:00Z"),
+        ]
+        self.assertIs(security_state(comments, HEAD), False)
+
+    def test_a_short_prefix_veto_blocks_a_t2_pr(self):
+        # #455's window: the comment alone must fail R2 before the label lands,
+        # and a 12-hex head reference is the normal way it is written here.
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory"),
+            reviews=[review("alice", "APPROVED")],
+            comments=[comment(f"Security: BLOCKED at {HEAD[:12]}",
+                              login="sec", assoc="MEMBER")],
+        )
+        self.assertFalse(status(result)["R2 security"])
+        self.assertIn("Security: BLOCKED", self.r2(result)[2])
+
+    def test_a_veto_at_a_short_sha_of_another_commit_does_not_touch_the_head(self):
+        comments = [
+            owner_row(),
+            comment(f"Security: no blocker at {HEAD}", at="2026-01-01T00:01:00Z"),
+            comment(f"Security: BLOCKED at {OTHER[:12]}", at="2026-01-01T00:02:00Z"),
+        ]
+        self.assertIs(security_state(comments, HEAD), True)
+
 
 class MalformedPayloadTests(unittest.TestCase):
     """A missing required field is a FAIL, in every path including merged."""
