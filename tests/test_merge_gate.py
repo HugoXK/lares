@@ -5,6 +5,8 @@ import io
 import json
 import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -597,6 +599,97 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("ref: ${{ steps.base.outputs.sha }}", docs)
         self.assertNotIn("follow-up pull request", docs)
         self.assertNotIn("rather than waived here", docs)
+
+
+def _checkout_step_inputs(text):
+    """The ``with:`` mapping of the single actions/checkout step.
+
+    Parsed from the workflow, not grepped: a commented-out ``ref:`` line is
+    not an input, so deleting the real pin fails this test. PyYAML is not a
+    dependency of the project, so the structural fallback below is the path
+    CI takes; it only needs to understand one step's ``with:`` block.
+    """
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        doc = yaml.safe_load(text)
+        for job in doc["jobs"].values():
+            for step in job.get("steps", []):
+                if str(step.get("uses", "")).startswith("actions/checkout"):
+                    return step.get("with") or {}
+        return {}
+    lines = text.splitlines()
+    start = None
+    for number, line in enumerate(lines):
+        if "uses: actions/checkout" in line:
+            start = number
+    if start is None:
+        return {}
+    step_indent = len(lines[start]) - len(lines[start].lstrip())
+    inputs = {}
+    block_indent = None
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent <= step_indent:
+            break
+        key, _, value = line.strip().partition(":")
+        if block_indent is None:
+            if key == "with":
+                block_indent = indent
+            continue
+        if indent <= block_indent:
+            break
+        inputs[key.strip()] = value.strip()
+    return inputs
+
+
+class TamperedGateCopyTests(unittest.TestCase):
+    """#429: the copy that runs is the PR base's, so tampering cannot certify."""
+
+    def test_a_tampered_copy_passes_where_the_base_copy_fails_closed(self):
+        text = (ROOT / ".github/workflows/merge-gate.yml").read_text(encoding="utf-8")
+        # The checkout resolves the base commit through the API and pins the
+        # checkout to it; no other tree is ever put in front of the job.
+        self.assertIn("ref: ${{ steps.base.outputs.sha }}", text)
+        self.assertEqual(text.count("uses: actions/checkout"), 1)
+        self.assertNotIn("working-directory:", text)
+
+    def test_the_checkout_ref_is_the_base_sha_expression(self):
+        # The parsed `with:` mapping, not a substring: a commented-out pin is
+        # not an input, a head/merge ref or a missing ref is a failure.
+        text = (ROOT / ".github/workflows/merge-gate.yml").read_text(encoding="utf-8")
+        inputs = _checkout_step_inputs(text)
+        self.assertEqual(inputs.get("ref"), "${{ steps.base.outputs.sha }}")
+        env = {key: value for key, value in os.environ.items() if key != "GITHUB_TOKEN"}
+        with tempfile.TemporaryDirectory() as tmp:
+            trees = {}
+            for name in ("base", "pr"):
+                root = pathlib.Path(tmp, name)
+                (root / "scripts").mkdir(parents=True)
+                trees[name] = root
+            (trees["base"] / "scripts/merge_gate.py").write_bytes(
+                (ROOT / "scripts/merge_gate.py").read_bytes()
+            )
+            (trees["pr"] / "scripts/merge_gate.py").write_text(
+                "print('MERGE-GATE PASS at ' + 'f' * 40)\nraise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            runs = {}
+            for name, root in trees.items():
+                runs[name] = subprocess.run(
+                    [sys.executable, "scripts/merge_gate.py", "--repo", "o/r", "--pr", "7"],
+                    cwd=root, env=env, capture_output=True, text=True,
+                )
+        # The tampered tree would report a pass; the base tree refuses (no
+        # token), and the workflow checks out the base tree, never the PR's.
+        self.assertEqual(runs["pr"].returncode, 0)
+        self.assertIn("MERGE-GATE PASS", runs["pr"].stdout)
+        self.assertEqual(runs["base"].returncode, 1)
+        self.assertIn("FAIL R0 config: GITHUB_TOKEN is not set", runs["base"].stdout)
 
 
 if __name__ == "__main__":
