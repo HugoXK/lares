@@ -77,6 +77,35 @@ class Conflict(LaresError):
     default_code = "conflict"
 
 
+class EmbeddingDimensionMismatch(Conflict):
+    """A vector disagrees with the tenant's stored model or dimension (#459)."""
+
+    default_code = "embedding_dimension_mismatch"
+
+    def __init__(
+        self,
+        stored_model: str,
+        stored_dim: int,
+        offered_model: str,
+        offered_dim: int,
+    ) -> None:
+        super().__init__(
+            "embedding identity mismatch: stored "
+            f"{stored_model!r} dim {stored_dim}, offered "
+            f"{offered_model!r} dim {offered_dim}",
+            extra={
+                "stored_model": stored_model,
+                "stored_dim": stored_dim,
+                "offered_model": offered_model,
+                "offered_dim": offered_dim,
+            },
+        )
+        self.stored_model = stored_model
+        self.stored_dim = stored_dim
+        self.offered_model = offered_model
+        self.offered_dim = offered_dim
+
+
 class QuotaExceeded(LaresError):
     default_status = 402
     default_code = "quota_exceeded"
