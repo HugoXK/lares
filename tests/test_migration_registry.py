@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from lares import migrations
+from lares.memory import Memory
 from lares.migrations import (
     SCHEMA_VERSION,
     STEPS,
@@ -41,6 +42,7 @@ PINNED_DIGESTS = {
     16: "d2754794fd813b4390276df830b59db995009a9596aa8703ded0141a9640a37c",
     17: "1dba9b1b3203666418c650a5170d6d7ce13c72a3df9896770e669ef43fa24aee",
     18: "75c3a68e15ea724d30696f9e5652ee11062a63fd1ba8c745d002ba4a71f943c1",
+    19: "07d9c412edc18e8bab96e91ad0175981a16d17bf463ddd5c5bc5862f0975e69f",
 }
 
 # The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
@@ -63,12 +65,13 @@ PINNED_POSTGRES_DIGESTS = {
     16: "658e39af8ef1d19cfa62465c83a0aa124b3252a6a64d1536b8bd6b835a3468eb",
     17: "2fe124adefb613110d72b085911ea917dc983709e968dcd0624b1a33a5355d18",
     18: "16e389576bf4359e80d4bfb33ccc9634df60e214d4125db6292da507cc26cc55",
+    19: "17a1b433d39da3f7695558709505f52ae6b15f23bae0d16a87b96098dd7c2382",
 }
 
 
 class RegistryShapeTests(unittest.TestCase):
     def test_versions_are_contiguous_and_named(self):
-        self.assertEqual([step.version for step in STEPS], list(range(1, 19)))
+        self.assertEqual([step.version for step in STEPS], list(range(1, SCHEMA_VERSION + 1)))
         self.assertTrue(all(step.name.strip() for step in STEPS))
         self.assertEqual(len({step.name for step in STEPS}), len(STEPS))
 
@@ -116,7 +119,7 @@ class RegistryShapeTests(unittest.TestCase):
     def test_postgres_ladder_skips_the_sqlite_only_steps(self):
         self.assertEqual(
             [step.version for step in STEPS if step.postgres_statements],
-            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
             "v1 (core schema) and v8 (outbox) have no Postgres step",
         )
 
@@ -134,12 +137,13 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 16, "name": "job priority and dead letters"},
                 {"version": 17, "name": "queue tenant deficits"},
                 {"version": 18, "name": "lore entries"},
+                {"version": 19, "name": "memory scope, trust and embedding identity"},
             ],
         )
         self.assertEqual(pending_migrations(()), [
             {"version": step.version, "name": step.name} for step in STEPS
         ])
-        self.assertEqual(pending_migrations(range(1, 19)), [])
+        self.assertEqual(pending_migrations(list(range(1, SCHEMA_VERSION + 1))), [])
 
     def test_pending_can_be_narrowed_to_one_adapter_ladder(self):
         self.assertEqual(
@@ -198,6 +202,378 @@ class RegistryShapeTests(unittest.TestCase):
             validate_steps((STEPS[1], STEPS[0]))
 
 
+class MemoryTrustStepTests(unittest.TestCase):
+    """#403: the scope/trust columns are a one-time derivation of ``meta``.
+
+    The backfill is the interesting half. Undoing step 19 on a live database with
+    a row in it is the only way to see it run: the ladder re-applies the step and
+    the row that was written while the columns did not exist has to come out with
+    the values its ``meta`` already implied.
+    """
+
+    NEW_COLUMNS = (
+        ("memories", "scope"),
+        ("memories", "scope_id"),
+        ("memories", "source_trust"),
+        ("memories", "provenance_ref"),
+        ("memory_embeddings", "embedding_dim"),
+        ("memory_embeddings", "index_version"),
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "trust.db")
+
+    def _undo_step_19(self) -> None:
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        repo._connection.execute(
+            "DROP INDEX IF EXISTS idx_memories_scope"
+        )
+        repo._connection.execute("DROP INDEX IF EXISTS idx_memories_trust")
+        for table, column in self.NEW_COLUMNS:
+            repo._connection.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        repo._connection.execute("DELETE FROM schema_migrations WHERE version = 19")
+        repo._connection.commit()
+        repo.close()
+        self.addCleanup(lambda: None)
+
+    # Each row is a shape ``memory_scope`` resolves differently, including the
+    # two the first version of this migration got wrong: a declared scope with
+    # case or padding (``memory_scope`` strips and lowercases) and a declared
+    # ``character`` that also carries world provenance (a declared scope wins).
+    CORPUS = (
+        ({"scope": "World"}, "world"),
+        ({"scope": " world "}, "world"),
+        ({"scope": "character", "world_id": "w1"}, "character"),
+        ({"conversation_id": "c1", "world_id": "w1"}, "conversation"),
+        ({"scope": "nope", "conversation_id": "c1"}, "conversation"),
+        ({"scope": "nope"}, "character"),
+        ({"world_id": "w2"}, "world"),
+        ({"scope": "user_profile", "user_id": "u1"}, "user_profile"),
+        ({}, "character"),
+        ({"scope": "conversation", "scope_id": "c2", "conversation_id": "c9"}, "conversation"),
+        # The ``ELSE character_id`` arm: a relic that names its character in
+        # ``meta`` but has no explicit scope_id must get that id, not ''.
+        ({"character_id": "ch1"}, "character"),
+        # The shapes a review measured the first SQL backfill getting wrong
+        # (#423): ``str.strip()`` removes more than SQL ``trim()``, ``''`` is
+        # absent to ``or`` but present to ``COALESCE``, and Python truthiness
+        # rejects the ids SQL's ``<> ''`` accepts.
+        ({"scope": "world\n"}, "world"),
+        ({"scope": "\tworld"}, "world"),
+        ({"scope": " character "}, "character"),
+        ({"scope": "world", "world_id": ""}, "world"),
+        ({"conversation_id": 0}, "character"),
+        ({"conversation_id": []}, "character"),
+        ({"world_id": 0}, "character"),
+        ({"world_id": False}, "character"),
+        ({"conversation_id": 0, "world_id": "w1"}, "world"),
+        ({"character_id": 0}, "character"),
+        ({"scope_id": 0, "conversation_id": "c1"}, "conversation"),
+        ({"scope": "World\r\n"}, "world"),
+    )
+
+    def test_the_backfill_agrees_with_memory_scope(self):
+        """Frozen columns must equal the derivation they replace, for good.
+
+        The column exists because a derivation cannot be indexed or made
+        ``NOT NULL``; it does not exist to disagree with one. A backfill runs
+        once, so any divergence here is permanent, which is why the corpus is
+        compared against ``memory_scope`` itself rather than against a second
+        hand-written table of expectations.
+        """
+
+        from lares.memory import Memory, memory_scope, memory_scope_id
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        for index, (meta, _) in enumerate(self.CORPUS):
+            repo.save_memory(
+                Memory(id=f"mem_{index}", kind="fact", text=f"row {index}", meta=dict(meta))
+            )
+        repo.close()
+        self._undo_step_19()
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+
+        # A row written *after* the ladder reaches 19 goes through the new-write
+        # path, so it is the reference the migrated row has to match; comparing
+        # the two is what makes "a migrated row is indistinguishable from a
+        # fresh one" testable rather than a claim in a comment.
+        for index, (meta, _) in enumerate(self.CORPUS):
+            repo.save_memory(
+                Memory(id=f"fresh_{index}", kind="fact", text=f"fresh {index}",
+                       meta=dict(meta))
+            )
+
+        for index, (meta, expected) in enumerate(self.CORPUS):
+            row = repo._connection.execute(
+                "SELECT scope, scope_id, source_trust, character_id, provenance_ref "
+                "FROM memories WHERE id = ?",
+                (f"mem_{index}",),
+            ).fetchone()
+            fresh = repo._connection.execute(
+                "SELECT scope, scope_id, source_trust, provenance_ref "
+                "FROM memories WHERE id = ?",
+                (f"fresh_{index}",),
+            ).fetchone()
+            self.assertEqual(tuple(row[:3]), tuple(fresh[:3]), meta)
+            self.assertEqual(row[4], fresh[3], meta)
+            record = Memory(
+                id=f"mem_{index}", kind="fact", text="x", meta=dict(meta)
+            )
+            self.assertEqual(row[0], expected, meta)
+            self.assertEqual(row[0], memory_scope(record), meta)
+            self.assertEqual(
+                row[1], memory_scope_id(record) or "", meta
+            )
+
+    def test_the_backfill_measures_a_vector_instead_of_assuming_one(self):
+        """A stored vector's dimension is its length, or nothing at all.
+
+        ``json_array_length`` in SQL and ``len()`` in Python agree on the happy
+        path; they differ on a JSON value that is not an array, where SQL froze
+        ``0`` and the reader would have treated it as a real dimension (#423).
+        """
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        vectors = {
+            "vec_two": "[0.1, 0.2]",
+            "vec_object": '{"a": 1}',
+            "vec_broken": "not json",
+        }
+        for memory_id, vector in vectors.items():
+            repo._connection.execute(
+                "INSERT OR REPLACE INTO memory_embeddings "
+                "(memory_id, model, vector, updated_at) VALUES (?, ?, ?, ?)",
+                (memory_id, "m1", vector, 0.0),
+            )
+        repo._connection.commit()
+        self._undo_step_19()
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+
+        measured = {
+            row[0]: (row[1], row[2])
+            for row in repo._connection.execute(
+                "SELECT memory_id, embedding_dim, index_version FROM memory_embeddings"
+            )
+        }
+        self.assertEqual(measured["vec_two"], (2, "json"))
+        self.assertIsNone(measured["vec_object"][0])
+        self.assertIsNone(measured["vec_broken"][0])
+
+    def test_a_relic_written_after_the_migration_carries_its_derivation(self):
+        """The columns are written, not left to their defaults.
+
+        B1 of the review at 7d9600e: every insert path named a fixed column list
+        without the four new columns, so a post-v19 row took the defaults
+        (``character``/``''``/``extracted``/NULL) whatever its ``meta`` said and
+        was indistinguishable from a migrated row. The row a caller writes now
+        has to equal the derivation the readers still use.
+        """
+
+        from lares.memory import Memory, memory_scope, memory_scope_id
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        memory = Memory(
+            id="mem_new",
+            kind="fact",
+            text="a relic written today",
+            meta={
+                "conversation_id": "c1",
+                "source_trust": "imported",
+                "provenance_ref": "chat:c1:2",
+            },
+        )
+        repo.save_memory(memory)
+        row = repo._connection.execute(
+            "SELECT scope, scope_id, source_trust, provenance_ref FROM memories "
+            "WHERE id = ?",
+            ("mem_new",),
+        ).fetchone()
+        self.assertEqual(row[0], memory_scope(memory))
+        self.assertEqual(row[1], memory_scope_id(memory) or "")
+        self.assertEqual(row[2], "imported")
+        self.assertEqual(row[3], "chat:c1:2")
+
+    def test_an_embedding_written_after_the_migration_carries_its_identity(self):
+        from lares.memory import Memory
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        repo.save_memory(Memory(id="mem_vec", kind="fact", text="vector"))
+        repo.save_embedding("mem_vec", "hash-256", [0.1, 0.2, 0.3])
+        row = repo._connection.execute(
+            "SELECT embedding_dim, index_version FROM memory_embeddings "
+            "WHERE memory_id = ?",
+            ("mem_vec",),
+        ).fetchone()
+        self.assertEqual(row[0], 3)
+        self.assertEqual(row[1], "json")
+
+    def test_the_backfill_fills_the_embedding_dimension(self):
+        """An old vector's length is its dimension; the backfill must say so."""
+
+        from lares.memory import Memory
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        repo.save_memory(Memory(id="mem_old", kind="fact", text="old vector"))
+        repo.save_embedding("mem_old", "hash-256", [0.5] * 7)
+        repo.close()
+        self._undo_step_19()
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        row = repo._connection.execute(
+            "SELECT embedding_dim, index_version FROM memory_embeddings "
+            "WHERE memory_id = ?",
+            ("mem_old",),
+        ).fetchone()
+        self.assertEqual(row[0], 7)
+        self.assertEqual(row[1], "json")
+
+    def test_step_19_can_be_replayed(self):
+        """A database whose recorded version lags its schema must not die.
+
+        SQLite has no ``ADD COLUMN IF NOT EXISTS``, so the step guards each
+        ``ALTER`` on ``PRAGMA table_info``; without that, replaying 19 over a
+        schema that already has the columns raises "duplicate column name".
+        """
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        step = next(item for item in migrations.STEPS if item.version == 19)
+        adapter = SqliteMigrationConnection(
+            repo._connection.execute, repo._exec_script
+        )
+        step.up(adapter)
+        step.up(adapter)
+        columns = {
+            row[1] for row in repo._connection.execute("PRAGMA table_info(memories)")
+        }
+        self.assertLessEqual(
+            {"scope", "scope_id", "source_trust", "provenance_ref"}, columns
+        )
+
+    def test_columns_exist_and_the_backfill_derives_them_from_meta(self):
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        repo.save_memory(
+            Memory(
+                id="mem_scope",
+                kind="fact",
+                text="likes tea",
+                meta={
+                    "scope": "conversation",
+                    "conversation_id": "conv_1",
+                    "source_trust": "imported",
+                    "provenance_ref": "chat:conv_1:2",
+                },
+            )
+        )
+        repo.save_memory(Memory(id="mem_plain", kind="fact", text="likes rain"))
+        repo.close()
+
+        self._undo_step_19()
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+
+        self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
+        columns = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA table_info(memories)")
+        }
+        self.assertLessEqual({"scope", "scope_id", "source_trust", "provenance_ref"}, columns)
+        embedding_columns = {
+            row[1]
+            for row in repo._connection.execute(
+                "PRAGMA table_info(memory_embeddings)"
+            )
+        }
+        self.assertLessEqual({"embedding_dim", "index_version"}, embedding_columns)
+
+        scoped = repo._connection.execute(
+            "SELECT scope, scope_id, source_trust, provenance_ref "
+            "FROM memories WHERE id = 'mem_scope'"
+        ).fetchone()
+        self.assertEqual(tuple(scoped), ("conversation", "conv_1", "imported", "chat:conv_1:2"))
+        plain = repo._connection.execute(
+            "SELECT scope, scope_id, source_trust, provenance_ref "
+            "FROM memories WHERE id = 'mem_plain'"
+        ).fetchone()
+        self.assertEqual(tuple(plain), ("character", "", "extracted", None))
+
+
+class PostgresBackfillTests(unittest.TestCase):
+    """#433: with ``row_factory: dict_row`` a positional unpack lands on names."""
+
+    DSN = os.environ.get("LARES_TEST_POSTGRES_DSN")
+
+    def setUp(self):
+        dsn = os.environ.get("LARES_TEST_POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("set LARES_TEST_POSTGRES_DSN to run this test")
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError:
+            # The plain test jobs install no Postgres driver; the coverage of
+            # this class belongs to the postgres integration job, so an absent
+            # driver is a skip, never an error that reddens every PR.
+            self.skipTest("psycopg is not installed in this environment")
+        self.conn = psycopg.connect(dsn, row_factory=dict_row, autocommit=True)
+        self.addCleanup(self.conn.close)
+        self.cur = self.conn.cursor()
+        self.addCleanup(self.cur.close)
+        schema = f"lares_v19_backfill_{os.getpid()}"
+        self.cur.execute(f"CREATE SCHEMA {schema}; SET search_path TO {schema}")
+        self.addCleanup(lambda: self.cur.execute(f"DROP SCHEMA {schema} CASCADE"))
+        self.cur.execute(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY, meta TEXT NOT NULL,"
+            " scope TEXT NOT NULL DEFAULT 'character', scope_id TEXT NOT NULL"
+            " DEFAULT '', source_trust TEXT NOT NULL DEFAULT 'extracted',"
+            " provenance_ref TEXT);"
+            "CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY,"
+            " vector TEXT, embedding_dim INTEGER, index_version TEXT)"
+        )
+
+    def test_the_backfill_writes_the_derivation_through_a_dict_row_cursor(self):
+        import json
+
+        from lares.memory import memory_scope, memory_scope_id, memory_trust_tier
+
+        corpus = MemoryTrustStepTests.CORPUS
+        self.cur.executemany(
+            "INSERT INTO memories (id, meta) VALUES (%s, %s)",
+            [(f"pg_{i}", json.dumps(m)) for i, (m, _) in enumerate(corpus)],
+        )
+        self.cur.executemany(
+            "INSERT INTO memory_embeddings (memory_id, vector) VALUES (%s, %s)",
+            [(f"pg_{i}", json.dumps([0.5, 0.25])) for i in range(len(corpus))],
+        )
+        migrations._backfill_v19_postgres(self.cur)
+        self.cur.execute("SELECT id, meta, scope, scope_id, source_trust FROM memories")
+        rows = self.cur.fetchall()
+        self.assertEqual(len(rows), len(corpus))
+        for row in rows:
+            meta = json.loads(row["meta"])
+            record = Memory(id=row["id"], kind="fact", text="x", meta=meta)
+            self.assertEqual(row["scope"], memory_scope(record), meta)
+            self.assertEqual(row["scope_id"], memory_scope_id(record) or "", meta)
+            self.assertEqual(row["source_trust"], memory_trust_tier(record), meta)
+        self.cur.execute("SELECT embedding_dim, index_version FROM memory_embeddings")
+        got = self.cur.fetchall()
+        self.assertEqual(
+            [(r["embedding_dim"], r["index_version"]) for r in got],
+            [(2, "json")] * len(corpus),
+        )
+
+
 class PostgresTruncateCoverageTests(unittest.TestCase):
     """``reset()`` truncates a hand-written list; the list had drifted.
 
@@ -249,15 +625,17 @@ class LadderBehaviourTests(unittest.TestCase):
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-        self.assertEqual(versions, list(range(1, 19)))
-        self.assertEqual(repo.schema_version(), 18)
+        self.assertEqual(versions, list(range(1, SCHEMA_VERSION + 1)))
+        self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
         digests = [
             row["checksum"]
             for row in repo._fetchall(
                 "SELECT checksum FROM schema_migrations ORDER BY version"
             )
         ]
-        self.assertEqual(digests, [PINNED_DIGESTS[n] for n in range(1, 19)])
+        self.assertEqual(
+            digests, [PINNED_DIGESTS[n] for n in range(1, SCHEMA_VERSION + 1)]
+        )
         first_dump = self._dump(repo)
 
         reopened = SqliteRepository(self.path)
@@ -271,7 +649,7 @@ class LadderBehaviourTests(unittest.TestCase):
                     "SELECT version FROM schema_migrations ORDER BY version"
                 )
             ],
-            list(range(1, 19)),
+            list(range(1, SCHEMA_VERSION + 1)),
             "no step re-runs and no row is duplicated on reopen",
         )
 

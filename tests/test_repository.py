@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from lares.lore import entries_from_card
 from lares.memory import new_memory
 from lares.postgres import PostgresRepository
 from lares.repository import (
+    SCHEMA_VERSION,
     InMemoryRepository,
     SqliteRepository,
     aging_sql_params,
@@ -1486,7 +1488,7 @@ class SqliteRepositoryTests(RepositoryContract, unittest.TestCase):
         return int(row[0])
 
     def test_schema_version(self):
-        self.assertEqual(self.repo.schema_version(), 18)
+        self.assertEqual(self.repo.schema_version(), SCHEMA_VERSION)
 
     def test_erase_succeeds_without_outbox_tables(self):
         # A database upgraded from before the outbox slice has schema v7 but
@@ -2070,7 +2072,7 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
 
         repo.migrate()
 
-        self.assertEqual(repo.schema_version(), 18)
+        self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
         status = repo.schema_status()
         self.assertEqual(status["pending_steps"], 0)
         self.assertEqual(status["outbox_tables"], ["outbox", "outbox_consumers"])
@@ -2094,9 +2096,9 @@ class OutboxSchemaMigrationTests(unittest.TestCase):
         status = repo.schema_status()
 
         self.assertEqual(status["schema_version"], 7)
-        self.assertEqual(status["latest_version"], 18)
+        self.assertEqual(status["latest_version"], SCHEMA_VERSION)
         # 8..18: one more pending step than the v17 ladder had.
-        self.assertEqual(status["pending_steps"], 11)
+        self.assertEqual(status["pending_steps"], SCHEMA_VERSION - 7)
         self.assertEqual(status["outbox_tables"], [])
 
 
@@ -2122,7 +2124,8 @@ class PatternSchemaMigrationTests(unittest.TestCase):
 
             repo.migrate()
             self.assertEqual(
-                (repo.schema_version(), repo.pending_migrations()), (18, [])
+                (repo.schema_version(), repo.pending_migrations()),
+                (SCHEMA_VERSION, []),
             )
             self.assertIn("memory_patterns", self._tables(repo))
             repo.close()
@@ -2130,7 +2133,8 @@ class PatternSchemaMigrationTests(unittest.TestCase):
             reopened = SqliteRepository(path)
             self.addCleanup(reopened.close)
             self.assertEqual(
-                (reopened.schema_version(), reopened.pending_migrations()), (18, [])
+                (reopened.schema_version(), reopened.pending_migrations()),
+                (SCHEMA_VERSION, []),
             )
             self.assertIn("memory_patterns", self._tables(reopened))
 
@@ -2187,19 +2191,51 @@ class LoreEntriesMigrationTests(unittest.TestCase):
 
         return conn, migrations.SqliteMigrationConnection(conn.execute, run_script)
 
-    def test_the_newest_step_is_the_lore_step_on_both_dialects(self):
+    def test_the_newest_step_is_the_memory_trust_step_on_both_dialects(self):
         step = migrations.STEPS[-1]
         self.assertEqual(
-            (step.version, step.name), (migrations.SCHEMA_VERSION, "lore entries")
+            (step.version, step.name),
+            (migrations.SCHEMA_VERSION, "memory scope, trust and embedding identity"),
         )
-        self.assertEqual(
-            tuple(part.strip() for part in step.statements[0].split(";") if part.strip()),
-            migrations.POSTGRES_MIGRATION_STEPS[step.version],
-            "Postgres must run the same table and index text, not a clone",
-        )
+        lore = next(item for item in migrations.STEPS if item.name == "lore entries")
+        self.assertEqual(lore.version, 18)
+        sqlite_parts = [
+            part.strip() for part in step.statements[0].split(";") if part.strip()
+        ]
+        postgres_parts = list(migrations.POSTGRES_MIGRATION_STEPS[step.version])
+        # The two dialects may differ in exactly three documented ways - ``ADD
+        # COLUMN IF NOT EXISTS`` (SQLite has no such form), the JSON path
+        # (``json_extract`` vs ``meta::jsonb``) and each dialect's own way of
+        # measuring a stored JSON array (``json_array_length`` vs
+        # ``jsonb_array_length`` behind a validity guard, since Postgres casts
+        # where SQLite validates) - but never in how many statements run or
+        # which column each one touches, because a dropped statement is a
+        # silently half-migrated table.
+        self.assertEqual(len(postgres_parts), len(sqlite_parts))
+        for sqlite_sql, postgres_sql in zip(sqlite_parts, postgres_parts):
+            if sqlite_sql.startswith("ALTER TABLE"):
+                self.assertTrue(postgres_sql.startswith("ALTER TABLE"))
+                self.assertIn("IF NOT EXISTS", postgres_sql)
+                pattern = r"ALTER TABLE (\w+) ADD COLUMN (?:IF NOT EXISTS )?(\w+)"
+                self.assertEqual(
+                    re.match(pattern, sqlite_sql).groups(),
+                    re.match(pattern, postgres_sql).groups(),
+                    "same table, same column, in the same order",
+                )
+            elif sqlite_sql.startswith("UPDATE") and "json_extract" in sqlite_sql:
+                self.assertIn("jsonb", postgres_sql)
+            elif sqlite_sql.startswith("UPDATE memory_embeddings SET embedding_dim"):
+                self.assertIn("jsonb_array_length(vector::jsonb)", postgres_sql)
+                self.assertIn("json_array_length(vector)", sqlite_sql)
+            elif sqlite_sql.startswith("UPDATE"):
+                self.assertEqual(sqlite_sql, postgres_sql)
+            else:
+                self.assertEqual(sqlite_sql, postgres_sql)
 
     def test_replaying_the_step_twice_leaves_one_table_and_one_index(self):
-        step = migrations.STEPS[-1]
+        step = next(
+            item for item in migrations.STEPS if item.name == "lore entries"
+        )
         conn, adapter = self._connection()
         step.up(adapter)
         step.up(adapter)

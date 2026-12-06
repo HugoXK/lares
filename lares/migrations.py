@@ -13,6 +13,8 @@ as drift on every existing database: move constants, never rewrite DDL.
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -527,6 +529,66 @@ LORE_ENTRIES_INDEX_SQL = (
 POSTGRES_V18_LORE = (LORE_ENTRIES_TABLE_SQL, LORE_ENTRIES_INDEX_SQL)
 MIGRATION_V18_LORE = ";\n".join(POSTGRES_V18_LORE) + ";"
 
+# #403 (slice 1 of #372): the four facts a relic needs to be admitted and found
+# again without guessing - the scope that owns it, the id inside that scope, the
+# provenance tier that says how far it is trusted, and a reference back to the
+# source it came from. They were derivable from ``meta`` before, but a derivation
+# cannot be indexed, cannot be NOT NULL, and changes meaning the moment someone
+# edits ``meta``; retrieval orders by scope, so the column is the honest home. The
+# backfill below reproduces that derivation statement for statement - declared
+# scope (after lower/strip) wins, then conversation, then world, then the
+# character - and ``test_the_backfill_agrees_with_memory_scope`` holds the two
+# together over a corpus of ``meta`` shapes.
+#
+# ``scope_id`` carries ``''`` for a row that predates any owning id. That is a
+# sentinel, not a licence: a relic written from now on names its owner, so only
+# migrated rows can be ownerless and they stay readable.
+#
+# ``memory_embeddings`` gains the identity of the vector it stores: a stored
+# vector is comparable only to a query vector from the same model at the same
+# dimension, and ``index_version`` says which read path wrote it.
+_V19_MEMORY_TRUST_STATEMENTS = (
+    "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'character'",
+    "ALTER TABLE memories ADD COLUMN scope_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE memories ADD COLUMN source_trust TEXT NOT NULL "
+    "DEFAULT 'extracted'",
+    "ALTER TABLE memories ADD COLUMN provenance_ref TEXT",
+    # The data backfill is not SQL: it runs in Python (``_backfill_v19``) so it
+    # calls the same ``memory_scope`` / ``memory_scope_id`` /
+    # ``memory_trust_tier`` helpers the readers derive with. A hand-written SQL
+    # copy of that derivation drifted on the shapes imported data actually has -
+    # a declared scope with a trailing newline, ``world_id: ""``, ``0``/``false``
+    # as a provenance id, a non-array vector - and a backfill runs once, so every
+    # drift is frozen forever. The SQL below is only what SQL is needed for:
+    # columns and indexes.
+    "CREATE INDEX IF NOT EXISTS idx_memories_scope "
+    "ON memories(scope, scope_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_trust ON memories(source_trust)",
+    "ALTER TABLE memory_embeddings ADD COLUMN embedding_dim INTEGER",
+    "ALTER TABLE memory_embeddings ADD COLUMN index_version TEXT",
+)
+# One script, not a tuple of statements: ``Migration.up`` hands
+# ``statements[0]`` to ``executescript``, so a multi-element tuple would run only
+# its first statement on SQLite and then record the step as applied.
+MIGRATION_V19_MEMORY_TRUST = ";\n".join(_V19_MEMORY_TRUST_STATEMENTS) + ";"
+
+POSTGRES_V19_MEMORY_TRUST = (
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
+    "DEFAULT 'character'",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope_id TEXT NOT NULL "
+    "DEFAULT ''",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS source_trust TEXT NOT NULL "
+    "DEFAULT 'extracted'",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS provenance_ref TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_memories_scope "
+    "ON memories(scope, scope_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_trust ON memories(source_trust)",
+    "ALTER TABLE memory_embeddings "
+    "ADD COLUMN IF NOT EXISTS embedding_dim INTEGER",
+    "ALTER TABLE memory_embeddings "
+    "ADD COLUMN IF NOT EXISTS index_version TEXT",
+)
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -618,6 +680,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "updated_at DOUBLE PRECISION NOT NULL DEFAULT 0)",
     ),
     18: POSTGRES_V18_LORE,
+    19: POSTGRES_V19_MEMORY_TRUST,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -773,7 +836,15 @@ class SqliteMigrationConnection:
         self._execute = execute
         self._executescript = executescript
 
-    def execute(self, sql: str) -> Any:
+    def execute(self, sql: str, parameters: Any = ()) -> Any:
+        """Run one statement, with bound parameters when a step needs them.
+
+        The data backfill reads a row and writes it back, so it cannot be an
+        ``executescript`` of literals without building SQL from stored text.
+        """
+
+        if parameters:
+            return self._execute(sql, parameters)
         return self._execute(sql)
 
     def executescript(self, script: str) -> None:
@@ -789,6 +860,7 @@ class Migration:
     statements: Tuple[str, ...]
     postgres_statements: Tuple[str, ...] = ()
     sqlite_up: Optional[Callable[[SqliteMigrationConnection], None]] = None
+    postgres_up: Optional[Callable[[Any], None]] = None
     check_fn: Optional[Callable[[Any], None]] = None
 
     def up(self, conn: Any) -> None:
@@ -806,6 +878,8 @@ class Migration:
             return
         for statement in self.postgres_statements:
             conn.execute(statement)
+        if self.postgres_up is not None:
+            self.postgres_up(conn)
 
     def post_check(self, conn: Any) -> None:
         """Assert the step's post-condition; a no-op unless one is declared."""
@@ -886,6 +960,172 @@ def _sqlite_up_v16(conn: SqliteMigrationConnection) -> None:
             conn.execute(statement)
     for statement in MIGRATION_V16_JOBS[4:]:
         conn.execute(statement)
+
+
+# ``ALTER TABLE <table> ADD COLUMN [IF NOT EXISTS] <column> ...``; matched rather
+# than split on whitespace so a reworded statement fails loudly instead of
+# skipping the existence check and dying on "duplicate column name".
+_V19_ADD_COLUMN = re.compile(
+    r"ALTER TABLE (?P<table>\w+) ADD COLUMN (?:IF NOT EXISTS )?(?P<column>\w+)"
+)
+
+
+class _MetaOnly:
+    """The one attribute the derivation helpers read, and nothing else.
+
+    ``memory_scope`` and friends are typed against ``Memory`` but only touch
+    ``.meta``; building a real ``Memory`` here would need a kind and a text a
+    relic that is already stored does not have to supply.
+    """
+
+    __slots__ = ("meta",)
+
+    def __init__(self, meta: Dict[str, Any]) -> None:
+        self.meta = meta
+
+
+def _v19_frozen(meta: Dict[str, Any]) -> Tuple[str, str, str, Optional[str]]:
+    """The four v19 values for one stored ``meta``, from the live helpers.
+
+    This is the whole point of the Python backfill: the column and the reader
+    cannot disagree afterwards, because there is one derivation. ``scope_id``
+    is a ``NOT NULL`` sentinel (``''``) rather than NULL, and ``provenance_ref``
+    is stored the way ``repository.save_memory`` stores it - a string, with a
+    structured value stringified - so a migrated row is indistinguishable from
+    a fresh one.
+    """
+
+    from .memory import memory_scope, memory_scope_id, memory_trust_tier
+
+    shim = _MetaOnly(dict(meta))
+    scope = memory_scope(shim)
+    scope_id = memory_scope_id(shim)
+    trust = memory_trust_tier(shim)
+    ref = meta.get("provenance_ref")
+    if ref is not None and not isinstance(ref, str):
+        ref = str(ref)
+    return scope, str(scope_id or ""), trust, ref
+
+
+def _v19_vector_dim(vector: Any) -> Optional[int]:
+    """The dimension a stored vector really has, or ``None``.
+
+    A JSON string that is not an array (``{"a": 1}``) has no dimension; writing
+    ``0`` there would be a lie a reader could divide by. MySQL-free and
+    dialect-free, which is also why SQLite and Postgres now agree.
+    """
+
+    if isinstance(vector, list):
+        return len(vector)
+    if not isinstance(vector, str):
+        return None
+    try:
+        parsed = json.loads(vector)
+    except (TypeError, ValueError):
+        return None
+    return len(parsed) if isinstance(parsed, list) else None
+
+
+def _v19_meta(text: Any) -> Optional[Dict[str, Any]]:
+    """Parse a stored ``meta``, or ``None`` when it is not a JSON object."""
+
+    if isinstance(text, dict):
+        return text
+    if not isinstance(text, str):
+        return None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _backfill_v19_sqlite(conn: SqliteMigrationConnection) -> None:
+    """Freeze the v19 columns for existing rows by running the derivation."""
+
+    rows = conn.execute("SELECT id, meta FROM memories").fetchall()
+    for memory_id, raw in rows:
+        meta = _v19_meta(raw)
+        if meta is None:
+            continue
+        scope, scope_id, trust, ref = _v19_frozen(meta)
+        conn.execute(
+            "UPDATE memories SET scope = ?, scope_id = ?, source_trust = ?, "
+            "provenance_ref = ? WHERE id = ?",
+            (scope, scope_id, trust, ref, memory_id),
+        )
+    for memory_id, vector in conn.execute(
+        "SELECT memory_id, vector FROM memory_embeddings"
+    ).fetchall():
+        conn.execute(
+            "UPDATE memory_embeddings SET embedding_dim = ?, index_version = ? "
+            "WHERE memory_id = ?",
+            (_v19_vector_dim(vector), "json", memory_id),
+        )
+
+
+def _v19_row(row: Any, column: str, index: int) -> Any:
+    """Read one column whether the cursor yields a mapping or a tuple.
+
+    Unpacking a ``dict_row`` mapping positionally hands back the column names,
+    so the Postgres backfill wrote nothing at all (#433).
+    """
+
+    if isinstance(row, dict):
+        return row[column]
+    return row[index]
+
+
+def _backfill_v19_postgres(conn: Any) -> None:
+    """The same derivation, through the same helpers, on a Postgres cursor."""
+
+    conn.execute("SELECT id, meta FROM memories")
+    for row in conn.fetchall():
+        meta = _v19_meta(_v19_row(row, "meta", 1))
+        if meta is None:
+            continue
+        memory_id = _v19_row(row, "id", 0)
+        scope, scope_id, trust, ref = _v19_frozen(meta)
+        conn.execute(
+            "UPDATE memories SET scope = %s, scope_id = %s, source_trust = %s, "
+            "provenance_ref = %s WHERE id = %s",
+            (scope, scope_id, trust, ref, memory_id),
+        )
+    conn.execute("SELECT memory_id, vector FROM memory_embeddings")
+    for row in conn.fetchall():
+        memory_id = _v19_row(row, "memory_id", 0)
+        conn.execute(
+            "UPDATE memory_embeddings SET embedding_dim = %s, "
+            "index_version = %s WHERE memory_id = %s",
+            (_v19_vector_dim(_v19_row(row, "vector", 1)), "json", memory_id),
+        )
+
+
+def _sqlite_up_v19(conn: SqliteMigrationConnection) -> None:
+    """Add only missing v19 columns, then always backfill and index.
+
+    SQLite has no ``ADD COLUMN IF NOT EXISTS``, and a replayed fixture - a
+    database whose ``schema_migrations`` was rolled back over a schema that
+    already carries some of the columns - would otherwise die on
+    "duplicate column name". Each ``ALTER`` is therefore conditional on
+    ``PRAGMA table_info``, and the backfill runs unconditionally because it is
+    idempotent: it recomputes every row from the same ``meta`` with the same
+    helpers, so a second run writes the values the first one wrote.
+    """
+
+    present = {
+        "memories": _sqlite_columns(conn, "memories"),
+        "memory_embeddings": _sqlite_columns(conn, "memory_embeddings"),
+    }
+    for statement in _V19_MEMORY_TRUST_STATEMENTS:
+        match = _V19_ADD_COLUMN.match(statement)
+        if match is not None:
+            table, column = match.group("table"), match.group("column")
+            if column in present.get(table, set()):
+                continue
+            present.setdefault(table, set()).add(column)
+        conn.execute(statement)
+    _backfill_v19_sqlite(conn)
 
 
 def _sqlite_up_v15(conn: SqliteMigrationConnection) -> None:
@@ -1116,7 +1356,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1221,6 +1461,14 @@ STEPS: Tuple[Migration, ...] = (
         "lore entries",
         (MIGRATION_V18_LORE,),
         POSTGRES_MIGRATION_STEPS[LORE_MIGRATION_VERSION],
+    ),
+    Migration(
+        19,
+        "memory scope, trust and embedding identity",
+        (MIGRATION_V19_MEMORY_TRUST,),
+        POSTGRES_MIGRATION_STEPS[19],
+        sqlite_up=_sqlite_up_v19,
+        postgres_up=_backfill_v19_postgres,
     ),
 )
 

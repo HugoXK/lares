@@ -28,7 +28,7 @@ class QueueTenantSchemaTests(unittest.TestCase):
     def test_step_seventeen_ships_in_both_registries(self):
         step = {s.version: s for s in STEPS}[17]
         self.assertEqual(step.name, "queue tenant deficits")
-        self.assertEqual(SCHEMA_VERSION, 18)
+        self.assertEqual(SCHEMA_VERSION, 19)
         self.assertIn(17, POSTGRES_MIGRATION_STEPS)
         self.assertIn("DOUBLE PRECISION", POSTGRES_MIGRATION_STEPS[17][0])
         self.assertIn("queue_tenants", POSTGRES_MIGRATION_STEPS[17][0])
@@ -37,7 +37,7 @@ class QueueTenantSchemaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = SqliteRepository(str(Path(tmp) / "lares.db"))
             self.addCleanup(repo.close)
-            self.assertEqual(repo.schema_version(), 18)
+            self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             columns = {
                 row["name"]
                 for row in repo._fetchall("PRAGMA table_info(queue_tenants)")
@@ -201,7 +201,7 @@ class PostgresQueueTenantSchemaTests(unittest.TestCase):
 
         repository = PostgresRepository(dsn)
         self.addCleanup(repository.close)
-        self.assertEqual(repository.schema_version(), 18)
+        self.assertEqual(repository.schema_version(), SCHEMA_VERSION)
         self.assertEqual(
             {
                 row["checksum"]

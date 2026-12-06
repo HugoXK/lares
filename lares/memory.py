@@ -95,6 +95,18 @@ def memory_scope_id(memory: "Memory") -> Optional[str]:
     return memory.meta.get("scope_id") or memory.meta.get("character_id")
 
 
+def memory_trust_tier(memory: "Memory") -> str:
+    """The trust tier a relic's column should freeze, or the extractor baseline.
+
+    ``meta`` stays the input; the column is the answer this code would give for
+    it *now*, so a later edit to ``meta`` cannot rewrite the history of a relic
+    that was written under the old one.
+    """
+
+    tier = str(memory.meta.get("source_trust") or DEFAULT_TRUST_TIER)
+    return tier if tier in TRUST_SCORES else DEFAULT_TRUST_TIER
+
+
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
     """Cosine similarity of two vectors; ``0.0`` when undefined."""
 

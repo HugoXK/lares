@@ -37,7 +37,7 @@ from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
 from .extractor import evidence_error
-from .memory import Memory
+from .memory import Memory, memory_scope, memory_scope_id, memory_trust_tier
 
 # ``MIGRATION_NAMES`` and ``SCHEMA_V1`` are re-exported for callers that still
 # import them from here: #232 moved the definitions, not the public names.
@@ -3842,12 +3842,19 @@ class SqliteRepository:
         if require_evidence:
             _assert_evidence(memory)
         self._execute(
+            # The frozen columns are written from the same derivation the
+            # readers use, at the moment of the write: a row written after v19
+            # that left them at their defaults would be indistinguishable from a
+            # migrated row and would have to be re-derived from ``meta`` later,
+            # which is the ambiguity these columns exist to remove.
             "INSERT OR REPLACE INTO memories "
             "(id, kind, text, importance, confidence, created_at, last_accessed_at, "
             "last_decayed_at, branch_id, source_turn, source_id, status, keywords, "
             "parent_id, meta, character_id, user_id, event_time, valid_from, "
-            "valid_to, superseded_by, temporal_confidence, tombstoned_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "valid_to, superseded_by, temporal_confidence, tombstoned_at, "
+            "scope, scope_id, source_trust, provenance_ref) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?, ?)",
             (
                 memory.id,
                 memory.kind,
@@ -3872,6 +3879,14 @@ class SqliteRepository:
                 memory.superseded_by,
                 float(memory.temporal_confidence),
                 None if memory.tombstoned_at is None else float(memory.tombstoned_at),
+                memory_scope(memory),
+                str(memory_scope_id(memory) or ""),
+                memory_trust_tier(memory),
+                (
+                    None
+                    if memory.meta.get("provenance_ref") is None
+                    else str(memory.meta.get("provenance_ref"))
+                ),
             ),
         )
 
@@ -6156,14 +6171,18 @@ class SqliteRepository:
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
+        values = [float(value) for value in vector]
         self._execute(
             "INSERT OR REPLACE INTO memory_embeddings "
-            "(memory_id, model, vector, updated_at) VALUES (?, ?, ?, ?)",
+            "(memory_id, model, vector, updated_at, embedding_dim, index_version) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             (
                 memory_id,
                 model,
-                json.dumps([float(value) for value in vector]),
+                json.dumps(values),
                 time.time(),
+                len(values),
+                "json",
             ),
         )
 
