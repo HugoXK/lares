@@ -107,11 +107,30 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(summaries[0]["truncated"])
 
     def test_history_is_dropped_oldest_first(self):
-        history = [("user", "oldest " * 60), ("user", "newest "), ("user", "tail")]
-        allocation = plan(sections_from_turn(system_text="s", history=history, user_text="u"), 40)
+        # Equal-size turns, so price cannot decide the outcome and only recency
+        # can: with the curve inverted the newest turn is the cheapest to lose
+        # and this fixture kept it, so the old version of this test was green
+        # while the prompt threw away the turn just before the user message.
+        history = [("user", "t" * 64) for _ in range(4)]
+        allocation = plan(
+            sections_from_turn(system_text="s", history=history, user_text="u"), 60
+        )
         dropped = {row["name"] for row in allocation.sections if row["dropped"]}
-        self.assertIn("history:0000", dropped)
-        self.assertNotIn("history:0002", dropped)
+        kept = {row["name"] for row in allocation.sections if not row["dropped"]}
+        self.assertEqual(dropped, {"history:0000"})
+        self.assertIn("history:0003", kept)
+
+    def test_a_newer_turn_outranks_an_older_one(self):
+        history = [("user", "a" * 64), ("user", "b" * 64), ("user", "c" * 64)]
+        sections = sections_from_turn(system_text="s", history=history, user_text="u")
+        utilities = {
+            section.name: section.utility
+            for section in sections
+            if section.name.startswith("history:")
+        }
+        self.assertLess(utilities["history:0000"], utilities["history:0001"])
+        self.assertLess(utilities["history:0001"], utilities["history:0002"])
+        self.assertLessEqual(max(utilities.values()), 1.0)
 
     def test_the_plan_is_deterministic(self):
         self.assertEqual(plan(turn(), 200).to_dict(), plan(turn(), 200).to_dict())

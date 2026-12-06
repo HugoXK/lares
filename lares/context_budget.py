@@ -301,13 +301,16 @@ def sections_from_turn(
             )
         )
     for index, (role, text) in enumerate(history):
-        # Oldest first in the input, lowest utility in the plan: history is what
-        # overflow takes second, after a useless relic.
+        # Oldest first in the input, so utility has to rise with the index: the
+        # turn just before the user message is the one worth keeping when the
+        # budget cannot hold them all. The range stays inside (0, 1], below a
+        # summary, so history is still what overflow takes first among the
+        # compressible sections.
         sections.append(
             Section(
                 name=f"history:{index:04d}",
                 text=f"{role}: {text}" if role else text,
-                utility=1.0 / (index + 1),
+                utility=(index + 1) / len(history),
                 droppable=True,
             )
         )
