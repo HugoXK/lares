@@ -5,6 +5,18 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The memory suite is the fifth release-gate suite (#24, 21a-2)**:
+  `run_all_benchmarks()` now runs `run_memory_suite()` with the fixed
+  `MEMORY_GATE_SEED = 20261206` under the `memory` results key, so
+  `make bench-gate` prints a `memory PASS/FAIL measured=… baseline=… threshold=…
+  delta=…` row next to the untouched four and a memory regression exits `1` with
+  `regression: memory`. The row is the full 58-check world (4 sessions, 46 turns
+  at that seed, ~0.1s), deterministic to the byte because the suite reads no
+  clock and takes no CLI seed from the gate; two consecutive runs share one
+  content hash. `benchmarks/thresholds.json` and `benchmarks/pinned-baseline.json`
+  gain the `memory` category (four original scores unchanged at `1.000`), and
+  `lares eval registry` lists it like the other four. `--holdout` still does not
+  partition memory (`holdout.PARTICIPATING` unchanged). No schema change.
 - **A write from an untrusted source is quarantined, and the tier now moves the
   score (#21, P18b)**: `Memory.status` gains `quarantined`. A candidate that
   declares `imported` or `external` provenance is stored under that status and

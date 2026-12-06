@@ -22,6 +22,11 @@ MODEL_ID = "reference-deterministic"
 PROMPT_VERSION = "persona-rubric@1"
 RETRIEVAL = {"k": 4, "max_chars": 800}
 SEED = 20261129
+#: The memory suite is gated with one fixed seed (21a-2): the gate must measure
+#: the same world on every run (4 sessions / 46 turns / 58 checks at this seed),
+#: so the seed is a constant of the gate instead of a command-line input that
+#: could change what passed.
+MEMORY_GATE_SEED = 20261206
 FIELDS: Tuple[Tuple[str, ...], ...] = (
     ("schema",),
     ("model", "id"),
@@ -229,6 +234,7 @@ CATEGORY_THRESHOLDS = {
     "adversarial": 1.0,
     "companionbench": 1.0,
     "long-horizon": 1.0,
+    "memory": 1.0,
     "multilingual": 1.0,
 }
 
@@ -425,12 +431,18 @@ def run_all_benchmarks(
     With ``holdout`` and ``seed``, the id-bearing suites are partitioned before
     they run: held-out cases are never scored, so their ids cannot appear in
     ``results`` (#188). The envelope records the split.
+
+    The memory suite is the fifth gated suite (21a-2): it always runs the full
+    world :data:`MEMORY_GATE_SEED` builds, because a held-out memory slice
+    would need its own participating-set decision and the gate's job here is a
+    deterministic regression floor for the suite, not a held-out estimate.
     """
 
     from .adversarial import run_adversarial_suite
     from .companionbench import run_companion_bench
     from .holdout import partition_suites
     from .longhorizon import run_long_horizon
+    from .memorybench import run_memory_suite
     from .multilingual import run_multilingual_suite
 
     adversarial_cases = multilingual_cases = None
@@ -446,6 +458,7 @@ def run_all_benchmarks(
         },
         "multilingual": run_multilingual_suite(multilingual_cases),
         "long-horizon": run_long_horizon(),
+        "memory": run_memory_suite(seed=MEMORY_GATE_SEED),
     }
     return build_report(
         results, key=os.environ.get("LARES_BENCH_SIGNING_KEY") or None, holdout=block
@@ -474,4 +487,7 @@ def format_report_envelope(report: Dict[str, Any]) -> str:
         "multilingual: %s" % ("PASS" if results["multilingual"].get("passed") else "FAIL"),
         "long-horizon: %s" % ("PASS" if results["long-horizon"].get("passed") else "FAIL"),
     ]
+    memory = results.get("memory")
+    if isinstance(memory, dict):
+        lines.append("memory: %s" % ("PASS" if memory.get("passed") else "FAIL"))
     return "\n".join(lines)

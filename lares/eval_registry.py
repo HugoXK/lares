@@ -20,8 +20,9 @@ A suite is listed only when it is gated **and** recorded. A gated suite missing
 from the pinned baseline is an error naming it (the gate rejects that baseline
 too); a suite whose run was never recorded is left out rather than printed with
 ``last_value = None``, which would look like a measurement. Standalone suites
-outside the pinned baseline (``memory``, ``bench calibrate``) are therefore not
-listed yet — recording their runs is a separate change.
+outside the pinned baseline (``bench calibrate``) are therefore not listed —
+recording their runs is a separate change. The memory suite joined the gated
+set in 21a-2, so it is listed like the other four.
 """
 
 import hashlib
@@ -42,6 +43,7 @@ SUITE_FIXTURES = {
     "adversarial": "lares/adversarial_cases.json",
     "companionbench": "lares/companionbench.py",
     "long-horizon": "lares/longhorizon.py",
+    "memory": "lares/memorybench.py",
     "multilingual": "lares/multilingual_cases.json",
 }
 
@@ -50,6 +52,7 @@ SUITE_METRICS = {
     "adversarial": "case_pass_rate",
     "companionbench": "suite_pass",
     "long-horizon": "suite_pass",
+    "memory": "case_pass_rate",
     "multilingual": "language_pass_rate",
 }
 

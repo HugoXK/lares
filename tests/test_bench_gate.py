@@ -12,6 +12,7 @@ from lares.cli import main
 
 RESULTS = {
     "companionbench": {"passed": True},
+    "memory": {"passed": True},
     "adversarial": {
         "passed": True,
         "cases": [{"id": "a", "passed": True}, {"id": "b", "passed": True}],
@@ -190,22 +191,19 @@ class GateTests(unittest.TestCase):
             limits = json.load(handle)
         return ",".join("%s=%s" % (name, value) for name, value in sorted(limits.items()))
 
-    def test_pinned_baseline_verifies_and_covers_all_four_categories(self):
+    def test_pinned_baseline_verifies_and_covers_every_gated_category(self):
         with open(self._repo_file("benchmarks", "pinned-baseline.json"), encoding="utf-8") as handle:
             baseline = json.load(handle)
         self.assertEqual(bench_report.verify_report(baseline), [])
         scores = bench_report.category_scores(baseline)
-        self.assertEqual(
-            sorted(scores), ["adversarial", "companionbench", "long-horizon", "multilingual"]
-        )
+        self.assertEqual(sorted(scores), sorted(bench_report.CATEGORY_THRESHOLDS))
+        self.assertIn("memory", scores)
         for name, value in scores.items():
             self.assertEqual(value, 1.0, name)
 
-    def test_pinned_thresholds_name_only_gate_categories(self):
+    def test_pinned_thresholds_name_every_gate_category(self):
         limits = bench_report.parse_thresholds(self._pinned_threshold_string())
-        self.assertEqual(
-            sorted(limits), ["adversarial", "companionbench", "long-horizon", "multilingual"]
-        )
+        self.assertEqual(sorted(limits), sorted(bench_report.CATEGORY_THRESHOLDS))
         for name in limits:
             self.assertIn(name, bench_report.CATEGORY_THRESHOLDS)
 
