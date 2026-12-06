@@ -1,0 +1,96 @@
+"""#23 P20a: one token budget for a turn, spent by marginal utility.
+
+The contract is small enough to state as tests: the persona and canon survive
+any budget, droppable sections rank by utility per token and are recorded when
+dropped, the plan is deterministic, and assembly keeps the user message last.
+The estimator is crude by design, so the tests pin its two conventions and the
+calibration knob rather than pretending it matches a provider.
+"""
+
+import unittest
+
+from lares.context_budget import (
+    SECTION_ORDER,
+    estimate_tokens,
+    plan,
+    sections_from_turn,
+)
+
+
+def turn(**overrides):
+    parts = dict(
+        system_text="You are Aurelia. Never invent a memory.",
+        canon_text="Aurelia keeps the household ledger.",
+        relics=[
+            ("m-keep", "- the keeper adopted a cat named Miso", 0.9),
+            ("m-drop", "- a long note " * 40, 0.1),
+        ],
+        history=[("user", "hello"), ("assistant", "you're back")],
+        user_text="what do you remember?",
+    )
+    parts.update(overrides)
+    return sections_from_turn(**parts)
+
+
+class EstimateTests(unittest.TestCase):
+    def test_ascii_and_cjk_conventions(self):
+        self.assertEqual(estimate_tokens("abcd"), 1)
+        self.assertEqual(estimate_tokens("abcdefgh"), 2)
+        # One token per CJK character, regardless of the four-char rule.
+        self.assertEqual(estimate_tokens("你好世界"), 4)
+
+    def test_calibration_scales_the_estimate(self):
+        self.assertEqual(estimate_tokens("abcdefgh", calibration=2.0), 4)
+        self.assertEqual(estimate_tokens("abcdefgh", calibration=0.5), 1)
+
+
+class PlanTests(unittest.TestCase):
+    def test_protected_sections_survive_a_tiny_budget(self):
+        allocation = plan(turn(), 1)
+        kept = {row["name"] for row in allocation.sections if not row["dropped"]}
+        self.assertLessEqual({"system", "canon", "user"}, kept)
+        self.assertTrue(allocation.over_budget)
+
+    def test_a_low_utility_section_is_dropped_and_recorded(self):
+        allocation = plan(turn(), 120)
+        dropped = {row["name"] for row in allocation.sections if row["dropped"]}
+        self.assertIn("relics:0001:m-drop", dropped)
+        self.assertIn("m-drop", allocation.dropped_ids)
+        self.assertFalse(allocation.over_budget)
+        self.assertLessEqual(allocation.tokens_used, allocation.budget)
+
+    def test_compressible_section_is_truncated_not_dropped(self):
+        sections = sections_from_turn(
+            system_text="You are Aurelia.",
+            summaries=["a summary that can lose detail " * 20],
+            user_text="hi",
+            summary_tokens=10,
+        )
+        allocation = plan(sections, 200)
+        summaries = [row for row in allocation.sections if row["name"] == "summaries"]
+        self.assertEqual(len(summaries), 1)
+        self.assertFalse(summaries[0]["dropped"])
+        self.assertTrue(summaries[0]["truncated"])
+
+    def test_history_is_dropped_oldest_first(self):
+        history = [("user", "oldest " * 60), ("user", "newest "), ("user", "tail")]
+        allocation = plan(sections_from_turn(system_text="s", history=history, user_text="u"), 40)
+        dropped = {row["name"] for row in allocation.sections if row["dropped"]}
+        self.assertIn("history:0000", dropped)
+        self.assertNotIn("history:0002", dropped)
+
+    def test_the_plan_is_deterministic(self):
+        self.assertEqual(plan(turn(), 200).to_dict(), plan(turn(), 200).to_dict())
+
+    def test_assembly_keeps_canonical_order_and_the_user_message_last(self):
+        allocation = plan(turn(), 400)
+        text = allocation.text()
+        self.assertTrue(text.startswith("You are Aurelia."))
+        self.assertTrue(text.endswith("what do you remember?"))
+        order = [SECTION_ORDER.index(row["name"].split(":")[0]) for row in allocation.sections]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(allocation.over_budget, allocation.tokens_used > allocation.budget)
+
+
+if __name__ == "__main__":
+    unittest.main()

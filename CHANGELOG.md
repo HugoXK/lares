@@ -25,6 +25,14 @@ record.
   per-user one: it may name any subject in its own tenant, so key holders hold the
   tenant's scope (ADR 0003, addendum 2).
 
+- **A turn's prompt is assembled under one token budget (#405)**: `lares/context_budget.py`
+  estimates tokens per section (CJK one per character, other text four per token,
+  times a calibration factor), keeps persona, canon and the user's message whole
+  at any budget, spends the rest by marginal utility per token, truncates
+  summaries before dropping relics, and drops history oldest-first. The same
+  sections and budget always produce the same allocation, and sections are
+  ordered most-stable-first so a provider's prompt cache can match the prefix.
+
 - **A rule whose subject is gone is visible instead of silently inert (#421)**:
   `GET /v1/memories/do-not-remember` returns `subject_present` per rule and the
   tenant-wide `orphaned`/`subjects` counts, and `?all=true` (admin, `static`,
