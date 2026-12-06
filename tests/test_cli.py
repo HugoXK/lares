@@ -365,6 +365,91 @@ class TraceCliTests(unittest.TestCase):
         payload = json.loads(output)
         self.assertIsNone(payload["retrieval"])
 
+    def test_audit_turn_does_not_read_a_foreign_tenants_retrieval_row(self):
+        """The snapshot read is tenant-filtered on its own (#468 B1).
+
+        The trace lives in ``default``, so a gate that only checks the trace
+        passes; the snapshot for the *same* turn id belongs to ``outpost``.
+        Dropping ``tenant_id=args.tenant`` from the snapshot read (R1 M5)
+        prints that tenant's query hash, memory id and score and exits 0.
+        """
+
+        key = "conv_tenant_scope:1"
+        foreign_hash = "c0ffee" * 10 + "c0ff"
+        repository = SqliteRepository(self.path)
+        try:
+            repository.save_turn_trace(
+                {
+                    "turn_id": key,
+                    "trace_id": "c" * 32,
+                    "tenant_id": "default",
+                    "conversation_id": None,
+                    "turn": 1,
+                    "status": "ok",
+                    "spans": [],
+                    "prompt_hash": "p" * 64,
+                    "created_at": 1.0,
+                }
+            )
+            repository.save_turn_retrieval(
+                {
+                    "turn_id": key,
+                    "tenant_id": "outpost",
+                    "user_id": "keeper",
+                    "conversation_id": None,
+                    "turn": 1,
+                    "query_hash": foreign_hash,
+                    "candidate_count": 1,
+                    "selected_count": 1,
+                    "truncated": False,
+                    "dense": False,
+                    "candidates": [
+                        {
+                            "memory_id": "mem_acme_foreign",
+                            "kind": "fact",
+                            "text": "outpost's ledger code",
+                            "text_truncated": False,
+                            "branch_id": "main",
+                            "source_turn": 0,
+                            "source_id": None,
+                            "status": "active",
+                            "rank": 1,
+                            "selected": True,
+                            "dropped_reason": None,
+                            "score": 0.9,
+                            "components": {
+                                "jaccard": 0.5,
+                                "dense": None,
+                                "graph": None,
+                                "relevance": 0.5,
+                                "importance": 0.5,
+                                "recency": 1.0,
+                                "trust": 0.8,
+                            },
+                            "matched_terms": ["ledger"],
+                            "reason": "matched 1 query term",
+                        }
+                    ],
+                    "created_at": 1.0,
+                    "updated_at": 1.0,
+                }
+            )
+        finally:
+            repository.close()
+
+        code, output = self._run(["audit", "turn", key])
+        self.assertEqual(code, 0)
+        self.assertIn("retrieval   none stored", output)
+        self.assertNotIn(foreign_hash, output + self.errors)
+        self.assertNotIn("mem_acme_foreign", output + self.errors)
+
+        code, output = self._run(["audit", "turn", key, "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(output)
+        self.assertIsNone(payload["retrieval"])
+        self.assertNotIn(foreign_hash, output + self.errors)
+        self.assertNotIn("mem_acme_foreign", output + self.errors)
+
     def test_audit_memory_lists_the_subjects_activity(self):
         code, output = self._run(
             ["audit", "memory", "--user", "keeper", "--json"]
