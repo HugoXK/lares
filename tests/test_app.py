@@ -1672,7 +1672,60 @@ class ForgedProvenanceTests(unittest.TestCase):
         )
         self.assertEqual(stored.text, "my own fact")
 
+    def test_an_int_write_without_a_user_id_belongs_to_the_caller(self):
+        self._act_as("alice")
+        written = self._write(kind="fact", text="mine", source_turn_id=1)
+        meta = written["memory"]["meta"]
+        self.assertEqual(meta["user_id"], "alice")
+        self.assertEqual(meta["conversation_id"], self.conversation["id"])
+        self.assertEqual(written["memory"]["source_id"], self.real_turn)
+        self.assertEqual(len(self.app.dsar_export("alice")["memories"]), 1)
+
+    def test_a_member_cannot_cite_a_turn_of_another_users_conversation(self):
+        bob_conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "bob"}
+        )
+        self.app.post_message(bob_conversation["id"], {"text": "bob's turn one"})
+        self._act_as("carol")
+        with self.assertRaises(ApiError) as context:
+            self._write(kind="fact", text="stolen", source_turn_id=1)
+        self.assertEqual(context.exception.status, 403)
+        self.assertIn("another user", context.exception.message)
+        self.assertEqual(self.app.dsar_export("bob")["memories"], [])
+        self.assertEqual(self.app.dsar_export("carol")["memories"], [])
+
+    def test_two_users_who_each_have_a_turn_one_cite_their_own(self):
+        bob_conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "bob"}
+        )
+        self.app.post_message(bob_conversation["id"], {"text": "bob's turn one"})
+        self._act_as("alice")
+        alice_write = self._write(kind="fact", text="alice's", source_turn_id=1)
+        self._act_as("bob")
+        bob_write = self._write(kind="fact", text="bob's", source_turn_id=1)
+        self.assertEqual(
+            alice_write["memory"]["meta"]["conversation_id"], self.conversation["id"]
+        )
+        self.assertEqual(
+            bob_write["memory"]["meta"]["conversation_id"], bob_conversation["id"]
+        )
+        self.assertEqual(len(self.app.dsar_export("alice")["memories"]), 1)
+        self.assertEqual(len(self.app.dsar_export("bob")["memories"]), 1)
+
+    def test_a_source_id_that_names_no_turn_is_rejected(self):
+        self._act_as("alice")
+        with self.assertRaises(ApiError) as context:
+            self._write(
+                kind="fact", text="x", source_turn_id=1, source_id="msg_not_there"
+            )
+        self.assertEqual(context.exception.status, 400)
+        self.assertIn("source_id", context.exception.message)
+
     def test_a_service_principal_still_writes_for_a_user(self):
+        bob_conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "bob"}
+        )
+        self.app.post_message(bob_conversation["id"], {"text": "bob's turn one"})
         self.tokens.append(
             set_principal({"sub": "service", "mode": "static", "roles": ["admin"]})
         )
@@ -1680,3 +1733,14 @@ class ForgedProvenanceTests(unittest.TestCase):
             kind="fact", text="on behalf", user_id="bob", source_turn_id=1
         )
         self.assertEqual(written["memory"]["meta"]["user_id"], "bob")
+        self.assertEqual(
+            written["memory"]["meta"]["conversation_id"], bob_conversation["id"]
+        )
+        # The same operator naming one user while citing another user's turn is
+        # a mismatch, not a preference: store either one and the other is forged.
+        with self.assertRaises(ApiError) as context:
+            self._write(
+                kind="fact", text="mismatch", user_id="carol", source_turn_id=1
+            )
+        self.assertEqual(context.exception.status, 400)
+        self.assertIn("another user", context.exception.message)

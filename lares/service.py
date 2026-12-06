@@ -3905,7 +3905,8 @@ class App:
         if isinstance(raw_turn, bool) or raw_turn is None:
             raise ApiError(400, "bad_request", "source_turn_id is required")
         caller = self._member_scope()
-        if caller is not None and payload.get("user_id") is not None and user_id != caller:
+        declared_user = payload.get("user_id") is not None
+        if caller is not None and declared_user and user_id != caller:
             # The body named somebody else. Rewriting it silently would tell the
             # writer they attributed the relic to that user while the record says
             # otherwise, and DSAR scope is exactly what such a rewrite moves.
@@ -3917,9 +3918,17 @@ class App:
             )
             source_id = optional_str(payload, "source_id", max_length=MAX_USER_ID)
             conversation, source_turn_id, source_id = self._resolve_turn_number(
-                character_id, source_turn_id, source_id
+                character_id, source_turn_id, source_id, caller
             )
             conversation_id = str(conversation["id"])
+            owner = str(conversation.get("user_id") or "")
+            if declared_user and owner and owner != user_id:
+                # The body names one subject and the cited turn belongs to
+                # another; taking either one silently would forge the other.
+                raise ApiError(
+                    400, "bad_request", "source_turn_id belongs to another user"
+                )
+            user_id = owner or caller or user_id
             branch = branch_override or str(conversation.get("branch_id") or "main")
             meta: Dict[str, Any] = {
                 "character_id": character["id"],
@@ -3935,7 +3944,7 @@ class App:
             owner = str(conversation.get("user_id") or "")
             if caller is not None and owner and owner != caller:
                 raise ApiError(403, "forbidden", "user_id does not match the caller")
-            user_id = owner or user_id
+            user_id = owner or caller or user_id
             branch = branch_override or str(conversation.get("branch_id") or "main")
             meta = {
                 "character_id": character["id"],
@@ -4043,48 +4052,82 @@ class App:
         return str(principal.get("sub") or "") or None
 
     def _resolve_turn_number(
-        self, character_id: str, turn: int, source_id: Optional[str]
+        self,
+        character_id: str,
+        turn: int,
+        source_id: Optional[str],
+        caller: Optional[str],
     ) -> Tuple[Dict[str, Any], int, str]:
-        """Resolve a bare turn number to a real user turn of this character.
+        """Resolve a bare turn number to a real user turn this caller may cite.
 
         The int form used to be stored unchecked, which let a caller cite a turn
         that never existed - the one hard rule about a model-visible memory is
         that it is traceable to a turn, so both forms now go through the same
-        check. A turn number that several conversations happen to share is
-        ambiguous rather than wrong, and is answered with the disambiguation the
-        caller already has: pass ``source_id``.
+        check. The turn also has to be the caller's own: resolving across every
+        conversation of the character let alice cite turn 1 of bob's
+        conversation and store bob's conversation id and message id as the
+        provenance of her relic, which is the same forgery in a quieter form.
         """
 
-        matches: List[Tuple[Dict[str, Any], int, str]] = []
-        for conversation in self.repo.list_conversations(
+        conversations = self.repo.list_conversations(
             character_id, tenant_id=current_tenant()
-        ):
-            for message in self.repo.list_messages(conversation["id"]):
-                if message.get("role") != "user":
-                    continue
-                if int(message.get("turn") or 0) != turn:
-                    continue
-                matches.append(
-                    (conversation, turn, str(message.get("id")))
+        )
+
+        def scan(pool: Sequence[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], int, str]]:
+            found: List[Tuple[Dict[str, Any], int, str]] = []
+            for conversation in pool:
+                for message in self.repo.list_messages(conversation["id"]):
+                    if message.get("role") != "user":
+                        continue
+                    if int(message.get("turn") or 0) != turn:
+                        continue
+                    found.append((conversation, turn, str(message.get("id"))))
+            return found
+
+        if caller is None:
+            matches = scan(conversations)
+        else:
+            mine = [
+                conversation
+                for conversation in conversations
+                if str(conversation.get("user_id") or "") == caller
+            ]
+            matches = scan(mine)
+            if not matches and scan(
+                [
+                    conversation
+                    for conversation in conversations
+                    if str(conversation.get("user_id") or "") != caller
+                ]
+            ):
+                raise ApiError(
+                    403, "forbidden", "source_turn_id belongs to another user"
                 )
-        if source_id is not None:
-            # ``source_id`` is the caller's own label for the message (#50), not
-            # a second key to check: a caller that supplies "msg_1" for a real
-            # turn 1 is labelling it, and the stored id wins when they do name it.
-            for match in matches:
-                if match[2] == source_id:
-                    return match
+
         if not matches:
             raise ApiError(
                 400,
                 "bad_request",
                 "source_turn_id must identify a user turn of this character",
             )
+        if source_id is not None:
+            # ``source_id`` is checked, not ignored: a caller that names a
+            # message and gets a different one stored has been handed a
+            # provenance they did not ask for, and a typo would look like a
+            # successful write.
+            named = [match for match in matches if match[2] == source_id]
+            if not named:
+                raise ApiError(
+                    400,
+                    "bad_request",
+                    "source_id does not name the cited turn",
+                )
+            return named[0]
         if len(matches) == 1:
             return matches[0]
-        # Two conversations of the same character can both have a turn 1. The
-        # turn existed either way, which is what provenance has to guarantee, so
-        # the newest conversation wins and `source_id` stays the way to pin one.
+        # Two conversations of the same user can both have a turn 1. The turn
+        # existed either way, which is what provenance has to guarantee, so the
+        # newest conversation wins and `source_id` stays the way to pin one.
         return max(
             matches,
             key=lambda match: (
