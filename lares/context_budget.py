@@ -149,10 +149,11 @@ def plan(
 ) -> Allocation:
     """Allocate ``budget`` tokens across ``sections`` by marginal utility.
 
-    Protected sections are kept whole even when they alone exceed the budget
-    (``over_budget``): a turn with no canon is worse than an over-budget turn.
-    The rest is ranked by ``utility / tokens`` with canonical order as the tie
-    break. A compressible section that does not fit is truncated to the room
+    Protected sections are kept whole unless the caller capped them, even when
+    they alone exceed the budget (``over_budget``): a turn with no canon is worse
+    than an over-budget turn, but a capped system prompt is the caller's choice.
+    The rest is ranked by ``utility / tokens charged`` with canonical order as
+    the tie break. A compressible section that does not fit is truncated to the room
     left; a non-compressible one is dropped and its ``item_id`` recorded, which
     is how a trace answers "which relics did this turn leave out".
     """
@@ -176,7 +177,9 @@ def plan(
                 "text": text,
                 "tokens": tokens,
                 "dropped": dropped,
-                "truncated": text != section.text,
+                # A dropped section is not "partially included": it is not
+                # included at all, and a trace that says both is ambiguous.
+                "truncated": (not dropped) and text != section.text,
                 "protected": protected,
                 "utility": section.utility,
                 "item_id": section.item_id,
@@ -201,9 +204,13 @@ def plan(
         record(section, text, tokens, protected=True)
         used += tokens
 
-    # Marginal utility per token, deterministic on ties.
+    # Marginal utility per token charged, deterministic on ties. The cost here
+    # has to be ``capped_cost``, not ``section.cost``: a caller that caps a
+    # section is charged the capped amount, so pricing the auction on the
+    # uncapped text would make capping a section rank it *worse* than leaving it
+    # uncapped, and the budget would be spent on a dearer, less useful section.
     def ratio(section: Section) -> Tuple[float, int, str]:
-        cost = max(1, section.cost(calibration=calibration))
+        cost = max(1, capped_cost(section))
         return (
             float(section.utility) / cost,
             -_order_key(section.name)[0],

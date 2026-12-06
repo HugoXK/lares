@@ -11,6 +11,7 @@ import unittest
 
 from lares.context_budget import (
     SECTION_ORDER,
+    Section,
     estimate_tokens,
     plan,
     sections_from_turn,
@@ -58,6 +59,29 @@ class PlanTests(unittest.TestCase):
         self.assertIn("m-drop", allocation.dropped_ids)
         self.assertFalse(allocation.over_budget)
         self.assertLessEqual(allocation.tokens_used, allocation.budget)
+
+    def test_a_capped_section_is_priced_at_what_it_is_charged(self):
+        # A caller caps relics to keep them small; that must not make the relics
+        # lose the auction to a dearer section with less utility. 500 tokens of
+        # relics capped at 50 beats 25 tokens of history, so the relics are
+        # charged their cap and history is dropped. Priced at the uncapped cost
+        # (10/500 < 1/25) the order flips and the relics would be the dropped
+        # one while 25 tokens of budget stayed spent on history.
+        sections = [
+            Section(name="persona", text="Persona.", utility=5.0),
+            Section(
+                name="relics:a", text="word " * 400, utility=10.0, max_tokens=50
+            ),
+            Section(name="history", text="tiny " * 20, utility=1.0),
+        ]
+        allocation = plan(sections, 60)
+        by_name = {item["name"]: item for item in allocation.sections}
+        self.assertFalse(by_name["relics:a"]["dropped"])
+        self.assertTrue(by_name["relics:a"]["truncated"])
+        self.assertEqual(by_name["relics:a"]["tokens"], 50)
+        self.assertTrue(by_name["history"]["dropped"])
+        self.assertFalse(by_name["history"]["truncated"])
+        self.assertEqual(allocation.tokens_used, 52)
 
     def test_compressible_section_is_truncated_not_dropped(self):
         sections = sections_from_turn(
