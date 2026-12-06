@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
-from .errors import BadRequest
+from .errors import BadRequest, EmbeddingDimensionMismatch
 from .extractor import evidence_error
 from .memory import Memory, memory_scope, memory_scope_id, memory_trust_tier
 
@@ -739,6 +739,28 @@ def _assert_evidence(memory: Memory) -> None:
         raise BadRequest(f"{reason}: memory {memory.id}")
 
 
+def _meta_object(raw: Any) -> Dict[str, Any]:
+    """A memory's ``meta`` decoded as a mapping, or ``{}`` when unreadable."""
+
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _meta_tenant(
+    meta: Optional[Dict[str, Any]],
+    character_tenant: Callable[[str], Optional[str]],
+) -> str:
+    """The tenant of one memory path: ``meta`` -> character -> tenant."""
+
+    character_id = (meta or {}).get("character_id")
+    if not character_id:
+        return "default"
+    return str(character_tenant(str(character_id)) or "default")
+
+
 def memory_tenant(
     memory: Memory, character_tenant: Callable[[str], Optional[str]]
 ) -> str:
@@ -754,10 +776,7 @@ def memory_tenant(
     here means the SQL and in-memory adapters cannot drift apart.
     """
 
-    character_id = (memory.meta or {}).get("character_id")
-    if not character_id:
-        return "default"
-    return str(character_tenant(str(character_id)) or "default")
+    return _meta_tenant(memory.meta, character_tenant)
 
 
 def _normalize_write_decision(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -3123,13 +3142,33 @@ class InMemoryRepository:
         return erased
 
     # -------------------------------------------------------------- embeddings
+    def _embedding_tenant(self, memory_id: str) -> Optional[str]:
+        """The tenant that owns this id, or ``None`` for an orphan id."""
+
+        memory = self.memories.get(memory_id)
+        if memory is None:
+            return None
+        return memory_tenant(
+            memory,
+            lambda character_id: (
+                self.characters.get(character_id) or {}
+            ).get("tenant_id"),
+        )
+
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
-        self.embeddings[memory_id] = {
-            "model": model,
-            "vector": [float(value) for value in vector],
-        }
+        values = [float(value) for value in vector]
+        tenant = self._embedding_tenant(memory_id)
+        if tenant is not None:  # a mixed model/dim makes cosine scores meaningless
+            for other_id, stored in dict(self.embeddings).items():
+                if self._embedding_tenant(other_id) != tenant:
+                    continue
+                if stored["model"] != model or len(stored["vector"]) != len(values):
+                    raise EmbeddingDimensionMismatch(
+                        stored["model"], len(stored["vector"]), model, len(values)
+                    )
+        self.embeddings[memory_id] = {"model": model, "vector": values}
 
     def get_embeddings(self, memory_ids: Sequence[str]) -> Dict[str, List[float]]:
         return {
@@ -6172,10 +6211,45 @@ class SqliteRepository:
         return erased
 
     # -------------------------------------------------------------- embeddings
+    def _embedding_tenant(self, memory_id: str) -> Optional[str]:
+        """The tenant that owns this id, or ``None`` when no memory is stored."""
+
+        row = self._fetchone("SELECT meta FROM memories WHERE id = ?", (memory_id,))
+        if row is None:
+            return None
+        return _meta_tenant(_meta_object(row["meta"]), self._character_tenant)
+
+    def _reject_embedding_identity(
+        self, memory_id: str, model: str, dim: int
+    ) -> None:
+        """Refuse a write whose ``(model, dim)`` disagrees with this tenant's rows."""
+
+        tenant = self._embedding_tenant(memory_id)
+        if tenant is None:
+            return
+        rows = self._fetchall(
+            "SELECT e.model, e.embedding_dim, m.meta "
+            "FROM memory_embeddings e "
+            "LEFT JOIN memories m ON m.id = e.memory_id"
+        )
+        for row in rows:
+            if row["meta"] is None:  # the owning memory is gone: no tenant
+                continue
+            if _meta_tenant(_meta_object(row["meta"]), self._character_tenant) != tenant:
+                continue
+            stored_dim = row["embedding_dim"]
+            if stored_dim is None:  # only a manual INSERT can leave it NULL
+                continue
+            if row["model"] != model or int(stored_dim) != dim:
+                raise EmbeddingDimensionMismatch(
+                    row["model"], int(stored_dim), model, dim
+                )
+
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
         values = [float(value) for value in vector]
+        self._reject_embedding_identity(memory_id, model, len(values))
         self._execute(
             "INSERT OR REPLACE INTO memory_embeddings "
             "(memory_id, model, vector, updated_at, embedding_dim, index_version) "

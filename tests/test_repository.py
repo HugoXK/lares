@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from lares import migrations, repository
-from lares.errors import BadRequest
+from lares.errors import BadRequest, EmbeddingDimensionMismatch
 from lares.lore import entries_from_card
 from lares.memory import admit_write, new_memory
 from lares.postgres import PostgresRepository
@@ -58,6 +58,78 @@ class RepositoryContract:
         )
         self.repo.delete_embeddings(["mem_1"])
         self.assertEqual(self.repo.get_embeddings(["mem_1"]), {})
+
+    def test_embedding_write_rejects_dim_mismatch(self):
+        self.repo.save_memory(new_memory("fact", "dim", id="mem_dim_a"))
+        self.repo.save_memory(new_memory("fact", "dim", id="mem_dim_b"))
+        self.repo.save_embedding("mem_dim_a", "model-a", [0.1, 0.2])
+        with self.assertRaises(EmbeddingDimensionMismatch) as raised:
+            self.repo.save_embedding("mem_dim_b", "model-a", [0.1, 0.2, 0.3])
+        self.assertEqual(raised.exception.stored_dim, 2)
+        self.assertEqual(raised.exception.offered_dim, 3)
+        # A rejected write must not leave the row behind.
+        self.assertEqual(
+            self.repo.get_embeddings(["mem_dim_a"]), {"mem_dim_a": [0.1, 0.2]}
+        )
+        self.assertEqual(self.repo.get_embeddings(["mem_dim_b"]), {})
+
+    def test_embedding_write_rejects_model_mismatch(self):
+        self.repo.save_memory(new_memory("fact", "model", id="mem_model_a"))
+        self.repo.save_memory(new_memory("fact", "model", id="mem_model_b"))
+        self.repo.save_embedding("mem_model_a", "model-a", [0.1, 0.2])
+        with self.assertRaises(EmbeddingDimensionMismatch) as raised:
+            self.repo.save_embedding("mem_model_b", "model-b", [0.3, 0.4])
+        self.assertEqual(raised.exception.stored_model, "model-a")
+        self.assertEqual(raised.exception.offered_model, "model-b")
+        self.assertEqual(raised.exception.stored_dim, 2)
+        self.assertEqual(raised.exception.offered_dim, 2)
+
+    def test_embedding_write_accepts_matching_identity(self):
+        self.repo.save_embedding("mem_ok_a", "model-a", [0.1, 0.2])
+        self.repo.save_embedding("mem_ok_b", "model-a", [0.3, 0.4])
+        self.repo.save_embedding("mem_ok_a", "model-a", [0.5, 0.6])
+        self.assertEqual(
+            self.repo.get_embeddings(["mem_ok_a", "mem_ok_b"]),
+            {"mem_ok_a": [0.5, 0.6], "mem_ok_b": [0.3, 0.4]},
+        )
+
+    def test_mismatch_message_names_stored_and_offered(self):
+        self.repo.save_memory(new_memory("fact", "msg", id="mem_msg_a"))
+        self.repo.save_memory(new_memory("fact", "msg", id="mem_msg_b"))
+        self.repo.save_embedding("mem_msg_a", "model-a", [0.1] * 8)
+        with self.assertRaises(EmbeddingDimensionMismatch) as raised:
+            self.repo.save_embedding("mem_msg_b", "model-a", [0.1] * 16)
+        message = str(raised.exception)
+        self.assertIn("model-a", message)
+        self.assertIn("8", message)
+        self.assertIn("16", message)
+
+    def test_embedding_write_ignores_another_tenants_identity(self):
+        # A row another tenant wrote must not block this tenant's write: the
+        # identity is per tenant, and the path is meta.character_id (#459).
+        for character_id, tenant_id in (("char_a", "tenant-a"), ("char_b", "tenant-b")):
+            self.repo.save_character(
+                {
+                    "id": character_id,
+                    "name": character_id,
+                    "card": {},
+                    "created_at": 1.0,
+                    "tenant_id": tenant_id,
+                }
+            )
+        memory_a = new_memory("fact", "a", meta={"character_id": "char_a"})
+        memory_b = new_memory("fact", "b", meta={"character_id": "char_b"})
+        self.repo.save_memory(memory_a)
+        self.repo.save_memory(memory_b)
+        self.repo.save_embedding(memory_a.id, "model-a", [0.1, 0.2])
+        self.repo.save_embedding(memory_b.id, "model-b", [0.1, 0.2, 0.3, 0.4])
+        self.assertEqual(
+            self.repo.get_embeddings([memory_a.id, memory_b.id]),
+            {
+                memory_a.id: [0.1, 0.2],
+                memory_b.id: [0.1, 0.2, 0.3, 0.4],
+            },
+        )
 
     def test_lore_entries_replace_all_and_keep_activation_order(self):
         # #31 slice 1: one contract for in-memory, SQLite and (by inheritance)

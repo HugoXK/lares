@@ -2110,6 +2110,9 @@ class PostgresRepository(SqliteRepository):
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
         values = [float(value) for value in vector]
+        # The shared guard keeps the identity rule identical to SQLite; only
+        # the write differs (ON CONFLICT instead of INSERT OR REPLACE).
+        self._reject_embedding_identity(memory_id, model, len(values))
         self._upsert(
             "memory_embeddings",
             (
