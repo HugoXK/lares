@@ -1,8 +1,11 @@
-"""An in-process cache for embedding vectors (#59 / P56, first layer).
+"""An in-process cache for embedding vectors and retrieval results (#59 / P56).
 
-One key type, one layer so far. A :class:`CacheKey` cannot be built without a
-tenant, so a key that crosses tenants cannot be *constructed*; the retrieval
-layer and its per-tenant invalidation arrive in the next slice.
+Two layers, one key type. A :class:`CacheKey` cannot be built without a tenant,
+so a key that crosses tenants cannot be *constructed*. The retrieval layer adds
+a per-tenant epoch: a content write bumps that tenant's epoch and every retrieval
+entry keyed with the old epoch becomes unreachable, while another tenant's
+entries stay warm. Invalidation is in-process only; the shared tier and
+cross-process invalidation are the next card.
 
 The layer is process-local and bounded: ``LARES_CACHE_ENTRIES`` caps the entry
 count, ``LARES_CACHE_TTL`` the lifetime in seconds, and ``LARES_CACHE_EMBEDDINGS``
@@ -29,8 +32,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Hashable, Optional, Tuple
 
-#: Where the layer is named in metrics.
+#: Where the layers are named in metrics.
 EMBEDDINGS = "embeddings"
+RETRIEVAL = "retrieval"
 
 DEFAULT_ENTRIES = 512
 DEFAULT_TTL_SECONDS = 300.0
@@ -92,11 +96,48 @@ def embedding_digest(model_version: str, text: str) -> str:
     return hashlib.sha256(material).hexdigest()
 
 
+def retrieval_digest(
+    tenant: str,
+    character_id: str,
+    branch: str,
+    query: str,
+    *,
+    index_version: int = 0,
+    k: int = 4,
+    max_chars: int = 800,
+) -> str:
+    """``sha256`` of everything that changes a retrieval result.
+
+    The tenant is the first field for the same reason it is a separate field on
+    :class:`CacheKey`; ``index_version`` is the tenant epoch from
+    :meth:`Cache.index_version`, so a write retires the entries it invalidates.
+
+    The digest deliberately carries no clock reading: an entry's staleness is
+    bounded by its TTL (``CacheConfig.ttl`` / ``LARES_CACHE_TTL``), so a hit can
+    serve an order at most one TTL old and never longer. A time-bucketed key
+    would bound drift by the bucket instead and make the TTL unobservable.
+    """
+
+    material = "\x00".join(
+        [
+            str(tenant),
+            str(character_id),
+            str(branch),
+            (query or "").strip(),
+            str(int(index_version)),
+            str(int(k)),
+            str(int(max_chars)),
+        ]
+    ).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
 @dataclass(frozen=True)
 class CacheConfig:
     entries: int = DEFAULT_ENTRIES
     ttl: float = DEFAULT_TTL_SECONDS
     embeddings: bool = True
+    retrieval: bool = True
 
     @classmethod
     def from_env(cls) -> "CacheConfig":
@@ -104,6 +145,7 @@ class CacheConfig:
             entries=_env_int("LARES_CACHE_ENTRIES", DEFAULT_ENTRIES),
             ttl=max(0.0, _env_float("LARES_CACHE_TTL", DEFAULT_TTL_SECONDS)),
             embeddings=_env_flag("LARES_CACHE_EMBEDDINGS", True),
+            retrieval=_env_flag("LARES_CACHE_RETRIEVAL", True),
         )
 
 
@@ -387,7 +429,7 @@ class CacheLayer:
 
 
 class Cache:
-    """The embedding layer, constructed once per :class:`~lares.service.App`."""
+    """The layers, constructed once per :class:`~lares.service.App`."""
 
     def __init__(
         self,
@@ -404,14 +446,48 @@ class Cache:
             metrics=metrics,
             clock=clock,
         )
+        self.retrieval = CacheLayer(
+            RETRIEVAL,
+            self.config,
+            enabled=self.config.retrieval,
+            metrics=metrics,
+            clock=clock,
+        )
+        # A tenant's epoch is part of every retrieval key, so bumping one
+        # number retires that tenant's entries without walking the LRU and
+        # without touching any other tenant's warm entries.
+        self._epochs: Dict[str, int] = {}
+        self._epoch_lock = threading.Lock()
 
     def layer(self, name: str) -> CacheLayer:
         if name == EMBEDDINGS:
             return self.embeddings
+        if name == RETRIEVAL:
+            return self.retrieval
         raise ValueError(f"unknown cache layer '{name}'")
 
+    def index_version(self, tenant: str) -> int:
+        """The current epoch for ``tenant``; part of every retrieval digest."""
+
+        with self._epoch_lock:
+            return self._epochs.get(str(tenant), 0)
+
+    def invalidate_tenant(self, tenant: str) -> int:
+        """Retire ``tenant``'s retrieval entries; return the new epoch."""
+
+        with self._epoch_lock:
+            epoch = self._epochs.get(str(tenant), 0) + 1
+            self._epochs[str(tenant)] = epoch
+            return epoch
+
     def stats(self) -> Dict[str, Any]:
-        return {self.embeddings.layer: self.embeddings.stats().as_dict()}
+        return {
+            self.embeddings.layer: self.embeddings.stats().as_dict(),
+            self.retrieval.layer: self.retrieval.stats().as_dict(),
+        }
 
     def reset(self) -> None:
         self.embeddings.invalidate()
+        self.retrieval.invalidate()
+        with self._epoch_lock:
+            self._epochs.clear()

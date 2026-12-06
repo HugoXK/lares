@@ -43,7 +43,14 @@ class Worker:
         return ProactiveScheduler(self.app).tick()
 
     def _extraction_apply(self, job: Dict[str, Any]) -> Any:
-        return self.app.apply_extraction_job(job.get("payload") or {})
+        payload = dict(job.get("payload") or {})
+        if job.get("tenant_id") and not payload.get("tenant_id"):
+            # The queue row's tenant is authoritative: it is what
+            # ``JobQueue.enqueue(..., tenant_id=...)`` stored, and the payload
+            # callers build does not repeat it. The service still resolves the
+            # character's tenant as a fallback for direct callers.
+            payload["tenant_id"] = job["tenant_id"]
+        return self.app.apply_extraction_job(payload)
 
     def _webhook_delivery(self, job: Dict[str, Any]) -> Any:
         return process_delivery_job(self.app.repo, job)

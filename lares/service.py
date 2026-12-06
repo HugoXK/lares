@@ -54,10 +54,12 @@ from .auth import (
 )
 from .cache import (
     EMBEDDINGS,
+    RETRIEVAL,
     Cache,
     CacheKey,
     SingleFlightFailure,
     embedding_digest,
+    retrieval_digest,
 )
 from .controls import (
     FORGET_TOPIC_MAX_CANDIDATES,
@@ -863,6 +865,138 @@ class App:
         except Exception:
             return
 
+    def _memories_changed(self, tenant: Optional[str] = None) -> None:
+        """Retire this tenant's retrieval entries after a memory write.
+
+        ``tenant`` is the tenant that owns the write. The chat path can read it
+        from the request context, but the extraction thread and the durable
+        worker run with no principal, so ``current_tenant()`` there is
+        ``default``; the record-based paths pass the tenant explicitly and the
+        bump lands on the tenant that owns the row.
+
+        The epoch is per tenant, so another tenant's warm entries survive. A
+        failure here must never fail the write: the next retrieval simply
+        misses and recomputes, which is the cold path.
+        """
+
+        try:
+            self.cache.invalidate_tenant(tenant or current_tenant())
+        except Exception:  # pragma: no cover - defensive
+            return
+
+    def _retrieval_key(
+        self,
+        character_id: str,
+        branch: str,
+        text: str,
+        *,
+        k: int,
+        max_chars: int,
+    ) -> Optional[CacheKey]:
+        """The key for this retrieval, or ``None`` when the layer is off.
+
+        Building the key is the only cache work on the hot path, and it is
+        allowed to fail: any error returns ``None`` and the caller takes the
+        cold path. A cache must never break retrieval.
+        """
+
+        try:
+            if not self.cache.retrieval.enabled:
+                return None
+            tenant = current_tenant()
+            return CacheKey(
+                tenant,
+                RETRIEVAL,
+                retrieval_digest(
+                    tenant,
+                    character_id,
+                    branch,
+                    text,
+                    index_version=self.cache.index_version(tenant),
+                    k=k,
+                    max_chars=max_chars,
+                ),
+            )
+        except Exception:  # pragma: no cover - defensive
+            return None
+
+    def _cached_retrieval(
+        self,
+        key: Optional[CacheKey],
+        character_id: str,
+        branch: str,
+        now: float,
+    ) -> Optional[Tuple[List[Any], int]]:
+        """Serve a warm retrieval, re-touching recency as the cold path does.
+
+        A hit returns the same ids in the same order as the run that filled it;
+        the objects are re-read from the repository (never cached), so a hit
+        cannot resurrect a stale row, and ``Memory.touch`` keeps recency moving
+        while a query is hot. The candidate count travels with the ids so the
+        hit can still write its ``decision.recorded`` event.
+
+        Each named row is also re-checked for eligibility the way the cold path
+        checks it: the ranking drops a relic whose window does not cover
+        ``now``, so a hit that served it anyway would answer with a fact the
+        engine says is no longer true at this instant. The same applies in the
+        other direction: a row whose window *opens* after the fill was not in
+        the ranking then, so the entry records the instant it was filled and a
+        hit misses when any pool row has opened since. One ineligible id, or
+        one newly eligible row, sends the caller down the cold path, which
+        recomputes the ranking.
+        """
+
+        if key is None:
+            return None
+        try:
+            cached = self.cache.retrieval.get(key)
+        except Exception:  # pragma: no cover - defensive
+            return None
+        if not isinstance(cached, dict):
+            return None
+        filled_at = cached.get("filled_at")
+        if not isinstance(filled_at, (int, float)):
+            # An entry without its fill instant cannot prove the ranking still
+            # covers every row that is eligible now; treat it as a miss.
+            return None
+        ids = cached.get("ids")
+        if not isinstance(ids, list) or not ids:
+            return None
+        pool = self.repo.list_memories(character_id, branch)
+        by_id = {memory.id: memory for memory in pool}
+        try:
+            used = [by_id[memory_id] for memory_id in ids]
+        except KeyError:
+            return None
+        if any(
+            memory.status == "tombstoned" or not memory.is_valid_at(now)
+            for memory in used
+        ):
+            return None
+        if any(
+            memory.valid_from > filled_at and memory.is_valid_at(now)
+            for memory in pool
+        ):
+            return None
+        for memory in used:
+            memory.touch(now)
+            self.repo.save_memory(memory)
+        return used, len(pool)
+
+    def _remember_retrieval(
+        self, key: Optional[CacheKey], used: List[Any], now: float
+    ) -> None:
+        """Fill the retrieval layer after a cold run; never fail the run."""
+
+        if key is None:
+            return
+        try:
+            self.cache.retrieval.put(
+                key, {"ids": [memory.id for memory in used], "filled_at": float(now)}
+            )
+        except Exception:  # pragma: no cover - defensive
+            return
+
     def _retrieve_memories(
         self,
         character_id: str,
@@ -881,7 +1015,63 @@ class App:
         out-parameter keeps the benchmark harness's override in the path.
         ``record=False`` skips the ``turn_retrievals`` snapshot for callers
         that have no chat turn (the HTTP retrieval route).
+
+        A warm retrieval is keyed on the tenant, the character, the branch, the
+        normalized query and the tenant's index epoch (bumped by every memory
+        write this process performs), so a write can never serve a ranking that
+        predates it. Between writes an entry may serve an order up to one cache
+        TTL old (``LARES_CACHE_TTL``, 300s by default) and never longer. A hit
+        re-reads every row by id, so a row deleted out of band is never served;
+        the missing id sends the caller down the cold path. ``candidates_out``
+        callers always take the cold path: they need the ranked rows, not just
+        the ids.
         """
+
+        key = (
+            None
+            if candidates_out is not None
+            else self._retrieval_key(
+                character_id, branch, text, k=k, max_chars=max_chars
+            )
+        )
+        warm = self._cached_retrieval(key, character_id, branch, now)
+        if warm is not None:
+            used, candidate_count = warm
+            hit_collector = current_collector()
+            if record:
+                # The turn still needs its decision record; only the ranked
+                # candidate snapshot (the body of turn_retrievals) is skipped,
+                # because the hit has no fresh ranking to record.
+                self._record_retrieval_decision(
+                    character_id,
+                    branch,
+                    text,
+                    k=k,
+                    max_chars=max_chars,
+                    candidate_count=candidate_count,
+                    selected=used,
+                    collector=hit_collector,
+                )
+            if hit_collector is not None:
+                # A hit is a retrieval pass too: keep one span so a trace does
+                # not lose the step just because the ranking was warm.
+                with hit_collector.span(
+                    "memory.retrieve",
+                    {"k": k, "max_chars": max_chars, "cached": True},
+                ) as span:
+                    if span is not None:
+                        span["attributes"].update(
+                            {
+                                "candidate_count": candidate_count,
+                                "selected_count": len(used),
+                                "selected_chars": sum(
+                                    len(memory.text) for memory in used
+                                ),
+                                "dense": False,
+                                "relic_ids": [memory.id for memory in used],
+                            }
+                        )
+            return used
 
         collector = current_collector()
         span_context = (
@@ -927,6 +1117,7 @@ class App:
                     selected=used,
                     collector=collector,
                 )
+            self._remember_retrieval(key, used, now)
             if span is not None:
                 span["attributes"].update(
                     {
@@ -1330,6 +1521,7 @@ class App:
         with span_context as span:
             for memory in plan.refreshed + plan.superseded:
                 self.repo.save_memory(memory)
+                self._memories_changed(record.tenant_id)
             saved: List[Memory] = []
             for memory in plan.writes:
                 # A relic the pipeline claims came from this turn must carry
@@ -1356,6 +1548,7 @@ class App:
                     )
                     continue
                 self.repo.save_memory(memory, require_evidence=True)
+                self._memories_changed(record.tenant_id)
                 saved.append(memory)
             plan.writes[:] = saved
             self._record_write_decisions(plan, record)
@@ -1853,6 +2046,29 @@ class App:
 
     def apply_extraction_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         parsed = parse_traceparent(payload.get("traceparent"))
+        # The row is authoritative for the tenant. A relic carries no tenant of
+        # its own: ``memory_tenant`` reads it back under its character's
+        # tenant, so the epoch bump and the audit rows must use that value or a
+        # warm entry outlives the turn that wrote it. A carried ``tenant_id``
+        # is a cross-check only: when it disagrees with the row, or the row
+        # cannot be resolved, the job is misrouted -- raise instead of falling
+        # back to ``default``, which is the same defect as bumping the wrong
+        # tenant.
+        character = self.repo.get_character(str(payload["character_id"]))
+        if character is None:
+            raise ApiError(
+                409,
+                "tenant_unresolved",
+                "extraction job character not found; cannot attribute the write",
+            )
+        tenant_id = str(character.get("tenant_id") or "default")
+        carried = str(payload.get("tenant_id") or "") or None
+        if carried is not None and carried != tenant_id:
+            raise ApiError(
+                409,
+                "tenant_mismatch",
+                "extraction job tenant disagrees with the character's tenant",
+            )
         record = ExtractionRecord(
             conversation_id=str(payload["conversation_id"]),
             character_id=str(payload["character_id"]),
@@ -1863,7 +2079,7 @@ class App:
             source_id=str(payload.get("source_id") or ""),
             trace_id=str(payload.get("trace_id") or "")
             or (parsed.trace_id if parsed is not None else None),
-            tenant_id=str(payload.get("tenant_id") or "") or None,
+            tenant_id=tenant_id,
             sampled=parsed.sampled if parsed is not None else True,
             parent_span_id=parsed.span_id if parsed is not None else None,
         )
@@ -2148,6 +2364,7 @@ class App:
         clones = fork(source, parent["branch_id"], child["branch_id"])
         for clone in clones:
             self.repo.save_memory(clone)
+            self._memories_changed()
         self._copy_embeddings(clones)
 
         self._append_event(
@@ -2175,6 +2392,7 @@ class App:
         changed = rollback(source, conversation["branch_id"], to_turn)
         for memory in changed:
             self.repo.save_memory(memory)
+            self._memories_changed()
 
         messages = [
             message
@@ -3724,6 +3942,7 @@ class App:
             meta=meta,
         )
         self.repo.save_memory(memory)
+        self._memories_changed()
         self._embed_and_store([memory])
         self._append_event(
             "memory.written",
@@ -3858,7 +4077,9 @@ class App:
         old.status = "superseded"
         old.meta["superseded_by"] = corrected.id
         self.repo.save_memory(old)
+        self._memories_changed()
         self.repo.save_memory(corrected)
+        self._memories_changed()
         self._embed_and_store([corrected])
         self._append_event(
             "memory.corrected",
@@ -3882,6 +4103,7 @@ class App:
         memory.meta["tombstone_reason"] = "delete"
         memory.meta["revision"] = revision + 1
         self.repo.save_memory(memory)
+        self._memories_changed()
         decision_id = hashlib.sha256(
             (
                 f"{memory.id}:{token}:{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
@@ -3921,6 +4143,7 @@ class App:
         else:
             memory.meta.pop("pinned", None)
         self.repo.save_memory(memory)
+        self._memories_changed()
         self._append_event(
             "memory.pinned" if pinned else "memory.unpinned", {"id": memory.id}
         )
@@ -4154,6 +4377,7 @@ class App:
                     memory.meta["tombstone_reason"] = "bulk delete"
                     memory.meta["revision"] = revision + 1
                     self.repo.save_memory(memory)
+                    self._memories_changed()
                     results[memory.id] = {"id": memory.id, "status": "deleted"}
                     continue
                 if "text" in patch:
@@ -4170,6 +4394,7 @@ class App:
                 memory.meta["updated_by"] = actor
                 memory.meta["revision"] = revision + 1
                 self.repo.save_memory(memory)
+                self._memories_changed()
                 results[memory.id] = {"id": memory.id, "status": "updated"}
 
         if changed_text:
@@ -4385,6 +4610,7 @@ class App:
                 memory.meta["tombstone_reason"] = "bulk delete"
                 memory.meta["revision"] = revision + 1
                 self.repo.save_memory(memory)
+                self._memories_changed()
                 changed.append(memory)
                 counts["applied"] += 1
                 results.append(
@@ -4668,6 +4894,7 @@ class App:
                 continue
             try:
                 self.repo.save_memory(candidate)
+                self._memories_changed()
             except Exception as error:  # adapter failure, not a bad token
                 reason = "{}: {}".format(type(error).__name__, error)
                 failed.append((memory, reason))
