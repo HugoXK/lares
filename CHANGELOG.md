@@ -5,6 +5,16 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A model-backed extractor declares its output external (#21 21c)**:
+  `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
+  reaches the model only inside the nonce-delimited, escaped block, and the
+  reply is parsed strictly (a JSON list, a `quote` that appears exactly once in
+  the turn to become evidence). Every candidate is declared
+  `trust_tier="external"`, so 21b's admission quarantines it and only
+  `Memory.release()` makes it retrievable. The adapter fails closed on a
+  completion error, a non-JSON reply, a wrong type, over-long text and more
+  than `max_items`; `HeuristicExtractor` stays the default, and the
+  CompanionBench v0/v1 report is byte-identical.
 - **`lares audit turn <id>` reads one turn as a record plus its retrieval (#18, P16b)**:
   the additive CLI subcommand joins the tenant-filtered `turn_traces` row with the
   `turn_retrievals` snapshot for the same turn id, so one command shows what the

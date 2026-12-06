@@ -364,28 +364,52 @@ def owner_row(comments, sha, policy=None):
     return None
 
 
-def security_anchor(comments, sha, policy=None):
-    """True only for an explicit, un-voided clearance from an authorised account.
+def security_state(comments, sha, policy=None):
+    """The head's Security state: ``True`` clearance, ``False`` veto, ``None`` unset.
 
-    Every ``Security:`` comment that names the head sets the state: a clearance
-    form sets it true, a veto (``BLOCKED``), an unknown phrasing or
-    ``Security: void`` sets it false. A comment about another sha is ignored.
+    Every authorised ``Security:`` comment that names the head sets the state:
+    a clearance form sets it true, a veto (``BLOCKED``) or an unrecognised
+    phrasing sets it false, ``Security: void`` clears it back to unset when it
+    names the head or names no sha. A comment about another sha is ignored, and
+    so is a void about another sha: a head-bound veto cannot be erased by a
+    comment that does not name the head (#455). A full sha names the head
+    exactly; a shorter 7+ hex prefix counts as naming it too when it carries a
+    hex letter, so dates and plain numbers do not read as shas. This is the one
+    body parser; R2 uses the tri-state so "no Security judgement" and "Security
+    said no" cannot be read as the same answer (#455).
     """
-    naming = re.compile(rf"(?<![0-9a-f]){sha}(?![0-9a-f])")
-    anchored = False
+    # One token scan for both paths. A 40-hex token names a commit exactly; a
+    # 7-39 hex prefix names one only when it carries a hex letter, so dates and
+    # plain numbers do not read as shas. 12-hex prefixes are this repo's review
+    # convention, so clearance and veto rows written at one must still count.
+    token = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
+    head = sha.lower()
+    state = None
     for comment in sorted(comments, key=lambda item: comment_time(item)):
         if not authorised(comment, policy):
             continue
         body = (comment.get("body") or "").strip()
         if not body.startswith("Security:"):
             continue
+        tokens = [tok for tok in token.findall(body.lower())
+                  if len(tok) == 40 or re.search(r"[a-f]", tok)]
+        named = any(head.startswith(tok) for tok in tokens)
         if "Security: void" in body:
-            anchored = False
+            # A void is head-scoped like every other form: one that names
+            # another sha must not erase a head-bound veto. A bare void names no
+            # head, so it still clears the state.
+            if named or not tokens:
+                state = None
             continue
-        if not naming.search(body):
+        if not named:
             continue
-        anchored = bool(SECURITY_CLEAR.match(body))
-    return anchored
+        state = bool(SECURITY_CLEAR.match(body))
+    return state
+
+
+def security_anchor(comments, sha, policy=None):
+    """True only for an explicit, un-voided clearance from an authorised account."""
+    return security_state(comments, sha, policy) is True
 
 
 def evaluate(pr, commit, reviews, comments, policy=None):
@@ -409,10 +433,20 @@ def evaluate(pr, commit, reviews, comments, policy=None):
                     f"{len(seats)} distinct authorised APPROVED at head (need {need})"))
 
     sensitive = bool(labels & SENSITIVE)
-    if t3 and sensitive:
-        anchored = security_anchor(comments, head, policy)
-        out.append((anchored, "R2 security",
-                    "explicit Security: clearance at the head" if anchored
+    security = security_state(comments, head, policy)
+    if "security-block" in labels:
+        # A stale label must not be read as clearance, and a clearance line
+        # cannot outvote it: only removing the label clears this route (#455).
+        out.append((False, "R2 security",
+                    "security-block is set: fails until the label is removed"))
+    elif security is False:
+        # The window between posting Security's veto and someone applying the
+        # label: the comment alone already blocks, at any tier and area (#455).
+        out.append((False, "R2 security",
+                    "Security: BLOCKED (or an unrecognised Security: form) at the head"))
+    elif t3 and sensitive:
+        out.append((bool(security), "R2 security",
+                    "explicit Security: clearance at the head" if security
                     else "no explicit, un-voided Security: clearance at the head"))
     else:
         out.append((True, "R2 security", "n/a (not T3 + sensitive area)"))
