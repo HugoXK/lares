@@ -13,7 +13,17 @@ import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 KINDS = ("fact", "event", "preference", "promise", "relationship")
 # ``quarantined`` is a status, not a hidden flag (#21 21b): a candidate from an
@@ -23,6 +33,20 @@ KINDS = ("fact", "event", "preference", "promise", "relationship")
 # user deleted this" with "nobody watched the user say it yet".
 STATUSES = ("active", "superseded", "tombstoned", "quarantined")
 SCOPES = ("user_profile", "character", "conversation", "world")
+
+# Retrieval resolves scopes in this fixed order (#22 P19a). The order is a
+# product decision, not a tuning knob: what was said in this conversation
+# outranks what the character knows, which outranks the shared profile, which
+# outranks world knowledge. A caller may pass its own weights to
+# ``rank_candidates``; the default is deterministic so two replicas rank the
+# same store identically.
+SCOPE_ORDER = ("conversation", "character", "user_profile", "world")
+SCOPE_WEIGHTS = {
+    "conversation": 1.0,
+    "character": 0.9,
+    "user_profile": 0.8,
+    "world": 0.6,
+}
 
 # The undo journal lives in the record's existing ``meta`` field (#300), so a
 # write can be reversed inside a bounded window without a new column: it keeps
@@ -150,6 +174,69 @@ def admit_write(memory: "Memory", *, source_turn: int = 0) -> "Memory":
             "turn": int(source_turn),
         }
     return memory
+def resolve_scopes(scopes: Iterable[str]) -> Tuple[str, ...]:
+    """Put the scopes a caller asked for into ``SCOPE_ORDER``, without repeats.
+
+    Two callers can hand in overlapping scope lists for one turn (the runtime
+    asks for the conversation's and the character's), so resolution is a set
+    operation with a fixed order rather than the union of whatever arrived: a
+    relic reachable through two scopes must rank once. An unknown scope is a
+    caller bug, not a silent no-op - a typo would otherwise widen or narrow
+    recall without anybody noticing.
+    """
+
+    wanted = {str(scope).strip() for scope in scopes}
+    unknown = sorted(wanted - set(SCOPES))
+    if unknown:
+        raise ValueError(f"unknown_scope:{','.join(unknown)}")
+    return tuple(scope for scope in SCOPE_ORDER if scope in wanted)
+
+
+def visible_in_scope(
+    memory: "Memory",
+    *,
+    character_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    scopes: Optional[Iterable[str]] = None,
+) -> bool:
+    """Whether a relic may take part in a read by this character in this turn.
+
+    The rule is the scope, never the provenance: a ``character`` relic belongs to
+    the character it was learned by, a ``conversation`` relic to the one
+    conversation it was said in, a ``user_profile`` relic to the person it is
+    about (so it follows them across characters), and a ``world`` relic to
+    everybody. A relic whose owner the caller did not name is not visible - an
+    absent id means "unknown", not "all".
+
+    ``scopes`` narrows the read to the listed scopes: a conversation-scoped turn
+    that wants only what was said here passes ``("conversation",)`` and does not
+    get world knowledge mixed in. The owner rule still applies inside each of
+    them, so narrowing never widens.
+    """
+
+    scope = memory_scope(memory)
+    owner = memory_scope_id(memory)
+    if scopes is not None and scope not in resolve_scopes(scopes):
+        return False
+    if scope == "world":
+        return True
+    if not owner:
+        return False
+    if scope == "user_profile":
+        return bool(user_id) and owner == user_id
+    if scope == "conversation":
+        return bool(conversation_id) and owner == conversation_id
+    return bool(character_id) and owner == character_id
+
+
+def filter_visible(
+    memories: Iterable["Memory"],
+    **scope: Any,
+) -> List["Memory"]:
+    """``visible_in_scope`` as a filter, keeping the caller's order."""
+
+    return [memory for memory in memories if visible_in_scope(memory, **scope)]
 
 
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -487,6 +574,7 @@ def rank_candidates(
     embeddings: Optional[Mapping[str, Sequence[float]]] = None,
     candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
     as_of: Optional[float] = None,
+    scope_weights: Optional[Mapping[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """Rank the pool and record why each candidate was selected or dropped.
 
@@ -508,10 +596,15 @@ def rank_candidates(
     ``include_all`` is the explicit every-status read.
     """
 
-    pool = [
-        memory
-        for memory in memories
-        if (
+    pool: List[Memory] = []
+    seen_ids: Set[str] = set()
+    for memory in memories:
+        # A relic is one row, but two callers can hand in the same pool under
+        # different scopes; retrieval dedupes by id so a shared relic cannot
+        # occupy two ranks and push something else out of the top k.
+        if memory.id in seen_ids:
+            continue
+        eligible = (
             (
                 memory.status not in ("tombstoned", "quarantined")
                 and memory.is_valid_at(as_of)
@@ -522,12 +615,17 @@ def rank_candidates(
                 and memory.valid_from <= now
             )
         )
-        and (branch is None or memory.branch_id == branch)
-    ]
+        if not eligible or (branch is not None and memory.branch_id != branch):
+            continue
+        seen_ids.add(memory.id)
+        pool.append(memory)
     query_tokens = _token_set(query)
     query_bigrams = _query_bigrams(query)
+    weights_for_scope = SCOPE_WEIGHTS if scope_weights is None else scope_weights
     rows: List[Dict[str, Any]] = []
     for memory in pool:
+        scope = memory_scope(memory)
+        scope_weight = float(weights_for_scope.get(scope, 1.0))
         memory_tokens = set(memory.keywords) | _token_set(memory.text)
         components, raw_score = _components_from_tokens(
             memory,
@@ -548,6 +646,12 @@ def rank_candidates(
                 # the ranking byte-identical, while ``components["score"]``
                 # stays the rounded number a citation shows.
                 "score_raw": raw_score,
+                # The scope weight on top of the score. It is constant for a
+                # pool that is all one scope, so an existing store ranks
+                # exactly as it did; only a mixed pool re-orders.
+                "rank_score": raw_score * scope_weight,
+                "scope": scope,
+                "scope_weight": scope_weight,
                 "components": components,
                 "matched": _matched_terms_from_tokens(
                     query_tokens, memory_tokens
@@ -555,7 +659,7 @@ def rank_candidates(
                 "created_at": memory.created_at,
             }
         )
-    rows.sort(key=lambda row: (row["score_raw"], row["created_at"]), reverse=True)
+    rows.sort(key=lambda row: (row["rank_score"], row["created_at"]), reverse=True)
 
     window = rows[: max(0, int(k) * 4)]
     for row in rows[len(window):]:
@@ -606,6 +710,13 @@ def rank_candidates(
                 "source_id": memory.source_id,
                 "status": memory.status,
                 "rank": rank_of[id(row)],
+                # The scope the row resolved to and the weight it carried. They
+                # are payload, not ``components``: a stored retrieval snapshot
+                # pins the component set exactly, so a new key there would be a
+                # contract change for a value that explains the ranking rather
+                # than composing the score.
+                "scope": row["scope"],
+                "scope_weight": row["scope_weight"],
                 "selected": memory.id in selected_ids,
                 "dropped_reason": row.get("dropped_reason"),
                 "score": row["score"],
