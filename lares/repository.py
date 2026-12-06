@@ -37,7 +37,13 @@ from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
 from .extractor import evidence_error
-from .memory import Memory, memory_scope, memory_scope_id, memory_trust_tier
+from .memory import (
+    HIDDEN_STATUSES,
+    Memory,
+    memory_scope,
+    memory_scope_id,
+    memory_trust_tier,
+)
 
 # ``MIGRATION_NAMES`` and ``SCHEMA_V1`` are re-exported for callers that still
 # import them from here: #232 moved the definitions, not the public names.
@@ -1251,8 +1257,9 @@ class Repository(Protocol):
 
         The ``as_of`` view keeps a relic whose window covers that instant, so a
         relic superseded *later* is still readable there. A tombstoned relic is
-        not a window: it is excluded at every instant unless the caller asked
-        for every status with ``include_all``.
+        not a window, and a quarantined one is not trusted yet: both are excluded
+        at every instant unless the caller asked for every status with
+        ``include_all``.
 
         Implementations return copies, not the stored objects.
         """
@@ -1707,9 +1714,11 @@ class InMemoryRepository:
                 continue
             if as_of is not None:
                 # A tombstone is a refusal, not a window: it hides the relic at
-                # every instant. ``include_all`` is the explicit "every status"
-                # read.
-                if not include_all and memory.status == "tombstoned":
+                # every instant. A quarantined relic is hidden for the same
+                # reason: its provenance is not trusted yet, so it must not
+                # resurface through a historical read either. ``include_all`` is
+                # the explicit "every status" read.
+                if not include_all and memory.status in HIDDEN_STATUSES:
                     continue
                 if not memory.is_valid_at(as_of):
                     continue
@@ -3938,12 +3947,15 @@ class SqliteRepository:
         if as_of is not None:
             # Read the store as it was at ``as_of``: a relic superseded later
             # is eligible again, and one created later is not. A tombstone is a
-            # refusal, not a window, so it is excluded at every instant;
-            # ``include_all`` is the explicit "every status" read.
+            # refusal and a quarantine is an untrusted provenance, so neither is
+            # a window: both are excluded at every instant. ``include_all`` is
+            # the explicit "every status" read.
             sql += " AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)"
             params.extend((float(as_of), float(as_of)))
             if not include_all:
-                sql += " AND status != 'tombstoned'"
+                placeholders = ", ".join("?" for _ in HIDDEN_STATUSES)
+                sql += f" AND status NOT IN ({placeholders})"
+                params.extend(HIDDEN_STATUSES)
         elif not include_all:
             sql += " AND status = 'active'"
         sql += " ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, importance DESC"

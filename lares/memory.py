@@ -16,7 +16,17 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 KINDS = ("fact", "event", "preference", "promise", "relationship")
-STATUSES = ("active", "superseded", "tombstoned")
+# ``quarantined`` is a status, not a flag (#21 P18a): a candidate that came from
+# an ``imported`` or ``external`` source is written down so it can be inspected,
+# but every default read selects ``active`` rows, so it is invisible to retrieval
+# until a person confirms it. Reusing ``tombstoned`` would have conflated "the
+# user deleted this" with "we do not trust where this came from yet".
+STATUSES = ("active", "superseded", "tombstoned", "quarantined")
+
+# Statuses a default read hides at every instant, historical reads included:
+# ``tombstoned`` is the user's refusal, ``quarantined`` is provenance we have not
+# admitted yet. Both stay readable when the caller asks for ``include_all``.
+HIDDEN_STATUSES = ("tombstoned", "quarantined")
 SCOPES = ("user_profile", "character", "conversation", "world")
 
 # The undo journal lives in the record's existing ``meta`` field (#300), so a
@@ -51,6 +61,17 @@ TRUST_SCORES = {
     "external": 0.3,
 }
 DEFAULT_TRUST_TIER = "extracted"
+
+# Tiers that must be quarantined on write: nobody watched the user say it and no
+# turn can be pointed at, so the candidate is stored for review instead of
+# joining retrieval on its own.
+QUARANTINE_TIERS = ("imported", "external")
+
+# A tier that never changes a ranking is decoration, so #21 turns it into an
+# explicit multiplier. The floor keeps an ``external`` relic retrievable once it
+# is confirmed: the product ranks it below a first-party fact and says so in the
+# citation, it does not silently hide it.
+TRUST_WEIGHT_FLOOR = 0.7
 
 # A retrieval snapshot is evidence, not a second copy of the memory corpus.
 # Text is capped per candidate and candidates per turn so a pathological pool
@@ -263,16 +284,99 @@ def score(
     )
 
 
-def trust(memory: "Memory") -> float:
-    """Numeric trust for a relic's provenance tier.
+def trust_tier(memory: "Memory") -> str:
+    """The provenance tier for a relic, from its declaration or its column.
 
-    ``meta.source_trust`` is written by the admission path (P18). Until then an
-    unlabelled relic is treated as ``extracted`` — the extractor produced it
-    from the user's own turn, so it is neither user-authored nor external.
+    ``meta.source_trust`` is written by the admission path and wins when
+    present: rows written before the column existed carry it there, and a caller
+    that builds a ``Memory`` by hand (the demo path, fixtures) sets only
+    ``meta``. ``memories.source_trust`` (v19) is the fallback and, for a row
+    written from now on, the indexable home. An unlabelled relic is
+    ``extracted``: the extractor produced it from the user's own turn, so it is
+    neither user-authored nor external.
     """
 
-    tier = str(memory.meta.get("source_trust") or DEFAULT_TRUST_TIER)
-    return TRUST_SCORES.get(tier, TRUST_SCORES[DEFAULT_TRUST_TIER])
+    declared = str(memory.meta.get("source_trust") or "").strip().lower()
+    if declared in TRUST_SCORES:
+        return declared
+    column = str(getattr(memory, "source_trust", "") or "").strip().lower()
+    if column in TRUST_SCORES:
+        return column
+    return DEFAULT_TRUST_TIER
+
+
+def trust(memory: "Memory") -> float:
+    """Numeric trust for a relic's provenance tier."""
+
+    return TRUST_SCORES[trust_tier(memory)]
+
+
+def trust_weight(memory: "Memory") -> float:
+    """The multiplier retrieval applies for this relic's tier.
+
+    Trust is not a filter: a low-trust relic stays retrievable, it ranks below a
+    first-party one and the citation carries ``trust_weight`` so the reader can
+    see why. The floor is what makes the weight a ranking signal rather than a
+    second, hidden tombstone.
+    """
+
+    return round(TRUST_WEIGHT_FLOOR + (1.0 - TRUST_WEIGHT_FLOOR) * trust(memory), 6)
+
+
+def needs_quarantine(memory: "Memory") -> bool:
+    """Whether this write must land quarantined instead of retrievable.
+
+    A candidate whose tier is ``imported`` or ``external`` came from something
+    nobody watched the user say and no turn can be pointed at, so it is stored
+    for review rather than joining retrieval on its own. The check is on the
+    effective tier, so a row that only carries ``meta.source_trust`` is
+    quarantined exactly like a row that carries the column.
+    """
+
+    return memory.status == "active" and trust_tier(memory) in QUARANTINE_TIERS
+
+
+def quarantine_memory(
+    memory: "Memory", *, turn: int = 0, reason: str = "untrusted_source"
+) -> None:
+    """Move a write to quarantine, recording why it needs a person.
+
+    ``quarantined`` is a status, not a flag, so the default retrieval path (which
+    selects ``active`` rows) excludes it without a second condition, and the row
+    stays readable through ``include_all`` and the memory API. ``turn`` is the
+    turn the candidate came from, so a reviewer can go back to what was said.
+    """
+
+    memory.status = "quarantined"
+    memory.meta = dict(memory.meta or {})
+    memory.meta["quarantine"] = {
+        "tier": trust_tier(memory),
+        "reason": str(reason),
+        "turn": int(turn or memory.source_turn or 0),
+    }
+
+
+def confirm_memory(
+    memory: "Memory", *, actor: str = "operator", now: Optional[float] = None
+) -> None:
+    """Promote a quarantined relic to an active, user-confirmed one.
+
+    Confirmation is the only way out: it raises the tier to ``user_confirmed``
+    so retrieval's trust weight moves, and it keeps the quarantine record with
+    the confirming actor, so the audit trail shows both ends. A relic that is not
+    quarantined refuses - confirmation is a decision about a pending write, not
+    an edit that can revive a tombstone.
+    """
+
+    if memory.status != "quarantined":
+        raise ValueError(f"not_quarantined:{memory.status}")
+    record = dict((memory.meta or {}).get("quarantine") or {})
+    record["confirmed_by"] = str(actor)
+    record["confirmed_at"] = float(now if now is not None else time.time())
+    memory.meta = dict(memory.meta or {})
+    memory.meta["quarantine"] = record
+    memory.meta["source_trust"] = "user_confirmed"
+    memory.status = "active"
 
 
 def _matched_terms_from_tokens(
@@ -695,10 +799,21 @@ class Memory:
 
 
 def new_memory(kind: str, text: str, **kwargs: Any) -> Memory:
-    """Create a memory with a fresh id."""
+    """Create a memory with a fresh id, quarantined when its provenance is not.
+
+    This is the one place every write is built (the extractor's candidate path,
+    the CLI seeder, maintenance summaries), so the admission decision lives here
+    rather than in each caller: a candidate that declares an ``imported`` or
+    ``external`` tier is stored for review instead of joining retrieval. A caller
+    that has already made the decision - a confirmed import, a fixture - passes
+    ``status="active"`` and a trusted tier, and is left alone.
+    """
 
     kwargs.setdefault("id", uuid.uuid4().hex)
-    return Memory(kind=kind, text=text, **kwargs)
+    memory = Memory(kind=kind, text=text, **kwargs)
+    if needs_quarantine(memory):
+        quarantine_memory(memory, turn=memory.source_turn)
+    return memory
 
 
 def resolve_candidate_text(
