@@ -3,7 +3,6 @@
   "note": "Lares review policy, read from the base branch by the shared merge gate. `reviewers` names the review login(s) that may write a PASS and `requiredPass` is the login a verdict must come from; `writers` names the accounts that may push or author a verdict. `t3Seats` is declared at the PLAYBOOK 11.16 floor of two. This policy names one review login (`HugoXK-bot`), so a computed T3 fails closed with `asks 2 seats but names 1 login` until a second review login is added in the same write that keeps this count: one account cannot occupy two seats by writing two bodies, and a policy that asks for more seats than it names is refused at the tip. `authors` holds commit-author addresses, the same list as the root `review-policy.json`; `Written-by:` remains free-form seat attribution and is not validated against this key here. The policy is read from the base branch, so a pull request cannot weaken its own gate.",
   "reviewers": ["HugoXK-bot"],
   "requiredPass": "HugoXK-bot",
-  "requiredPassEmail": "hugo2001xk@gmail.com",
   "writers": ["HugoXK", "HugoXK-bot"],
   "authors": [
     "lead@lares.invalid",
