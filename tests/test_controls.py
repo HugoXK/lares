@@ -751,6 +751,89 @@ class BulkScopeFilterTests(unittest.TestCase):
         self.assertEqual([sample["id"] for sample in body["samples"]], [self.conversation])
         self.assertEqual(body["skipped"], [self.character, self.world])
 
+    def _save_conversation_relic(self, scope_id: str) -> str:
+        return self._save(
+            f"a {scope_id} conversation relic",
+            meta={"scope": "conversation", "scope_id": scope_id},
+        )
+
+    def test_bulk_preview_scope_id_selects_only_that_conversation(self):
+        first = self._save_conversation_relic("conv_1")
+        second = self._save_conversation_relic("conv_2")
+
+        status, body = self._preview(
+            operation="delete",
+            ids=[first, second],
+            scope="conversation",
+            scope_id="conv_1",
+        )
+
+        self.assertEqual((status, body["matched"]), (200, 1))
+        sampled = [sample["id"] for sample in body["samples"]]
+        diffed = [diff["id"] for diff in body["diffs"]]
+        self.assertEqual(sampled, [first])
+        self.assertNotIn(second, sampled + diffed)
+        # An id in another conversation is reported exactly like an invisible
+        # one: skipped, never sampled, never diffed, never attested.
+        self.assertEqual(body["skipped"], [second])
+        claims = verify_control(body["token"], "bulk-secret")
+        self.assertEqual(claims["ids"], [first])
+        self.assertEqual((claims["sc"], claims["sid"]), ("conversation", "conv_1"))
+
+        status, applied = self._execute("DELETE", body["token"])
+        self.assertEqual(status, 200)
+        self.assertEqual(applied["results"], [{"id": first, "status": "deleted"}])
+        self.assertEqual(
+            self.app.repo.get_memory(second, tenant_id=None).status, "active"
+        )
+
+    def test_scope_id_alone_still_selects_its_own_id(self):
+        first = self._save_conversation_relic("conv_1")
+        second = self._save_conversation_relic("conv_2")
+
+        status, body = self._preview(
+            operation="delete", ids=[first, second], scope_id="conv_2"
+        )
+
+        self.assertEqual((status, body["matched"]), (200, 1))
+        self.assertEqual([sample["id"] for sample in body["samples"]], [second])
+        self.assertEqual(body["skipped"], [first])
+        claims = verify_control(body["token"], "bulk-secret")
+        self.assertNotIn("sc", claims)
+        self.assertEqual(claims["sid"], "conv_2")
+
+    def test_scope_id_rejects_blank_and_non_string_values(self):
+        for value in ("", "   ", 5, ["conv_1"]):
+            status, body = self._preview(
+                operation="delete", ids=[self.conversation], scope_id=value
+            )
+            self.assertEqual(status, 400, f"scope_id={value!r} was accepted")
+            self.assertEqual(body["error"]["code"], "invalid_request")
+
+    def test_scope_id_is_refused_when_padded_rather_than_stripped(self):
+        # The padded form names no stored id; stripping it would silently match
+        # a different one, so the selector refuses it instead (#465 decision).
+        status, body = self._preview(
+            operation="delete", ids=[self.conversation], scope_id=" conv_1 "
+        )
+
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "invalid_request")
+
+    def test_scope_id_longer_than_256_characters_is_refused(self):
+        status, body = self._preview(
+            operation="delete", ids=[self.conversation], scope_id="c" * 257
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "invalid_request")
+
+        # The boundary stays usable: 256 characters still preview (and simply
+        # match nothing here), so the cap rejects only what would break execute.
+        status, body = self._preview(
+            operation="delete", ids=[self.conversation], scope_id="c" * 256
+        )
+        self.assertEqual((status, body["matched"]), (200, 0))
+
     def test_bulk_preview_scope_filter_is_tenant_scoped(self):
         status, body = self._preview(
             operation="delete",

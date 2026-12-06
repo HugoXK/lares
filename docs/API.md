@@ -139,7 +139,9 @@ patch or delete would change, without writing anything. An optional `scope`
 (`conversation`, `character`, `user_profile`, `world`) or `scope_id` narrows
 the ids: one outside the requested scope is reported in `skipped` exactly like
 an invisible id, so the filter can never widen what the caller may read, and an
-unknown `scope` is a `400`. The signed token attests only the ids that
+unknown `scope` is a `400`. `scope_id` must be a non-empty, unpadded string of at
+most 256 characters: a padded or over-long id is a `400`, never stripped or
+truncated. The signed token attests only the ids that
 survived, and the execute call replays them without re-running the filter:
 
 ```bash

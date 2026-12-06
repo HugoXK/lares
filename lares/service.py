@@ -303,6 +303,10 @@ PLANS: Dict[str, float] = {"free": 0.0, "plus": 9.99, "pro": 19.99}
 # numbers are the boundary the service enforces; the card fixes them so a
 # client can size one request without reading the implementation.
 BULK_MAX_IDS = 400
+#: Longest ``scope_id`` a bulk preview accepts. A longer id would make the
+#: confirmation token exceed execute's ``require_str(token, max_length=500000)``
+#: and fail a call the preview had already answered 200.
+MAX_BULK_SCOPE_ID = 256
 BULK_MAX_MEMORIES = 200
 BULK_PREVIEW_SAMPLES = 20
 BULK_PREVIEW_DIFFS = 50
@@ -4514,12 +4518,26 @@ class App:
                 "scope must be one of: " + ", ".join(SCOPES),
             )
         scope_id = payload.get("scope_id")
-        if scope_id is not None and (
-            not isinstance(scope_id, str) or not scope_id.strip()
-        ):
-            raise ApiError(
-                400, "invalid_request", "scope_id must be a non-empty string"
-            )
+        if scope_id is not None:
+            if not isinstance(scope_id, str) or not scope_id.strip():
+                raise ApiError(
+                    400, "invalid_request", "scope_id must be a non-empty string"
+                )
+            # A padded id is refused rather than stripped: stripping would turn a
+            # value that names nothing into a silent match on another id.
+            if scope_id != scope_id.strip():
+                raise ApiError(
+                    400,
+                    "invalid_request",
+                    "scope_id must not have surrounding whitespace",
+                )
+            if len(scope_id) > MAX_BULK_SCOPE_ID:
+                raise ApiError(
+                    400,
+                    "invalid_request",
+                    "scope_id must be at most "
+                    f"{MAX_BULK_SCOPE_ID} characters",
+                )
         return scope, scope_id
 
     @staticmethod
