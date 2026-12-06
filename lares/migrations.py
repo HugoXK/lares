@@ -1064,14 +1064,27 @@ def _backfill_v19_sqlite(conn: SqliteMigrationConnection) -> None:
         )
 
 
+def _v19_row(row: Any, column: str, index: int) -> Any:
+    """Read one column whether the cursor yields a mapping or a tuple.
+
+    Unpacking a ``dict_row`` mapping positionally hands back the column names,
+    so the Postgres backfill wrote nothing at all (#433).
+    """
+
+    if isinstance(row, dict):
+        return row[column]
+    return row[index]
+
+
 def _backfill_v19_postgres(conn: Any) -> None:
     """The same derivation, through the same helpers, on a Postgres cursor."""
 
     conn.execute("SELECT id, meta FROM memories")
-    for memory_id, raw in conn.fetchall():
-        meta = _v19_meta(raw)
+    for row in conn.fetchall():
+        meta = _v19_meta(_v19_row(row, "meta", 1))
         if meta is None:
             continue
+        memory_id = _v19_row(row, "id", 0)
         scope, scope_id, trust, ref = _v19_frozen(meta)
         conn.execute(
             "UPDATE memories SET scope = %s, scope_id = %s, source_trust = %s, "
@@ -1079,11 +1092,12 @@ def _backfill_v19_postgres(conn: Any) -> None:
             (scope, scope_id, trust, ref, memory_id),
         )
     conn.execute("SELECT memory_id, vector FROM memory_embeddings")
-    for memory_id, vector in conn.fetchall():
+    for row in conn.fetchall():
+        memory_id = _v19_row(row, "memory_id", 0)
         conn.execute(
             "UPDATE memory_embeddings SET embedding_dim = %s, "
             "index_version = %s WHERE memory_id = %s",
-            (_v19_vector_dim(vector), "json", memory_id),
+            (_v19_vector_dim(_v19_row(row, "vector", 1)), "json", memory_id),
         )
 
 

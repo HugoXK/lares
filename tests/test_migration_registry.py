@@ -509,6 +509,71 @@ class MemoryTrustStepTests(unittest.TestCase):
         self.assertEqual(tuple(plain), ("character", "", "extracted", None))
 
 
+class PostgresBackfillTests(unittest.TestCase):
+    """#433: with ``row_factory: dict_row`` a positional unpack lands on names."""
+
+    DSN = os.environ.get("LARES_TEST_POSTGRES_DSN")
+
+    def setUp(self):
+        dsn = os.environ.get("LARES_TEST_POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("set LARES_TEST_POSTGRES_DSN to run this test")
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError:
+            # The plain test jobs install no Postgres driver; the coverage of
+            # this class belongs to the postgres integration job, so an absent
+            # driver is a skip, never an error that reddens every PR.
+            self.skipTest("psycopg is not installed in this environment")
+        self.conn = psycopg.connect(dsn, row_factory=dict_row, autocommit=True)
+        self.addCleanup(self.conn.close)
+        self.cur = self.conn.cursor()
+        self.addCleanup(self.cur.close)
+        schema = f"lares_v19_backfill_{os.getpid()}"
+        self.cur.execute(f"CREATE SCHEMA {schema}; SET search_path TO {schema}")
+        self.addCleanup(lambda: self.cur.execute(f"DROP SCHEMA {schema} CASCADE"))
+        self.cur.execute(
+            "CREATE TABLE memories (id TEXT PRIMARY KEY, meta TEXT NOT NULL,"
+            " scope TEXT NOT NULL DEFAULT 'character', scope_id TEXT NOT NULL"
+            " DEFAULT '', source_trust TEXT NOT NULL DEFAULT 'extracted',"
+            " provenance_ref TEXT);"
+            "CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY,"
+            " vector TEXT, embedding_dim INTEGER, index_version TEXT)"
+        )
+
+    def test_the_backfill_writes_the_derivation_through_a_dict_row_cursor(self):
+        import json
+
+        from lares.memory import memory_scope, memory_scope_id, memory_trust_tier
+
+        corpus = MemoryTrustStepTests.CORPUS
+        self.cur.executemany(
+            "INSERT INTO memories (id, meta) VALUES (%s, %s)",
+            [(f"pg_{i}", json.dumps(m)) for i, (m, _) in enumerate(corpus)],
+        )
+        self.cur.executemany(
+            "INSERT INTO memory_embeddings (memory_id, vector) VALUES (%s, %s)",
+            [(f"pg_{i}", json.dumps([0.5, 0.25])) for i in range(len(corpus))],
+        )
+        migrations._backfill_v19_postgres(self.cur)
+        self.cur.execute("SELECT id, meta, scope, scope_id, source_trust FROM memories")
+        rows = self.cur.fetchall()
+        self.assertEqual(len(rows), len(corpus))
+        for row in rows:
+            meta = json.loads(row["meta"])
+            record = Memory(id=row["id"], kind="fact", text="x", meta=meta)
+            self.assertEqual(row["scope"], memory_scope(record), meta)
+            self.assertEqual(row["scope_id"], memory_scope_id(record) or "", meta)
+            self.assertEqual(row["source_trust"], memory_trust_tier(record), meta)
+        self.cur.execute("SELECT embedding_dim, index_version FROM memory_embeddings")
+        got = self.cur.fetchall()
+        self.assertEqual(
+            [(r["embedding_dim"], r["index_version"]) for r in got],
+            [(2, "json")] * len(corpus),
+        )
+
+
 class PostgresTruncateCoverageTests(unittest.TestCase):
     """``reset()`` truncates a hand-written list; the list had drifted.
 
