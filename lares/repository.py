@@ -1752,6 +1752,23 @@ class InMemoryRepository:
         now: Optional[float] = None,
     ) -> None:
         _assert_share_fields(tenant_id, memory_id, grantee_kind, grantee_id)
+        # #477: a grant is a permission over a relic the caller's tenant can
+        # resolve. Without this check a missing id mints a permission for a
+        # relic that does not exist.
+        if self.get_memory(memory_id, tenant_id=tenant_id) is None:
+            raise KeyError(memory_id)
+        # The tenant is part of a grant's identity (ADR 0011, decision 1): an
+        # existing row for the same (relic, grantee) belongs to one tenant and
+        # is never adopted by another. The unique key is not tenant-scoped, so
+        # the refusal has to be explicit here as it is in the SQL adapters.
+        for (row_tenant, row_memory, row_kind, row_grantee) in self.memory_shares:
+            if (
+                row_memory == memory_id
+                and row_kind == grantee_kind
+                and row_grantee == grantee_id
+                and row_tenant != tenant_id
+            ):
+                raise KeyError(memory_id)
         key = (tenant_id, memory_id, grantee_kind, grantee_id)
         stamp = time.time() if now is None else now
         existing = self.memory_shares.get(key)
@@ -1937,11 +1954,15 @@ class InMemoryRepository:
         return sorted(self.episode_memories.get(episode_id, set()))
 
     def delete_memory(self, memory_id: str) -> bool:
-        """Hard delete one relic and its derived embedding. DSAR/undo purge."""
+        """Hard delete one relic, its derived embedding and its grants."""
 
         with self._list_lock:
             removed = self.memories.pop(str(memory_id), None) is not None
             self.embeddings.pop(str(memory_id), None)
+            for key in [
+                key for key in self.memory_shares if key[1] == str(memory_id)
+            ]:
+                del self.memory_shares[key]
             return removed
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
@@ -4074,14 +4095,27 @@ class SqliteRepository:
         now: Optional[float] = None,
     ) -> None:
         _assert_share_fields(tenant_id, memory_id, grantee_kind, grantee_id)
+        if self.get_memory(memory_id, tenant_id=tenant_id) is None:
+            raise KeyError(memory_id)
+        # The unique key is (relic, grantee), so a conflicting row can belong to
+        # another tenant. The tenant is part of a grant's identity and is never
+        # rewritten: refuse the write instead of adopting the row (#477).
+        existing = self._fetchone(
+            "SELECT tenant_id FROM memory_shares "
+            "WHERE memory_id = ? AND grantee_kind = ? AND grantee_id = ?",
+            (memory_id, grantee_kind, grantee_id),
+        )
+        if existing is not None and existing["tenant_id"] != tenant_id:
+            raise KeyError(memory_id)
         stamp = time.time() if now is None else now
         self._execute(
             "INSERT INTO memory_shares "
             "(id, tenant_id, memory_id, grantee_kind, grantee_id, granted_by, "
             "granted_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL) "
             "ON CONFLICT (memory_id, grantee_kind, grantee_id) DO UPDATE SET "
-            "tenant_id = excluded.tenant_id, granted_by = excluded.granted_by, "
-            "granted_at = excluded.granted_at, revoked_at = NULL",
+            "granted_by = excluded.granted_by, granted_at = excluded.granted_at, "
+            "revoked_at = NULL "
+            "WHERE memory_shares.tenant_id = excluded.tenant_id",
             (
                 uuid.uuid4().hex,
                 tenant_id,
@@ -4335,18 +4369,24 @@ class SqliteRepository:
         return [str(row["memory_id"]) for row in rows]
     def delete_memory(self, memory_id: str) -> bool:
         memory_id = str(memory_id)
-        with self._lock:
-            row = self._fetchone(
-                "SELECT id FROM memories WHERE id = ?", (memory_id,)
-            )
-            if row is None:
-                return False
-            self._execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-            self._execute(
-                "DELETE FROM memory_embeddings WHERE memory_id = ?",
-                (memory_id,),
-            )
-            return True
+        if self._transaction_depth:
+            return self._delete_memory_rows(memory_id)
+        with self.transaction():
+            return self._delete_memory_rows(memory_id)
+
+    def _delete_memory_rows(self, memory_id: str) -> bool:
+        row = self._fetchone("SELECT id FROM memories WHERE id = ?", (memory_id,))
+        if row is None:
+            return False
+        # #477: a grant must not outlive its relic, and the erase is one write.
+        self._execute(
+            "DELETE FROM memory_shares WHERE memory_id = ?", (memory_id,)
+        )
+        self._execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+        self._execute(
+            "DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,)
+        )
+        return True
 
     # ------------------------------------------------------------ relationships
     def save_relationship(self, relationship: Dict[str, Any]) -> None:

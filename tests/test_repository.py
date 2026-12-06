@@ -1466,8 +1466,127 @@ class ShareContract:
         # tests still starts from a tenant no other test has written.
         return "t_" + self.id().rsplit(".", 1)[-1]
 
+    def seed_relic(self, tenant: str, memory_id: str) -> str:
+        """A relic in ``tenant``: a grant must name something that exists."""
+
+        character_id = "lar_" + memory_id
+        self.repo.save_character(
+            {
+                "id": character_id,
+                "name": "Share Keeper",
+                "card": {"name": "Share Keeper"},
+                "created_at": 1.0,
+                "tenant_id": tenant,
+            }
+        )
+        self.repo.save_memory(
+            new_memory(
+                "fact",
+                "a relic that may be granted",
+                id=memory_id,
+                created_at=1.0,
+                meta={"character_id": character_id, "user_id": "u1"},
+            )
+        )
+        return character_id
+
+    def test_a_grant_refuses_a_relic_its_tenant_cannot_resolve(self):
+        # #477 security block, defect 2: a grant is a permission over a relic
+        # that exists in the caller's tenant. Without this check a typo mints a
+        # permission for a relic that was never written.
+        tenant = self.share_tenant()
+        fields = dict(
+            tenant_id=tenant,
+            memory_id="mem_absent",
+            grantee_kind="character",
+            grantee_id="c2",
+            granted_by="u1",
+            now=10.0,
+        )
+        with self.assertRaises(KeyError):
+            self.repo.grant_share(**fields)
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
+
+        # A relic that exists in another tenant is just as unresolvable here.
+        self.seed_relic(tenant + "_other", "mem_elsewhere")
+        fields["memory_id"] = "mem_elsewhere"
+        with self.assertRaises(KeyError):
+            self.repo.grant_share(**fields)
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
+        self.assertEqual(self.repo.list_shares(tenant_id=tenant + "_other"), [])
+
+    def test_a_grant_never_moves_between_tenants(self):
+        # #477 security block, defect 1: the unique key is (relic, grantee), so
+        # a second tenant's grant used to rewrite ``tenant_id`` and take the row
+        # over. The tenant is part of a grant's identity: the write is refused
+        # and the owning tenant's row keeps its writer and its timestamp.
+        owner = self.share_tenant()
+        other = owner + "_other"
+        self.seed_relic(owner, "mem_owned")
+        self.repo.grant_share(
+            tenant_id=owner,
+            memory_id="mem_owned",
+            grantee_kind="character",
+            grantee_id="c2",
+            granted_by="u1",
+            now=1.0,
+        )
+        with self.assertRaises(KeyError):
+            self.repo.grant_share(
+                tenant_id=other,
+                memory_id="mem_owned",
+                grantee_kind="character",
+                grantee_id="c2",
+                granted_by="u2",
+                now=2.0,
+            )
+        owned = self.repo.list_shares(tenant_id=owner)
+        self.assertEqual(len(owned), 1)
+        self.assertEqual(owned[0]["tenant_id"], owner)
+        self.assertEqual(owned[0]["granted_by"], "u1")
+        self.assertEqual(owned[0]["granted_at"], 1.0)
+        self.assertEqual(self.repo.list_shares(tenant_id=other), [])
+
+    def test_deleting_a_relic_deletes_its_grants(self):
+        # #477 security block, defect 3: ``delete_memory`` is the relic's hard
+        # erase, and a permission over a relic that no longer exists must not
+        # outlive it — not even in the ``include_revoked`` audit view.
+        tenant = self.share_tenant()
+        self.seed_relic(tenant, "mem_doomed")
+        self.seed_relic(tenant, "mem_bystander")
+        for memory_id in ("mem_doomed", "mem_bystander"):
+            self.repo.grant_share(
+                tenant_id=tenant,
+                memory_id=memory_id,
+                grantee_kind="character",
+                grantee_id="c2",
+                granted_by="u1",
+                now=1.0,
+            )
+        self.assertTrue(self.repo.delete_memory("mem_doomed"))
+        self.assertEqual(
+            self.repo.list_shares(
+                tenant_id=tenant, memory_id="mem_doomed", include_revoked=True
+            ),
+            [],
+        )
+        self.assertEqual(
+            len(self.repo.list_shares(tenant_id=tenant, memory_id="mem_bystander")),
+            1,
+        )
+        with self.assertRaises(KeyError):
+            self.repo.grant_share(
+                tenant_id=tenant,
+                memory_id="mem_doomed",
+                grantee_kind="character",
+                grantee_id="c2",
+                granted_by="u1",
+                now=3.0,
+            )
+
     def test_a_grant_is_listed_for_its_grantee_and_its_tenant(self):
         tenant = self.share_tenant()
+        self.seed_relic(tenant, "mem_share_1")
         self.repo.grant_share(
             tenant_id=tenant,
             memory_id="mem_share_1",
@@ -1497,6 +1616,7 @@ class ShareContract:
 
     def test_a_revoked_grant_is_hidden_and_a_re_grant_revives_one_row(self):
         tenant = self.share_tenant()
+        self.seed_relic(tenant, "mem_share_2")
         grant = dict(
             tenant_id=tenant,
             memory_id="mem_share_2",
