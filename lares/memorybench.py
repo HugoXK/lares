@@ -12,9 +12,16 @@ categories are measured:
   that pair nor scores any returned memory at or above ``ABSTAIN_SCORE_FLOOR``:
   the reader must stay silent instead of borrowing a neighbouring fact.
 
-Only four of the six ``PLACES`` record a coast, so two of the ten absent
-questions name a subject no turn ever mentions: they are trivially absent
-rather than traps, and ``tests/test_memorybench.py`` pins their exact keys.
+The ``abstention`` set holds eight true negations and twelve near-miss traps.
+A trap asks about a subject that the world does record, but about an attribute
+it does not have, and names the ``near`` memory it could be borrowed from: a
+same-subject adjacent attribute (a person's favourite colour next to their
+favourite tea, a place's postcode next to its coast) or an attribute recorded
+for a neighbouring subject, whose only memory lives in a *different* session
+(a preference question for somebody who has none, next to another person's
+preference). A question with no such neighbour is not a trap, so every trap
+carries the memory id it must not be answered with and
+``tests/test_memorybench.py`` asserts that memory exists in the world.
 
 Everything is deterministic and offline: the only randomness is an explicit
 splitmix64 step (not ``random``, whose sequence is not part of its contract),
@@ -180,11 +187,66 @@ def _preference_facts(rng: _Rng) -> List[Dict[str, Any]]:
     return facts
 
 
-def _absent_questions(facts: Sequence[Dict[str, Any]], rng: _Rng) -> List[Dict[str, Any]]:
+def _slug(text: str) -> str:
+    return "".join(ch if ch.isalnum() else "-" for ch in text.lower()).strip("-")
+
+
+def _near_miss_traps(facts: Sequence[Dict[str, Any]],
+                     memories: Sequence[Memory], rng: _Rng) -> List[Dict[str, Any]]:
+    """Twelve absent questions that each have a recorded memory to be confused by.
+
+    The fixture, not the score, is what makes a trap: every returned question
+    names the ``near`` memory id it could be borrowed from. Four ask a recorded
+    person about an attribute they lack next to their favourite tea, four ask a
+    recorded place about a postcode next to its coast, and four ask somebody
+    without a preference next to a preference that lives only in another
+    person's session — so a session-local guess comes away empty rather than
+    wrong-by-luck.
+    """
+
+    by_key = {tuple(fact["key"]): fact for fact in facts}
+    session_of = {memory.id: memory.source_id for memory in memories}
+    traps: List[Dict[str, Any]] = []
+
+    def add(subject: str, attribute: str, text: str, near: Dict[str, Any],
+            dimension: str, relation: str) -> None:
+        traps.append({
+            "id": "trap-%s-%s" % (_slug(subject), _slug(attribute)),
+            "key": (subject, attribute),
+            "text": text,
+            "dimension": dimension,
+            "near": {"memory_id": near["memory_id"], "key": list(near["key"]),
+                     "session": session_of[near["memory_id"]], "relation": relation},
+        })
+
+    for person in rng.shuffled(PEOPLE)[:4]:
+        add(person, "favourite colour",
+            "What is %s's favourite colour?" % person,
+            by_key[(person, "favourite tea")], "person", "same-subject")
+    recorded_places = [place for place in rng.shuffled(PLACES)
+                       if (place, "coast") in by_key]
+    for place in recorded_places[:4]:
+        add(place, "postcode", "What is %s's postcode?" % place,
+            by_key[(place, "coast")], "place", "same-subject")
+    preferences = [fact for fact in facts if fact["key"][1] == "preference"]
+    speakers = {fact["key"][0] for fact in preferences}
+    newcomers = [person for person in rng.shuffled(PEOPLE) if person not in speakers]
+    for index, person in enumerate(newcomers[:4]):
+        liked, disliked = PREFERENCE_PAIRS[index]
+        add(person, "preference",
+            "Which does %s choose, %s or %s?" % (person, liked, disliked),
+            preferences[index], "preference", "neighbour-subject")
+    return traps
+
+
+def _absent_questions(facts: Sequence[Dict[str, Any]], memories: Sequence[Memory],
+                      rng: _Rng) -> List[Dict[str, Any]]:
     """Questions whose subject/attribute pair no memory records.
 
-    Every subject is present elsewhere and every attribute is recorded for some
-    other subject, so a retriever that guesses has something to guess from.
+    Eight are true negations: a recorded person and an attribute that some other
+    person has. Twelve are the near-miss traps of :func:`_near_miss_traps`,
+    each carrying the memory it could be confusable with. Every question names
+    a subject the world records, so none is trivially absent.
     """
 
     recorded = {fact["key"] for fact in facts}
@@ -193,16 +255,12 @@ def _absent_questions(facts: Sequence[Dict[str, Any]], rng: _Rng) -> List[Dict[s
         for attribute, template in (("pet", "What is %s's pet called?"),
                                     ("hometown", "What is %s's hometown?")):
             if (person, attribute) not in recorded:
-                questions.append({"key": (person, attribute),
-                                  "text": template % person, "dimension": "person"})
-    for place in rng.shuffled(PLACES):
-        if (place, "coast") not in recorded:
-            questions.append({"key": (place, "coast"),
-                              "text": "Which coast is %s on?" % place, "dimension": "place"})
-    for event in rng.shuffled(EVENTS):
-        if (event, "month") not in recorded:
-            questions.append({"key": (event, "month"),
-                              "text": "When did %s happen?" % event, "dimension": "event"})
+                questions.append({
+                    "id": "abstain-%s-%s" % (_slug(person), _slug(attribute)),
+                    "key": (person, attribute),
+                    "text": template % person, "dimension": "person",
+                })
+    questions.extend(_near_miss_traps(facts, memories, rng))
     return questions
 
 
@@ -248,7 +306,7 @@ def build_world(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
     return {
         "seed": seed, "memories": memories, "sessions": sessions, "turns": turns,
         "questions": {"single_hop": [f for f in facts if f.get("memory_id")],
-                      "abstention": _absent_questions(facts, rng)},
+                      "abstention": _absent_questions(facts, memories, rng)},
     }
 
 
@@ -282,7 +340,8 @@ def _abstention(world: Dict[str, Any], k: int) -> Dict[str, Any]:
         key = tuple(question["key"])
         borrowed = any(tuple(memory.meta.get("key", ())) == key for memory in selected)
         top_score = max(scores) if scores else 0.0
-        cases.append({"question": question["text"], "key": list(key),
+        cases.append({"id": question["id"], "question": question["text"],
+                      "key": list(key),
                       "top_score": round(top_score, 6), "borrowed_key": borrowed,
                       "passed": (not borrowed) and top_score < ABSTAIN_SCORE_FLOOR})
     correct = sum(1 for case in cases if case["passed"])
