@@ -535,13 +535,42 @@ class WorkflowTests(unittest.TestCase):
     def test_the_run_can_read_issue_comments(self):
         self.assertIn("issues: read", self.text())
 
+    def test_the_gate_script_is_checked_out_from_the_base_commit(self):
+        # A PR that edits scripts/merge_gate.py must not change the run that
+        # gates it, so the job resolves the base commit through the API and
+        # checks that out; the merge ref is never the executed tree.
+        text = self.text()
+        self.assertIn("id: base", text)
+        self.assertIn("ref: ${{ steps.base.outputs.sha }}", text)
+        self.assertIn("pulls/${PR_NUMBER}", text)
+        for pr_copy in (
+            "ref: ${{ github.event.pull_request.head.sha }}",
+            "ref: ${{ github.sha }}",
+            "merge_commit_sha",
+            "refs/pull/",
+            "github.head_ref",
+        ):
+            self.assertNotIn(pr_copy, text)
+
+    def test_an_unresolvable_base_commit_fails_closed(self):
+        # No silent fallback to the merge ref: both the resolution and the
+        # base-tree check print the documented R0 lines and exit non-zero.
+        text = self.text()
+        self.assertIn("FAIL R0 input: cannot resolve the pull request's base commit", text)
+        self.assertIn("FAIL R0 input: scripts/merge_gate.py is absent at the base commit", text)
+        self.assertIn(
+            "FAIL R0 config: .github/agent/review-policy.json is unreadable at the base commit", text
+        )
+
     def test_the_operations_docs_state_the_base_commit_execution(self):
-        # The checkout that enforces it ships in the follow-up pull request; this
-        # PR must still document the rule and the tracked exposure.
+        # Docs and workflow must agree: the base checkout is shipped, not a
+        # future work item, and no sentence may still promise it later.
         docs = (ROOT / "docs/OPERATIONS.md").read_text(encoding="utf-8")
         self.assertIn("base** commit", docs)
-        self.assertIn("follow-up pull request", docs)
-        self.assertIn("rather than waived here", docs)
+        self.assertIn("checks that commit out", docs)
+        self.assertIn("ref: ${{ steps.base.outputs.sha }}", docs)
+        self.assertNotIn("follow-up pull request", docs)
+        self.assertNotIn("rather than waived here", docs)
 
 
 if __name__ == "__main__":
