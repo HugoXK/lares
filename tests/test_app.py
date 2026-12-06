@@ -1608,12 +1608,12 @@ class ForgedProvenanceTests(unittest.TestCase):
         while self.tokens:
             reset_principal(self.tokens.pop())
 
-    def _act_as(self, user):
+    def _act_as(self, user, mode="session"):
         token = set_principal(
             {
                 "sub": user,
                 "roles": ["member"],
-                "mode": "session",
+                "mode": mode,
                 "tenant_id": "default",
             }
         )
@@ -1671,6 +1671,65 @@ class ForgedProvenanceTests(unittest.TestCase):
             mine["memory"]["id"], tenant_id="default"
         )
         self.assertEqual(stored.text, "my own fact")
+
+    def test_an_oidc_member_is_a_person_not_a_service_principal(self):
+        """``mode`` is the policy's set, not the word "session".
+
+        ``lares/oidc.py`` mints ``mode="oidc"`` principals and
+        ``lares/controls.py`` calls them persons, so a helper that keyed on
+        ``"session"`` handed every OIDC member the operator path: it could name
+        another subject, cite another subject's turn and PATCH another subject's
+        relic. The three probes below are the P0 from #395 through that door.
+        """
+
+        bob_conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "bob"}
+        )
+        self.app.post_message(bob_conversation["id"], {"text": "bob's turn one"})
+        self._act_as("alice", mode="oidc")
+
+        with self.assertRaises(ApiError) as context:
+            self._write(kind="fact", text="planted", user_id="bob", source_turn_id=1)
+        self.assertEqual(context.exception.status, 403)
+        self.assertEqual(self.app.dsar_export("bob")["memories"], [])
+
+        # A second OIDC member with no conversation of its own: citing bob's
+        # turn must be refused, not resolved into bob's provenance. Alice cannot
+        # make this probe because she has a turn 1 of her own, which is the
+        # legitimate case the next test pins.
+        self._act_as("dave", mode="oidc")
+        with self.assertRaises(ApiError) as context:
+            self._write(kind="fact", text="stolen", source_turn_id=1)
+        self.assertEqual(context.exception.status, 403)
+        self.assertIn("another user", context.exception.message)
+        self.assertEqual(self.app.dsar_export("bob")["memories"], [])
+
+        self._act_as("service", mode="static")
+        bob_memory = self.app.create_memory(
+            self.character["id"],
+            {"kind": "fact", "text": "bob's fact", "source_turn_id": 1, "user_id": "bob"},
+        )
+        self._act_as("alice", mode="oidc")
+        with self.assertRaises(ApiError) as context:
+            self.app.correct_memory(bob_memory["memory"]["id"], {"text": "hijacked"})
+        self.assertEqual(context.exception.status, 404)
+        stored = self.app.repo.get_memory(
+            bob_memory["memory"]["id"], tenant_id="default"
+        )
+        self.assertEqual(stored.text, "bob's fact")
+        self.assertEqual(self.app.dsar_export("alice")["memories"], [])
+
+    def test_a_principal_without_a_subject_cannot_write(self):
+        """Unknown attribution is refused, not promoted to a service account."""
+
+        token = set_principal(
+            {"sub": "", "roles": ["member"], "mode": "oidc", "tenant_id": "default"}
+        )
+        self.tokens.append(token)
+        with self.assertRaises(ApiError) as context:
+            self._write(kind="fact", text="nobody", source_turn_id=1)
+        self.assertEqual(context.exception.status, 403)
+        self.assertIn("subject", context.exception.message)
 
     def test_an_int_write_without_a_user_id_belongs_to_the_caller(self):
         self._act_as("alice")

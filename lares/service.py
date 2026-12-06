@@ -70,6 +70,7 @@ from .controls import (
     MAX_PATTERN_TOKENS,
     PATTERN_POLICY,
     PATTERN_POLICY_VERSION,
+    SERVICE_MODES,
     UNDO_POLICY,
     UNDO_POLICY_VERSION,
     UNDO_WINDOW_SECONDS,
@@ -3918,7 +3919,11 @@ class App:
             )
             source_id = optional_str(payload, "source_id", max_length=MAX_USER_ID)
             conversation, source_turn_id, source_id = self._resolve_turn_number(
-                character_id, source_turn_id, source_id, caller
+                character_id,
+                source_turn_id,
+                source_id,
+                caller,
+                user_id if declared_user else None,
             )
             conversation_id = str(conversation["id"])
             owner = str(conversation.get("user_id") or "")
@@ -3944,6 +3949,14 @@ class App:
             owner = str(conversation.get("user_id") or "")
             if caller is not None and owner and owner != caller:
                 raise ApiError(403, "forbidden", "user_id does not match the caller")
+            if declared_user and caller is None and owner and owner != user_id:
+                # The same rule as the int branch: a declared subject and a cited
+                # turn that belongs to somebody else cannot both be honoured, and
+                # silently keeping either one forges the other. A service
+                # principal's declared id is not advisory.
+                raise ApiError(
+                    400, "bad_request", "source_turn_id belongs to another user"
+                )
             user_id = owner or caller or user_id
             branch = branch_override or str(conversation.get("branch_id") or "main")
             meta = {
@@ -4035,21 +4048,36 @@ class App:
     def _member_scope(self) -> Optional[str]:
         """The user a write must belong to, or ``None`` for a service principal.
 
-        A member session writes as itself. A static or API-key principal is the
-        tenant acting on its own account, which is exactly how the operator and
-        integration paths write, so it is not narrowed here. The distinction is
-        the principal's ``mode``, not its name: a session that carries an admin
-        role is the operator and keeps the operator's reach.
+        The classification is the policy's, not a guess at the mode's spelling:
+        a credential is a service identity exactly when its mode is one of
+        ``SERVICE_MODES``, because those are the credentials allowed to name the
+        subject they act for (``lares/controls.py``). Everything else is a person
+        and writes only as itself. Keying on ``mode == "session"`` made every
+        credential the policy calls a person and this helper does not know about
+        - an OIDC principal, most concretely - fall through to the operator path,
+        which is how an OIDC member could still plant a relic in another user's
+        DSAR scope.
+
+        An admin role is the operator and keeps the operator's reach; a
+        principal with no subject is a credential we cannot attribute, and it is
+        refused rather than treated as a service account, because "unknown" must
+        not mean "trusted".
         """
 
         principal = current_principal()
         if not principal:
             return None
-        if str(principal.get("mode") or "") != "session":
+        roles = [str(role) for role in (principal.get("roles") or [])]
+        if "admin" in roles:
             return None
-        if "admin" in [str(role) for role in (principal.get("roles") or [])]:
+        if str(principal.get("mode") or "") in SERVICE_MODES:
             return None
-        return str(principal.get("sub") or "") or None
+        subject = str(principal.get("sub") or "")
+        if not subject:
+            raise ApiError(
+                403, "forbidden", "principal has no subject to attribute a write to"
+            )
+        return subject
 
     def _resolve_turn_number(
         self,
@@ -4057,6 +4085,7 @@ class App:
         turn: int,
         source_id: Optional[str],
         caller: Optional[str],
+        declared: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], int, str]:
         """Resolve a bare turn number to a real user turn this caller may cite.
 
@@ -4072,6 +4101,24 @@ class App:
         conversations = self.repo.list_conversations(
             character_id, tenant_id=current_tenant()
         )
+        strangers: List[Dict[str, Any]] = []
+        if caller is None and declared is not None:
+            # A service principal that named its subject must be answered from
+            # that subject's conversations. Otherwise a newer conversation of
+            # somebody else can win the resolution and the write is refused for
+            # an attribution the caller never made. The rest are kept only to
+            # tell "no such turn" apart from "that turn is somebody else's",
+            # which are different mistakes and deserve different messages.
+            strangers = [
+                conversation
+                for conversation in conversations
+                if str(conversation.get("user_id") or "") != declared
+            ]
+            conversations = [
+                conversation
+                for conversation in conversations
+                if str(conversation.get("user_id") or "") == declared
+            ]
 
         def scan(pool: Sequence[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], int, str]]:
             found: List[Tuple[Dict[str, Any], int, str]] = []
@@ -4105,6 +4152,10 @@ class App:
                 )
 
         if not matches:
+            if strangers and scan(strangers):
+                raise ApiError(
+                    400, "bad_request", "source_turn_id belongs to another user"
+                )
             raise ApiError(
                 400,
                 "bad_request",

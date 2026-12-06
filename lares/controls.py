@@ -57,8 +57,13 @@ UNDO_POLICY = "tombstone-undo"
 UNDO_POLICY_VERSION = "1"
 
 # Credentials whose ``sub`` is a service identity rather than a person, so they
-# may name the subject they act for instead of being refused for it.
-_SERVICE_MODES = frozenset({"static", "api_key"})
+# may name the subject they act for instead of being refused for it. Public
+# because every place that decides "may this caller name somebody else" must use
+# the same set; a second copy of it is how an OIDC principal got treated as an
+# operator by a helper that only knew the word ``session``.
+SERVICE_MODES = frozenset({"static", "api_key"})
+
+_SERVICE_MODES = SERVICE_MODES
 
 # Accepted but flagged, since it would suppress nearly all later facts.
 _BROAD_WORDS = frozenset({"all", "anything", "every", "everything", "my", "the", "you"})
