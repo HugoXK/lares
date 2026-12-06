@@ -86,6 +86,20 @@ The reference kernel implements step 3 in `memory.plan_writes`:
 The same reconciliation runs inline (`extraction.status: applied`) or on the
 background worker (`LARES_ASYNC_EXTRACTION=1`, `status: queued`).
 
+### Model-backed extraction (#21 21c)
+
+`HeuristicExtractor` is still what the service constructs. `ModelExtractor` is
+the opt-in `Extractor` adapter that asks a supplied `complete(prompt) -> str`
+callable for candidates, so the core keeps no provider dependency and a test can
+script the reply — including a hostile one. The turn text reaches the model only
+through `untrusted.extraction_payload`, which carries the rule and a per-call
+nonce and escapes sentinel/instruction shapes; the reply is untrusted too, so it
+is parsed strictly: a candidate survives only when its quote appears exactly
+once in the turn text, and the evidence span is derived from that quote rather
+than invented. Every candidate is declared `trust_tier="external"`, so
+admission quarantines it and only `release()` makes it retrievable — a model
+talked into "remembering" something cannot put that text into retrieval.
+
 ## 4. Decay and consolidation
 
 - Decay reduces importance over time; it never deletes.

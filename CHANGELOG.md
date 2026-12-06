@@ -5,6 +5,16 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A model-backed extractor declares its output external (#21 21c)**:
+  `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
+  reaches the model only inside the nonce-delimited, escaped block, and the
+  reply is parsed strictly (a JSON list, a `quote` that appears exactly once in
+  the turn to become evidence). Every candidate is declared
+  `trust_tier="external"`, so 21b's admission quarantines it and only
+  `Memory.release()` makes it retrievable. The adapter fails closed on a
+  completion error, a non-JSON reply, a wrong type, over-long text and more
+  than `max_items`; `HeuristicExtractor` stays the default, and the
+  CompanionBench v0/v1 report is byte-identical.
 - **The memory suite is the fifth release-gate suite (#24, 21a-2)**:
   `run_all_benchmarks()` now runs `run_memory_suite()` with the fixed
   `MEMORY_GATE_SEED = 20261206` under the `memory` results key, so
