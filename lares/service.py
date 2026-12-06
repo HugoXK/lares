@@ -3904,22 +3904,38 @@ class App:
         conversation_id: Optional[str] = None
         if isinstance(raw_turn, bool) or raw_turn is None:
             raise ApiError(400, "bad_request", "source_turn_id is required")
+        caller = self._member_scope()
+        if caller is not None and payload.get("user_id") is not None and user_id != caller:
+            # The body named somebody else. Rewriting it silently would tell the
+            # writer they attributed the relic to that user while the record says
+            # otherwise, and DSAR scope is exactly what such a rewrite moves.
+            raise ApiError(403, "forbidden", "user_id does not match the caller")
+
         if isinstance(raw_turn, int):
             source_turn_id = require_int(
                 payload, "source_turn_id", minimum=1, maximum=2**31 - 1
             )
             source_id = optional_str(payload, "source_id", max_length=MAX_USER_ID)
-            branch = branch_override or "main"
+            conversation, source_turn_id, source_id = self._resolve_turn_number(
+                character_id, source_turn_id, source_id
+            )
+            conversation_id = str(conversation["id"])
+            branch = branch_override or str(conversation.get("branch_id") or "main")
             meta: Dict[str, Any] = {
                 "character_id": character["id"],
                 "user_id": user_id,
+                "conversation_id": conversation_id,
+                "source": "api",
             }
         elif isinstance(raw_turn, str):
             conversation, source_turn_id, source_id = self._resolve_source_turn(
                 character_id, raw_turn
             )
             conversation_id = str(conversation["id"])
-            user_id = str(conversation.get("user_id") or user_id)
+            owner = str(conversation.get("user_id") or "")
+            if caller is not None and owner and owner != caller:
+                raise ApiError(403, "forbidden", "user_id does not match the caller")
+            user_id = owner or user_id
             branch = branch_override or str(conversation.get("branch_id") or "main")
             meta = {
                 "character_id": character["id"],
@@ -4007,6 +4023,76 @@ class App:
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
         return screen(text, self.policy)
+    def _member_scope(self) -> Optional[str]:
+        """The user a write must belong to, or ``None`` for a service principal.
+
+        A member session writes as itself. A static or API-key principal is the
+        tenant acting on its own account, which is exactly how the operator and
+        integration paths write, so it is not narrowed here. The distinction is
+        the principal's ``mode``, not its name: a session that carries an admin
+        role is the operator and keeps the operator's reach.
+        """
+
+        principal = current_principal()
+        if not principal:
+            return None
+        if str(principal.get("mode") or "") != "session":
+            return None
+        if "admin" in [str(role) for role in (principal.get("roles") or [])]:
+            return None
+        return str(principal.get("sub") or "") or None
+
+    def _resolve_turn_number(
+        self, character_id: str, turn: int, source_id: Optional[str]
+    ) -> Tuple[Dict[str, Any], int, str]:
+        """Resolve a bare turn number to a real user turn of this character.
+
+        The int form used to be stored unchecked, which let a caller cite a turn
+        that never existed - the one hard rule about a model-visible memory is
+        that it is traceable to a turn, so both forms now go through the same
+        check. A turn number that several conversations happen to share is
+        ambiguous rather than wrong, and is answered with the disambiguation the
+        caller already has: pass ``source_id``.
+        """
+
+        matches: List[Tuple[Dict[str, Any], int, str]] = []
+        for conversation in self.repo.list_conversations(
+            character_id, tenant_id=current_tenant()
+        ):
+            for message in self.repo.list_messages(conversation["id"]):
+                if message.get("role") != "user":
+                    continue
+                if int(message.get("turn") or 0) != turn:
+                    continue
+                matches.append(
+                    (conversation, turn, str(message.get("id")))
+                )
+        if source_id is not None:
+            # ``source_id`` is the caller's own label for the message (#50), not
+            # a second key to check: a caller that supplies "msg_1" for a real
+            # turn 1 is labelling it, and the stored id wins when they do name it.
+            for match in matches:
+                if match[2] == source_id:
+                    return match
+        if not matches:
+            raise ApiError(
+                400,
+                "bad_request",
+                "source_turn_id must identify a user turn of this character",
+            )
+        if len(matches) == 1:
+            return matches[0]
+        # Two conversations of the same character can both have a turn 1. The
+        # turn existed either way, which is what provenance has to guarantee, so
+        # the newest conversation wins and `source_id` stays the way to pin one.
+        return max(
+            matches,
+            key=lambda match: (
+                float(match[0].get("created_at") or 0.0),
+                str(match[0].get("id") or ""),
+            ),
+        )
+
     def _resolve_source_turn(
         self, character_id: str, source_turn_id: str
     ) -> Tuple[Dict[str, Any], int, str]:
@@ -4060,6 +4146,12 @@ class App:
         character_id = old.meta.get("character_id")
         if current_principal() and character_id:
             self._require_character(str(character_id))
+        caller = self._member_scope()
+        owner = str(old.meta.get("user_id") or "")
+        if caller is not None and owner and owner != caller:
+            # 404, not 403: a non-owner must not be able to use PATCH to learn
+            # that a memory id exists.
+            raise ApiError(404, "not_found", "memory not found")
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
 

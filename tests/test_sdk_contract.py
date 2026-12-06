@@ -96,6 +96,11 @@ def make_app():
 class InProcessContractTests(unittest.TestCase):
     def setUp(self):
         self.app, self.character, self.conversation = make_app()
+        # `post_characters_by_character_id_memories` cites a turn number, and a
+        # turn number only means something once a turn exists.
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer jasmine tea."}
+        )
         self.transport = DispatchTransport(self.app)
         self.client = LaresClient(
             base_url="http://in-process", transport=self.transport, token=TOKEN

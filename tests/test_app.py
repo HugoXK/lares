@@ -5,7 +5,7 @@ from unittest import mock
 
 from lares import service
 from lares.app import ApiError, App
-from lares.auth import sign_control, verify_control
+from lares.auth import reset_principal, set_principal, sign_control, verify_control
 from lares.controls import UNDO_WINDOW_SECONDS
 from lares.llm import DeterministicGateway
 from lares.memory import new_memory, tombstone
@@ -1585,3 +1585,98 @@ class BulkPreviewTests(unittest.TestCase):
             status, body = self._preview(operation="delete", ids=self.ids)
         self.assertEqual((status, body["matched"], body["truncated"]), (200, 2, True))
         self.assertEqual(len(body["diffs"]), 2)
+
+
+class ForgedProvenanceTests(unittest.TestCase):
+    """A member session writes as itself, citing a turn that really happened."""
+
+    def setUp(self):
+        self.app = App()
+        self.character = self.app.create_character({"name": "K"})
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "alice"}
+        )
+        self.app.post_message(self.conversation["id"], {"text": "hello"})
+        self.real_turn = [
+            message
+            for message in self.app.list_messages(self.conversation["id"])
+            if message["role"] == "user"
+        ][0]["id"]
+        self.tokens = []
+
+    def tearDown(self):
+        while self.tokens:
+            reset_principal(self.tokens.pop())
+
+    def _act_as(self, user):
+        token = set_principal(
+            {
+                "sub": user,
+                "roles": ["member"],
+                "mode": "session",
+                "tenant_id": "default",
+            }
+        )
+        self.tokens.append(token)
+        return token
+
+    def _write(self, **body):
+        return self.app.create_memory(self.character["id"], body)
+
+    def test_a_member_cannot_attribute_a_write_to_another_user(self):
+        self._act_as("alice")
+        with self.assertRaises(ApiError) as context:
+            self._write(kind="fact", text="planted", user_id="bob", source_turn_id=1)
+        self.assertEqual(context.exception.status, 403)
+        self.assertEqual(self.app.dsar_export("bob")["memories"], [])
+
+    def test_an_int_turn_that_never_existed_is_rejected(self):
+        self._act_as("alice")
+        with self.assertRaises(ApiError) as context:
+            self._write(kind="fact", text="x", user_id="alice", source_turn_id=987654321)
+        self.assertEqual(context.exception.status, 400)
+        self.assertIn("user turn", context.exception.message)
+
+    def test_both_provenance_forms_resolve_to_the_same_user_turn(self):
+        self._act_as("alice")
+        numbered = self._write(
+            kind="fact", text="numbered", user_id="alice", source_turn_id=1
+        )
+        keyed = self._write(
+            kind="fact",
+            text="keyed",
+            user_id="alice",
+            source_turn_id=f"{self.conversation['id']}:1",
+        )
+        for written in (numbered, keyed):
+            self.assertEqual(written["memory"]["source_turn"], 1)
+            self.assertEqual(written["memory"]["meta"]["user_id"], "alice")
+            self.assertEqual(
+                written["memory"]["meta"]["conversation_id"], self.conversation["id"]
+            )
+        self.assertEqual(
+            numbered["memory"]["source_id"], keyed["memory"]["source_id"]
+        )
+
+    def test_a_non_owner_patch_is_a_not_found(self):
+        self._act_as("alice")
+        mine = self._write(
+            kind="fact", text="my own fact", user_id="alice", source_turn_id=1
+        )
+        self._act_as("bob")
+        with self.assertRaises(ApiError) as context:
+            self.app.correct_memory(mine["memory"]["id"], {"text": "hijacked"})
+        self.assertEqual(context.exception.status, 404)
+        stored = self.app.repo.get_memory(
+            mine["memory"]["id"], tenant_id="default"
+        )
+        self.assertEqual(stored.text, "my own fact")
+
+    def test_a_service_principal_still_writes_for_a_user(self):
+        self.tokens.append(
+            set_principal({"sub": "service", "mode": "static", "roles": ["admin"]})
+        )
+        written = self._write(
+            kind="fact", text="on behalf", user_id="bob", source_turn_id=1
+        )
+        self.assertEqual(written["memory"]["meta"]["user_id"], "bob")
