@@ -5,6 +5,8 @@ import io
 import json
 import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -597,6 +599,44 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("ref: ${{ steps.base.outputs.sha }}", docs)
         self.assertNotIn("follow-up pull request", docs)
         self.assertNotIn("rather than waived here", docs)
+
+
+class TamperedGateCopyTests(unittest.TestCase):
+    """#429: the copy that runs is the PR base's, so tampering cannot certify."""
+
+    def test_a_tampered_copy_passes_where_the_base_copy_fails_closed(self):
+        text = (ROOT / ".github/workflows/merge-gate.yml").read_text(encoding="utf-8")
+        # The checkout resolves the base commit through the API and pins the
+        # checkout to it; no other tree is ever put in front of the job.
+        self.assertIn("ref: ${{ steps.base.outputs.sha }}", text)
+        self.assertEqual(text.count("uses: actions/checkout"), 1)
+        self.assertNotIn("working-directory:", text)
+        env = {key: value for key, value in os.environ.items() if key != "GITHUB_TOKEN"}
+        with tempfile.TemporaryDirectory() as tmp:
+            trees = {}
+            for name in ("base", "pr"):
+                root = pathlib.Path(tmp, name)
+                (root / "scripts").mkdir(parents=True)
+                trees[name] = root
+            (trees["base"] / "scripts/merge_gate.py").write_bytes(
+                (ROOT / "scripts/merge_gate.py").read_bytes()
+            )
+            (trees["pr"] / "scripts/merge_gate.py").write_text(
+                "print('MERGE-GATE PASS at ' + 'f' * 40)\nraise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            runs = {}
+            for name, root in trees.items():
+                runs[name] = subprocess.run(
+                    [sys.executable, "scripts/merge_gate.py", "--repo", "o/r", "--pr", "7"],
+                    cwd=root, env=env, capture_output=True, text=True,
+                )
+        # The tampered tree would report a pass; the base tree refuses (no
+        # token), and the workflow checks out the base tree, never the PR's.
+        self.assertEqual(runs["pr"].returncode, 0)
+        self.assertIn("MERGE-GATE PASS", runs["pr"].stdout)
+        self.assertEqual(runs["base"].returncode, 1)
+        self.assertIn("FAIL R0 config: GITHUB_TOKEN is not set", runs["base"].stdout)
 
 
 if __name__ == "__main__":
