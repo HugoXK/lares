@@ -56,11 +56,27 @@ def status(results):
     return {rule: ok for ok, rule, _ in results}
 
 
+def two_seat_policy(directory):
+    """A policy that still asks T3 for two seats.
+
+    The repository's own policy is one seat (#428), and the gate reads it from
+    the base branch, so a test about declared-seat arithmetic has to pin the
+    count instead of inheriting whatever the repo currently says.
+    """
+    path = pathlib.Path(directory) / "two-seat-policy.json"
+    path.write_text(json.dumps({"t3Seats": 2}), encoding="utf-8")
+    return path
+
+
 def run_main(**kwargs):
+    policy = kwargs.pop("policy", None)
     data = payloads(**kwargs)
+    argv = ["--repo", "o/r", "--pr", "7"]
+    if policy is not None:
+        argv += ["--policy", str(policy)]
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        rc = main(["--repo", "o/r", "--pr", "7"], fetcher=lambda path: data[path])
+        rc = main(argv, fetcher=lambda path: data[path])
     return rc, out.getvalue()
 
 
@@ -205,26 +221,32 @@ class MergeGateRuleTests(unittest.TestCase):
         self.assertIn("FAIL R0 input: pull request: missing head", out.getvalue())
 
     def test_failure_exit_code_and_last_line(self):
-        rc, out = run_main(labels=T3, reviews=[review("alice", "APPROVED")], comments=[])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out = run_main(labels=T3, reviews=[review("alice", "APPROVED")], comments=[],
+                               policy=two_seat_policy(tmp))
         self.assertEqual(rc, 1)
         self.assertEqual(out.strip().splitlines()[-1], f"MERGE-GATE FAIL at {HEAD}")
         self.assertIn("FAIL R1 seats:", out)
 
 
 class SeatDeclarationTests(unittest.TestCase):
-    """T3 counts declared seats; this repo's two seats share one login."""
+    """T3 counts declared seats; the pinned policy asks for two of them."""
 
     def test_two_declared_seats_from_one_account_pass_t3(self):
         reviews = [seat_review(1, 2, at="2026-01-01T00:01:00Z"),
                    seat_review(2, 2, at="2026-01-01T00:02:00Z")]
-        rc, out = run_main(labels=T3, reviews=reviews, comments=[owner_row()])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out = run_main(labels=T3, reviews=reviews, comments=[owner_row()],
+                               policy=two_seat_policy(tmp))
         self.assertEqual(rc, 0, out)
         self.assertIn("PASS R1 seats: 2 distinct authorised APPROVED at head (need 2)", out)
 
     def test_the_same_declared_seat_twice_is_one_seat(self):
         reviews = [seat_review(1, 2, at="2026-01-01T00:01:00Z"),
                    seat_review(1, 2, at="2026-01-01T00:02:00Z")]
-        rc, out = run_main(labels=T3, reviews=reviews, comments=[owner_row()])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out = run_main(labels=T3, reviews=reviews, comments=[owner_row()],
+                               policy=two_seat_policy(tmp))
         self.assertEqual(rc, 1)
         self.assertIn("FAIL R1 seats: 1 distinct authorised APPROVED at head (need 2)", out)
 
