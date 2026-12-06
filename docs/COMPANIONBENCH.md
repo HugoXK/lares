@@ -508,9 +508,22 @@ The block deliberately carries no `suites` claim: `memory` is not in
 `holdout.PARTICIPATING`, because putting it in the gated set is a separate
 card.
 
-The suite is standalone: it is not part of `bench all`'s envelope and is not in
-`benchmarks/pinned-baseline.json`, so `make bench-gate` does not cover it yet
-(see "Eval registry" below). `make ci` runs it through the full test suite.
+The suite is not standalone any more: since 21a-2 it is the fifth gated suite.
+`run_all_benchmarks()` runs it with the fixed `MEMORY_GATE_SEED` (`20261206`) and
+puts the report under the `memory` key of the envelope, `benchmarks/thresholds.json`
+gates it at `1.0`, and `benchmarks/pinned-baseline.json` records its score — so
+`make bench-gate` prints a `memory PASS/FAIL measured=… baseline=… threshold=…
+delta=…` row next to the four older suites and a memory regression exits `1` with
+`regression: memory`. The block self-describes its `seed`, `turns` (46),
+`sessions` (4) and `checks` (58) and publishes a flat `cases` list of
+`{id, category, passed}`, so the gate's number is the fraction of passing cases
+rather than the suite's aggregate flag: a report can no longer say `passed: true`
+over a red case. The gate seed is a constant, not a CLI flag, so the same world
+is measured on every run; two `run_all_benchmarks()` calls return the identical
+`content_hash` (no wall clock is read on this path). The row costs ~0.3s locally,
+well inside the gate's budget. `--holdout` still does not partition memory (it is
+not in `holdout.PARTICIPATING`), so the gate always measures the whole world.
+`make ci` continues to run the suite through the full test suite as well.
 Exit codes follow the other v2 suites: `0` green, `1` at least one case red
 (the human report names the question and the reason), `2` on a usage error.
 
@@ -535,10 +548,11 @@ that module is its fixture.
 The catalogue is exactly the gated suite set. A suite named in
 `thresholds.json` but missing from the pinned baseline is an error naming the
 suite (the gate refuses such a baseline too), and a standalone suite whose run
-is not recorded in the pinned baseline — `memory`, `bench calibrate` — is not
-listed yet, because `last_value: null` would look like a measurement instead of
-a gap. Exit codes: `0` printed the registry, `2` on an unreadable or
-inconsistent input (the message names the file and the remedy).
+is not recorded in the pinned baseline — `bench calibrate` — is not listed yet,
+because `last_value: null` would look like a measurement instead of a gap. The
+memory suite joined both files in 21a-2, so it is listed with the other four.
+Exit codes: `0` printed the registry, `2` on an unreadable or inconsistent
+input (the message names the file and the remedy).
 
 ## Principles
 

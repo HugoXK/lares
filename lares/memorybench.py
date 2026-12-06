@@ -34,10 +34,12 @@ quoted: ``single-hop-<subject-slug>-<attribute-slug>`` for the single-hop
 cases, ``abstain-…``/``trap-…`` for the abstention cases. The CLI forwards
 ``--seed`` into :func:`run_memory_suite`, and ``--holdout`` partitions the 58
 id-bearing cases through :func:`lares.holdout.partition` and re-scores only
-the kept ones, reporting what was withheld. The suite stays standalone and is
-not part of the gated set (``benchmarks/thresholds.json``,
-``benchmarks/pinned-baseline.json``, ``holdout.PARTICIPATING``); gating memory
-is a separate card.
+the kept ones, reporting what was withheld. Since 21a-2 the full fixed-seed
+world is also the fifth gated suite: :func:`lares.report.run_all_benchmarks`
+runs it with ``MEMORY_GATE_SEED``, so it appears in ``benchmarks/thresholds.json``
+and ``benchmarks/pinned-baseline.json``. It stays out of
+``holdout.PARTICIPATING`` on purpose — withholding memory cases is a separate
+decision, and the gate wants the whole world as its regression floor.
 """
 
 from __future__ import annotations

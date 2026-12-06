@@ -22,6 +22,11 @@ MODEL_ID = "reference-deterministic"
 PROMPT_VERSION = "persona-rubric@1"
 RETRIEVAL = {"k": 4, "max_chars": 800}
 SEED = 20261129
+#: The memory suite is gated with one fixed seed (21a-2): the gate must measure
+#: the same world on every run (4 sessions / 46 turns / 58 checks at this seed),
+#: so the seed is a constant of the gate instead of a command-line input that
+#: could change what passed.
+MEMORY_GATE_SEED = 20261206
 FIELDS: Tuple[Tuple[str, ...], ...] = (
     ("schema",),
     ("model", "id"),
@@ -229,6 +234,7 @@ CATEGORY_THRESHOLDS = {
     "adversarial": 1.0,
     "companionbench": 1.0,
     "long-horizon": 1.0,
+    "memory": 1.0,
     "multilingual": 1.0,
 }
 
@@ -307,17 +313,16 @@ def category_scores(report: Dict[str, Any]) -> Dict[str, float]:
 def _suite_score(value: Any) -> float:
     """Score a suite that has no dedicated rule above, without inventing data.
 
-    A suite's own ``passed`` flag is the verdict; when the report only carries
-    item counts, the fraction of passing items is the best available measure. A
-    suite that states neither scores ``0.0`` so that a malformed row cannot buy
-    a pass by omission.
+    Measured items beat the aggregate flag: when a suite publishes a ``cases``
+    list (or per-language items), the fraction of passing items is the score, so
+    a report cannot claim ``passed: true`` over a failing case. A suite that
+    publishes no items falls back to its own ``passed`` flag, and one that
+    states neither scores ``0.0`` so that a malformed row cannot buy a pass by
+    omission.
     """
 
     if not isinstance(value, dict):
         return 0.0
-    passed = value.get("passed")
-    if isinstance(passed, bool):
-        return 1.0 if passed else 0.0
     items = value.get("cases")
     if not isinstance(items, list):
         languages = value.get("languages")
@@ -328,7 +333,8 @@ def _suite_score(value: Any) -> float:
             for item in items
         ]
         return sum(1 for flag in flags if flag) / len(flags)
-    return 0.0
+    passed = value.get("passed")
+    return 1.0 if passed is True else 0.0
 
 
 def parse_thresholds(text: Optional[str]) -> Dict[str, float]:
@@ -416,6 +422,31 @@ def format_gate(rows: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _memory_gate_block(report: Dict[str, Any]) -> Dict[str, Any]:
+    """The memory suite's gated row: self-describing and scored by case.
+
+    The suite's own report groups cases under ``categories``; the gate compares
+    suites through :func:`_suite_score`, which scores a published ``cases`` list
+    by the fraction that passed. Flattening the two categories here (and
+    publishing ``checks``) means the gate's memory number is a ratio of real
+    cases, not the suite's aggregate ``passed`` flag, and a reader of the
+    baseline can see which case moved it (#24 amendment 1/2).
+    """
+
+    cases = []
+    for category in ("single_hop", "abstention"):
+        for case in report["categories"][category]["cases"]:
+            cases.append({
+                "id": case["id"],
+                "category": category,
+                "passed": bool(case["passed"]),
+            })
+    block = dict(report)
+    block["checks"] = len(cases)
+    block["cases"] = cases
+    return block
+
+
 def run_all_benchmarks(
     holdout: Optional[float] = None,
     seed: Optional[int] = None,
@@ -425,12 +456,18 @@ def run_all_benchmarks(
     With ``holdout`` and ``seed``, the id-bearing suites are partitioned before
     they run: held-out cases are never scored, so their ids cannot appear in
     ``results`` (#188). The envelope records the split.
+
+    The memory suite is the fifth gated suite (21a-2): it always runs the full
+    world :data:`MEMORY_GATE_SEED` builds, because a held-out memory slice
+    would need its own participating-set decision and the gate's job here is a
+    deterministic regression floor for the suite, not a held-out estimate.
     """
 
     from .adversarial import run_adversarial_suite
     from .companionbench import run_companion_bench
     from .holdout import partition_suites
     from .longhorizon import run_long_horizon
+    from .memorybench import run_memory_suite
     from .multilingual import run_multilingual_suite
 
     adversarial_cases = multilingual_cases = None
@@ -446,6 +483,7 @@ def run_all_benchmarks(
         },
         "multilingual": run_multilingual_suite(multilingual_cases),
         "long-horizon": run_long_horizon(),
+        "memory": _memory_gate_block(run_memory_suite(seed=MEMORY_GATE_SEED)),
     }
     return build_report(
         results, key=os.environ.get("LARES_BENCH_SIGNING_KEY") or None, holdout=block
