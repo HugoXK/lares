@@ -369,25 +369,23 @@ class WorldPins(unittest.TestCase):
             self.assertFalse(case["passed"], case["question"])
         self.assertEqual(block["accuracy"], 0.0)
 
-    def test_absent_questions_split_into_true_negations_and_two_trivial_ones(self):
-        # F1: an absent question is only a real probe when the subject exists and
-        # just this attribute is missing. Only four of the six PLACES get a coast
-        # fact, so two of the ten absent questions name a subject no turn ever
-        # mentions — trivial negations. The world is not changed (that would move
-        # the 0.56 separation); the weakness is declared here and in the module
-        # docstring, and the trivial keys are pinned for the default seed only
-        # (seed 7 shuffles a different pair, so this test is seed-specific).
+    def test_absent_questions_are_true_negations_plus_near_miss_traps(self):
+        # F1 on #296 asked for a real near miss instead of a negation nobody
+        # could be confused by. #439 removes the two trivially absent place
+        # questions and adds twelve traps whose subject is always recorded
+        # somewhere, each naming the memory it could be borrowed from.
         world = build_world()
         subjects = {memory.meta["key"][0] for memory in world["memories"]}
         recorded = {tuple(memory.meta["key"]) for memory in world["memories"]}
-        true_negations, trivial = set(), set()
-        for question in world["questions"]["abstention"]:
+        questions = world["questions"]["abstention"]
+        self.assertEqual(len(questions), 20)
+        for question in questions:
             key = tuple(question["key"])
             self.assertNotIn(key, recorded, "an absent question must not be recorded")
-            if key[0] in subjects:
-                true_negations.add(key)
-            else:
-                trivial.add(key)
+            self.assertIn(key[0], subjects, "%s must name a real subject" % (key,))
+        self.assertNotIn(("Old Mill Road", "coast"), {tuple(q["key"]) for q in questions})
+        self.assertNotIn(("the glasshouse", "coast"), {tuple(q["key"]) for q in questions})
+        true_negations = {tuple(q["key"]) for q in questions if not q.get("near")}
         self.assertEqual(
             true_negations,
             {
@@ -396,13 +394,74 @@ class WorldPins(unittest.TestCase):
                 ("Nao", "pet"), ("Jun", "pet"),
             },
         )
-        self.assertEqual(trivial, {("Old Mill Road", "coast"), ("the glasshouse", "coast")})
-        for subject, attribute in trivial:
-            self.assertFalse(
-                any(subject in memory.text for memory in world["memories"]),
-                "%s/%s must be trivial: no turn ever names the subject" % (subject, attribute),
+        self.assertNotIn("four of the six", memorybench.__doc__)
+        self.assertIn("near-miss traps", memorybench.__doc__)
+
+
+class MemoryAbstentionTrapTests(unittest.TestCase):
+    """#439: twelve near-miss traps in place of the two trivial questions.
+
+    A trap is only a trap when there is something to confuse it with: every
+    trap names the ``near`` memory it can be borrowed from, and the test checks
+    that memory exists in the world rather than trusting the score.
+    """
+
+    def test_twelve_traps_each_name_a_recorded_neighbour_fact(self):
+        world = build_world()
+        by_id = {memory.id: memory for memory in world["memories"]}
+        traps = [q for q in world["questions"]["abstention"] if q.get("near")]
+        self.assertEqual(len(traps), 12)
+        for trap in traps:
+            near = trap["near"]
+            self.assertIn(near["memory_id"], by_id, trap["id"])
+            memory = by_id[near["memory_id"]]
+            self.assertEqual(list(memory.meta["key"]), near["key"], trap["id"])
+            self.assertEqual(memory.source_id, near["session"], trap["id"])
+            self.assertNotEqual(tuple(trap["key"]), tuple(near["key"]), trap["id"])
+            same_subject = trap["key"][0] == near["key"][0]
+            same_attribute = trap["key"][1] == near["key"][1]
+            self.assertTrue(
+                same_subject or same_attribute,
+                "%s has nothing to be confused with" % trap["id"],
             )
-        self.assertIn("four of the six", memorybench.__doc__)
+
+    def test_at_least_one_trap_only_has_its_near_fact_in_a_neighbours_session(self):
+        world = build_world()
+        sessions_by_subject = {}
+        for memory in world["memories"]:
+            sessions_by_subject.setdefault(memory.meta["key"][0], set()).add(memory.source_id)
+        cross_session = []
+        for trap in world["questions"]["abstention"]:
+            near = trap.get("near")
+            if not near or near.get("relation") != "neighbour-subject":
+                continue
+            own = sessions_by_subject.get(trap["key"][0], set())
+            self.assertNotIn(
+                near["session"], own,
+                "%s must not be answerable from the subject's own session" % trap["id"],
+            )
+            cross_session.append(trap)
+        self.assertTrue(cross_session, "at least one trap crosses a session boundary")
+        self.assertGreaterEqual(len(cross_session), 4)
+
+    def test_the_suite_counts_twenty_absent_questions_and_no_false_answers(self):
+        report = run_memory_suite()
+        self.assertEqual(report["categories"]["abstention"]["n"], 20)
+        self.assertEqual(report["categories"]["abstention"]["accuracy"], 1.0)
+        self.assertEqual(
+            format_memory(report).splitlines()[-1],
+            "recall@5 1.000 (n=38) / abstention 1.000 (n=20), 58 checks, 0 failed",
+        )
+
+    def test_every_abstention_case_carries_a_unique_id_in_json(self):
+        code, out, _ = _run(["bench", "--suite", "memory", "--json"])
+        self.assertEqual(code, 0)
+        cases = json.loads(out)["categories"]["abstention"]["cases"]
+        self.assertEqual(len(cases), 20)
+        ids = [case["id"] for case in cases]
+        self.assertTrue(all(isinstance(case_id, str) and case_id for case_id in ids), ids)
+        self.assertEqual(len(set(ids)), len(ids))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

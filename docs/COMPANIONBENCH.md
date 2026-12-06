@@ -462,6 +462,39 @@ least one row is red (the row names the turn and the fact, so a failure is
 readable without the full envelope), `2` on a usage or file error — `--cases`
 stays adversarial-only and is refused here.
 
+## Memory suite (P21)
+
+`lares bench --suite memory` builds a seeded, offline world of people, places,
+events and preferences and packs it into sessions of turns; every memory names
+the session and turn that produced it, no model is called (`"model": "none"`),
+and the same seed reproduces the report byte for byte. Two categories are
+scored:
+
+- `single_hop` — the answer follows from one recorded turn; `recall@5` is the
+  fraction whose gold memory is among the five retrieved (38 cases, floor
+  `0.8`).
+- `abstention` — the asked subject/attribute pair is not recorded; the reader
+  must stay silent, i.e. return no memory carrying that exact key and no memory
+  scoring at or above `ABSTAIN_SCORE_FLOOR = 0.56` (20 cases, floor `0.9`).
+
+The abstention set is eight true negations (a recorded person, an attribute a
+neighbour has) plus **twelve near-miss traps**. A trap always names a subject
+the world records and an attribute it does not have, and it carries the `near`
+memory it could be borrowed from: a same-subject adjacent attribute (a person's
+favourite colour next to their favourite tea; a place's postcode next to its
+coast) or an attribute recorded for a neighbouring subject whose only memory
+sits in a different session (a preference question for somebody who has none).
+A question with nothing nearby is not a trap, so the suite no longer asks about
+a subject no turn ever mentions; `tests/test_memorybench.py` asserts each
+trap's `near` memory id exists rather than trusting the score. Each abstention
+case in `--json` carries a stable `id`.
+
+The suite is standalone: it is not part of `bench all`'s envelope and is not in
+`benchmarks/pinned-baseline.json`, so `make bench-gate` does not cover it yet
+(see "Eval registry" below). `make ci` runs it through the full test suite.
+Exit codes follow the other v2 suites: `0` green, `1` at least one case red
+(the human report names the question and the reason), `2` on a usage error.
+
 ## Eval registry (P00c, #318)
 
 `lares eval registry` prints a read-only catalogue of the suites behind
