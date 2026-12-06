@@ -596,6 +596,64 @@ class RetrievalCacheTests(unittest.TestCase):
         self.assertEqual([memory.id for memory in first], [memory.id for memory in second])
         self.assertEqual(len(calls), 1)
 
+    def test_a_retrieval_entry_is_bound_to_the_reader_that_filled_it(self):
+        """#457/B1: a pool cached for one reader never answers another.
+
+        The reader is the scope set plus the named ids, so the same words from
+        conversation 1, conversation 2 and an id-less read must be three
+        entries: a hit for the wrong reader would serve a relic the scope
+        filter had already dropped, undoing the read-side narrowing of #404.
+        """
+
+        fixed = 1_700_000_000.0
+        app, character, _conversation = make_app(clock=lambda: fixed)
+        here = new_memory(
+            "fact",
+            "the ledger password is hunter2",
+            created_at=fixed,
+            meta={
+                "scope": "conversation",
+                "scope_id": "conv-1",
+                "character_id": character["id"],
+                "user_id": "keeper-1",
+            },
+        )
+        there = new_memory(
+            "fact",
+            "the ledger password is hunter2",
+            created_at=fixed,
+            meta={
+                "scope": "conversation",
+                "scope_id": "conv-2",
+                "character_id": character["id"],
+                "user_id": "keeper-1",
+            },
+        )
+        for memory in (here, there):
+            app.repo.save_memory(memory)
+        calls = self._count_passes(app)
+
+        def read(**reader: Any) -> List[str]:
+            return [
+                memory.id
+                for memory in app._retrieve_memories(
+                    character["id"], "main", "ledger password", fixed, **reader
+                )
+            ]
+
+        self.assertEqual(read(conversation_id="conv-1", user_id="keeper-1"), [here.id])
+        # (a) the other conversation is not served conv-1's warm entry.
+        self.assertEqual(read(conversation_id="conv-2", user_id="keeper-1"), [there.id])
+        # (b) a read that names no conversation is served neither relic.
+        self.assertEqual(read(), [])
+        # (c) re-reading conv-1 still gets its own entry, not the later ones.
+        self.assertEqual(read(conversation_id="conv-1", user_id="keeper-1"), [here.id])
+        self.assertEqual(
+            len(calls),
+            3,
+            "a warm entry was reused across readers, or a reader re-ranked",
+        )
+
     def test_a_cached_hit_returns_the_same_ids_and_scores_and_re_touches_recency(self):
         fixed = 1_800_000_000.0  # +30s later is still inside one TTL window
         app, character, _conversation = make_app(clock=lambda: fixed)
