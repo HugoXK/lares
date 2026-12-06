@@ -230,6 +230,101 @@ class RepositoryContract:
         self.assertEqual(len(self.repo.list_memories()), 3)
         self.assertIsNotNone(self.repo.get_memory(main.id, tenant_id=None))
 
+    # ----------------------------------------------------- #462 memory shares
+    def _shared_memory(self, tag, *, tenant="default"):
+        character = "chr_share_" + tag
+        self.repo.save_character(
+            {
+                "id": character,
+                "name": "Mira",
+                "card": {},
+                "created_at": 1.0,
+                "tenant_id": tenant,
+            }
+        )
+        memory = new_memory(
+            "fact",
+            "The harbor sleeps after dark.",
+            created_at=1.0,
+            meta={"character_id": character, "user_id": "u_share_" + tag},
+        )
+        self.repo.save_memory(memory)
+        return memory
+
+    def test_share_grant_is_idempotent(self):
+        tag = self.id().rsplit(".", 1)[-1]
+        memory = self._shared_memory(tag)
+        target = "user_profile:u_share_" + tag
+        first = self.repo.grant_share(memory.id, target, created_at=10.0)
+        second = self.repo.grant_share(memory.id, target, created_at=20.0)
+        rows = self.repo.list_shares(memory.id)
+        self.assertEqual([row["target_scope"] for row in rows], [target])
+        self.assertEqual(len(rows[0]["id"]), 32)
+        self.assertEqual(rows[0]["id"], first["id"])
+        self.assertEqual(rows[0]["id"], second["id"])
+        self.assertEqual(rows[0]["memory_id"], memory.id)
+        self.assertEqual(rows[0]["consent"], "granted")
+        self.assertEqual(rows[0]["created_at"], 20.0)
+
+    def test_share_revoke_keeps_the_source_relic(self):
+        tag = self.id().rsplit(".", 1)[-1]
+        memory = self._shared_memory(tag)
+        target = "character:chr_reader_" + tag
+        granted = self.repo.grant_share(memory.id, target, created_at=10.0)
+        self.assertTrue(self.repo.revoke_share(memory.id, target))
+        rows = self.repo.list_shares(memory.id)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["consent"], "withdrawn")
+        self.assertEqual(rows[0]["id"], granted["id"])
+        self.assertFalse(self.repo.revoke_share(memory.id, target))
+        self.assertFalse(self.repo.revoke_share(memory.id, "world:world_" + tag))
+        self.assertEqual(
+            [
+                memory.id
+                for memory in self.repo.list_memories(memory.meta["character_id"])
+            ],
+            [memory.id],
+        )
+
+    def test_share_consent_round_trips(self):
+        tag = self.id().rsplit(".", 1)[-1]
+        memory = self._shared_memory(tag)
+        target = "conversation:conv_" + tag
+        self.repo.grant_share(memory.id, target, created_at=10.0)
+        self.repo.revoke_share(memory.id, target)
+        self.assertEqual(self.repo.list_shares(memory.id)[0]["consent"], "withdrawn")
+        again = self.repo.grant_share(memory.id, target, created_at=30.0)
+        rows = self.repo.list_shares(memory.id)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["consent"], "granted")
+        self.assertEqual(rows[0]["id"], again["id"])
+        self.assertEqual(rows[0]["created_at"], 30.0)
+
+    def test_shares_are_tenant_scoped(self):
+        tag = self.id().rsplit(".", 1)[-1]
+        memory = self._shared_memory(tag, tenant="tenant-b")
+        target = "world:world_" + tag
+        self.repo.grant_share(memory.id, target, tenant_id="tenant-b", created_at=1.0)
+        self.assertEqual(
+            [
+                row["target_scope"]
+                for row in self.repo.list_shares(memory.id, tenant_id="tenant-b")
+            ],
+            [target],
+        )
+        self.assertEqual(self.repo.list_shares(memory.id, tenant_id="tenant-a"), [])
+        with self.assertRaises(KeyError):
+            self.repo.grant_share(memory.id, target, tenant_id="tenant-a")
+        with self.assertRaises(KeyError):
+            self.repo.revoke_share(memory.id, target, tenant_id="tenant-a")
+
+    def test_deleting_a_relic_erases_its_shares(self):
+        tag = self.id().rsplit(".", 1)[-1]
+        memory = self._shared_memory(tag)
+        self.repo.grant_share(memory.id, "world:world_" + tag, created_at=1.0)
+        self.assertTrue(self.repo.delete_memory(memory.id))
+        self.assertEqual(self.repo.list_shares(memory.id), [])
+
     def test_a_quarantined_relic_is_hidden_until_released(self):
         # #21 21b: quarantine is a status, not a hidden flag, so every default
         # read filters it out without a second condition, and ``include_all`` is
@@ -2177,6 +2272,136 @@ class PatternSchemaMigrationTests(unittest.TestCase):
             self.assertIn("memory_patterns", self._tables(reopened))
 
 
+class MemorySharesSchemaMigrationTests(unittest.TestCase):
+    """#462 19b: v19 -> v20 adds the share table and nothing else.
+
+    The step is additive, so an existing store upgrades in place and every
+    pre-existing relic reads back unchanged; a second ``migrate()`` is a no-op.
+    """
+
+    def test_v19_database_upgrades_to_v20(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repo = SqliteRepository(path)
+            self.addCleanup(repo.close)
+            memory = new_memory(
+                "fact",
+                "The harbor sleeps after dark.",
+                created_at=1.0,
+                meta={"character_id": "chr_v20", "user_id": "u_v20"},
+            )
+            repo.save_memory(memory)
+            before = [
+                (row.id, row.text, row.created_at, row.status)
+                for row in repo.list_memories("chr_v20")
+            ]
+
+            repo._connection.executescript(
+                "DROP TABLE memory_shares;"
+                "DELETE FROM schema_migrations WHERE version >= 20;"
+            )
+            self.assertEqual(repo.schema_version(), 19)
+            self.assertEqual(
+                repo._fetchall(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'memory_shares'"
+                ),
+                [],
+            )
+
+            repo.migrate()
+
+            self.assertEqual(SCHEMA_VERSION, 20)
+            self.assertEqual(repo.schema_version(), 20)
+            self.assertEqual(repo.pending_migrations(), [])
+            self.assertEqual(
+                [
+                    (row.id, row.text, row.created_at, row.status)
+                    for row in repo.list_memories("chr_v20")
+                ],
+                before,
+            )
+            self.assertIn(
+                "memory_shares",
+                {
+                    row["name"]
+                    for row in repo._fetchall(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                },
+            )
+
+            # Replaying the ladder is a no-op: step 20 and its index use
+            # ``IF NOT EXISTS``.
+            repo.migrate()
+            self.assertEqual(repo.schema_version(), 20)
+            self.assertEqual(repo.pending_migrations(), [])
+
+    def test_the_share_step_is_one_forward_only_text_for_both_dialects(self):
+        from lares.migrations import MIGRATION_V20_MEMORY_SHARES
+
+        step = [item for item in migrations.STEPS if item.version == 20][0]
+        self.assertEqual(step.statements, (MIGRATION_V20_MEMORY_SHARES,))
+        self.assertEqual(
+            step.postgres_statements,
+            tuple(
+                part.strip()
+                for part in MIGRATION_V20_MEMORY_SHARES.rstrip(";").split(";")
+                if part.strip()
+            ),
+        )
+        self.assertIn("CREATE TABLE IF NOT EXISTS memory_shares", MIGRATION_V20_MEMORY_SHARES)
+        self.assertIn("IF NOT EXISTS idx_memory_shares_scope", MIGRATION_V20_MEMORY_SHARES)
+        # Zero foreign keys, as the repo policy requires: the share row is
+        # removed explicitly by ``delete_memory`` and DSAR erase.
+        self.assertNotIn("FOREIGN KEY", MIGRATION_V20_MEMORY_SHARES)
+        self.assertNotIn("REFERENCES", MIGRATION_V20_MEMORY_SHARES)
+
+
+class MemoryShareContractValidationTests(unittest.TestCase):
+    """#462: the row shape is 19c/19d's contract, so bad input fails loudly."""
+
+    def test_consent_outside_the_two_states_is_refused(self):
+        from lares.repository import SHARE_CONSENTS, validate_share_consent
+
+        self.assertEqual(SHARE_CONSENTS, ("granted", "withdrawn"))
+        for value in ("maybe", "", " granted", "withdrawn ", None, 1):
+            with self.assertRaises(ValueError):
+                validate_share_consent(value)
+        for value in SHARE_CONSENTS:
+            self.assertEqual(validate_share_consent(value), value)
+
+    def test_target_scope_must_name_a_known_scope_and_owner(self):
+        from lares.repository import share_scope_parts
+
+        self.assertEqual(share_scope_parts("character:chr_1"), ("character", "chr_1"))
+        for value in (
+            "nonsense:chr_1",
+            "character",
+            "character:",
+            ":chr_1",
+            "",
+            None,
+            "character: chr_1",
+        ):
+            with self.assertRaises(ValueError):
+                share_scope_parts(value)
+        # 19c reads ``<scope>:<scope_id>`` pairs, so only the first colon
+        # separates: a world id that itself contains a colon stays intact.
+        self.assertEqual(share_scope_parts("world:a:b"), ("world", "a:b"))
+
+    def test_a_share_write_refuses_an_unknown_scope_and_consent(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        memory = new_memory("fact", "x", meta={"character_id": "chr_validate"})
+        repo.save_memory(memory)
+        with self.assertRaises(ValueError):
+            repo.grant_share(memory.id, "nonsense:chr_validate")
+        self.assertEqual(repo.list_shares(memory.id), [])
+        with self.assertRaises(KeyError):
+            repo.grant_share("mem_missing", "world:world_1")
+
+
 class LoreCardMappingTests(unittest.TestCase):
     """#31 slice 1: the only Tavern ``character_book`` mapping."""
 
@@ -2229,12 +2454,13 @@ class LoreEntriesMigrationTests(unittest.TestCase):
 
         return conn, migrations.SqliteMigrationConnection(conn.execute, run_script)
 
-    def test_the_newest_step_is_the_memory_trust_step_on_both_dialects(self):
-        step = migrations.STEPS[-1]
-        self.assertEqual(
-            (step.version, step.name),
-            (migrations.SCHEMA_VERSION, "memory scope, trust and embedding identity"),
-        )
+    def test_the_memory_trust_step_keeps_its_shape_on_both_dialects(self):
+        # Retargeted from "the newest step" when v20 landed (#462): this guard
+        # is about v19's dialect-only differences, and the head assertion below
+        # keeps it honest about which step it is looking at.
+        step = next(item for item in migrations.STEPS if item.version == 19)
+        self.assertEqual(step.name, "memory scope, trust and embedding identity")
+        self.assertEqual(migrations.STEPS[-1].version, migrations.SCHEMA_VERSION)
         lore = next(item for item in migrations.STEPS if item.name == "lore entries")
         self.assertEqual(lore.version, 18)
         sqlite_parts = [

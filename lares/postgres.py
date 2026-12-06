@@ -380,7 +380,7 @@ TRUNCATE_TABLES = (
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
-    "queue_tenants, lore_entries"
+    "queue_tenants, lore_entries, memory_shares"
 )
 
 
@@ -2351,6 +2351,15 @@ class PostgresRepository(SqliteRepository):
             (
                 "patterns",
                 "DELETE FROM memory_patterns WHERE user_id = %s",
+                (user_id,),
+            ),
+            # #462: shares name the subject's relics and go before them, in the
+            # same transaction; the table has no FK to sweep for us.
+            (
+                "shares",
+                "DELETE FROM memory_shares WHERE memory_id IN "
+                "(SELECT id FROM memories "
+                "WHERE (meta::jsonb ->> 'user_id') = %s)",
                 (user_id,),
             ),
             (

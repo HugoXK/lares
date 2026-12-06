@@ -37,7 +37,13 @@ from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
 from .extractor import evidence_error
-from .memory import Memory, memory_scope, memory_scope_id, memory_trust_tier
+from .memory import (
+    SCOPES,
+    Memory,
+    memory_scope,
+    memory_scope_id,
+    memory_trust_tier,
+)
 
 # ``MIGRATION_NAMES`` and ``SCHEMA_V1`` are re-exported for callers that still
 # import them from here: #232 moved the definitions, not the public names.
@@ -760,6 +766,61 @@ def memory_tenant(
     return str(character_tenant(str(character_id)) or "default")
 
 
+# #462 (P19b): the two states a share row may hold. ``granted`` means the
+# subject allows the relic to be visible from the target scope; ``withdrawn``
+# keeps the row as the record of a consent that was taken back, so a later
+# reader can tell "never shared" from "shared, then refused".
+SHARE_CONSENTS = ("granted", "withdrawn")
+
+
+def validate_share_consent(consent: Any) -> str:
+    """Return ``consent`` when it is a stored state, else raise ``ValueError``.
+
+    The column is a closed set, not free text: #463 reads it to decide
+    visibility, and a third spelling would silently mean "not granted" there.
+    """
+
+    if consent not in SHARE_CONSENTS:
+        raise ValueError(
+            f"memory share consent must be one of {SHARE_CONSENTS}, "
+            f"got {consent!r}"
+        )
+    return str(consent)
+
+
+def share_scope_parts(target_scope: Any) -> Tuple[str, str]:
+    """Split ``"<scope>:<scope_id>"`` into its validated halves.
+
+    The pair is the contract with the retrieval side (#463): a scope this code
+    does not know, or an owner left empty, would be stored and never read, so
+    the write refuses it instead of recording a share nothing can see. Only the
+    first colon separates, so a scope id may itself contain one.
+    """
+
+    if not isinstance(target_scope, str):
+        raise ValueError(
+            f"target_scope must be a string, got {type(target_scope).__name__}"
+        )
+    scope, separator, scope_id = target_scope.partition(":")
+    if (
+        not separator
+        or scope not in SCOPES
+        or not scope_id
+        or scope_id != scope_id.strip()
+    ):
+        raise ValueError(
+            "target_scope must be '<scope>:<scope_id>' with a scope in "
+            f"{SCOPES}, got {target_scope!r}"
+        )
+    return scope, scope_id
+
+
+def share_stamp(created_at: Optional[float]) -> float:
+    """The row's UTC timestamp: the caller's value, or now, as epoch seconds."""
+
+    return float(time.time() if created_at is None else created_at)
+
+
 def _normalize_write_decision(record: Dict[str, Any]) -> Dict[str, Any]:
     """Validate one admission decision before it reaches a durable log.
 
@@ -1257,6 +1318,46 @@ class Repository(Protocol):
         Implementations return copies, not the stored objects.
         """
 
+    def grant_share(
+        self,
+        memory_id: str,
+        target_scope: str,
+        *,
+        tenant_id: Optional[str] = None,
+        created_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Record the subject's consent for one target scope of one relic.
+
+        One row per ``(memory_id, target_scope)``: a second grant refreshes
+        ``created_at`` and returns the same row instead of adding a duplicate.
+        ``tenant_id`` is the caller's claim, like ``get_memory``: ``None`` means
+        an internal caller with no claim, and a claim that does not match the
+        relic's stored tenant raises ``KeyError`` instead of writing a share
+        the caller cannot read back. A ``target_scope`` outside
+        ``"<scope>:<scope_id>"`` with a known scope raises ``ValueError``.
+        """
+
+    def revoke_share(
+        self, memory_id: str, target_scope: str, *, tenant_id: Optional[str] = None
+    ) -> bool:
+        """Withdraw a share, keeping both the row and the relic.
+
+        ``True`` when a granted row flipped to ``withdrawn``; ``False`` when
+        there was nothing to withdraw (no row, or already withdrawn), which is
+        not an error. The row stays so a consent round-trip is auditable
+        (#463 reads ``consent``, it does not assume rows vanish).
+        """
+
+    def list_shares(
+        self, memory_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Every share row for one relic, withdrawn rows included.
+
+        Rows are copies ordered by ``created_at`` then ``target_scope``. With a
+        tenant claim, a relic outside that tenant yields ``[]``: the table has
+        no tenant column, so the relic's stored tenant is the filter.
+        """
+
     def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]: ...
     def list_write_decisions(
         self,
@@ -1559,6 +1660,9 @@ class InMemoryRepository:
         self.episodes: Dict[str, Dict[str, Any]] = {}
         self.episode_memories: Dict[str, set] = {}
         self.lore_entries: Dict[str, List[Dict[str, Any]]] = {}
+        # #462: (memory_id, target_scope) -> share row. Keyed, not listed, so
+        # a second grant is an update of the row the reader already has.
+        self.memory_shares: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._outbox_lock = threading.RLock()
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
@@ -1796,12 +1900,104 @@ class InMemoryRepository:
     def list_episode_memories(self, episode_id: str) -> List[str]:
         return sorted(self.episode_memories.get(episode_id, set()))
 
+    def _character_tenant(self, character_id: str) -> Optional[str]:
+        """The stored tenant of one character, or ``None`` when it is gone."""
+
+        character = self.characters.get(str(character_id))
+        return character.get("tenant_id", "default") if character else None
+
+    def _share_memory(self, memory_id: str, tenant_id: Optional[str]) -> Memory:
+        """The relic a share write is about, or ``KeyError``.
+
+        Shares have no tenant column: the relic is the only place the tenant
+        lives, so a write first proves the caller may see it. Refusing is
+        deliberate — a silent no-op would report success for a share that was
+        never written.
+        """
+
+        memory = self.memories.get(str(memory_id))
+        if memory is None:
+            raise KeyError(memory_id)
+        if (
+            tenant_id is not None
+            and memory_tenant(memory, self._character_tenant) != tenant_id
+        ):
+            raise KeyError(memory_id)
+        return memory
+
+    def grant_share(
+        self,
+        memory_id: str,
+        target_scope: str,
+        *,
+        tenant_id: Optional[str] = None,
+        created_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        share_scope_parts(target_scope)
+        stamp = share_stamp(created_at)
+        with self._list_lock:
+            self._share_memory(memory_id, tenant_id)
+            key = (str(memory_id), target_scope)
+            row = self.memory_shares.get(key)
+            if row is None:
+                row = {
+                    "id": uuid.uuid4().hex,
+                    "memory_id": str(memory_id),
+                    "target_scope": target_scope,
+                    "consent": "granted",
+                    "created_at": stamp,
+                }
+            else:
+                row = {**row, "consent": "granted", "created_at": stamp}
+            self.memory_shares[key] = row
+            return copy.deepcopy(row)
+
+    def revoke_share(
+        self, memory_id: str, target_scope: str, *, tenant_id: Optional[str] = None
+    ) -> bool:
+        share_scope_parts(target_scope)
+        with self._list_lock:
+            self._share_memory(memory_id, tenant_id)
+            key = (str(memory_id), target_scope)
+            row = self.memory_shares.get(key)
+            if row is None or validate_share_consent(row["consent"]) == "withdrawn":
+                return False
+            self.memory_shares[key] = {**row, "consent": "withdrawn"}
+            return True
+
+    def list_shares(
+        self, memory_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        with self._list_lock:
+            if tenant_id is not None:
+                # A read has no write to refuse: a relic outside the claim
+                # simply contributes no rows, the same answer ``get_memory``
+                # gives for the relic itself.
+                memory = self.memories.get(str(memory_id))
+                if memory is None or memory_tenant(
+                    memory, self._character_tenant
+                ) != tenant_id:
+                    return []
+            rows = [
+                row
+                for (owner, _target), row in self.memory_shares.items()
+                if owner == str(memory_id)
+            ]
+        rows.sort(key=lambda row: (row["created_at"], row["target_scope"]))
+        return [copy.deepcopy(row) for row in rows]
+
     def delete_memory(self, memory_id: str) -> bool:
         """Hard delete one relic and its derived embedding. DSAR/undo purge."""
 
         with self._list_lock:
             removed = self.memories.pop(str(memory_id), None) is not None
             self.embeddings.pop(str(memory_id), None)
+            # #462: the share rows name this relic, so they go with it (the
+            # table has no FK to cascade for us).
+            for key in [
+                key for key in self.memory_shares if key[0] == str(memory_id)
+            ]:
+                self.memory_shares.pop(key, None)
             return removed
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
@@ -2864,6 +3060,14 @@ class InMemoryRepository:
             for memory_id, memory in self.memories.copy().items()
             if memory.meta.get("user_id") == user_id
         ]
+        # #462: a share row names a relic; the subject's shares go with their
+        # relics, and the count proves the erase reached them.
+        doomed = set(memory_ids)
+        with self._list_lock:
+            share_keys = [key for key in self.memory_shares if key[0] in doomed]
+            for key in share_keys:
+                self.memory_shares.pop(key, None)
+        erased["shares"] = len(share_keys)
         for memory_id in memory_ids:
             del self.memories[memory_id]
         erased["memories"] = len(memory_ids)
@@ -4097,6 +4301,100 @@ class SqliteRepository:
             (episode_id,),
         )
         return [str(row["memory_id"]) for row in rows]
+    # ----------------------------------------------------- #462 memory shares
+    def _share_memory(self, memory_id: str, tenant_id: Optional[str]) -> Memory:
+        """The relic a share write is about, or ``KeyError``.
+
+        ``get_memory`` already answers "is this row visible to this claim", so
+        the share write reuses it instead of growing a second tenant reader.
+        """
+
+        memory = self.get_memory(str(memory_id), tenant_id=tenant_id)
+        if memory is None:
+            raise KeyError(memory_id)
+        return memory
+
+    def grant_share(
+        self,
+        memory_id: str,
+        target_scope: str,
+        *,
+        tenant_id: Optional[str] = None,
+        created_at: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        share_scope_parts(target_scope)
+        stamp = share_stamp(created_at)
+        with self._lock:
+            self._share_memory(memory_id, tenant_id)
+            existing = self._fetchone(
+                "SELECT id FROM memory_shares "
+                "WHERE memory_id = ? AND target_scope = ?",
+                (str(memory_id), target_scope),
+            )
+            share_id = (
+                str(existing["id"]) if existing is not None else uuid.uuid4().hex
+            )
+            self._execute(
+                "INSERT INTO memory_shares "
+                "(id, memory_id, target_scope, consent, created_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (memory_id, target_scope) DO UPDATE SET "
+                "consent = excluded.consent, created_at = excluded.created_at",
+                (share_id, str(memory_id), target_scope, "granted", stamp),
+            )
+            return {
+                "id": share_id,
+                "memory_id": str(memory_id),
+                "target_scope": target_scope,
+                "consent": "granted",
+                "created_at": stamp,
+            }
+
+    def revoke_share(
+        self, memory_id: str, target_scope: str, *, tenant_id: Optional[str] = None
+    ) -> bool:
+        share_scope_parts(target_scope)
+        with self._lock:
+            self._share_memory(memory_id, tenant_id)
+            row = self._fetchone(
+                "SELECT consent FROM memory_shares "
+                "WHERE memory_id = ? AND target_scope = ?",
+                (str(memory_id), target_scope),
+            )
+            if row is None or str(row["consent"]) == "withdrawn":
+                return False
+            self._execute(
+                "UPDATE memory_shares SET consent = ? "
+                "WHERE memory_id = ? AND target_scope = ?",
+                ("withdrawn", str(memory_id), target_scope),
+            )
+            return True
+
+    def list_shares(
+        self, memory_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        with self._lock:
+            if tenant_id is not None and self.get_memory(
+                str(memory_id), tenant_id=tenant_id
+            ) is None:
+                return []
+            rows = self._fetchall(
+                "SELECT id, memory_id, target_scope, consent, created_at "
+                "FROM memory_shares WHERE memory_id = ? "
+                "ORDER BY created_at ASC, target_scope ASC",
+                (str(memory_id),),
+            )
+        return [
+            {
+                "id": str(row["id"]),
+                "memory_id": str(row["memory_id"]),
+                "target_scope": str(row["target_scope"]),
+                "consent": str(row["consent"]),
+                "created_at": float(row["created_at"]),
+            }
+            for row in rows
+        ]
+
     def delete_memory(self, memory_id: str) -> bool:
         memory_id = str(memory_id)
         with self._lock:
@@ -4105,6 +4403,11 @@ class SqliteRepository:
             )
             if row is None:
                 return False
+            # #462: the share rows name this relic, so they go first (the
+            # table carries no FK to cascade for us).
+            self._execute(
+                "DELETE FROM memory_shares WHERE memory_id = ?", (memory_id,)
+            )
             self._execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             self._execute(
                 "DELETE FROM memory_embeddings WHERE memory_id = ?",
@@ -5941,6 +6244,15 @@ class SqliteRepository:
             (
                 "patterns",
                 "DELETE FROM memory_patterns WHERE user_id = ?",
+                (user_id,),
+            ),
+            # #462: shares name the subject's relics and go before them, in the
+            # same transaction; the table has no FK to sweep for us.
+            (
+                "shares",
+                "DELETE FROM memory_shares WHERE memory_id IN "
+                "(SELECT id FROM memories "
+                "WHERE json_extract(meta, '$.user_id') = ?)",
                 (user_id,),
             ),
             (

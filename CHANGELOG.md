@@ -5,6 +5,28 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Memory shares are stored, and nothing reads them yet (#462, P19b)**: migration
+  20 adds `memory_shares(id, memory_id, target_scope, consent, created_at)` with
+  `UNIQUE(memory_id, target_scope)` and an index on `target_scope` — the same two
+  statement texts on SQLite and Postgres, forward-only and replay-safe
+  (`IF NOT EXISTS`), so `SCHEMA_VERSION` is 20. `grant_share` / `revoke_share` /
+  `list_shares` exist on the in-memory and SQLite adapters (Postgres inherits the
+  SQLite path), one row per relic and target scope: a second grant refreshes the
+  row instead of duplicating it, a revoke flips `consent` to `withdrawn` and
+  keeps the row as the record of the withdrawal, and a revoke with nothing to
+  withdraw is `False`, not an error. `target_scope` is the
+  `"<scope>:<scope_id>"` pair the retrieval side will address and is validated
+  against `SCOPES` at the write; `consent` accepts only `granted`/`withdrawn`;
+  `id` is a `uuid4().hex` the writer supplies and `created_at` is epoch seconds.
+  The table has no foreign key, matching the repo's zero-FK policy, so
+  `delete_memory` and the DSAR erase delete a relic's share rows explicitly in
+  the same transaction, and the DSAR inventory gains the `shares` counter plus a
+  named export exemption. Reads are tenant-scoped through the relic's stored
+  tenant: a claim outside it returns no rows, a write outside it raises
+  `KeyError`. Retrieval is unchanged in this slice — `shared_scope_ids` (#463)
+  and the conflict/DSAR work (#464) consume the table next — so ranking and
+  CompanionBench output are byte-identical. Rollback: revert the commit and
+  `DROP TABLE memory_shares`.
 - **The memory suite is the fifth release-gate suite (#24, 21a-2)**:
   `run_all_benchmarks()` now runs `run_memory_suite()` with the fixed
   `MEMORY_GATE_SEED = 20261206` under the `memory` results key, so

@@ -161,6 +161,8 @@ def _seed(repo, tag: str):
         )
     )
     repo.save_embedding(memory, "test", [0.1, 0.2])
+    # #462: a share names the subject's relic, so erase must reach it too.
+    repo.grant_share(memory, "user_profile:" + user, created_at=1.0)
     # P12a rows: the episode belongs to this conversation, one link names the
     # subject's memory, and one write decision judged that memory's candidate.
     repo.save_episode(
@@ -437,6 +439,8 @@ def _assert_erased(test, repo, ids) -> None:
             # ``outbox_offset_recorded`` rather than through a second counter.
 
     test.assertEqual(repo.get_embeddings([memory]), {})
+    # #462: no share survives the relic it names.
+    test.assertEqual(repo.list_shares(memory), [])
     test.assertEqual(repo.list_memory_patterns(user_id=user), [])
     test.assertEqual(repo.list_messages(conversation), [])
     test.assertEqual(
