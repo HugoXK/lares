@@ -27,12 +27,18 @@ rewritten by a later write to the same row. `#403` freezes the derivation into
    version already says.
 3. **A frozen column, not a materialised cache.** Readers that need to filter
    or index use the column; readers that already hold the `Memory` may keep
-   deriving. The two agree by construction, and the test asserts the column
-   equals `memory_scope` on the same object rather than a hand-written table.
+   deriving. The two agree by construction because the backfill *is* the
+   derivation: step 19's DDL is SQL, its data migration is Python calling
+   `memory_scope`/`memory_scope_id`/`memory_trust_tier`, so there is no second
+   copy of the ladder to drift. The test asserts the column equals
+   `memory_scope` on the same object **and** equals what a fresh write of the
+   same `meta` stores, rather than a hand-written table of expectations.
 4. **Embedding identity at the same step.** `embedding_dim` is the stored
-   vector's length (backfilled with `json_array_length`/`jsonb_array_length`)
-   and `index_version` names the read path that wrote it, because a vector is
-   only comparable to a query vector from the same model at the same dimension.
+   vector's length, measured in Python from the parsed JSON (`NULL` when the
+   stored value is not an array — a `0` there would be a dimension a reader
+   could divide by), and `index_version` names the read path that wrote it,
+   because a vector is only comparable to a query vector from the same model at
+   the same dimension.
 
 ## Consequences
 

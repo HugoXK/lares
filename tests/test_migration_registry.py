@@ -42,7 +42,7 @@ PINNED_DIGESTS = {
     16: "d2754794fd813b4390276df830b59db995009a9596aa8703ded0141a9640a37c",
     17: "1dba9b1b3203666418c650a5170d6d7ce13c72a3df9896770e669ef43fa24aee",
     18: "75c3a68e15ea724d30696f9e5652ee11062a63fd1ba8c745d002ba4a71f943c1",
-    19: "d539bef7669394b0b3be549efdda93e01627dcc3e6572fcd564fcdb0dcb3dc2f",
+    19: "07d9c412edc18e8bab96e91ad0175981a16d17bf463ddd5c5bc5862f0975e69f",
 }
 
 # The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
@@ -65,7 +65,7 @@ PINNED_POSTGRES_DIGESTS = {
     16: "658e39af8ef1d19cfa62465c83a0aa124b3252a6a64d1536b8bd6b835a3468eb",
     17: "2fe124adefb613110d72b085911ea917dc983709e968dcd0624b1a33a5355d18",
     18: "16e389576bf4359e80d4bfb33ccc9634df60e214d4125db6292da507cc26cc55",
-    19: "3f205072ee0eab4a26400a0bf1cffe6fa300cf9bef66d6be7fa6598a7f59632a",
+    19: "17a1b433d39da3f7695558709505f52ae6b15f23bae0d16a87b96098dd7c2382",
 }
 
 
@@ -257,6 +257,22 @@ class MemoryTrustStepTests(unittest.TestCase):
         # The ``ELSE character_id`` arm: a relic that names its character in
         # ``meta`` but has no explicit scope_id must get that id, not ''.
         ({"character_id": "ch1"}, "character"),
+        # The shapes a review measured the first SQL backfill getting wrong
+        # (#423): ``str.strip()`` removes more than SQL ``trim()``, ``''`` is
+        # absent to ``or`` but present to ``COALESCE``, and Python truthiness
+        # rejects the ids SQL's ``<> ''`` accepts.
+        ({"scope": "world\n"}, "world"),
+        ({"scope": "\tworld"}, "world"),
+        ({"scope": " character "}, "character"),
+        ({"scope": "world", "world_id": ""}, "world"),
+        ({"conversation_id": 0}, "character"),
+        ({"conversation_id": []}, "character"),
+        ({"world_id": 0}, "character"),
+        ({"world_id": False}, "character"),
+        ({"conversation_id": 0, "world_id": "w1"}, "world"),
+        ({"character_id": 0}, "character"),
+        ({"scope_id": 0, "conversation_id": "c1"}, "conversation"),
+        ({"scope": "World\r\n"}, "world"),
     )
 
     def test_the_backfill_agrees_with_memory_scope(self):
@@ -282,12 +298,29 @@ class MemoryTrustStepTests(unittest.TestCase):
         repo = SqliteRepository(self.path)
         self.addCleanup(repo.close)
 
+        # A row written *after* the ladder reaches 19 goes through the new-write
+        # path, so it is the reference the migrated row has to match; comparing
+        # the two is what makes "a migrated row is indistinguishable from a
+        # fresh one" testable rather than a claim in a comment.
+        for index, (meta, _) in enumerate(self.CORPUS):
+            repo.save_memory(
+                Memory(id=f"fresh_{index}", kind="fact", text=f"fresh {index}",
+                       meta=dict(meta))
+            )
+
         for index, (meta, expected) in enumerate(self.CORPUS):
             row = repo._connection.execute(
-                "SELECT scope, scope_id, source_trust, character_id FROM memories "
-                "WHERE id = ?",
+                "SELECT scope, scope_id, source_trust, character_id, provenance_ref "
+                "FROM memories WHERE id = ?",
                 (f"mem_{index}",),
             ).fetchone()
+            fresh = repo._connection.execute(
+                "SELECT scope, scope_id, source_trust, provenance_ref "
+                "FROM memories WHERE id = ?",
+                (f"fresh_{index}",),
+            ).fetchone()
+            self.assertEqual(tuple(row[:3]), tuple(fresh[:3]), meta)
+            self.assertEqual(row[4], fresh[3], meta)
             record = Memory(
                 id=f"mem_{index}", kind="fact", text="x", meta=dict(meta)
             )
@@ -296,6 +329,42 @@ class MemoryTrustStepTests(unittest.TestCase):
             self.assertEqual(
                 row[1], memory_scope_id(record) or "", meta
             )
+
+    def test_the_backfill_measures_a_vector_instead_of_assuming_one(self):
+        """A stored vector's dimension is its length, or nothing at all.
+
+        ``json_array_length`` in SQL and ``len()`` in Python agree on the happy
+        path; they differ on a JSON value that is not an array, where SQL froze
+        ``0`` and the reader would have treated it as a real dimension (#423).
+        """
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        vectors = {
+            "vec_two": "[0.1, 0.2]",
+            "vec_object": '{"a": 1}',
+            "vec_broken": "not json",
+        }
+        for memory_id, vector in vectors.items():
+            repo._connection.execute(
+                "INSERT OR REPLACE INTO memory_embeddings "
+                "(memory_id, model, vector, updated_at) VALUES (?, ?, ?, ?)",
+                (memory_id, "m1", vector, 0.0),
+            )
+        repo._connection.commit()
+        self._undo_step_19()
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+
+        measured = {
+            row[0]: (row[1], row[2])
+            for row in repo._connection.execute(
+                "SELECT memory_id, embedding_dim, index_version FROM memory_embeddings"
+            )
+        }
+        self.assertEqual(measured["vec_two"], (2, "json"))
+        self.assertIsNone(measured["vec_object"][0])
+        self.assertIsNone(measured["vec_broken"][0])
 
     def test_a_relic_written_after_the_migration_carries_its_derivation(self):
         """The columns are written, not left to their defaults.
