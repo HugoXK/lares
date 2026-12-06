@@ -4109,7 +4109,7 @@ class App:
         conversations = self.repo.list_conversations(
             character_id, tenant_id=current_tenant()
         )
-        strangers: List[Dict[str, Any]] = []
+        others: List[Dict[str, Any]] = []  # kept for the 400/403 distinction only
         if caller is None and declared is not None:
             # A service principal that named its subject must be answered from
             # that subject's conversations. Otherwise a newer conversation of
@@ -4117,7 +4117,7 @@ class App:
             # an attribution the caller never made. The rest are kept only to
             # tell "no such turn" apart from "that turn is somebody else's",
             # which are different mistakes and deserve different messages.
-            strangers = [
+            others = [
                 conversation
                 for conversation in conversations
                 if str(conversation.get("user_id") or "") != declared
@@ -4160,7 +4160,7 @@ class App:
                 )
 
         if not matches:
-            if strangers and scan(strangers):
+            if others and scan(others):
                 raise ApiError(
                     400, "bad_request", "source_turn_id belongs to another user"
                 )
