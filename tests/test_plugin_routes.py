@@ -167,6 +167,16 @@ class RetrieveRouteTests(unittest.TestCase):
 class MemoryWriteRouteTests(unittest.TestCase):
     def setUp(self):
         self.app, self.character, self.conversation = make_app()
+        # A relic has to cite a turn that happened. This fixture used to cite
+        # turn 7 of an empty conversation, which the int form stored unread.
+        self.app.post_message(
+            self.conversation["id"], {"text": "I prefer jasmine tea in the evening."}
+        )
+        self.turn = [
+            message
+            for message in self.app.list_messages(self.conversation["id"])
+            if message["role"] == "user"
+        ][0]
 
     def test_memory_write_requires_source_turn_id(self):
         status, payload = self.app.dispatch(
@@ -185,8 +195,8 @@ class MemoryWriteRouteTests(unittest.TestCase):
             {
                 "kind": "preference",
                 "text": "I prefer jasmine tea in the evening.",
-                "source_turn_id": 7,
-                "source_id": "msg_7",
+                "source_turn_id": self.turn["turn"],
+                "source_id": self.turn["id"],
                 "importance": 0.8,
             },
         )
@@ -194,8 +204,8 @@ class MemoryWriteRouteTests(unittest.TestCase):
         self.assertEqual(status, 201, payload)
         memory = payload["memory"]
         self.assertEqual(memory["text"], "I prefer jasmine tea in the evening.")
-        self.assertEqual(memory["source_turn"], 7)
-        self.assertEqual(memory["source_id"], "msg_7")
+        self.assertEqual(memory["source_turn"], self.turn["turn"])
+        self.assertEqual(memory["source_id"], self.turn["id"])
         self.assertEqual(memory["meta"]["character_id"], self.character["id"])
         self.assertEqual(payload["decision"]["action"], "memory_write")
         self.assertEqual(payload["decision"]["subject"], memory["id"])

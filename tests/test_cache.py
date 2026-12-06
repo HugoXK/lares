@@ -711,6 +711,22 @@ class RetrievalCacheTests(unittest.TestCase):
         finally:
             reset_principal(token)
         self._seed(app, character, ["I prefer tea over coffee", "Night shifts are long"])
+        # A second character, so the later write changes tenant-a's epoch but not
+        # the pool the shared query ranks (the subject there is epoch isolation).
+        # Its turn is created before the call count starts, because a memory has
+        # to cite a user turn that exists (#395); the fixture used to cite turn 1
+        # of an empty conversation, which is the bug that slice closed.
+        token = set_principal({"tenant_id": "tenant-a", "roles": ["user"]})
+        try:
+            other = app.create_character(
+                {"name": "Brann", "description": "A smith.", "greeting": "Hm."}
+            )
+            other_conversation = app.create_conversation(
+                {"character_id": other["id"], "user_id": "aurelia"}
+            )
+            app.post_message(other_conversation["id"], {"text": "The ledger is mine."})
+        finally:
+            reset_principal(token)
         calls = self._count_passes(app)
 
         token = set_principal({"tenant_id": "tenant-a", "roles": ["user"]})
@@ -733,13 +749,8 @@ class RetrievalCacheTests(unittest.TestCase):
 
         token = set_principal({"tenant_id": "tenant-a", "roles": ["user"]})
         try:
-            # A second character, so this write changes tenant-a's epoch but not
-            # the pool the shared query ranks: the subject here is epoch
-            # isolation, and a row that enters the pool would (correctly) miss
-            # for any tenant looking at that character (the opening-window pin).
-            other = app.create_character(
-                {"name": "Brann", "description": "A smith.", "greeting": "Hm."}
-            )
+            # The write about the second character, whose turn exists from the
+            # setup above, so it is a valid citation and not a forged one.
             app.create_memory(
                 other["id"],
                 {

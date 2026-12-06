@@ -70,6 +70,7 @@ from .controls import (
     MAX_PATTERN_TOKENS,
     PATTERN_POLICY,
     PATTERN_POLICY_VERSION,
+    SERVICE_MODES,
     UNDO_POLICY,
     UNDO_POLICY_VERSION,
     UNDO_WINDOW_SECONDS,
@@ -3904,22 +3905,59 @@ class App:
         conversation_id: Optional[str] = None
         if isinstance(raw_turn, bool) or raw_turn is None:
             raise ApiError(400, "bad_request", "source_turn_id is required")
+        caller = self._member_scope()
+        declared_user = payload.get("user_id") is not None
+        if caller is not None and declared_user and user_id != caller:
+            # The body named somebody else. Rewriting it silently would tell the
+            # writer they attributed the relic to that user while the record says
+            # otherwise, and DSAR scope is exactly what such a rewrite moves.
+            raise ApiError(403, "forbidden", "user_id does not match the caller")
+
         if isinstance(raw_turn, int):
             source_turn_id = require_int(
                 payload, "source_turn_id", minimum=1, maximum=2**31 - 1
             )
             source_id = optional_str(payload, "source_id", max_length=MAX_USER_ID)
-            branch = branch_override or "main"
+            conversation, source_turn_id, source_id = self._resolve_turn_number(
+                character_id,
+                source_turn_id,
+                source_id,
+                caller,
+                user_id if declared_user else None,
+            )
+            conversation_id = str(conversation["id"])
+            owner = str(conversation.get("user_id") or "")
+            if declared_user and owner and owner != user_id:
+                # The body names one subject and the cited turn belongs to
+                # another; taking either one silently would forge the other.
+                raise ApiError(
+                    400, "bad_request", "source_turn_id belongs to another user"
+                )
+            user_id = owner or caller or user_id
+            branch = branch_override or str(conversation.get("branch_id") or "main")
             meta: Dict[str, Any] = {
                 "character_id": character["id"],
                 "user_id": user_id,
+                "conversation_id": conversation_id,
+                "source": "api",
             }
         elif isinstance(raw_turn, str):
             conversation, source_turn_id, source_id = self._resolve_source_turn(
                 character_id, raw_turn
             )
             conversation_id = str(conversation["id"])
-            user_id = str(conversation.get("user_id") or user_id)
+            owner = str(conversation.get("user_id") or "")
+            if caller is not None and owner and owner != caller:
+                raise ApiError(403, "forbidden", "user_id does not match the caller")
+            if declared_user and caller is None and owner and owner != user_id:
+                # The same rule as the int branch: a declared subject and a cited
+                # turn that belongs to somebody else cannot both be honoured, and
+                # silently keeping either one forges the other. A service
+                # principal's declared id is not advisory.
+                raise ApiError(
+                    400, "bad_request", "source_turn_id belongs to another user"
+                )
+            user_id = owner or caller or user_id
             branch = branch_override or str(conversation.get("branch_id") or "main")
             meta = {
                 "character_id": character["id"],
@@ -4007,6 +4045,162 @@ class App:
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
         return screen(text, self.policy)
+    def _member_scope(self) -> Optional[str]:
+        """The user a write must belong to, or ``None`` for a service principal.
+
+        The classification is the policy's, not a guess at the mode's spelling:
+        a credential is a service identity exactly when its mode is one of
+        ``SERVICE_MODES``, because those are the credentials allowed to name the
+        subject they act for (``lares/controls.py``). Everything else is a person
+        and writes only as itself. Keying on ``mode == "session"`` made every
+        credential the policy calls a person and this helper does not know about
+        - an OIDC principal, most concretely - fall through to the operator path,
+        which is how an OIDC member could still plant a relic in another user's
+        DSAR scope.
+
+        An admin role is the operator and keeps the operator's reach; a
+        principal with no subject is a credential we cannot attribute, and it is
+        refused rather than treated as a service account, because "unknown" must
+        not mean "trusted".
+        """
+
+        principal = current_principal()
+        if not principal:
+            return None
+        roles = [str(role) for role in (principal.get("roles") or [])]
+        if "admin" in roles:
+            return None
+        mode = str(principal.get("mode") or "")
+        if mode in SERVICE_MODES:
+            return None
+        subject = str(principal.get("sub") or "")
+        if not mode:
+            # No mode, but a subject: still a person. A principal that names
+            # itself must be narrowed to itself even when the mode is missing,
+            # or this helper disagrees with ``pattern_owner`` about the same
+            # principal - which is how the OIDC hole opened. Only a credential
+            # with neither a mode nor a subject is the tenant-scoped principal
+            # the cache tests use, and it is not narrowed.
+            #
+            # A stated mode we do not recognise also falls through to the check
+            # below, so an unseen mode fails closed instead of open.
+            return subject or None
+        if not subject:
+            raise ApiError(
+                403, "forbidden", "principal has no subject to attribute a write to"
+            )
+        return subject
+
+    def _resolve_turn_number(
+        self,
+        character_id: str,
+        turn: int,
+        source_id: Optional[str],
+        caller: Optional[str],
+        declared: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], int, str]:
+        """Resolve a bare turn number to a real user turn this caller may cite.
+
+        ``source_id`` is resolved only to pick between matches, and never
+        rejected for being opaque.
+
+        The int form used to be stored unchecked, which let a caller cite a turn
+        that never existed - the one hard rule about a model-visible memory is
+        that it is traceable to a turn, so both forms now go through the same
+        check. The turn also has to be the caller's own: resolving across every
+        conversation of the character let alice cite turn 1 of bob's
+        conversation and store bob's conversation id and message id as the
+        provenance of her relic, which is the same forgery in a quieter form.
+        """
+
+        conversations = self.repo.list_conversations(
+            character_id, tenant_id=current_tenant()
+        )
+        others: List[Dict[str, Any]] = []  # kept for the 400/403 distinction only
+        if caller is None and declared is not None:
+            # A service principal that named its subject must be answered from
+            # that subject's conversations. Otherwise a newer conversation of
+            # somebody else can win the resolution and the write is refused for
+            # an attribution the caller never made. The rest are kept only to
+            # tell "no such turn" apart from "that turn is somebody else's",
+            # which are different mistakes and deserve different messages.
+            others = [
+                conversation
+                for conversation in conversations
+                if str(conversation.get("user_id") or "") != declared
+            ]
+            conversations = [
+                conversation
+                for conversation in conversations
+                if str(conversation.get("user_id") or "") == declared
+            ]
+
+        def scan(pool: Sequence[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], int, str]]:
+            found: List[Tuple[Dict[str, Any], int, str]] = []
+            for conversation in pool:
+                for message in self.repo.list_messages(conversation["id"]):
+                    if message.get("role") != "user":
+                        continue
+                    if int(message.get("turn") or 0) != turn:
+                        continue
+                    found.append((conversation, turn, str(message.get("id"))))
+            return found
+
+        if caller is None:
+            matches = scan(conversations)
+        else:
+            mine = [
+                conversation
+                for conversation in conversations
+                if str(conversation.get("user_id") or "") == caller
+            ]
+            matches = scan(mine)
+            if not matches and scan(
+                [
+                    conversation
+                    for conversation in conversations
+                    if str(conversation.get("user_id") or "") != caller
+                ]
+            ):
+                raise ApiError(
+                    403, "forbidden", "source_turn_id belongs to another user"
+                )
+
+        if not matches:
+            if others and scan(others):
+                raise ApiError(
+                    400, "bad_request", "source_turn_id belongs to another user"
+                )
+            raise ApiError(
+                400,
+                "bad_request",
+                "source_turn_id must identify a user turn of this character",
+            )
+        if source_id is not None:
+            # ``source_id`` is the caller's label for the message (#50), not a
+            # second key to validate: when it names one of the resolved messages
+            # it selects that one, and when it does not the resolved turn stands
+            # and the label is stored as sent. A published example
+            # (``docs/API.md``) and the plugin's own e2e send ``msg_1`` for a
+            # real turn 1, so refusing an opaque label would break the documented
+            # request without closing anything - the forgery was the user, the
+            # conversation and the turn, and those are checked above.
+            named = [match for match in matches if match[2] == source_id]
+            if named:
+                return named[0]
+        if len(matches) == 1:
+            return matches[0]
+        # Two conversations of the same user can both have a turn 1. The turn
+        # existed either way, which is what provenance has to guarantee, so the
+        # newest conversation wins and `source_id` stays the way to pin one.
+        return max(
+            matches,
+            key=lambda match: (
+                float(match[0].get("created_at") or 0.0),
+                str(match[0].get("id") or ""),
+            ),
+        )
+
     def _resolve_source_turn(
         self, character_id: str, source_turn_id: str
     ) -> Tuple[Dict[str, Any], int, str]:
@@ -4060,6 +4254,12 @@ class App:
         character_id = old.meta.get("character_id")
         if current_principal() and character_id:
             self._require_character(str(character_id))
+        caller = self._member_scope()
+        owner = str(old.meta.get("user_id") or "")
+        if caller is not None and owner and owner != caller:
+            # 404, not 403: a non-owner must not be able to use PATCH to learn
+            # that a memory id exists.
+            raise ApiError(404, "not_found", "memory not found")
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
 
