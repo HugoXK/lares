@@ -226,3 +226,30 @@ class BidirectionalRouteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class BulkScopeSpecTests(unittest.TestCase):
+    """#472: the bulk preview must declare the scope fields it accepts."""
+
+    def test_the_bulk_preview_declares_scope_and_scope_id(self):
+        spec = json.loads(SPEC.read_text(encoding="utf-8"))
+        schema = spec["paths"]["/v1/memories/bulk/preview"]["post"]["requestBody"][
+            "content"
+        ]["application/json"]["schema"]
+        props = schema["properties"]
+        self.assertEqual(
+            props["scope"]["enum"],
+            ["user_profile", "character", "conversation", "world"],
+        )
+        self.assertTrue(props["scope_id"]["nullable"])
+
+    def test_the_execute_bodies_stay_token_only(self):
+        # The two execute endpoints take ``{token}``; the preview's scope is
+        # inside the signed token, so declaring it on these bodies would name a
+        # field the service does not read.
+        spec = json.loads(SPEC.read_text(encoding="utf-8"))
+        for method in ("patch", "delete"):
+            schema = spec["paths"]["/v1/memories/bulk"][method]["requestBody"][
+                "content"
+            ]["application/json"]["schema"]
+            self.assertEqual(list(schema["properties"]), ["token"])
+

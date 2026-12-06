@@ -774,6 +774,45 @@ class MemoryBulkCliTests(unittest.TestCase):
         self.assertEqual(code, 4, output)
         self.assertEqual(json.loads(output)["error"]["code"], "invalid_token")
 
+    def test_help_names_the_id_and_match_bounds(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            with self.assertRaises(SystemExit) as raised:
+                cli.main(["memory", "bulk", "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        text = out.getvalue()
+        self.assertIn("400", text)
+        self.assertIn("200", text)
+        self.assertIn("ids", text.split("400", 1)[1].split("\n", 1)[0].lower())
+        self.assertIn(
+            "matched", text.split("200", 1)[1].split("\n", 1)[0].lower()
+        )
+
+    def test_a_zero_row_delete_prints_no_undo_token(self):
+        # Two ids that name nothing: the preview matches zero rows, so the
+        # confirmed delete writes nothing. The server still mints an undo token
+        # (its contract is unchanged); the CLI must not print it (#443).
+        code, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", "missing-a,missing-b", "--json"]
+        )
+        self.assertEqual(code, 2, output)
+        token = json.loads(output)["token"]
+        code, output, _ = self._run(
+            [
+                "memory",
+                "bulk",
+                "--delete",
+                "--ids",
+                "missing-a,missing-b",
+                "--confirm",
+                token,
+            ]
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("nothing was deleted", output)
+        self.assertNotIn("undo token:", output)
+
+
 class JobsCliTests(unittest.TestCase):
     """The replay verb is the one place a dead job can come back, so the
     refusal path matters as much as the happy path (#58)."""
