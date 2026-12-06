@@ -865,8 +865,14 @@ class App:
         except Exception:
             return
 
-    def _memories_changed(self) -> None:
+    def _memories_changed(self, tenant: Optional[str] = None) -> None:
         """Retire this tenant's retrieval entries after a memory write.
+
+        ``tenant`` is the tenant that owns the write. The chat path can read it
+        from the request context, but the extraction thread and the durable
+        worker run with no principal, so ``current_tenant()`` there is
+        ``default``; the record-based paths pass the tenant explicitly and the
+        bump lands on the tenant that owns the row.
 
         The epoch is per tenant, so another tenant's warm entries survive. A
         failure here must never fail the write: the next retrieval simply
@@ -874,7 +880,7 @@ class App:
         """
 
         try:
-            self.cache.invalidate_tenant(current_tenant())
+            self.cache.invalidate_tenant(tenant or current_tenant())
         except Exception:  # pragma: no cover - defensive
             return
 
@@ -928,6 +934,12 @@ class App:
         cannot resurrect a stale row, and ``Memory.touch`` keeps recency moving
         while a query is hot. The candidate count travels with the ids so the
         hit can still write its ``decision.recorded`` event.
+
+        Each named row is also re-checked for eligibility the way the cold path
+        checks it: the ranking drops a relic whose window does not cover
+        ``now``, so a hit that served it anyway would answer with a fact the
+        engine says is no longer true at this instant. One ineligible id sends
+        the caller down the cold path, which recomputes the ranking.
         """
 
         if key is None:
@@ -946,6 +958,11 @@ class App:
         try:
             used = [by_id[memory_id] for memory_id in ids]
         except KeyError:
+            return None
+        if any(
+            memory.status == "tombstoned" or not memory.is_valid_at(now)
+            for memory in used
+        ):
             return None
         for memory in used:
             memory.touch(now)
@@ -1486,7 +1503,7 @@ class App:
         with span_context as span:
             for memory in plan.refreshed + plan.superseded:
                 self.repo.save_memory(memory)
-                self._memories_changed()
+                self._memories_changed(record.tenant_id)
             saved: List[Memory] = []
             for memory in plan.writes:
                 # A relic the pipeline claims came from this turn must carry
@@ -1513,7 +1530,7 @@ class App:
                     )
                     continue
                 self.repo.save_memory(memory, require_evidence=True)
-                self._memories_changed()
+                self._memories_changed(record.tenant_id)
                 saved.append(memory)
             plan.writes[:] = saved
             self._record_write_decisions(plan, record)

@@ -809,3 +809,117 @@ class RetrievalCacheTests(unittest.TestCase):
         self.assertTrue(first, "the fail-open path lost the retrieval result")
         self.assertEqual([memory.id for memory in first], [memory.id for memory in second])
         self.assertEqual(len(calls), 2, "a broken key must not skip the ranking pass")
+
+    def test_a_hit_never_serves_a_memory_past_its_validity_window(self):
+        """The warm path must apply the same eligibility test the cold path does.
+
+        The cold ranking passes ``as_of=now`` and drops a relic whose
+        ``valid_to`` has passed. A hit that only looked the id up would serve a
+        fact the engine says is no longer true at this instant; the same clock
+        must give the same answer warm and cold.
+        """
+
+        now = [1_800_000_000.0]
+        closes = now[0] + 10.0
+        app, character, _conversation = make_app(clock=lambda: now[0])
+        app.repo.save_memory(
+            new_memory(
+                "event",
+                "I prefer tea over coffee",
+                created_at=now[0],
+                branch_id="main",
+                valid_from=now[0] - 100.0,
+                valid_to=closes,
+                meta={"character_id": character["id"], "user_id": "keeper"},
+            )
+        )
+        self._seed(app, character, ["Night shifts are long"])
+        self._pin_cache_clock(app, now)
+        calls = self._count_passes(app)
+
+        first = app._retrieve_memories(character["id"], "main", "tea", now[0])
+        expired = [memory.id for memory in first if memory.valid_to == closes]
+        self.assertTrue(expired, "the expiring relic never reached the warm fill")
+
+        now[0] = closes + 50.0
+        second = app._retrieve_memories(character["id"], "main", "tea", now[0])
+        self.assertEqual(len(calls), 2, "a warm hit skipped the validity-window check")
+        self.assertNotIn(expired[0], [memory.id for memory in second])
+
+    def test_a_candidates_request_takes_the_cold_path_and_leaves_the_layer_empty(self):
+        """Pin the call shape every App route uses as the cold path.
+
+        ``candidates_out`` asks for the ranked rows, which the layer does not
+        store, so such a call is never keyed. When the follow-up card wires one
+        real route this test is the thing that must change with it — the gap
+        cannot flip meaning silently.
+        """
+
+        app, character, _conversation = make_app()
+        self._seed(app, character, ["I prefer tea over coffee"])
+        calls = self._count_passes(app)
+        now = app.now()
+        first: List[Dict[str, Any]] = []
+        second: List[Dict[str, Any]] = []
+        app._retrieve_memories(
+            character["id"], "main", "tea", now, candidates_out=first
+        )
+        app._retrieve_memories(
+            character["id"], "main", "tea", now, candidates_out=second
+        )
+        self.assertTrue(first, "the candidates request returned no ranked rows")
+        self.assertTrue(second)
+        self.assertEqual(len(calls), 2, "a candidates request was served from the layer")
+        stats = app.cache.retrieval.stats()
+        self.assertEqual((stats.hits, stats.misses, stats.size), (0, 0, 0))
+
+    def test_an_async_extraction_bump_lands_on_the_writing_tenant(self):
+        """The extraction thread has no principal; the record still has its tenant.
+
+        A write planned on the request thread is applied on the extraction
+        thread, where ``current_tenant()`` is ``default``. The epoch bump must
+        follow the record's tenant instead, or the user's own turn is invisible
+        to that tenant's retrieval until the entry's TTL expires.
+        """
+
+        token = set_principal({"tenant_id": "tenant-a", "roles": ["user"]})
+        try:
+            app, character, conversation = make_app(async_extraction=True)
+            self.addCleanup(app.stop_extraction_worker, 2)
+            self._seed(
+                app,
+                character,
+                ["I prefer tea over coffee", "Night shifts are long"],
+            )
+            now = app.now()
+            warm = app._retrieve_memories(
+                character["id"], "main", "tea preference", now
+            )
+            self.assertTrue(warm, "the seeded query returned nothing to compare")
+            app.post_message(
+                conversation["id"],
+                {"text": "I prefer tea over coffee with honey."},
+            )
+            self.assertTrue(app.drain_extraction(timeout=5))
+            self.assertGreaterEqual(
+                app.cache.index_version("tenant-a"),
+                1,
+                "the async write did not retire its own tenant's entries",
+            )
+            self.assertEqual(
+                app.cache.index_version("default"),
+                0,
+                "the bump landed on default instead of the writing tenant",
+            )
+            later = app.now()
+            after = app._retrieve_memories(
+                character["id"], "main", "tea preference", later
+            )
+        finally:
+            reset_principal(token)
+        self.assertTrue(after, "the warmed query returned nothing after the write")
+        self.assertIn(
+            "honey",
+            " ".join(memory.text for memory in after),
+            "the tenant's own write stayed hidden behind the warm entry",
+        )

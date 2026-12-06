@@ -147,17 +147,23 @@ record.
   one provider call and every caller receives that result. A hit is still
   served while the embedding circuit breaker is open, and a provider failure is
   counted once per flight rather than once per waiter.
-- **Retrieval cache (#59, second layer)**: a repeated identical query now
-  returns the same relic ids in the same order from a process-local cache
-  keyed by tenant, character, branch, normalized query, the `now` bucket and
+- **Retrieval cache (#59, second layer, benchmark/direct-call scope)**: a
+  repeated identical query returns the same relic ids in the same order from a
+  process-local cache keyed by tenant, character, branch, normalized query and
   the tenant's index epoch, so it skips the ranking pass without changing the
-  answer. Every memory write this process performs bumps its tenant's epoch
-  (another tenant's warm entries are untouched), the result objects are re-read
-  from the repository and `Memory.touch` still advances recency on a hit, and a
-  warm retrieval still writes its `decision.recorded` event. Switch it off with
-  `LARES_CACHE_RETRIEVAL=0`; key construction is fail-open, so a broken key
-  takes the cold path instead of failing retrieval. Invalidation is in-process
-  only — the shared tier and cross-process invalidation are the next card.
+  answer. The layer is not reached from a request path yet: every `App` call
+  site asks for ranked candidates (`candidates_out`), and a caller that needs
+  those rows takes the cold path by construction. Wiring one real route is a
+  named follow-up, not silent debt. Every memory write this process performs
+  bumps the writing tenant's epoch (another tenant's warm entries are
+  untouched), the result objects are re-read from the repository and
+  `Memory.touch` still advances recency on a hit, and a warm retrieval still
+  writes its `decision.recorded` event. A hit also re-checks each row's
+  `valid_to` window and status, so a relic the cold path would drop at `now` is
+  never served warm. Switch it off with `LARES_CACHE_RETRIEVAL=0`; key
+  construction is fail-open, so a broken key takes the cold path instead of
+  failing retrieval. Invalidation is in-process only — the shared tier and
+  cross-process invalidation are the next card.
 - **Admission control and saturation shedding (#60)**: turns behind a global
   in-flight cap with a per-tenant share get an immediate `429 overloaded`
   instead of queueing, and three consecutive slow turns narrow the cap while
