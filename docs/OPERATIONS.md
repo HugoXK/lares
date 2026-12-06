@@ -1277,11 +1277,19 @@ script runs (running the script directly reports the same file as
   seats share `HugoXK-bot`) declaring distinct seats in the verdict body
   (`Seat: 1 of 2` and `Seat: 2 of 2`; a differing `Reviewer:` line also
   separates seats). The base policy's `t3Seats` overrides the default of two.
-- `R2 security` - `risk:T3` plus `area:security|auth|secrets|deploy` needs an
-  explicit clearance from an authorised account naming the full head sha:
-  `Security: no blocker at <sha>` or `Security: CLEAR at <sha>`. A veto
-  (`Security: BLOCKED at <sha>`), any other phrasing and `Security: void`
-  supersede an earlier clearance; a comment about another sha is ignored.
+- `R2 security` - fails in two ways that do not depend on tier or area.
+  (a) The `security-block` label fails it unconditionally: a clearance line
+  cannot outvote the label and only removing it clears this route. (b) A
+  head-bound veto fails it: an authorised `Security:` comment naming the
+  head in any form other than the clearance forms below - `Security:
+  BLOCKED at <sha>` included - so a veto already blocks in the window
+  before the label is applied. Otherwise `risk:T3` plus
+  `area:security|auth|secrets|deploy` needs an explicit clearance from an
+  authorised account naming the full head sha: `Security: no blocker at
+  <sha>` or `Security: CLEAR at <sha>`; every other tier and area prints
+  `n/a`. A later `Security:` comment about the same head supersedes an
+  earlier one, `Security: void` clears it back to unset, and a comment
+  about another sha is ignored.
 - `R3 owner` - `risk:T3` needs an Owner row naming the head sha from the repo
   owner (`author_association: OWNER`) or a login in `MERGE_GATE_OWNER_LOGINS`,
   in either documented form: the delegated `Owner approval — <head sha> — by

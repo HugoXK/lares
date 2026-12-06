@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts.merge_gate import collect, evaluate, main
+from scripts.merge_gate import collect, evaluate, main, security_state
 
 HEAD = "a" * 40
 OTHER = "b" * 40
@@ -462,6 +462,167 @@ class SecurityClearanceTests(unittest.TestCase):
 
     def test_a_comment_at_another_sha_does_not_clear_the_head(self):
         self.assertFalse(self.anchor(owner_row(), comment(f"Security: no blocker at {OTHER}")))
+
+
+class UnconditionalSecurityBlockTests(unittest.TestCase):
+    """#455: a security veto fails R2 at any tier and any area."""
+
+    @staticmethod
+    def r2(result):
+        return [row for row in result if row[1] == "R2 security"][0]
+
+    def test_a_t2_non_sensitive_pr_with_the_label_fails(self):
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory", "security-block"),
+            reviews=[review("alice", "APPROVED")],
+        )
+        self.assertFalse(status(result)["R2 security"])
+        self.assertIn("security-block is set", self.r2(result)[2])
+
+    def test_a_clearance_line_does_not_outvote_the_label(self):
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory", "security-block"),
+            reviews=[review("alice", "APPROVED")],
+            comments=[comment(f"Security: no blocker at {HEAD}", login="sec", assoc="MEMBER")],
+        )
+        self.assertFalse(status(result)["R2 security"])
+
+    def test_a_blocked_comment_at_head_fails_without_the_label(self):
+        result = run(
+            labels=T3 + ("area:memory",),
+            reviews=two_seats(),
+            comments=[owner_row(), comment(f"Security: BLOCKED at {HEAD}", login="sec", assoc="MEMBER")],
+        )
+        self.assertFalse(status(result)["R2 security"])
+        self.assertIn("Security: BLOCKED", self.r2(result)[2])
+
+    def test_neither_label_nor_comment_keeps_the_historical_answer(self):
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory"),
+            reviews=[review("alice", "APPROVED")],
+        )
+        self.assertTrue(status(result)["R2 security"])
+        self.assertEqual(self.r2(result)[2], "n/a (not T3 + sensitive area)")
+
+
+class VoidScopeTests(unittest.TestCase):
+    """#455: `Security: void` clears only the head it names (or a bare one).
+
+    A void that names another sha must not erase a head-bound veto; otherwise
+    an authorised account could fail-open the gate with one comment about some
+    unrelated commit while the docs promise "a comment about another sha is
+    ignored".
+    """
+
+    labels = T3 + ("area:security",)
+
+    @staticmethod
+    def r2(result):
+        return [row for row in result if row[1] == "R2 security"][0]
+
+    def anchor(self, *comments):
+        return status(run(labels=self.labels, reviews=two_seats(), comments=list(comments)))["R2 security"]
+
+    def test_a_void_at_the_head_clears_a_clearance(self):
+        comments = [
+            owner_row(),
+            comment(f"Security: no blocker at {HEAD}", at="2026-01-01T00:01:00Z"),
+            comment(f"Security: void {HEAD}", at="2026-01-01T00:02:00Z"),
+        ]
+        self.assertIsNone(security_state(comments, HEAD))
+
+    def test_a_bare_void_clears_a_clearance(self):
+        comments = [
+            owner_row(),
+            comment(f"Security: no blocker at {HEAD}", at="2026-01-01T00:01:00Z"),
+            comment("Security: void", at="2026-01-01T00:02:00Z"),
+        ]
+        self.assertIsNone(security_state(comments, HEAD))
+
+    def test_a_void_at_another_sha_does_not_erase_a_head_veto(self):
+        comments = [
+            owner_row(),
+            comment(f"Security: no blocker at {HEAD}", at="2026-01-01T00:01:00Z"),
+            comment(f"Security: BLOCKED at {HEAD}", at="2026-01-01T00:02:00Z"),
+            comment(f"Security: void {OTHER}", at="2026-01-01T00:03:00Z"),
+        ]
+        self.assertIs(security_state(comments, HEAD), False)
+
+    def test_a_veto_at_another_sha_still_does_not_touch_the_head(self):
+        comments = [
+            owner_row(),
+            comment(f"Security: no blocker at {HEAD}", at="2026-01-01T00:01:00Z"),
+            comment(f"Security: BLOCKED at {OTHER}", at="2026-01-01T00:02:00Z"),
+        ]
+        self.assertTrue(security_state(comments, HEAD))
+
+    def test_a_void_at_a_short_sha_of_another_commit_does_not_erase_a_veto(self):
+        # 12-hex prefixes are the review convention here, so a void naming one
+        # is a comment about another sha, not a bare void.
+        comments = [
+            owner_row(),
+            comment(f"Security: BLOCKED at {HEAD}", at="2026-01-01T00:02:00Z"),
+            comment(f"Security: void at {OTHER[:12]}", at="2026-01-01T00:03:00Z"),
+        ]
+        self.assertIs(security_state(comments, HEAD), False)
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory"),
+            reviews=[review("alice", "APPROVED")],
+            comments=comments[1:],
+        )
+        self.assertFalse(status(result)["R2 security"])
+
+    def test_r2_still_fails_when_another_shas_void_follows_the_veto(self):
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory"),
+            reviews=[review("alice", "APPROVED")],
+            comments=[
+                comment(f"Security: BLOCKED at {HEAD}", login="sec", assoc="MEMBER",
+                        at="2026-01-01T00:01:00Z"),
+                comment(f"Security: void {OTHER}", login="sec", assoc="MEMBER",
+                        at="2026-01-01T00:02:00Z"),
+            ],
+        )
+        self.assertFalse(status(result)["R2 security"])
+        self.assertIn("Security: BLOCKED", self.r2(result)[2])
+
+    def test_a_short_prefix_clearance_at_the_head_counts(self):
+        # 12-hex prefixes are how this repo writes Security rows; a clearance
+        # at one must count on T3 + sensitive, not be dropped as "no comment".
+        comments = [
+            owner_row(),
+            comment(f"Security: no blocker at {HEAD[:12]}", at="2026-01-01T00:01:00Z"),
+        ]
+        self.assertIs(security_state(comments, HEAD), True)
+        result = run(labels=self.labels, reviews=two_seats(), comments=comments)
+        self.assertTrue(status(result)["R2 security"], self.r2(result)[2])
+
+    def test_a_short_prefix_veto_at_the_head_blocks(self):
+        comments = [
+            owner_row(),
+            comment(f"Security: BLOCKED at {HEAD[:12]}", at="2026-01-01T00:01:00Z"),
+        ]
+        self.assertIs(security_state(comments, HEAD), False)
+
+    def test_a_short_prefix_veto_blocks_a_t2_pr(self):
+        # #455's window: the comment alone must fail R2 before the label lands,
+        # and a 12-hex head reference is the normal way it is written here.
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory"),
+            reviews=[review("alice", "APPROVED")],
+            comments=[comment(f"Security: BLOCKED at {HEAD[:12]}",
+                              login="sec", assoc="MEMBER")],
+        )
+        self.assertFalse(status(result)["R2 security"])
+        self.assertIn("Security: BLOCKED", self.r2(result)[2])
+
+    def test_a_veto_at_a_short_sha_of_another_commit_does_not_touch_the_head(self):
+        comments = [
+            owner_row(),
+            comment(f"Security: no blocker at {HEAD}", at="2026-01-01T00:01:00Z"),
+            comment(f"Security: BLOCKED at {OTHER[:12]}", at="2026-01-01T00:02:00Z"),
+        ]
+        self.assertIs(security_state(comments, HEAD), True)
 
 
 class MalformedPayloadTests(unittest.TestCase):
