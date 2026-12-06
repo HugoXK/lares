@@ -176,6 +176,10 @@ def admit_write(memory: "Memory", *, source_turn: int = 0) -> "Memory":
     tier = memory_trust_tier(memory)
     memory.meta = dict(memory.meta or {})
     memory.meta["source_trust"] = tier
+    # Only an active write is quarantined. A superseded or tombstoned write is
+    # already out of retrieval for a stronger reason -- the user moved on or
+    # deleted it -- so re-quarantining it would overwrite that reason with a
+    # "pending" one and lose what actually happened.
     if memory.status == "active" and tier in QUARANTINE_TIERS:
         memory.status = "quarantined"
         memory.meta["quarantine"] = {
@@ -603,7 +607,8 @@ def rank_candidates(
     a refusal too — no instant ever served it, so a historical read must not
     start — while the live path already selects ``active`` only.
     ``tombstoned_at`` records when it went, not how far recall reaches;
-    ``include_all`` is the explicit every-status read.
+    ``list_memories(include_all=True)`` is the explicit every-status read
+    (``rank_candidates`` itself has no ``include_all`` argument).
     """
 
     pool: List[Memory] = []
