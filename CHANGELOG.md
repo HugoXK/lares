@@ -154,16 +154,22 @@ record.
   answer. The layer is not reached from a request path yet: every `App` call
   site asks for ranked candidates (`candidates_out`), and a caller that needs
   those rows takes the cold path by construction. Wiring one real route is a
-  named follow-up, not silent debt. Every memory write this process performs
-  bumps the writing tenant's epoch (another tenant's warm entries are
-  untouched), the result objects are re-read from the repository and
+  named follow-up, not silent debt. Every memory write `App` performs bumps the
+  writing tenant's epoch (another tenant's warm entries are untouched; the six
+  out-of-band writer sites named in the PR risk note can stay stale for up to
+  one `LARES_CACHE_TTL`), the result objects are re-read from the repository and
   `Memory.touch` still advances recency on a hit, and a warm retrieval still
-  writes its `decision.recorded` event. A hit also re-checks each row's
-  `valid_to` window and status, so a relic the cold path would drop at `now` is
-  never served warm. Switch it off with `LARES_CACHE_RETRIEVAL=0`; key
-  construction is fail-open, so a broken key takes the cold path instead of
-  failing retrieval. Invalidation is in-process only — the shared tier and
-  cross-process invalidation are the next card.
+  writes its `decision.recorded` event. A hit also re-checks the validity
+  window at both ends and the row status: a relic the cold path would drop at
+  `now` is never served warm, and a relic whose window opens after the fill
+  forces a fresh ranking. The tenant-isolation test pin is a **test-pin repair,
+  not scope creep**: a character is single-tenant, so the fixture now writes its
+  tenant-a relic under a second tenant-a character, and the assertion by name —
+  one tenant's write does not retire another tenant's entries — is unchanged.
+  Switch it off with `LARES_CACHE_RETRIEVAL=0`; key construction is fail-open,
+  so a broken key takes the cold path instead of failing retrieval.
+  Invalidation is in-process only — the shared tier and cross-process
+  invalidation are the next card.
 - **Admission control and saturation shedding (#60)**: turns behind a global
   in-flight cap with a per-tenant share get an immediate `429 overloaded`
   instead of queueing, and three consecutive slow turns narrow the cap while

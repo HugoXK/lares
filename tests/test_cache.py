@@ -733,8 +733,15 @@ class RetrievalCacheTests(unittest.TestCase):
 
         token = set_principal({"tenant_id": "tenant-a", "roles": ["user"]})
         try:
+            # A second character, so this write changes tenant-a's epoch but not
+            # the pool the shared query ranks: the subject here is epoch
+            # isolation, and a row that enters the pool would (correctly) miss
+            # for any tenant looking at that character (the opening-window pin).
+            other = app.create_character(
+                {"name": "Brann", "description": "A smith.", "greeting": "Hm."}
+            )
             app.create_memory(
-                character["id"],
+                other["id"],
                 {
                     "kind": "event",
                     "text": "Aurelia keeps the ledger.",
@@ -845,6 +852,49 @@ class RetrievalCacheTests(unittest.TestCase):
         second = app._retrieve_memories(character["id"], "main", "tea", now[0])
         self.assertEqual(len(calls), 2, "a warm hit skipped the validity-window check")
         self.assertNotIn(expired[0], [memory.id for memory in second])
+
+    def test_a_hit_never_omits_a_memory_whose_window_opens_after_the_fill(self):
+        """The mirror of the expiry test: a window that opens is not checked.
+
+        A relic with a future ``valid_from`` sits in the active pool but not in
+        the ranking, exactly as the cold path intends. When its window opens
+        after the fill, the cached ids cannot contain it; serving them anyway
+        would answer with a ranking the cold path no longer gives at that
+        instant. The entry records when it was filled, so a newly eligible row
+        sends the caller down the cold path while the entry is still inside
+        its TTL.
+        """
+
+        now = [1_800_000_000.0]
+        opens = now[0] + 100.0
+        app, character, _conversation = make_app(clock=lambda: now[0])
+        self._seed(app, character, ["I prefer tea over coffee"])
+        future = new_memory(
+            "event",
+            "tea with Miso every morning",
+            created_at=now[0],
+            branch_id="main",
+            valid_from=opens,
+            meta={"character_id": character["id"], "user_id": "keeper"},
+        )
+        app.repo.save_memory(future)
+        self._pin_cache_clock(app, now)
+        calls = self._count_passes(app)
+
+        first = app._retrieve_memories(character["id"], "main", "tea", now[0])
+        self.assertEqual(len(calls), 1, "the first query did not fill the layer")
+        self.assertNotIn(
+            future.id,
+            [memory.id for memory in first],
+            "a future relic leaked into the warm fill",
+        )
+
+        now[0] = opens + 10.0
+        second = app._retrieve_memories(character["id"], "main", "tea", now[0])
+        self.assertEqual(
+            len(calls), 2, "a warm hit skipped a window that opened after the fill"
+        )
+        self.assertIn(future.id, [memory.id for memory in second])
 
     def test_a_candidates_request_takes_the_cold_path_and_leaves_the_layer_empty(self):
         """Pin the call shape every App route uses as the cold path.
