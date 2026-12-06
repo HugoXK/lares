@@ -134,8 +134,13 @@ the header is neither read nor emitted.
 
 ### Bulk preview
 
-`POST /v1/memories/bulk/preview` names explicit ids (no filter language) and
-returns what a bulk patch or delete would change, without writing anything:
+`POST /v1/memories/bulk/preview` names explicit ids and returns what a bulk
+patch or delete would change, without writing anything. An optional `scope`
+(`conversation`, `character`, `user_profile`, `world`) or `scope_id` narrows
+the ids: one outside the requested scope is reported in `skipped` exactly like
+an invisible id, so the filter can never widen what the caller may read, and an
+unknown `scope` is a `400`. The signed token attests only the ids that
+survived, and the execute call replays them without re-running the filter:
 
 ```bash
 curl -s -X POST http://127.0.0.1:8787/v1/memories/bulk/preview \
@@ -145,8 +150,9 @@ curl -s -X POST http://127.0.0.1:8787/v1/memories/bulk/preview \
 
 - `ids` are at most 400 entries; at most 200 matched relics are previewed and
   the rest is reported with `"truncated": true`. Ids that are missing, not
-  `active`, or owned by a character the caller cannot see are listed in
-  `skipped` and never disclosed further.
+  `active`, owned by a character the caller cannot see, or outside the
+  requested `scope`/`scope_id` are listed in `skipped` and never disclosed
+  further.
 - `patch` accepts `text`, `importance` (0-1) and `pinned`; any other key is
   `400 invalid_request`.
 - The response carries `operation`, `matched`, `samples` (at most 20), `diffs`
