@@ -589,6 +589,39 @@ POSTGRES_V19_MEMORY_TRUST = (
     "ADD COLUMN IF NOT EXISTS index_version TEXT",
 )
 
+# #462 (P19b): the first durable fact of sharing — a relic names a scope it is
+# visible from, and the subject's consent for that visibility. The row carries
+# no text: the relic it points at already holds the body, and a second copy
+# would outlive a DSAR erase of the relic. ``target_scope`` is the same
+# ``"<scope>:<scope_id>"`` pair the retrieval side addresses (#463 reads it),
+# and the writer validates it, so a misspelt scope is a refused write rather
+# than a share nothing will ever see.
+#
+# No foreign key, deliberately: this repo keeps zero FKs (ADR 0011), and
+# ``delete_memory`` / DSAR erase delete these rows explicitly in the same
+# transaction as the relic they name. ``created_at`` is epoch seconds, matching
+# the other timeline columns; ``DOUBLE PRECISION`` is the one type name both
+# dialects accept without a per-adapter copy (SQLite gives it REAL affinity).
+#
+# The text is frozen once written: #224 hashes it into ``schema_migrations``,
+# so a reworded statement reports drift on every existing store.
+MEMORY_SHARES_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS memory_shares ("
+    "id TEXT PRIMARY KEY, "
+    "memory_id TEXT NOT NULL, "
+    "target_scope TEXT NOT NULL, "
+    "consent TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, "
+    "UNIQUE(memory_id, target_scope))"
+)
+MEMORY_SHARES_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_memory_shares_scope "
+    "ON memory_shares(target_scope)"
+)
+POSTGRES_V20_MEMORY_SHARES = (MEMORY_SHARES_TABLE_SQL, MEMORY_SHARES_INDEX_SQL)
+# SQLite runs one script; Postgres runs the same two statements one at a time.
+MIGRATION_V20_MEMORY_SHARES = ";\n".join(POSTGRES_V20_MEMORY_SHARES) + ";"
+
 # #224: the SQL each recorded version introduced, in execution order. A fresh
 # database records these digests; rows written before the column existed stay
 # NULL and report ``unverified``.
@@ -681,6 +714,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     ),
     18: POSTGRES_V18_LORE,
     19: POSTGRES_V19_MEMORY_TRUST,
+    20: POSTGRES_V20_MEMORY_SHARES,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -1356,7 +1390,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1469,6 +1503,14 @@ STEPS: Tuple[Migration, ...] = (
         POSTGRES_MIGRATION_STEPS[19],
         sqlite_up=_sqlite_up_v19,
         postgres_up=_backfill_v19_postgres,
+    ),
+    # #462 (P19b): additive table plus one index; the same two statements run
+    # on both dialects, so there is no per-adapter copy to drift.
+    Migration(
+        20,
+        "memory shares",
+        (MIGRATION_V20_MEMORY_SHARES,),
+        POSTGRES_V20_MEMORY_SHARES,
     ),
 )
 

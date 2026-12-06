@@ -45,6 +45,9 @@ ERASE_COVERED: Dict[str, str] = {
     "episodes": "episodes",
     "episode_memories": "episode_memories",
     "memory_patterns": "patterns",
+    # #462 (P19b): a share names one of the subject's relics, so it is reached
+    # through that relic and erased with it.
+    "memory_shares": "shares",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -209,6 +212,14 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "episode_memories": (
         "join rows between episodes and memories; both sides are already in the "
         "envelope as ids, so the pair adds no subject content (#14 P12a)"    ),
+    # #462: a share row is a consent record over a relic, and the relic's text
+    # already rides in the memories section; the envelope gains a share section
+    # with the read path that consumes it (#463) and the DSAR slice (#464).
+    "memory_shares": (
+        "consent rows naming a relic and a target scope, not a copy of the "
+        "relic: the memories section carries the text, and the pair is cleared "
+        "with the relic on erase (#462)"
+    ),
 }
 
 # Row-level export exemptions: a deliberate omission of *some rows* of a table
@@ -255,6 +266,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "episode_memories": (
         "episode_memories: erase clears them with the episodes they belong to; "
         "the ids alone are not a subject record (#14 P12a)"    ),
+    "shares": (
+        "memory_shares: erase clears them with the relic they name; the row "
+        "holds a scope and a consent state, not subject text (#462)"
+    ),
 }
 
 # #120 G2: the one payload an erased webhook delivery keeps. It names no field,
