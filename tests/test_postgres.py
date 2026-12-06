@@ -159,7 +159,7 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
         output = buffer.getvalue()
         self.assertEqual(code, 0, output)
         self.assertIn(f"'schema_version': {SCHEMA_VERSION}", output)
-        self.assertIn("'latest_version': 18", output)
+        self.assertIn(f"'latest_version': {SCHEMA_VERSION}", output)
         self.assertIn("'pending_steps': 0", output)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
         self.assertIn("'stats':", output)
