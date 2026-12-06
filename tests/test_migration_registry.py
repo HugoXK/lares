@@ -42,7 +42,7 @@ PINNED_DIGESTS = {
     16: "d2754794fd813b4390276df830b59db995009a9596aa8703ded0141a9640a37c",
     17: "1dba9b1b3203666418c650a5170d6d7ce13c72a3df9896770e669ef43fa24aee",
     18: "75c3a68e15ea724d30696f9e5652ee11062a63fd1ba8c745d002ba4a71f943c1",
-    19: "de84db607acb4c6b0591d5a3da96f6e2fc848f430a125ec21c425686d6e8a9f8",
+    19: "d539bef7669394b0b3be549efdda93e01627dcc3e6572fcd564fcdb0dcb3dc2f",
 }
 
 # The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
@@ -65,7 +65,7 @@ PINNED_POSTGRES_DIGESTS = {
     16: "658e39af8ef1d19cfa62465c83a0aa124b3252a6a64d1536b8bd6b835a3468eb",
     17: "2fe124adefb613110d72b085911ea917dc983709e968dcd0624b1a33a5355d18",
     18: "16e389576bf4359e80d4bfb33ccc9634df60e214d4125db6292da507cc26cc55",
-    19: "60205d9bc8a2844a3a39771af4c8d7dafb25655e076218031a4b1350d13f77d7",
+    19: "3f205072ee0eab4a26400a0bf1cffe6fa300cf9bef66d6be7fa6598a7f59632a",
 }
 
 
@@ -254,6 +254,9 @@ class MemoryTrustStepTests(unittest.TestCase):
         ({"scope": "user_profile", "user_id": "u1"}, "user_profile"),
         ({}, "character"),
         ({"scope": "conversation", "scope_id": "c2", "conversation_id": "c9"}, "conversation"),
+        # The ``ELSE character_id`` arm: a relic that names its character in
+        # ``meta`` but has no explicit scope_id must get that id, not ''.
+        ({"character_id": "ch1"}, "character"),
     )
 
     def test_the_backfill_agrees_with_memory_scope(self):
@@ -290,8 +293,80 @@ class MemoryTrustStepTests(unittest.TestCase):
             )
             self.assertEqual(row[0], expected, meta)
             self.assertEqual(row[0], memory_scope(record), meta)
-            if row[0] != "character":
-                self.assertEqual(row[1], memory_scope_id(record) or "", meta)
+            self.assertEqual(
+                row[1], memory_scope_id(record) or "", meta
+            )
+
+    def test_a_relic_written_after_the_migration_carries_its_derivation(self):
+        """The columns are written, not left to their defaults.
+
+        B1 of the review at 7d9600e: every insert path named a fixed column list
+        without the four new columns, so a post-v19 row took the defaults
+        (``character``/``''``/``extracted``/NULL) whatever its ``meta`` said and
+        was indistinguishable from a migrated row. The row a caller writes now
+        has to equal the derivation the readers still use.
+        """
+
+        from lares.memory import Memory, memory_scope, memory_scope_id
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        memory = Memory(
+            id="mem_new",
+            kind="fact",
+            text="a relic written today",
+            meta={
+                "conversation_id": "c1",
+                "source_trust": "imported",
+                "provenance_ref": "chat:c1:2",
+            },
+        )
+        repo.save_memory(memory)
+        row = repo._connection.execute(
+            "SELECT scope, scope_id, source_trust, provenance_ref FROM memories "
+            "WHERE id = ?",
+            ("mem_new",),
+        ).fetchone()
+        self.assertEqual(row[0], memory_scope(memory))
+        self.assertEqual(row[1], memory_scope_id(memory) or "")
+        self.assertEqual(row[2], "imported")
+        self.assertEqual(row[3], "chat:c1:2")
+
+    def test_an_embedding_written_after_the_migration_carries_its_identity(self):
+        from lares.memory import Memory
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        repo.save_memory(Memory(id="mem_vec", kind="fact", text="vector"))
+        repo.save_embedding("mem_vec", "hash-256", [0.1, 0.2, 0.3])
+        row = repo._connection.execute(
+            "SELECT embedding_dim, index_version FROM memory_embeddings "
+            "WHERE memory_id = ?",
+            ("mem_vec",),
+        ).fetchone()
+        self.assertEqual(row[0], 3)
+        self.assertEqual(row[1], "json")
+
+    def test_the_backfill_fills_the_embedding_dimension(self):
+        """An old vector's length is its dimension; the backfill must say so."""
+
+        from lares.memory import Memory
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        repo.save_memory(Memory(id="mem_old", kind="fact", text="old vector"))
+        repo.save_embedding("mem_old", "hash-256", [0.5] * 7)
+        repo.close()
+        self._undo_step_19()
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        row = repo._connection.execute(
+            "SELECT embedding_dim, index_version FROM memory_embeddings "
+            "WHERE memory_id = ?",
+            ("mem_old",),
+        ).fetchone()
+        self.assertEqual(row[0], 7)
+        self.assertEqual(row[1], "json")
 
     def test_step_19_can_be_replayed(self):
         """A database whose recorded version lags its schema must not die.

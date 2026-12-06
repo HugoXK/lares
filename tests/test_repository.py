@@ -2203,11 +2203,14 @@ class LoreEntriesMigrationTests(unittest.TestCase):
             part.strip() for part in step.statements[0].split(";") if part.strip()
         ]
         postgres_parts = list(migrations.POSTGRES_MIGRATION_STEPS[step.version])
-        # The two dialects may differ in exactly two documented ways - ``ADD
-        # COLUMN IF NOT EXISTS`` (SQLite has no such form) and the JSON path
-        # (``json_extract`` vs ``meta::jsonb``) - but never in how many
-        # statements run or which column each one touches, because a dropped
-        # statement is a silently half-migrated table.
+        # The two dialects may differ in exactly three documented ways - ``ADD
+        # COLUMN IF NOT EXISTS`` (SQLite has no such form), the JSON path
+        # (``json_extract`` vs ``meta::jsonb``) and each dialect's own way of
+        # measuring a stored JSON array (``json_array_length`` vs
+        # ``jsonb_array_length`` behind a validity guard, since Postgres casts
+        # where SQLite validates) - but never in how many statements run or
+        # which column each one touches, because a dropped statement is a
+        # silently half-migrated table.
         self.assertEqual(len(postgres_parts), len(sqlite_parts))
         for sqlite_sql, postgres_sql in zip(sqlite_parts, postgres_parts):
             if sqlite_sql.startswith("ALTER TABLE"):
@@ -2221,6 +2224,9 @@ class LoreEntriesMigrationTests(unittest.TestCase):
                 )
             elif sqlite_sql.startswith("UPDATE") and "json_extract" in sqlite_sql:
                 self.assertIn("jsonb", postgres_sql)
+            elif sqlite_sql.startswith("UPDATE memory_embeddings SET embedding_dim"):
+                self.assertIn("jsonb_array_length(vector::jsonb)", postgres_sql)
+                self.assertIn("json_array_length(vector)", sqlite_sql)
             elif sqlite_sql.startswith("UPDATE"):
                 self.assertEqual(sqlite_sql, postgres_sql)
             else:

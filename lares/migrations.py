@@ -595,6 +595,12 @@ _V19_MEMORY_TRUST_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_memories_trust ON memories(source_trust)",
     "ALTER TABLE memory_embeddings ADD COLUMN embedding_dim INTEGER",
     "ALTER TABLE memory_embeddings ADD COLUMN index_version TEXT",
+    # The vector is stored as a JSON array, so its length is the dimension: a
+    # NULL here would make an old row look like a vector of unknown size and
+    # force the reader to measure the JSON on every comparison, which is the
+    # thing the column exists to avoid.
+    "UPDATE memory_embeddings SET embedding_dim = json_array_length(vector) "
+    "WHERE embedding_dim IS NULL AND json_valid(vector)",
     "UPDATE memory_embeddings SET index_version = 'json' "
     "WHERE index_version IS NULL",
 )
@@ -641,6 +647,8 @@ POSTGRES_V19_MEMORY_TRUST = (
     "ADD COLUMN IF NOT EXISTS embedding_dim INTEGER",
     "ALTER TABLE memory_embeddings "
     "ADD COLUMN IF NOT EXISTS index_version TEXT",
+    "UPDATE memory_embeddings SET embedding_dim = jsonb_array_length(vector::jsonb) "
+    "WHERE embedding_dim IS NULL AND vector ~ '^\\s*\\['",
     "UPDATE memory_embeddings SET index_version = 'json' "
     "WHERE index_version IS NULL",
 )

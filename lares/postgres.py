@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
 
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
 from .errors import BadRequest
-from .memory import Memory
+from .memory import Memory, memory_scope, memory_scope_id, memory_trust_tier
 from .migrations import (
     POSTGRES_MIGRATION_STEPS,
     POSTGRES_V5_TABLE,
@@ -1107,6 +1107,10 @@ class PostgresRepository(SqliteRepository):
                 "superseded_by",
                 "temporal_confidence",
                 "tombstoned_at",
+                "scope",
+                "scope_id",
+                "source_trust",
+                "provenance_ref",
             ),
             "id",
             (
@@ -1133,6 +1137,14 @@ class PostgresRepository(SqliteRepository):
                 memory.superseded_by,
                 float(memory.temporal_confidence),
                 None if memory.tombstoned_at is None else float(memory.tombstoned_at),
+                memory_scope(memory),
+                str(memory_scope_id(memory) or ""),
+                memory_trust_tier(memory),
+                (
+                    None
+                    if memory.meta.get("provenance_ref") is None
+                    else str(memory.meta.get("provenance_ref"))
+                ),
             ),
         )
 
@@ -2097,15 +2109,25 @@ class PostgresRepository(SqliteRepository):
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
+        values = [float(value) for value in vector]
         self._upsert(
             "memory_embeddings",
-            ("memory_id", "model", "vector", "updated_at"),
+            (
+                "memory_id",
+                "model",
+                "vector",
+                "updated_at",
+                "embedding_dim",
+                "index_version",
+            ),
             "memory_id",
             (
                 memory_id,
                 model,
-                json.dumps([float(value) for value in vector]),
+                json.dumps(values),
                 time.time(),
+                len(values),
+                "json",
             ),
         )
 

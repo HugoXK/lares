@@ -40,7 +40,11 @@ record.
   one-time backfill that derives them from `meta` so an existing database keeps its
   meaning. A derivation cannot be indexed, cannot be `NOT NULL`, and changes when
   someone edits `meta`; retrieval orders by scope, so the column is the honest
-  home. `scope_id = ''` marks a row that predates any owning id.
+  home. Every write after the step derives the same values through the same
+  helpers, so a row written today is not left at the defaults and does not have
+  to be re-derived later; `embedding_dim` is the stored vector's length, so a
+  vector is comparable only to one of the same dimension. `scope_id = ''` marks
+  a row whose scope has no owning id. See ADR 0009.
 
 - **A rule whose subject is gone is visible instead of silently inert (#421)**:
   `GET /v1/memories/do-not-remember` returns `subject_present` per rule and the
