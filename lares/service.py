@@ -4070,7 +4070,15 @@ class App:
         roles = [str(role) for role in (principal.get("roles") or [])]
         if "admin" in roles:
             return None
-        if str(principal.get("mode") or "") in SERVICE_MODES:
+        mode = str(principal.get("mode") or "")
+        if mode in SERVICE_MODES:
+            return None
+        if not mode:
+            # No mode at all is not a person credential: the auth layer always
+            # mints one, so this is the tenant-scoped principal the cache and
+            # tenant tests use, and it claims no personhood to narrow. A stated
+            # mode we do not recognise is different and falls through to the
+            # person path below, so an unseen mode fails closed instead of open.
             return None
         subject = str(principal.get("sub") or "")
         if not subject:
