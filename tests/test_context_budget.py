@@ -83,6 +83,16 @@ class PlanTests(unittest.TestCase):
         self.assertFalse(by_name["history"]["truncated"])
         self.assertEqual(allocation.tokens_used, 52)
 
+        # The tighter budget is the review's probe: the capped section cannot
+        # fit whole, but it is already sanctioned to be shortened, so it takes
+        # the room left rather than being dropped and leaving the budget unspent.
+        tight = plan(sections, 40)
+        by_name = {item["name"]: item for item in tight.sections}
+        self.assertFalse(by_name["relics:a"]["dropped"])
+        self.assertEqual(by_name["relics:a"]["tokens"], 38)
+        self.assertTrue(by_name["history"]["dropped"])
+        self.assertEqual(tight.tokens_used, 40)
+
     def test_compressible_section_is_truncated_not_dropped(self):
         sections = sections_from_turn(
             system_text="You are Aurelia.",

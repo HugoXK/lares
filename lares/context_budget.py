@@ -229,8 +229,16 @@ def plan(
             record(section, text, cost)
             used += cost
             continue
-        if section.compressible and left > 0:
-            text = _truncate_to_tokens(section.text, left, calibration=calibration)
+        # A section the caller capped is already sanctioned to be shortened, so
+        # a cap that does not fit is truncated to the room left rather than
+        # dropped: at budget 40 a 50-token capped relic loses to nothing - the
+        # alternative is spending the room on a dearer section and leaving the
+        # rest of the budget unused, which is the failure this loop exists to
+        # avoid. A section nobody capped is only shortened when it says it is
+        # compressible.
+        if (section.compressible or section.max_tokens is not None) and left > 0:
+            room = left if section.max_tokens is None else min(left, int(section.max_tokens))
+            text = _truncate_to_tokens(section.text, room, calibration=calibration)
             tokens = estimate_tokens(text, calibration=calibration)
             allocation.compressed.append(section.name)
             record(section, text, tokens)
