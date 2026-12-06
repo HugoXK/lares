@@ -746,10 +746,30 @@ def retrieve_with_candidates(
     embeddings: Optional[Mapping[str, Sequence[float]]] = None,
     candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
     as_of: Optional[float] = None,
+    scopes: Optional[Iterable[str]] = None,
+    character_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
-    """Retrieve memories and return the full inspection payload with them."""
+    """Retrieve memories and return the full inspection payload with them.
+
+    ``scopes`` is the turn's own view of the store: when a caller names the
+    scopes it may read (and the owner ids those scopes are anchored to), the
+    pool is narrowed by ``filter_visible`` *before* ranking, so a relic from a
+    scope the turn did not ask for cannot occupy a ranking slot or reach the
+    prompt. Default ``None`` keeps every existing caller unchanged: the scope
+    is opt-in at the reader, not a silent change to what ``retrieve`` returns.
+    """
 
     pool = list(memories)
+    if scopes is not None:
+        pool = filter_visible(
+            pool,
+            scopes=scopes,
+            character_id=character_id,
+            conversation_id=conversation_id,
+            user_id=user_id,
+        )
     candidates = rank_candidates(
         pool,
         query,

@@ -25,6 +25,7 @@ from lares.memory import (
     new_memory,
     rank_candidates,
     resolve_scopes,
+    retrieve_with_candidates,
     visible_in_scope,
 )
 
@@ -194,3 +195,61 @@ class LeakTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReaderIsolationTests(unittest.TestCase):
+    """The predicate must be asked by the reader, not just available to it.
+
+    Round 1 of the review found the helpers had no production caller: the pool
+    went into ranking unfiltered, so a second conversation's secret came back in
+    this conversation's read. These tests go through ``retrieve_with_candidates``
+    - the function the service actually calls - and one of them through the
+    historical path, which had no scope test at all.
+    """
+
+    NOW = 1000.0
+
+    def setUp(self):
+        self.here = new_memory(
+            "fact", "the ledger password is hunter2",
+            meta={"conversation_id": "conv-1"}, created_at=900.0,
+        )
+        self.there = new_memory(
+            "fact", "the ledger password is hunter2",
+            meta={"conversation_id": "conv-2"}, created_at=900.0,
+        )
+
+    def test_a_second_conversations_relic_never_reaches_this_read(self):
+        selected, candidates = retrieve_with_candidates(
+            [self.here, self.there],
+            "ledger password",
+            self.NOW,
+            scopes=("conversation",),
+            conversation_id="conv-1",
+        )
+        self.assertEqual([memory.id for memory in selected], [self.here.id])
+        self.assertNotIn(
+            "conv-2", [row.get("scope_id") for row in candidates]
+        )
+
+    def test_the_historical_read_is_isolated_too(self):
+        selected, _ = retrieve_with_candidates(
+            [self.here, self.there],
+            "ledger password",
+            self.NOW,
+            scopes=("conversation",),
+            conversation_id="conv-1",
+            as_of=950.0,
+        )
+        self.assertEqual([memory.id for memory in selected], [self.here.id])
+
+    def test_a_read_without_scopes_is_unchanged(self):
+        # Compatibility is part of the design: no caller that passes no scope
+        # identity may start losing rows because this slice landed.
+        selected, _ = retrieve_with_candidates(
+            [self.here, self.there], "ledger password", self.NOW
+        )
+        self.assertEqual(
+            sorted(memory.id for memory in selected),
+            sorted([self.here.id, self.there.id]),
+        )
