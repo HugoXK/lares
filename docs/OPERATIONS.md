@@ -1299,6 +1299,25 @@ lares bench --suite controls
 pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
 subject's rules and DSAR export includes a `patterns` section.
 
+A rule is enforced against the subject that wrote it, so a rule whose subject no
+longer stores anything is inert: stored, listed, and unable to match. The listing
+says so. `GET /v1/memories/do-not-remember` returns `subject_present` per rule -
+true when the tenant still stores a conversation or a memory for that subject, or
+when it is the caller's own subject - and the tenant-wide `orphaned` and
+`subjects` counts. An operator who needs the whole tenant passes `all=true`
+(admin, `static` or `api_key`; a member gets `403 subject_mismatch`), which is
+the only way to see another subject's rules:
+
+```bash
+curl -s "$BASE_URL/v1/memories/do-not-remember?all=true" -H "Authorization: Bearer $TOKEN"
+# {"patterns":[{"id":"pat_...","user_id":"bob","subject_present":false,...}],
+#  "count":1,"subjects":1,"orphaned":1}
+```
+
+Reachability is computed at read time from `conversations` and `memories`, with no
+schema change and no background sweep: a rule flips back to `subject_present: true`
+as soon as its subject writes again.
+
 Admission runs at conversation creation and on every turn, before anything is
 stored: a principal that may not speak for the conversation's `user_id` gets
 `403 subject_mismatch` and nothing is written - no conversation row, no

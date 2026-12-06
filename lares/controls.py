@@ -23,6 +23,7 @@ from typing import (
     Optional,
     Sequence,
     Set,
+    Tuple,
 )
 
 from .memory import (
@@ -108,6 +109,55 @@ def pattern_owner(
         "subject_mismatch",
         f"principal '{subject}' may not own rules for '{requested}'",
     )
+
+
+def may_read_all_subjects(principal: Optional[Mapping[str, Any]]) -> bool:
+    """Whether this credential may list every rule in its tenant.
+
+    Same privileged set as ``pattern_owner``: an ``admin`` and the service modes
+    ``static``/``api_key``. A member may only ever see its own rules, and with
+    auth disabled (no principal) the deployment is single-operator by
+    construction, so the tenant view is allowed.
+    """
+
+    visitor = principal or {}
+    if not visitor:
+        return True
+    roles = visitor.get("roles") or []
+    return "admin" in roles or str(visitor.get("mode") or "") in _SERVICE_MODES
+
+
+def annotate_rule_reachability(
+    rules: Iterable[Mapping[str, Any]],
+    stored_subjects: Iterable[str],
+    caller_subject: Optional[str] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Mark each rule with whether its subject still exists in the tenant.
+
+    A rule is enforced against the subject that wrote it. When that subject has
+    no conversation and no memory any more, the rule is stored and listed but can
+    never match, and nothing said so. ``subject_present`` is a fact about the
+    stored data, not about the caller's privileges: an admin may write as any
+    subject, but that does not make an abandoned subject reachable. The one
+    exception is ``caller_subject``: the caller can write as itself right now, so
+    its own rule is enforceable even before a conversation exists, and a rule a
+    member has just created is not reported as abandoned.
+
+    Returns the annotated copies and the number of orphaned rules.
+    """
+
+    present = {str(subject) for subject in stored_subjects if subject}
+    if caller_subject:
+        present.add(str(caller_subject))
+    annotated: List[Dict[str, Any]] = []
+    orphaned = 0
+    for rule in rules:
+        row = dict(rule)
+        row["subject_present"] = str(rule.get("user_id") or "") in present
+        if not row["subject_present"]:
+            orphaned += 1
+        annotated.append(row)
+    return annotated, orphaned
 
 
 def normalize_pattern(text: str) -> str:

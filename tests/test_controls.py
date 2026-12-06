@@ -459,6 +459,75 @@ class PatternOwnerTests(unittest.TestCase):
         self.assertEqual(pattern_owner({}, ""), "keeper")
 
 
+class RuleReachabilityTests(unittest.TestCase):
+    """A rule whose subject stopped existing must be visible as inert (#421)."""
+
+    def setUp(self) -> None:
+        self.app = App()
+        self.character = self.app.create_character(
+            {"name": "Ada", "system_prompt": "You are Ada."}
+        )
+        self.admin = {
+            "sub": "root",
+            "mode": "session",
+            "roles": ["admin"],
+            "tenant_id": "default",
+        }
+        self.member = {
+            "sub": "alice",
+            "mode": "session",
+            "roles": ["member"],
+            "tenant_id": "default",
+        }
+        self.token = None
+
+    def tearDown(self) -> None:
+        reset_principal(self.token)
+
+    def as_principal(self, principal: dict) -> None:
+        self.token = set_principal(principal)
+
+    def rule_for(self, user_id: str, pattern: str = "tea") -> dict:
+        self.as_principal(self.admin)
+        return self.app.create_do_not_remember(
+            {"pattern": pattern, "user_id": user_id}
+        )["pattern"]
+
+    def test_a_rule_reports_whether_its_subject_still_exists(self) -> None:
+        self.rule_for("bob")
+        # No conversation, no memory: the rule is stored but inert.
+        listed = self.app.list_do_not_remember(all_subjects=True)
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["orphaned"], 1)
+        self.assertFalse(listed["patterns"][0]["subject_present"])
+        self.assertEqual(listed["subjects"], 1)
+
+        self.as_principal(self.admin)
+        self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "bob"}
+        )
+        listed = self.app.list_do_not_remember(all_subjects=True)
+        self.assertTrue(listed["patterns"][0]["subject_present"])
+        self.assertEqual(listed["orphaned"], 0)
+
+    def test_the_tenant_view_is_privileged(self) -> None:
+        self.rule_for("bob")
+        self.as_principal(self.member)
+        self.assertEqual(self.app.list_do_not_remember()["count"], 0)
+        with self.assertRaises(ApiError) as caught:
+            self.app.list_do_not_remember(all_subjects=True)
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(caught.exception.code, "subject_mismatch")
+
+    def test_own_listing_stays_owner_scoped_and_present(self) -> None:
+        self.as_principal(self.member)
+        self.app.create_do_not_remember({"pattern": "coffee"})
+        listed = self.app.list_do_not_remember()
+        self.assertEqual(listed["count"], 1)
+        self.assertTrue(listed["patterns"][0]["subject_present"])
+        self.assertEqual(listed["orphaned"], 0)
+
+
 class AdmissionOwnerTests(unittest.TestCase):
     """The write path asks the producer, so a rule can actually match."""
 

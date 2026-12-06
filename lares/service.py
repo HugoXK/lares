@@ -72,7 +72,9 @@ from .controls import (
     UNDO_POLICY_VERSION,
     UNDO_WINDOW_SECONDS,
     PatternOwnerError,
+    annotate_rule_reachability,
     match_topic,
+    may_read_all_subjects,
     normalize_pattern,
     pattern_matches,
     pattern_owner,
@@ -733,6 +735,15 @@ class App:
             return int(raw)
         except (TypeError, ValueError):
             raise ApiError(400, "bad_request", f"{key} must be an integer")
+
+    @staticmethod
+    def _query_flag(query: Dict[str, List[str]], key: str) -> bool:
+        raw = str(query.get(key, ["false"])[0]).strip().lower()
+        if raw in {"", "0", "false", "no"}:
+            return False
+        if raw in {"1", "true", "yes"}:
+            return True
+        raise ApiError(400, "bad_request", f"{key} must be a boolean")
 
     # ------------------------------------------------------------ chat helpers
     def _history(
@@ -4830,12 +4841,53 @@ class App:
             "decision_id": decision_id,
         }
 
-    def list_do_not_remember(self, limit: int = MAX_DO_NOT_REMEMBER) -> Dict[str, Any]:
-        owner = self._pattern_owner()
-        rows = self.repo.list_memory_patterns(
-            tenant_id=current_tenant(), user_id=owner, limit=limit
+    def _stored_subjects(self) -> List[str]:
+        """Every subject this tenant still stores a conversation or memory for.
+
+        Reachability is a property of the data, so it is read from the rows that
+        enforce it: a conversation's ``user_id`` and a memory's ``meta.user_id``.
+        Tenant-wide on purpose - a rule's subject may have written in a
+        character the caller never talks to.
+        """
+
+        tenant = current_tenant()
+        owners: List[str] = [
+            str(item.get("user_id") or "")
+            for item in self.repo.list_conversations(None, tenant_id=tenant)
+        ]
+        for character in self.repo.list_characters(tenant_id=tenant):
+            for memory in self.repo.list_memories(character["id"]):
+                owners.append(str(memory.meta.get("user_id") or ""))
+        return owners
+
+    def list_do_not_remember(
+        self, limit: int = MAX_DO_NOT_REMEMBER, all_subjects: bool = False
+    ) -> Dict[str, Any]:
+        if all_subjects:
+            if not may_read_all_subjects(current_principal()):
+                raise ApiError(
+                    403,
+                    "subject_mismatch",
+                    "principal may not list every subject's rules",
+                )
+            rows = self.repo.list_memory_patterns(
+                tenant_id=current_tenant(), limit=limit
+            )
+        else:
+            rows = self.repo.list_memory_patterns(
+                tenant_id=current_tenant(), user_id=self._pattern_owner(), limit=limit
+            )
+        annotated, orphaned = annotate_rule_reachability(
+            rows,
+            self._stored_subjects(),
+            caller_subject=str(current_principal().get("sub") or ""),
         )
-        return {"patterns": rows, "count": len(rows)}
+        return {
+            "patterns": annotated,
+            "count": len(annotated),
+            "subjects": len({str(row.get("user_id") or "") for row in annotated}),
+            "orphaned": orphaned,
+        }
 
     def delete_do_not_remember(self, pattern_id: str) -> Dict[str, Any]:
         owner = self._pattern_owner()
@@ -5963,7 +6015,8 @@ class App:
 
             if method == "GET" and parts == ["v1", "memories", "do-not-remember"]:
                 return 200, self.list_do_not_remember(
-                    limit=self._query_int(query, "limit", MAX_DO_NOT_REMEMBER)
+                    limit=self._query_int(query, "limit", MAX_DO_NOT_REMEMBER),
+                    all_subjects=self._query_flag(query, "all"),
                 )
 
             if method == "POST" and parts == ["v1", "memories", "do-not-remember"]:
