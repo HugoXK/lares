@@ -556,6 +556,22 @@ class VoidScopeTests(unittest.TestCase):
         ]
         self.assertTrue(security_state(comments, HEAD))
 
+    def test_a_void_at_a_short_sha_of_another_commit_does_not_erase_a_veto(self):
+        # 12-hex prefixes are the review convention here, so a void naming one
+        # is a comment about another sha, not a bare void.
+        comments = [
+            owner_row(),
+            comment(f"Security: BLOCKED at {HEAD}", at="2026-01-01T00:02:00Z"),
+            comment(f"Security: void at {OTHER[:12]}", at="2026-01-01T00:03:00Z"),
+        ]
+        self.assertIs(security_state(comments, HEAD), False)
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory"),
+            reviews=[review("alice", "APPROVED")],
+            comments=comments[1:],
+        )
+        self.assertFalse(status(result)["R2 security"])
+
     def test_r2_still_fails_when_another_shas_void_follows_the_veto(self):
         result = run(
             labels=("risk:T2", "state:merge-ready", "area:memory"),
