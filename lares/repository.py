@@ -6275,15 +6275,17 @@ class SqliteRepository:
             ),
             # #462: a grant is a permission on a relic, never a copy of it, so
             # it is deleted before the relic is: a share left pointing at a
-            # deleted memory would be a permission with nothing behind it. The
-            # grantee's own grants go too - the erase is of the person, and
-            # "who else may read my relics" is that person's data.
+            # deleted memory would be a permission with nothing behind it. Both
+            # sides of the grant are the erased person's data - the grants they
+            # received and "who else may read my relics" - so a share naming
+            # them as grantee or as grantor goes too.
             (
                 "shares",
                 "DELETE FROM memory_shares WHERE "
-                "(grantee_kind = 'user' AND grantee_id = ?) OR memory_id IN "
+                "(grantee_kind = 'user' AND grantee_id = ?) OR granted_by = ? "
+                "OR memory_id IN "
                 "(SELECT id FROM memories WHERE json_extract(meta, '$.user_id') = ?)",
-                (user_id, user_id),
+                (user_id, user_id, user_id),
             ),
             (
                 "memories",

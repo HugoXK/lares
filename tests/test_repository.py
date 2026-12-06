@@ -1466,7 +1466,7 @@ class ShareContract:
         # tests still starts from a tenant no other test has written.
         return "t_" + self.id().rsplit(".", 1)[-1]
 
-    def seed_relic(self, tenant: str, memory_id: str) -> str:
+    def seed_relic(self, tenant: str, memory_id: str, user_id: str = "u1") -> str:
         """A relic in ``tenant``: a grant must name something that exists."""
 
         character_id = "lar_" + memory_id
@@ -1485,7 +1485,7 @@ class ShareContract:
                 "a relic that may be granted",
                 id=memory_id,
                 created_at=1.0,
-                meta={"character_id": character_id, "user_id": "u1"},
+                meta={"character_id": character_id, "user_id": user_id},
             )
         )
         return character_id
@@ -1583,6 +1583,39 @@ class ShareContract:
                 granted_by="u1",
                 now=3.0,
             )
+
+    def test_erasing_a_subject_removes_the_grants_they_made(self):
+        # #477 erase parity: ADR 0011 says the erased subject's shares go with
+        # them. In-memory already dropped the grants the subject made on
+        # another owner's relic; the SQL adapters kept that row, so the same
+        # erase left one permission behind there and none in memory.
+        tenant = self.share_tenant()
+        self.seed_relic(tenant, "mem_other_owner", user_id="u2")
+        self.repo.grant_share(
+            tenant_id=tenant,
+            memory_id="mem_other_owner",
+            grantee_kind="character",
+            grantee_id="c2",
+            granted_by="u1",
+            now=1.0,
+        )
+        self.repo.grant_share(
+            tenant_id=tenant,
+            memory_id="mem_other_owner",
+            grantee_kind="user",
+            grantee_id="u1",
+            granted_by="u2",
+            now=2.0,
+        )
+        erased = self.repo.hard_delete_user_data("u1")
+        self.assertGreaterEqual(erased.get("shares", 0), 1)
+        # The relic is another owner's, so it survives; only the grants go.
+        self.assertIsNotNone(
+            self.repo.get_memory("mem_other_owner", tenant_id=tenant)
+        )
+        self.assertEqual(
+            self.repo.list_shares(tenant_id=tenant, include_revoked=True), []
+        )
 
     def test_a_grant_is_listed_for_its_grantee_and_its_tenant(self):
         tenant = self.share_tenant()
