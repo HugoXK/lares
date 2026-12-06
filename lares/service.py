@@ -27,6 +27,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     Iterator,
     List,
     Mapping,
@@ -1010,11 +1011,18 @@ class App:
         max_chars: int = 800,
         candidates_out: Optional[List[Dict[str, Any]]] = None,
         record: bool = True,
+        conversation_id: Optional[str] = None,
+        scopes: Optional[Iterable[str]] = None,
     ) -> List[Any]:
         """Retrieve with the hybrid keyword + vector score.
 
         ``candidates_out`` receives the ranked rows for citations; an
         out-parameter keeps the benchmark harness's override in the path.
+        ``conversation_id`` is the turn's own conversation: when it is given
+        together with ``scopes``, the reader drops relics that belong to another
+        conversation before ranking, so a word said in one conversation cannot
+        come back in another's answer. Both default to ``None``, which keeps the
+        pool exactly as wide as it was before this parameter existed.
         ``record=False`` skips the ``turn_retrievals`` snapshot for callers
         that have no chat turn (the HTTP retrieval route).
 
@@ -1099,6 +1107,9 @@ class App:
                 query_embedding=query_embedding,
                 embeddings=embeddings,
                 as_of=now,
+                scopes=scopes,
+                character_id=character_id,
+                conversation_id=conversation_id,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -2756,6 +2767,8 @@ class App:
             context["text"],
             now,
             candidates_out=candidates,
+            conversation_id=conversation_id,
+            scopes=SCOPES,
         )
         with usage_context(
             tenant_id=current_tenant(),
@@ -3008,6 +3021,8 @@ class App:
                 context["text"],
                 now,
                 candidates_out=candidates,
+                conversation_id=conversation_id,
+                scopes=SCOPES,
             )
 
         streamer = getattr(self.gateway, "stream_reply", None)
@@ -3537,6 +3552,8 @@ class App:
                 context["text"],
                 now,
                 candidates_out=candidates,
+                conversation_id=conversation_id,
+                scopes=SCOPES,
             )
         engine = self._engine_name()
         trace.set(
@@ -3786,6 +3803,8 @@ class App:
                     user_text,
                     self.now(),
                     candidates_out=candidates,
+                    conversation_id=conversation_id,
+                    scopes=SCOPES,
                 )
                 with usage_context(
                     tenant_id=current_tenant(),

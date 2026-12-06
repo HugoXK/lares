@@ -568,3 +568,61 @@ class CitationScopeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConversationScopeTests(unittest.TestCase):
+    """A conversation's relic must not come back in another conversation's read.
+
+    The library helper was proven by `#453`; this is the same guarantee asked
+    through `Service.post_message`, which is where a leak would actually reach a
+    reply.
+    """
+
+    def setUp(self):
+        self.gateway = SpyGateway()
+        self.app = App(gateway=self.gateway)
+        character = self.app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        self.character = character
+        self.here = self.app.create_conversation({"character_id": character["id"]})
+        self.there = self.app.create_conversation({"character_id": character["id"]})
+
+    def _save(self, conversation, text):
+        memory = new_memory(
+            "fact",
+            text,
+            branch_id="main",
+            meta={
+                "character_id": self.character["id"],
+                "conversation_id": conversation["id"],
+            },
+        )
+        self.app.repo.save_memory(memory)
+        return memory
+
+    def test_a_second_conversations_relic_never_reaches_the_reply(self):
+        secret = self._save(self.there, "the ledger password is hunter2")
+        self.app.post_message(self.here["id"], {"text": "what is the ledger password?"})
+        seen = [
+            memory.id
+            for call in self.gateway.calls
+            for memory in call["memories"]
+        ]
+        self.assertNotIn(secret.id, seen)
+
+    def test_this_conversations_relic_still_reaches_the_reply(self):
+        mine = self._save(self.here, "the ledger password is hunter2")
+        self.app.post_message(self.here["id"], {"text": "what is the ledger password?"})
+        seen = [
+            memory.id
+            for call in self.gateway.calls
+            for memory in call["memories"]
+        ]
+        self.assertIn(mine.id, seen)
