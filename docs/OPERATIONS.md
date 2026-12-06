@@ -1215,6 +1215,87 @@ Run it locally:
 PR_BODY="$(cat body.md)" python3 scripts/check_evidence_bundle.py --required 329
 ```
 
+## The `merge-gate` status check
+
+`.github/workflows/merge-gate.yml` runs `scripts/merge_gate.py` on every event
+that can change a merge verdict: a push, a review submitted or dismissed, a
+label change, a draft toggle, and a comment created, edited or deleted (`R2`
+and `R3` read comments, so a later `Security: void` must invalidate the earlier
+green). It reads the PR through the REST API and prints one `PASS`/`FAIL` line
+per rule, then `MERGE-GATE PASS|FAIL at <sha>`:
+
+The gate script that runs must be the one at the pull request's **base** commit,
+never the pull request's own copy: a PR that edits `scripts/merge_gate.py` must
+change nothing about the run that gates it, or the required check certifies
+itself. `.github/workflows/merge-gate.yml:29-34` has exactly one checkout and it
+names no ref, so today the job runs the script and the tier policy from the pull
+request's merge ref. That gap is not only "delete the job": a PR that **keeps**
+the `merge-gate` job and the workflow file name and replaces the step body with
+`run: exit 0`, or that rewrites `scripts/merge_gate.py` and lets the job run it,
+reports the required context green while the shipped gate never evaluated the
+PR. Deleting the job outright is the other, louder variant, and it leaves the
+required check unreported — blocked, never green. The checkout that closes the
+substitution gap (resolving the PR's base commit through the API, checking that
+commit out, and running the file from it) ships in the follow-up pull request;
+until it lands, the exposure is tracked there rather than waived here. The base
+checkout also supplies the tier policy
+(`.github/agent/review-policy.json`; `MERGE_GATE_POLICY` overrides the path):
+when the file is absent the documented defaults below apply, and when it is
+malformed or unreadable the run fails closed with `FAIL R0 input:`.
+
+- `R1 seats` - the tier is exactly one of the documented, case-sensitive
+  labels `risk:T1`, `risk:T2`, `risk:T3`; no risk label, an unknown one or two
+  of them fails closed as undecidable. Every tier needs at least one
+  `APPROVED` review at the head sha from a repo owner, member or collaborator
+  (`MERGE_GATE_ALLOWLIST` or the policy's `seatLogins` may name further
+  logins); missing or unknown associations never count. `risk:T3` needs two
+  declared seats: two distinct accounts, or one account (this repo's review
+  seats share `HugoXK-bot`) declaring distinct seats in the verdict body
+  (`Seat: 1 of 2` and `Seat: 2 of 2`; a differing `Reviewer:` line also
+  separates seats). The base policy's `t3Seats` overrides the default of two.
+- `R2 security` - `risk:T3` plus `area:security|auth|secrets|deploy` needs an
+  explicit clearance from an authorised account naming the full head sha:
+  `Security: no blocker at <sha>` or `Security: CLEAR at <sha>`. A veto
+  (`Security: BLOCKED at <sha>`), any other phrasing and `Security: void`
+  supersede an earlier clearance; a comment about another sha is ignored.
+- `R3 owner` - `risk:T3` needs an Owner row naming the head sha from the repo
+  owner (`author_association: OWNER`) or a login in `MERGE_GATE_OWNER_LOGINS`,
+  in either documented form: the delegated `Owner approval — <head sha> — by
+  ...` and the canonical `Owner approval — <head sha> at <ISO>`. A member with
+  write access cannot write it, and short prefixes or other shas do not count.
+- `R4 ordering` - a `CHANGES_REQUESTED` at the head sha after the newest
+  `APPROVED` at that sha fails. Only an authorised reviewer's change request
+  counts, so an outside account cannot pin a PR red.
+- `R5 state` - not draft, has `state:merge-ready`, lacks `state:hold`.
+
+Every rule that reads a review requires it to bind the head: its `commit_id`
+equals the head, its body's `Verdict: ... at <sha>` line (when present) names
+the same sha, and its `submitted_at` is not before the head commit's committer
+date. `commit_id` is mutable - a review can be retargeted to a newer commit -
+while the body claim and the submission date are not.
+
+Every payload is validated before the rules run: a missing or unparseable
+required field (review state, commit id, `submitted_at` - reviews have no
+fallback to `created_at` - login, label name, the `draft`/`merged` flags, the
+head commit payload) prints `FAIL R0 input:` and exits non-zero, on a merged PR
+too. An API error prints `FAIL R0 api:`, and a run that cannot start (no
+`GITHUB_TOKEN`) prints `FAIL R0 config:`; both exit non-zero. There is no path
+that treats unreadable data as a pass.
+
+A merged PR has no labels left to gate, so `R5 state` prints
+`n/a (merged; nothing left to gate)` and the run exits 0 when `R1`-`R4` pass;
+an open PR keeps the draft/`state:merge-ready`/`state:hold` rule. Exit status
+is 0 only when all five pass. The check is inert until the
+repository ruleset adds `merge-gate` as a required status check; adding it to the
+required list before this workflow exists on `main` blocks every PR with
+"Expected — Waiting for status to be reported", so promote the workflow first.
+
+Run it locally:
+
+```sh
+GITHUB_TOKEN=... python3 scripts/merge_gate.py --repo HugoXK/lares --pr 123
+```
+
 ## Memory controls (P17)
 
 Users need to correct memory in bulk, forget a topic, and stop a fact from being

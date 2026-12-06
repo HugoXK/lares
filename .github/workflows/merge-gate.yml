@@ -1,0 +1,38 @@
+name: Merge gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, dismissed]
+  # R2/R3 read comments, so posting, editing or deleting one must re-evaluate:
+  # a "Security: void" after the last run has to invalidate that run's green.
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+concurrency:
+  group: merge-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge-gate:
+    name: merge-gate
+    # A comment on a merged/closed issue is not a PR; a fork PR is not gated here.
+    if: >-
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
+      || (github.event_name != 'issue_comment' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Evaluate the five merge rules
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/merge_gate.py --repo "$GITHUB_REPOSITORY" --pr "${{ github.event.pull_request.number || github.event.issue.number }}"
