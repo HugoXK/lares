@@ -12,11 +12,16 @@ The API reader is injectable (``fetcher``) so the tests never touch network.
 Every payload the rules read is validated first: a missing or unparseable
 required field is a FAIL, never a silently skipped item.
 
-The workflow executes this file from the pull request's **base commit**, not
-from the merge ref, so a PR cannot certify itself by editing the gate. The
-tier's seat count comes from the base copy of ``review-policy.json`` when that
-file exists (``MERGE_GATE_POLICY`` overrides the path); the label defaults
-apply when it does not.
+The workflow that runs this file does not yet check out the pull request's
+**base commit**: `.github/workflows/merge-gate.yml:29-34` has one unreferenced
+checkout, so until the follow-up (#429) lands the job runs the copy at the
+merge ref and a PR that edits this file is certified by its own copy. This is
+stated rather than assumed away: the required-check plumbing ships first so the
+check cannot be silently missing, and the base checkout that makes this file
+trustworthy ships in that follow-up, with the exposure recorded in
+``docs/OPERATIONS.md``. The tier's seat count comes from ``review-policy.json``
+at whatever ref the job checked out (``MERGE_GATE_POLICY`` overrides the path);
+the label defaults apply when the file is absent.
 """
 
 from __future__ import annotations

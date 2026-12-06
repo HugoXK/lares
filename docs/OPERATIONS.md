@@ -1227,13 +1227,18 @@ per rule, then `MERGE-GATE PASS|FAIL at <sha>`:
 The gate script that runs must be the one at the pull request's **base** commit,
 never the pull request's own copy: a PR that edits `scripts/merge_gate.py` must
 change nothing about the run that gates it, or the required check certifies
-itself. The checkout that enforces this (resolving the PR's base commit through
-the API and checking that commit out) ships in the follow-up pull request; until
-it lands, the job runs the copy at the pull request's merge ref, and that
-exposure is tracked there rather than waived here. The workflow file itself is
-supplied by the platform from the PR's merge ref, so a PR that deletes this job
-leaves the required check unreported (blocked, never green). The base checkout
-also supplies the tier policy
+itself. `.github/workflows/merge-gate.yml:29-34` has exactly one checkout and it
+names no ref, so today the job runs the script and the tier policy from the pull
+request's merge ref. That gap is not only "delete the job": a PR that **keeps**
+the `merge-gate` job and the workflow file name and replaces the step body with
+`run: exit 0`, or that rewrites `scripts/merge_gate.py` and lets the job run it,
+reports the required context green while the shipped gate never evaluated the
+PR. Deleting the job outright is the other, louder variant, and it leaves the
+required check unreported — blocked, never green. The checkout that closes the
+substitution gap (resolving the PR's base commit through the API, checking that
+commit out, and running the file from it) ships in the follow-up pull request;
+until it lands, the exposure is tracked there rather than waived here. The base
+checkout also supplies the tier policy
 (`.github/agent/review-policy.json`; `MERGE_GATE_POLICY` overrides the path):
 when the file is absent the documented defaults below apply, and when it is
 malformed or unreadable the run fails closed with `FAIL R0 input:`.
