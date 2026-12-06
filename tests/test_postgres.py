@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 import test_outbox
 from test_outbox import AdapterFailureContract, event
-from test_repository import RepositoryContract
+from test_repository import RepositoryContract, ShareContract
 
 from lares.errors import BadRequest
 from lares.postgres import (
@@ -103,7 +103,7 @@ class _FaultyConnection:
 @unittest.skipUnless(
     DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
 )
-class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
+class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
     def make_repo(self):
         from lares.postgres import PostgresRepository
 

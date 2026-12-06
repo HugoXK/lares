@@ -205,7 +205,7 @@ class SchemaVersionTests(unittest.TestCase):
             # #235 bumped the ladder to v10, #20 to v12, #7 P05a-2 to v13,
             # #397 to v17 and #31 to v18; keep the pin exact so a later step
             # must extend it deliberately, and keep v9's tables checked.
-            self.assertEqual(SCHEMA_VERSION, 19)
+            self.assertEqual(SCHEMA_VERSION, 20)
             self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             names = {
                 row["name"]
