@@ -6,13 +6,19 @@ The first public release will be `0.1.0`. Until then this section is the working
 record.
 
 - **Untrusted text is wrapped in data delimiters before extraction (#21, P18a-2)**:
-  `lares/untrusted.py` generates a per-payload sentinel, escapes sentinel-shaped
+  `lares/untrusted.py` generates a per-payload sentinel and escapes sentinel-shaped
   sequences so content cannot close the block early (including a payload that
-  echoes an earlier block's token), and prefixes instruction-shaped lines so a
-  payload cannot impersonate a role marker, a special token, or a markdown
-  instruction heading. `extraction_payload()` carries the "this block is data"
-  rule with the block. A six-sample red-team fixture reports attack success
-  `0/6` against `6/6` for raw passthrough. No schema change: this slice owns the
+  echoes an earlier block's token). It prefixes instruction-shaped lines, and a
+  role marker or special token counts anywhere in the line, also when a BOM or
+  zero-width character hides it, so a payload cannot impersonate a role marker,
+  a special token, or a markdown instruction heading. `extraction_payload()`
+  carries the "this block is data" rule with the block. A red-team fixture with
+  six injections and three hardening samples reports attack success `0/9`
+  against `9/9` for raw passthrough, judged by an oracle written independently of
+  the module's own classifier. This is a prompt-level boundary: the backslash
+  inserted into a forged sentinel is cosmetic to a tokenizer, the per-payload
+  nonce is the unforgeable part, and the escape prefix is a visible quotation
+  marker rather than a silent rewrite. No schema change: this slice owns the
   delimiter primitive; quarantine and trust weights follow with v19.
 
 - **A do-not-remember rule is owned by its principal, not by the request
