@@ -392,6 +392,7 @@ python3 -m lares serve --port 8787
 | `lares trace show <conversation>:<turn>` | 读取单轮对话的脱敏链路追踪 |
 | `lares audit traces` | span 覆盖率、缺失 span、孤儿抽取与保留期滞后 |
 | `lares audit retrieval --turn <id>` | 单轮引用候选的精确评分明细 |
+| `lares audit turn <id>` | 单轮存储记录及其检索快照 |
 | `lares audit memory --user <id>` | 每一次记忆写入、删除、撤销与操作者 |
 | `lares bench --suite controls` | 主题遗忘精确率、撤销与规则匹配门槛 |
 

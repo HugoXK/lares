@@ -485,6 +485,7 @@ keyboard-navigable, holds at 375 px and respects `prefers-reduced-motion`.
 | `lares trace show <conversation>:<turn>` | read one turn's redacted provenance trace |
 | `lares audit traces` | span coverage, missing spans, orphans, retention lag |
 | `lares audit retrieval --turn <id>` | exact score breakdown for one turn's citations |
+| `lares audit turn <id>` | one turn's stored record plus the retrieval snapshot behind it |
 | `lares audit decisions` | the decision journal: one 13-field record per memory write, retrieval, and safety refusal |
 | `lares audit mcp` | tool, tenant, latency, and result count for MCP calls |
 | `lares audit memory --user <id>` | every memory edit, deletion, undo, and actor |

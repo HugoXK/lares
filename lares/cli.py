@@ -1654,6 +1654,47 @@ def _episodes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _render_retrieval_snapshot(
+    retrieval: Dict[str, Any], trace: Optional[Dict[str, Any]]
+) -> str:
+    """Render the score-breakdown block shared by the two audit commands."""
+
+    lines = [
+        f"query hash  {retrieval['query_hash']}",
+        f"prompt hash {(trace or {}).get('prompt_hash') or '-'}",
+        "candidates  {} (selected {}, truncated {})".format(
+            retrieval["candidate_count"],
+            retrieval["selected_count"],
+            "yes" if retrieval["truncated"] else "no",
+        ),
+    ]
+    for candidate in retrieval["candidates"]:
+        marker = "*" if candidate["selected"] else " "
+        components = candidate.get("components") or {}
+        lines.append(
+            "{} {:>2} {:<12} score={:.4f} jaccard={:.3f} dense={} trust={:.2f} {}{}".format(
+                marker,
+                candidate["rank"],
+                candidate["memory_id"],
+                float(candidate.get("score") or 0.0),
+                float(components.get("jaccard") or 0.0),
+                (
+                    "n/a"
+                    if components.get("dense") is None
+                    else "{:.3f}".format(float(components["dense"]))
+                ),
+                float(components.get("trust") or 0.0),
+                candidate.get("reason") or "",
+                (
+                    ""
+                    if candidate.get("dropped_reason") is None
+                    else " [dropped: " + str(candidate["dropped_reason"]) + "]"
+                ),
+            )
+        )
+    return "\n".join(lines)
+
+
 def _audit_retrieval(args: argparse.Namespace) -> int:
     """Print the exact retrieval snapshot behind one turn."""
 
@@ -1681,39 +1722,66 @@ def _audit_retrieval(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(f"turn        {retrieval['turn_id']}")
-    print(f"query hash  {retrieval['query_hash']}")
-    print(f"prompt hash {(trace or {}).get('prompt_hash') or '-'}")
-    print(
-        "candidates  {} (selected {}, truncated {})".format(
-            retrieval["candidate_count"],
-            retrieval["selected_count"],
-            "yes" if retrieval["truncated"] else "no",
+    print(_render_retrieval_snapshot(retrieval, trace))
+    return 0
+
+
+def _audit_turn(args: argparse.Namespace) -> int:
+    """Print one turn's stored record and the retrieval snapshot behind it.
+
+    The record is the tenant-filtered ``turn_traces`` row; the snapshot is the
+    ``turn_retrievals`` row for the same turn id with ``prompt_hash`` and
+    ``trace_id`` joined from the record. Both reads carry the requested
+    tenant, so a missing turn and another tenant's turn fail the same way and
+    no memory body crosses the tenant boundary.
+    """
+
+    from .config import Config
+    from .factory import build_repository
+    from .memory import resolve_candidate_text
+    from .tracing import render_trace
+
+    repository = build_repository(Config.from_env())
+    try:
+        trace = repository.get_turn_trace(args.turn, tenant_id=args.tenant)
+        if trace is None:
+            print(
+                f"error: turn not found in tenant {args.tenant}",
+                file=sys.stderr,
+            )
+            return 2
+        retrieval = repository.get_turn_retrieval(
+            args.turn, tenant_id=args.tenant
         )
-    )
-    for candidate in retrieval["candidates"]:
-        marker = "*" if candidate["selected"] else " "
-        components = candidate.get("components") or {}
+        if retrieval is not None:
+            retrieval = dict(retrieval)
+            if "candidates" in retrieval:
+                retrieval["candidates"] = resolve_candidate_text(
+                    repository,
+                    retrieval.get("candidates") or [],
+                    tenant_id=args.tenant,
+                )
+            retrieval["prompt_hash"] = trace.get("prompt_hash")
+            retrieval["trace_id"] = trace.get("trace_id")
+    finally:
+        repository.close()
+    if args.json:
         print(
-            "{} {:>2} {:<12} score={:.4f} jaccard={:.3f} dense={} trust={:.2f} {}{}".format(
-                marker,
-                candidate["rank"],
-                candidate["memory_id"],
-                float(candidate.get("score") or 0.0),
-                float(components.get("jaccard") or 0.0),
-                (
-                    "n/a"
-                    if components.get("dense") is None
-                    else "{:.3f}".format(float(components["dense"]))
-                ),
-                float(components.get("trust") or 0.0),
-                candidate.get("reason") or "",
-                (
-                    ""
-                    if candidate.get("dropped_reason") is None
-                    else " [dropped: " + str(candidate["dropped_reason"]) + "]"
-                ),
+            json.dumps(
+                {"turn": trace, "retrieval": retrieval},
+                ensure_ascii=False,
+                indent=2,
             )
         )
+        return 0
+    lines = [render_trace(trace)]
+    if retrieval is None:
+        lines.append("retrieval   none stored")
+    else:
+        lines.append("")
+        lines.append("retrieval")
+        lines.append(_render_retrieval_snapshot(retrieval, trace))
+    print("\n".join(lines))
     return 0
 
 
@@ -2792,6 +2860,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     audit_retrieval_parser.add_argument("--turn", required=True)
     audit_retrieval_parser.add_argument("--json", action="store_true")
 
+    audit_turn_parser = audit_sub.add_parser(
+        "turn",
+        help="one turn's stored record plus the retrieval snapshot behind it",
+    )
+    audit_turn_parser.add_argument("turn")
+    audit_turn_parser.add_argument(
+        "--tenant",
+        default="default",
+        help="tenant whose turn to read (default: default)",
+    )
+    audit_turn_parser.add_argument("--json", action="store_true")
+
     audit_memory_parser = audit_sub.add_parser(
         "memory", help="every memory edit, deletion, undo, and actor for a user"
     )
@@ -3323,6 +3403,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_traces(args)
         if args.action == "retrieval":
             return _audit_retrieval(args)
+        if args.action == "turn":
+            return _audit_turn(args)
 
 
         if args.action == "decisions":
