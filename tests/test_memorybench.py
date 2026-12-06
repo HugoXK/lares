@@ -15,7 +15,7 @@ import socket
 import unittest
 from unittest import mock
 
-from lares import memorybench
+from lares import holdout, memorybench
 from lares.cli import main
 from lares.memory import Memory
 from lares.memorybench import (
@@ -461,6 +461,131 @@ class MemoryAbstentionTrapTests(unittest.TestCase):
         ids = [case["id"] for case in cases]
         self.assertTrue(all(isinstance(case_id, str) and case_id for case_id in ids), ids)
         self.assertEqual(len(set(ids)), len(ids))
+
+
+class MemoryCaseIdTests(unittest.TestCase):
+    """P21b-5: a failing row must be nameable, not quotable.
+
+    Every case carries an id that is a pure function of the fact it came from,
+    so two runs and two reviewers can point at the same row.
+    """
+
+    def test_every_case_carries_a_unique_id(self):
+        report = run_memory_suite()
+        cases = (report["categories"]["single_hop"]["cases"]
+                 + report["categories"]["abstention"]["cases"])
+        ids = [case.get("id") for case in cases]
+        self.assertEqual(sum(1 for case_id in ids if not case_id), 0, ids)
+        self.assertEqual(len(set(ids)), len(cases), ids)
+
+    def test_a_single_hop_id_is_derived_from_the_fact_key(self):
+        world = build_world()
+        expected = [
+            "single-hop-%s-%s" % (memorybench._slug(fact["key"][0]),
+                                  memorybench._slug(fact["key"][1]))
+            for fact in world["questions"]["single_hop"]
+        ]
+        actual = [case["id"] for case in evaluate(world)["categories"]["single_hop"]["cases"]]
+        self.assertEqual(actual, expected)
+        self.assertTrue(all(" " not in case_id for case_id in actual), actual)
+
+    def test_ids_do_not_depend_on_iteration_order(self):
+        world = build_world()
+        forward = {case["id"]: case["question"]
+                   for case in evaluate(world)["categories"]["single_hop"]["cases"]}
+        reordered = dict(world)
+        reordered["questions"] = {
+            "single_hop": list(reversed(world["questions"]["single_hop"])),
+            "abstention": world["questions"]["abstention"],
+        }
+        backward = {case["id"]: case["question"]
+                    for case in evaluate(reordered)["categories"]["single_hop"]["cases"]}
+        self.assertEqual(forward, backward)
+
+
+class MemorySeedTests(unittest.TestCase):
+    """P21b-5: the seed the reader passes is the seed the report states."""
+
+    def test_the_report_states_the_seed_it_scored(self):
+        report = run_memory_suite(seed=7)
+        self.assertEqual(report["seed"], 7)
+        self.assertTrue(format_memory(report).splitlines()[0].endswith("seed 7)"))
+        self.assertTrue(format_memory(run_memory_suite()).splitlines()[0].endswith("seed 21)"))
+
+    def test_the_cli_forwards_the_seed_and_stays_deterministic(self):
+        first = _run(["bench", "--suite", "memory", "--seed", "7"])
+        second = _run(["bench", "--suite", "memory", "--seed", "7"])
+        self.assertEqual(first[0], 0)
+        self.assertEqual(first[1], second[1])
+        self.assertTrue(first[1].splitlines()[0].endswith("seed 7)"))
+        default = _run(["bench", "--suite", "memory"])
+        self.assertTrue(default[1].splitlines()[0].endswith("seed 21)"))
+        self.assertNotEqual(first[1], default[1])
+
+    def test_a_non_integer_seed_is_a_usage_error(self):
+        code, _, err = _run(["bench", "--suite", "memory", "--seed", "seven"])
+        self.assertEqual(code, 2)
+        self.assertIn("--seed must be an integer", err)
+
+
+class MemoryHoldoutTests(unittest.TestCase):
+    """P21b-5: a report that withheld cases says exactly which, and re-scores."""
+
+    def _all_cases(self, seed):
+        report = run_memory_suite(seed=seed)
+        return (report["categories"]["single_hop"]["cases"]
+                + report["categories"]["abstention"]["cases"])
+
+    def test_the_holdout_block_states_what_it_withheld(self):
+        report = run_memory_suite(seed=7, holdout=0.2)
+        block = report["holdout"]
+        self.assertEqual(block["seed"], 7)
+        self.assertEqual(block["fraction"], 0.2)
+        self.assertEqual(block["algorithm"], holdout.ALGORITHM)
+        self.assertEqual(block["total"], 58)
+        self.assertEqual(block["scored"] + block["held_out"], 58)
+        self.assertGreaterEqual(block["held_out"], 1)
+        expected = sorted(case["id"] for case in self._all_cases(7)
+                          if holdout.is_held_out(7, case["id"], 0.2))
+        self.assertEqual(sorted(block["held_out_ids"]), expected)
+
+    def test_the_scored_metrics_cover_only_the_kept_cases(self):
+        kept = [case for case in self._all_cases(7)
+                if not holdout.is_held_out(7, case["id"], 0.2)]
+        report = run_memory_suite(seed=7, holdout=0.2)
+        single, absent = report["categories"]["single_hop"], report["categories"]["abstention"]
+        self.assertEqual(single["n"] + absent["n"], len(kept))
+        self.assertEqual(single["n"] + absent["n"], report["holdout"]["scored"])
+        self.assertEqual({case["id"] for case in single["cases"] + absent["cases"]},
+                         {case["id"] for case in kept})
+        self.assertEqual(single["recall_at_5"],
+                         sum(1 for case in single["cases"] if case["passed"]) / single["n"])
+        self.assertEqual(absent["accuracy"],
+                         sum(1 for case in absent["cases"] if case["passed"]) / absent["n"])
+
+    def test_without_holdout_there_is_no_block(self):
+        self.assertNotIn("holdout", run_memory_suite(seed=7))
+
+    def test_the_cli_holdout_json_is_deterministic(self):
+        argv = ["bench", "--suite", "memory", "--holdout", "0.2", "--seed", "7", "--json"]
+        first, second = _run(argv), _run(argv)
+        self.assertEqual(first[0], 0)
+        self.assertEqual(first[1], second[1])
+        block = json.loads(first[1])["holdout"]
+        self.assertEqual(block["seed"], 7)
+        self.assertEqual(block["total"], 58)
+
+    def test_holdout_without_a_seed_is_a_usage_error(self):
+        code, _, err = _run(["bench", "--suite", "memory", "--holdout", "0.2"])
+        self.assertEqual(code, 2)
+        self.assertIn("--holdout requires --seed", err)
+
+    def test_a_fraction_outside_the_unit_interval_is_a_usage_error(self):
+        for fraction in ("0", "1", "1.5", "-0.2", "half"):
+            code, _, err = _run(
+                ["bench", "--suite", "memory", "--holdout", fraction, "--seed", "7"])
+            self.assertEqual(code, 2, fraction)
+            self.assertIn("--holdout must be a number between 0 and 1", err)
 
 
 if __name__ == "__main__":

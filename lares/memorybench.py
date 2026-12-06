@@ -28,6 +28,16 @@ splitmix64 step (not ``random``, whose sequence is not part of its contract),
 the clock is frozen, no socket is opened and no model is called — ``model`` is
 ``none`` everywhere in the report. Seeds change the world, never the shape, and
 the same seed reproduces the same report byte for byte.
+
+Every case carries a stable id so a failing row can be cited rather than
+quoted: ``single-hop-<subject-slug>-<attribute-slug>`` for the single-hop
+cases, ``abstain-…``/``trap-…`` for the abstention cases. The CLI forwards
+``--seed`` into :func:`run_memory_suite`, and ``--holdout`` partitions the 58
+id-bearing cases through :func:`lares.holdout.partition` and re-scores only
+the kept ones, reporting what was withheld. The suite stays standalone and is
+not part of the gated set (``benchmarks/thresholds.json``,
+``benchmarks/pinned-baseline.json``, ``holdout.PARTICIPATING``); gating memory
+is a separate card.
 """
 
 from __future__ import annotations
@@ -35,6 +45,8 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .holdout import ALGORITHM as HOLDOUT_ALGORITHM
+from .holdout import partition
 from .memory import Memory, retrieve_with_candidates
 
 DEFAULT_SEED = 21
@@ -320,20 +332,27 @@ def _retrieve(memories: Sequence[Memory], question: str,
     return selected, [scores[str(memory.id)] for memory in selected]
 
 
-def _single_hop(world: Dict[str, Any], k: int) -> Dict[str, Any]:
+def _single_hop_cases(world: Dict[str, Any], k: int) -> List[Dict[str, Any]]:
+    """Score every single-hop question; ids are derived from the fact key.
+
+    The id is ``single-hop-<subject-slug>-<attribute-slug>`` and depends only on
+    the fact, never on the order questions happen to be built in, so a failing
+    row can be named in a report and found again on another machine.
+    """
+
     cases = []
     for question in world["questions"]["single_hop"]:
+        subject, attribute = question["key"]
         selected, _ = _retrieve(world["memories"], question["question"], k)
         rank = next((i + 1 for i, memory in enumerate(selected)
                      if memory.id == question["memory_id"]), None)
-        cases.append({"question": question["question"], "memory_id": question["memory_id"],
+        cases.append({"id": "single-hop-%s-%s" % (_slug(subject), _slug(attribute)),
+                      "question": question["question"], "memory_id": question["memory_id"],
                       "rank": rank, "passed": rank is not None})
-    hits = sum(1 for case in cases if case["passed"])
-    return {"n": len(cases), "k": k, "recall_at_5": hits / len(cases) if cases else 0.0,
-            "cases": cases}
+    return cases
 
 
-def _abstention(world: Dict[str, Any], k: int) -> Dict[str, Any]:
+def _abstention_cases(world: Dict[str, Any], k: int) -> List[Dict[str, Any]]:
     cases = []
     for question in world["questions"]["abstention"]:
         selected, scores = _retrieve(world["memories"], question["text"], k)
@@ -344,20 +363,36 @@ def _abstention(world: Dict[str, Any], k: int) -> Dict[str, Any]:
                       "key": list(key),
                       "top_score": round(top_score, 6), "borrowed_key": borrowed,
                       "passed": (not borrowed) and top_score < ABSTAIN_SCORE_FLOOR})
+    return cases
+
+
+def _single_hop_summary(cases: Sequence[Dict[str, Any]], k: int) -> Dict[str, Any]:
+    hits = sum(1 for case in cases if case["passed"])
+    return {"n": len(cases), "k": k, "recall_at_5": hits / len(cases) if cases else 0.0,
+            "cases": list(cases)}
+
+
+def _abstention_summary(cases: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     correct = sum(1 for case in cases if case["passed"])
     return {"n": len(cases), "accuracy": correct / len(cases) if cases else 0.0,
             "floor": ABSTAIN_SCORE_FLOOR,
             "max_top_score": max((case["top_score"] for case in cases), default=0.0),
-            "cases": cases}
+            "cases": list(cases)}
 
 
-def evaluate(world: Dict[str, Any], *, k: int = DEFAULT_K,
-             min_recall: float = DEFAULT_MIN_RECALL,
-             min_abstention: float = DEFAULT_MIN_ABSTENTION) -> Dict[str, Any]:
-    """Score a built world and return the JSON-shaped report."""
+def _single_hop(world: Dict[str, Any], k: int) -> Dict[str, Any]:
+    return _single_hop_summary(_single_hop_cases(world, k), k)
 
-    categories = {"single_hop": _single_hop(world, k),
-                  "abstention": _abstention(world, k)}
+
+def _abstention(world: Dict[str, Any], k: int) -> Dict[str, Any]:
+    return _abstention_summary(_abstention_cases(world, k))
+
+
+def _report(world: Dict[str, Any], single_cases: Sequence[Dict[str, Any]],
+            absent_cases: Sequence[Dict[str, Any]], *, k: int,
+            min_recall: float, min_abstention: float) -> Dict[str, Any]:
+    categories = {"single_hop": _single_hop_summary(single_cases, k),
+                  "abstention": _abstention_summary(absent_cases)}
     return {
         "suite": "memory", "model": MODEL, "seed": world["seed"],
         "sessions": len(world["sessions"]), "turns": world["turns"],
@@ -368,15 +403,52 @@ def evaluate(world: Dict[str, Any], *, k: int = DEFAULT_K,
     }
 
 
+def evaluate(world: Dict[str, Any], *, k: int = DEFAULT_K,
+             min_recall: float = DEFAULT_MIN_RECALL,
+             min_abstention: float = DEFAULT_MIN_ABSTENTION) -> Dict[str, Any]:
+    """Score a built world and return the JSON-shaped report."""
+
+    return _report(world, _single_hop_cases(world, k), _abstention_cases(world, k),
+                   k=k, min_recall=min_recall, min_abstention=min_abstention)
+
+
 def run_memory_suite(seed: int = DEFAULT_SEED, *, k: int = DEFAULT_K,
                      min_recall: Optional[float] = DEFAULT_MIN_RECALL,
-                     min_abstention: float = DEFAULT_MIN_ABSTENTION) -> Dict[str, Any]:
-    """Build the seeded world and score it; the CLI's one entry point."""
+                     min_abstention: float = DEFAULT_MIN_ABSTENTION,
+                     holdout: Optional[float] = None) -> Dict[str, Any]:
+    """Build the seeded world and score it; the CLI's one entry point.
+
+    With ``holdout`` (a fraction in ``(0, 1)``) the 58 id-bearing cases are
+    partitioned by :func:`lares.holdout.partition` on their ids: only the kept
+    cases are scored, and the report gains a ``holdout`` block naming the seed,
+    the fraction, the algorithm, the counts and the withheld ids. The seed is
+    the same one that builds the world, so a reader can re-run the partition.
+    """
 
     if min_recall is None:
         min_recall = DEFAULT_MIN_RECALL
-    return evaluate(build_world(seed), k=k,
-                    min_recall=min_recall, min_abstention=min_abstention)
+    world = build_world(seed)
+    single_cases = _single_hop_cases(world, k)
+    absent_cases = _abstention_cases(world, k)
+    if holdout is None:
+        return _report(world, single_cases, absent_cases, k=k,
+                       min_recall=min_recall, min_abstention=min_abstention)
+    kept, withheld = partition(single_cases + absent_cases, seed, holdout)
+    kept_ids = {case["id"] for case in kept}
+    report = _report(world,
+                     [case for case in single_cases if case["id"] in kept_ids],
+                     [case for case in absent_cases if case["id"] in kept_ids],
+                     k=k, min_recall=min_recall, min_abstention=min_abstention)
+    report["holdout"] = {
+        "seed": seed,
+        "fraction": holdout,
+        "algorithm": HOLDOUT_ALGORITHM,
+        "scored": len(kept),
+        "held_out": len(withheld),
+        "total": len(kept) + len(withheld),
+        "held_out_ids": [case["id"] for case in withheld],
+    }
+    return report
 
 
 def format_memory(report: Dict[str, Any]) -> str:
