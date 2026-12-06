@@ -1336,9 +1336,12 @@ against a signed, short-lived token so the confirmed set cannot drift.
 
 ### Bulk patch and delete
 
-`POST /v1/memories/bulk/preview` names explicit ids (no filter language: at
-most 400 ids, at most 200 matched) and returns the matched count, bounded
-samples/diffs, and a confirmation token (`BULK_CONFIRM_TTL=300s`). The token
+`POST /v1/memories/bulk/preview` names explicit ids (at most 400 ids, at most
+200 matched) and returns the matched count, bounded samples/diffs, and a
+confirmation token (`BULK_CONFIRM_TTL=300s`). `scope` and `scope_id` may narrow
+the ids to one scope: an id outside it is skipped exactly like an invisible one,
+and an unknown `scope` is `400`. `scope_id` must be a non-empty, unpadded string
+of at most 256 characters; a padded or over-long value is a `400`. The token
 pins the exact ids and a content hash per row, so nothing can widen the set
 after the user saw it and a relic written between preview and confirmation is
 not swept in. `PATCH`/`DELETE /v1/memories/bulk` take only that token and apply

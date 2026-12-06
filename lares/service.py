@@ -328,6 +328,10 @@ PLANS: Dict[str, float] = {"free": 0.0, "plus": 9.99, "pro": 19.99}
 # numbers are the boundary the service enforces; the card fixes them so a
 # client can size one request without reading the implementation.
 BULK_MAX_IDS = 400
+#: Longest ``scope_id`` a bulk preview accepts. A longer id would make the
+#: confirmation token exceed execute's ``require_str(token, max_length=500000)``
+#: and fail a call the preview had already answered 200.
+MAX_BULK_SCOPE_ID = 256
 BULK_MAX_MEMORIES = 200
 BULK_PREVIEW_SAMPLES = 20
 BULK_PREVIEW_DIFFS = 50
@@ -4526,6 +4530,59 @@ class App:
             )
         return clean
 
+    @staticmethod
+    def _bulk_scope(
+        payload: Dict[str, Any]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """The optional scope narrowing a bulk preview may select (#465).
+
+        A scope never widens what the caller could already select: it only
+        drops ids the caller asked for that live in another scope, so an id
+        outside it is reported exactly like an invisible one.
+        """
+
+        scope = payload.get("scope")
+        if scope is not None and (not isinstance(scope, str) or scope not in SCOPES):
+            raise ApiError(
+                400,
+                "invalid_request",
+                "scope must be one of: " + ", ".join(SCOPES),
+            )
+        scope_id = payload.get("scope_id")
+        if scope_id is not None:
+            if not isinstance(scope_id, str) or not scope_id.strip():
+                raise ApiError(
+                    400, "invalid_request", "scope_id must be a non-empty string"
+                )
+            # A padded id is refused rather than stripped: stripping would turn a
+            # value that names nothing into a silent match on another id.
+            if scope_id != scope_id.strip():
+                raise ApiError(
+                    400,
+                    "invalid_request",
+                    "scope_id must not have surrounding whitespace",
+                )
+            if len(scope_id) > MAX_BULK_SCOPE_ID:
+                raise ApiError(
+                    400,
+                    "invalid_request",
+                    "scope_id must be at most "
+                    f"{MAX_BULK_SCOPE_ID} characters",
+                )
+        return scope, scope_id
+
+    @staticmethod
+    def _bulk_in_scope(
+        memory: Memory, scope: Optional[str], scope_id: Optional[str]
+    ) -> bool:
+        """Whether a relic belongs to the requested scope (no scope: always)."""
+
+        if scope is not None and memory_scope(memory) != scope:
+            return False
+        if scope_id is not None and str(memory_scope_id(memory) or "") != scope_id:
+            return False
+        return True
+
     def preview_bulk_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Preview a bulk patch or delete. Writes nothing, not even an event."""
 
@@ -4535,6 +4592,7 @@ class App:
             raise BadRequest("operation must be patch or delete")
         ids = self._bulk_ids(payload)
         patch = self._bulk_patch(payload) if operation == "patch" else {}
+        scope, scope_id = self._bulk_scope(payload)
 
         matched: List[Memory] = []
         skipped: List[str] = []
@@ -4544,6 +4602,7 @@ class App:
                 memory is None
                 or memory.status != "active"
                 or not self._bulk_visible(memory)
+                or not self._bulk_in_scope(memory, scope, scope_id)
             ):
                 skipped.append(memory_id)
                 continue
@@ -4561,6 +4620,12 @@ class App:
         }
         if patch:
             claims["p"] = patch
+        # The attested set is the id list; the scope is recorded so a replay
+        # can be told which selection it signed, never re-run to widen it.
+        if scope is not None:
+            claims["sc"] = scope
+        if scope_id is not None:
+            claims["sid"] = scope_id
         token, expires_at = sign_control(
             claims, secret, ttl=BULK_CONFIRM_TTL, now=self.now()
         )

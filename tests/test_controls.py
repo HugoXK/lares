@@ -693,5 +693,208 @@ class AdmissionOwnerTests(unittest.TestCase):
         self.assertNotIn("tea", str(payloads[0]).casefold())
 
 
+class BulkScopeFilterTests(unittest.TestCase):
+    """#465: the bulk selector may name a scope; execute replays what it signed."""
+
+    def setUp(self):
+        self.app = App(token="bulk-token", auth_secret="bulk-secret")
+        self.headers = {"Authorization": "Bearer bulk-token"}
+        self.conversation = self._save(
+            "a conversation relic", meta={"conversation_id": "conv_1"}
+        )
+        self.character = self._save(
+            "a character relic",
+            meta={"scope": "character", "scope_id": "char_1"},
+        )
+        self.world = self._save("a world relic", meta={"world": True})
+        # Tenancy is recomputed from the character path, not from a declared
+        # meta tenant, so a foreign row needs its own tenant's character.
+        self.app.repo.save_character(
+            {
+                "id": "chr_other",
+                "name": "foreign",
+                "card": {},
+                "created_at": 1.0,
+                "tenant_id": "other",
+            }
+        )
+        self.foreign = self._save(
+            "another tenant's conversation relic",
+            meta={"character_id": "chr_other", "conversation_id": "conv_2"},
+        )
+
+    def _save(self, text, meta):
+        memory = new_memory(
+            "fact", text, importance=0.5, branch_id="main", meta=dict(meta)
+        )
+        self.app.repo.save_memory(memory)
+        return memory.id
+
+    def _preview(self, **body):
+        return self.app.dispatch(
+            "POST", "/v1/memories/bulk/preview", body, self.headers
+        )
+
+    def _execute(self, method, token):
+        return self.app.dispatch(
+            method, "/v1/memories/bulk", {"token": token}, self.headers
+        )
+
+    def test_bulk_preview_filters_by_scope(self):
+        status, body = self._preview(
+            operation="delete",
+            ids=[self.conversation, self.character, self.world],
+            scope="conversation",
+        )
+
+        self.assertEqual((status, body["matched"]), (200, 1))
+        self.assertEqual([sample["id"] for sample in body["samples"]], [self.conversation])
+        self.assertEqual(body["skipped"], [self.character, self.world])
+
+    def _save_conversation_relic(self, scope_id: str) -> str:
+        return self._save(
+            f"a {scope_id} conversation relic",
+            meta={"scope": "conversation", "scope_id": scope_id},
+        )
+
+    def test_bulk_preview_scope_id_selects_only_that_conversation(self):
+        first = self._save_conversation_relic("conv_1")
+        second = self._save_conversation_relic("conv_2")
+
+        status, body = self._preview(
+            operation="delete",
+            ids=[first, second],
+            scope="conversation",
+            scope_id="conv_1",
+        )
+
+        self.assertEqual((status, body["matched"]), (200, 1))
+        sampled = [sample["id"] for sample in body["samples"]]
+        diffed = [diff["id"] for diff in body["diffs"]]
+        self.assertEqual(sampled, [first])
+        self.assertNotIn(second, sampled + diffed)
+        # An id in another conversation is reported exactly like an invisible
+        # one: skipped, never sampled, never diffed, never attested.
+        self.assertEqual(body["skipped"], [second])
+        claims = verify_control(body["token"], "bulk-secret")
+        self.assertEqual(claims["ids"], [first])
+        self.assertEqual((claims["sc"], claims["sid"]), ("conversation", "conv_1"))
+
+        status, applied = self._execute("DELETE", body["token"])
+        self.assertEqual(status, 200)
+        self.assertEqual(applied["results"], [{"id": first, "status": "deleted"}])
+        self.assertEqual(
+            self.app.repo.get_memory(second, tenant_id=None).status, "active"
+        )
+
+    def test_scope_id_alone_still_selects_its_own_id(self):
+        first = self._save_conversation_relic("conv_1")
+        second = self._save_conversation_relic("conv_2")
+
+        status, body = self._preview(
+            operation="delete", ids=[first, second], scope_id="conv_2"
+        )
+
+        self.assertEqual((status, body["matched"]), (200, 1))
+        self.assertEqual([sample["id"] for sample in body["samples"]], [second])
+        self.assertEqual(body["skipped"], [first])
+        claims = verify_control(body["token"], "bulk-secret")
+        self.assertNotIn("sc", claims)
+        self.assertEqual(claims["sid"], "conv_2")
+
+    def test_scope_id_rejects_blank_and_non_string_values(self):
+        for value in ("", "   ", 5, ["conv_1"]):
+            status, body = self._preview(
+                operation="delete", ids=[self.conversation], scope_id=value
+            )
+            self.assertEqual(status, 400, f"scope_id={value!r} was accepted")
+            self.assertEqual(body["error"]["code"], "invalid_request")
+
+    def test_scope_id_is_refused_when_padded_rather_than_stripped(self):
+        # The padded form names no stored id; stripping it would silently match
+        # a different one, so the selector refuses it instead (#465 decision).
+        status, body = self._preview(
+            operation="delete", ids=[self.conversation], scope_id=" conv_1 "
+        )
+
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "invalid_request")
+
+    def test_scope_id_longer_than_256_characters_is_refused(self):
+        status, body = self._preview(
+            operation="delete", ids=[self.conversation], scope_id="c" * 257
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "invalid_request")
+
+        # The boundary stays usable: 256 characters still preview (and simply
+        # match nothing here), so the cap rejects only what would break execute.
+        status, body = self._preview(
+            operation="delete", ids=[self.conversation], scope_id="c" * 256
+        )
+        self.assertEqual((status, body["matched"]), (200, 0))
+
+    def test_bulk_preview_scope_filter_is_tenant_scoped(self):
+        status, body = self._preview(
+            operation="delete",
+            ids=[self.conversation, self.foreign],
+            scope="conversation",
+        )
+        self.assertEqual((status, body["matched"]), (200, 1))
+        self.assertEqual([sample["id"] for sample in body["samples"]], [self.conversation])
+        self.assertEqual(body["skipped"], [self.foreign])
+        token_claims = verify_control(body["token"], "bulk-secret")
+        self.assertEqual(token_claims["ids"], [self.conversation])
+        self.assertEqual(token_claims["sc"], "conversation")
+
+    def test_bulk_execute_replays_the_attested_scope_set(self):
+        _, preview = self._preview(
+            operation="delete",
+            ids=[self.conversation, self.character, self.world],
+            scope="conversation",
+        )
+
+        status, applied = self._execute("DELETE", preview["token"])
+
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            applied["results"],
+            [{"id": self.conversation, "status": "deleted"}],
+        )
+        # Execute replays the attested ids and never re-runs the filter: the
+        # rows outside the scope are untouched, not re-selected.
+        for memory_id in (self.character, self.world):
+            self.assertEqual(
+                self.app.repo.get_memory(memory_id, tenant_id=None).status, "active"
+            )
+
+    def test_unknown_scope_is_rejected_with_400(self):
+        status, body = self._preview(
+            operation="delete", ids=[self.conversation], scope="galaxy"
+        )
+
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "invalid_request")
+
+    def test_scope_filter_cannot_widen_visible_ids(self):
+        status, body = self._preview(
+            operation="delete", ids=[self.conversation, self.character], scope="conversation"
+        )
+
+        self.assertEqual(status, 200)
+        # The out-of-scope id is reported like any invisible one: it is skipped,
+        # never sampled and never diffed, so the filter cannot read a row the
+        # caller did not select.
+        self.assertEqual(body["skipped"], [self.character])
+        diffed = [diff["id"] for diff in body["diffs"]]
+        sampled = [sample["id"] for sample in body["samples"]]
+        self.assertNotIn(self.character, diffed + sampled)
+
+        _, applied = self._execute("DELETE", body["token"])
+        self.assertEqual(
+            [result["id"] for result in applied["results"]], [self.conversation]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
