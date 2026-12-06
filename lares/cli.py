@@ -273,7 +273,7 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         return 0 if report["passed"] else 1
 
     if suite == "memory":
-        from .memorybench import format_memory, run_memory_suite
+        from .memorybench import DEFAULT_SEED, format_memory, run_memory_suite
 
         min_recall = getattr(args, "min_recall", None)
         if min_recall is not None:
@@ -282,7 +282,27 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             except ValueError:
                 print("error: --min-recall must be a number", file=sys.stderr)
                 return 2
-        report = run_memory_suite(min_recall=min_recall)
+        seed, holdout = DEFAULT_SEED, None
+        raw_seed = getattr(args, "seed", None)
+        if raw_seed is not None:
+            try:
+                seed = int(raw_seed)
+            except ValueError:
+                print("error: --seed must be an integer", file=sys.stderr)
+                return 2
+        raw_holdout = getattr(args, "holdout", None)
+        if raw_holdout is not None:
+            if raw_seed is None:
+                print("error: --holdout requires --seed", file=sys.stderr)
+                return 2
+            try:
+                holdout = float(raw_holdout)
+            except ValueError:
+                holdout = None
+            if holdout is None or not 0.0 < holdout < 1.0:
+                print("error: --holdout must be a number between 0 and 1", file=sys.stderr)
+                return 2
+        report = run_memory_suite(seed=seed, min_recall=min_recall, holdout=holdout)
         if getattr(args, "json", False):
             import json
 
@@ -2378,9 +2398,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_parser.add_argument("--threshold", default=None)
     bench_parser.add_argument("--min-kappa", default=None)
     bench_parser.add_argument(
-        "--holdout", default=None, help="withhold this fraction of id-bearing bench cases"
+        "--holdout",
+        default=None,
+        help="withhold this fraction of id-bearing benchmark cases (adversarial, "
+        "multilingual, memory)",
     )
-    bench_parser.add_argument("--seed", default=None, help="partition seed; required with --holdout")
+    bench_parser.add_argument(
+        "--seed",
+        default=None,
+        help="world/partition seed: the memory suite's world, or the holdout "
+        "partition (required with --holdout)",
+    )
     mcp_parser = subparsers.add_parser(
         "mcp", help="serve Lares memory and persona tools to an MCP client"
     )

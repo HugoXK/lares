@@ -486,8 +486,27 @@ coast) or an attribute recorded for a neighbouring subject whose only memory
 sits in a different session (a preference question for somebody who has none).
 A question with nothing nearby is not a trap, so the suite no longer asks about
 a subject no turn ever mentions; `tests/test_memorybench.py` asserts each
-trap's `near` memory id exists rather than trusting the score. Each abstention
-case in `--json` carries a stable `id`.
+trap's `near` memory id exists rather than trusting the score.
+
+Every case in `--json` carries a stable `id`, so a failing row can be cited
+rather than quoted: `single-hop-<subject-slug>-<attribute-slug>` for the
+single-hop cases, derived from the fact key and therefore independent of the
+order questions are built in, and the existing `abstain-…` / `trap-…` ids for
+the abstention cases (58 unique ids across the two categories).
+
+`--seed <n>` chooses the world and the report states it back
+(`Memory suite (…, seed 7)`), so a reader can re-run exactly what was
+measured; the same seed reproduces the same bytes. `--holdout <fraction>`
+together with `--seed` withholds that fraction of the 58 id-bearing cases
+through `lares/holdout.partition()` on the case ids (algorithm
+`sha256(seed:case_id)[:8]/0xFFFFFFFF`), scores only the kept cases, and adds a
+`holdout` block to `--json` — `seed`, `fraction`, `algorithm`, `scored`,
+`held_out`, `total` and the withheld `held_out_ids`, so the report names what
+it withheld instead of only counting it. `--holdout` without `--seed` exits
+`2` with `error: --holdout requires --seed`, the same rule as `bench all`.
+The block deliberately carries no `suites` claim: `memory` is not in
+`holdout.PARTICIPATING`, because putting it in the gated set is a separate
+card.
 
 The suite is standalone: it is not part of `bench all`'s envelope and is not in
 `benchmarks/pinned-baseline.json`, so `make bench-gate` does not cover it yet
