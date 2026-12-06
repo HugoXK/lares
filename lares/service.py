@@ -4073,14 +4073,18 @@ class App:
         mode = str(principal.get("mode") or "")
         if mode in SERVICE_MODES:
             return None
-        if not mode:
-            # No mode at all is not a person credential: the auth layer always
-            # mints one, so this is the tenant-scoped principal the cache and
-            # tenant tests use, and it claims no personhood to narrow. A stated
-            # mode we do not recognise is different and falls through to the
-            # person path below, so an unseen mode fails closed instead of open.
-            return None
         subject = str(principal.get("sub") or "")
+        if not mode:
+            # No mode, but a subject: still a person. A principal that names
+            # itself must be narrowed to itself even when the mode is missing,
+            # or this helper disagrees with ``pattern_owner`` about the same
+            # principal - which is how the OIDC hole opened. Only a credential
+            # with neither a mode nor a subject is the tenant-scoped principal
+            # the cache tests use, and it is not narrowed.
+            #
+            # A stated mode we do not recognise also falls through to the check
+            # below, so an unseen mode fails closed instead of open.
+            return subject or None
         if not subject:
             raise ApiError(
                 403, "forbidden", "principal has no subject to attribute a write to"
@@ -4096,6 +4100,9 @@ class App:
         declared: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], int, str]:
         """Resolve a bare turn number to a real user turn this caller may cite.
+
+        ``source_id`` is resolved only to pick between matches, and never
+        rejected for being opaque.
 
         The int form used to be stored unchecked, which let a caller cite a turn
         that never existed - the one hard rule about a model-visible memory is
@@ -4170,18 +4177,17 @@ class App:
                 "source_turn_id must identify a user turn of this character",
             )
         if source_id is not None:
-            # ``source_id`` is checked, not ignored: a caller that names a
-            # message and gets a different one stored has been handed a
-            # provenance they did not ask for, and a typo would look like a
-            # successful write.
+            # ``source_id`` is the caller's label for the message (#50), not a
+            # second key to validate: when it names one of the resolved messages
+            # it selects that one, and when it does not the resolved turn stands
+            # and the label is stored as sent. A published example
+            # (``docs/API.md``) and the plugin's own e2e send ``msg_1`` for a
+            # real turn 1, so refusing an opaque label would break the documented
+            # request without closing anything - the forgery was the user, the
+            # conversation and the turn, and those are checked above.
             named = [match for match in matches if match[2] == source_id]
-            if not named:
-                raise ApiError(
-                    400,
-                    "bad_request",
-                    "source_id does not name the cited turn",
-                )
-            return named[0]
+            if named:
+                return named[0]
         if len(matches) == 1:
             return matches[0]
         # Two conversations of the same user can both have a turn 1. The turn

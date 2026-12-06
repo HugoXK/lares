@@ -243,6 +243,7 @@ class InProcessContractTests(unittest.TestCase):
                         "kind": "preference",
                         "text": "I prefer jasmine tea.",
                         "source_turn_id": 1,
+                        "source_id": "msg_1",
                     },
                 )
             ),
@@ -271,6 +272,7 @@ class InProcessContractTests(unittest.TestCase):
                 "kind": "fact",
                 "text": text,
                 "source_turn_id": 1,
+                "source_id": "msg_1",
             },
         )
         return payload["memory"]["id"]

@@ -1719,6 +1719,34 @@ class ForgedProvenanceTests(unittest.TestCase):
         self.assertEqual(stored.text, "bob's fact")
         self.assertEqual(self.app.dsar_export("alice")["memories"], [])
 
+    def test_a_subject_without_a_mode_is_still_narrowed_to_itself(self):
+        """One classifier, not two.
+
+        ``pattern_owner`` already treats ``{"sub": "alice", "roles": ["member"]}``
+        as a person: it refuses to let alice own rules for bob, and
+        ``create_conversation(user_id="bob")`` under that principal is a 403. A
+        helper that read the missing ``mode`` as "service" would call the same
+        principal an operator, which is a second classifier disagreeing with the
+        documented one - the defect class of the OIDC hole.
+        """
+
+        bob_conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "bob"}
+        )
+        self.app.post_message(bob_conversation["id"], {"text": "bob's turn one"})
+        token = set_principal({"sub": "alice", "roles": ["member"]})
+        self.tokens.append(token)
+
+        with self.assertRaises(ApiError) as context:
+            self.app.create_conversation(
+                {"character_id": self.character["id"], "user_id": "bob"}
+            )
+        self.assertEqual(context.exception.status, 403)
+        with self.assertRaises(ApiError) as context:
+            self._write(kind="fact", text="planted", user_id="bob", source_turn_id=1)
+        self.assertEqual(context.exception.status, 403)
+        self.assertEqual(self.app.dsar_export("bob")["memories"], [])
+
     def test_a_principal_without_a_subject_cannot_write(self):
         """Unknown attribution is refused, not promoted to a service account."""
 
@@ -1771,14 +1799,44 @@ class ForgedProvenanceTests(unittest.TestCase):
         self.assertEqual(len(self.app.dsar_export("alice")["memories"]), 1)
         self.assertEqual(len(self.app.dsar_export("bob")["memories"]), 1)
 
-    def test_a_source_id_that_names_no_turn_is_rejected(self):
+    def test_an_opaque_source_id_is_a_label_and_not_a_key(self):
+        """``docs/API.md`` publishes ``msg_1`` for a real turn 1.
+
+        ``source_id`` is the caller's label for the message (#50). It selects a
+        message when it names one, and otherwise the resolved turn stands and the
+        label is stored as sent. Refusing an opaque label broke the documented
+        request and the plugin e2e without closing anything: the forgery was the
+        user, the conversation and the turn.
+        """
+
         self._act_as("alice")
-        with self.assertRaises(ApiError) as context:
-            self._write(
-                kind="fact", text="x", source_turn_id=1, source_id="msg_not_there"
-            )
-        self.assertEqual(context.exception.status, 400)
-        self.assertIn("source_id", context.exception.message)
+        real = self.app.repo.list_messages(self.conversation["id"])[0]["id"]
+        written = self._write(
+            kind="fact", text="x", source_turn_id=1, source_id="msg_1"
+        )
+        # Accepted, and the stored provenance is the message the label pointed
+        # at, not the label: a provenance row that carries a made-up id is the
+        # forgery this slice closes, wearing the caller's own choice.
+        self.assertEqual(written["memory"]["source_id"], real)
+        stored_turn = self.app.repo.get_memory(
+            written["memory"]["id"], tenant_id="default"
+        ).source_turn
+        self.assertEqual(stored_turn, 1)
+        stored = self.app.repo.get_memory(
+            written["memory"]["id"], tenant_id="default"
+        )
+        self.assertEqual(stored.meta["conversation_id"], self.conversation["id"])
+
+    def test_a_source_id_that_names_the_turn_pins_that_message(self):
+        self._act_as("alice")
+        real = self._write(kind="fact", text="y", source_turn_id=1)
+        pinned = self._write(
+            kind="fact",
+            text="z",
+            source_turn_id=1,
+            source_id=real["memory"]["source_id"],
+        )
+        self.assertEqual(pinned["memory"]["source_id"], real["memory"]["source_id"])
 
     def test_a_service_principal_still_writes_for_a_user(self):
         bob_conversation = self.app.create_conversation(
