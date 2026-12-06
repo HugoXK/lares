@@ -640,6 +640,17 @@ class PostgresRepository(SqliteRepository):
                 # out. ``close`` never raises, so the original error survives.
                 self._connections.close()
                 raise
+        # #461: one probe per open, one line, and every read decides from the
+        # recorded answer. The extension is either there or it is not; asking
+        # per query would pay a catalog read on the retrieval path and could
+        # answer differently mid-process.
+        self._embedding_mode: str = self._probe_embedding_index_mode()
+        print(
+            "lares: embedding index mode "
+            f"{self._embedding_mode} "
+            f"(pgvector {'available' if self._embedding_mode == 'pgvector' else 'absent'})",
+            file=sys.stderr,
+        )
 
     # ------------------------------------------------------------- connection
     @contextmanager
@@ -2106,6 +2117,60 @@ class PostgresRepository(SqliteRepository):
         )
 
     # -------------------------------------------------------------- embeddings
+    def _probe_embedding_index_mode(self) -> str:
+        """``pgvector`` when the ``vector`` extension is installed, else ``json``.
+
+        The probe reads the catalog through the same pool every other read
+        uses; it does not patch or guess at the driver. A catalog that cannot
+        be read is the absent branch: a deployment without the extension is
+        the normal case, not an error.
+        """
+
+        try:
+            row = self._fetchone(
+                "SELECT 1 AS present FROM pg_extension WHERE extname = ?",
+                ("vector",),
+            )
+        except Exception:  # pragma: no cover - defensive: catalog unavailable
+            return "json"
+        return "pgvector" if row is not None else "json"
+
+    def embedding_index_mode(self) -> str:
+        """Which read path answers embedding scans: ``json`` or ``pgvector``."""
+
+        return self._embedding_mode
+
+    def exact_embedding_scan(
+        self, tenant_id: str, vector: Sequence[float], k: int
+    ) -> List[Dict[str, Any]]:
+        limit = int(k)
+        if limit <= 0:
+            return []
+        if self._embedding_mode != "pgvector":
+            # The JSON path is the SQLite body: one implementation, and a
+            # server without the extension never takes a different route.
+            return super().exact_embedding_scan(tenant_id, vector, limit)
+        values = [float(value) for value in vector]
+        # The stored column stays TEXT (a typed vector column needs a
+        # migration and an ADR); the cast makes the existing JSON literal a
+        # vector for the comparison without changing what is stored.
+        literal = json.dumps(values)
+        rows = self._fetchall(
+            "SELECT e.memory_id AS memory_id, "
+            "(e.vector::vector <=> ?::vector) AS distance "
+            "FROM memory_embeddings e "
+            "JOIN memories m ON m.id = e.memory_id "
+            "JOIN characters c ON c.id = m.character_id "
+            "WHERE c.tenant_id = ? AND e.embedding_dim = ? "
+            "ORDER BY distance ASC, e.memory_id ASC "
+            "LIMIT ?",
+            (literal, str(tenant_id), len(values), limit),
+        )
+        return [
+            {"memory_id": row["memory_id"], "score": 1.0 - float(row["distance"])}
+            for row in rows
+        ]
+
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:

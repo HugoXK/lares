@@ -5,6 +5,21 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Embedding writes carry one identity per tenant, and there is an exact
+  scan (#459, #460, #461)**: `save_embedding` compares the offered
+  `(model, dim)` with the same tenant's stored rows — the v19 `model` /
+  `embedding_dim` columns already carry them — and refuses a disagreement with
+  the new `EmbeddingDimensionMismatch`, which names stored and offered
+  identities. `exact_embedding_scan(tenant_id, vector, k)` is the reference
+  reader: the tenant's stored JSON vectors ranked by cosine, descending, with
+  the memory id as tie-break, implemented once for the in-memory and SQL
+  adapters (Postgres inherits the SQL body). The Postgres adapter probes for
+  the `vector` extension once per open, logs one line with the mode, exposes
+  `embedding_index_mode()` (`json` or `pgvector`), and orders by `<=>` when
+  installed; without it the JSON path answers and nothing raises. No DDL: the
+  stored column stays TEXT and the JSON literal is cast for the comparison, so
+  a typed vector column remains a later migration.
+
 - **The memory suite is the fifth release-gate suite (#24, 21a-2)**:
   `run_all_benchmarks()` now runs `run_memory_suite()` with the fixed
   `MEMORY_GATE_SEED = 20261206` under the `memory` results key, so
