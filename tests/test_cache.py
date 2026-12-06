@@ -7,6 +7,7 @@ assertion is paired with the counter that proves the work was skipped.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import unittest
@@ -14,6 +15,7 @@ from typing import Any, Dict, List, Optional
 from unittest import mock
 
 from lares import cache as cache_module
+from lares import service as service_module
 from lares.auth import reset_principal, set_principal
 from lares.cache import (
     EMBEDDINGS,
@@ -26,6 +28,7 @@ from lares.cache import (
     embedding_digest,
 )
 from lares.embeddings import DeterministicEmbedder
+from lares.memory import new_memory
 from lares.service import App
 
 
@@ -546,3 +549,263 @@ class SingleFlightWakeupOrderTests(unittest.TestCase):
         self.assertEqual(["C"], third_result)
         self.assertEqual({}, flight._waiting)
         self.assertEqual({}, flight._slots)
+
+
+class RetrievalCacheTests(unittest.TestCase):
+    """The retrieval layer: same answer, one ranking pass, per-tenant epochs."""
+
+    def _seed(self, app, character, texts: List[str]) -> None:
+        for text in texts:
+            app.repo.save_memory(
+                new_memory(
+                    "event",
+                    text,
+                    created_at=app.now(),
+                    branch_id="main",
+                    meta={"character_id": character["id"], "user_id": "keeper"},
+                )
+            )
+
+    def _count_passes(self, app) -> List[int]:
+        """Count real ranking passes; a cache hit must not reach the scorer."""
+
+        calls: List[int] = []
+        real = service_module.retrieve_with_candidates
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        patcher = mock.patch.object(service_module, "retrieve_with_candidates", spy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_a_repeated_identical_query_runs_one_retrieval(self):
+        app, character, _conversation = make_app()
+        self._seed(
+            app,
+            character,
+            ["I prefer tea over coffee", "My cat is called Miso", "Night shifts are long"],
+        )
+        calls = self._count_passes(app)
+        now = app.now()
+        first = app._retrieve_memories(character["id"], "main", "tea", now)
+        second = app._retrieve_memories(character["id"], "main", "tea", now)
+        self.assertTrue(first, "the seeded query returned nothing to compare")
+        self.assertEqual([memory.id for memory in first], [memory.id for memory in second])
+        self.assertEqual(len(calls), 1)
+
+    def test_a_cached_hit_returns_the_same_ids_and_scores_and_re_touches_recency(self):
+        fixed = 1_800_000_000.0  # +30s later is still inside one TTL window
+        app, character, _conversation = make_app(clock=lambda: fixed)
+        texts = ["I prefer tea over coffee", "Night shifts are long"]
+        self._seed(app, character, texts)
+        with mock.patch.dict(os.environ, {"LARES_CACHE_RETRIEVAL": "0"}):
+            cold_app, cold_character, _cold_conversation = make_app(
+                clock=lambda: fixed
+            )
+        self._seed(cold_app, cold_character, texts)
+
+        cold = cold_app._retrieve_memories(
+            cold_character["id"], "main", "tea", fixed
+        )
+        calls = self._count_passes(app)
+        now = fixed
+        first = app._retrieve_memories(character["id"], "main", "tea", now)
+        later = now + 30.0
+        second = app._retrieve_memories(character["id"], "main", "tea", later)
+
+        self.assertEqual(len(calls), 1, "the second identical query ranked again")
+        self.assertTrue(first)
+        self.assertEqual([memory.id for memory in first], [memory.id for memory in second])
+        self.assertEqual(
+            [memory.text for memory in second], [memory.text for memory in cold]
+        )
+        for memory in second:
+            self.assertEqual(memory.last_accessed_at, later)
+
+    def _pin_cache_clock(self, app, now: List[float]) -> None:
+        """Give the App a cache whose TTL is driven by ``now``, not real time."""
+
+        app.cache = Cache(
+            CacheConfig(ttl=cache_module.DEFAULT_TTL_SECONDS),
+            metrics=app.metrics,
+            clock=lambda: now[0],
+        )
+
+    def test_a_row_deleted_out_of_band_is_never_served_from_a_warm_entry(self):
+        """The epoch is not the only guard: a hit re-reads every row it names.
+
+        A delete that bypasses :class:`App` (maintenance/controls write straight
+        through ``repo.save_memory``) cannot bump the tenant epoch, so a warm
+        entry survives it. It must still never hand back the deleted row: the
+        hit looks the id up, misses, and takes the cold path.
+        """
+
+        now = [1_800_000_000.0]
+        app, character, _conversation = make_app(clock=lambda: now[0])
+        self._seed(
+            app,
+            character,
+            ["I prefer tea over coffee", "Night shifts are long"],
+        )
+        self._pin_cache_clock(app, now)
+        calls = self._count_passes(app)
+
+        first = app._retrieve_memories(character["id"], "main", "tea", now[0])
+        self.assertTrue(first, "the seeded query returned nothing to compare")
+        removed = first[0]
+        app.repo.delete_memory(removed.id)
+
+        second = app._retrieve_memories(character["id"], "main", "tea", now[0])
+        self.assertEqual(
+            len(calls), 2, "the hit served a ranking whose row no longer exists"
+        )
+        self.assertNotIn(removed.id, [memory.id for memory in second])
+        self.assertTrue(second, "the cold path lost the surviving rows")
+
+    def test_after_the_ttl_a_warm_entry_is_recomputed_without_a_restart(self):
+        """Staleness is bounded by the TTL, and the bound is observable.
+
+        A write done outside ``App`` cannot bump the epoch, so the only thing
+        that retires the entry is its TTL. Advance the clock past it and the
+        next identical query must rank again and see the new row — with no
+        process restart, no epoch bump and no cache flush.
+        """
+
+        now = [1_800_000_000.0]
+        app, character, _conversation = make_app(clock=lambda: now[0])
+        self._seed(
+            app,
+            character,
+            ["I prefer tea over coffee", "Night shifts are long"],
+        )
+        self._pin_cache_clock(app, now)
+        calls = self._count_passes(app)
+
+        first = app._retrieve_memories(character["id"], "main", "tea", now[0])
+        warm = app._retrieve_memories(character["id"], "main", "tea", now[0])
+        self.assertEqual(len(calls), 1, "the entry was never reused")
+        self.assertEqual([memory.id for memory in first], [memory.id for memory in warm])
+
+        # Out of band: written straight to the repository, so the epoch stands.
+        fresh = new_memory(
+            "event",
+            "tea with Miso every morning",
+            created_at=now[0],
+            branch_id="main",
+            meta={"character_id": character["id"], "user_id": "keeper"},
+        )
+        app.repo.save_memory(fresh)
+
+        now[0] += cache_module.DEFAULT_TTL_SECONDS + 1.0
+        after = app._retrieve_memories(character["id"], "main", "tea", now[0])
+        self.assertEqual(len(calls), 2, "the entry outlived its TTL")
+        self.assertIn(fresh.id, [memory.id for memory in after])
+
+    def test_a_memory_write_invalidates_only_its_tenant(self):
+        token = set_principal({"tenant_id": "tenant-a", "roles": ["user"]})
+        try:
+            app, character, conversation = make_app()
+        finally:
+            reset_principal(token)
+        self._seed(app, character, ["I prefer tea over coffee", "Night shifts are long"])
+        calls = self._count_passes(app)
+
+        token = set_principal({"tenant_id": "tenant-a", "roles": ["user"]})
+        try:
+            app.post_message(conversation["id"], {"text": "I had a rough day."})
+            calls.clear()  # the chat turn itself ranked its own query
+            app._retrieve_memories(character["id"], "main", "tea", app.now())
+            app._retrieve_memories(character["id"], "main", "tea", app.now())
+            self.assertEqual(len(calls), 1, "tenant-a never warmed its entry")
+        finally:
+            reset_principal(token)
+
+        token = set_principal({"tenant_id": "tenant-b", "roles": ["user"]})
+        try:
+            app._retrieve_memories(character["id"], "main", "tea", app.now())
+            app._retrieve_memories(character["id"], "main", "tea", app.now())
+            self.assertEqual(len(calls), 2, "tenant-b never warmed its entry")
+        finally:
+            reset_principal(token)
+
+        token = set_principal({"tenant_id": "tenant-a", "roles": ["user"]})
+        try:
+            app.create_memory(
+                character["id"],
+                {
+                    "kind": "event",
+                    "text": "Aurelia keeps the ledger.",
+                    "source_turn_id": 1,
+                },
+            )
+            app._retrieve_memories(character["id"], "main", "tea", app.now())
+            self.assertEqual(
+                len(calls), 3, "a memory write did not invalidate its tenant"
+            )
+            app._retrieve_memories(character["id"], "main", "tea", app.now())
+            self.assertEqual(len(calls), 3, "the refilled entry was not reused")
+        finally:
+            reset_principal(token)
+
+        token = set_principal({"tenant_id": "tenant-b", "roles": ["user"]})
+        try:
+            app._retrieve_memories(character["id"], "main", "tea", app.now())
+            self.assertEqual(
+                len(calls), 3, "another tenant's warm entry was invalidated"
+            )
+        finally:
+            reset_principal(token)
+
+    def test_two_tenants_never_share_a_retrieval_entry(self):
+        app, character, _conversation = make_app()
+        self._seed(app, character, ["I prefer tea over coffee"])
+        calls = self._count_passes(app)
+        now = app.now()
+
+        token = set_principal({"tenant_id": "tenant-a", "roles": ["user"]})
+        try:
+            first = app._retrieve_memories(character["id"], "main", "tea", now)
+            app._retrieve_memories(character["id"], "main", "tea", now)
+            self.assertEqual(len(calls), 1, "tenant-a never warmed its entry")
+        finally:
+            reset_principal(token)
+        token = set_principal({"tenant_id": "tenant-b", "roles": ["user"]})
+        try:
+            second = app._retrieve_memories(character["id"], "main", "tea", now)
+            self.assertEqual(
+                len(calls), 2, "one tenant's entry served another tenant"
+            )
+            app._retrieve_memories(character["id"], "main", "tea", now)
+            self.assertEqual(len(calls), 2, "tenant-b did not reuse its own entry")
+        finally:
+            reset_principal(token)
+
+        self.assertEqual([memory.id for memory in first], [memory.id for memory in second])
+
+    def test_the_retrieval_layer_can_be_switched_off(self):
+        with mock.patch.dict(os.environ, {"LARES_CACHE_RETRIEVAL": "0"}):
+            app, character, _conversation = make_app()
+        self._seed(app, character, ["I prefer tea over coffee"])
+        calls = self._count_passes(app)
+        now = app.now()
+        first = app._retrieve_memories(character["id"], "main", "tea", now)
+        second = app._retrieve_memories(character["id"], "main", "tea", now)
+        self.assertEqual([memory.id for memory in first], [memory.id for memory in second])
+        self.assertEqual(len(calls), 2, "the switch did not restore the cold path")
+
+    def test_a_broken_key_builder_falls_back_to_the_cold_path(self):
+        app, character, _conversation = make_app()
+        self._seed(app, character, ["I prefer tea over coffee"])
+        calls = self._count_passes(app)
+        now = app.now()
+        with mock.patch.object(
+            service_module, "retrieval_digest", side_effect=RuntimeError("boom")
+        ):
+            first = app._retrieve_memories(character["id"], "main", "tea", now)
+            second = app._retrieve_memories(character["id"], "main", "tea", now)
+        self.assertTrue(first, "the fail-open path lost the retrieval result")
+        self.assertEqual([memory.id for memory in first], [memory.id for memory in second])
+        self.assertEqual(len(calls), 2, "a broken key must not skip the ranking pass")
