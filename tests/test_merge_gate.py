@@ -464,6 +464,47 @@ class SecurityClearanceTests(unittest.TestCase):
         self.assertFalse(self.anchor(owner_row(), comment(f"Security: no blocker at {OTHER}")))
 
 
+class UnconditionalSecurityBlockTests(unittest.TestCase):
+    """#455: a security veto fails R2 at any tier and any area."""
+
+    @staticmethod
+    def r2(result):
+        return [row for row in result if row[1] == "R2 security"][0]
+
+    def test_a_t2_non_sensitive_pr_with_the_label_fails(self):
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory", "security-block"),
+            reviews=[review("alice", "APPROVED")],
+        )
+        self.assertFalse(status(result)["R2 security"])
+        self.assertIn("security-block is set", self.r2(result)[2])
+
+    def test_a_clearance_line_does_not_outvote_the_label(self):
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory", "security-block"),
+            reviews=[review("alice", "APPROVED")],
+            comments=[comment(f"Security: no blocker at {HEAD}", login="sec", assoc="MEMBER")],
+        )
+        self.assertFalse(status(result)["R2 security"])
+
+    def test_a_blocked_comment_at_head_fails_without_the_label(self):
+        result = run(
+            labels=T3 + ("area:memory",),
+            reviews=two_seats(),
+            comments=[owner_row(), comment(f"Security: BLOCKED at {HEAD}", login="sec", assoc="MEMBER")],
+        )
+        self.assertFalse(status(result)["R2 security"])
+        self.assertIn("Security: BLOCKED", self.r2(result)[2])
+
+    def test_neither_label_nor_comment_keeps_the_historical_answer(self):
+        result = run(
+            labels=("risk:T2", "state:merge-ready", "area:memory"),
+            reviews=[review("alice", "APPROVED")],
+        )
+        self.assertTrue(status(result)["R2 security"])
+        self.assertEqual(self.r2(result)[2], "n/a (not T3 + sensitive area)")
+
+
 class MalformedPayloadTests(unittest.TestCase):
     """A missing required field is a FAIL, in every path including merged."""
 

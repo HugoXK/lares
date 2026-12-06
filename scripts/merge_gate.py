@@ -364,15 +364,18 @@ def owner_row(comments, sha, policy=None):
     return None
 
 
-def security_anchor(comments, sha, policy=None):
-    """True only for an explicit, un-voided clearance from an authorised account.
+def security_state(comments, sha, policy=None):
+    """The head's Security state: ``True`` clearance, ``False`` veto, ``None`` unset.
 
-    Every ``Security:`` comment that names the head sets the state: a clearance
-    form sets it true, a veto (``BLOCKED``), an unknown phrasing or
-    ``Security: void`` sets it false. A comment about another sha is ignored.
+    Every authorised ``Security:`` comment that names the head sets the state:
+    a clearance form sets it true, a veto (``BLOCKED``) or an unrecognised
+    phrasing sets it false, ``Security: void`` clears it back to unset. A
+    comment about another sha is ignored. This is the one body parser; R2 uses
+    the tri-state so "no Security judgement" and "Security said no" cannot be
+    read as the same answer (#455).
     """
     naming = re.compile(rf"(?<![0-9a-f]){sha}(?![0-9a-f])")
-    anchored = False
+    state = None
     for comment in sorted(comments, key=lambda item: comment_time(item)):
         if not authorised(comment, policy):
             continue
@@ -380,12 +383,17 @@ def security_anchor(comments, sha, policy=None):
         if not body.startswith("Security:"):
             continue
         if "Security: void" in body:
-            anchored = False
+            state = None
             continue
         if not naming.search(body):
             continue
-        anchored = bool(SECURITY_CLEAR.match(body))
-    return anchored
+        state = bool(SECURITY_CLEAR.match(body))
+    return state
+
+
+def security_anchor(comments, sha, policy=None):
+    """True only for an explicit, un-voided clearance from an authorised account."""
+    return security_state(comments, sha, policy) is True
 
 
 def evaluate(pr, commit, reviews, comments, policy=None):
@@ -409,10 +417,20 @@ def evaluate(pr, commit, reviews, comments, policy=None):
                     f"{len(seats)} distinct authorised APPROVED at head (need {need})"))
 
     sensitive = bool(labels & SENSITIVE)
-    if t3 and sensitive:
-        anchored = security_anchor(comments, head, policy)
-        out.append((anchored, "R2 security",
-                    "explicit Security: clearance at the head" if anchored
+    security = security_state(comments, head, policy)
+    if "security-block" in labels:
+        # A stale label must not be read as clearance, and a clearance line
+        # cannot outvote it: only removing the label clears this route (#455).
+        out.append((False, "R2 security",
+                    "security-block is set: fails until the label is removed"))
+    elif security is False:
+        # The window between posting Security's veto and someone applying the
+        # label: the comment alone already blocks, at any tier and area (#455).
+        out.append((False, "R2 security",
+                    "Security: BLOCKED (or an unrecognised Security: form) at the head"))
+    elif t3 and sensitive:
+        out.append((bool(security), "R2 security",
+                    "explicit Security: clearance at the head" if security
                     else "no explicit, un-voided Security: clearance at the head"))
     else:
         out.append((True, "R2 security", "n/a (not T3 + sensitive area)"))
