@@ -130,22 +130,32 @@ def memory_scope_id(memory: "Memory") -> Optional[str]:
 
 
 def memory_trust_tier(memory: "Memory") -> str:
-    """The trust tier a relic's column should freeze, or the extractor baseline.
+    """The trust tier a relic carries: one derivation for every reader.
 
-    ``meta`` stays the input; the column is the answer this code would give for
-    it *now*, so a later edit to ``meta`` cannot rewrite the history of a relic
-    that was written under the old one.
+    ``meta`` is the input; the frozen v19 column is the answer this code gave
+    when the row was admitted, so a later edit to ``meta`` cannot rewrite the
+    history of a relic that was written under the old declaration.
 
-    ``source_trust`` is the frozen answer and wins; ``trust_tier`` is what an
-    extractor adapter declares on a candidate before the write is admitted, so
-    admission reads it here and writes ``source_trust`` once, keeping a single
-    derivation for the column, the ranker, and the quarantine decision.
+    ``meta["source_trust"]`` is the frozen answer and wins, and
+    ``meta["trust_tier"]`` is what an extractor adapter declares on a candidate
+    before the write is admitted, so admission reads it here and writes
+    ``source_trust`` once. The ``source_trust`` *column* is the fallback: it is
+    the same value frozen onto the row, and a row whose declaration is gone
+    (migrated before v19, meta rewritten, column-only fixture) still answers
+    with the tier it was written under instead of silently reading as
+    ``extracted`` and becoming retrievable (#447 review F1). Reading the column
+    here is what keeps the column, the ranker and the quarantine decision from
+    disagreeing; ``Memory.source_trust`` is a dataclass field so
+    ``Memory.from_dict`` keeps it when a row is read back.
     """
 
     for key in ("source_trust", "trust_tier"):
         tier = str(memory.meta.get(key) or "").strip().lower()
         if tier in TRUST_SCORES:
             return tier
+    frozen = str(getattr(memory, "source_trust", "") or "").strip().lower()
+    if frozen in TRUST_SCORES:
+        return frozen
     return DEFAULT_TRUST_TIER
 
 
@@ -814,6 +824,12 @@ class Memory:
     keywords: List[str] = field(default_factory=list)
     parent_id: Optional[str] = None
     meta: Dict[str, Any] = field(default_factory=dict)
+    # The v19 column, frozen at admission: the provenance tier this row was
+    # written under. A dataclass field on purpose -- ``from_dict`` keeps
+    # dataclass fields only, so ``SELECT *`` used to read the column and drop
+    # it, leaving a row whose ``meta`` lost its declaration reading as
+    # ``extracted`` and becoming retrievable (#447 review F1).
+    source_trust: Optional[str] = None
     # P10a temporal window. ``event_time`` is when the claimed thing happened
     # (None when the speaker did not say); ``valid_from``/``valid_to`` are the
     # half-open interval this relic is believed true in. ``valid_to`` is None
