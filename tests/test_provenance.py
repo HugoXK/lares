@@ -19,14 +19,13 @@ import unittest
 from lares.memory import (
     HIDDEN_STATUSES,
     QUARANTINE_TIERS,
-    TRUST_WEIGHT_FLOOR,
+    TRUST_SCORES,
     confirm_memory,
     needs_quarantine,
     new_memory,
     quarantine_memory,
     trust,
     trust_tier,
-    trust_weight,
 )
 from lares.repository import InMemoryRepository, SqliteRepository
 
@@ -59,6 +58,43 @@ class QuarantineTests(unittest.TestCase):
         column_only.source_trust = "imported"
         self.assertEqual(trust_tier(column_only), "imported")
         self.assertEqual(trust_tier(new_memory("fact", "x")), "extracted")
+
+    def test_the_frozen_column_and_the_reader_cannot_disagree(self):
+        # The storage boundary is the assertion. A hand-set field on an
+        # in-memory object proves nothing about what a later read answers, which
+        # is how the first version of this test passed over a real defect.
+        repo = SqliteRepository(
+            os.path.join(tempfile.mkdtemp(prefix="lares-tier-"), "lares.db")
+        )
+        self.addCleanup(repo.close)
+        for declared, expected in (
+            ("user_authored", "user_authored"),
+            (" External ", "external"),
+            ("imported", "imported"),
+        ):
+            memory = new_memory("fact", "x", meta={"source_trust": declared})
+            repo.save_memory(memory)
+            stored = repo.get_memory(memory.id, tenant_id="default")
+            self.assertEqual(stored.source_trust, expected, declared)
+            # ``memory_trust_tier`` is ``trust_tier``: the value frozen at write
+            # time is the value every reader derives from the same row.
+            self.assertEqual(trust_tier(stored), expected, declared)
+
+    def test_the_column_answers_when_the_declaration_is_gone(self):
+        # The column is not decoration: a row whose ``meta`` no longer carries a
+        # declaration (an imported relic, a migrated v18 row) still answers with
+        # the tier it was written under, because the read puts the column on the
+        # record (#402 review F1, probe B).
+        repo = SqliteRepository(
+            os.path.join(tempfile.mkdtemp(prefix="lares-col-"), "lares.db")
+        )
+        self.addCleanup(repo.close)
+        memory = new_memory("fact", "x", meta={"source_trust": "external"})
+        repo.save_memory(memory)
+        stored = repo.get_memory(memory.id, tenant_id="default")
+        self.assertEqual(stored.source_trust, "external")
+        stored.meta.pop("source_trust")
+        self.assertEqual(trust_tier(stored), "external")
 
     def test_the_decision_is_only_for_active_rows(self):
         tombstone = new_memory("fact", "x", meta={"source_trust": "external"})
@@ -126,15 +162,17 @@ class ConfirmTests(unittest.TestCase):
         self.assertEqual(promoted.meta["quarantine"]["confirmed_at"], 1000.0)
         self.assertIn(promoted.id, [memory.id for memory in self.repo.list_memories()])
 
-    def test_trust_is_a_weight_not_a_second_tombstone(self):
+    def test_trust_is_reported_and_not_a_second_tombstone(self):
+        # Trust is reported in the score components today; weighting it into the
+        # ranking is a later slice, and this test says so instead of pretending
+        # a multiplier already runs.
         confirm_memory(self.memory)
-        self.assertGreaterEqual(trust_weight(self.memory), TRUST_WEIGHT_FLOOR)
-        self.assertLess(trust_weight(self.memory), 1.0)
-        self.assertEqual(trust(self.memory), 0.95)
-        external = new_memory("fact", "x", meta={"source_trust": "external"})
-        # 0.7 + 0.3 * 0.3: the floor is the weight's floor, not its only value.
-        self.assertAlmostEqual(trust_weight(external), 0.79)
-        self.assertGreater(trust_weight(external), TRUST_WEIGHT_FLOOR)
+        self.assertEqual(trust(self.memory), TRUST_SCORES["user_confirmed"])
+        self.assertGreater(trust(self.memory), TRUST_SCORES["external"])
+        self.repo.save_memory(self.memory)
+        promoted = self.repo.get_memory(self.memory.id, tenant_id="default")
+        self.assertEqual(promoted.status, "active")
+        self.assertIn(promoted.id, [memory.id for memory in self.repo.list_memories()])
 
     def test_confirming_something_not_quarantined_refuses(self):
         active = new_memory("fact", "fine")

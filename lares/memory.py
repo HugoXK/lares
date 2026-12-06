@@ -67,12 +67,6 @@ DEFAULT_TRUST_TIER = "extracted"
 # joining retrieval on its own.
 QUARANTINE_TIERS = ("imported", "external")
 
-# A tier that never changes a ranking is decoration, so #21 turns it into an
-# explicit multiplier. The floor keeps an ``external`` relic retrievable once it
-# is confirmed: the product ranks it below a first-party fact and says so in the
-# citation, it does not silently hide it.
-TRUST_WEIGHT_FLOOR = 0.7
-
 # A retrieval snapshot is evidence, not a second copy of the memory corpus.
 # Text is capped per candidate and candidates per turn so a pathological pool
 # cannot turn one chat turn into an unbounded write.
@@ -117,15 +111,17 @@ def memory_scope_id(memory: "Memory") -> Optional[str]:
 
 
 def memory_trust_tier(memory: "Memory") -> str:
-    """The trust tier a relic's column should freeze, or the extractor baseline.
+    """The tier the frozen column records: ``trust_tier``, not a second copy.
 
-    ``meta`` stays the input; the column is the answer this code would give for
-    it *now*, so a later edit to ``meta`` cannot rewrite the history of a relic
-    that was written under the old one.
+    This delegates on purpose. Two derivations of the same fact is how a row
+    ends up quarantined at runtime while its column says ``extracted`` — a
+    declaration of ``" External "`` normalised in one place and not the other.
+    The freezing still matters: the column records what this code answered at
+    write time, so a later edit to ``meta`` cannot rewrite the history of a
+    relic that was written under the old declaration.
     """
 
-    tier = str(memory.meta.get("source_trust") or DEFAULT_TRUST_TIER)
-    return tier if tier in TRUST_SCORES else DEFAULT_TRUST_TIER
+    return trust_tier(memory)
 
 
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -285,15 +281,17 @@ def score(
 
 
 def trust_tier(memory: "Memory") -> str:
-    """The provenance tier for a relic, from its declaration or its column.
+    """The provenance tier for a relic: one derivation, two places it can live.
 
-    ``meta.source_trust`` is written by the admission path and wins when
-    present: rows written before the column existed carry it there, and a caller
-    that builds a ``Memory`` by hand (the demo path, fixtures) sets only
-    ``meta``. ``memories.source_trust`` (v19) is the fallback and, for a row
-    written from now on, the indexable home. An unlabelled relic is
-    ``extracted``: the extractor produced it from the user's own turn, so it is
-    neither user-authored nor external.
+    ``meta.source_trust`` is the declaration the admission path reads, and it
+    wins when present: a caller that builds a ``Memory`` by hand (the demo path,
+    fixtures) sets only ``meta``, and rows written before v19 carry it there
+    too. ``memories.source_trust`` is the frozen column, read back onto the
+    record, so a row whose declaration was lost still answers with the tier it
+    was written under. A writer never supplies the column separately:
+    ``memory_trust_tier`` is this same function, which is what makes the frozen
+    value and the reader's answer unable to disagree (#402 review F1/F3).
+    An unlabelled relic is ``extracted``.
     """
 
     declared = str(memory.meta.get("source_trust") or "").strip().lower()
@@ -309,18 +307,6 @@ def trust(memory: "Memory") -> float:
     """Numeric trust for a relic's provenance tier."""
 
     return TRUST_SCORES[trust_tier(memory)]
-
-
-def trust_weight(memory: "Memory") -> float:
-    """The multiplier retrieval applies for this relic's tier.
-
-    Trust is not a filter: a low-trust relic stays retrievable, it ranks below a
-    first-party one and the citation carries ``trust_weight`` so the reader can
-    see why. The floor is what makes the weight a ranking signal rather than a
-    second, hidden tombstone.
-    """
-
-    return round(TRUST_WEIGHT_FLOOR + (1.0 - TRUST_WEIGHT_FLOOR) * trust(memory), 6)
 
 
 def needs_quarantine(memory: "Memory") -> bool:
@@ -723,6 +709,11 @@ class Memory:
     # believed then, and every read at or after it must not return the row. NULL
     # on active/superseded rows and on rows tombstoned before this column existed.
     tombstoned_at: Optional[float] = None
+    # The v19 frozen provenance tier, read back with the row. ``None`` on rows
+    # written before the column existed; ``trust_tier`` still falls back to
+    # ``meta`` for those, so this field is what a *reader* sees, not a second
+    # input a writer may disagree with (#402 review F1).
+    source_trust: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
