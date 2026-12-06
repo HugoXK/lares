@@ -42,7 +42,7 @@ PINNED_DIGESTS = {
     16: "d2754794fd813b4390276df830b59db995009a9596aa8703ded0141a9640a37c",
     17: "1dba9b1b3203666418c650a5170d6d7ce13c72a3df9896770e669ef43fa24aee",
     18: "75c3a68e15ea724d30696f9e5652ee11062a63fd1ba8c745d002ba4a71f943c1",
-    19: "66563c8d3f8fcaaee198d8b53fadb0ec86fe6e3e789f02579b0bac25508c6744",
+    19: "de84db607acb4c6b0591d5a3da96f6e2fc848f430a125ec21c425686d6e8a9f8",
 }
 
 # The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
@@ -65,7 +65,7 @@ PINNED_POSTGRES_DIGESTS = {
     16: "658e39af8ef1d19cfa62465c83a0aa124b3252a6a64d1536b8bd6b835a3468eb",
     17: "2fe124adefb613110d72b085911ea917dc983709e968dcd0624b1a33a5355d18",
     18: "16e389576bf4359e80d4bfb33ccc9634df60e214d4125db6292da507cc26cc55",
-    19: "42e87cde73da1f2cd72636563e22b09026c479cda741385852eab2c7de3d7831",
+    19: "60205d9bc8a2844a3a39771af4c8d7dafb25655e076218031a4b1350d13f77d7",
 }
 
 
@@ -238,6 +238,60 @@ class MemoryTrustStepTests(unittest.TestCase):
         repo._connection.commit()
         repo.close()
         self.addCleanup(lambda: None)
+
+    # Each row is a shape ``memory_scope`` resolves differently, including the
+    # two the first version of this migration got wrong: a declared scope with
+    # case or padding (``memory_scope`` strips and lowercases) and a declared
+    # ``character`` that also carries world provenance (a declared scope wins).
+    CORPUS = (
+        ({"scope": "World"}, "world"),
+        ({"scope": " world "}, "world"),
+        ({"scope": "character", "world_id": "w1"}, "character"),
+        ({"conversation_id": "c1", "world_id": "w1"}, "conversation"),
+        ({"scope": "nope", "conversation_id": "c1"}, "conversation"),
+        ({"scope": "nope"}, "character"),
+        ({"world_id": "w2"}, "world"),
+        ({"scope": "user_profile", "user_id": "u1"}, "user_profile"),
+        ({}, "character"),
+        ({"scope": "conversation", "scope_id": "c2", "conversation_id": "c9"}, "conversation"),
+    )
+
+    def test_the_backfill_agrees_with_memory_scope(self):
+        """Frozen columns must equal the derivation they replace, for good.
+
+        The column exists because a derivation cannot be indexed or made
+        ``NOT NULL``; it does not exist to disagree with one. A backfill runs
+        once, so any divergence here is permanent, which is why the corpus is
+        compared against ``memory_scope`` itself rather than against a second
+        hand-written table of expectations.
+        """
+
+        from lares.memory import Memory, memory_scope, memory_scope_id
+
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+        for index, (meta, _) in enumerate(self.CORPUS):
+            repo.save_memory(
+                Memory(id=f"mem_{index}", kind="fact", text=f"row {index}", meta=dict(meta))
+            )
+        repo.close()
+        self._undo_step_19()
+        repo = SqliteRepository(self.path)
+        self.addCleanup(repo.close)
+
+        for index, (meta, expected) in enumerate(self.CORPUS):
+            row = repo._connection.execute(
+                "SELECT scope, scope_id, source_trust, character_id FROM memories "
+                "WHERE id = ?",
+                (f"mem_{index}",),
+            ).fetchone()
+            record = Memory(
+                id=f"mem_{index}", kind="fact", text="x", meta=dict(meta)
+            )
+            self.assertEqual(row[0], expected, meta)
+            self.assertEqual(row[0], memory_scope(record), meta)
+            if row[0] != "character":
+                self.assertEqual(row[1], memory_scope_id(record) or "", meta)
 
     def test_step_19_can_be_replayed(self):
         """A database whose recorded version lags its schema must not die.

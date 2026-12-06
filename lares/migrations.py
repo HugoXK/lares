@@ -13,6 +13,7 @@ as drift on every existing database: move constants, never rewrite DDL.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -533,12 +534,23 @@ MIGRATION_V18_LORE = ";\n".join(POSTGRES_V18_LORE) + ";"
 # source it came from. They were derivable from ``meta`` before, but a derivation
 # cannot be indexed, cannot be NOT NULL, and changes meaning the moment someone
 # edits ``meta``; retrieval orders by scope, so the column is the honest home. The
-# backfill below is that same derivation, run exactly once.
+# backfill below reproduces that derivation statement for statement - declared
+# scope (after lower/strip) wins, then conversation, then world, then the
+# character - and ``test_the_backfill_agrees_with_memory_scope`` holds the two
+# together over a corpus of ``meta`` shapes.
 #
 # ``scope_id`` carries ``''`` for a row that predates any owning id. That is a
 # sentinel, not a licence: a relic written from now on names its owner, so only
 # migrated rows can be ownerless and they stay readable.
 #
+# The declared-scope expression the backfill compares against, in both dialects:
+# ``memory_scope`` strips and lowercases before it looks the value up in SCOPES,
+# so a SQL comparison has to normalize the same way or ``"World"`` in an imported
+# row would migrate as ``character``.
+_V19_SCOPES_SQL = "('user_profile', 'character', 'conversation', 'world')"
+_V19_DECLARED_SQLITE = "COALESCE(lower(trim(json_extract(meta, '$.scope'))), '')"
+_V19_DECLARED_POSTGRES = "COALESCE(lower(btrim((meta::jsonb ->> 'scope'))), '')"
+
 # ``memory_embeddings`` gains the identity of the vector it stores: a stored
 # vector is comparable only to a query vector from the same model at the same
 # dimension, and ``index_version`` says which read path wrote it.
@@ -548,12 +560,22 @@ _V19_MEMORY_TRUST_STATEMENTS = (
     "ALTER TABLE memories ADD COLUMN source_trust TEXT NOT NULL "
     "DEFAULT 'extracted'",
     "ALTER TABLE memories ADD COLUMN provenance_ref TEXT",
-    "UPDATE memories SET scope = json_extract(meta, '$.scope') "
-    "WHERE json_extract(meta, '$.scope') IN "
-    "('user_profile', 'character', 'conversation', 'world')",
-    "UPDATE memories SET scope = 'world' WHERE scope = 'character' AND "
-    "(json_extract(meta, '$.world') IS NOT NULL "
-    "OR json_extract(meta, '$.world_id') IS NOT NULL)",
+    # The backfill has to agree with ``memory_scope`` (lares/memory.py) or the
+    # frozen column disagrees with every reader that derives the scope from
+    # ``meta``: a declared scope wins, but only after lower/strip and only when
+    # it names a real scope; then conversation provenance, then world, then the
+    # character. ``scope = 'character'`` is not proof of an explicit choice - it
+    # is also the column default - so the provenance steps re-check the declared
+    # value instead of trusting the current one.
+    f"UPDATE memories SET scope = lower(trim(json_extract(meta, '$.scope'))) "
+    f"WHERE lower(trim(json_extract(meta, '$.scope'))) IN {_V19_SCOPES_SQL}",
+    f"UPDATE memories SET scope = 'conversation' "
+    f"WHERE {_V19_DECLARED_SQLITE} NOT IN {_V19_SCOPES_SQL} "
+    "AND COALESCE(json_extract(meta, '$.conversation_id'), '') <> ''",
+    f"UPDATE memories SET scope = 'world' "
+    f"WHERE scope = 'character' AND {_V19_DECLARED_SQLITE} NOT IN {_V19_SCOPES_SQL} "
+    "AND (COALESCE(json_extract(meta, '$.world'), '') <> '' "
+    "OR COALESCE(json_extract(meta, '$.world_id'), '') <> '')",
     "UPDATE memories SET scope_id = COALESCE("
     "NULLIF(json_extract(meta, '$.scope_id'), ''), "
     "CASE scope "
@@ -589,12 +611,15 @@ POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS source_trust TEXT NOT NULL "
     "DEFAULT 'extracted'",
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS provenance_ref TEXT",
-    "UPDATE memories SET scope = (meta::jsonb ->> 'scope') "
-    "WHERE (meta::jsonb ->> 'scope') IN "
-    "('user_profile', 'character', 'conversation', 'world')",
-    "UPDATE memories SET scope = 'world' WHERE scope = 'character' AND "
-    "((meta::jsonb ->> 'world') IS NOT NULL "
-    "OR (meta::jsonb ->> 'world_id') IS NOT NULL)",
+    f"UPDATE memories SET scope = lower(btrim((meta::jsonb ->> 'scope'))) "
+    f"WHERE lower(btrim((meta::jsonb ->> 'scope'))) IN {_V19_SCOPES_SQL}",
+    f"UPDATE memories SET scope = 'conversation' "
+    f"WHERE {_V19_DECLARED_POSTGRES} NOT IN {_V19_SCOPES_SQL} "
+    "AND COALESCE(meta::jsonb ->> 'conversation_id', '') <> ''",
+    f"UPDATE memories SET scope = 'world' "
+    f"WHERE scope = 'character' AND {_V19_DECLARED_POSTGRES} NOT IN {_V19_SCOPES_SQL} "
+    "AND (COALESCE(meta::jsonb ->> 'world', '') <> '' "
+    "OR COALESCE(meta::jsonb ->> 'world_id', '') <> '')",
     "UPDATE memories SET scope_id = COALESCE("
     "NULLIF(meta::jsonb ->> 'scope_id', ''), "
     "CASE scope "
@@ -982,6 +1007,14 @@ def _sqlite_up_v16(conn: SqliteMigrationConnection) -> None:
         conn.execute(statement)
 
 
+# ``ALTER TABLE <table> ADD COLUMN [IF NOT EXISTS] <column> ...``; matched rather
+# than split on whitespace so a reworded statement fails loudly instead of
+# skipping the existence check and dying on "duplicate column name".
+_V19_ADD_COLUMN = re.compile(
+    r"ALTER TABLE (?P<table>\w+) ADD COLUMN (?:IF NOT EXISTS )?(?P<column>\w+)"
+)
+
+
 def _sqlite_up_v19(conn: SqliteMigrationConnection) -> None:
     """Add only missing v19 columns, then always backfill and index.
 
@@ -998,9 +1031,9 @@ def _sqlite_up_v19(conn: SqliteMigrationConnection) -> None:
         "memory_embeddings": _sqlite_columns(conn, "memory_embeddings"),
     }
     for statement in _V19_MEMORY_TRUST_STATEMENTS:
-        if statement.startswith("ALTER TABLE"):
-            parts = statement.split()
-            table, column = parts[2], parts[5]
+        match = _V19_ADD_COLUMN.match(statement)
+        if match is not None:
+            table, column = match.group("table"), match.group("column")
             if column in present.get(table, set()):
                 continue
             present.setdefault(table, set()).add(column)

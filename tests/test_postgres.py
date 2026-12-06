@@ -17,7 +17,7 @@ from lares.postgres import (
     pool_settings,
     upsert_sql,
 )
-from lares.repository import InMemoryRepository
+from lares.repository import SCHEMA_VERSION, InMemoryRepository
 
 DSN = os.getenv("LARES_TEST_POSTGRES_DSN")
 
@@ -114,7 +114,7 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
     def test_schema_version(self):
         # PostgresRepository inherits schema_version() but keeps its own
         # migration list; #105 only moved the SQLite outbox into v8.
-        self.assertEqual(self.repo.schema_version(), 18)
+        self.assertEqual(self.repo.schema_version(), SCHEMA_VERSION)
 
     def test_a_takeover_loser_is_told_in_flight(self):
         # #235 review F2: the conditional UPDATE losing a race must not fall
@@ -158,7 +158,7 @@ class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
 
         output = buffer.getvalue()
         self.assertEqual(code, 0, output)
-        self.assertIn("'schema_version': 18", output)
+        self.assertIn(f"'schema_version': {SCHEMA_VERSION}", output)
         self.assertIn("'latest_version': 18", output)
         self.assertIn("'pending_steps': 0", output)
         self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
