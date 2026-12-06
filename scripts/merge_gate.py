@@ -369,12 +369,15 @@ def security_state(comments, sha, policy=None):
 
     Every authorised ``Security:`` comment that names the head sets the state:
     a clearance form sets it true, a veto (``BLOCKED``) or an unrecognised
-    phrasing sets it false, ``Security: void`` clears it back to unset. A
-    comment about another sha is ignored. This is the one body parser; R2 uses
-    the tri-state so "no Security judgement" and "Security said no" cannot be
-    read as the same answer (#455).
+    phrasing sets it false, ``Security: void`` clears it back to unset when it
+    names the head or names no sha. A comment about another sha is ignored, and
+    so is a void about another sha: a head-bound veto cannot be erased by a
+    comment that does not name the head (#455). This is the one body parser; R2
+    uses the tri-state so "no Security judgement" and "Security said no" cannot
+    be read as the same answer (#455).
     """
     naming = re.compile(rf"(?<![0-9a-f]){sha}(?![0-9a-f])")
+    any_sha = re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])")
     state = None
     for comment in sorted(comments, key=lambda item: comment_time(item)):
         if not authorised(comment, policy):
@@ -382,10 +385,15 @@ def security_state(comments, sha, policy=None):
         body = (comment.get("body") or "").strip()
         if not body.startswith("Security:"):
             continue
+        named = naming.search(body)
         if "Security: void" in body:
-            state = None
+            # A void is head-scoped like every other form: one that names
+            # another sha must not erase a head-bound veto. A bare void names no
+            # head, so it still clears the state.
+            if named or not any_sha.search(body):
+                state = None
             continue
-        if not naming.search(body):
+        if not named:
             continue
         state = bool(SECURITY_CLEAR.match(body))
     return state
