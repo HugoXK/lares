@@ -16,7 +16,12 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 KINDS = ("fact", "event", "preference", "promise", "relationship")
-STATUSES = ("active", "superseded", "tombstoned")
+# ``quarantined`` is a status, not a hidden flag (#21 21b): a candidate from an
+# ``imported`` or ``external`` source is written down so it can be inspected,
+# but every default read selects ``active``, so it never reaches retrieval
+# until a person releases it. Reusing ``tombstoned`` would have conflated "the
+# user deleted this" with "nobody watched the user say it yet".
+STATUSES = ("active", "superseded", "tombstoned", "quarantined")
 SCOPES = ("user_profile", "character", "conversation", "world")
 
 # The undo journal lives in the record's existing ``meta`` field (#300), so a
@@ -51,6 +56,11 @@ TRUST_SCORES = {
     "external": 0.3,
 }
 DEFAULT_TRUST_TIER = "extracted"
+
+# Tiers that must be quarantined on write: nobody watched the user say it and
+# no first-party turn can vouch for it, so the candidate is stored for review
+# instead of joining retrieval on its own.
+QUARANTINE_TIERS = ("imported", "external")
 
 # A retrieval snapshot is evidence, not a second copy of the memory corpus.
 # Text is capped per candidate and candidates per turn so a pathological pool
@@ -101,10 +111,45 @@ def memory_trust_tier(memory: "Memory") -> str:
     ``meta`` stays the input; the column is the answer this code would give for
     it *now*, so a later edit to ``meta`` cannot rewrite the history of a relic
     that was written under the old one.
+
+    ``source_trust`` is the frozen answer and wins; ``trust_tier`` is what an
+    extractor adapter declares on a candidate before the write is admitted, so
+    admission reads it here and writes ``source_trust`` once, keeping a single
+    derivation for the column, the ranker, and the quarantine decision.
     """
 
-    tier = str(memory.meta.get("source_trust") or DEFAULT_TRUST_TIER)
-    return tier if tier in TRUST_SCORES else DEFAULT_TRUST_TIER
+    for key in ("source_trust", "trust_tier"):
+        tier = str(memory.meta.get(key) or "").strip().lower()
+        if tier in TRUST_SCORES:
+            return tier
+    return DEFAULT_TRUST_TIER
+
+
+def admit_write(memory: "Memory", *, source_turn: int = 0) -> "Memory":
+    """Freeze a write's provenance tier and quarantine untrusted sources.
+
+    The tier is resolved once, from what the extractor declared, and written to
+    ``meta["source_trust"]`` before the row is saved: the repository freezes
+    that same key into ``memories.source_trust`` and retrieval applies it as
+    ``trust_factor``, so the column, the ranker, and the admission decision
+    cannot disagree. A candidate that declares ``imported`` or ``external`` was
+    not watched by the user and no first-party turn can vouch for it, so it is
+    stored ``quarantined`` rather than joining retrieval; releasing it is an
+    explicit act (``Memory.release``). The turn the write came with is kept as
+    evidence of where it was read from; quarantine never rewrites provenance.
+    """
+
+    tier = memory_trust_tier(memory)
+    memory.meta = dict(memory.meta or {})
+    memory.meta["source_trust"] = tier
+    if memory.status == "active" and tier in QUARANTINE_TIERS:
+        memory.status = "quarantined"
+        memory.meta["quarantine"] = {
+            "tier": tier,
+            "reason": "untrusted_source",
+            "turn": int(source_turn),
+        }
+    return memory
 
 
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -247,20 +292,25 @@ def score(
     query_embedding: Optional[Sequence[float]] = None,
     embeddings: Optional[Mapping[str, Sequence[float]]] = None,
 ) -> float:
-    """Hybrid score: relevance + importance + recency (+ vector similarity)."""
+    """Hybrid score: relevance + importance + recency, times the trust factor.
 
-    w_relevance, w_importance, w_recency = weights
-    return (
-        w_relevance
-        * blended_relevance(
-            query,
-            memory,
-            query_embedding=query_embedding,
-            embeddings=embeddings,
-        )
-        + w_importance * importance(memory)
-        + w_recency * recency(memory, now, half_life)
+    This is a thin wrapper over the same arithmetic the retrieval snapshot
+    publishes (``_components_from_tokens``): one implementation, so ``score()``
+    and a citation row can never disagree about what a relic was worth.
+    """
+
+    _, total = _components_from_tokens(
+        memory,
+        now,
+        query_tokens=_token_set(query),
+        query_bigrams=_query_bigrams(query),
+        memory_tokens=set(memory.keywords) | _token_set(memory.text),
+        weights=weights,
+        half_life=half_life,
+        query_embedding=query_embedding,
+        embeddings=embeddings,
     )
+    return total
 
 
 def trust(memory: "Memory") -> float:
@@ -271,8 +321,21 @@ def trust(memory: "Memory") -> float:
     from the user's own turn, so it is neither user-authored nor external.
     """
 
-    tier = str(memory.meta.get("source_trust") or DEFAULT_TRUST_TIER)
-    return TRUST_SCORES.get(tier, TRUST_SCORES[DEFAULT_TRUST_TIER])
+    return TRUST_SCORES[memory_trust_tier(memory)]
+
+
+def trust_factor(memory: "Memory") -> float:
+    """The multiplier retrieval applies for this relic's provenance tier.
+
+    The extractor baseline is the unit: an ``extracted`` relic scores exactly
+    as it did before P18, an ``imported`` card keeps ``0.5/0.8 = 0.625`` of its
+    score and an ``external`` one ``0.3/0.8 = 0.375``. The cap at ``1.0`` means
+    a confirmed or user-authored relic can never inflate its score above the
+    baseline: trust is a ranking penalty for unverified provenance, not a
+    second way to boost what the user already said.
+    """
+
+    return min(1.0, trust(memory) / TRUST_SCORES[DEFAULT_TRUST_TIER])
 
 
 def _matched_terms_from_tokens(
@@ -333,7 +396,14 @@ def _components_from_tokens(
     w_relevance, w_importance, w_recency = weights
     imp = importance(memory)
     rec = recency(memory, now, half_life)
-    total = w_relevance * blended + w_importance * imp + w_recency * rec
+    # #21 21b: the provenance tier is one explicit multiplier on the same total
+    # ``score()`` returns, applied exactly here -- the shared path behind both
+    # ``score()`` and the ranked snapshot -- so the citation cannot disagree
+    # with the function and the factor is never applied twice.
+    factor = trust_factor(memory)
+    total = (
+        w_relevance * blended + w_importance * imp + w_recency * rec
+    ) * factor
     return {
         "jaccard": round(jaccard, 6),
         "dense": None if dense is None else round(dense, 6),
@@ -342,6 +412,7 @@ def _components_from_tokens(
         "importance": round(imp, 6),
         "recency": round(rec, 6),
         "trust": round(trust(memory), 6),
+        "trust_factor": round(factor, 6),
         "weights": {
             "relevance": w_relevance,
             "importance": w_importance,
@@ -365,9 +436,10 @@ def score_components(
 
     ``score`` is kept as the single arithmetic truth; this function computes
     the same value from the same inputs and exposes the parts. ``graph`` is
-    ``None`` until a graph signal exists, and ``trust`` is informational: P16
-    surfaces it without feeding it into ranking, so retrieval behaviour is
-    unchanged from the pre-citation engine.
+    ``None`` until a graph signal exists. ``trust`` is the tier's numeric
+    score and ``trust_factor`` is the multiplier actually applied to the
+    total (#21 21b), so a citation can reproduce the number without guessing
+    which tier was used.
     """
 
     components, _ = _components_from_tokens(
@@ -429,9 +501,11 @@ def rank_candidates(
     superseded later is still eligible, and one created later is not), rather
     than when its status is currently ``active``. A tombstone is a refusal, not
     a window: a tombstoned relic is excluded at every instant, so a historical
-    read cannot resurrect what the user asked to delete. ``tombstoned_at``
-    records when it went, not how far recall reaches; ``include_all`` is the
-    explicit every-status read.
+    read cannot resurrect what the user asked to delete. A quarantined relic is
+    a refusal too — no instant ever served it, so a historical read must not
+    start — while the live path already selects ``active`` only.
+    ``tombstoned_at`` records when it went, not how far recall reaches;
+    ``include_all`` is the explicit every-status read.
     """
 
     pool = [
@@ -439,7 +513,7 @@ def rank_candidates(
         for memory in memories
         if (
             (
-                memory.status != "tombstoned"
+                memory.status not in ("tombstoned", "quarantined")
                 and memory.is_valid_at(as_of)
             )
             if as_of is not None
@@ -535,6 +609,10 @@ def rank_candidates(
                 "selected": memory.id in selected_ids,
                 "dropped_reason": row.get("dropped_reason"),
                 "score": row["score"],
+                # The exact value ``score()`` returns, alongside its rounded
+                # citation copy: a caller proving the ranking can compare the
+                # function to the stored row without guessing the rounding.
+                "score_raw": row["score_raw"],
                 "components": dict(row["components"]),
                 "matched_terms": matched,
                 "reason": _citation_reason(row["components"], matched),
@@ -692,6 +770,26 @@ class Memory:
         self.superseded_by = superseded_by
         self.status = "superseded"
         self.meta["superseded_by"] = superseded_by
+
+    def release(
+        self, *, confirmed_by: str = "operator", now: Optional[float] = None
+    ) -> None:
+        """Promote a quarantined relic to active, recording who confirmed it.
+
+        Release is the only way out of quarantine. It keeps the provenance tier
+        the relic was written under, so retrieval goes on applying that tier's
+        weight — confirming that a card may be shown does not turn it into words
+        the user said. A relic that is not quarantined refuses: release is a
+        decision about a pending write, not an edit that can revive a tombstone.
+        """
+
+        if self.status != "quarantined":
+            raise ValueError(f"not_quarantined:{self.status}")
+        record = dict(self.meta.get("quarantine") or {})
+        record["confirmed_by"] = str(confirmed_by)
+        record["confirmed_at"] = float(now if now is not None else time.time())
+        self.meta["quarantine"] = record
+        self.status = "active"
 
 
 def new_memory(kind: str, text: str, **kwargs: Any) -> Memory:
@@ -1088,6 +1186,9 @@ def plan_writes(
 
     - a candidate that cannot become a memory (unknown kind, blank text, a
       score outside [0, 1]) is rejected and recorded, never partially written;
+    - a candidate whose tier is ``imported`` or ``external`` is written
+      ``quarantined`` before any reconciliation, so it can neither dedupe into
+      nor supersede an active relic (#21 21b);
     - exact or near-duplicate of an active memory of the same kind is skipped
       and the existing memory's importance/confidence is refreshed;
     - a preference flip (``I like X`` later ``I hate X``) supersedes the old
@@ -1130,6 +1231,25 @@ def plan_writes(
                     reason_code=str(exc).split(":")[0] or "invalid_candidate",
                     text=str(raw.get("text") or ""),
                     scores={},
+                    source_turn=source_turn,
+                )
+            )
+            continue
+
+        # #21 21b: admission runs before reconciliation. A candidate from an
+        # untrusted source is quarantined and must not dedupe into, refresh, or
+        # supersede an active relic: the whole point is that text nobody vouched
+        # for cannot change what the user already said.
+        admit_write(pending, source_turn=source_turn)
+        if pending.status == "quarantined":
+            plan.writes.append(pending)
+            plan.decisions.append(
+                WriteDecision(
+                    action="written",
+                    reason_code="quarantined",
+                    text=pending.text,
+                    memory_id=pending.id,
+                    scores={"tier": pending.meta["source_trust"]},
                     source_turn=source_turn,
                 )
             )

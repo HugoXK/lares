@@ -3,6 +3,7 @@ import unittest
 from lares.embeddings import DeterministicEmbedder
 from lares.memory import (
     Memory,
+    admit_write,
     decay,
     fork,
     new_memory,
@@ -17,6 +18,7 @@ from lares.memory import (
     score_components,
     tokens,
     trust,
+    trust_factor,
 )
 
 NOW = 1_800_000_000.0
@@ -340,6 +342,7 @@ class CitationTests(unittest.TestCase):
                 "importance",
                 "recency",
                 "trust",
+                "trust_factor",
                 "weights",
                 "score",
             },
@@ -365,6 +368,84 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(trust(memory), 0.95)
         memory.meta["source_trust"] = "made-up"
         self.assertEqual(trust(memory), 0.8)
+
+    def test_trust_factor_divides_by_the_extracted_baseline_and_clamps(self):
+        cases = {
+            "user_authored": 1.0,
+            "user_confirmed": 1.0,
+            "extracted": 1.0,
+            "imported": 0.625,
+            "external": 0.375,
+        }
+        for tier, expected in cases.items():
+            memory = new_memory("fact", "A card.", meta={"source_trust": tier})
+            self.assertAlmostEqual(trust_factor(memory), expected, delta=1e-9)
+
+    def test_trust_factor_is_applied_once_and_the_snapshot_agrees_with_score(self):
+        extracted = new_memory(
+            "fact", "tea time", created_at=NOW, importance=0.7
+        )
+        imported = new_memory(
+            "fact",
+            "tea time",
+            created_at=NOW,
+            importance=0.7,
+            meta={"source_trust": "imported"},
+        )
+        external = new_memory(
+            "fact",
+            "tea time",
+            created_at=NOW,
+            importance=0.7,
+            meta={"source_trust": "external"},
+        )
+        self.assertEqual(trust_factor(extracted), 1.0)
+        baseline = score(extracted, "tea", NOW)
+        self.assertAlmostEqual(
+            score(imported, "tea", NOW) / baseline, 0.625, delta=1e-9
+        )
+        self.assertAlmostEqual(
+            score(external, "tea", NOW) / baseline, 0.375, delta=1e-9
+        )
+        selected, _ = retrieve_with_candidates([imported], "tea", NOW, k=1)
+        self.assertEqual([memory.id for memory in selected], [imported.id])
+        # The ranked row carries the exact value ``score()`` returns, and the
+        # multiplier is published as its own component so a citation can be
+        # reproduced without recomputing the tier.
+        rows = rank_candidates([imported], "tea", NOW, k=1)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(
+            score(imported, "tea", NOW), rows[0]["score_raw"], delta=1e-9
+        )
+        self.assertAlmostEqual(
+            rows[0]["components"]["trust_factor"], 0.625, delta=1e-9
+        )
+        self.assertAlmostEqual(
+            rows[0]["components"]["score"],
+            round(score(imported, "tea", NOW), 6),
+            delta=1e-9,
+        )
+
+    def test_a_quarantined_relic_is_never_a_candidate_now_or_in_the_past(self):
+        hidden = new_memory(
+            "fact", "tea time", created_at=NOW, status="quarantined"
+        )
+        self.assertEqual(retrieve([hidden], "tea", NOW), [])
+        selected, candidates = retrieve_with_candidates(
+            [hidden], "tea", NOW, as_of=NOW + 1
+        )
+        self.assertEqual(selected, [])
+        self.assertEqual(candidates, [])
+
+    def test_admission_quarantines_untrusted_tiers_and_keeps_their_turn(self):
+        memory = new_memory(
+            "fact", "A card.", source_turn=0, meta={"source_trust": "external"}
+        )
+        admit_write(memory)
+        self.assertEqual(memory.status, "quarantined")
+        self.assertEqual(memory.meta["source_trust"], "external")
+        self.assertEqual(memory.source_turn, 0)
+        self.assertEqual(memory.meta["quarantine"]["tier"], "external")
 
     def test_rank_candidates_explains_selection_and_budget_drops(self):
         memories = [
