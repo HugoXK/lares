@@ -64,6 +64,32 @@ def run_main(**kwargs):
     return rc, out.getvalue()
 
 
+@contextlib.contextmanager
+def t3_seat_policy(t3_seats=2):
+    """Run under an explicit policy fixture instead of the repository's.
+
+    The shipped policy is configuration: #428 lowered ``t3Seats`` to one seat
+    for this repo. The declaration rules below are invariants — one seat
+    declared twice is still one seat, and two declared seats fill a T3 — so
+    they read a fixture pinned at the PLAYBOOK 11.16 floor and never move when
+    the shipped policy does. The shipped file is covered by
+    ``tests/test_review_policy.py``.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "review-policy.json"
+        path.write_text(json.dumps({"t3Seats": t3_seats}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"MERGE_GATE_POLICY": str(path)}):
+            yield path
+
+
+def run_main_t3(**kwargs):
+    """``run_main`` with the seat count pinned by the policy fixture."""
+
+    with t3_seat_policy(2):
+        return run_main(**kwargs)
+
+
 def two_seats():
     return [review("alice", "APPROVED"), review("bob", "APPROVED")]
 
@@ -205,7 +231,7 @@ class MergeGateRuleTests(unittest.TestCase):
         self.assertIn("FAIL R0 input: pull request: missing head", out.getvalue())
 
     def test_failure_exit_code_and_last_line(self):
-        rc, out = run_main(labels=T3, reviews=[review("alice", "APPROVED")], comments=[])
+        rc, out = run_main_t3(labels=T3, reviews=[review("alice", "APPROVED")], comments=[])
         self.assertEqual(rc, 1)
         self.assertEqual(out.strip().splitlines()[-1], f"MERGE-GATE FAIL at {HEAD}")
         self.assertIn("FAIL R1 seats:", out)
@@ -217,14 +243,14 @@ class SeatDeclarationTests(unittest.TestCase):
     def test_two_declared_seats_from_one_account_pass_t3(self):
         reviews = [seat_review(1, 2, at="2026-01-01T00:01:00Z"),
                    seat_review(2, 2, at="2026-01-01T00:02:00Z")]
-        rc, out = run_main(labels=T3, reviews=reviews, comments=[owner_row()])
+        rc, out = run_main_t3(labels=T3, reviews=reviews, comments=[owner_row()])
         self.assertEqual(rc, 0, out)
         self.assertIn("PASS R1 seats: 2 distinct authorised APPROVED at head (need 2)", out)
 
     def test_the_same_declared_seat_twice_is_one_seat(self):
         reviews = [seat_review(1, 2, at="2026-01-01T00:01:00Z"),
                    seat_review(1, 2, at="2026-01-01T00:02:00Z")]
-        rc, out = run_main(labels=T3, reviews=reviews, comments=[owner_row()])
+        rc, out = run_main_t3(labels=T3, reviews=reviews, comments=[owner_row()])
         self.assertEqual(rc, 1)
         self.assertIn("FAIL R1 seats: 1 distinct authorised APPROVED at head (need 2)", out)
 
