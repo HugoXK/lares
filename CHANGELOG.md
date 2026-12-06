@@ -25,6 +25,13 @@ record.
   per-user one: it may name any subject in its own tenant, so key holders hold the
   tenant's scope (ADR 0003, addendum 2).
 
+- **A rule whose subject is gone is visible instead of silently inert (#421)**:
+  `GET /v1/memories/do-not-remember` returns `subject_present` per rule and the
+  tenant-wide `orphaned`/`subjects` counts, and `?all=true` (admin, `static`,
+  `api_key`) lists every subject's rules where a member still sees only its own
+  and gets `403 subject_mismatch` for the tenant view. Reachability is read from
+  `conversations` and `memories` at request time: no schema change, no sweep.
+
 - **Evidence gate now fails closed when the runner has no key (#351)**: the
   `audit:required` gate used to exit 0 with `evidence gate: skip (key)` on a
   runner without `LARES_EVIDENCE_KEY`, so a green `evidence` check proved that
