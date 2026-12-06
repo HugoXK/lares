@@ -98,6 +98,50 @@ class PayloadTooLarge(LaresError):
     default_code = "payload_too_large"
 
 
+class EmbeddingDimensionMismatch(LaresError):
+    """A write tried to mix vector identities inside one tenant.
+
+    ``memory_embeddings`` stores the model and the dimension with every vector
+    (v19), so a tenant's rows can be compared at all. Two identities in one
+    table are not comparable by cosine, and a reader cannot tell which rows it
+    may compare without re-deriving it per row; the write is therefore refused
+    where the disagreement is observable, and the caller has to re-embed
+    deliberately (``delete_embeddings`` then write again) if that is what it
+    means to do.
+    """
+
+    default_status = 400
+    default_code = "embedding_identity_mismatch"
+
+    def __init__(
+        self,
+        *,
+        stored_model: str,
+        stored_dim: Optional[int],
+        offered_model: str,
+        offered_dim: int,
+    ) -> None:
+        self.stored_model = str(stored_model)
+        self.stored_dim = None if stored_dim is None else int(stored_dim)
+        self.offered_model = str(offered_model)
+        self.offered_dim = int(offered_dim)
+        stored = (
+            f"{self.stored_model}/{self.stored_dim}"
+            if self.stored_dim is not None
+            else self.stored_model
+        )
+        super().__init__(
+            f"embedding identity mismatch: stored {stored}, "
+            f"offered {self.offered_model}/{self.offered_dim}",
+            extra={
+                "stored_model": self.stored_model,
+                "stored_dim": self.stored_dim,
+                "offered_model": self.offered_model,
+                "offered_dim": self.offered_dim,
+            },
+        )
+
+
 class TooManyRequests(LaresError):
     default_status = 429
     default_code = "rate_limited"

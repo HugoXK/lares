@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from lares import migrations, repository
-from lares.errors import BadRequest
+from lares.errors import BadRequest, EmbeddingDimensionMismatch
 from lares.lore import entries_from_card
 from lares.memory import admit_write, new_memory
 from lares.postgres import PostgresRepository
@@ -58,6 +58,65 @@ class RepositoryContract:
         )
         self.repo.delete_embeddings(["mem_1"])
         self.assertEqual(self.repo.get_embeddings(["mem_1"]), {})
+
+    # -- #459: one tenant's table must not mix incomparable vectors ----------
+    def _embedding_owner(self, character_id: str, tenant_id: str = "default") -> str:
+        """A stored memory whose character belongs to ``tenant_id``."""
+
+        self.repo.save_character(
+            {
+                "id": character_id,
+                "name": character_id,
+                "card": {},
+                "created_at": 1.0,
+                "tenant_id": tenant_id,
+            }
+        )
+        memory = new_memory(
+            "fact", f"{character_id} fact", meta={"character_id": character_id}
+        )
+        self.repo.save_memory(memory)
+        return memory.id
+
+    def test_embedding_write_rejects_dim_mismatch(self):
+        owner = self._embedding_owner("chr_dim")
+        self.repo.save_embedding(owner, "model-a", [0.1, 0.2])
+        with self.assertRaises(EmbeddingDimensionMismatch):
+            self.repo.save_embedding(owner, "model-a", [0.1, 0.2, 0.3])
+
+    def test_embedding_write_rejects_model_mismatch(self):
+        owner = self._embedding_owner("chr_model")
+        self.repo.save_embedding(owner, "model-a", [0.1, 0.2])
+        with self.assertRaises(EmbeddingDimensionMismatch):
+            self.repo.save_embedding(owner, "model-b", [0.1, 0.2])
+
+    def test_embedding_write_accepts_matching_identity(self):
+        owner = self._embedding_owner("chr_same")
+        self.repo.save_embedding(owner, "model-a", [0.1, 0.2])
+        # Same identity: the write replaces the vector, it does not conflict.
+        self.repo.save_embedding(owner, "model-a", [0.3, 0.4])
+        self.assertEqual(self.repo.get_embeddings([owner]), {owner: [0.3, 0.4]})
+
+    def test_mismatch_message_names_stored_and_offered(self):
+        owner = self._embedding_owner("chr_msg")
+        self.repo.save_embedding(owner, "model-a", [0.1, 0.2])
+        with self.assertRaises(EmbeddingDimensionMismatch) as caught:
+            self.repo.save_embedding(owner, "model-b", [0.1, 0.2, 0.3])
+        message = str(caught.exception)
+        for value in ("model-a", "model-b", "2", "3"):
+            self.assertIn(value, message)
+        self.assertEqual(caught.exception.stored_model, "model-a")
+        self.assertEqual(caught.exception.stored_dim, 2)
+        self.assertEqual(caught.exception.offered_dim, 3)
+
+    def test_embedding_identity_is_per_tenant(self):
+        mine = self._embedding_owner("chr_a", tenant_id="tenant-a")
+        theirs = self._embedding_owner("chr_b", tenant_id="tenant-b")
+        self.repo.save_embedding(mine, "model-a", [0.1, 0.2])
+        # Another tenant's identity is not this tenant's business.
+        self.repo.save_embedding(theirs, "model-b", [0.1, 0.2, 0.3, 0.4])
+        with self.assertRaises(EmbeddingDimensionMismatch):
+            self.repo.save_embedding(mine, "model-b", [0.1, 0.2, 0.3, 0.4])
 
     def test_lore_entries_replace_all_and_keep_activation_order(self):
         # #31 slice 1: one contract for in-memory, SQLite and (by inheritance)

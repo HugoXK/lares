@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
-from .errors import BadRequest
+from .errors import BadRequest, EmbeddingDimensionMismatch
 from .extractor import evidence_error
 from .memory import Memory, memory_scope, memory_scope_id, memory_trust_tier
 
@@ -758,6 +758,36 @@ def memory_tenant(
     if not character_id:
         return "default"
     return str(character_tenant(str(character_id)) or "default")
+
+
+def embedding_identity_conflict(
+    stored: Iterable[Tuple[str, Optional[int]]], model: str, dim: int
+) -> Optional[EmbeddingDimensionMismatch]:
+    """The first stored vector identity that disagrees with the offered one.
+
+    ``memory_embeddings`` carries ``model`` and ``embedding_dim`` since v19, so
+    the comparison is data, not a convention. A row whose dimension predates
+    the column (``None``) still disagrees on the model, and is not compared on
+    the dimension it never recorded. Keeping the rule here means the SQL and
+    in-memory adapters cannot drift apart.
+    """
+
+    for stored_model, stored_dim in stored:
+        if str(stored_model) != str(model):
+            return EmbeddingDimensionMismatch(
+                stored_model=stored_model,
+                stored_dim=stored_dim,
+                offered_model=model,
+                offered_dim=dim,
+            )
+        if stored_dim is not None and int(stored_dim) != int(dim):
+            return EmbeddingDimensionMismatch(
+                stored_model=stored_model,
+                stored_dim=stored_dim,
+                offered_model=model,
+                offered_dim=dim,
+            )
+    return None
 
 
 def _normalize_write_decision(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -3123,13 +3153,34 @@ class InMemoryRepository:
         return erased
 
     # -------------------------------------------------------------- embeddings
+    def _embedding_tenant(self, memory_id: str) -> Optional[str]:
+        """The tenant a stored memory's vector belongs to, or ``None``."""
+
+        memory = self.memories.get(str(memory_id))
+        if memory is None:
+            return None
+        return memory_tenant(
+            memory,
+            lambda character_id: (
+                self.characters.get(character_id) or {}
+            ).get("tenant_id"),
+        )
+
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
-        self.embeddings[memory_id] = {
-            "model": model,
-            "vector": [float(value) for value in vector],
-        }
+        values = [float(value) for value in vector]
+        tenant = self._embedding_tenant(memory_id)
+        if tenant is not None:
+            stored = [
+                (record.get("model"), len(record.get("vector") or []))
+                for other_id, record in list(self.embeddings.items())
+                if self._embedding_tenant(other_id) == tenant
+            ]
+            conflict = embedding_identity_conflict(stored, model, len(values))
+            if conflict is not None:
+                raise conflict
+        self.embeddings[memory_id] = {"model": model, "vector": values}
 
     def get_embeddings(self, memory_ids: Sequence[str]) -> Dict[str, List[float]]:
         return {
@@ -6176,6 +6227,24 @@ class SqliteRepository:
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
         values = [float(value) for value in vector]
+        memory = self.get_memory(str(memory_id), tenant_id=None)
+        if memory is not None:
+            tenant = memory_tenant(memory, self._character_tenant)
+            rows = self._fetchall(
+                "SELECT e.model AS model, e.embedding_dim AS embedding_dim "
+                "FROM memory_embeddings e "
+                "JOIN memories m ON m.id = e.memory_id "
+                "JOIN characters c ON c.id = m.character_id "
+                "WHERE c.tenant_id = ?",
+                (tenant,),
+            )
+            conflict = embedding_identity_conflict(
+                [(row["model"], row["embedding_dim"]) for row in rows],
+                model,
+                len(values),
+            )
+            if conflict is not None:
+                raise conflict
         self._execute(
             "INSERT OR REPLACE INTO memory_embeddings "
             "(memory_id, model, vector, updated_at, embedding_dim, index_version) "
