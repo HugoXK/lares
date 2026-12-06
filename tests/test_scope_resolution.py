@@ -193,9 +193,6 @@ class LeakTests(unittest.TestCase):
         self.assertEqual(rows, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ReaderIsolationTests(unittest.TestCase):
     """The predicate must be asked by the reader, not just available to it.
@@ -253,3 +250,7 @@ class ReaderIsolationTests(unittest.TestCase):
             sorted(memory.id for memory in selected),
             sorted([self.here.id, self.there.id]),
         )
+
+
+if __name__ == "__main__":
+    unittest.main()
