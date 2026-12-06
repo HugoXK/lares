@@ -29,9 +29,11 @@ record.
   estimates tokens per section (CJK one per character, other text four per token,
   times a calibration factor), keeps persona, canon and the user's message whole
   at any budget, spends the rest by marginal utility per token, truncates
-  summaries before dropping relics, and drops history oldest-first. The same
-  sections and budget always produce the same allocation, and sections are
-  ordered most-stable-first so a provider's prompt cache can match the prefix.
+  summaries before dropping relics, and prefers the newest history turns: the
+  band is ranked by recency, but the ranking is per token spent, so a much
+  shorter older turn can win against a long recent one. The same sections and
+  budget always produce the same allocation, and sections are ordered
+  most-stable-first so a provider's prompt cache can match the prefix.
 
 - **A rule whose subject is gone is visible instead of silently inert (#421)**:
   `GET /v1/memories/do-not-remember` returns `subject_present` per rule and the

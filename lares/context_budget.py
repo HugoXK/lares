@@ -269,9 +269,11 @@ def sections_from_turn(
     """Build the canonical section list from a turn's parts.
 
     ``relics`` are ``(id, text, utility)``; ``history`` is ``(role, text)`` in
-    oldest-first order, so dropping from the end of the priority list drops the
-    oldest turns first. The caller owns retrieval and formatting; this function
-    only names what may be spent.
+    oldest-first order, and each turn's utility rises with its recency, so among
+    turns of comparable size the oldest is dropped first. The ranking is per
+    token charged, so a much longer recent turn can still lose to a short older
+    one. The caller owns retrieval and formatting; this function only names what
+    may be spent.
     """
 
     sections: List[Section] = [
@@ -301,11 +303,14 @@ def sections_from_turn(
             )
         )
     for index, (role, text) in enumerate(history):
-        # Oldest first in the input, so utility has to rise with the index: the
-        # turn just before the user message is the one worth keeping when the
-        # budget cannot hold them all. The range stays inside (0, 1], below a
-        # summary, so history is still what overflow takes first among the
-        # compressible sections.
+        # Oldest first in the input, so utility rises with the index. The auction
+        # ranks by utility per charged token, so this is a preference and not a
+        # guarantee: among turns of comparable size the newest is kept and the
+        # oldest goes first, but a much longer recent turn can lose to a short
+        # older one, because keeping the long turn would spend the whole band's
+        # budget on it. The range stays inside (0, 1], below a summary, so
+        # history is still what overflow takes first among the compressible
+        # sections.
         sections.append(
             Section(
                 name=f"history:{index:04d}",
