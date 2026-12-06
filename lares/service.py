@@ -27,7 +27,6 @@ from typing import (
     Any,
     Callable,
     Dict,
-    Iterable,
     Iterator,
     List,
     Mapping,
@@ -237,6 +236,10 @@ RETRIEVE_CITATION_FIELDS = PUBLIC_CITATION_FIELDS + (
 # per token. It is deliberately crude and deterministic; the route converts the
 # caller's token budget into the character budget ``retrieve`` already takes.
 CHARS_PER_TOKEN = 4
+
+# The scopes a turn may read, narrowed by the reader's own ids so one
+# conversation's relic cannot take another conversation's ranking slot (#404).
+TURN_SCOPES = ("conversation", "character", "user_profile", "world")
 
 # A servable scorer record must carry every field of the Grounding schema.
 GROUNDING_RECORD_FIELDS = frozenset(
@@ -1012,17 +1015,12 @@ class App:
         candidates_out: Optional[List[Dict[str, Any]]] = None,
         record: bool = True,
         conversation_id: Optional[str] = None,
-        scopes: Optional[Iterable[str]] = None,
+        user_id: Optional[str] = None,
     ) -> List[Any]:
         """Retrieve with the hybrid keyword + vector score.
 
         ``candidates_out`` receives the ranked rows for citations; an
         out-parameter keeps the benchmark harness's override in the path.
-        ``conversation_id`` is the turn's own conversation: when it is given
-        together with ``scopes``, the reader drops relics that belong to another
-        conversation before ranking, so a word said in one conversation cannot
-        come back in another's answer. Both default to ``None``, which keeps the
-        pool exactly as wide as it was before this parameter existed.
         ``record=False`` skips the ``turn_retrievals`` snapshot for callers
         that have no chat turn (the HTTP retrieval route).
 
@@ -1035,11 +1033,20 @@ class App:
         the missing id sends the caller down the cold path. ``candidates_out``
         callers always take the cold path: they need the ranked rows, not just
         the ids.
+
+        ``conversation_id``/``user_id`` name the reader: when either is known
+        the pool is narrowed by ``filter_visible`` before ranking, and the warm
+        layer is skipped because its key carries no reader (#404).
         """
 
+        scopes = (
+            TURN_SCOPES
+            if conversation_id is not None or user_id is not None
+            else None
+        )
         key = (
             None
-            if candidates_out is not None
+            if candidates_out is not None or scopes is not None
             else self._retrieval_key(
                 character_id, branch, text, k=k, max_chars=max_chars
             )
@@ -1110,6 +1117,7 @@ class App:
                 scopes=scopes,
                 character_id=character_id,
                 conversation_id=conversation_id,
+                user_id=user_id,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -1237,6 +1245,12 @@ class App:
         )
         branch = optional_str(payload, "branch", max_length=MAX_NAME) or "main"
         max_chars = budget_tokens * CHARS_PER_TOKEN
+        # Optional because an MCP/API query can have no turn behind it; when
+        # named, the read narrows exactly as a chat turn's does (#404).
+        conversation_id = optional_str(
+            payload, "conversation_id", max_length=MAX_USER_ID
+        )
+        reader_id = optional_str(payload, "user_id", max_length=MAX_USER_ID)
         candidates: List[Dict[str, Any]] = []
         used = self._retrieve_memories(
             character["id"],
@@ -1247,6 +1261,8 @@ class App:
             max_chars=max_chars,
             candidates_out=candidates,
             record=False,
+            conversation_id=conversation_id,
+            user_id=reader_id,
         )
         by_id = {memory.id: memory for memory in used}
         selected = [
@@ -1987,12 +2003,15 @@ class App:
         *,
         k: int = 4,
         max_chars: int = 800,
+        conversation_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read the store as it was at ``as_of`` and rank against it.
 
         A relic superseded after ``as_of`` is still eligible; one created after
         it is not. Nothing is touched: a historical view must not move
-        ``last_accessed_at``.
+        ``last_accessed_at``. ``conversation_id``/``user_id`` name the reader
+        and narrow the historical pool exactly as the live read does (#404).
         """
 
         try:
@@ -2002,6 +2021,11 @@ class App:
         if instant != instant or instant in (float("inf"), float("-inf")):
             raise BadRequest("as_of must be a finite number")
         pool = self.repo.list_memories(character_id, branch, as_of=instant)
+        scopes = (
+            TURN_SCOPES
+            if conversation_id is not None or user_id is not None
+            else None
+        )
         selected, candidates = retrieve_with_candidates(
             pool,
             text,
@@ -2010,6 +2034,10 @@ class App:
             max_chars=max_chars,
             branch=branch,
             as_of=instant,
+            scopes=scopes,
+            character_id=character_id,
+            conversation_id=conversation_id,
+            user_id=user_id,
         )
         return {
             "as_of": instant,
@@ -2768,7 +2796,7 @@ class App:
             now,
             candidates_out=candidates,
             conversation_id=conversation_id,
-            scopes=SCOPES,
+            user_id=context["user_id"],
         )
         with usage_context(
             tenant_id=current_tenant(),
@@ -3022,7 +3050,7 @@ class App:
                 now,
                 candidates_out=candidates,
                 conversation_id=conversation_id,
-                scopes=SCOPES,
+                user_id=context["user_id"],
             )
 
         streamer = getattr(self.gateway, "stream_reply", None)
@@ -3553,7 +3581,7 @@ class App:
                 now,
                 candidates_out=candidates,
                 conversation_id=conversation_id,
-                scopes=SCOPES,
+                user_id=context["user_id"],
             )
         engine = self._engine_name()
         trace.set(
@@ -3804,7 +3832,7 @@ class App:
                     self.now(),
                     candidates_out=candidates,
                     conversation_id=conversation_id,
-                    scopes=SCOPES,
+                    user_id=conversation["user_id"],
                 )
                 with usage_context(
                     tenant_id=current_tenant(),

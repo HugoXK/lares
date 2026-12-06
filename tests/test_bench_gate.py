@@ -23,6 +23,13 @@ RESULTS = {
     "long-horizon": {"passed": True, "turns": 200},
 }
 
+# This fixture has to cover every *gated* category, and that set belongs to the
+# code, not to this file: a suite added to ``CATEGORY_THRESHOLDS`` joins the
+# fixture as a passing boolean row instead of needing another hand-written
+# literal here (#24 amendment 4).
+for _gated in bench_report.CATEGORY_THRESHOLDS:
+    RESULTS.setdefault(_gated, {"passed": True})
+
 
 def _run(argv):
     stdout, stderr = io.StringIO(), io.StringIO()
@@ -56,6 +63,13 @@ def _gate(baseline, current=None, extra=()):
 
 
 class GateTests(unittest.TestCase):
+    def test_the_fixture_covers_every_gated_category(self):
+        self.assertGreaterEqual(
+            set(RESULTS), set(bench_report.CATEGORY_THRESHOLDS),
+            "RESULTS must carry a row for every gated category; a new suite "
+            "joins by adding its shape here, not by editing a count literal",
+        )
+
     def test_clean_current_passes_with_all_four_values(self):
         path = _write(_report())
         code, out, _ = _gate(path)
@@ -190,22 +204,19 @@ class GateTests(unittest.TestCase):
             limits = json.load(handle)
         return ",".join("%s=%s" % (name, value) for name, value in sorted(limits.items()))
 
-    def test_pinned_baseline_verifies_and_covers_all_four_categories(self):
+    def test_pinned_baseline_verifies_and_covers_every_gated_category(self):
         with open(self._repo_file("benchmarks", "pinned-baseline.json"), encoding="utf-8") as handle:
             baseline = json.load(handle)
         self.assertEqual(bench_report.verify_report(baseline), [])
         scores = bench_report.category_scores(baseline)
-        self.assertEqual(
-            sorted(scores), ["adversarial", "companionbench", "long-horizon", "multilingual"]
-        )
+        self.assertEqual(sorted(scores), sorted(bench_report.CATEGORY_THRESHOLDS))
+        self.assertIn("memory", scores)
         for name, value in scores.items():
             self.assertEqual(value, 1.0, name)
 
-    def test_pinned_thresholds_name_only_gate_categories(self):
+    def test_pinned_thresholds_name_every_gate_category(self):
         limits = bench_report.parse_thresholds(self._pinned_threshold_string())
-        self.assertEqual(
-            sorted(limits), ["adversarial", "companionbench", "long-horizon", "multilingual"]
-        )
+        self.assertEqual(sorted(limits), sorted(bench_report.CATEGORY_THRESHOLDS))
         for name in limits:
             self.assertIn(name, bench_report.CATEGORY_THRESHOLDS)
 

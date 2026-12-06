@@ -566,9 +566,6 @@ class CitationScopeTests(unittest.TestCase):
         self.assertEqual(set(citation), set(PUBLIC_CITATION_FIELDS))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ConversationScopeTests(unittest.TestCase):
     """A conversation's relic must not come back in another conversation's read.
@@ -626,3 +623,6 @@ class ConversationScopeTests(unittest.TestCase):
             for memory in call["memories"]
         ]
         self.assertIn(mine.id, seen)
+
+if __name__ == "__main__":
+    unittest.main()
