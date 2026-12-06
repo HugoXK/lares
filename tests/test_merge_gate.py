@@ -71,12 +71,13 @@ def two_seat_policy(directory):
 def run_main(**kwargs):
     policy = kwargs.pop("policy", None)
     data = payloads(**kwargs)
-    argv = ["--repo", "o/r", "--pr", "7"]
-    if policy is not None:
-        argv += ["--policy", str(policy)]
     out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        rc = main(argv, fetcher=lambda path: data[path])
+    with tempfile.TemporaryDirectory() as tmp:
+        if policy is None:
+            policy = two_seat_policy(tmp)
+        argv = ["--repo", "o/r", "--pr", "7", "--policy", str(policy)]
+        with contextlib.redirect_stdout(out):
+            rc = main(argv, fetcher=lambda path: data[path])
     return rc, out.getvalue()
 
 
@@ -227,6 +228,31 @@ class MergeGateRuleTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(out.strip().splitlines()[-1], f"MERGE-GATE FAIL at {HEAD}")
         self.assertIn("FAIL R1 seats:", out)
+
+
+class ShippedPolicyIsolationTests(unittest.TestCase):
+    """The checkout's policy file is not an input to the gate-logic assertions.
+
+    ``main`` resolves its default policy path against the working directory, so
+    these tests silently inherited whatever ``.github/agent/review-policy.json``
+    said: the shipped file dropped T3 to a single seat (#428, Chief ruling C) and
+    turned the suite red without touching the gate or these assertions.
+    """
+
+    def test_a_one_seat_shipped_policy_does_not_lower_the_pinned_seat_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = pathlib.Path(tmp) / ".github" / "agent"
+            agent.mkdir(parents=True)
+            (agent / "review-policy.json").write_text(
+                json.dumps({"t3Seats": 1}), encoding="utf-8")
+            previous = os.getcwd()
+            os.chdir(tmp)
+            try:
+                rc, out = run_main(labels=T3, reviews=two_seats(), comments=[owner_row()])
+            finally:
+                os.chdir(previous)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS R1 seats: 2 distinct authorised APPROVED at head (need 2)", out)
 
 
 class SeatDeclarationTests(unittest.TestCase):
