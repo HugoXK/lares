@@ -96,6 +96,7 @@ class MCPEndToEndTests(unittest.TestCase):
                         "query": "tea",
                         "top_k": 3,
                         "budget_tokens": 200,
+                        "conversation_id": conversation["id"],
                     },
                 },
                 3,
@@ -124,6 +125,7 @@ class MCPEndToEndTests(unittest.TestCase):
                     "arguments": {
                         "character_id": character["id"],
                         "query": "Miso",
+                        "conversation_id": conversation["id"],
                     },
                 },
                 5,

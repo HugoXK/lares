@@ -48,7 +48,10 @@ TOOLS: Tuple[Dict[str, Any], ...] = (
         "name": "relic_search",
         "description": (
             "Search this character's active relics and return scored results "
-            "with citations (source turn, matched terms, components, reason)."
+            "with citations (source turn, matched terms, components, reason). "
+            "Pass conversation_id to include that conversation's relics; "
+            "without it only character, user-profile (when user_id is given) "
+            "and world relics are searched."
         ),
         "inputSchema": {
             "type": "object",
@@ -62,6 +65,8 @@ TOOLS: Tuple[Dict[str, Any], ...] = (
                     "maximum": 20000,
                 },
                 "branch": {"type": "string", "minLength": 1},
+                "conversation_id": {"type": "string", "minLength": 1},
+                "user_id": {"type": "string", "minLength": 1},
             },
             "required": ["character_id", "query"],
             "additionalProperties": False,
@@ -527,7 +532,13 @@ class MCPStdioServer:
                 "character_id": arguments["character_id"],
                 "query": arguments["query"],
             }
-            for key in ("top_k", "budget_tokens", "branch"):
+            for key in (
+                "top_k",
+                "budget_tokens",
+                "branch",
+                "conversation_id",
+                "user_id",
+            ):
                 if key in arguments:
                     body[key] = arguments[key]
             payload = self._request("POST", "/v1/retrieve", body)

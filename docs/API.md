@@ -108,6 +108,13 @@ curl -s -X POST http://127.0.0.1:8787/v1/retrieve \
   -d '{"character_id":"lar_...","query":"jasmine tea","top_k":4,"budget_tokens":200}'
 ```
 
+A caller that names no reader gets no conversation-scoped relic (#457): without
+`conversation_id`/`user_id` the read is narrowed to the `character`,
+`user_profile` and `world` scopes, so one member's conversation relic is never
+served to another member's id-less query. Pass `conversation_id` (and
+`user_id`) to read that conversation's relics; the ids narrow the pool exactly
+as a chat turn's do, and a missing id means "unknown", never "all".
+
 - `top_k` is 1–50 (default 8) and `budget_tokens` is 1–20,000 (default 800),
   converted at 4 characters per token. The budget is a cap, not a promise:
   selection always keeps the first memory even when it alone exceeds

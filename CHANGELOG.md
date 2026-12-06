@@ -5,6 +5,22 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **An id-less read no longer serves another conversation's relic (#457)**: with
+  neither `conversation_id` nor `user_id`, `POST /v1/retrieve` and
+  `Service.retrieve_as_of` now rank against `IDLESS_SCOPES` —
+  `character`, `user_profile`, `world` — instead of leaving the pool
+  unfiltered, so a caller that names no conversation cannot read one (in a
+  multi-member tenant the route is served for any authenticated principal).
+  `user_profile` stays listed and is still invisible without a `user_id`; a
+  caller that names its conversation keeps today's `TURN_SCOPES` view
+  unchanged. The MCP `relic_search` tool gains optional `conversation_id` and
+  `user_id` arguments so its conversation relics remain reachable, and the
+  plugin/MCP tests that read a conversation relic now name it rather than
+  relying on the open pool. A reader-named read keeps skipping the warm
+  retrieval cache (its key carries no reader); the id-less read keeps it,
+  because `IDLESS_SCOPES` makes its ranked set reader-independent. No schema
+  change; the only behaviour change is the removal of the cross-conversation
+  leak.
 - **The memory suite is the fifth release-gate suite (#24, 21a-2)**:
   `run_all_benchmarks()` now runs `run_memory_suite()` with the fixed
   `MEMORY_GATE_SEED = 20261206` under the `memory` results key, so

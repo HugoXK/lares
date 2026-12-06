@@ -100,12 +100,18 @@ Input schema:
 | `top_k` | integer | no | 1–50, default 8 |
 | `budget_tokens` | integer | no | 1–20000, default 800 |
 | `branch` | string | no | default `main` |
+| `conversation_id` | string | no | include that conversation's relics |
+| `user_id` | string | no | include that person's user-profile relics |
 
 Calls `POST /v1/retrieve` and returns the scored relics plus citations. Each
 citation contains `memory_id`, `kind`, `text`, `status`, `branch_id`,
 `source_turn`, `source_id`, `rank`, `score`, `components`, `matched_terms`, and
 `reason`. The result is `isError: false`, with the same JSON in
 `structuredContent` and in a text content block.
+
+Without `conversation_id`/`user_id` the search sees character, user-profile
+(only when `user_id` is given) and world relics; a conversation's relics are
+served only to a call that names that conversation (#457).
 
 ### `relic_write`
 

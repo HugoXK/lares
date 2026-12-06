@@ -241,6 +241,14 @@ CHARS_PER_TOKEN = 4
 # conversation's relic cannot take another conversation's ranking slot (#404).
 TURN_SCOPES = ("conversation", "character", "user_profile", "world")
 
+# A read that names no reader keeps the public scopes only (#457). ``None``
+# used to mean "no filter", which served every conversation of the character
+# to a caller that named no conversation; a missing id means "unknown", never
+# "all" (``memory.visible_in_scope``). ``user_profile`` stays listed and is
+# still invisible without a ``user_id``, so this is the narrowest set that
+# keeps character and world knowledge readable.
+IDLESS_SCOPES = ("character", "user_profile", "world")
+
 # A servable scorer record must carry every field of the Grounding schema.
 GROUNDING_RECORD_FIELDS = frozenset(
     "decision_id input_hash policy policy_version model threshold "
@@ -1035,18 +1043,19 @@ class App:
         the ids.
 
         ``conversation_id``/``user_id`` name the reader: when either is known
-        the pool is narrowed by ``filter_visible`` before ranking, and the warm
-        layer is skipped because its key carries no reader (#404).
+        the pool is narrowed by ``filter_visible`` before ranking. When neither
+        is known the read still narrows, to ``IDLESS_SCOPES`` -- character,
+        user_profile and world only -- so a caller that names no conversation
+        is never served one (#457). A reader-named read skips the warm layer
+        because its key carries no reader (#404); the id-less read keeps it,
+        because ``IDLESS_SCOPES`` makes its ranked set reader-independent.
         """
 
-        scopes = (
-            TURN_SCOPES
-            if conversation_id is not None or user_id is not None
-            else None
-        )
+        reader_named = conversation_id is not None or user_id is not None
+        scopes = TURN_SCOPES if reader_named else IDLESS_SCOPES
         key = (
             None
-            if candidates_out is not None or scopes is not None
+            if candidates_out is not None or reader_named
             else self._retrieval_key(
                 character_id, branch, text, k=k, max_chars=max_chars
             )
@@ -1246,7 +1255,10 @@ class App:
         branch = optional_str(payload, "branch", max_length=MAX_NAME) or "main"
         max_chars = budget_tokens * CHARS_PER_TOKEN
         # Optional because an MCP/API query can have no turn behind it; when
-        # named, the read narrows exactly as a chat turn's does (#404).
+        # named, the read narrows exactly as a chat turn's does (#404). When
+        # neither id is named, ``_retrieve_memories`` falls back to
+        # ``IDLESS_SCOPES``, so the route never serves a conversation relic to
+        # a caller that did not name one (#457).
         conversation_id = optional_str(
             payload, "conversation_id", max_length=MAX_USER_ID
         )
@@ -2011,7 +2023,9 @@ class App:
         A relic superseded after ``as_of`` is still eligible; one created after
         it is not. Nothing is touched: a historical view must not move
         ``last_accessed_at``. ``conversation_id``/``user_id`` name the reader
-        and narrow the historical pool exactly as the live read does (#404).
+        and narrow the historical pool exactly as the live read does; with
+        neither named the view is the id-less one, ``IDLESS_SCOPES``, and no
+        conversation relic is served (#404, #457).
         """
 
         try:
@@ -2024,7 +2038,7 @@ class App:
         scopes = (
             TURN_SCOPES
             if conversation_id is not None or user_id is not None
-            else None
+            else IDLESS_SCOPES
         )
         selected, candidates = retrieve_with_candidates(
             pool,

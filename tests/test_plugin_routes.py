@@ -218,6 +218,10 @@ class MemoryWriteRouteTests(unittest.TestCase):
                 "character_id": self.character["id"],
                 "query": "jasmine tea evening",
                 "top_k": 1,
+                # The write was admitted against a turn of this conversation,
+                # so the relic is conversation-scoped: the read names its
+                # conversation (#457).
+                "conversation_id": self.conversation["id"],
             },
         )
         self.assertEqual(status, 200, retrieved)
