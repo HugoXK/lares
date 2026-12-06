@@ -2160,8 +2160,9 @@ class PostgresRepository(SqliteRepository):
             "(e.vector::vector <=> ?::vector) AS distance "
             "FROM memory_embeddings e "
             "JOIN memories m ON m.id = e.memory_id "
-            "JOIN characters c ON c.id = m.character_id "
-            "WHERE c.tenant_id = ? AND e.embedding_dim = ? "
+            "LEFT JOIN characters c ON c.id = m.character_id "
+            "WHERE COALESCE(c.tenant_id, 'default') = ? "
+            "AND e.embedding_dim = ? "
             "ORDER BY distance ASC, e.memory_id ASC "
             "LIMIT ?",
             (literal, str(tenant_id), len(values), limit),
@@ -2175,6 +2176,10 @@ class PostgresRepository(SqliteRepository):
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
         values = [float(value) for value in vector]
+        # #475 review: this adapter has its own body, so "Postgres inherits the
+        # SQLite guard" was not true — the same check has to run here, from the
+        # one helper, before the row lands.
+        self._assert_embedding_identity(str(memory_id), model, values)
         self._upsert(
             "memory_embeddings",
             (

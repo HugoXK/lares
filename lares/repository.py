@@ -6265,28 +6265,44 @@ class SqliteRepository:
         return erased
 
     # -------------------------------------------------------------- embeddings
+    def _assert_embedding_identity(
+        self, memory_id: str, model: str, values: Sequence[float]
+    ) -> None:
+        """Refuse a write that disagrees with this tenant's stored identity.
+
+        A relic with no ``character_id`` — imported, or written before the path
+        existed — has no ``characters`` row at all, so the read is a LEFT JOIN
+        and the missing owner falls back to ``default`` exactly like
+        :func:`memory_tenant` does. An inner join would drop those rows from
+        the comparison and let a tenant mix identities through the one path
+        that has no character.
+        """
+
+        memory = self.get_memory(str(memory_id), tenant_id=None)
+        if memory is None:
+            return
+        tenant = memory_tenant(memory, self._character_tenant)
+        rows = self._fetchall(
+            "SELECT e.model AS model, e.embedding_dim AS embedding_dim "
+            "FROM memory_embeddings e "
+            "JOIN memories m ON m.id = e.memory_id "
+            "LEFT JOIN characters c ON c.id = m.character_id "
+            "WHERE COALESCE(c.tenant_id, 'default') = ?",
+            (tenant,),
+        )
+        conflict = embedding_identity_conflict(
+            [(row["model"], row["embedding_dim"]) for row in rows],
+            model,
+            len(values),
+        )
+        if conflict is not None:
+            raise conflict
+
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
         values = [float(value) for value in vector]
-        memory = self.get_memory(str(memory_id), tenant_id=None)
-        if memory is not None:
-            tenant = memory_tenant(memory, self._character_tenant)
-            rows = self._fetchall(
-                "SELECT e.model AS model, e.embedding_dim AS embedding_dim "
-                "FROM memory_embeddings e "
-                "JOIN memories m ON m.id = e.memory_id "
-                "JOIN characters c ON c.id = m.character_id "
-                "WHERE c.tenant_id = ?",
-                (tenant,),
-            )
-            conflict = embedding_identity_conflict(
-                [(row["model"], row["embedding_dim"]) for row in rows],
-                model,
-                len(values),
-            )
-            if conflict is not None:
-                raise conflict
+        self._assert_embedding_identity(str(memory_id), model, values)
         self._execute(
             "INSERT OR REPLACE INTO memory_embeddings "
             "(memory_id, model, vector, updated_at, embedding_dim, index_version) "
@@ -6328,8 +6344,8 @@ class SqliteRepository:
             "SELECT e.memory_id AS memory_id, e.vector AS vector "
             "FROM memory_embeddings e "
             "JOIN memories m ON m.id = e.memory_id "
-            "JOIN characters c ON c.id = m.character_id "
-            "WHERE c.tenant_id = ?",
+            "LEFT JOIN characters c ON c.id = m.character_id "
+            "WHERE COALESCE(c.tenant_id, 'default') = ?",
             (str(tenant_id),),
         )
         parsed = []

@@ -185,6 +185,26 @@ class RepositoryContract:
         self.assertGreaterEqual(rows[0]["score"], rows[1]["score"])
         self.assertEqual(self.repo.exact_embedding_scan("default", [1.0, 0.0, 0.0], 0), [])
 
+    def test_an_unowned_memory_is_checked_under_default(self):
+        # A relic with no ``character_id`` has no characters row: the tenant
+        # read is a LEFT JOIN, so it belongs to ``default`` like memory_tenant
+        # says. An inner join dropped it from the comparison and from the scan,
+        # which let the one path without a character mix identities and vanish
+        # from its own tenant's scan (#475 review).
+        orphan = new_memory("fact", "an orphan fact")
+        self.repo.save_memory(orphan)
+        self.repo.save_embedding(orphan.id, "model-a", [0.1, 0.2])
+        scanned = [
+            row["memory_id"]
+            for row in self.repo.exact_embedding_scan("default", [0.1, 0.2], 10)
+        ]
+        self.assertIn(orphan.id, scanned)
+
+        second = new_memory("fact", "another orphan fact")
+        self.repo.save_memory(second)
+        with self.assertRaises(EmbeddingDimensionMismatch):
+            self.repo.save_embedding(second.id, "model-a", [0.1, 0.2, 0.3])
+
     def test_embedding_identity_is_per_tenant(self):
         mine = self._embedding_owner("chr_a", tenant_id="tenant-a")
         theirs = self._embedding_owner("chr_b", tenant_id="tenant-b")
