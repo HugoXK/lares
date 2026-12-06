@@ -601,6 +601,52 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("rather than waived here", docs)
 
 
+def _checkout_step_inputs(text):
+    """The ``with:`` mapping of the single actions/checkout step.
+
+    Parsed from the workflow, not grepped: a commented-out ``ref:`` line is
+    not an input, so deleting the real pin fails this test. PyYAML is not a
+    dependency of the project, so the structural fallback below is the path
+    CI takes; it only needs to understand one step's ``with:`` block.
+    """
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        doc = yaml.safe_load(text)
+        for job in doc["jobs"].values():
+            for step in job.get("steps", []):
+                if str(step.get("uses", "")).startswith("actions/checkout"):
+                    return step.get("with") or {}
+        return {}
+    lines = text.splitlines()
+    start = None
+    for number, line in enumerate(lines):
+        if "uses: actions/checkout" in line:
+            start = number
+    if start is None:
+        return {}
+    step_indent = len(lines[start]) - len(lines[start].lstrip())
+    inputs = {}
+    block_indent = None
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent <= step_indent:
+            break
+        key, _, value = line.strip().partition(":")
+        if block_indent is None:
+            if key == "with":
+                block_indent = indent
+            continue
+        if indent <= block_indent:
+            break
+        inputs[key.strip()] = value.strip()
+    return inputs
+
+
 class TamperedGateCopyTests(unittest.TestCase):
     """#429: the copy that runs is the PR base's, so tampering cannot certify."""
 
@@ -611,6 +657,13 @@ class TamperedGateCopyTests(unittest.TestCase):
         self.assertIn("ref: ${{ steps.base.outputs.sha }}", text)
         self.assertEqual(text.count("uses: actions/checkout"), 1)
         self.assertNotIn("working-directory:", text)
+
+    def test_the_checkout_ref_is_the_base_sha_expression(self):
+        # The parsed `with:` mapping, not a substring: a commented-out pin is
+        # not an input, a head/merge ref or a missing ref is a failure.
+        text = (ROOT / ".github/workflows/merge-gate.yml").read_text(encoding="utf-8")
+        inputs = _checkout_step_inputs(text)
+        self.assertEqual(inputs.get("ref"), "${{ steps.base.outputs.sha }}")
         env = {key: value for key, value in os.environ.items() if key != "GITHUB_TOKEN"}
         with tempfile.TemporaryDirectory() as tmp:
             trees = {}
