@@ -1,6 +1,13 @@
+import contextlib
+import io
+import json
+import os
+import tempfile
 import unittest
 import warnings
+from unittest.mock import patch
 
+from lares import cli
 from lares.app import App
 from lares.memory import SCOPES, Memory
 from lares.repository import InMemoryRepository, SqliteRepository
@@ -153,6 +160,76 @@ class DsarTests(unittest.TestCase):
         self.assertIn("Aurelia keeps the ledger.", after)
         self.assertNotIn("We talked about tea.", after)
         self.assertEqual(before - {"We talked about tea."}, after)
+
+    def test_scoped_erase_removes_write_decision_text(self):
+        relics = self._seed_scoped_relics(self.app)
+        erased_decision = self.app.repo.save_write_decision(
+            {
+                "memory_id": relics["conversation"],
+                "user_id": "u1",
+                "action": "written",
+                "reason_code": "admitted",
+                "text": "We talked about tea.",
+            }
+        )
+        kept = self.app.repo.save_write_decision(
+            {
+                "memory_id": relics["user_profile"],
+                "user_id": "u1",
+                "action": "written",
+                "reason_code": "admitted",
+                "text": "I live in Berlin.",
+            }
+        )
+
+        payload = self.app.dsar_erase("u1", scopes=["conversation"])
+        self.assertEqual(payload["erased"]["write_decisions"], 1)
+
+        remaining = self.app.repo.list_write_decisions(limit=1000)
+        remaining_ids = {row["id"] for row in remaining}
+        self.assertNotIn(erased_decision["id"], remaining_ids)
+        self.assertIn(kept["id"], remaining_ids)
+        self.assertNotIn(
+            "We talked about tea.", [row["text"] for row in remaining]
+        )
+        remaining_memory_ids = {
+            memory.id
+            for memory in self.app.repo.list_memories(include_all=True)
+        }
+        self.assertNotIn(relics["conversation"], remaining_memory_ids)
+        self.assertIn(relics["user_profile"], remaining_memory_ids)
+
+    def test_scoped_erase_hides_write_decision_text_from_audit_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repo = SqliteRepository(path)
+            self.addCleanup(repo.close)
+            app, _ = make_app(repository=repo)
+            relics = self._seed_scoped_relics(app)
+            repo.save_write_decision(
+                {
+                    "memory_id": relics["conversation"],
+                    "user_id": "u1",
+                    "action": "written",
+                    "reason_code": "admitted",
+                    "text": "We talked about tea.",
+                }
+            )
+
+            app.dsar_erase("u1", scopes=["conversation"])
+
+            remaining = repo.list_write_decisions(limit=1000)
+            self.assertFalse(
+                any(row.get("text") == "We talked about tea." for row in remaining)
+            )
+            out = io.StringIO()
+            url = "sqlite:///" + path
+            with patch.dict(os.environ, {"LARES_DATABASE_URL": url}, clear=False):
+                with contextlib.redirect_stdout(out):
+                    code = cli.main(["audit", "writes", "--json"])
+            self.assertEqual(code, 0)
+            self.assertNotIn("We talked about tea.", out.getvalue())
+            self.assertEqual(json.loads(out.getvalue()), [])
 
     def test_scoped_erase_records_its_selection_in_the_marker(self):
         self._seed_scoped_relics(self.app)

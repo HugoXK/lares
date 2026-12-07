@@ -3110,6 +3110,16 @@ class InMemoryRepository:
             embedding_count = sum(
                 1 for memory_id in memory_ids if memory_id in self.embeddings
             )
+            # A decision row quotes the relic's text, so it is the relic's
+            # content too: the whole-subject erase removes it by memory id and
+            # a scoped erase must not leave a copy behind (#466).
+            before_decisions = len(self.write_decisions)
+            self.write_decisions = [
+                row
+                for row in self.write_decisions
+                if row.get("memory_id") not in removed
+            ]
+            decision_count = before_decisions - len(self.write_decisions)
             for memory_id in memory_ids:
                 self.memories.pop(memory_id, None)
                 self.embeddings.pop(memory_id, None)
@@ -3117,6 +3127,7 @@ class InMemoryRepository:
             "memories": len(memory_ids),
             "embeddings": embedding_count,
             "shares": len(share_keys),
+            "write_decisions": decision_count,
         }
         if marker is not None:
             payload = dict(marker.get("payload") or {})
@@ -6400,6 +6411,15 @@ class SqliteRepository:
                         tuple(memory_ids),
                     )
                     erased["embeddings"] = max(0, cursor.rowcount)
+                    # A decision row stores the relic's raw text; the
+                    # whole-subject erase deletes it by memory id and the
+                    # scoped erase must not leave the text behind (#466).
+                    cursor = self._connection.execute(
+                        "DELETE FROM write_decisions WHERE memory_id IN "
+                        f"({id_placeholders})",
+                        tuple(memory_ids),
+                    )
+                    erased["write_decisions"] = max(0, cursor.rowcount)
                     cursor = self._connection.execute(
                         "DELETE FROM memories WHERE id IN "
                         f"({id_placeholders})",
@@ -6407,7 +6427,14 @@ class SqliteRepository:
                     )
                     erased["memories"] = max(0, cursor.rowcount)
                 else:
-                    erased.update({"memories": 0, "embeddings": 0, "shares": 0})
+                    erased.update(
+                        {
+                            "memories": 0,
+                            "embeddings": 0,
+                            "shares": 0,
+                            "write_decisions": 0,
+                        }
+                    )
                 if marker is not None:
                     self._insert_event(marker, erased)
                 self._connection.commit()
@@ -6432,7 +6459,8 @@ class SqliteRepository:
         attached before it is stored.
 
         ``scopes`` narrows the erase to relics in those scopes (#466): only
-        memories, their embeddings and the grants pointing at them are removed.
+        memories, their embeddings, the write decisions that quote them and the
+        grants pointing at them are removed.
         """
 
         scopes = normalise_scopes(scopes)

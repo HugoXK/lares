@@ -8,7 +8,8 @@ The agent path keeps memory honest over time:
   into one summary relic. The sources remain active and are linked through
   ``meta.consolidated_into``/``consolidated_from``; the summary carries the
   strongest importance so retrieval prefers the recap over fragments.
-  Clustering never crosses a branch: a summary is a fact about one timeline.
+  Clustering never crosses a branch or a memory scope: a summary is a fact
+  about one timeline and lives in the scope of the relics it summarizes.
 
 Both steps are deterministic and dependency-free so they can run in the worker,
 in the CLI, and in tests without a model.
@@ -25,6 +26,8 @@ from .errors import ApiError
 from .memory import (
     DEFAULT_HALF_LIFE,
     Memory,
+    memory_scope,
+    memory_scope_id,
     new_memory,
     tokens,
 )
@@ -233,14 +236,24 @@ def run_maintenance(
             app.repo.save_memory(memory)
 
         if consolidate:
+            # Scope is part of the cluster key: a recap is visible exactly
+            # where its sources were, and merging across scopes would file the
+            # summary somewhere its content never belonged. Without the
+            # explicit ``scope`` the derivation defaults a summary to
+            # ``character``, which is how a maintenance pass after a scoped
+            # erase used to repopulate the erased scope (#466).
             key = (
                 str(memory.meta.get("character_id") or ""),
                 memory.branch_id,
+                memory_scope(memory),
+                str(memory_scope_id(memory) or ""),
             )
             groups.setdefault(key, []).append(memory)
 
     if consolidate:
-        for (character_id, branch_id), group in sorted(groups.items()):
+        for (character_id, branch_id, scope, scope_id), group in sorted(
+            groups.items()
+        ):
             for cluster in _cluster(group, now, min_age_days):
                 summary = new_memory(
                     "event",
@@ -256,6 +269,8 @@ def run_maintenance(
                     meta={
                         "character_id": character_id,
                         "user_id": cluster[0].meta.get("user_id"),
+                        "scope": scope,
+                        "scope_id": scope_id or None,
                         "consolidated_from": [memory.id for memory in cluster],
                     },
                 )

@@ -2418,6 +2418,15 @@ class PostgresRepository(SqliteRepository):
                             (memory_ids,),
                         )
                         erased["embeddings"] = max(0, cursor.rowcount)
+                        # A decision row stores the relic's raw text; the
+                        # whole-subject erase deletes it by memory id and the
+                        # scoped erase must not leave the text behind (#466).
+                        cursor.execute(
+                            "DELETE FROM write_decisions "
+                            "WHERE memory_id = ANY(%s)",
+                            (memory_ids,),
+                        )
+                        erased["write_decisions"] = max(0, cursor.rowcount)
                         cursor.execute(
                             "DELETE FROM memories WHERE id = ANY(%s)",
                             (memory_ids,),
@@ -2425,7 +2434,12 @@ class PostgresRepository(SqliteRepository):
                         erased["memories"] = max(0, cursor.rowcount)
                     else:
                         erased.update(
-                            {"memories": 0, "embeddings": 0, "shares": 0}
+                            {
+                                "memories": 0,
+                                "embeddings": 0,
+                                "shares": 0,
+                                "write_decisions": 0,
+                            }
                         )
                     if marker is not None:
                         payload = dict(marker.get("payload") or {})
