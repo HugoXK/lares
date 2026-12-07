@@ -557,6 +557,14 @@ async function refreshConversation() {
 
 /* --------------------------------------------------------------- relics */
 
+function visibleRelicText(memory) {
+  // "Forget" is a promise to the reader, not a badge on the row: a tombstone
+  // keeps its metadata and undo affordance, never the body it was asked to
+  // forget.
+  if (!memory || memory.status === "tombstoned") return null;
+  return memory.text;
+}
+
 function renderMemories() {
   const list = clear($("#relic-list"));
   const visible = state.memories.filter((memory) => memory.status !== "superseded");
@@ -566,6 +574,7 @@ function renderMemories() {
     const meta = memory.meta || {};
     const pinned = Boolean(meta.pinned);
     const tombstoned = memory.status === "tombstoned";
+    const body = visibleRelicText(memory);
     const actions = el("div", { class: "relic-actions" });
     if (!tombstoned) {
       actions.append(
@@ -596,7 +605,7 @@ function renderMemories() {
         el("span", { class: "relic-kind", text: memory.kind }),
         el("span", { text: `importance ${pct(memory.importance)}` }),
       ),
-      el("p", { class: "relic-text", text: memory.text }),
+      body === null ? null : el("p", { class: "relic-text", text: body }),
       el("div", { class: "relic-top" },
         el("span", { text: memory.status || "active" }),
         el("span", { text: `turn ${memory.source_turn}` }),
@@ -624,7 +633,7 @@ function tombstoneLine(memory) {
       el("button", {
         type: "button",
         text: "undo",
-        "aria-label": `Undo relic: ${memory.text}`,
+        "aria-label": "Undo forgotten relic",
         onclick: () => undoMemory(memory),
       }),
     );

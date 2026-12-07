@@ -911,6 +911,31 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertIn("undo_expires_at", script)
         self.assertIn("undo window closed", script)
 
+    def test_console_tombstone_row_omits_the_forgotten_body(self):
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        script = body.decode("utf-8")
+
+        # The row asks a helper whether the body is visible; a tombstoned
+        # memory gets no text node at all, not a styled/hidden copy.
+        helper = re.search(
+            r"function visibleRelicText\(memory\) \{(.*?)\n\}", script, re.S
+        )
+        self.assertIsNotNone(helper, "the row body guard is served")
+        guard = helper.group(1)
+        self.assertIn('memory.status === "tombstoned"', guard)
+        self.assertIn("return null", guard)
+        self.assertIn("return memory.text", guard)
+
+        render = re.search(r"function renderMemories\(\) \{.*?\n\}", script, re.S)
+        self.assertIsNotNone(render)
+        self.assertIn("visibleRelicText(memory)", render.group(0))
+        self.assertNotIn("text: memory.text", render.group(0))
+
+        tombstone = re.search(r"function tombstoneLine\(memory\) \{.*?\n\}", script, re.S)
+        self.assertIsNotNone(tombstone)
+        self.assertNotIn("memory.text", tombstone.group(0))
+
 
 class TraceParentServerTests(unittest.TestCase):
     """HTTP server spans and OTLP export at the edge."""
