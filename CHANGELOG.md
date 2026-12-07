@@ -25,6 +25,15 @@ record.
   name is derived from its own visible text, so it is never an English label
   around a Chinese room.
 
+- **The console keeps a day room and a hearth room (#66, #494)**: the palette
+  is now one token contract with a light set and a dark set, and a masthead
+  toggle stores `lares.theme`, flips `data-theme` and `color-scheme` on
+  `<html>`, and updates `meta[name=theme-color]`. `lares/web/theme.js` resolves
+  the first value from the stored choice or `prefers-color-scheme` before the
+  stylesheet paints, so the night theme never flashes light. Muted, bronze and
+  sage text tokens were raised to at least 4.5:1 on their own ground in both
+  themes. No API or persistence change.
+
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the

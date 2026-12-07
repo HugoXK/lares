@@ -164,10 +164,45 @@ function repaint() {
   renderMessages();
   renderMemories();
   renderHearth();
+  applyTheme(currentTheme());
   say(statusNode, "");
   say(roomNote, "");
   say(hearthNote, "");
 }
+
+/* ------------------------------------------------------------------ theme */
+
+const THEME_KEY = "lares.theme";
+const themeToggle = $("#theme-toggle");
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+  const dark = theme === "dark";
+  themeToggle.setAttribute("aria-pressed", String(dark));
+  const word = t(dark ? "theme.hearth" : "theme.day");
+  $("#theme-word").textContent = word;
+  themeToggle.setAttribute("aria-label", t("theme.named", { name: word }));
+  $("#theme-glyph").textContent = dark ? "☾" : "☀";
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = dark ? "#14100c" : "#ece3d2";
+}
+
+themeToggle.addEventListener("click", () => {
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  try {
+    localStorage.setItem(THEME_KEY, next);
+  } catch {
+    // The page keeps the choice in memory.
+  }
+  applyTheme(next);
+});
+
+applyTheme(currentTheme());
 
 /* ---------------------------------------------------------------- access */
 

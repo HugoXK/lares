@@ -839,6 +839,7 @@ class StaticConsoleTests(unittest.TestCase):
         types = {
             "/assets/app.js": "text/javascript",
             "/assets/i18n.js": "text/javascript",
+            "/assets/theme.js": "text/javascript",
             "/assets/style.css": "text/css",
             "/assets/favicon.svg": "image/svg+xml",
         }
@@ -1001,6 +1002,37 @@ class StaticConsoleTests(unittest.TestCase):
         # The rendered room must not build an English sentence inline.
         self.assertNotIn("The Lar is listening", script)
         self.assertNotIn('relic${used === 1', script)
+
+    def test_console_offers_a_persisted_hearth_theme(self):
+        status, body, headers = self._get("/assets/theme.js")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        boot = body.decode("utf-8")
+        for needle in (
+            "prefers-color-scheme: dark",
+            "localStorage.getItem(KEY)",
+            "root.dataset.theme",
+        ):
+            self.assertIn(needle, boot)
+        status, body, headers = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        app = body.decode("utf-8")
+        for needle in (
+            '"lares.theme"',
+            "applyTheme",
+            'themeToggle.setAttribute("aria-pressed"',
+            'meta[name="theme-color"]',
+        ):
+            self.assertIn(needle, app)
+        status, body, headers = self._get("/assets/style.css")
+        self.assertEqual(status, 200)
+        css = body.decode("utf-8")
+        self.assertIn(':root[data-theme="dark"]', css)
+        self.assertIn("--plaster: #14100c", css)
+        status, body, _ = self._get("/")
+        page = body.decode("utf-8")
+        self.assertIn('id="theme-toggle"', page)
+        self.assertIn('name="theme-color"', page)
 
 
 class TraceParentServerTests(unittest.TestCase):

@@ -4,18 +4,54 @@
   --plaster-high: #f7f0e3;
   --ink: #291f16;
   --ink-soft: #4a3c2d;
-  --muted: #7b6a55;
+  --muted: #6a5843;
   --rule: #d3c4a9;
   --rule-strong: #b6a381;
   --terracotta: #a8462a;
   --terracotta-deep: #7c2d1a;
-  --bronze: #8a6a34;
+  --bronze: #74551f;
   --bronze-soft: #ead3a6;
   --sage: #58684c;
   --ember: #c46a2d;
+  --ink-hover: #3a2c20;
+  --wash-top: rgba(255, 255, 255, .35);
+  --niche-glow: rgba(255, 255, 255, .55);
+  --niche-active-glow: rgba(234, 211, 166, .85);
+  --hearth-glow: rgba(196, 106, 45, .14);
+  --glow-warm: rgba(196, 106, 45, .10);
+  --glow-sage: rgba(88, 104, 76, .08);
   --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
   --sans: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  color-scheme: light;
+}
+
+/* The hearth theme: the same room after dark. A warm near-black instead of a
+   blue-grey admin surface, with the ember and bronze raised so every text
+   token keeps at least 4.5:1 on its own ground. */
+:root[data-theme="dark"] {
+  --plaster: #14100c;
+  --plaster-deep: #100c09;
+  --plaster-high: #201913;
+  --ink: #f2e7d5;
+  --ink-soft: #d6c6ae;
+  --muted: #a2907a;
+  --rule: #352a20;
+  --rule-strong: #4e3e2e;
+  --terracotta: #d9744a;
+  --terracotta-deep: #f0a074;
+  --bronze: #d0a45f;
+  --bronze-soft: #5a4526;
+  --sage: #a8bf92;
+  --ember: #f0a25a;
+  --ink-hover: #fff7e9;
+  --wash-top: rgba(255, 255, 255, .03);
+  --niche-glow: rgba(255, 244, 224, .06);
+  --niche-active-glow: rgba(208, 164, 95, .28);
+  --hearth-glow: rgba(240, 162, 90, .16);
+  --glow-warm: rgba(240, 162, 90, .12);
+  --glow-sage: rgba(168, 191, 146, .07);
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -36,8 +72,8 @@ body::before {
   inset: 0;
   pointer-events: none;
   background:
-    radial-gradient(60% 40% at 78% 0%, rgba(196, 106, 45, .10), transparent 70%),
-    radial-gradient(50% 40% at 6% 100%, rgba(88, 104, 76, .08), transparent 70%);
+    radial-gradient(60% 40% at 78% 0%, var(--glow-warm), transparent 70%),
+    radial-gradient(50% 40% at 6% 100%, var(--glow-sage), transparent 70%);
   z-index: -1;
 }
 
@@ -61,7 +97,7 @@ a { color: var(--terracotta-deep); }
   flex-wrap: wrap;
   padding: 18px 30px 14px;
   border-bottom: 1px solid var(--ink);
-  background: linear-gradient(180deg, rgba(255, 255, 255, .35), transparent);
+  background: linear-gradient(180deg, var(--wash-top), transparent);
 }
 
 .brand { display: flex; align-items: baseline; gap: 12px; }
@@ -83,6 +119,9 @@ a { color: var(--terracotta-deep); }
 .motto { margin: 0; font-family: var(--serif); font-style: italic; font-size: 14px; color: var(--muted); }
 .tools { margin-left: auto; display: flex; align-items: center; gap: 16px; }
 
+.theme-toggle { display: inline-flex; align-items: center; gap: 6px; }
+#theme-glyph { font-size: 12px; line-height: 1; }
+
 .lang { display: inline-flex; border: 1px solid var(--rule-strong); }
 .lang-btn {
   font-family: var(--mono);
@@ -103,7 +142,7 @@ a { color: var(--terracotta-deep); }
   font-size: 13px;
   letter-spacing: .02em;
 }
-.primary:hover { background: #3a2c20; }
+.primary:hover { background: var(--ink-hover); }
 .primary:disabled { opacity: .45; cursor: progress; }
 
 .quiet {
@@ -206,7 +245,7 @@ a { color: var(--terracotta-deep); }
   border: 1px solid var(--rule-strong);
   border-radius: 84px 84px 5px 5px;
   background:
-    radial-gradient(120% 70% at 50% 0%, rgba(255, 255, 255, .55), transparent 65%),
+    radial-gradient(120% 70% at 50% 0%, var(--niche-glow), transparent 65%),
     var(--plaster-high);
   display: flex;
   flex-direction: column;
@@ -225,7 +264,7 @@ a { color: var(--terracotta-deep); }
 .niche:hover { transform: translateY(-1px); box-shadow: 0 2px 0 var(--rule-strong); }
 .niche[aria-current="true"] {
   background:
-    radial-gradient(120% 70% at 50% 0%, rgba(234, 211, 166, .85), transparent 68%),
+    radial-gradient(120% 70% at 50% 0%, var(--niche-active-glow), transparent 68%),
     var(--plaster-high);
   border-color: var(--bronze);
   box-shadow: 0 0 0 1px var(--bronze) inset, 0 2px 0 var(--bronze);
@@ -295,7 +334,7 @@ a { color: var(--terracotta-deep); }
   border-top: 2px solid var(--terracotta);
   border-bottom: 1px solid var(--rule);
   background:
-    radial-gradient(80% 130% at 0% 0%, rgba(196, 106, 45, .14), transparent 70%),
+    radial-gradient(80% 130% at 0% 0%, var(--hearth-glow), transparent 70%),
     var(--plaster-high);
 }
 .meter { position: relative; height: 4px; background: var(--rule); margin: 8px 0 6px; overflow: hidden; }
