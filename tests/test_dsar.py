@@ -725,3 +725,150 @@ class DsarSessionlessEventExportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DsarShareExportTests(unittest.TestCase):
+    """#464: export lists grants and per-scope counts without leaking text."""
+
+    def setUp(self):
+        from lares.memory import new_memory
+
+        self.repo = InMemoryRepository()
+        self.app, self.character = make_app(self.repo)
+        self.other, _ = make_app(self.repo)
+        self.user = "u-1"
+        self.new_memory = new_memory
+
+        # One profile fact, one character fact, and a relic that declares no
+        # scope at all: the third case is why the counts come from the resolver
+        # rather than from ``meta["scope"]``.
+        self.profile_id = "mem-profile"
+        self.repo.save_memory(
+            new_memory(
+                "fact",
+                "the user lives in Berlin",
+                id=self.profile_id,
+                meta={"scope": "user_profile", "user_id": self.user},
+            )
+        )
+        self.character_id = "mem-character"
+        self.repo.save_memory(
+            new_memory(
+                "fact",
+                "the user lives in Munich",
+                id=self.character_id,
+                meta={
+                    "user_id": self.user,
+                    "character_id": self.character["id"],
+                },
+            )
+        )
+        self.repo.grant_share(
+            tenant_id="default",
+            memory_id=self.profile_id,
+            grantee_kind="character",
+            grantee_id=self.character["id"],
+            granted_by="operator",
+        )
+
+    def test_export_reports_scope_counts_and_shares(self):
+        payload = self.app.dsar_export(self.user)
+
+        # #466 keeps every scope in the map, zeros included; the character relic
+        # above declares no scope and is counted where its provenance resolves.
+        self.assertEqual(
+            payload["scope_counts"],
+            {"conversation": 0, "character": 1, "user_profile": 1, "world": 0},
+        )
+
+        self.assertEqual(len(payload["shares"]), 1)
+        row = payload["shares"][0]
+        self.assertEqual(row["memory_id"], self.profile_id)
+        self.assertEqual(row["grantee_kind"], "character")
+        self.assertEqual(row["direction"], "granted_by_subject")
+        self.assertIn("shares", payload["truncated"])
+        self.assertFalse(payload["truncated"]["shares"])
+
+    def test_share_rows_carry_no_relic_text(self):
+        payload = self.app.dsar_export(self.user)
+        blob = repr(payload["shares"])
+        self.assertNotIn("Berlin", blob)
+        self.assertNotIn("Munich", blob)
+
+    def test_grants_over_the_subjects_own_relics_are_listed_both_ways(self):
+        """Who may read *my* relic is mine to know, even when the grantee is not me."""
+
+        self.repo.grant_share(
+            tenant_id="default",
+            memory_id=self.character_id,
+            grantee_kind="character",
+            grantee_id="someone-else",
+            granted_by="u-1",
+        )
+        payload = self.app.dsar_export(self.user)
+        rows = [row for row in payload["shares"] if row["grantee_id"] == "someone-else"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["direction"], "granted_by_subject")
+
+    def test_a_third_partys_grants_stay_out_of_the_export(self):
+        stranger = self.new_memory(
+            "fact",
+            "a stranger's relic",
+            id="mem-stranger",
+            meta={"scope": "user_profile", "user_id": "u-9"},
+        )
+        self.repo.save_memory(stranger)
+        self.repo.grant_share(
+            tenant_id="default",
+            memory_id="mem-stranger",
+            grantee_kind="character",
+            grantee_id="someone-else",
+            granted_by="u-9",
+        )
+        payload = self.app.dsar_export(self.user)
+        memory_ids = {row["memory_id"] for row in payload["shares"]}
+        self.assertNotIn("mem-stranger", memory_ids)
+
+    def test_a_character_grantee_with_the_subjects_id_is_not_the_subject(self):
+        """A grantee kind is part of the identity: `user:u-1` is not `character:u-1`.
+
+        Lares Dev 2's fix on this branch; pinned here so the id-only comparison
+        cannot come back and label a stranger's character grant as the subject's
+        own grant.
+        """
+
+        self.repo.grant_share(
+            tenant_id="default",
+            memory_id=self.character_id,
+            grantee_kind="character",
+            grantee_id=self.user,
+            granted_by="operator",
+        )
+        payload = self.app.dsar_export(self.user)
+        named = [
+            row
+            for row in payload["shares"]
+            if row["direction"] == "granted_to_subject"
+        ]
+        self.assertEqual(named, [])
+
+    def test_a_grant_naming_the_subject_is_listed_in_their_export(self):
+        foreign = self.new_memory(
+            "fact",
+            "a stranger's relic",
+            id="mem-foreign",
+            meta={"scope": "user_profile", "user_id": "u-9"},
+        )
+        self.repo.save_memory(foreign)
+        self.repo.grant_share(
+            tenant_id="default",
+            memory_id="mem-foreign",
+            grantee_kind="user",
+            grantee_id=self.user,
+            granted_by="u-9",
+        )
+        payload = self.app.dsar_export(self.user)
+        named = [row for row in payload["shares"] if row["grantee_id"] == self.user]
+        self.assertEqual(len(named), 1)
+        self.assertEqual(named[0]["direction"], "granted_to_subject")
+        self.assertEqual(named[0]["memory_id"], "mem-foreign")
