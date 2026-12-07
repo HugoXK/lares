@@ -383,6 +383,56 @@ textarea {
   color: var(--alert);
 }
 
+.relic.pinned {
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+
+.pin {
+  color: var(--amber-ink);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.provenance {
+  margin: 0.35rem 0 0;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: #5c554b;
+}
+
+.relic-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0.55rem 0 0;
+}
+
+.relic-actions button {
+  padding: 0.35rem 0.7rem;
+  font-size: 0.9rem;
+}
+
+.relic-actions .confirm {
+  font-size: 0.85rem;
+  color: var(--alert);
+}
+
+.relic-actions .danger {
+  border-color: var(--alert);
+  color: var(--alert);
+}
+
+.relic-edit {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.45rem;
+}
+
+.relic-edit button {
+  justify-self: start;
+}
+
 @media (max-width: 960px) {
   .console {
     grid-template-columns: minmax(12rem, 1fr) minmax(0, 2fr);

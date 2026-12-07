@@ -683,6 +683,21 @@ class ReferenceConsoleTests(unittest.TestCase):
         connection.close()
         return status, raw.decode("utf-8"), response_headers
 
+    def _call(self, method, path, payload=None, authenticated=True):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        body = None if payload is None else json.dumps(payload)
+        headers = {}
+        if authenticated:
+            headers["Authorization"] = f"Bearer {self.TOKEN}"
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        raw = response.read().decode("utf-8")
+        status = response.status
+        connection.close()
+        return status, json.loads(raw) if raw else None
+
     def test_console_and_assets_are_public(self):
         status, body, headers = self._request("GET", "/")
         self.assertEqual(status, 200)
@@ -738,22 +753,8 @@ class ReferenceConsoleTests(unittest.TestCase):
             self.assertEqual(status, 404, path)
 
     def test_console_round_trip_fills_the_ribbon(self):
-        auth = {"Authorization": f"Bearer {self.TOKEN}"}
-
         def call(method, path, payload=None):
-            connection = http.client.HTTPConnection(
-                "127.0.0.1", self.port, timeout=5
-            )
-            body = None if payload is None else json.dumps(payload)
-            headers = dict(auth)
-            if body is not None:
-                headers["Content-Type"] = "application/json"
-            connection.request(method, path, body=body, headers=headers)
-            response = connection.getresponse()
-            raw = response.read().decode("utf-8")
-            status = response.status
-            connection.close()
-            return status, json.loads(raw) if raw else None
+            return self._call(method, path, payload)
 
         status, who = call("GET", "/v1/auth/me")
         self.assertEqual(status, 200)
@@ -829,6 +830,99 @@ class ReferenceConsoleTests(unittest.TestCase):
         self.assertEqual(tombstone["status"], "tombstoned")
         self.assertIn("deleted_at", tombstone["meta"])
 
+    def test_console_memory_controls_contract(self):
+        status, character = self._call(
+            "POST", "/v1/characters", {"name": "Aurelia"}
+        )
+        self.assertEqual(status, 201, character)
+        status, conversation = self._call(
+            "POST", "/v1/conversations", {"character_id": character["id"]}
+        )
+        self.assertEqual(status, 201, conversation)
+        status, reply = self._call(
+            "POST",
+            f"/v1/conversations/{conversation['id']}/messages",
+            {"text": "I prefer tea over coffee."},
+        )
+        self.assertEqual(status, 200, reply)
+        status, memories = self._call(
+            "GET",
+            f"/v1/characters/{character['id']}/memories?status=all&limit=100",
+        )
+        self.assertEqual(status, 200)
+        relic = next(
+            memory
+            for memory in memories["items"]
+            if memory["source_turn"] == reply["turn"]
+            and memory["status"] == "active"
+        )
+
+        status, corrected = self._call(
+            "PATCH",
+            f"/v1/memories/{relic['id']}",
+            {"text": "I prefer tea, never coffee."},
+        )
+        self.assertEqual(status, 200, corrected)
+        self.assertEqual(corrected["superseded"]["status"], "superseded")
+        self.assertEqual(corrected["memory"]["status"], "active")
+        self.assertEqual(
+            corrected["memory"]["meta"]["corrected_from"], relic["id"]
+        )
+        self.assertEqual(corrected["memory"]["source_turn"], reply["turn"])
+        self.assertEqual(corrected["memory"]["branch_id"], relic["branch_id"])
+        new_id = corrected["memory"]["id"]
+
+        status, pinned = self._call(
+            "POST", f"/v1/memories/{new_id}/pin"
+        )
+        self.assertEqual(status, 200, pinned)
+        self.assertTrue(pinned["memory"]["meta"]["pinned"])
+
+        status, unpinned = self._call(
+            "POST", f"/v1/memories/{new_id}/unpin"
+        )
+        self.assertEqual(status, 200, unpinned)
+        self.assertNotIn("pinned", unpinned["memory"]["meta"])
+
+        status, forgotten = self._call("DELETE", f"/v1/memories/{new_id}")
+        self.assertEqual(status, 200, forgotten)
+        self.assertEqual(forgotten["memory"]["status"], "tombstoned")
+        token = forgotten["undo_token"]
+        self.assertEqual(forgotten["memory"]["meta"]["undo_token"], token)
+        self.assertGreater(
+            forgotten["undo_expires_at"],
+            forgotten["memory"]["meta"]["deleted_at"],
+        )
+
+        status, memories = self._call(
+            "GET",
+            f"/v1/characters/{character['id']}/memories?status=all&limit=100",
+        )
+        self.assertEqual(status, 200)
+        tombstone = next(
+            memory for memory in memories["items"] if memory["id"] == new_id
+        )
+        self.assertEqual(tombstone["status"], "tombstoned")
+        self.assertIn("deleted_at", tombstone["meta"])
+
+        status, undone = self._call(
+            "POST", "/v1/memories/undo", {"undo_token": token}
+        )
+        self.assertEqual(status, 200, undone)
+        self.assertEqual(undone["restored"], 1)
+        self.assertEqual(undone["restored_ids"], [new_id])
+
+        status, memories = self._call(
+            "GET",
+            f"/v1/characters/{character['id']}/memories?status=all&limit=100",
+        )
+        self.assertEqual(status, 200)
+        restored = next(
+            memory for memory in memories["items"] if memory["id"] == new_id
+        )
+        self.assertEqual(restored["status"], "active")
+        self.assertNotIn("deleted_at", restored["meta"])
+
     def test_console_makes_no_external_request(self):
         for path in ("/", "/assets/app.js", "/assets/styles.css"):
             status, body, _ = self._request("GET", path)
@@ -845,8 +939,13 @@ class ReferenceConsoleTests(unittest.TestCase):
             "/v1/conversations",
             "/messages",
             "/memories?status=all",
+            "/v1/memories/",
+            'pinned ? "unpin" : "pin"',
+            "/v1/memories/undo",
         ):
             self.assertIn(endpoint, script)
+        for action in ("Edit", "Pin", "Forget", "Undo", "Keep", "Cancel"):
+            self.assertIn(f'"{action}"', script)
         self.assertIn("Authorization", script)
         self.assertIn("textContent", script)
         for unsafe in ("innerHTML", "outerHTML", "document.write", "eval(", "localStorage"):

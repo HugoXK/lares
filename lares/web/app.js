@@ -36,6 +36,8 @@
     ribbon: $("ribbon"),
     ribbonTitle: $("ribbon-title"),
     ribbonFor: $("ribbon-for"),
+    ribbonStatus: $("ribbon-status"),
+    ribbonError: $("ribbon-error"),
     relicList: $("relic-list"),
     ribbonEmpty: $("ribbon-empty"),
   };
@@ -50,6 +52,9 @@
     memories: [],
     drafts: new Map(),
     activeTurn: null,
+    editing: null,
+    confirming: null,
+    relicBusy: false,
     pending: false,
     selection: 0,
   };
@@ -315,6 +320,7 @@
 
   function relicsForTurn(turn) {
     return state.memories
+      .filter((memory) => memory.status !== "superseded")
       .filter((memory) => Number(memory.source_turn || 0) === Number(turn))
       .sort((left, right) => Number(left.created_at || 0) - Number(right.created_at || 0));
   }
@@ -389,11 +395,98 @@
     }
   }
 
+  function relicName(relic) {
+    const text = String(relic.text || "").replace(/\s+/g, " ").trim();
+    return text.length > 80 ? `${text.slice(0, 77)}...` : text || "untitled relic";
+  }
+
+  function setRibbonStatus(message) {
+    ui.ribbonStatus.textContent = message || "";
+  }
+
+  function canUndo(relic) {
+    const meta = relic.meta || {};
+    if (!meta.undo_token) return false;
+    const expires = Number(meta.undo_expires_at || 0);
+    return !expires || Date.now() / 1000 < expires;
+  }
+
+  function focusRelic(memoryId) {
+    const node = Array.from(ui.relicList.children).find(
+      (child) => child.dataset.memoryId === String(memoryId),
+    );
+    if (node) node.focus();
+  }
+
+  function actionButton(label, relic, action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.disabled = state.relicBusy;
+    button.setAttribute("aria-label", `${label} relic: ${relicName(relic)}`);
+    button.addEventListener(
+      "click",
+      guard(() => action(relic), ui.ribbonError),
+    );
+    return button;
+  }
+
+  function renderRelicEditor(relic) {
+    const form = document.createElement("form");
+    form.className = "relic-edit";
+    const fieldId = `relic-edit-${relic.id}`;
+    const label = document.createElement("label");
+    label.className = "visually-hidden";
+    label.htmlFor = fieldId;
+    label.textContent = `Edit relic: ${relicName(relic)}`;
+
+    const field = document.createElement("textarea");
+    field.id = fieldId;
+    field.name = "text";
+    field.rows = 3;
+    field.maxLength = 8000;
+    field.required = true;
+    field.value = relic.text || "";
+    field.disabled = state.relicBusy;
+
+    const save = document.createElement("button");
+    save.type = "submit";
+    save.textContent = "Save";
+    save.disabled = state.relicBusy;
+
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => {
+      state.editing = null;
+      renderRibbon();
+      focusRelic(relic.id);
+    });
+
+    form.append(label, field, save, cancel);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const text = field.value.trim();
+      if (!text) {
+        showError(ui.ribbonError, "A relic needs text.");
+        field.focus();
+        return;
+      }
+      guard(() => saveEdit(relic, text), ui.ribbonError)();
+    });
+    queueMicrotask(() => {
+      if (state.editing === relic.id) field.focus();
+    });
+    return form;
+  }
+
   function renderRelic(relic) {
     const forgotten = relic.status === "tombstoned";
+    const pinned = Boolean(relic.meta && relic.meta.pinned);
     const item = document.createElement("li");
-    item.className = `relic${forgotten ? " tombstone" : ""}`;
+    item.className = `relic${forgotten ? " tombstone" : ""}${pinned ? " pinned" : ""}`;
     item.dataset.memoryId = relic.id;
+    item.tabIndex = -1;
 
     const head = document.createElement("p");
     head.className = "relic-head";
@@ -404,6 +497,17 @@
     status.className = "status";
     status.textContent = forgotten ? "forgotten" : relic.status;
     head.append(kind, status);
+    if (pinned) {
+      const pin = document.createElement("span");
+      pin.className = "pin";
+      pin.textContent = "pinned";
+      head.append(pin);
+    }
+
+    if (state.editing === relic.id && !forgotten) {
+      item.append(head, renderRelicEditor(relic));
+      return item;
+    }
 
     const text = document.createElement("p");
     text.className = "relic-text";
@@ -429,8 +533,133 @@
           ? `Tombstone · forgotten ${formatDate(meta.deleted_at)}${reason}`
           : `Tombstone · recorded ${formatDate(when)}${reason}`;
       item.append(tombstone);
+      if (meta.undo_token && !canUndo(relic)) {
+        const closed = document.createElement("p");
+        closed.className = "provenance";
+        closed.textContent = "Undo window closed.";
+        item.append(closed);
+      }
+    } else if (relic.meta && relic.meta.corrected_from) {
+      const provenance = document.createElement("p");
+      provenance.className = "provenance";
+      provenance.textContent = `Corrected from ${relic.meta.corrected_from}`;
+      item.append(provenance);
     }
+
+    const actions = document.createElement("p");
+    actions.className = "relic-actions";
+    if (!forgotten) {
+      actions.append(actionButton("Edit", relic, startEdit));
+      actions.append(actionButton(pinned ? "Unpin" : "Pin", relic, togglePin));
+      if (state.confirming === relic.id) {
+        const question = document.createElement("span");
+        question.className = "confirm";
+        question.textContent = "Forget this relic?";
+        const forget = actionButton("Forget", relic, forgetRelic);
+        forget.className = "danger";
+        actions.append(question, forget, actionButton("Keep", relic, keepRelic));
+      } else {
+        actions.append(actionButton("Forget", relic, askForget));
+      }
+    } else if (canUndo(relic)) {
+      actions.append(actionButton("Undo", relic, undoRelic));
+    }
+    if (actions.childNodes.length) item.append(actions);
     return item;
+  }
+
+  function startEdit(relic) {
+    state.editing = relic.id;
+    state.confirming = null;
+    showError(ui.ribbonError, "");
+    renderRibbon();
+  }
+
+  function askForget(relic) {
+    state.confirming = relic.id;
+    state.editing = null;
+    showError(ui.ribbonError, "");
+    renderRibbon();
+    focusRelic(relic.id);
+  }
+
+  function keepRelic(relic) {
+    state.confirming = null;
+    renderRibbon();
+    focusRelic(relic.id);
+  }
+
+  async function runRelicAction(relicId, action, message) {
+    if (state.relicBusy) return;
+    state.relicBusy = true;
+    showError(ui.ribbonError, "");
+    renderRibbon();
+    let focusId = relicId;
+    try {
+      const result = await action();
+      state.editing = null;
+      state.confirming = null;
+      state.memories = await loadMemories(state.character.id);
+      if (result && result.memory && result.memory.id) {
+        focusId = String(result.memory.id);
+      }
+      renderTranscript();
+      setRibbonStatus(message);
+    } finally {
+      state.relicBusy = false;
+      renderRibbon();
+      focusRelic(focusId);
+    }
+  }
+
+  async function saveEdit(relic, text) {
+    await runRelicAction(
+      relic.id,
+      () =>
+        api(`/v1/memories/${encodeURIComponent(relic.id)}`, {
+          method: "PATCH",
+          body: { text },
+        }),
+      "Relic corrected. The earlier version is kept as provenance.",
+    );
+  }
+
+  async function togglePin(relic) {
+    const pinned = Boolean(relic.meta && relic.meta.pinned);
+    await runRelicAction(
+      relic.id,
+      () =>
+        api(
+          `/v1/memories/${encodeURIComponent(relic.id)}/${pinned ? "unpin" : "pin"}`,
+          { method: "POST" },
+        ),
+      pinned ? "Relic unpinned." : "Relic pinned; it will not decay.",
+    );
+  }
+
+  async function forgetRelic(relic) {
+    await runRelicAction(
+      relic.id,
+      () =>
+        api(`/v1/memories/${encodeURIComponent(relic.id)}`, {
+          method: "DELETE",
+        }),
+      "Relic forgotten. Undo stays available for 24 hours.",
+    );
+  }
+
+  async function undoRelic(relic) {
+    const token = relic.meta && relic.meta.undo_token;
+    if (!token) return;
+    await runRelicAction(
+      relic.id,
+      () =>
+        api("/v1/memories/undo", {
+          method: "POST",
+          body: { undo_token: String(token) },
+        }),
+      "Relic restored.",
+    );
   }
 
   async function send() {
