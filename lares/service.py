@@ -203,6 +203,11 @@ FORGET_TOPIC_SELECTOR_KEYS = (
 MAX_UNDO_TOKEN_LENGTH = 200
 MAX_DO_NOT_REMEMBER = 200
 
+# A named read the caller cannot resolve and a named read it may not speak for
+# must answer identically, or the route tells an outsider whether a
+# conversation exists (#473).
+NAMED_READER_REFUSED = "the named reader is not available to this caller"
+
 POLICY_FALLBACK_REPLY = (
     "I'd rather not go there. Let's talk about something else — "
     "how has your day been?"
@@ -1286,6 +1291,7 @@ class App:
             payload, "conversation_id", max_length=MAX_USER_ID
         )
         reader_id = optional_str(payload, "user_id", max_length=MAX_USER_ID)
+        self._require_named_reader(conversation_id, reader_id)
         candidates: List[Dict[str, Any]] = []
         used = self._retrieve_memories(
             character["id"],
@@ -1542,6 +1548,56 @@ class App:
             return pattern_owner(current_principal(), user_id)
         except PatternOwnerError as exc:
             raise ApiError(403, exc.code, str(exc)) from exc
+
+    def _require_named_reader(
+        self,
+        conversation_id: Optional[str],
+        user_id: Optional[str],
+    ) -> None:
+        """A reader the caller names must be one the caller may speak for (#473).
+
+        ``retrieve`` and ``retrieve_as_of`` accept ``conversation_id`` and
+        ``user_id`` and hand them to ``filter_visible`` as the reader identity.
+        Nothing checked that the caller owned either, so any principal that could
+        reach the route could name another conversation and read its
+        ``conversation``-scoped relics, or another person and read their
+        ``user_profile`` relics - inside the tenant, which is not a user boundary.
+
+        The comparison is ``pattern_owner``, not a second hand-written one: it is
+        already the single producer of "may this principal speak for this
+        subject" (a person may not name another, an admin or a service-mode
+        token may, and no principal keeps what was asked).
+
+        The conversation is resolved inside the caller's tenant. An
+        unprivileged caller gets the same 403 for a row absent there and a row
+        owned by somebody else: a different answer would let the route tell an
+        outsider whether a conversation exists. A privileged caller (admin or
+        service mode) and a deployment with no principal already see every
+        subject, so an absent row stays their empty result rather than becoming
+        a misleading refusal. A conversation the caller does own stays readable,
+        including when it has no relics.
+        """
+
+        if conversation_id is None and user_id is None:
+            return
+        if user_id is not None:
+            self._admission_subject(user_id)
+        if conversation_id is None:
+            return
+        conversation = self.repo.get_conversation(
+            conversation_id, tenant_id=current_tenant()
+        )
+        if conversation is None:
+            if may_read_all_subjects(current_principal()):
+                return
+            raise ApiError(403, "subject_mismatch", NAMED_READER_REFUSED)
+        owner = str(conversation.get("user_id") or "")
+        if not owner:
+            return
+        try:
+            self._admission_subject(owner)
+        except ApiError as exc:
+            raise ApiError(403, "subject_mismatch", NAMED_READER_REFUSED) from exc
 
     def _admission_owner(self, record: ExtractionRecord) -> str:
         """Write admission for one extraction record (see ``_admission_subject``).
@@ -2049,6 +2105,7 @@ class App:
         and narrow the historical pool exactly as the live read does (#404).
         """
 
+        self._require_named_reader(conversation_id, user_id)
         try:
             instant = float(as_of)
         except (TypeError, ValueError):
