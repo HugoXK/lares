@@ -2019,6 +2019,7 @@ def _memory_bulk(args: argparse.Namespace) -> int:
     from .config import Config
     from .errors import LaresError
     from .factory import build_app
+    from .service import BULK_MAX_IDS
 
     config = Config.from_env()
     app = build_app(config)
@@ -2030,20 +2031,28 @@ def _memory_bulk(args: argparse.Namespace) -> int:
             )
             return 2
         # The bound is a client-side copy of the server constant (BULK_MAX_IDS
-        # = 400 in service.py): the CLI refuses an oversized call before it is
-        # sent and never raises the ceiling (#467).
-        max_ids = 400 if args.max_ids is None else args.max_ids
-        if max_ids < 1:
+        # in service.py): the CLI refuses an oversized call before it is sent.
+        # --max-ids may tighten that bound but never raises it: a larger flag
+        # is clamped, so the effective ceiling is always min(N, BULK_MAX_IDS)
+        # (#467).
+        requested = BULK_MAX_IDS if args.max_ids is None else args.max_ids
+        if requested < 1:
             print("error: --max-ids must be at least 1", file=sys.stderr)
             return 2
+        max_ids = min(requested, BULK_MAX_IDS)
         named = args.ids or []
         if isinstance(named, str):
             named = named.split(",")
         named = [item for item in named if str(item).strip()]
         if len(named) > max_ids:
+            clamped = (
+                "; --max-ids {} clamped to the server bound".format(requested)
+                if requested > BULK_MAX_IDS
+                else ""
+            )
             print(
-                "error: {} ids exceeds --max-ids {} (server bound: 400)".format(
-                    len(named), max_ids
+                "error: {} ids exceeds --max-ids {} (server bound: {}){}".format(
+                    len(named), max_ids, BULK_MAX_IDS, clamped
                 ),
                 file=sys.stderr,
             )
@@ -2765,7 +2774,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         metavar="N",
         help=(
             "refuse a call naming more than N ids (default: 400, the server "
-            "bound; the CLI never raises it)"
+            "bound; a larger N is clamped to 400, never raised above it)"
         ),
     )
     memory_bulk_parser.add_argument(

@@ -828,6 +828,50 @@ class MemoryBulkCliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("exceeds --max-ids 1", err)
 
+    def test_bulk_cli_refuses_an_oversized_call_above_the_server_bound(self):
+        # --max-ids can tighten the client bound but never raise it past
+        # BULK_MAX_IDS (400): with 401 ids the CLI must refuse before calling
+        # the service, whatever the flag says (#467).
+        ids = ["missing-{}".format(index) for index in range(401)]
+        for requested in ("401", "500"):
+            with self.subTest(max_ids=requested), patch.object(
+                App,
+                "preview_bulk_memories",
+                side_effect=AssertionError("the CLI must refuse before the call"),
+            ):
+                code, output, err = self._run(
+                    [
+                        "memory",
+                        "bulk",
+                        "--delete",
+                        "--ids",
+                        ",".join(ids),
+                        "--max-ids",
+                        requested,
+                    ]
+                )
+                self.assertEqual(code, 2, err)
+                self.assertIn("401 ids exceeds --max-ids 400", err)
+                self.assertIn("server bound: 400", err)
+                self.assertEqual(output, "")
+
+    def test_bulk_cli_clamps_max_ids_without_refusing_a_legal_batch(self):
+        # A clamp, not a rejection: an oversized --max-ids still previews a
+        # batch the server would accept.
+        code, output, _ = self._run(
+            [
+                "memory",
+                "bulk",
+                "--delete",
+                "--ids",
+                ",".join(self.ids),
+                "--max-ids",
+                "500",
+            ]
+        )
+        self.assertEqual(code, 2, output)
+        self.assertIn("confirm with", output)
+
     def test_help_names_preview_max_ids_and_confirm(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
