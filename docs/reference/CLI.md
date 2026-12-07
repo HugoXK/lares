@@ -472,6 +472,7 @@ Preview a bulk patch or delete of explicit ids. The preview writes nothing and p
 - `-h, --help`: show this help message and exit
 - `--scopes`: comma-separated or repeated scopes, e.g. memory:read
 - `--name`: human label
+- `--ttl`: expire the key after this many seconds (default: never)
 - `--tenant`
 - `--json`
 
@@ -485,6 +486,7 @@ Preview a bulk patch or delete of explicit ids. The preview writes nothing and p
 
 - `-h, --help`: show this help message and exit
 - `--prefix`
+- `--overlap`: keep the old key valid this long after the replacement is stored (default 0: revoke immediately)
 - `--tenant`
 - `--json`
 
