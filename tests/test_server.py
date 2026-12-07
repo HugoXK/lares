@@ -2,7 +2,10 @@ import hashlib
 import hmac
 import http.client
 import json
+import pathlib
 import re
+import shutil
+import subprocess
 import threading
 import time
 import unittest
@@ -14,6 +17,23 @@ from lares.config import Config
 from lares.observability import Metrics
 from lares.server import LaresServer
 from lares.service import PUBLIC_CITATION_FIELDS
+
+APP_JS = pathlib.Path(__file__).resolve().parents[1] / "lares" / "web" / "app.js"
+
+
+def extract_js_function(source: str, signature: str) -> str:
+    """Return one balanced JavaScript function from the console source."""
+
+    start = source.index(signature)
+    depth = 0
+    for index in range(start, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : index + 1]
+    raise AssertionError(f"unbalanced JavaScript function at {signature!r}")
 
 
 class ServerTests(unittest.TestCase):
@@ -902,8 +922,105 @@ class StaticConsoleTests(unittest.TestCase):
             "next_cursor", "cursor=", "stream=1", 'event === "chunk"',
             'event === "done"', "TextDecoder", "citations", "grounding",
             "memories_used", "memory_written", "/regenerate", "AbortController",
+            "matched_terms", "ReadableStream",
         ):
             self.assertIn(needle, script)
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to drive the console pager")
+    def test_console_paging_helper_walks_every_message_and_stops_on_a_stuck_cursor(self):
+        helper = extract_js_function(
+            APP_JS.read_text(encoding="utf-8"), "async function apiAll(path) {"
+        )
+        harness = """
+const PAGE_LIMIT = 100;
+const MAX_PAGES = 50;
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+const transcript = Array.from({ length: 120 }, (_, index) => ({
+  id: `msg_${String(index).padStart(3, "0")}`,
+}));
+let calls = 0;
+let mode = "walk";
+
+async function api(url) {
+  calls += 1;
+  const params = new URL(url, "http://localhost").searchParams;
+  const size = Math.min(Number(params.get("limit")) || 0, 50);
+  const raw = params.get("cursor");
+  if (mode === "stuck") {
+    return { items: transcript.slice(0, size), next_cursor: "stuck" };
+  }
+  if (mode === "endless") {
+    return { items: transcript.slice(0, size), next_cursor: `cursor-${calls}` };
+  }
+  const offset = raw ? Number(raw.slice("cursor-".length)) : 0;
+  return {
+    items: transcript.slice(offset, offset + size),
+    next_cursor: offset + size < transcript.length ? `cursor-${offset + size}` : null,
+  };
+}
+
+__APIALL__
+
+async function main() {
+  const walked = await apiAll("/v1/conversations/conv_1/messages");
+  const walkedCalls = calls;
+
+  calls = 0;
+  mode = "stuck";
+  let stuck = null;
+  try {
+    await apiAll("/v1/conversations/conv_1/messages");
+  } catch (error) {
+    stuck = { message: error.message, calls };
+  }
+
+  calls = 0;
+  mode = "endless";
+  let capped = null;
+  try {
+    await apiAll("/v1/conversations/conv_1/messages");
+  } catch (error) {
+    capped = { message: error.message, calls };
+  }
+
+  console.log(JSON.stringify({
+    ids: walked.map((item) => item.id),
+    walkedCalls,
+    stuck,
+    capped,
+  }));
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+"""
+        completed = subprocess.run(
+            ["node", "-e", harness.replace("__APIALL__", helper)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        expected = [f"msg_{index:03d}" for index in range(120)]
+        self.assertEqual(len(result["ids"]), 120)
+        self.assertEqual(len(set(result["ids"])), 120)
+        self.assertEqual(result["ids"], expected)
+        self.assertEqual(result["ids"], sorted(result["ids"]))
+        self.assertEqual(result["walkedCalls"], 3)
+        self.assertIsNotNone(result["stuck"], "a repeated cursor must stop the walk")
+        self.assertIn("could not page further", result["stuck"]["message"].lower())
+        self.assertEqual(result["stuck"]["calls"], 2)
+        self.assertIsNotNone(result["capped"], "the page cap must not truncate silently")
+        self.assertIn("could not page further", result["capped"]["message"].lower())
+        self.assertEqual(result["capped"]["calls"], 50)
 
 
 class TraceParentServerTests(unittest.TestCase):

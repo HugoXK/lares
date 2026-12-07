@@ -107,17 +107,33 @@ async function apiAll(path) {
   // page sees the oldest rows and never the newest. Follow the cursor instead:
   // the ribbon and the transcript must never silently lose their tail.
   const items = [];
+  const seen = new Set();
   let cursor = null;
-  for (let page = 0; page < MAX_PAGES; page += 1) {
+  for (let page = 0; ; page += 1) {
+    if (page >= MAX_PAGES) {
+      throw new ApiError(
+        `Could not page further: ${path} did not end within ${MAX_PAGES} pages.`,
+        502,
+      );
+    }
     const params = [`limit=${PAGE_LIMIT}`];
     if (cursor) params.push(`cursor=${encodeURIComponent(cursor)}`);
     const separator = path.includes("?") ? "&" : "?";
     const payload = await api(`${path}${separator}${params.join("&")}`);
     items.push(...(payload.items || []));
-    cursor = payload.next_cursor;
-    if (!cursor) return items;
+    const next = payload.next_cursor;
+    if (!next) return items;
+    if (seen.has(next)) {
+      // A stuck cursor would append the same page forever; stop and say so
+      // rather than returning a truncated history as if it were complete.
+      throw new ApiError(
+        `Could not page further: the server repeated the cursor for ${path}.`,
+        502,
+      );
+    }
+    seen.add(next);
+    cursor = next;
   }
-  return items;
 }
 
 /* ---------------------------------------------------------------- format */
@@ -556,7 +572,14 @@ function groundingBlock(record) {
     }),
   );
   for (const citation of record.citations || []) {
-    const why = [citation.reason, typeof citation.score === "number" ? `score ${citation.score.toFixed(2)}` : ""]
+    const terms = Array.isArray(citation.matched_terms)
+      ? citation.matched_terms.filter((term) => typeof term === "string" && term)
+      : [];
+    const why = [
+      citation.reason,
+      terms.length ? `matched terms: ${terms.join(", ")}` : "",
+      typeof citation.score === "number" ? `score ${citation.score.toFixed(2)}` : "",
+    ]
       .filter(Boolean)
       .join(" · ");
     box.append(el("button", {
@@ -691,52 +714,77 @@ async function sendTurn(conversationId, text) {
 
   let donePayload = null;
   try {
-    const headers = { accept: "text/event-stream", "content-type": "application/json" };
-    const token = getToken();
-    if (token) headers.authorization = `Bearer ${token}`;
-    const response = await fetch(
-      `/v1/conversations/${encodeURIComponent(conversationId)}/messages?stream=1`,
-      {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ text }),
-        cache: "no-store",
-        signal: controller.signal,
-      },
-    );
-    if (response.status === 401) {
-      setAccessOpen(true);
-      throw new ApiError("The gateway needs a bearer token.", 401);
-    }
-    if (!response.ok) {
-      const raw = await response.text();
-      let payload = null;
+    let streamed = false;
+    let sawEvent = false;
+    if (typeof fetch === "function" && typeof ReadableStream === "function") {
       try {
-        payload = raw ? JSON.parse(raw) : null;
-      } catch {
-        payload = null;
+        const headers = { accept: "text/event-stream", "content-type": "application/json" };
+        const token = getToken();
+        if (token) headers.authorization = `Bearer ${token}`;
+        const response = await fetch(
+          `/v1/conversations/${encodeURIComponent(conversationId)}/messages?stream=1`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ text }),
+            cache: "no-store",
+            signal: controller.signal,
+          },
+        );
+        if (response.status === 401) {
+          setAccessOpen(true);
+          throw new ApiError("The gateway needs a bearer token.", 401);
+        }
+        if (!response.ok) {
+          const raw = await response.text();
+          let payload = null;
+          try {
+            payload = raw ? JSON.parse(raw) : null;
+          } catch {
+            payload = null;
+          }
+          const error = payload && payload.error;
+          throw new ApiError(
+            (error && (error.message || error.code)) || `Request failed (${response.status})`,
+            response.status,
+            payload,
+          );
+        }
+        if (!response.body || typeof response.body.getReader !== "function") {
+          throw new ApiError("Streaming is unavailable in this browser.", 502);
+        }
+        await readEventStream(response.body, (event, data) => {
+          sawEvent = true;
+          if (event === "chunk") {
+            const node = pending.querySelector(".turn-text");
+            if (node.textContent === "…") node.textContent = "";
+            node.textContent += data.text || "";
+            if (nearBottom()) scrollToLatest();
+          } else if (event === "done") {
+            donePayload = data;
+            rememberTurn(conversationId, data);
+          } else if (event === "error") {
+            throw new ApiError(data.message || "The reply stream failed.", 502, data);
+          }
+        });
+        if (!donePayload) throw new ApiError("The reply stream ended early.", 502);
+        streamed = true;
+      } catch (error) {
+        if (error.name === "AbortError" || error.status === 401) throw error;
+        // Once a chunk arrived the turn is partly on screen, so retrying would
+        // duplicate it. Before the first frame nothing was shown: fall back to
+        // the blocking route so the turn still completes.
+        if (sawEvent) throw error;
       }
-      const error = payload && payload.error;
-      throw new ApiError(
-        (error && (error.message || error.code)) || `Request failed (${response.status})`,
-        response.status,
-        payload,
-      );
     }
-    await readEventStream(response.body, (event, data) => {
-      if (event === "chunk") {
-        const node = pending.querySelector(".turn-text");
-        if (node.textContent === "…") node.textContent = "";
-        node.textContent += data.text || "";
-        if (nearBottom()) scrollToLatest();
-      } else if (event === "done") {
-        donePayload = data;
-        rememberTurn(conversationId, data);
-      } else if (event === "error") {
-        throw new ApiError(data.message || "The reply stream failed.", 502, data);
-      }
-    });
-    if (!donePayload) throw new ApiError("The reply stream ended early.", 502);
+    if (!streamed) {
+      donePayload = await api(
+        `/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+        { method: "POST", body: { text } },
+      );
+      if (!donePayload) throw new ApiError("The reply did not return a turn.", 502);
+      rememberTurn(conversationId, donePayload);
+    }
     if (conversationId === state.conversationId) {
       $("#messages").querySelectorAll(".turn-pending").forEach((node) => node.remove());
       await refreshConversation({ stick: true });
