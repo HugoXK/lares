@@ -457,9 +457,8 @@ relic ribbon where a memory can be pinned, corrected or rolled back. The room
 streams a reply over SSE, shows the relics it used, the critic score and the
 citations behind the reply, and can regenerate the latest turn; the transcript
 and the ribbon page through the whole history instead of stopping at the first
-page. It uses
-the same `/v1` routes the CLI uses, including branch, rollback, pin and
-proactive decisions.
+page. It uses the same `/v1` routes the CLI uses, including branch, rollback,
+pin and proactive decisions.
 
 When `LARES_TOKEN` is set, a same-origin deployment can inject the bearer token
 at its proxy and the browser never sees it; otherwise the page asks once and
