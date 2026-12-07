@@ -4147,8 +4147,11 @@ class App:
         it. This read joins them for the caller who has the memory id, and it
         answers only what the store can prove: a relic with no turn is
         ``manual``, and a turn whose trace is gone reports the turn without a
-        model rather than borrowing the service's current one. The id is
-        tenant-scoped, so another tenant's relic is a 404 instead of a leak.
+        model rather than borrowing the service's current one. A stored turn
+        number alone is not proof of a conversation, so once the source message
+        is gone the conversation fields stay null instead of naming whichever
+        conversation happens to own that number. The id is tenant-scoped, so
+        another tenant's relic is a 404 instead of a leak.
         """
 
         memory = self.repo.get_memory(str(memory_id), tenant_id=current_tenant())
@@ -4173,7 +4176,7 @@ class App:
             return provenance
         provenance["provenance"] = "turn"
         provenance["source_turn"] = turn
-        conversation_id = self._provenance_conversation(memory, turn)
+        conversation_id = self._provenance_conversation(memory)
         if conversation_id is None:
             # The turn number is stored but the conversation it belonged to is
             # not recoverable. Saying so is honest; naming a conversation the
@@ -4197,14 +4200,16 @@ class App:
         """The root span's attributes, the only span that describes the turn.
 
         Usage rows are attached to the root span when a turn finishes, so a
-        nested retrieval span can never overwrite what the turn ran on.
+        nested retrieval span can never overwrite what the turn ran on. A
+        trace without that span describes no turn, so it contributes nothing:
+        a retrieval span's model is not the model the turn ran on.
         """
 
         spans = trace.get("spans") or []
         for span in spans:
             if span.get("name") == "chat.turn":
                 return dict(span.get("attributes") or {})
-        return dict(spans[0].get("attributes") or {}) if spans else {}
+        return {}
 
     @staticmethod
     def _trace_model_version(attributes: Dict[str, Any]) -> Optional[str]:
@@ -4224,13 +4229,15 @@ class App:
         }
         return models.pop() if len(models) == 1 else None
 
-    def _provenance_conversation(self, memory: Any, turn: int) -> Optional[str]:
+    def _provenance_conversation(self, memory: Any) -> Optional[str]:
         """The conversation a relic's stored turn number belongs to.
 
         An API write stores ``meta["conversation_id"]``; the extraction path
-        stores only the user message id and the turn number, so it is resolved
-        by that message id first and by the turn only when exactly one
-        conversation of the character has it.
+        stores only the user message id, so it is resolved by that message id
+        and by nothing else. A turn number is not an address: once a rollback
+        removes the source message, another conversation of the same character
+        can own that same number, and matching on it would name a conversation
+        this row does not point at.
         """
 
         meta = memory.meta or {}
@@ -4243,8 +4250,9 @@ class App:
         if not character_id:
             return None
         source_id = str(memory.source_id or "")
+        if not source_id:
+            return None
         by_message: List[str] = []
-        by_turn: List[str] = []
         for conversation in self.repo.list_conversations(
             character_id, tenant_id=current_tenant()
         ):
@@ -4252,15 +4260,10 @@ class App:
             for message in self.repo.list_messages(conversation_id):
                 if message.get("role") != "user":
                     continue
-                if source_id and str(message.get("id")) == source_id:
+                if str(message.get("id")) == source_id:
                     by_message.append(conversation_id)
-                if int(message.get("turn") or 0) == turn:
-                    by_turn.append(conversation_id)
-        for candidates in (by_message, by_turn):
-            distinct = sorted(set(candidates))
-            if len(distinct) == 1:
-                return distinct[0]
-        return None
+        distinct = sorted(set(by_message))
+        return distinct[0] if len(distinct) == 1 else None
 
     def create_memory(self, character_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Write one relic from an external agent, with turn provenance.
