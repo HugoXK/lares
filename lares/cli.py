@@ -832,13 +832,17 @@ def _keys(args: argparse.Namespace) -> int:
             # no successor. An overlap of zero is an immediate revoke; a
             # positive one leaves the old row valid until its deadline.
             if overlap > 0:
-                retires_at = time.time() + overlap
-                retire_key(
+                deadline = time.time() + overlap
+                # A predecessor that is already revoked or already expiring
+                # sooner is left alone, so only a write that happened may be
+                # reported as the retirement deadline.
+                if retire_key(
                     repository,
                     tenant_id=tenant,
                     key_id=target["id"],
-                    at=retires_at,
-                )
+                    at=deadline,
+                ):
+                    retires_at = deadline
             else:
                 revoke_key(repository, tenant_id=tenant, key_id=target["id"])
         if args.action in ("create", "rotate"):
