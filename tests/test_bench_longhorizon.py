@@ -26,6 +26,7 @@ from lares.longhorizon import (
     format_long_horizon,
     run_long_horizon,
 )
+from lares.memory import new_memory
 from lares.repository import InMemoryRepository
 from lares.service import App
 
@@ -84,6 +85,93 @@ class _StaleActiveRepository(InMemoryRepository):
             if memory.text == SUPERSEDED:
                 memory.status = "active"
         return rows
+
+
+class DoubleSharedReadTests(unittest.TestCase):
+    """Every double that overrides ``list_memories`` must forward the bindings.
+
+    The service passes ``shared_ids``/``tenant_id``; a double that swallowed them
+    would either die with a ``TypeError`` or hand back rows the caller may not
+    read. A live share proves forwarding actually happens, and a revoke proves
+    the real admission rule still runs underneath.
+    """
+
+    TENANT = "default"
+    PROFILE = "mem_double_profile"
+
+    def _repo_with_share(self, repository_class):
+        repo = repository_class()
+        author = "lar_profile_double"
+        repo.save_character(
+            {
+                "id": author,
+                "name": "Profile Author",
+                "card": {"name": "Profile Author"},
+                "created_at": 1.0,
+                "tenant_id": self.TENANT,
+            }
+        )
+        repo.save_memory(
+            new_memory(
+                "fact",
+                "the user lives in Berlin",
+                id=self.PROFILE,
+                created_at=1.0,
+                source_turn=200,
+                meta={
+                    "scope": "user_profile",
+                    "user_id": "u1",
+                    "character_id": author,
+                },
+            )
+        )
+        repo.grant_share(
+            tenant_id=self.TENANT,
+            memory_id=self.PROFILE,
+            grantee_kind="character",
+            grantee_id="char_reader",
+            granted_by="u1",
+        )
+        return repo
+
+    def test_each_double_admits_a_live_share_and_refuses_a_revoked_one(self):
+        doubles = (
+            _RecentWindowRepository,
+            _StaleActiveRepository,
+            _WrongSourceTurnRepository,
+        )
+        for repository_class in doubles:
+            with self.subTest(double=repository_class.__name__):
+                repo = self._repo_with_share(repository_class)
+                listed = repo.list_memories(
+                    character_id="char_reader",
+                    shared_ids={self.PROFILE},
+                    tenant_id=self.TENANT,
+                )
+                self.assertEqual([memory.id for memory in listed], [self.PROFILE])
+
+                # No tenant claim: the same id is only a hint and admits nothing.
+                self.assertEqual(
+                    repo.list_memories(
+                        character_id="char_reader", shared_ids={self.PROFILE}
+                    ),
+                    [],
+                )
+
+                repo.revoke_share(
+                    tenant_id=self.TENANT,
+                    memory_id=self.PROFILE,
+                    grantee_kind="character",
+                    grantee_id="char_reader",
+                )
+                self.assertEqual(
+                    repo.list_memories(
+                        character_id="char_reader",
+                        shared_ids={self.PROFILE},
+                        tenant_id=self.TENANT,
+                    ),
+                    [],
+                )
 
 
 class GreenBaselineTests(unittest.TestCase):
