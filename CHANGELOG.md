@@ -38,6 +38,13 @@ record.
   `undo window closed` instead of offering a token the service would reject.
   The shared date formatter now reads the service's epoch-second timestamps,
   which also fixes the transcript's dates. No API or persistence change.
+- **API keys expire, and rotation can overlap (#7)**: `api_keys` gains
+  `expires_at` through a forward-only, replay-safe v22 step (NULL means never
+  expires, so existing rows are unchanged). `lares keys create --ttl` sets a
+  deadline and `lares keys rotate --overlap` stores the replacement before
+  retiring the predecessor at the deadline; `--overlap 0` revokes immediately.
+  Auth answers `key_expired` distinctly from `key_revoked`, and `lares keys
+  list` prints the expiry.
 
 - **A reported-speech frame no longer hides a carried claim (#18)**: the
   grounding scorer charged the reporting words against the relic, so

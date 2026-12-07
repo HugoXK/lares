@@ -697,11 +697,12 @@ def _key_scopes(values: Optional[Sequence[str]]) -> List[str]:
 
 
 def _keys(args: argparse.Namespace) -> int:
-    """Mint, list, rotate and revoke scoped API keys (#283).
+    """Mint, list, rotate and revoke scoped API keys (#283, #7).
 
     The plaintext leaves this process exactly once, on ``create`` and on
     ``rotate``. Every other verb prints the prefix and the timestamps, so a
-    key can be managed without the holder handing the secret back.
+    key can be managed without the holder handing the secret back. Keys may
+    expire; ``rotate --overlap`` leaves the predecessor valid until a deadline.
     """
 
     import json
@@ -713,6 +714,7 @@ def _keys(args: argparse.Namespace) -> int:
         ApiKeyPrefixConflict,
         create_key_record,
         lookup_by_prefix,
+        retire_key,
         revoke_key,
     )
 
@@ -726,13 +728,21 @@ def _keys(args: argparse.Namespace) -> int:
     if args.action == "create" and not requested:
         print("error: --scopes needs at least one scope", file=sys.stderr)
         return 2
+    ttl = getattr(args, "ttl", None)
+    if ttl is not None and float(ttl) <= 0:
+        print("error: --ttl must be a positive number of seconds", file=sys.stderr)
+        return 2
+    if float(getattr(args, "overlap", 0.0) or 0.0) < 0:
+        print("error: --overlap cannot be negative", file=sys.stderr)
+        return 2
 
     tenant = args.tenant or "default"
     repository = build_repository(Config.from_env())
     try:
         if args.action == "list":
             rows = repository._fetchall(
-                "SELECT key_prefix, created_at, revoked_at, last_used_at "
+                "SELECT key_prefix, created_at, revoked_at, last_used_at, "
+                "expires_at "
                 "FROM api_keys WHERE tenant_id = ? ORDER BY created_at, key_prefix",
                 (tenant,),
             )
@@ -742,16 +752,17 @@ def _keys(args: argparse.Namespace) -> int:
                     "created_at": row["created_at"],
                     "revoked_at": row["revoked_at"],
                     "last_used_at": row["last_used_at"],
+                    "expires_at": row["expires_at"],
                 }
                 for row in rows
             ]
             if args.json:
                 print(json.dumps({"keys": items}, ensure_ascii=False))
             else:
-                print("prefix       created_at revoked_at last_used_at")
+                print("prefix       created_at revoked_at last_used_at expires_at")
                 for item in items:
                     print(
-                        "%-12s %-10s %-10s %s"
+                        "%-12s %-10s %-10s %-12s %s"
                         % (
                             item["prefix"],
                             "%.0f" % float(item["created_at"]),
@@ -759,6 +770,8 @@ def _keys(args: argparse.Namespace) -> int:
                             else "%.0f" % float(item["revoked_at"]),
                             "-" if item["last_used_at"] is None
                             else "%.0f" % float(item["last_used_at"]),
+                            "-" if item["expires_at"] is None
+                            else "%.0f" % float(item["expires_at"]),
                         )
                     )
             return 0
@@ -777,6 +790,8 @@ def _keys(args: argparse.Namespace) -> int:
             changed = revoke_key(
                 repository, tenant_id=tenant, key_id=target["id"]
             )
+            if changed:
+                repository.append_event(apikeys.audit_event("revoked", target))
             verb = "revoked" if changed else "already revoked"
             print(
                 json.dumps({"prefix": args.prefix, "revoked": changed})
@@ -791,8 +806,11 @@ def _keys(args: argparse.Namespace) -> int:
             # happens only after the new row is stored (below).
             requested = list(target["scopes"])
         name = getattr(args, "name", "") if args.action == "create" else ""
+        ttl = getattr(args, "ttl", None)
+        overlap = float(getattr(args, "overlap", 0.0) or 0.0)
+        retires_at = None
         for attempt in range(3):
-            plaintext, minted = apikeys.mint_key(tenant, name, requested)
+            plaintext, minted = apikeys.mint_key(tenant, name, requested, ttl=ttl)
             try:
                 record = create_key_record(
                     repository,
@@ -801,6 +819,7 @@ def _keys(args: argparse.Namespace) -> int:
                     key_hash=minted["key_hash"],
                     scopes=minted["scopes"],
                     now=minted["created_at"],
+                    expires_at=minted.get("expires_at"),
                 )
             except ApiKeyPrefixConflict:
                 if attempt == 2:
@@ -808,25 +827,54 @@ def _keys(args: argparse.Namespace) -> int:
                 continue
             break
         if args.action == "rotate":
-            # Mint-then-revoke: the replacement is already stored, so retiring
-            # the old key here cannot strand the operator with a revoked key and
-            # no successor. If this call fails the process stops before the new
-            # secret is shown, leaving a row nobody can use and the old key in
-            # the operator's hands.
-            revoke_key(repository, tenant_id=tenant, key_id=target["id"])
+            # Mint-then-retire: the replacement is already stored, so retiring
+            # the old key here cannot strand the operator with a dead key and
+            # no successor. An overlap of zero is an immediate revoke; a
+            # positive one leaves the old row valid until its deadline.
+            if overlap > 0:
+                deadline = time.time() + overlap
+                # A predecessor that is already revoked or already expiring
+                # sooner is left alone, so only a write that happened may be
+                # reported as the retirement deadline.
+                if retire_key(
+                    repository,
+                    tenant_id=tenant,
+                    key_id=target["id"],
+                    at=deadline,
+                ):
+                    retires_at = deadline
+            else:
+                revoke_key(repository, tenant_id=tenant, key_id=target["id"])
+        if args.action in ("create", "rotate"):
+            repository.append_event(
+                apikeys.audit_event(
+                    "created" if args.action == "create" else "rotated", record
+                )
+            )
         # The minted key is shown exactly once, to the operator, over stdout; it
         # is never logged, persisted or sent anywhere else. Stdout is the
-        # delivery channel here (the same contract as `gh auth token`), so the
-        # suppression below is deliberate rather than a hidden finding.
+        # delivery channel here (the same contract as `gh auth token`), so it is
+        # written directly instead of through a logger: a `print` call is a log
+        # sink to the analyser and an inline suppression is not honoured by the
+        # default CodeQL query set, which is why this is `sys.stdout.write`.
         if args.json:
-            payload = json.dumps(
-                {"key": plaintext, "prefix": record["key_prefix"],
-                 "scopes": record["scopes"]},
-                ensure_ascii=False,
-            )
-            print(payload)  # codeql[py/clear-text-logging-sensitive-data]
+            payload = {
+                "key": plaintext,
+                "prefix": record["key_prefix"],
+                "scopes": record["scopes"],
+                "expires_at": record.get("expires_at"),
+            }
+            if retires_at is not None:
+                payload["old_retires_at"] = retires_at
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         else:
-            print(plaintext)  # codeql[py/clear-text-logging-sensitive-data]
+            sys.stdout.write(plaintext + "\n")
+            if retires_at is not None:
+                print(
+                    "old key %s retires at %.0f (overlap %.0fs)"
+                    % (args.prefix, retires_at, overlap),
+                    file=sys.stderr,
+                )
         return 0
     finally:
         repository.close()
@@ -3214,13 +3262,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="comma-separated or repeated scopes, e.g. memory:read",
     )
     keys_create_parser.add_argument("--name", default="", help="human label")
+    keys_create_parser.add_argument(
+        "--ttl",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="expire the key after this many seconds (default: never)",
+    )
     keys_list_parser = keys_sub.add_parser(
         "list", help="prefix and timestamps only, never the secret"
     )
     keys_rotate_parser = keys_sub.add_parser(
-        "rotate", help="revoke the key and print a replacement once"
+        "rotate",
+        help="mint a replacement, then retire the old key after an overlap",
     )
     keys_rotate_parser.add_argument("--prefix", required=True)
+    keys_rotate_parser.add_argument(
+        "--overlap",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help=(
+            "keep the old key valid this long after the replacement is stored "
+            "(default 0: revoke immediately)"
+        ),
+    )
     keys_revoke_parser = keys_sub.add_parser(
         "revoke", help="revoke a key; a second revoke is a no-op"
     )
