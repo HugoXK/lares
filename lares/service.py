@@ -1077,6 +1077,7 @@ class App:
         k: int = 4,
         max_chars: int = 800,
         candidates_out: Optional[List[Dict[str, Any]]] = None,
+        pool_out: Optional[List[Any]] = None,
         record: bool = True,
         conversation_id: Optional[str] = None,
         user_id: Optional[str] = None,
@@ -1085,6 +1086,9 @@ class App:
 
         ``candidates_out`` receives the ranked rows for citations; an
         out-parameter keeps the benchmark harness's override in the path.
+        ``pool_out`` receives the pool the ranking actually saw, which is wider
+        than the selected rows: consumers that must reason about candidates the
+        budget dropped (the conflict note, #464) need that set, not the winners.
         ``record=False`` skips the ``turn_retrievals`` snapshot for callers
         that have no chat turn (the HTTP retrieval route).
 
@@ -1187,6 +1191,8 @@ class App:
                 embeddings = self.repo.get_embeddings(
                     [memory.id for memory in pool]
                 )
+            if pool_out is not None:
+                pool_out.extend(pool)
             used, candidates = retrieve_with_candidates(
                 pool,
                 text,
@@ -1337,6 +1343,7 @@ class App:
         reader_id = optional_str(payload, "user_id", max_length=MAX_USER_ID)
         self._require_named_reader(conversation_id, reader_id)
         candidates: List[Dict[str, Any]] = []
+        considered: List[Any] = []
         used = self._retrieve_memories(
             character["id"],
             branch,
@@ -1345,6 +1352,7 @@ class App:
             k=top_k,
             max_chars=max_chars,
             candidates_out=candidates,
+            pool_out=considered,
             record=False,
             conversation_id=conversation_id,
             user_id=reader_id,
@@ -1399,10 +1407,10 @@ class App:
             "relics": items,
             "citations": citations,
             # #464: a disagreement is stated, not ranked away. The note spans
-            # every relic the query considered, not just the ones under the
-            # budget: two scopes that disagree are worth saying even when one
-            # of them did not fit in ``items``.
-            "conflicts": memory_conflicts(by_id.values()),
+            # the pool the ranking saw, not the rows that survived it: two
+            # scopes that disagree are worth saying even when one of them lost
+            # its slot to ``top_k`` or to the character budget.
+            "conflicts": memory_conflicts(considered),
         }
 
     def _attribution(

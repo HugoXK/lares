@@ -493,8 +493,6 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(len(candidates[0]["text"]), 2000)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class MemoryConflictTests(unittest.TestCase):
@@ -637,6 +635,52 @@ class RetrievalConflictWiringTests(unittest.TestCase):
             ],
         )
 
+    def test_a_note_survives_a_relic_dropped_for_budget(self):
+        """The note is about disagreement, not about who fit in the prompt."""
+
+        self.relic("mem-character-home", "the user lives in Munich", "character")
+        self.relic(
+            "mem-conversation-home",
+            "the user lives in Berlin and moved there last spring",
+            "conversation",
+            scope_id=self.conversation["id"],
+            conversation_id=self.conversation["id"],
+        )
+        payload = self.app.retrieve(
+            {
+                "character_id": self.character["id"],
+                "query": "where does the user live",
+                "conversation_id": self.conversation["id"],
+                "budget_tokens": 1,
+            }
+        )
+
+        self.assertEqual(len(payload["items"]), 1)  # one relic did not fit
+        self.assertEqual(len(payload["conflicts"]), 1)
+        self.assertIn("Munich", payload["conflicts"][0])
+        self.assertIn("Berlin", payload["conflicts"][0])
+
+    def test_a_note_survives_a_relic_dropped_by_top_k(self):
+        self.relic("mem-character-home", "the user lives in Munich", "character")
+        self.relic(
+            "mem-conversation-home",
+            "the user lives in Berlin",
+            "conversation",
+            scope_id=self.conversation["id"],
+            conversation_id=self.conversation["id"],
+        )
+        payload = self.app.retrieve(
+            {
+                "character_id": self.character["id"],
+                "query": "where does the user live",
+                "conversation_id": self.conversation["id"],
+                "top_k": 1,
+            }
+        )
+
+        self.assertEqual(len(payload["items"]), 1)
+        self.assertEqual(len(payload["conflicts"]), 1)
+
     def test_a_retrieval_without_a_declared_subject_reports_no_conflicts(self):
         self.app.repo.save_memory(
             __import__("lares.memory", fromlist=["new_memory"]).new_memory(
@@ -654,3 +698,6 @@ class RetrievalConflictWiringTests(unittest.TestCase):
             {"character_id": self.character["id"], "query": "home city"}
         )
         self.assertEqual(payload["conflicts"], [])
+
+if __name__ == "__main__":
+    unittest.main()
