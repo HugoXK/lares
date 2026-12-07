@@ -129,6 +129,7 @@ from .memory import (
     resolve_candidate_text,
     retrieve_with_candidates,
     rollback,
+    shared_scope_ids,
 )
 from .memory import (
     score as memory_score,
@@ -1039,6 +1040,23 @@ class App:
         except Exception:  # pragma: no cover - defensive
             return
 
+    def _shared_scope_ids(self, tenant_id: str, character_id: str) -> frozenset:
+        """The relics a live share names this character on, in this tenant.
+
+        One derivation for the read path: ``list_shares`` is already bound to
+        the tenant and the named grantee, and ``shared_scope_ids`` keeps only
+        the rows that still grant. The repository re-checks both bindings when
+        the ids reach ``list_memories``; this is the source, not the authority.
+        """
+
+        return shared_scope_ids(
+            self.repo.list_shares(
+                tenant_id=tenant_id,
+                grantee_kind="character",
+                grantee_id=character_id,
+            )
+        )
+
     def _retrieve_memories(
         self,
         character_id: str,
@@ -1074,6 +1092,11 @@ class App:
         the pool is narrowed by ``filter_visible`` before ranking, and the warm
         layer is keyed by that same reader, so a pool cached for one reader can
         never answer for another (#404, #457).
+
+        A live share is derived here too (``shared_scope_ids`` over this
+        tenant's rows for this character) and passed to both the repository and
+        the ranking. The repository re-checks the tenant and the grantee before
+        admitting an id, so this is the source of the set, not its authority.
         """
 
         scopes = (
@@ -1081,12 +1104,17 @@ class App:
             if conversation_id is not None or user_id is not None
             else READERLESS_SCOPES
         )
+        tenant_id = current_tenant()
+        shared_ids = self._shared_scope_ids(tenant_id, character_id)
         # The warm entry is keyed by who asked, not only by what was asked: a
         # pool cached for one reader must never answer for another (#457).
+        # A live share is reader state the cache key does not carry, so a read
+        # that has one always takes the cold path; granting, revoking and
+        # re-granting then show up on the next read instead of after a TTL.
         reader = retrieval_reader(scopes, conversation_id, user_id)
         key = (
             None
-            if candidates_out is not None
+            if candidates_out is not None or shared_ids
             else self._retrieval_key(
                 character_id, branch, text, k=k, max_chars=max_chars, reader=reader
             )
@@ -1137,7 +1165,12 @@ class App:
             else contextlib.nullcontext()
         )
         with span_context as span:
-            pool = self.repo.list_memories(character_id, branch)
+            pool = self.repo.list_memories(
+                character_id,
+                branch,
+                shared_ids=shared_ids,
+                tenant_id=tenant_id,
+            )
             query_embedding = self._embed_query(text)
             embeddings: Dict[str, List[float]] = {}
             if query_embedding:
@@ -1158,6 +1191,7 @@ class App:
                 character_id=character_id,
                 conversation_id=conversation_id,
                 user_id=user_id,
+                shared_ids=shared_ids,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -2112,7 +2146,15 @@ class App:
             raise BadRequest("as_of must be a finite number")
         if instant != instant or instant in (float("inf"), float("-inf")):
             raise BadRequest("as_of must be a finite number")
-        pool = self.repo.list_memories(character_id, branch, as_of=instant)
+        tenant_id = current_tenant()
+        shared_ids = self._shared_scope_ids(tenant_id, character_id)
+        pool = self.repo.list_memories(
+            character_id,
+            branch,
+            as_of=instant,
+            shared_ids=shared_ids,
+            tenant_id=tenant_id,
+        )
         scopes = (
             TURN_SCOPES
             if conversation_id is not None or user_id is not None
@@ -2130,6 +2172,7 @@ class App:
             character_id=character_id,
             conversation_id=conversation_id,
             user_id=user_id,
+            shared_ids=shared_ids,
         )
         return {
             "as_of": instant,
