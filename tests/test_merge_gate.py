@@ -297,7 +297,10 @@ class SeatDeclarationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             policy = pathlib.Path(tmp) / "review-policy.json"
             policy.write_text(json.dumps({"t3Seats": 1}), encoding="utf-8")
-            data = payloads(labels=T3, reviews=[seat_review(1, 1)], comments=[owner_row()])
+            data = payloads(labels=T3, reviews=[seat_review(1, 1)],
+                            comments=[owner_row(),
+                                      comment(f"Security: no blocker at {HEAD}",
+                                              login="sec", assoc="MEMBER")])
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = main(["--repo", "o/r", "--pr", "7", "--policy", str(policy)],
@@ -435,6 +438,57 @@ class AuthorisedIdentityTests(unittest.TestCase):
         ]
         result = status(run(labels=("risk:T2", "state:merge-ready"), reviews=reviews))
         self.assertTrue(result["R4 ordering"])
+
+
+class OneSeatT3SecurityTests(unittest.TestCase):
+    """#525: a one-seat T3 carries the Security row in every area."""
+
+    labels = T3 + ("area:core",)
+
+    @staticmethod
+    def evaluate_t3(reviews, comments, policy):
+        data = payloads(labels=OneSeatT3SecurityTests.labels,
+                        reviews=reviews, comments=comments)
+        return status(evaluate(*collect(lambda path: data[path], "o/r", 7),
+                               policy=policy))
+
+    def test_a_one_seat_t3_outside_a_sensitive_area_needs_a_security_anchor(self):
+        result = self.evaluate_t3([seat_review(1, 1)], [owner_row()], {"t3Seats": 1})
+        self.assertFalse(result["R2 security"])
+
+    def test_a_one_seat_t3_outside_a_sensitive_area_passes_with_a_clearance(self):
+        comments = [
+            owner_row(),
+            comment(f"Security: no blocker at {HEAD}", login="sec", assoc="MEMBER"),
+        ]
+        result = self.evaluate_t3([seat_review(1, 1)], comments, {"t3Seats": 1})
+        self.assertTrue(result["R2 security"])
+
+    def test_a_two_seat_t3_outside_a_sensitive_area_keeps_n_a(self):
+        result = self.evaluate_t3(two_seats(), [owner_row()], {"t3Seats": 2})
+        self.assertTrue(result["R2 security"])
+
+    def test_a_t2_outside_a_sensitive_area_keeps_n_a(self):
+        data = payloads(labels=("risk:T2", "state:merge-ready", "area:core"),
+                        reviews=[review("alice", "APPROVED")])
+        result = status(evaluate(*collect(lambda path: data[path], "o/r", 7),
+                                 policy={"t3Seats": 1}))
+        self.assertTrue(result["R2 security"])
+
+    def test_the_gate_prints_the_missing_clearance_for_a_one_seat_t3_core_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = pathlib.Path(tmp) / "review-policy.json"
+            policy.write_text(json.dumps({"t3Seats": 1}), encoding="utf-8")
+            data = payloads(labels=self.labels, reviews=[seat_review(1, 1)],
+                            comments=[owner_row()])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = main(["--repo", "o/r", "--pr", "7", "--policy", str(policy)],
+                          fetcher=lambda path: data[path])
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn(
+            "FAIL R2 security: no explicit, un-voided Security: clearance at the head",
+            out.getvalue())
 
 
 class SecurityClearanceTests(unittest.TestCase):
