@@ -687,14 +687,15 @@ class PostgresApiKeyAuthTests(unittest.TestCase):
         self.assertTrue(revoke_key(self.repo, tenant_id="default", key_id=record["id"]))
         status, payload = self.memories(token)
         self.assertEqual(status, 401, payload)
-        self.assertEqual(payload["error"]["code"], "unauthorized")
-        self.assertIn("key_revoked", payload["error"]["message"])
+        self.assertEqual(payload["error"]["code"], "key_revoked")
+        self.assertIn("revoked", payload["error"]["message"].lower())
 
     def test_an_expired_key_in_postgres_is_key_expired(self):
         token, _record = self.mint(expires_at=time.time() - 60)
         status, payload = self.memories(token)
         self.assertEqual(status, 401, payload)
-        self.assertIn("key_expired", payload["error"]["message"])
+        self.assertEqual(payload["error"]["code"], "key_expired")
+        self.assertIn("expired", payload["error"]["message"].lower())
 
 
 if __name__ == "__main__":
