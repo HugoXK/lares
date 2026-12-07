@@ -124,7 +124,7 @@ def _seed_memories(now: float) -> List[Memory]:
         ),
         new_memory(
             "event",
-            "ä¸»äººæ¶å»äºä¸åªåå«å³å¢çç«ã",
+            "主人收养了一只名叫味增的猫。",
             importance=0.7,
             created_at=now - 8 * 24 * 3600,
             source_turn=6,
@@ -541,9 +541,9 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     # The CJK check runs on a fresh copy: retrieval touches memories, and the
     # shared list must not carry that recency across the English queries.
     cjk_hits = any(
-        "å³å¢" in memory.text
+        "味增" in memory.text
         for memory in retrieve(
-            _seed_memories(now), "å³å¢æ¯è°åï¼", now, k=2, max_chars=400
+            _seed_memories(now), "味增是谁呀？", now, k=2, max_chars=400
         )
     )
 
@@ -2090,7 +2090,7 @@ def _memory_undo(args: argparse.Namespace) -> int:
             )
         )
         print(
-            "undone: {} â written {:.0f}s ago, window {:.0f}s; trace {}".format(
+            "undone: {} — written {:.0f}s ago, window {:.0f}s; trace {}".format(
                 changed,
                 result["age_seconds"],
                 result["window_seconds"],
@@ -2465,7 +2465,7 @@ def _chaos(args: argparse.Namespace) -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="lares",
-        description="Lares â agent-native companions that remember.",
+        description="Lares — agent-native companions that remember.",
     )
     subparsers = parser.add_subparsers(dest="command")
 
