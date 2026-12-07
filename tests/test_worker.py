@@ -1,3 +1,4 @@
+import time
 import unittest
 
 from lares.auth import reset_principal, set_principal
@@ -5,6 +6,12 @@ from lares.jobs import JobQueue
 from lares.memory import new_memory
 from lares.repository import InMemoryRepository
 from lares.service import App
+from lares.tracing import (
+    TraceContext,
+    bind_trace,
+    current_trace,
+    format_traceparent,
+)
 from lares.worker import Worker
 
 
@@ -73,6 +80,61 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("extract.run", names)
         self.assertIn("memory.write", names)
         self.assertEqual(traces[0]["spans"][-1]["parent_span_id"], parent_span)
+
+    def test_job_carries_the_producer_traceparent(self):
+        """A job enqueued inside a trace keeps the context in its payload."""
+
+        producer = TraceContext(
+            trace_id="4bf92f3577b34da6a3ce929d0e0e4736",
+            span_id="00f067aa0ba902b7",
+            sampled=True,
+        )
+        with bind_trace(producer):
+            self.queue.enqueue("proactive.tick", {"source": "turn"})
+        job = self.queue.claim(now=time.time() + 1)
+        self.assertIsNotNone(job)
+        self.assertEqual(job["payload"]["source"], "turn")
+        self.assertEqual(
+            job["payload"]["traceparent"], format_traceparent(producer)
+        )
+
+    def test_worker_binds_the_job_trace_around_the_handler(self):
+        """The handler runs inside the producer's context, then it is gone."""
+
+        seen = {}
+
+        def handler(job):
+            seen["context"] = current_trace()
+
+        worker = Worker(self.app, handlers={"probe": handler})
+        self.queue.enqueue(
+            "probe",
+            {"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-"
+             "00f067aa0ba902b7-01"},
+        )
+        result = worker.tick()
+        self.assertEqual(result["processed"], 1)
+        context = seen["context"]
+        self.assertIsNotNone(context)
+        self.assertEqual(
+            context.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736"
+        )
+        self.assertEqual(context.span_id, "00f067aa0ba902b7")
+        self.assertIsNone(
+            current_trace(), "the job trace leaked past the handler"
+        )
+
+    def test_job_without_a_trace_still_runs(self):
+        seen = []
+        self.queue.enqueue("probe", {"value": 1})
+        rows = self.queue.list()
+        self.assertNotIn("traceparent", rows[0]["payload"])
+        worker = Worker(
+            self.app, handlers={"probe": lambda job: seen.append(current_trace())}
+        )
+        result = worker.tick()
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(seen, [None])
 
     def _tenant_a_app(self):
         """An App whose character, conversation and warm entry belong to tenant-a."""

@@ -14,6 +14,7 @@ from .jobs import JobQueue
 from .repository import QUEUE_BATCH
 from .scheduler import ProactiveScheduler
 from .service import App
+from .tracing import bind_trace, parse_traceparent
 from .webhooks import process_delivery_job
 
 Handler = Callable[[Dict[str, Any]], Any]
@@ -129,7 +130,18 @@ class Worker:
                 failed += 1
                 continue
             try:
-                handler(job)
+                # The producer wrote its context into the payload at enqueue;
+                # running the handler inside it keeps the worker's spans in the
+                # same trace. A job with no context (or a malformed one) runs
+                # untraced, exactly as before (#510).
+                context = parse_traceparent(
+                    (job.get("payload") or {}).get("traceparent")
+                )
+                if context is None:
+                    handler(job)
+                else:
+                    with bind_trace(context):
+                        handler(job)
             except Exception as error:  # handler failures are retried
                 self.queue.fail(
                     job,
