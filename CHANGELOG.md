@@ -18,6 +18,16 @@ record.
   so overflow spends the oldest history first and only then the least
   relevant memory. With the variable unset the legacy
   `LARES_HISTORY_MAX_CHARS` cap is unchanged, byte for byte.
+- **One oversized relic is capped, and duplicate relic text is charged once
+  (#521)**: `context_budget.sections_from_turn` accepts `max_item_tokens`,
+  which puts that cap on every relic section so `plan()` truncates a memory
+  too long to use whole instead of letting it evict the other relics; the
+  relic stays ranked by its capped cost, and a capped relic is shortened, not
+  summarised. Relics whose `text.strip()` matches are collapsed to one section
+  before allocation — the highest-utility copy, ties to the earliest — so the
+  same text no longer spends the budget twice. Both are opt-in at the call
+  site: with `max_item_tokens` unset a relic is not capped, and
+  `collapse_duplicates=False` keeps every copy.
 - **The console streams a reply and shows what grounded it (#66, #487)**: the
   room posts to `...messages?stream=1` and reads `meta`/`chunk`/`done`; the
   `done` payload becomes the turn's evidence (relics used and written, critic,
