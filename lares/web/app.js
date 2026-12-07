@@ -1,3 +1,5 @@
+import { applyChrome, formatDate, formatStamp, getLocale, setLocale } from "./i18n.js";
+
 const $ = (selector, root = document) => root.querySelector(selector);
 
 function el(tag, attrs = {}, ...children) {
@@ -98,18 +100,8 @@ async function api(path, options = {}) {
 
 /* ---------------------------------------------------------------- format */
 
-const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
-const stampFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-
-function date(value) {
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? "—" : dateFmt.format(parsed);
-}
-
-function stamp(value) {
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? "—" : stampFmt.format(parsed);
-}
+const date = (value) => formatDate(value);
+const stamp = (value) => formatStamp(value);
 
 function pct(value) {
   return typeof value === "number" && Number.isFinite(value) ? `${Math.round(value * 100)}%` : "—";
@@ -131,6 +123,32 @@ function say(node, text, { error = false } = {}) {
   clear(node);
   node.dataset.error = error ? "true" : "false";
   if (text) node.textContent = text;
+}
+
+/* ---------------------------------------------------------------- locale */
+
+for (const button of document.querySelectorAll("[data-locale]")) {
+  button.addEventListener("click", () => {
+    if (button.dataset.locale === getLocale()) return;
+    setLocale(button.dataset.locale);
+    repaint();
+  });
+}
+
+/* Everything the page derives from the language — dates, counts, the labels
+   inside a rendered list — is rebuilt in place; the choice itself is stored by
+   the i18n module. */
+function repaint() {
+  renderShelf();
+  if (state.character) renderCharacter();
+  renderConversationSelect();
+  renderBranchSelect();
+  renderMessages();
+  renderMemories();
+  renderHearth();
+  say(statusNode, "");
+  say(roomNote, "");
+  say(hearthNote, "");
 }
 
 /* ---------------------------------------------------------------- access */

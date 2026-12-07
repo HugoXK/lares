@@ -457,6 +457,11 @@ relic ribbon where a memory can be pinned, corrected or rolled back. It uses
 the same `/v1` routes the CLI uses, including branch, rollback, pin and
 proactive decisions.
 
+The console is bilingual: a masthead switch (EN / 中) changes the chrome, the
+labels and every date and timestamp together, remembers the choice, and sets
+`<html lang>`. `lares/web/i18n.js` is the only dictionary; there is still no
+build step and no external request.
+
 When `LARES_TOKEN` is set, a same-origin deployment can inject the bearer token
 at its proxy and the browser never sees it; otherwise the page asks once and
 keeps the token in the tab, with an opt-in to remember it on the device. The

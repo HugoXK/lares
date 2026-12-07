@@ -83,6 +83,18 @@ a { color: var(--terracotta-deep); }
 .motto { margin: 0; font-family: var(--serif); font-style: italic; font-size: 14px; color: var(--muted); }
 .tools { margin-left: auto; display: flex; align-items: center; gap: 16px; }
 
+.lang { display: inline-flex; border: 1px solid var(--rule-strong); }
+.lang-btn {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .1em;
+  padding: 4px 7px;
+  color: var(--muted);
+}
+.lang-btn + .lang-btn { border-left: 1px solid var(--rule-strong); }
+.lang-btn:hover { color: var(--ink); }
+.lang-btn.is-active { background: var(--ink); color: var(--plaster-high); }
+
 .primary {
   border: 1px solid var(--ink);
   background: var(--ink);

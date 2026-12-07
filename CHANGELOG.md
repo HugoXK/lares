@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The console speaks English and Chinese as one page (#66, #493)**: a
+  masthead switch (EN / 中) rewrites the static chrome and the date/time
+  formatters together, persists in `localStorage`, and sets `<html lang>`.
+  `lares/web/i18n.js` is a no-build module with one `[English, Chinese]`
+  table; the page keeps English fallbacks for a browser without scripts, and
+  `Intl.DateTimeFormat` now takes the chosen locale instead of `undefined`, so
+  an English page never prints 年月日 and a Chinese page is Chinese through its
+  dates. No API or persistence change.
+
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the

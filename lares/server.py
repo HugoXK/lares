@@ -78,6 +78,7 @@ WEB_DIR = Path(__file__).resolve().with_name("web")
 STATIC_FILES = {
     "index.html": "text/html; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
+    "i18n.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
     "favicon.svg": "image/svg+xml",
 }
@@ -90,6 +91,7 @@ STATIC_ROUTES = {
     "/ui/": "index.html",
     "/favicon.svg": "favicon.svg",
     "/assets/app.js": "app.js",
+    "/assets/i18n.js": "i18n.js",
     "/assets/style.css": "style.css",
     "/assets/favicon.svg": "favicon.svg",
 }

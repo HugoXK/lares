@@ -838,6 +838,7 @@ class StaticConsoleTests(unittest.TestCase):
     def test_assets_have_types_and_cache_is_private(self):
         types = {
             "/assets/app.js": "text/javascript",
+            "/assets/i18n.js": "text/javascript",
             "/assets/style.css": "text/css",
             "/assets/favicon.svg": "image/svg+xml",
         }
@@ -889,6 +890,30 @@ class StaticConsoleTests(unittest.TestCase):
         status, body, _ = self._get("/nope")
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
+
+    def test_console_ships_a_locale_switch_and_locale_dates(self):
+        status, body, headers = self._get("/assets/i18n.js")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        module = body.decode("utf-8")
+        for needle in (
+            "zh-CN",
+            "applyChrome",
+            "formatDate",
+            "formatStamp",
+            "setLocale",
+            "Intl.DateTimeFormat(TAG[locale]",
+        ):
+            self.assertIn(needle, module)
+        # The UI language, not the browser's ambient default, owns the format.
+        status, body, _ = self._get("/assets/app.js")
+        self.assertNotIn("Intl.DateTimeFormat(undefined", body.decode("utf-8"))
+        # The page carries an explicit switch and a fallback string per node.
+        status, body, _ = self._get("/")
+        page = body.decode("utf-8")
+        self.assertIn('data-locale="zh"', page)
+        self.assertIn('data-i18n="motto"', page)
+        self.assertIn('data-i18n-placeholder="composer.placeholder"', page)
 
 
 class TraceParentServerTests(unittest.TestCase):

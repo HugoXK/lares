@@ -9,49 +9,53 @@
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
-<a class="skip" href="#room">Skip to the room</a>
+<a class="skip" href="#room" data-i18n="skip">Skip to the room</a>
 
 <header class="masthead">
   <div class="brand">
     <span class="wordmark">lares</span>
     <span class="latin">dii familiares</span>
   </div>
-  <p class="motto">A companion is a room you keep coming back to.</p>
+  <p class="motto" data-i18n="motto">A companion is a room you keep coming back to.</p>
   <div class="tools">
-    <button type="button" class="quiet" id="access-toggle" aria-expanded="false" aria-controls="access">Access</button>
-    <button type="button" class="primary" id="new-lar-toggle" aria-expanded="false" aria-controls="new-lar">New Lar</button>
+    <div class="lang" role="group" aria-label="Language" data-i18n-label="lang.label">
+      <button type="button" class="lang-btn" data-locale="en" aria-pressed="true">EN</button>
+      <button type="button" class="lang-btn" data-locale="zh" aria-pressed="false">中</button>
+    </div>
+    <button type="button" class="quiet" id="access-toggle" aria-expanded="false" aria-controls="access" data-i18n="nav.access">Access</button>
+    <button type="button" class="primary" id="new-lar-toggle" aria-expanded="false" aria-controls="new-lar" data-i18n="nav.new">New Lar</button>
   </div>
 </header>
 
 <section class="access" id="access" hidden aria-labelledby="access-title">
-  <h2 id="access-title">Household access</h2>
-  <p>The gateway may inject a bearer token for same-origin use. Direct use needs one paste; it stays in this tab and is never printed into the page.</p>
+  <h2 id="access-title" data-i18n="access.title">Household access</h2>
+  <p data-i18n="access.body">The gateway may inject a bearer token for same-origin use. Direct use needs one paste; it stays in this tab and is never printed into the page.</p>
   <form id="token-form">
-    <label for="token">Bearer token</label>
+    <label for="token" data-i18n="access.token">Bearer token</label>
     <div class="row">
       <input id="token" type="password" autocomplete="off" spellcheck="false">
-      <button type="submit" class="primary">Use token</button>
-      <button type="button" class="quiet" id="token-clear">Clear</button>
+      <button type="submit" class="primary" data-i18n="access.use">Use token</button>
+      <button type="button" class="quiet" id="token-clear" data-i18n="access.clear">Clear</button>
     </div>
-    <label class="check"><input type="checkbox" id="token-remember"> Remember on this device</label>
+    <label class="check"><input type="checkbox" id="token-remember"> <span data-i18n="access.remember">Remember on this device</span></label>
   </form>
 </section>
 
 <section class="new-lar" id="new-lar" hidden aria-labelledby="new-lar-title">
-  <p class="kicker">A new niche</p>
-  <h2 id="new-lar-title">Give the room someone to keep.</h2>
-  <p class="hint">A Lar is a name, a voice, and the things it refuses to forget. Canon entries are the non-negotiables.</p>
+  <p class="kicker" data-i18n="new.kicker">A new niche</p>
+  <h2 id="new-lar-title" data-i18n="new.title">Give the room someone to keep.</h2>
+  <p class="hint" data-i18n="new.hint">A Lar is a name, a voice, and the things it refuses to forget. Canon entries are the non-negotiables.</p>
   <form id="lar-form">
     <div class="grid-2">
-      <label>Name<input id="lar-name-input" type="text" required maxlength="80" placeholder="Aurelia"></label>
-      <label>Greeting<input id="lar-greeting-input" type="text" maxlength="280" placeholder="You're back. The kettle is still warm."></label>
+      <label><span data-i18n="new.name">Name</span><input id="lar-name-input" type="text" required maxlength="80" placeholder="Aurelia" data-i18n-placeholder="new.name.ph"></label>
+      <label><span data-i18n="new.greeting">Greeting</span><input id="lar-greeting-input" type="text" maxlength="280" placeholder="You're back. The kettle is still warm." data-i18n-placeholder="new.greeting.ph"></label>
     </div>
-    <label>Description<textarea id="lar-description-input" rows="2" maxlength="600" placeholder="A quiet archivist who remembers what the house was like before."></textarea></label>
-    <label>Personality<textarea id="lar-personality-input" rows="2" maxlength="600" placeholder="Warm, exacting, unhurried."></textarea></label>
-    <label>System prompt<textarea id="lar-system-input" rows="2" maxlength="1200" placeholder="You are Aurelia. Speak plainly. Never invent a memory you were not given."></textarea></label>
-    <label>Canon, one per line<textarea id="lar-canon-input" rows="3" maxlength="1200" placeholder="Tea before coffee.&#10;Never calls the house a project."></textarea></label>
+    <label><span data-i18n="new.description">Description</span><textarea id="lar-description-input" rows="2" maxlength="600" placeholder="A quiet archivist who remembers what the house was like before." data-i18n-placeholder="new.description.ph"></textarea></label>
+    <label><span data-i18n="new.personality">Personality</span><textarea id="lar-personality-input" rows="2" maxlength="600" placeholder="Warm, exacting, unhurried." data-i18n-placeholder="new.personality.ph"></textarea></label>
+    <label><span data-i18n="new.system">System prompt</span><textarea id="lar-system-input" rows="2" maxlength="1200" placeholder="You are Aurelia. Speak plainly. Never invent a memory you were not given." data-i18n-placeholder="new.system.ph"></textarea></label>
+    <label><span data-i18n="new.canon">Canon, one per line</span><textarea id="lar-canon-input" rows="3" maxlength="1200" placeholder="Tea before coffee.&#10;Never calls the house a project." data-i18n-placeholder="new.canon.ph"></textarea></label>
     <div class="form-foot">
-      <button type="submit" class="primary" id="create-lar">Set the Lar</button>
+      <button type="submit" class="primary" id="create-lar" data-i18n="new.submit">Set the Lar</button>
       <p class="note" id="lar-note" role="status" aria-live="polite"></p>
     </div>
   </form>
@@ -60,20 +64,20 @@
 <div class="lararium-layout">
   <aside class="shelf" aria-labelledby="shelf-title">
     <div class="shelf-head">
-      <h2 id="shelf-title">The Lararium</h2>
+      <h2 id="shelf-title" data-i18n="shelf.title">The Lararium</h2>
       <span class="count" id="lar-count">0</span>
     </div>
     <ol class="niches" id="lar-list"></ol>
-    <p class="empty" id="shelf-empty" hidden>
+    <p class="empty" id="shelf-empty" hidden data-i18n="shelf.empty">
       The shelf is bare. Set the first Lar to open a room.
     </p>
   </aside>
 
   <main class="room" id="room" tabindex="-1">
     <section class="room-empty" id="room-empty">
-      <p class="kicker">The room</p>
-      <h1>Choose a Lar from the shelf.</h1>
-      <p>A Lar keeps a conversation, a ribbon of relics, and a small fire. Nothing here is generated until you speak.</p>
+      <p class="kicker" data-i18n="room.kicker">The room</p>
+      <h1 data-i18n="room.empty.title">Choose a Lar from the shelf.</h1>
+      <p data-i18n="room.empty.body">A Lar keeps a conversation, a ribbon of relics, and a small fire. Nothing here is generated until you speak.</p>
     </section>
 
     <section class="room-active" id="room-active" hidden>
@@ -83,49 +87,49 @@
         <p class="greeting" id="lar-greeting-display"></p>
         <div class="room-meta" id="room-meta"></div>
         <div class="room-controls">
-          <button type="button" class="primary" id="start-conversation">Open a conversation</button>
-          <label>conversation
+          <button type="button" class="primary" id="start-conversation" data-i18n="room.open">Open a conversation</button>
+          <label><span data-i18n="room.conversation">conversation</span>
             <select id="conversation-select"></select>
           </label>
-          <label>branch
+          <label><span data-i18n="room.branch">branch</span>
             <select id="branch-select"></select>
           </label>
         </div>
       </header>
 
-      <section class="hearth" id="hearth" aria-label="Hearth">
+      <section class="hearth" id="hearth" aria-label="Hearth" data-i18n-label="hearth.label">
         <div class="affinity">
-          <p class="kicker">the fire</p>
-          <div class="meter" role="img" id="affinity-meter" aria-label="affinity">
+          <p class="kicker" data-i18n="hearth.fire">the fire</p>
+          <div class="meter" role="img" id="affinity-meter" aria-label="affinity" data-i18n-label="hearth.affinity">
             <span id="affinity-fill"></span>
           </div>
           <p class="affinity-line" id="affinity-line"></p>
         </div>
         <div class="checkin">
-          <p class="kicker">a small test of care</p>
+          <p class="kicker" data-i18n="hearth.kicker">a small test of care</p>
           <div class="checkin-row">
-            <label for="candidate-kind">reason</label>
+            <label for="candidate-kind" data-i18n="hearth.reason">reason</label>
             <select id="candidate-kind">
-              <option value="check_in">check in</option>
-              <option value="milestone">milestone</option>
-              <option value="anniversary">anniversary</option>
+              <option value="check_in" data-i18n="hearth.kind.check_in">check in</option>
+              <option value="milestone" data-i18n="hearth.kind.milestone">milestone</option>
+              <option value="anniversary" data-i18n="hearth.kind.anniversary">anniversary</option>
             </select>
-            <button type="button" id="consider">Consider</button>
+            <button type="button" id="consider" data-i18n="hearth.consider">Consider</button>
           </div>
           <p class="note" id="hearth-note" role="status" aria-live="polite"></p>
         </div>
       </section>
 
       <ol class="messages" id="messages" aria-live="polite"></ol>
-      <p class="empty" id="messages-empty" hidden>
+      <p class="empty" id="messages-empty" hidden data-i18n="messages.empty">
         No turn yet. The greeting above is the only thing the Lar has said in this room.
       </p>
 
       <form class="composer" id="composer">
-        <label class="sr-only" for="message-text">Message</label>
-        <textarea id="message-text" rows="2" placeholder="Say something to the Lar…" spellcheck="true"></textarea>
+        <label class="sr-only" for="message-text" data-i18n="composer.label">Message</label>
+        <textarea id="message-text" rows="2" placeholder="Say something to the Lar…" spellcheck="true" data-i18n-placeholder="composer.placeholder"></textarea>
         <div class="composer-side">
-          <button type="submit" class="primary" id="send">Send</button>
+          <button type="submit" class="primary" id="send" data-i18n="composer.send">Send</button>
           <span class="note" id="room-note" role="status" aria-live="polite"></span>
         </div>
       </form>
@@ -134,33 +138,33 @@
 
   <aside class="relics" aria-labelledby="relic-title">
     <div class="relic-head">
-      <h2 id="relic-title">Relic ribbon</h2>
+      <h2 id="relic-title" data-i18n="relic.title">Relic ribbon</h2>
       <span class="count" id="relic-count">0</span>
     </div>
-    <p class="hint">What this Lar has kept, in the order it was learned. Pin a relic so it never fades.</p>
-    <label class="relic-filter">branch
+    <p class="hint" data-i18n="relic.hint">What this Lar has kept, in the order it was learned. Pin a relic so it never fades.</p>
+    <label class="relic-filter"><span data-i18n="relic.branch">branch</span>
       <select id="relic-branch"></select>
     </label>
     <ol class="relic-list" id="relic-list"></ol>
-    <p class="empty" id="relic-empty" hidden>
+    <p class="empty" id="relic-empty" hidden data-i18n="relic.empty">
       No relic yet. A memory is written when the Lar learns something worth keeping.
     </p>
 
-    <section class="branching" id="branching" hidden aria-label="Branch controls">
-      <h3>Branches</h3>
-      <button type="button" id="fork">Fork this conversation</button>
+    <section class="branching" id="branching" hidden aria-label="Branch controls" data-i18n-label="branch.label">
+      <h3 data-i18n="branch.title">Branches</h3>
+      <button type="button" id="fork" data-i18n="branch.fork">Fork this conversation</button>
       <div class="rollback-row">
-        <label for="rollback-turn">roll back to turn</label>
+        <label for="rollback-turn" data-i18n="branch.turn">roll back to turn</label>
         <input id="rollback-turn" type="number" min="0" value="0">
-        <button type="button" id="rollback">Roll back</button>
+        <button type="button" id="rollback" data-i18n="branch.rollback">Roll back</button>
       </div>
-      <p class="hint">A fork keeps a second history. A rollback tombstones the relics written after the turn and keeps the room.</p>
+      <p class="hint" data-i18n="branch.hint">A fork keeps a second history. A rollback tombstones the relics written after the turn and keeps the room.</p>
     </section>
   </aside>
 </div>
 
 <footer class="colophon">
-  <p>Lares is a local reference gateway. It keeps the contract honest: every memory has a branch, every proactive message has a cost, and nothing is recalled that was never written.</p>
+  <p data-i18n="colophon">Lares is a local reference gateway. It keeps the contract honest: every memory has a branch, every proactive message has a cost, and nothing is recalled that was never written.</p>
 </footer>
 
 <script type="module" src="/assets/app.js"></script>
