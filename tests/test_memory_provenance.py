@@ -151,6 +151,111 @@ class MemoryProvenanceTests(unittest.TestCase):
         self.assertIsNone(body["fixture_digest"])
         self.assertEqual(body["kind"], "preference")
 
+    def test_a_rolled_back_turn_never_names_a_foreign_conversation(self):
+        # Security's repro on #511: an extraction-path relic (no declared
+        # conversation) whose source message a rollback removed must not be
+        # matched to a different conversation of the same character that
+        # happens to own that turn number.
+        memory = self._relic(
+            meta={"character_id": self.character["id"], "user_id": "u1"}
+        )
+        other_conversation = "conv_provenance_2"
+        self.app.repo.save_conversation(
+            {
+                "id": other_conversation,
+                "character_id": self.character["id"],
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "default",
+            }
+        )
+        self.app.repo.append_message(
+            {
+                "id": "msg_provenance_2",
+                "conversation_id": other_conversation,
+                "role": "user",
+                "text": "a different thread",
+                "turn": 1,
+                "sequence": 2,
+                "engine": None,
+                "created_at": 1.0,
+                "meta": {},
+            }
+        )
+        self.app.repo.save_turn_trace(
+            {
+                "turn_id": "%s:1" % other_conversation,
+                "trace_id": "b" * 32,
+                "tenant_id": "default",
+                "user_id": "u1",
+                "conversation_id": other_conversation,
+                "turn": 1,
+                "created_at": 2.0,
+                "spans": [
+                    {
+                        "name": "chat.turn",
+                        "span_id": "span_other",
+                        "trace_id": "b" * 32,
+                        "started_at": 2.0,
+                        "ended_at": 2.5,
+                        "duration_ms": 500.0,
+                        "status": "ok",
+                        "attributes": {"models": ["model-other-user"]},
+                    }
+                ],
+            }
+        )
+        self.app.rollback_conversation(self.conversation_id, {"to_turn": 0})
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 200, body)
+        self.assertNotEqual(body["conversation_id"], other_conversation)
+        self.assertIsNone(body["conversation_id"])
+        self.assertIsNone(body["turn"])
+        self.assertIsNone(body["model_version"])
+
+    def test_a_trace_without_the_turn_span_names_no_model(self):
+        # A synthetic trace whose first span is a retrieval call must not pass
+        # that model off as the model the turn ran on; only chat.turn may.
+        memory = self._relic()
+        self.app.repo.save_turn_trace(
+            {
+                "turn_id": "%s:1" % self.conversation_id,
+                "trace_id": TRACE_ID,
+                "tenant_id": "default",
+                "user_id": "u1",
+                "conversation_id": self.conversation_id,
+                "turn": 1,
+                "created_at": 2.0,
+                "spans": [
+                    {
+                        "name": "retrieval.search",
+                        "span_id": "span_search",
+                        "trace_id": TRACE_ID,
+                        "started_at": 2.0,
+                        "ended_at": 2.3,
+                        "duration_ms": 300.0,
+                        "status": "ok",
+                        "attributes": {"models": ["embed-model"]},
+                    }
+                ],
+            }
+        )
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["turn"], "%s:1" % self.conversation_id)
+        self.assertIsNone(body["model_version"])
+
     def test_unknown_memory_is_404(self):
         status, body = self.app.dispatch(
             "GET", "/v1/memories/mem_missing/provenance"
