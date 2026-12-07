@@ -550,6 +550,10 @@ API_KEY_ENABLE_POLL_SECONDS = 5.0
 #: refused instead of silently inherited, and ``*`` matches one path segment.
 API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("GET", ("v1", "characters", "*", "memories"), "memory:read"),
+    # Resolving a relic's provenance is a memory read (#536): the route was
+    # missing from this table, so the scope that should serve it was refused
+    # on the one route that exists to serve memory provenance.
+    ("GET", ("v1", "memories", "*", "provenance"), "memory:read"),
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
@@ -4151,7 +4155,9 @@ class App:
         number alone is not proof of a conversation, so once the source message
         is gone the conversation fields stay null instead of naming whichever
         conversation happens to own that number. The id is tenant-scoped, so
-        another tenant's relic is a 404 instead of a leak.
+        another tenant's relic is a 404 instead of a leak. A stored turn that
+        is not a turn number is refused as not found rather than crashing the
+        read or being passed off as ``manual`` (#536).
         """
 
         memory = self.repo.get_memory(str(memory_id), tenant_id=current_tenant())
@@ -4171,8 +4177,8 @@ class App:
             "model_version": None,
             "fixture_digest": None,
         }
-        turn = int(memory.source_turn or 0)
-        if turn <= 0:
+        turn = self._stored_source_turn(memory)
+        if turn == 0:
             return provenance
         provenance["provenance"] = "turn"
         provenance["source_turn"] = turn
@@ -4194,6 +4200,25 @@ class App:
                 str(digest) if isinstance(digest, str) and digest else None
             )
         return provenance
+
+    @staticmethod
+    def _stored_source_turn(memory: Any) -> int:
+        """The relic's stored turn number, or a typed refusal for a corrupt row.
+
+        Every producer writes a non-negative integer, but a store can be
+        corrupted or edited outside the API. ``int()`` on such a value raised
+        inside a read route and answered 500 (#536), and looser coercion was
+        worse: a negative number read as ``manual`` and ``True`` read as turn
+        1. A value that is not a turn number names no turn, so it is refused
+        with the route's documented not-found shape instead of inventing one.
+        """
+
+        raw = memory.source_turn
+        if raw is None:
+            return 0
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise ApiError(404, "not_found", "memory provenance is not resolvable")
+        return raw
 
     @staticmethod
     def _trace_root_attributes(trace: Dict[str, Any]) -> Dict[str, Any]:
