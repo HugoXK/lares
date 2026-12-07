@@ -998,6 +998,44 @@ class MemoryControlsTests(unittest.TestCase):
         self.assertGreater(applied["undo_expires_at"], 0)
         self.assertEqual(self._snapshot(), before, "a no-op delete writes nothing")
 
+    def test_a_bulk_execute_ignores_scope_fields_in_the_body(self):
+        # #472: the preview signs both the selected ids and their scope. The
+        # execute body is {token}; a scope/scope_id there must not narrow or
+        # widen the signed selection. This drives the real app handler, so it
+        # fails if ``bulk_memories`` starts reading the body fields.
+        before = self._snapshot()
+        ids = sorted(before)
+        status, preview = self._preview(
+            operation="delete",
+            ids=ids,
+            scope="character",
+            scope_id=self.character["id"],
+        )
+        self.assertEqual((status, preview["matched"]), (200, len(ids)))
+        claims = verify_control(preview["token"], self.app._bulk_secret())
+        self.assertEqual(claims["sc"], "character")
+        self.assertEqual(claims["sid"], self.character["id"])
+
+        # The body names the conversation scope, which contains none of the
+        # signed targets. If the server read it, every target would be filtered
+        # out and the response would not carry the signed deletes.
+        status, applied = self.app.dispatch(
+            "DELETE",
+            "/v1/memories/bulk",
+            {
+                "token": preview["token"],
+                "scope": "conversation",
+                "scope_id": self.conversation["id"],
+            },
+            self.headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            applied["results"],
+            [{"id": memory_id, "status": "deleted"} for memory_id in ids],
+        )
+        self.assertEqual(self._memories(), [])
+
     def test_undo_reports_a_row_that_fails_mid_loop_and_keeps_it_tombstoned(self):
         before = self._snapshot()
         ids = sorted(before)
