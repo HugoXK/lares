@@ -381,6 +381,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "memories", "{memory_id}"),
     ("v1", "memories", "{memory_id}", "pin"),
     ("v1", "memories", "{memory_id}", "unpin"),
+    ("v1", "memories", "{memory_id}", "provenance"),
     ("v1", "memories", "bulk"),
     ("v1", "memories", "bulk", "preview"),
     ("v1", "memories", "forget-topic"),
@@ -4139,6 +4140,128 @@ class App:
             for memory in self.repo.list_memories(character_id, branch, include_all)
         ]
 
+    def memory_provenance(self, memory_id: str) -> Dict[str, Any]:
+        """Resolve one relic back to the turn that produced it (#511).
+
+        The relic names a turn number; the turn trace names the model that ran
+        it. This read joins them for the caller who has the memory id, and it
+        answers only what the store can prove: a relic with no turn is
+        ``manual``, and a turn whose trace is gone reports the turn without a
+        model rather than borrowing the service's current one. The id is
+        tenant-scoped, so another tenant's relic is a 404 instead of a leak.
+        """
+
+        memory = self.repo.get_memory(str(memory_id), tenant_id=current_tenant())
+        if memory is None:
+            raise ApiError(404, "not_found", "memory not found")
+        payload = memory.to_dict()
+        provenance: Dict[str, Any] = {
+            "memory_id": memory.id,
+            "kind": memory.kind,
+            "text": memory.text,
+            "scope": payload.get("scope"),
+            "provenance": "manual",
+            "source_turn": None,
+            "source_id": memory.source_id,
+            "turn": None,
+            "conversation_id": None,
+            "model_version": None,
+            "fixture_digest": None,
+        }
+        turn = int(memory.source_turn or 0)
+        if turn <= 0:
+            return provenance
+        provenance["provenance"] = "turn"
+        provenance["source_turn"] = turn
+        conversation_id = self._provenance_conversation(memory, turn)
+        if conversation_id is None:
+            # The turn number is stored but the conversation it belonged to is
+            # not recoverable. Saying so is honest; naming a conversation the
+            # row does not point at would be the invention this read forbids.
+            return provenance
+        turn_id = turn_key(conversation_id, turn)
+        provenance["turn"] = turn_id
+        provenance["conversation_id"] = conversation_id
+        trace = self.repo.get_turn_trace(turn_id, tenant_id=current_tenant())
+        if trace is not None:
+            attributes = self._trace_root_attributes(trace)
+            provenance["model_version"] = self._trace_model_version(attributes)
+            digest = attributes.get("fixture_digest")
+            provenance["fixture_digest"] = (
+                str(digest) if isinstance(digest, str) and digest else None
+            )
+        return provenance
+
+    @staticmethod
+    def _trace_root_attributes(trace: Dict[str, Any]) -> Dict[str, Any]:
+        """The root span's attributes, the only span that describes the turn.
+
+        Usage rows are attached to the root span when a turn finishes, so a
+        nested retrieval span can never overwrite what the turn ran on.
+        """
+
+        spans = trace.get("spans") or []
+        for span in spans:
+            if span.get("name") == "chat.turn":
+                return dict(span.get("attributes") or {})
+        return dict(spans[0].get("attributes") or {}) if spans else {}
+
+    @staticmethod
+    def _trace_model_version(attributes: Dict[str, Any]) -> Optional[str]:
+        """The model the trace recorded, never a default.
+
+        A turn can call more than one model; then there is no single version to
+        report and the field stays null instead of picking one of them.
+        """
+
+        explicit = attributes.get("model_version")
+        if isinstance(explicit, str) and explicit:
+            return explicit
+        models = {
+            str(model)
+            for model in (attributes.get("models") or [])
+            if str(model)
+        }
+        return models.pop() if len(models) == 1 else None
+
+    def _provenance_conversation(self, memory: Any, turn: int) -> Optional[str]:
+        """The conversation a relic's stored turn number belongs to.
+
+        An API write stores ``meta["conversation_id"]``; the extraction path
+        stores only the user message id and the turn number, so it is resolved
+        by that message id first and by the turn only when exactly one
+        conversation of the character has it.
+        """
+
+        meta = memory.meta or {}
+        declared = str(meta.get("conversation_id") or "")
+        if declared and self.repo.get_conversation(
+            declared, tenant_id=current_tenant()
+        ) is not None:
+            return declared
+        character_id = str(meta.get("character_id") or "")
+        if not character_id:
+            return None
+        source_id = str(memory.source_id or "")
+        by_message: List[str] = []
+        by_turn: List[str] = []
+        for conversation in self.repo.list_conversations(
+            character_id, tenant_id=current_tenant()
+        ):
+            conversation_id = str(conversation.get("id") or "")
+            for message in self.repo.list_messages(conversation_id):
+                if message.get("role") != "user":
+                    continue
+                if source_id and str(message.get("id")) == source_id:
+                    by_message.append(conversation_id)
+                if int(message.get("turn") or 0) == turn:
+                    by_turn.append(conversation_id)
+        for candidates in (by_message, by_turn):
+            distinct = sorted(set(candidates))
+            if len(distinct) == 1:
+                return distinct[0]
+        return None
+
     def create_memory(self, character_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Write one relic from an external agent, with turn provenance.
 
@@ -7044,6 +7167,14 @@ class App:
 
             if method == "DELETE" and len(parts) == 3 and parts[:2] == ["v1", "memories"]:
                 return 200, self.delete_memory(parts[2])
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "memories"]
+                and parts[3] == "provenance"
+            ):
+                return 200, self.memory_provenance(parts[2])
 
             if (
                 method == "POST"
