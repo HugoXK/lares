@@ -1309,6 +1309,10 @@ main().catch((error) => {
             "hearth.meter",
             "status.tombstoned",
             "memory.preference",
+            "note.forgetting",
+            "note.forgotten",
+            "note.restoring",
+            "note.restored",
         ):
             self.assertIn(f'"{key}"', module)
         status, body, _ = self._get("/assets/app.js")
@@ -1322,11 +1326,22 @@ main().catch((error) => {
             'plural(used, "relic")',
             "kindLabel(memory.kind)",
             't("hearth.line"',
+            't("note.forgetting")',
+            't("note.forgotten")',
+            't("note.restoring")',
+            't("note.restored")',
         ):
             self.assertIn(needle, script)
         # The rendered room must not build an English sentence inline.
         self.assertNotIn("The Lar is listening", script)
         self.assertNotIn('relic${used === 1', script)
+        for phrase in (
+            "Forgetting the relic",
+            "Relic forgotten.",
+            "Restoring the relic",
+            "Relic restored.",
+        ):
+            self.assertNotIn(phrase, script)
 
     def test_console_offers_a_persisted_hearth_theme(self):
         status, body, headers = self._get("/assets/theme.js")

@@ -207,7 +207,7 @@ function repaint() {
   renderHearth();
   applyTheme(currentTheme());
   say(statusNode, "");
-  say(roomNote, "");
+  say(roomNote, t("note.listening"));
   say(hearthNote, "");
 }
 
@@ -1075,11 +1075,11 @@ async function deleteMemory(memory, button) {
   if (state.relicBusy) return;
   state.relicBusy = true;
   if (button) button.disabled = true;
-  say(roomNote, "Forgetting the relic…");
+  say(roomNote, t("note.forgetting"));
   try {
     await api(`/v1/memories/${encodeURIComponent(memory.id)}`, { method: "DELETE" });
     await loadMemories(state.branch);
-    say(roomNote, "Relic forgotten. Undo stays available for 24 hours.");
+    say(roomNote, t("note.forgotten"));
     const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
     if (row) row.focus();
   } catch (error) {
@@ -1095,11 +1095,11 @@ async function undoMemory(memory) {
   const token = memory.meta && memory.meta.undo_token;
   if (!token) return;
   state.relicBusy = true;
-  say(roomNote, "Restoring the relic…");
+  say(roomNote, t("note.restoring"));
   try {
     await api("/v1/memories/undo", { method: "POST", body: { undo_token: token } });
     await loadMemories(state.branch);
-    say(roomNote, "Relic restored.");
+    say(roomNote, t("note.restored"));
     const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
     if (row) row.focus();
   } catch (error) {
