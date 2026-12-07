@@ -38,6 +38,15 @@ record.
   `undo window closed` instead of offering a token the service would reject.
   The shared date formatter now reads the service's epoch-second timestamps,
   which also fixes the transcript's dates. No API or persistence change.
+- **A proactive send is grounded and explains itself (#37 / P34a)**: the new
+  `lares/planner.py` composes a message from one relic retrieval already
+  returned, records its `memory_ids` and a `reason_code`, refuses a text that
+  repeats the recent window (`redundant`) or a relic sent inside the novelty
+  horizon (`used_recently`), and returns `no_send` rather than inventing
+  content. Channel formatting is `inbox` / `push` / `email` within documented
+  caps; the planner is pure (no model call, no socket). The decision row now
+  carries `text`, `memory_ids`, `reason_code`, `format`, and `subject`.
+
 - **API keys expire, and rotation can overlap (#7)**: `api_keys` gains
   `expires_at` through a forward-only, replay-safe v22 step (NULL means never
   expires, so existing rows are unchanged). `lares keys create --ttl` sets a
