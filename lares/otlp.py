@@ -69,12 +69,28 @@ DEFAULT_ATTRIBUTE_ALLOWLIST = (
     "http.path",
     "http.route",
     "http.status_code",
+    "tool.name",
+    "tool.argument_hash",
+    "tool.argument_keys",
+    "mcp.method",
+    "mcp.tool",
+    "result_count",
+    "ok",
+    "error_code",
+    "latency_ms",
 )
 
 _STATUS_ERROR = 2
 _KIND_INTERNAL = 1
 _KIND_SERVER = 2
-_ROOT_NAMES = ("chat.turn", "proactive.decide", "extract.run", "http.request")
+_ROOT_NAMES = (
+    "chat.turn",
+    "proactive.decide",
+    "extract.run",
+    "http.request",
+    "mcp.request",
+    "tool.call",
+)
 
 
 def normalize_endpoint(endpoint: Optional[str]) -> Optional[str]:
@@ -192,6 +208,14 @@ def _attributes_payload(attributes: Mapping[str, Any]) -> list:
 
 
 def _root_index(spans: list) -> int:
+    # A collector may finish its children first, so name order alone does not
+    # identify the root. The root is the span whose parent is outside this
+    # record (or absent); a known root name is the fallback.
+    ids = {str(span.get("span_id")) for span in spans if span.get("span_id")}
+    for index, span in enumerate(spans):
+        parent = span.get("parent_span_id")
+        if not parent or str(parent) not in ids:
+            return index
     for index, span in enumerate(spans):
         if span.get("name") in _ROOT_NAMES:
             return index
@@ -331,10 +355,16 @@ class OtlpExporter:
         self.last_error: Optional[str] = None
         self._thread: Optional[threading.Thread] = None
         if self.enabled:
-            self._thread = threading.Thread(
-                target=self._worker, daemon=True, name="lares-otlp"
-            )
-            self._thread.start()
+            try:
+                self._thread = threading.Thread(
+                    target=self._worker, daemon=True, name="lares-otlp"
+                )
+                self._thread.start()
+            except Exception:
+                # A collector mirror that cannot start is disabled, not fatal.
+                self.enabled = False
+                self._thread = None
+                self.last_error = "start_failed"
 
     # --------------------------------------------------------------- transport
     def _urllib_post(

@@ -68,6 +68,15 @@ Out of scope:
   member renewal is not audited.
 - Admin routes (`/v1/admin/stats`, `/v1/moderation/logs`) require the `admin`
   role.
+- A named reader is the caller's own: `POST /v1/retrieve` (and the historical
+  `retrieve_as_of`) accept `conversation_id` and `user_id`, and both must be a
+  subject the caller may speak for. A person naming another conversation or
+  another person gets `403 subject_mismatch`; an admin or service-mode token may
+  speak for another subject, and a deployment with auth disabled keeps the ids
+  it was given. An unprivileged caller gets that same `403 subject_mismatch` for
+  a conversation id that does not resolve, so the route cannot answer "does this
+  conversation exist"; an admin or service-mode token (and a deployment with
+  auth disabled) keeps the empty result.
 - Tenant isolation now covers session issuance, billing, and moderation reads
   and writes. It must still be audited before a multi-tenant launch.
 

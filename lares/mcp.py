@@ -27,7 +27,19 @@ from . import __version__
 from .auth import authenticate
 from .decision import DecisionRecord, record_decision
 from .errors import LaresError
+from .otlp import should_sample
 from .service import App
+from .tracing import (
+    MCP_ROOT_SPAN,
+    TOOL_SPAN,
+    TraceCollector,
+    TraceContext,
+    capture_trace,
+    format_traceparent,
+    new_trace_id,
+    parse_traceparent,
+    tool_attributes,
+)
 
 JSONRPC_VERSION = "2.0"
 SERVER_NAME = "lares"
@@ -422,7 +434,34 @@ class MCPStdioServer:
             )
         self._validate_arguments(name, arguments)
 
+        trace = self._start_tool_trace(name, arguments, params)
+        if trace is None:
+            return self._tools_call_body(name, arguments, {})
+        with capture_trace(trace):
+            try:
+                with trace.span(
+                    TOOL_SPAN, tool_attributes(name, arguments)
+                ) as span:
+                    meta = self._span_meta(trace, span)
+                    result = self._tools_call_body(name, arguments, meta)
+                    if result.get("isError"):
+                        span["status"] = "error"
+                        trace.status = "error"
+                    return result
+            except BaseException:
+                trace.status = "error"
+                raise
+            finally:
+                trace.finish(status=trace.status)
+
+    def _tools_call_body(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        meta: Mapping[str, str],
+    ) -> Dict[str, Any]:
         started = time.perf_counter()
+        trace_id = meta.get("trace_id")
         try:
             payload, result_count, decision_id = self._execute_tool(
                 name, arguments
@@ -436,17 +475,25 @@ class MCPStdioServer:
                 False,
                 error.decision_id,
                 error.code,
+                trace_id=trace_id,
             )
             return self._tool_error(
                 error.code,
                 error.message,
                 error.status,
                 error.decision_id,
+                meta=meta,
             )
         except Exception as error:  # pragma: no cover - defensive boundary
             latency = (time.perf_counter() - started) * 1000.0
             self._record_tool_call(
-                name, latency, 0, False, None, "internal_error"
+                name,
+                latency,
+                0,
+                False,
+                None,
+                "internal_error",
+                trace_id=trace_id,
             )
             self._diagnostic("internal error in tool {}: {}".format(name, error))
             raise MCPProtocolError(
@@ -456,9 +503,87 @@ class MCPStdioServer:
             ) from error
         latency = (time.perf_counter() - started) * 1000.0
         self._record_tool_call(
-            name, latency, result_count, True, decision_id, None
+            name,
+            latency,
+            result_count,
+            True,
+            decision_id,
+            None,
+            trace_id=trace_id,
         )
-        return self._tool_success(payload)
+        return self._tool_success(payload, meta=meta)
+
+    def _start_tool_trace(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        params: Mapping[str, Any],
+    ) -> Optional[TraceCollector]:
+        """Start one provenance row for an MCP tool call.
+
+        The caller may pass ``traceparent`` beside ``arguments`` (or inside
+        ``_meta``) to join its own trace. With no inbound context the call gets
+        a fresh trace. A tracing failure never fails the tool call: the caller
+        falls back to the untraced path.
+        """
+
+        if not getattr(self.app, "trace_enabled", False):
+            return None
+        try:
+            parent = self._inbound_traceparent(params)
+            sampled = (
+                parent.sampled
+                if parent is not None
+                else should_sample(getattr(self.app, "trace_sample_rate", 1.0))
+            )
+            trace = TraceCollector(
+                self.app.repo,
+                turn_id="mcp:" + uuid.uuid4().hex,
+                trace_id=parent.trace_id if parent is not None else new_trace_id(),
+                tenant_id=self.tenant_id,
+                user_id=self._user_id,
+                parent_span_id=parent.span_id if parent is not None else None,
+                metrics=getattr(self.app, "metrics", None),
+                enabled=True,
+                clock=getattr(self.app, "now", None),
+                root_name=MCP_ROOT_SPAN,
+                exporter=getattr(self.app, "trace_exporter", None),
+                sampled=sampled,
+            )
+            trace.set(
+                {
+                    "tenant_id": self.tenant_id,
+                    "mcp.method": "tools/call",
+                    "mcp.tool": str(name),
+                }
+            )
+            return trace
+        except Exception as error:
+            self._diagnostic(
+                "could not start tool trace: " + type(error).__name__
+            )
+            return None
+
+    @staticmethod
+    def _inbound_traceparent(params: Mapping[str, Any]) -> Optional[TraceContext]:
+        raw = params.get("traceparent")
+        if not raw:
+            meta = params.get("_meta")
+            if isinstance(meta, Mapping):
+                raw = meta.get("traceparent")
+        return parse_traceparent(raw if isinstance(raw, str) else None)
+
+    @staticmethod
+    def _span_meta(trace: TraceCollector, span: Mapping[str, Any]) -> Dict[str, str]:
+        span_id = str(span.get("span_id") or trace.current_span_id() or "")
+        return {
+            "trace_id": trace.trace_id,
+            "span_id": span_id,
+            "turn_id": trace.turn_id,
+            "traceparent": format_traceparent(
+                TraceContext(trace.trace_id, span_id, sampled=trace.sampled)
+            ),
+        }
 
     def _validate_arguments(
         self, name: str, arguments: Mapping[str, Any]
@@ -674,6 +799,7 @@ class MCPStdioServer:
         ok: bool,
         decision_id: Optional[str],
         error_code: Optional[str],
+        trace_id: Optional[str] = None,
     ) -> None:
         payload: Dict[str, Any] = {
             "tool": tool,
@@ -687,6 +813,8 @@ class MCPStdioServer:
             payload["decision_id"] = decision_id
         if error_code:
             payload["error_code"] = str(error_code)
+        if trace_id:
+            payload["trace_id"] = str(trace_id)
         try:
             self.app.repo.append_event(
                 {
@@ -700,13 +828,18 @@ class MCPStdioServer:
             self._diagnostic("could not append MCP audit event: " + str(error))
 
     @staticmethod
-    def _tool_success(payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _tool_success(
+        payload: Dict[str, Any], *, meta: Optional[Mapping[str, str]] = None
+    ) -> Dict[str, Any]:
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        return {
+        result = {
             "content": [{"type": "text", "text": text}],
             "structuredContent": payload,
             "isError": False,
         }
+        if meta:
+            result["_meta"] = dict(meta)
+        return result
 
     @staticmethod
     def _tool_error(
@@ -714,6 +847,8 @@ class MCPStdioServer:
         message: str,
         status: int,
         decision_id: Optional[str],
+        *,
+        meta: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
         error: Dict[str, Any] = {
             "code": code,
@@ -724,11 +859,14 @@ class MCPStdioServer:
             error["decision_id"] = decision_id
         payload = {"error": error}
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        return {
+        result = {
             "content": [{"type": "text", "text": text}],
             "structuredContent": payload,
             "isError": True,
         }
+        if meta:
+            result["_meta"] = dict(meta)
+        return result
 
     # --------------------------------------------------------------- resources
     def _resources_list(self, params: Any) -> Dict[str, Any]:

@@ -6,6 +6,7 @@ the same repository, gateway, and policy configuration.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from .budget import BudgetGuard
@@ -18,6 +19,8 @@ from .repository import Repository, SqliteRepository
 from .service import App
 from .tracing import configure_redaction
 from .usage import PriceBook, UsageRecorder
+
+_log = logging.getLogger(__name__)
 
 
 def build_oidc_verifier(config: Config):
@@ -57,16 +60,24 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
     metrics = Metrics()
     exporter = None
     if config.otlp_endpoint:
-        exporter = OtlpExporter(
-            config.otlp_endpoint,
-            service_name=config.otlp_service_name,
-            timeout=config.otlp_timeout,
-            headers=dict(config.otlp_headers),
-            attribute_allowlist=config.trace_attribute_allowlist
-            or (),
-            tenant_allowlists=dict(config.trace_tenant_attribute_allowlists),
-            metrics=metrics,
-        )
+        try:
+            exporter = OtlpExporter(
+                config.otlp_endpoint,
+                service_name=config.otlp_service_name,
+                timeout=config.otlp_timeout,
+                headers=dict(config.otlp_headers),
+                attribute_allowlist=config.trace_attribute_allowlist
+                or (),
+                tenant_allowlists=dict(config.trace_tenant_attribute_allowlists),
+                metrics=metrics,
+            )
+        except Exception as error:
+            # Export is an optional mirror. A collector adapter that cannot
+            # start must fail closed to the local store, not take the API down.
+            _log.warning(
+                "OTLP exporter disabled: %s", type(error).__name__
+            )
+            exporter = None
     # Load the effective-dated book once at startup. Future-dated cards
     # activate by billing instant without a deploy; editing a card that is
     # already in force takes effect on the next process start.

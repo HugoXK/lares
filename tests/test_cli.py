@@ -839,6 +839,35 @@ class MemoryBulkCliTests(unittest.TestCase):
         self.assertIn("--max-ids", text)
         self.assertIn("--confirm", text)
         self.assertIn("400", text)
+        self.assertIn("200", text)
+        self.assertIn("ids", text.split("400", 1)[1].split("\n", 1)[0].lower())
+        self.assertIn(
+            "matched", text.split("200", 1)[1].split("\n", 1)[0].lower()
+        )
+
+    def test_a_zero_row_delete_prints_no_undo_token(self):
+        # Two ids that name nothing: the preview matches zero rows, so the
+        # confirmed delete writes nothing. The server still mints an undo token
+        # (its contract is unchanged); the CLI must not print it (#443).
+        code, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", "missing-a,missing-b", "--json"]
+        )
+        self.assertEqual(code, 2, output)
+        token = json.loads(output)["token"]
+        code, output, _ = self._run(
+            [
+                "memory",
+                "bulk",
+                "--delete",
+                "--ids",
+                "missing-a,missing-b",
+                "--confirm",
+                token,
+            ]
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("nothing was deleted", output)
+        self.assertNotIn("undo token:", output)
 
 
 class JobsCliTests(unittest.TestCase):

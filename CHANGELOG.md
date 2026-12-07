@@ -682,6 +682,19 @@ record.
   `LARES_TRACE_ENABLED=0` also stops `http.request` collection and the response
   `Traceparent`, not only chat turns. Durable extraction jobs carry `traceparent` so a worker joins
   the originating trace without a live context.
+- **MCP tool provenance (P03 slice 3, #5)**: an MCP `tools/call` is now its own
+  trace row. `mcp.request` is the root, `tool.call` is its child, and the
+  retrieval or write the tool performs through the service layer is a child of
+  the tool span. A caller may send a W3C `traceparent` beside `arguments` or in
+  `_meta` to join its own trace; the result returns `_meta.trace_id`,
+  `_meta.span_id`, `_meta.turn_id`, and `_meta.traceparent`. The `tool.call`
+  span carries the tool name, sorted argument keys, a SHA-256 argument digest,
+  and a bounded `key=value` preview passed through the same redactor as
+  prompts; raw arguments are never stored, and `tool.argument_preview` stays
+  local because it is not in the default OTLP allowlist. `lares audit traces`
+  counts tool rows under `tool_calls` so they no longer read as orphaned chat
+  turns. A tracing or exporter failure leaves the tool result and local trace
+  intact; an exporter factory that cannot start is disabled, not fatal.
 - **Retrieval inspection (P16, #18)**: every chat turn writes one bounded
   `turn_retrievals` snapshot with every ranked candidate, the score breakdown
   (`jaccard`, `dense`, `graph`, `importance`, `recency`, `trust`, weights,

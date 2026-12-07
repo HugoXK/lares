@@ -2084,7 +2084,17 @@ def _memory_bulk(args: argparse.Namespace) -> int:
                 for row in rows:
                     print("{}: {}".format(row["id"], row["status"]))
                 print("token consumed: yes")
-                if result.get("undo_token"):
+                # A zero-row delete still mints an undo token server-side (the
+                # HTTP contract is unchanged), but printing it here would tell
+                # the operator there is something to undo when nothing was
+                # written (#443).
+                if not rows:
+                    print(
+                        "nothing was deleted"
+                        if operation == "delete"
+                        else "nothing was updated"
+                    )
+                elif result.get("undo_token"):
                     print("undo token: " + result["undo_token"])
             if unapplied:
                 print(
@@ -2723,6 +2733,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "between) aborts the whole call: exit 3 `preview_stale`, nothing "
             "written. A token that is invalid, expired, or minted for another "
             "operation exits 4. A deleted row is tombstoned with a 24h undo "
+            "token. Bounds: at most 400 ids per call (--ids), and at most 200 "
+            "matched rows are covered by one token; the rest are reported as "
+            "truncated. A zero-row delete writes nothing and prints no undo "
             "token."
         ),
     )
