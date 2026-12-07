@@ -235,6 +235,35 @@ class ServeAuthTests(unittest.TestCase):
         self.assertEqual(self.memories(token)[0], 200)
         self.assertIsNotNone(self.stored(record["key_prefix"])["last_used_at"])
 
+    def test_last_used_is_written_once_per_minute_per_key(self):
+        token, record = self.mint("memory:read")
+        now = [1000.0]
+        with mock.patch("lares.service.time.monotonic", side_effect=lambda: now[0]):
+            with mock.patch("lares.service.touch_last_used") as stamp:
+                self.assertEqual(self.memories(token)[0], 200)
+                now[0] = 1030.0
+                self.assertEqual(self.memories(token)[0], 200)
+                self.assertEqual(stamp.call_count, 1)
+
+                now[0] = 1061.0
+                self.assertEqual(self.memories(token)[0], 200)
+                self.assertEqual(stamp.call_count, 2)
+        self.assertEqual(self.memories(token)[0], 200)
+        self.assertIsNotNone(self.stored(record["key_prefix"])["last_used_at"])
+
+    def test_a_key_in_the_query_string_is_a_named_400(self):
+        token, _record = self.mint("memory:read")
+        path = "/v1/characters/%s/memories" % self.character["id"]
+        status, payload = self.request("GET", path + "?token=" + token)
+        self.assertEqual(status, 400, payload)
+        self.assertIn("key_in_query_string", payload["error"]["message"])
+
+        for name in ("api_key", "key"):
+            status, payload = self.request("GET", path + "?%s=%s" % (name, token))
+            self.assertEqual(status, 400, payload)
+
+        self.assertEqual(self.request("GET", path + "?token=" + token, token=token)[0], 200)
+
     def test_the_audit_event_names_the_key_and_never_the_secret(self):
         token, record = self.mint("memory:read")
         secret = SECRET_RE.search(token).group(0)
