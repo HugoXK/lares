@@ -203,10 +203,10 @@ class SchemaVersionTests(unittest.TestCase):
             repo = SqliteRepository(os.path.join(tmp, "lares.db"))
             self.addCleanup(repo.close)
             # #235 bumped the ladder to v10, #20 to v12, #7 P05a-2 to v13,
-            # #397 to v17, #31 to v18 and #3 to v21; keep the pin exact so a
-            # later step must extend it deliberately, and keep v9's tables
+            # #397 to v17, #31 to v18, #3 to v21 and #7 P05a-4 to v22; keep the
+            # pin exact so a later step must extend it deliberately, and keep
             # checked.
-            self.assertEqual(SCHEMA_VERSION, 21)
+            self.assertEqual(SCHEMA_VERSION, 22)
             self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             names = {
                 row["name"]

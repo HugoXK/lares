@@ -30,6 +30,14 @@ record.
   `undo window closed` instead of offering a token the service would reject.
   The shared date formatter now reads the service's epoch-second timestamps,
   which also fixes the transcript's dates. No API or persistence change.
+- **API keys expire, and rotation can overlap (#7)**: `api_keys` gains
+  `expires_at` through a forward-only, replay-safe v22 step (NULL means never
+  expires, so existing rows are unchanged). `lares keys create --ttl` sets a
+  deadline and `lares keys rotate --overlap` stores the replacement before
+  retiring the predecessor at the deadline; `--overlap 0` revokes immediately.
+  Auth answers `key_expired` distinctly from `key_revoked`, and `lares keys
+  list` prints the expiry.
+
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the

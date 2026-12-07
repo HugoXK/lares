@@ -2882,12 +2882,28 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "outbox tenant indexes"),
+            (migrations.SCHEMA_VERSION, "api key expiry"),
         )
+        shares = next(
+            item for item in migrations.STEPS if item.name == "memory shares"
+        )
+        self.assertEqual(shares.version, 20)
+        outbox = next(
+            item for item in migrations.STEPS if item.name == "outbox tenant indexes"
+        )
+        self.assertEqual(outbox.version, 21)
         self.assertEqual(
-            len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
-            len(newest.statements[0].split(";")) - 1,
+            len(migrations.POSTGRES_MIGRATION_STEPS[outbox.version]),
+            len(outbox.statements[0].split(";")) - 1,
             "v21 must run the same two statements on both dialects",
+        )
+        expiry = next(
+            item for item in migrations.STEPS if item.name == "api key expiry"
+        )
+        self.assertEqual(expiry.version, 22)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[22]), 1)
+        self.assertIn(
+            "api_keys ADD COLUMN", migrations.POSTGRES_MIGRATION_STEPS[22][0]
         )
         lore = next(item for item in migrations.STEPS if item.name == "lore entries")
         self.assertEqual(lore.version, 18)
