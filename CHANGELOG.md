@@ -5,6 +5,19 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+
+- **A turn is assembled from one token budget instead of a character cap
+  (#23)**: `LARES_CONTEXT_BUDGET_TOKENS` sets one budget for the whole
+  prompt. `assemble_messages` now spends it through `context_budget.plan`
+  across the rendered persona/canon, the retrieved relics, the conversation
+  history and the user turn, in the fixed most-stable-first order. The
+  persona/canon and the user turn are pinned: a budget too small for them
+  still renders the turn, and the `prompt.assemble` trace span records
+  `context_tokens_used`, `context_over_budget` and the dropped item ids
+  instead of hiding the decision. A recalled relic ranks above a raw turn,
+  so overflow spends the oldest history first and only then the least
+  relevant memory. With the variable unset the legacy
+  `LARES_HISTORY_MAX_CHARS` cap is unchanged, byte for byte.
 - **The console streams a reply and shows what grounded it (#66, #487)**: the
   room posts to `...messages?stream=1` and reads `meta`/`chunk`/`done`; the
   `done` payload becomes the turn's evidence (relics used and written, critic,
