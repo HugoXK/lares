@@ -553,5 +553,31 @@ class ModelExtractorTests(unittest.TestCase):
         self.assertNotIn("quarantine", memory.meta)
 
 
+class ExtractorLogRedactionTests(unittest.TestCase):
+    """#474: a failing provider must never put turn text into the log."""
+
+    def test_a_provider_error_message_never_reaches_the_log(self):
+        import traceback
+
+        canary = "CANARY-474-c0ffee"
+        message = "I told the model about " + canary
+
+        def complete(prompt):
+            # The prompt carries the turn text, so a provider that echoes it
+            # (or a decoder that embeds it) would put the canary in the log.
+            raise RuntimeError("provider said: " + prompt)
+
+        model = ModelExtractor(complete, nonce="deadbeef")
+        with self.assertLogs("lares.extractor", level="DEBUG") as captured:
+            candidates = model.extract(message)
+        self.assertEqual(candidates, [])
+
+        blob = "\n".join(record.getMessage() for record in captured.records)
+        for record in captured.records:
+            if record.exc_info:
+                blob += "\n" + "".join(traceback.format_exception(*record.exc_info))
+        self.assertNotIn(canary, blob)
+
+
 if __name__ == "__main__":
     unittest.main()
