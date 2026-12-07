@@ -12,7 +12,7 @@ from unittest import mock
 from lares import migrations, repository
 from lares.errors import BadRequest, EmbeddingDimensionMismatch
 from lares.lore import entries_from_card
-from lares.memory import admit_write, new_memory
+from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_scope
 from lares.postgres import PostgresRepository
 from lares.repository import (
     SCHEMA_VERSION,
@@ -1749,6 +1749,135 @@ class ShareContract:
         self.assertEqual(
             len(self.repo.list_shares(tenant_id=tenant, include_revoked=True)), 1
         )
+
+    def seed_profile(self, tenant: str, memory_id: str, user_id: str = "u1") -> str:
+        """A ``user_profile`` relic about ``user_id``, owned by nobody's character.
+
+        It carries no ``character_id``: that absence is the whole point, because
+        a shared relic has to reach a reader its own row never names.
+        """
+
+        author = "lar_profile_" + str(tenant)
+        self.repo.save_character(
+            {
+                "id": author,
+                "name": "Profile Author",
+                "card": {"name": "Profile Author"},
+                "created_at": 1.0,
+                "tenant_id": tenant,
+            }
+        )
+        self.repo.save_memory(
+            new_memory(
+                "fact",
+                "the user lives in Berlin",
+                id=memory_id,
+                created_at=1.0,
+                meta={"scope": "user_profile", "user_id": user_id, "character_id": author},
+            )
+        )
+        self.assertIsNotNone(tenant)
+        return memory_id
+
+    def granted(self, tenant: str, character_id: str) -> frozenset:
+        """The relic ids a character may read, derived from its live shares."""
+
+        return shared_scope_ids(
+            self.repo.list_shares(
+                tenant_id=tenant,
+                grantee_kind="character",
+                grantee_id=character_id,
+            )
+        )
+
+    def test_shared_profile_fact_is_visible_to_the_granted_character(self):
+        tenant = self.share_tenant()
+        self.seed_profile(tenant, "mem_profile_visible")
+        self.repo.grant_share(
+            tenant_id=tenant,
+            memory_id="mem_profile_visible",
+            grantee_kind="character",
+            grantee_id="char_reader",
+            granted_by="u1",
+        )
+
+        ids = self.granted(tenant, "char_reader")
+        self.assertEqual(ids, frozenset({"mem_profile_visible"}))
+        listed = self.repo.list_memories(character_id="char_reader", shared_ids=ids)
+        self.assertEqual([memory.id for memory in listed], ["mem_profile_visible"])
+        # The row is still the user's: the read that admits it names the reader,
+        # never the owner, so a grant cannot be mistaken for the owner's own read.
+        self.assertTrue(
+            visible_in_scope(
+                listed[0],
+                scopes=("user_profile",),
+                character_id="char_reader",
+                shared_ids=ids,
+            )
+        )
+
+    def test_shared_profile_fact_stays_invisible_without_a_share(self):
+        tenant = self.share_tenant()
+        self.seed_profile(tenant, "mem_profile_hidden")
+
+        listed = self.repo.list_memories(character_id="char_reader")
+        self.assertEqual([memory.id for memory in listed], [])
+        [profile] = [
+            memory
+            for memory in self.repo.list_memories(include_all=True)
+            if memory.id == "mem_profile_hidden"
+        ]
+        self.assertFalse(
+            visible_in_scope(
+                profile,
+                scopes=("user_profile",),
+                character_id="char_reader",
+                user_id=None,
+            )
+        )
+
+    def test_revoking_the_share_hides_the_fact_immediately(self):
+        tenant = self.share_tenant()
+        self.seed_profile(tenant, "mem_profile_revoked")
+        grant = dict(
+            tenant_id=tenant,
+            memory_id="mem_profile_revoked",
+            grantee_kind="character",
+            grantee_id="char_reader",
+        )
+        self.repo.grant_share(**grant, granted_by="u1")
+        self.assertEqual(self.granted(tenant, "char_reader"), frozenset({"mem_profile_revoked"}))
+
+        self.assertTrue(self.revoke(**grant))
+        self.assertEqual(self.granted(tenant, "char_reader"), frozenset())
+        self.assertEqual(
+            [memory.id for memory in self.repo.list_memories(character_id="char_reader", shared_ids=self.granted(tenant, "char_reader"))],
+            [],
+        )
+
+    def test_no_cross_character_leak(self):
+        tenant = self.share_tenant()
+        self.seed_profile(tenant, "mem_profile_for_b")
+        self.repo.grant_share(
+            tenant_id=tenant,
+            memory_id="mem_profile_for_b",
+            grantee_kind="character",
+            grantee_id="char_b",
+            granted_by="u1",
+        )
+        other = self.seed_relic(tenant, "mem_char_a_fact", user_id="u1")
+
+        self.assertEqual(
+            [memory.id for memory in self.repo.list_memories(character_id="char_c", shared_ids=self.granted(tenant, "char_c"))],
+            [],
+        )
+        # ``char_b`` reads its granted profile and nothing of another
+        # character's, even when the ids of both are handed to the same call.
+        listed = self.repo.list_memories(
+            character_id="char_b",
+            shared_ids=self.granted(tenant, "char_b") | {other},
+        )
+        self.assertEqual([memory.id for memory in listed], ["mem_profile_for_b"])
 
     def revoke(self, **grant) -> bool:
         return self.repo.revoke_share(
