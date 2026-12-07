@@ -923,6 +923,122 @@ class ReferenceConsoleTests(unittest.TestCase):
         self.assertEqual(restored["status"], "active")
         self.assertNotIn("deleted_at", restored["meta"])
 
+    def test_console_branch_and_rollback_contract(self):
+        status, character = self._call(
+            "POST", "/v1/characters", {"name": "Aurelia"}
+        )
+        self.assertEqual(status, 201, character)
+        status, parent = self._call(
+            "POST", "/v1/conversations", {"character_id": character["id"]}
+        )
+        self.assertEqual(status, 201, parent)
+        for text in (
+            "I prefer tea over coffee.",
+            "I prefer jazz over silence.",
+        ):
+            status, reply = self._call(
+                "POST",
+                f"/v1/conversations/{parent['id']}/messages",
+                {"text": text},
+            )
+            self.assertEqual(status, 200, reply)
+        self.assertEqual(reply["turn"], 2)
+
+        status, parent_memories = self._call(
+            "GET",
+            f"/v1/characters/{character['id']}/memories"
+            f"?branch={parent['branch_id']}&status=all&limit=100",
+        )
+        self.assertEqual(status, 200)
+        after_one = [
+            memory
+            for memory in parent_memories["items"]
+            if memory["status"] == "active" and memory["source_turn"] > 1
+        ]
+        self.assertTrue(after_one)
+
+        status, child = self._call(
+            "POST", f"/v1/conversations/{parent['id']}/branch", {}
+        )
+        self.assertEqual(status, 201, child)
+        self.assertNotEqual(child["id"], parent["id"])
+        self.assertEqual(child["parent_id"], parent["id"])
+        self.assertNotEqual(child["branch_id"], parent["branch_id"])
+        self.assertEqual(child["turn"], reply["turn"])
+
+        status, parent_messages = self._call(
+            "GET", f"/v1/conversations/{parent['id']}/messages?limit=100"
+        )
+        self.assertEqual(status, 200)
+        status, child_messages = self._call(
+            "GET", f"/v1/conversations/{child['id']}/messages?limit=100"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(child_messages["items"]), len(parent_messages["items"]))
+        self.assertEqual(
+            [message["role"] for message in child_messages["items"]],
+            [message["role"] for message in parent_messages["items"]],
+        )
+        for message in child_messages["items"]:
+            self.assertIn("copied_from", message["meta"])
+
+        status, child_memories = self._call(
+            "GET",
+            f"/v1/characters/{character['id']}/memories"
+            f"?branch={child['branch_id']}&status=all&limit=100",
+        )
+        self.assertEqual(status, 200)
+        clones = [
+            memory
+            for memory in child_memories["items"]
+            if memory["status"] == "active"
+        ]
+        self.assertEqual(len(clones), len(parent_memories["items"]))
+        self.assertTrue(all(memory["branch_id"] == child["branch_id"] for memory in clones))
+
+        status, rolled = self._call(
+            "POST",
+            f"/v1/conversations/{parent['id']}/rollback",
+            {"to_turn": 1},
+        )
+        self.assertEqual(status, 200, rolled)
+        self.assertEqual(rolled["conversation"]["turn"], 1)
+        self.assertEqual(len(rolled["rolled_back"]), len(after_one))
+        for memory in rolled["rolled_back"]:
+            self.assertEqual(memory["status"], "tombstoned")
+            self.assertEqual(memory["meta"]["tombstone_reason"], "branch rollback")
+
+        status, parent_messages = self._call(
+            "GET", f"/v1/conversations/{parent['id']}/messages?limit=100"
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(parent_messages["items"])
+        self.assertTrue(
+            all(message["turn"] <= 1 for message in parent_messages["items"])
+        )
+
+        status, parent_memories = self._call(
+            "GET",
+            f"/v1/characters/{character['id']}/memories"
+            f"?branch={parent['branch_id']}&status=all&limit=100",
+        )
+        self.assertEqual(status, 200)
+        for memory in after_one:
+            row = next(
+                item for item in parent_memories["items"] if item["id"] == memory["id"]
+            )
+            self.assertEqual(row["status"], "tombstoned")
+
+        status, child_memories = self._call(
+            "GET",
+            f"/v1/characters/{character['id']}/memories"
+            f"?branch={child['branch_id']}&status=all&limit=100",
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(
+            all(memory["status"] == "active" for memory in child_memories["items"])
+        )
+
     def test_console_makes_no_external_request(self):
         for path in ("/", "/assets/app.js", "/assets/styles.css"):
             status, body, _ = self._request("GET", path)
@@ -942,9 +1058,11 @@ class ReferenceConsoleTests(unittest.TestCase):
             "/v1/memories/",
             'pinned ? "unpin" : "pin"',
             "/v1/memories/undo",
+            "/branch",
+            "/rollback",
         ):
             self.assertIn(endpoint, script)
-        for action in ("Edit", "Pin", "Forget", "Undo", "Keep", "Cancel"):
+        for action in ("Edit", "Pin", "Forget", "Undo", "Keep", "Cancel", "Fork", "Roll back"):
             self.assertIn(f'"{action}"', script)
         self.assertIn("Authorization", script)
         self.assertIn("textContent", script)

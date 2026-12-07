@@ -73,9 +73,34 @@
         <div class="room-tools">
           <label class="visually-hidden" for="conversation-select">Conversation page</label>
           <select id="conversation-select" hidden></select>
+          <button id="branches-toggle" type="button" aria-expanded="false" aria-controls="branches">Branches</button>
           <button id="new-conversation" type="button">New page</button>
         </div>
       </header>
+      <section id="branches" class="branches" aria-labelledby="branches-title" hidden>
+        <header class="branches-head">
+          <h3 id="branches-title" tabindex="-1">Branches</h3>
+          <button id="branches-close" type="button">Close</button>
+        </header>
+        <p class="fine">
+          Each page has a branch. Fork copies the page and its relics. Rollback
+          tombstones the relics written after a turn.
+        </p>
+        <ul id="branch-list" class="branch-list"></ul>
+        <p id="branches-status" class="visually-hidden" role="status" aria-live="polite"></p>
+        <p id="branches-error" class="error" role="alert" hidden></p>
+        <div id="rollback-panel" class="rollback" hidden>
+          <h4>Roll back this page</h4>
+          <label for="rollback-turn">Keep turns through</label>
+          <select id="rollback-turn"></select>
+          <p id="rollback-impact" class="fine"></p>
+          <p id="rollback-error" class="error" role="alert" hidden></p>
+          <p class="rollback-actions">
+            <button type="button" id="rollback-confirm" class="danger">Roll back</button>
+            <button type="button" id="rollback-cancel">Cancel</button>
+          </p>
+        </div>
+      </section>
       <ol id="transcript" class="transcript" aria-live="polite" aria-relevant="additions"></ol>
       <form id="composer" class="composer">
         <label for="draft">Write to <span id="draft-to">your Lar</span></label>

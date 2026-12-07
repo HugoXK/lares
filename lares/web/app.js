@@ -27,6 +27,19 @@
     roomTitle: $("room-title"),
     newConversation: $("new-conversation"),
     conversationSelect: $("conversation-select"),
+    branchesToggle: $("branches-toggle"),
+    branches: $("branches"),
+    branchesClose: $("branches-close"),
+    branchesTitle: $("branches-title"),
+    branchList: $("branch-list"),
+    branchesStatus: $("branches-status"),
+    branchesError: $("branches-error"),
+    rollbackPanel: $("rollback-panel"),
+    rollbackTurn: $("rollback-turn"),
+    rollbackImpact: $("rollback-impact"),
+    rollbackError: $("rollback-error"),
+    rollbackConfirm: $("rollback-confirm"),
+    rollbackCancel: $("rollback-cancel"),
     transcript: $("transcript"),
     composer: $("composer"),
     draft: $("draft"),
@@ -57,6 +70,10 @@
     relicBusy: false,
     pending: false,
     selection: 0,
+    branchesOpen: false,
+    branchBusy: false,
+    memoriesTruncated: false,
+    rollbackTurn: 0,
   };
 
   class AuthError extends Error {}
@@ -130,6 +147,10 @@
   }
 
   async function fetchAll(path) {
+    return (await fetchAllDetailed(path)).items;
+  }
+
+  async function fetchAllDetailed(path) {
     const items = [];
     let cursor = null;
     for (let page = 0; page < MAX_PAGES; page += 1) {
@@ -141,7 +162,7 @@
       cursor = payload && payload.next_cursor;
       if (!cursor) break;
     }
-    return items;
+    return { items, truncated: Boolean(cursor) };
   }
 
   function showGate(message) {
@@ -252,6 +273,12 @@
     state.messages = [];
     state.memories = [];
     state.activeTurn = null;
+    state.branchesOpen = false;
+    ui.branches.hidden = true;
+    ui.branchesToggle.setAttribute("aria-expanded", "false");
+    ui.rollbackPanel.hidden = true;
+    setBranchesStatus("");
+    showError(ui.branchesError, "");
     renderShelf();
     ui.ribbon.hidden = true;
     ui.room.hidden = false;
@@ -295,12 +322,209 @@
     ui.conversationSelect.hidden = ordered.length < 2;
   }
 
+  function setBranchesStatus(message) {
+    ui.branchesStatus.textContent = message || "";
+  }
+
+  function orderedConversations() {
+    return [...state.conversations].sort(
+      (left, right) => Number(left.created_at || 0) - Number(right.created_at || 0),
+    );
+  }
+
+  function branchButton(label, action, node) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.disabled = state.branchBusy;
+    button.addEventListener("click", guard(action, node || ui.branchesError));
+    return button;
+  }
+
+  function renderBranches() {
+    const active = state.conversation;
+    ui.branchList.replaceChildren();
+    orderedConversations().forEach((conversation, index) => {
+      const item = document.createElement("li");
+      item.className = "branch-row";
+      if (active && active.id === conversation.id) item.classList.add("current");
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "branch-open";
+      open.textContent = `Page ${index + 1} · turn ${conversation.turn}`;
+      if (active && active.id === conversation.id) {
+        open.setAttribute("aria-current", "true");
+      }
+      open.addEventListener(
+        "click",
+        guard(() => switchConversation(conversation), ui.branchesError),
+      );
+      const meta = document.createElement("p");
+      meta.className = "branch-meta";
+      meta.textContent =
+        `branch ${conversation.branch_id} · ` +
+        (conversation.parent_id
+          ? `forked from ${conversation.parent_id}`
+          : "root page");
+      item.append(open, meta);
+      if (active && active.id === conversation.id) {
+        const actions = document.createElement("p");
+        actions.className = "branch-actions";
+        actions.append(
+          branchButton("Fork", () => forkConversation(conversation)),
+          branchButton("Roll back", () => openRollback(conversation)),
+        );
+        item.append(actions);
+      }
+      ui.branchList.append(item);
+    });
+    renderRollbackImpact();
+  }
+
+  async function switchConversation(conversation) {
+    if (!conversation || conversation === state.conversation || state.branchBusy) return;
+    const selection = ++state.selection;
+    await openConversation(conversation, selection);
+    if (selection !== state.selection) return;
+    renderBranches();
+    ui.draft.focus();
+  }
+
+  async function forkConversation(conversation) {
+    if (state.branchBusy) return;
+    state.branchBusy = true;
+    renderBranches();
+    showError(ui.branchesError, "");
+    setBranchesStatus("Forking the page...");
+    try {
+      const child = await api(
+        `/v1/conversations/${encodeURIComponent(conversation.id)}/branch`,
+        { method: "POST" },
+      );
+      state.conversations = [...state.conversations, child];
+      const selection = ++state.selection;
+      await openConversation(child, selection);
+      if (selection !== state.selection) return;
+      setBranchesStatus(`Forked onto branch ${child.branch_id}.`);
+      setStatus(`Forked onto branch ${child.branch_id}`);
+      ui.draft.focus();
+    } finally {
+      state.branchBusy = false;
+      renderBranches();
+    }
+  }
+
+  function openRollback(conversation) {
+    if (state.branchBusy) return;
+    const maxTurn = Number(conversation.turn || 0);
+    state.rollbackTurn = maxTurn;
+    ui.rollbackTurn.replaceChildren();
+    for (let turn = 0; turn <= maxTurn; turn += 1) {
+      const option = document.createElement("option");
+      option.value = String(turn);
+      option.textContent = `turn ${turn}`;
+      if (turn === maxTurn) option.selected = true;
+      ui.rollbackTurn.append(option);
+    }
+    showError(ui.rollbackError, "");
+    ui.rollbackPanel.hidden = false;
+    renderRollbackImpact();
+    ui.rollbackTurn.focus();
+  }
+
+  function rollbackCandidates(toTurn) {
+    const conversation = state.conversation;
+    if (!conversation) return [];
+    return state.memories.filter(
+      (memory) =>
+        memory.status === "active" &&
+        memory.branch_id === conversation.branch_id &&
+        Number(memory.source_turn || 0) > toTurn,
+    );
+  }
+
+  function renderRollbackImpact() {
+    if (ui.rollbackPanel.hidden || !state.conversation) return;
+    const toTurn = state.rollbackTurn;
+    const relics = rollbackCandidates(toTurn).length;
+    const messages = state.messages.filter(
+      (message) => Number(message.turn || 0) > toTurn,
+    ).length;
+    const prefix = state.memoriesTruncated ? "at least " : "";
+    ui.rollbackImpact.textContent =
+      `Roll back to turn ${toTurn}? ` +
+      `${prefix}${relics} active ${relics === 1 ? "relic" : "relics"} written after ` +
+      `turn ${toTurn} will be tombstoned, and ${messages} ` +
+      `${messages === 1 ? "message" : "messages"} after turn ${toTurn} will be removed.`;
+  }
+
+  async function confirmRollback() {
+    const conversation = state.conversation;
+    if (!conversation || state.branchBusy) return;
+    const toTurn = state.rollbackTurn;
+    state.branchBusy = true;
+    ui.rollbackConfirm.disabled = true;
+    ui.rollbackCancel.disabled = true;
+    showError(ui.rollbackError, "");
+    setBranchesStatus("Rolling back...");
+    try {
+      const selection = ++state.selection;
+      const result = await api(
+        `/v1/conversations/${encodeURIComponent(conversation.id)}/rollback`,
+        { method: "POST", body: { to_turn: toTurn } },
+      );
+      conversation.turn = Number(result.conversation.turn);
+      const known = state.conversations.find((item) => item.id === conversation.id);
+      if (known) known.turn = conversation.turn;
+      state.activeTurn = null;
+      state.messages = await fetchAll(
+        `/v1/conversations/${encodeURIComponent(conversation.id)}/messages`,
+      );
+      state.memories = await loadMemories(state.character.id);
+      if (selection !== state.selection) return;
+      ui.ribbon.hidden = true;
+      renderConversationPicker(conversation.id);
+      renderTranscript();
+      ui.rollbackPanel.hidden = true;
+      const count = (result.rolled_back || []).length;
+      setBranchesStatus(
+        `Rolled back to turn ${toTurn}; ${count} ` +
+          `${count === 1 ? "relic" : "relics"} tombstoned.`,
+      );
+      setStatus(
+        `Rolled back to turn ${toTurn}; ${count} ` +
+          `${count === 1 ? "relic" : "relics"} tombstoned`,
+      );
+      ui.draft.focus();
+    } finally {
+      state.branchBusy = false;
+      ui.rollbackConfirm.disabled = false;
+      ui.rollbackCancel.disabled = false;
+      renderBranches();
+    }
+  }
+
+  function setBranchesOpen(open) {
+    state.branchesOpen = Boolean(open);
+    ui.branches.hidden = !state.branchesOpen;
+    ui.branchesToggle.setAttribute("aria-expanded", String(state.branchesOpen));
+    if (state.branchesOpen) {
+      renderBranches();
+      ui.branchesTitle.focus();
+    } else {
+      ui.rollbackPanel.hidden = true;
+      ui.branchesToggle.focus();
+    }
+  }
+
   async function openConversation(conversation, selection) {
     rememberDraft();
     state.conversation = conversation;
     state.activeTurn = null;
     ui.draft.value = state.drafts.get(conversation.id) || "";
     ui.ribbon.hidden = true;
+    ui.rollbackPanel.hidden = true;
+    showError(ui.rollbackError, "");
     renderConversationPicker(conversation.id);
     const [messages, memories] = await Promise.all([
       fetchAll(`/v1/conversations/${encodeURIComponent(conversation.id)}/messages`),
@@ -310,17 +534,22 @@
     state.messages = messages;
     state.memories = memories;
     renderTranscript();
+    renderBranches();
   }
 
   async function loadMemories(characterId) {
-    return fetchAll(
+    const result = await fetchAllDetailed(
       `/v1/characters/${encodeURIComponent(characterId)}/memories?status=all`,
     );
+    state.memoriesTruncated = result.truncated;
+    return result.items;
   }
 
   function relicsForTurn(turn) {
+    const branch = state.conversation && state.conversation.branch_id;
     return state.memories
       .filter((memory) => memory.status !== "superseded")
+      .filter((memory) => !branch || memory.branch_id === branch)
       .filter((memory) => Number(memory.source_turn || 0) === Number(turn))
       .sort((left, right) => Number(left.created_at || 0) - Number(right.created_at || 0));
   }
@@ -387,7 +616,8 @@
     }
     const relics = relicsForTurn(turn);
     ui.ribbon.hidden = false;
-    ui.ribbonFor.textContent = `Turn ${turn} of ${state.character.name}`;
+    const branch = state.conversation ? ` · branch ${state.conversation.branch_id}` : "";
+    ui.ribbonFor.textContent = `Turn ${turn} of ${state.character.name}${branch}`;
     ui.relicList.replaceChildren();
     ui.ribbonEmpty.hidden = relics.length > 0;
     for (const relic of relics) {
@@ -690,6 +920,7 @@
       const known = state.conversations.find((item) => item.id === conversation.id);
       if (known) known.turn = Number(result.turn);
       renderConversationPicker(conversation.id);
+      renderBranches();
       renderTranscript();
       renderRibbon();
       setStatus(`Replied on turn ${result.turn}`);
@@ -769,6 +1000,30 @@
       await openConversation(conversation, selection);
       if (selection === state.selection) ui.draft.focus();
     }, ui.roomError)();
+  });
+
+  ui.branchesToggle.addEventListener("click", () => {
+    setBranchesOpen(!state.branchesOpen);
+  });
+
+  ui.branchesClose.addEventListener("click", () => {
+    setBranchesOpen(false);
+  });
+
+  ui.rollbackTurn.addEventListener("change", () => {
+    state.rollbackTurn = Number(ui.rollbackTurn.value || 0);
+    renderRollbackImpact();
+  });
+
+  ui.rollbackConfirm.addEventListener(
+    "click",
+    guard(confirmRollback, ui.rollbackError),
+  );
+
+  ui.rollbackCancel.addEventListener("click", () => {
+    ui.rollbackPanel.hidden = true;
+    showError(ui.rollbackError, "");
+    ui.branchesTitle.focus();
   });
 
   ui.composer.addEventListener("submit", (event) => {
