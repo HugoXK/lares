@@ -915,6 +915,61 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertIn('data-i18n="motto"', page)
         self.assertIn('data-i18n-placeholder="composer.placeholder"', page)
 
+    def test_every_console_string_exists_in_both_locales(self):
+        """A key the shell asks for, or a dictionary entry that is half-empty,
+        must fail here rather than degrade to the key at runtime."""
+
+        status, body, _ = self._get("/assets/i18n.js")
+        self.assertEqual(status, 200)
+        module = body.decode("utf-8")
+        entries = {}
+        pattern = re.compile(
+            r'^\s*"([a-z0-9._]+)"\s*:\s*\[(.*)\],?\s*$', re.MULTILINE
+        )
+        for match in pattern.finditer(module):
+            key, raw = match.group(1), match.group(2)
+            values = json.loads("[" + raw + "]")
+            self.assertEqual(len(values), 2, key)
+            self.assertTrue(
+                all(isinstance(value, str) and value.strip() for value in values),
+                key,
+            )
+            entries[key] = values
+        self.assertGreater(len(entries), 50)
+
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        app = body.decode("utf-8")
+        used = set(re.findall(r'\bt\(\s*"([^"]+)"', app))
+        used.update(re.findall(r'\bplural\(\s*[^,]+,\s*"([^"]+)"', app))
+        self.assertEqual(
+            sorted(key for key in used if key not in entries),
+            [],
+            "app.js t()/plural() keys missing from the dictionary",
+        )
+
+        status, body, _ = self._get("/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        tagged = set(
+            re.findall(r'data-i18n(?:-placeholder|-label|-title)?="([^"]+)"', page)
+        )
+        self.assertEqual(
+            sorted(key for key in tagged if key not in entries),
+            [],
+            "index.html data-i18n keys missing from the dictionary",
+        )
+
+    def test_console_boots_the_saved_locale_before_first_paint(self):
+        status, body, _ = self._get("/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        boot = page.index("localStorage.getItem(\"lares.locale\")")
+        self.assertGreater(boot, 0)
+        self.assertLess(boot, page.index("<title>"))
+        self.assertIn("data-booting", page)
+        self.assertIn("delete root.dataset.booting", self._get("/assets/i18n.js")[1].decode("utf-8"))
+
 
 class TraceParentServerTests(unittest.TestCase):
     """HTTP server spans and OTLP export at the edge."""

@@ -4,6 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<style>html[data-booting] body{visibility:hidden}</style>
+<script>
+  /* First paint must already be in the saved locale: the deferred module runs
+     after the document is parsed, so boot the language (and hide the English
+     fallback until it is rewritten) before anything is painted. */
+  try {
+    var saved = localStorage.getItem("lares.locale");
+    var lang = saved === "zh" || (!saved && (navigator.language || "").toLowerCase().indexOf("zh") === 0) ? "zh" : "en";
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    document.documentElement.dataset.locale = lang;
+    document.documentElement.dataset.booting = "true";
+    setTimeout(function () { delete document.documentElement.dataset.booting; }, 1500);
+  } catch (error) {
+    delete document.documentElement.dataset.booting;
+  }
+</script>
 <title>Lares — the household gods</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/style.css">
@@ -23,7 +39,7 @@
       <button type="button" class="lang-btn" data-locale="zh" aria-pressed="false">中</button>
     </div>
     <button type="button" class="quiet" id="access-toggle" aria-expanded="false" aria-controls="access" data-i18n="nav.access">Access</button>
-    <button type="button" class="primary" id="new-lar-toggle" aria-expanded="false" aria-controls="new-lar" data-i18n="nav.new">New Lar</button>
+    <button type="button" class="primary" id="new-lar-toggle" aria-expanded="false" aria-controls="new-lar" data-i18n="nav.new">Invite a Lar</button>
   </div>
 </header>
 
@@ -44,7 +60,7 @@
 <section class="new-lar" id="new-lar" hidden aria-labelledby="new-lar-title">
   <p class="kicker" data-i18n="new.kicker">A new niche</p>
   <h2 id="new-lar-title" data-i18n="new.title">Give the room someone to keep.</h2>
-  <p class="hint" data-i18n="new.hint">A Lar is a name, a voice, and the things it refuses to forget. Canon entries are the non-negotiables.</p>
+  <p class="hint" data-i18n="new.hint">A Lar is a name, a voice, and the things it refuses to forget. Canon is what it will not bend on.</p>
   <form id="lar-form">
     <div class="grid-2">
       <label><span data-i18n="new.name">Name</span><input id="lar-name-input" type="text" required maxlength="80" placeholder="Aurelia" data-i18n-placeholder="new.name.ph"></label>
@@ -55,7 +71,7 @@
     <label><span data-i18n="new.system">System prompt</span><textarea id="lar-system-input" rows="2" maxlength="1200" placeholder="You are Aurelia. Speak plainly. Never invent a memory you were not given." data-i18n-placeholder="new.system.ph"></textarea></label>
     <label><span data-i18n="new.canon">Canon, one per line</span><textarea id="lar-canon-input" rows="3" maxlength="1200" placeholder="Tea before coffee.&#10;Never calls the house a project." data-i18n-placeholder="new.canon.ph"></textarea></label>
     <div class="form-foot">
-      <button type="submit" class="primary" id="create-lar" data-i18n="new.submit">Set the Lar</button>
+      <button type="submit" class="primary" id="create-lar" data-i18n="new.submit">Make room for the Lar</button>
       <p class="note" id="lar-note" role="status" aria-live="polite"></p>
     </div>
   </form>
@@ -69,7 +85,7 @@
     </div>
     <ol class="niches" id="lar-list"></ol>
     <p class="empty" id="shelf-empty" hidden data-i18n="shelf.empty">
-      The shelf is bare. Set the first Lar to open a room.
+      The shelf is bare. Invite the first Lar and the house will have someone in it.
     </p>
   </aside>
 
