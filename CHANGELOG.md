@@ -30,6 +30,15 @@ record.
   `undo window closed` instead of offering a token the service would reject.
   The shared date formatter now reads the service's epoch-second timestamps,
   which also fixes the transcript's dates. No API or persistence change.
+
+- **The API and CLI references are generated and drift-checked (#70)**: the
+  Lares CLI parser lives in `build_parser()` so a stdlib generator
+  (`scripts/gen_docs_reference.py`) renders `docs/reference/API.md` from
+  `lares/openapi.json` and `docs/reference/CLI.md` from the real argparse tree;
+  `--check` exits `1` on any drift. `scripts/check_docs_links.py` fails on a
+  relative link or `#anchor` that does not resolve. No runtime dependency was
+  added (`pyproject.toml` still declares `dependencies = []`).
+
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the

@@ -2419,7 +2419,36 @@ def _chaos(args: argparse.Namespace) -> int:
     return 0 if document["ok"] else 1
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def _subparser(parser: argparse.ArgumentParser, *names: str) -> argparse.ArgumentParser:
+    """Return the parser for a nested command, e.g. ``("usage", "price")``.
+
+    ``argparse`` has no public accessor for a registered subparser once the
+    builder returns, so the help fallbacks in :func:`main` walk the subparser
+    actions instead of keeping the dozens of builder locals in scope.
+    """
+
+    current = parser
+    for name in names:
+        for action in current._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                try:
+                    current = action.choices[name]
+                except KeyError:
+                    raise KeyError(f"unknown subcommand: {' '.join(names)}") from None
+                break
+        else:
+            raise KeyError(f"no subcommands under {' '.join(names[:-1]) or 'lares'}")
+    return current
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the real ``lares`` argument parser.
+
+    Extracted from :func:`main` so reference generators can import the shipped
+    parser instead of regexing this source. ``main`` still owns dispatch and
+    keeps its arguments and behaviour unchanged.
+    """
+
     parser = argparse.ArgumentParser(
         prog="lares",
         description="Lares — agent-native companions that remember.",
@@ -3169,6 +3198,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     replay_parser.add_argument("--fixtures", required=True, help="JSONL case file")
     replay_parser.add_argument("--strict", action="store_true", help="exit 1 on a mismatch")
 
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "keys":
         return _keys(args)
@@ -3190,7 +3224,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "mcp":
         if args.action == "serve":
             return _mcp_serve(args)
-        mcp_parser.print_help()
+        _subparser(parser, "mcp").print_help()
         return 2
 
     if args.command == "serve":
@@ -3472,9 +3506,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return _usage_price_list(args)
             if args.price_action == "set":
                 return _usage_price_set(args)
-            usage_price_parser.print_help()
+            _subparser(parser, "usage", "price").print_help()
             return 2
-        usage_parser.print_help()
+        _subparser(parser, "usage").print_help()
         return 2
 
     if args.command == "character":
@@ -3483,7 +3517,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "trace":
         if args.action == "show":
             return _trace_show(args)
-        trace_parser.print_help()
+        _subparser(parser, "trace").print_help()
         return 2
 
     if args.command == "webhooks":
@@ -3516,7 +3550,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.action == "memory":
             return _audit_memory(args)
 
-        audit_parser.print_help()
+        _subparser(parser, "audit").print_help()
         return 2
 
     if args.command == "episodes":
@@ -3525,7 +3559,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "eval":
         if args.action == "registry":
             return _eval_registry(args)
-        eval_parser.print_help()
+        _subparser(parser, "eval").print_help()
         return 2
 
     if args.command == "events":
@@ -3542,7 +3576,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 item.strip() for item in (args.ids or "").split(",") if item.strip()
             ]
             return _memory_bulk(args)
-        memory_parser.print_help()
+        _subparser(parser, "memory").print_help()
         return 2
 
     parser.print_help()
