@@ -1300,6 +1300,10 @@ main().catch((error) => {
         status, body, _ = self._get("/assets/locale.js")
         self.assertEqual(status, 200)
         module = body.decode("utf-8")
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        script = body.decode("utf-8")
+
         for key in (
             "note.used",
             "note.written",
@@ -1315,17 +1319,38 @@ main().catch((error) => {
             "note.restored",
         ):
             self.assertIn(f'"{key}"', module)
-        status, body, _ = self._get("/assets/app.js")
-        self.assertEqual(status, 200)
-        script = body.decode("utf-8")
+
+        # Static t()/plural() keys and data-i18n* attributes are derived by
+        # test_every_console_string_resolves_in_both_locales; this test covers
+        # the token families a helper builds at runtime, so renaming
+        # "status.active" reds here instead of leaking English into the room.
+        block = re.search(r"const LABEL_TOKENS = \{(.*?)\n\};", script, re.DOTALL)
+        self.assertIsNotNone(block, "app.js must declare LABEL_TOKENS")
+        families = {
+            family: json.loads(tokens)
+            for family, tokens in re.findall(
+                r'"?([a-z.]+)"?\s*:\s*(\[[^\]]*\])', block.group(1)
+            )
+        }
+        self.assertEqual(
+            sorted(families),
+            ["hearth.kind", "memory", "screen", "status"],
+        )
+        for family, tokens in families.items():
+            self.assertIn(f'tokenLabel("{family}"', script)
+            self.assertTrue(tokens, family)
+            for token in tokens:
+                self.assertIn(f'"{family}.{token}"', module, f"{family}.{token}")
         for needle in (
-            't("note.listening")',
+            't("note.replying")',
             't("note.room.open")',
             't("note.room.ready")',
             'say(roomNote, t("note.lar.opened"',
             'plural(used, "relic")',
             "kindLabel(memory.kind)",
+            'screenLabel(message.meta.screen_action)',
             't("hearth.line"',
+            't("lar.code"',
             't("note.forgetting")',
             't("note.forgotten")',
             't("note.restoring")',
