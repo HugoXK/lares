@@ -1,0 +1,691 @@
+"""W3C trace context and a bounded local turn-provenance store.
+
+The local store is always on: a chat turn writes one ``turn_traces`` row with
+the spans that explain it. OTLP export is a separate, opt-in adapter layered on
+the same spans (see ``lares.tracing_export``); with no collector configured the
+request still succeeds and the local trace stays readable.
+
+Span attributes are deliberately small: keys are bounded, strings are redacted
+and truncated, and a turn drops its least useful spans rather than growing
+without limit. Raw prompts are never stored; a SHA-256 digest and a redacted
+preview are.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import re
+import time
+import uuid
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+from .otlp import should_export, should_sample
+
+TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+SPAN_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+TRACEPARENT_RE = re.compile(
+    r"^(?P<version>[0-9a-f]{2})-(?P<trace>[0-9a-f]{32})-"
+    r"(?P<span>[0-9a-f]{16})-(?P<flags>[0-9a-f]{2})(?:-(?P<rest>.*))?$"
+)
+
+MAX_SPANS = 48
+MAX_ATTRIBUTES = 24
+MAX_ATTRIBUTE_LENGTH = 256
+MAX_LIST_ITEMS = 20
+MAX_TRACE_BYTES = 128 * 1024
+PROMPT_PREVIEW_CHARS = 200
+SLOW_SPAN_MS = 1000.0
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
+_API_KEY_RE = re.compile(
+    r"\b(?:sk|pk|rk|api|tok)[-_][A-Za-z0-9]{8,}\b", re.IGNORECASE
+)
+_AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:\+?\d[\d ()-]{8,}\d)(?![A-Za-z0-9_])"
+)
+_EXTRA_REDACTIONS: Tuple["re.Pattern[str]", ...] = ()
+
+
+def configure_redaction(patterns: Sequence[str] = ()) -> None:
+    """Install tenant/operator-supplied PII patterns.
+
+    Patterns are validated at startup so a bad expression cannot turn every
+    span write into a runtime failure.
+    """
+
+    global _EXTRA_REDACTIONS
+    compiled = []
+    for pattern in patterns:
+        text = str(pattern).strip()
+        if not text:
+            continue
+        try:
+            compiled.append(re.compile(text, re.IGNORECASE))
+        except re.error as error:
+            raise ValueError(f"invalid trace redaction pattern {text!r}: {error}")
+    _EXTRA_REDACTIONS = tuple(compiled)
+
+
+# Names that must be present for a chat turn's provenance to be "complete".
+REQUIRED_CHAT_SPANS = (
+    "chat.turn",
+    "memory.retrieve",
+    "prompt.assemble",
+    "model",
+    "memory.write",
+)
+MODEL_SPANS = ("model.call", "model.stream")
+
+
+@dataclass(frozen=True)
+class TraceContext:
+    """A parsed W3C ``traceparent``."""
+
+    trace_id: str
+    span_id: str
+    sampled: bool = True
+    tracestate: str = ""
+
+
+def new_trace_id() -> str:
+    value = uuid.uuid4().hex
+    return value if value.strip("0") else "0" * 31 + "1"
+
+
+def new_span_id() -> str:
+    value = uuid.uuid4().hex[:16]
+    return value if value.strip("0") else "0" * 15 + "1"
+
+
+def parse_traceparent(value: Optional[str]) -> Optional[TraceContext]:
+    """Parse a W3C trace-context header without trusting it.
+
+    Invalid, all-zero, or unsupported-version values are ignored: the caller
+    starts a new trace rather than failing the request on a malformed inbound
+    header.
+    """
+
+    if not value or not isinstance(value, str):
+        return None
+    match = TRACEPARENT_RE.match(value.strip().lower())
+    if match is None:
+        return None
+    if match.group("version") == "ff":
+        return None
+    trace_id = match.group("trace")
+    span_id = match.group("span")
+    if trace_id == "0" * 32 or span_id == "0" * 16:
+        return None
+    if not TRACE_ID_RE.match(trace_id) or not SPAN_ID_RE.match(span_id):
+        return None
+    flags = int(match.group("flags"), 16)
+    return TraceContext(
+        trace_id=trace_id,
+        span_id=span_id,
+        sampled=bool(flags & 0x01),
+        tracestate=(match.group("rest") or "").strip(),
+    )
+
+
+def format_traceparent(context: TraceContext) -> str:
+    flags = "01" if context.sampled else "00"
+    return f"00-{context.trace_id}-{context.span_id}-{flags}"
+
+
+_trace_var: ContextVar[Optional[TraceContext]] = ContextVar(
+    "lares_trace_context", default=None
+)
+_collector_var: ContextVar[Optional["TraceCollector"]] = ContextVar(
+    "lares_trace_collector", default=None
+)
+
+
+def current_trace() -> Optional[TraceContext]:
+    return _trace_var.get()
+
+
+def current_collector() -> Optional["TraceCollector"]:
+    return _collector_var.get()
+
+
+def current_trace_id() -> Optional[str]:
+    collector = _collector_var.get()
+    if collector is not None:
+        return collector.trace_id
+    context = _trace_var.get()
+    return context.trace_id if context is not None else None
+
+
+@contextlib.contextmanager
+def bind_trace(context: TraceContext) -> Iterator[TraceContext]:
+    token = _trace_var.set(context)
+    try:
+        yield context
+    finally:
+        _trace_var.reset(token)
+
+
+@contextlib.contextmanager
+def capture_trace(collector: Optional["TraceCollector"]) -> Iterator[Optional["TraceCollector"]]:
+    token = _collector_var.set(collector)
+    try:
+        yield collector
+    finally:
+        _collector_var.reset(token)
+
+
+def redact_text(value: str) -> str:
+    """Default PII redaction for anything that enters a span."""
+
+    text = str(value)
+    text = _BEARER_RE.sub("Bearer [redacted]", text)
+    text = _API_KEY_RE.sub("[redacted-key]", text)
+    text = _AWS_KEY_RE.sub("[redacted-key]", text)
+    text = _EMAIL_RE.sub("[email]", text)
+    text = _PHONE_RE.sub("[number]", text)
+    for pattern in _EXTRA_REDACTIONS:
+        text = pattern.sub("[redacted]", text)
+    return text
+
+
+# Identifier-valued attributes are opaque handles, not prose: ``conv_`` plus a
+# digit-heavy uuid is a legitimate id and must survive redaction, while the
+# phone rule (any run of ten or more digits) would rewrite it. Keys are matched
+# by name, so callers keep using the obvious ``*_id`` spelling.
+_IDENTIFIER_KEY_SUFFIXES = ("_id", "_ids")
+_IDENTIFIER_KEYS = frozenset({"id", "ids", "traceparent", "request_id"})
+
+
+def is_identifier_key(key: str) -> bool:
+    """Whether an attribute key holds an opaque identifier, not free text."""
+
+    lowered = str(key).lower()
+    return lowered in _IDENTIFIER_KEYS or lowered.endswith(_IDENTIFIER_KEY_SUFFIXES)
+
+
+def redact_identifier(value: str) -> str:
+    """Redact an identifier without the phone rule (#246, CI red on tracing).
+
+    Secrets, e-mails, and operator/tenant patterns are still applied; the one
+    rule skipped is the digit-run phone matcher, because an identifier like
+    ``conv_423730561100`` is exactly a run of digits that means nothing to the
+    redactor and everything to the caller.
+    """
+
+    text = str(value)
+    text = _BEARER_RE.sub("Bearer [redacted]", text)
+    text = _API_KEY_RE.sub("[redacted-key]", text)
+    text = _AWS_KEY_RE.sub("[redacted-key]", text)
+    text = _EMAIL_RE.sub("[email]", text)
+    # Operator/tenant patterns apply to identifiers too: an id can carry a
+    # national id or card fragment, and skipping the configured rules here
+    # silently exported it. The one rule still skipped is the phone matcher,
+    # because a digit-heavy opaque handle is not a phone number.
+    for pattern in _EXTRA_REDACTIONS:
+        text = pattern.sub("[redacted]", text)
+    return text
+
+
+def _clean_key(value: Any) -> str:
+    return redact_text(str(value))[:64]
+
+
+def _clean_value(value: Any, depth: int = 0, key: Any = None) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        if key is not None and is_identifier_key(str(key)):
+            return redact_identifier(value)[:MAX_ATTRIBUTE_LENGTH]
+        return redact_text(value)[:MAX_ATTRIBUTE_LENGTH]
+    if depth >= 2:
+        return redact_text(str(value))[:MAX_ATTRIBUTE_LENGTH]
+    if isinstance(value, (list, tuple)):
+        return [
+            _clean_value(item, depth + 1, key)
+            for item in list(value)[:MAX_LIST_ITEMS]
+        ]
+    if isinstance(value, Mapping):
+        cleaned: Dict[str, Any] = {}
+        for nested_key, item in list(value.items())[:MAX_ATTRIBUTES]:
+            cleaned[_clean_key(nested_key)] = _clean_value(
+                item, depth + 1, nested_key
+            )
+        return cleaned
+    return redact_text(str(value))[:MAX_ATTRIBUTE_LENGTH]
+
+
+def clean_attributes(attributes: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    if not attributes:
+        return {}
+    cleaned: Dict[str, Any] = {}
+    for key, value in list(attributes.items())[:MAX_ATTRIBUTES]:
+        if value is None:
+            continue
+        cleaned[_clean_key(key)] = _clean_value(value, key=key)
+    return cleaned
+
+
+def prompt_digest(messages: Sequence[Mapping[str, Any]]) -> str:
+    canonical = json.dumps(
+        list(messages), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def prompt_preview(
+    messages: Sequence[Mapping[str, Any]], limit: int = PROMPT_PREVIEW_CHARS
+) -> str:
+    """A redacted summary, never the prompt itself."""
+
+    parts: List[str] = []
+    for message in messages:
+        role = str(message.get("role") or "")
+        content = str(message.get("content") or "")
+        parts.append(f"{role}: {redact_text(content)}")
+    return " | ".join(parts)[: max(0, limit)]
+
+
+def looks_complete(span_names: Sequence[str]) -> bool:
+    names = set(span_names)
+    return all(
+        requirement in names if requirement != "model"
+        else any(name in names for name in MODEL_SPANS)
+        for requirement in REQUIRED_CHAT_SPANS
+    )
+
+
+def _span_bytes(span: Mapping[str, Any]) -> int:
+    return len(
+        json.dumps(span, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+
+
+class TraceCollector:
+    """Collect and persist the spans of one turn.
+
+    ``finish`` is idempotent. When an async extraction writes into a turn whose
+    HTTP trace already finished, it creates a linked collector with the same
+    ``turn_id``/``trace_id``; ``finish`` merges the new spans into the stored
+    row instead of replacing it.
+    """
+
+    def __init__(
+        self,
+        repository: Any,
+        *,
+        turn_id: str,
+        trace_id: str,
+        tenant_id: str = "default",
+        user_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        turn: int = 0,
+        parent_span_id: Optional[str] = None,
+        metrics: Optional[Any] = None,
+        enabled: bool = True,
+        clock: Optional[Any] = None,
+        root_name: str = "chat.turn",
+        preview_chars: int = PROMPT_PREVIEW_CHARS,
+        exporter: Optional[Any] = None,
+        sampled: bool = True,
+        persist: bool = True,
+    ) -> None:
+        self.repository = repository
+        self.turn_id = str(turn_id)
+        self.trace_id = str(trace_id)
+        self.tenant_id = str(tenant_id or "default")
+        self.user_id = user_id
+        self.conversation_id = conversation_id
+        self.turn = int(turn)
+        self.parent_span_id = parent_span_id
+        self.metrics = metrics
+        self.enabled = bool(enabled)
+        self.exporter = exporter
+        self.sampled = bool(sampled)
+        self.persist = bool(persist)
+        self._clock = clock or time.time
+        self.preview_chars = max(0, int(preview_chars))
+        self.prompt_hash: Optional[str] = None
+        self.prompt_preview: Optional[str] = None
+        self.status = "ok"
+        self.created_at = float(self._clock())
+        self._spans: List[Dict[str, Any]] = []
+        self._stack: List[Dict[str, Any]] = []
+        self._finished = False
+        self._root_name = root_name
+        if self.enabled:
+            self._stack.append(self._new_span(root_name, {}, self.parent_span_id))
+
+    def _new_span(
+        self,
+        name: str,
+        attributes: Optional[Mapping[str, Any]],
+        parent_span_id: Optional[str],
+    ) -> Dict[str, Any]:
+        return {
+            "name": redact_text(str(name))[:80],
+            "span_id": new_span_id(),
+            "parent_span_id": parent_span_id,
+            "trace_id": self.trace_id,
+            "started_at": float(self._clock()),
+            "ended_at": None,
+            "duration_ms": 0.0,
+            "status": "ok",
+            "attributes": clean_attributes(attributes),
+        }
+
+    def set(self, attributes: Mapping[str, Any]) -> None:
+        if not self.enabled or not self._stack:
+            return
+        root = self._stack[0]
+        root["attributes"].update(clean_attributes(attributes))
+        # Re-apply the key cap after an update.
+        if len(root["attributes"]) > MAX_ATTRIBUTES:
+            root["attributes"] = dict(
+                list(root["attributes"].items())[:MAX_ATTRIBUTES]
+            )
+
+    def current_span_id(self) -> Optional[str]:
+        """The active span id, used to parent a nested collector."""
+
+        if self._stack:
+            return str(self._stack[-1]["span_id"])
+        return self.parent_span_id
+
+    @contextlib.contextmanager
+    def span(
+        self,
+        name: str,
+        attributes: Optional[Mapping[str, Any]] = None,
+    ) -> Iterator[Optional[Dict[str, Any]]]:
+        if not self.enabled:
+            yield None
+            return
+        parent = self._stack[-1]["span_id"] if self._stack else self.parent_span_id
+        span = self._new_span(name, attributes, parent)
+        self._stack.append(span)
+        try:
+            yield span
+        except BaseException:
+            span["status"] = "error"
+            raise
+        finally:
+            self._stack.pop()
+            self._close(span)
+
+    def set_prompt(self, messages: Sequence[Mapping[str, Any]]) -> None:
+        if not self.enabled or self.prompt_hash is not None:
+            return
+        self.prompt_hash = prompt_digest(messages)
+        self.prompt_preview = (
+            prompt_preview(messages, self.preview_chars) if self.preview_chars else ""
+        )
+
+    def _close(self, span: Dict[str, Any]) -> None:
+        span["ended_at"] = float(self._clock())
+        span["duration_ms"] = max(
+            0.0, (float(span["ended_at"]) - float(span["started_at"])) * 1000.0
+        )
+        if span["status"] != "error" and span["duration_ms"] >= SLOW_SPAN_MS:
+            span["status"] = "slow"
+        self._spans.append(span)
+        self._count_span(span)
+
+    def _count_span(self, span: Mapping[str, Any]) -> None:
+        if self.metrics is not None:
+            self.metrics.inc(
+                "lares_trace_spans_total",
+                labels={"name": str(span.get("name") or "unknown")},
+            )
+
+    def _drop(self, reason: str) -> None:
+        if self.metrics is not None:
+            self.metrics.inc("lares_trace_dropped_total", labels={"reason": reason})
+
+    def _enforce_limits(self) -> None:
+        # Keep errors and slow spans first; drop the shortest plain spans.
+        while len(self._spans) > MAX_SPANS:
+            candidates = [
+                index
+                for index, span in enumerate(self._spans)
+                if span["name"] not in (
+                    "chat.turn",
+                    "extract.run",
+                    "proactive.decide",
+                    "http.request",
+                )
+                and span["status"] == "ok"
+                and span["duration_ms"] < SLOW_SPAN_MS
+            ]
+            index = candidates[0] if candidates else len(self._spans) - 1
+            del self._spans[index]
+            self._drop("span_cap")
+
+        def total() -> int:
+            return sum(_span_bytes(span) for span in self._spans)
+
+        while total() > MAX_TRACE_BYTES and len(self._spans) > 1:
+            candidates = [
+                (len(span.get("attributes") or {}), index)
+                for index, span in enumerate(self._spans)
+                if span["name"]
+                not in (
+                    "chat.turn",
+                    "extract.run",
+                    "proactive.decide",
+                    "http.request",
+                )
+            ]
+            if not candidates:
+                break
+            _, index = max(candidates)
+            span = self._spans[index]
+            if span.get("attributes"):
+                span["attributes"] = {}
+            else:
+                del self._spans[index]
+            self._drop("size_cap")
+
+    def finish(self, *, status: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        if not self.enabled:
+            return None
+        if self._finished:
+            return None
+        while self._stack:
+            self._close(self._stack.pop())
+        if status is not None:
+            self.status = str(status)
+        self._finished = True
+        self._enforce_limits()
+        record = {
+            "turn_id": self.turn_id,
+            "tenant_id": self.tenant_id,
+            "user_id": self.user_id,
+            "conversation_id": self.conversation_id,
+            "turn": self.turn,
+            "trace_id": self.trace_id,
+            "spans": list(self._spans),
+            "prompt_hash": self.prompt_hash,
+            "prompt_preview": self.prompt_preview,
+            "status": self.status,
+            "created_at": self.created_at,
+            "updated_at": float(self._clock()),
+        }
+        try:
+            result: Optional[Dict[str, Any]] = None
+            if self.persist:
+                merge = getattr(self.repository, "merge_turn_trace", None)
+                if merge is not None:
+                    result = merge(record)
+                else:
+                    existing = self.repository.get_turn_trace(self.turn_id)
+                    if existing is not None:
+                        record = merge_trace_records(existing, record)
+                    result = self.repository.save_turn_trace(record)
+            else:
+                result = record
+        except Exception:  # tracing never breaks the turn it observes
+            self._drop("write_failed")
+            result = record if not self.persist else None
+        if self.exporter is not None and should_export(
+            record, sampled=self.sampled
+        ):
+            try:
+                self.exporter.submit(record)
+            except Exception:
+                self._drop("export_failed")
+        return result
+
+    @staticmethod
+    def _merge(
+        existing: Mapping[str, Any], incoming: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        return merge_trace_records(existing, incoming)
+
+
+def turn_key(conversation_id: str, turn: int) -> str:
+    """The stable public id of a chat turn.
+
+    The service has always identified a turn by ``(conversation_id, turn)``;
+    the trace API uses the unambiguous composite ``<conversation>:<turn>``.
+    """
+
+    return f"{conversation_id}:{int(turn)}"
+
+
+def start_turn_trace(
+    repository: Any,
+    *,
+    conversation_id: str,
+    turn: int,
+    tenant_id: str,
+    user_id: Optional[str] = None,
+    metrics: Optional[Any] = None,
+    enabled: bool = True,
+    clock: Optional[Any] = None,
+    trace_id: Optional[str] = None,
+    root_name: str = "chat.turn",
+    exporter: Optional[Any] = None,
+    sampled: Optional[bool] = None,
+    sample_rate: float = 1.0,
+    persist: bool = True,
+    parent_span_id: Optional[str] = None,
+) -> TraceCollector:
+    parent = current_trace()
+    active = current_collector()
+    resolved_sampled = sampled
+    if resolved_sampled is None:
+        resolved_sampled = (
+            parent.sampled if parent is not None else should_sample(sample_rate)
+        )
+    resolved_trace = (
+        trace_id
+        or (parent.trace_id if parent is not None else None)
+        or new_trace_id()
+    )
+    if active is not None:
+        resolved_parent = active.current_span_id()
+    else:
+        resolved_parent = parent.span_id if parent is not None else None
+    if parent_span_id is not None:
+        resolved_parent = parent_span_id
+    return TraceCollector(
+        repository,
+        turn_id=turn_key(conversation_id, turn),
+        trace_id=resolved_trace,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        turn=turn,
+        parent_span_id=resolved_parent,
+        metrics=metrics,
+        enabled=enabled,
+        clock=clock,
+        root_name=root_name,
+        exporter=exporter,
+        sampled=bool(resolved_sampled),
+        persist=persist,
+    )
+
+
+def record_prompt(messages: Sequence[Mapping[str, Any]]) -> None:
+    collector = current_collector()
+    if collector is not None:
+        collector.set_prompt(messages)
+
+
+def render_trace(trace: Mapping[str, Any], *, as_json: bool = False) -> str:
+    if as_json:
+        return json.dumps(dict(trace), ensure_ascii=False, indent=2, sort_keys=True)
+    lines = [
+        f"turn       {trace.get('turn_id')}",
+        f"trace_id   {trace.get('trace_id')}",
+        f"status     {trace.get('status')}",
+        f"prompt     {trace.get('prompt_hash') or '-'}",
+    ]
+    if trace.get("prompt_preview"):
+        lines.append(f"preview    {trace['prompt_preview']}")
+    for span in trace.get("spans") or []:
+        attributes = span.get("attributes") or {}
+        selected: List[str] = []
+        for key in (
+            "tenant_id",
+            "model",
+            "provider",
+            "reasons",
+            "relic_ids",
+            "prompt_tokens",
+            "completion_tokens",
+            "cost_micros",
+            "written",
+            "superseded",
+        ):
+            if key in attributes:
+                selected.append(f"{key}={attributes[key]}")
+        suffix = (" " + " ".join(selected)) if selected else ""
+        lines.append(
+            f"{span.get('status', 'ok'):5} {span.get('duration_ms', 0):9.3f}ms "
+            f"{span.get('name')}{suffix}"
+        )
+    return "\n".join(lines)
+
+
+def span_names(trace: Mapping[str, Any]) -> Tuple[str, ...]:
+    return tuple(str(span.get("name")) for span in trace.get("spans") or [])
+
+
+def merge_trace_records(
+    existing: Mapping[str, Any], incoming: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Merge two records for the same turn, deduplicated by span id.
+
+    The HTTP turn and a later async extraction can both finish for one
+    ``turn_id``; whichever lands last must keep the other's spans. Adapters
+    call this inside their own lock/transaction so the read-merge-write is
+    atomic.
+    """
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    for span in list(existing.get("spans") or []) + list(incoming["spans"]):
+        span_id = str(span.get("span_id"))
+        if span_id not in by_id:
+            order.append(span_id)
+        by_id[span_id] = span
+    merged = dict(incoming)
+    merged["created_at"] = min(
+        float(existing.get("created_at") or incoming["created_at"]),
+        float(incoming["created_at"]),
+    )
+    merged["spans"] = [by_id[span_id] for span_id in order]
+    for field in ("prompt_hash", "prompt_preview", "conversation_id", "user_id"):
+        if not merged.get(field) and existing.get(field):
+            merged[field] = existing[field]
+    if existing.get("status") == "error":
+        merged["status"] = "error"
+    return merged

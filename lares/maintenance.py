@@ -1,0 +1,333 @@
+"""Idle-time maintenance: decay and consolidation.
+
+The agent path keeps memory honest over time:
+
+- **Decay** applies the time-based importance fade to every active relic.
+  Pinned relics are skipped (``meta.pinned``).
+- **Consolidation** clusters old episodic relics that talk about the same thing
+  into one summary relic. The sources remain active and are linked through
+  ``meta.consolidated_into``/``consolidated_from``; the summary carries the
+  strongest importance so retrieval prefers the recap over fragments.
+  Clustering never crosses a branch: a summary is a fact about one timeline.
+
+Both steps are deterministic and dependency-free so they can run in the worker,
+in the CLI, and in tests without a model.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+from .controls import UNDO_WINDOW_SECONDS
+from .errors import ApiError
+from .memory import (
+    DEFAULT_HALF_LIFE,
+    Memory,
+    new_memory,
+    tokens,
+)
+from .memory import (
+    decay as decay_memory,
+)
+
+CONSOLIDATION_OVERLAP = 0.34
+MAX_CONSOLIDATION_CLUSTER = 5
+SUMMARY_PREFIX = "Recap:"
+
+
+@dataclass
+class MaintenanceReport:
+    scanned: int = 0
+    decayed: int = 0
+    pinned_skipped: int = 0
+    summaries_created: int = 0
+    consolidation_sources: int = 0
+    embeddings_backfilled: int = 0
+    events_pruned: int = 0
+    jobs_pruned: int = 0
+    traces_pruned: int = 0
+    idempotency_pruned: int = 0
+    retrievals_pruned: int = 0
+    tombstones_purged: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+EMBEDDING_BATCH = 32
+RETAINED_EVENT_TYPES = ("dsar.erased",)
+
+
+def _overlap(left: Memory, right: Memory) -> float:
+    left_tokens = set(left.keywords) | set(tokens(left.text))
+    right_tokens = set(right.keywords) | set(tokens(right.text))
+    if not left_tokens or not right_tokens:
+        return 0.0
+    return len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
+
+
+def _eligible_for_consolidation(memory: Memory, now: float, min_age_days: float) -> bool:
+    if memory.kind != "event" or memory.status != "active":
+        return False
+    if memory.meta.get("consolidated_into") or memory.meta.get("consolidated_from"):
+        return False
+    return (now - memory.created_at) >= min_age_days * 86400.0
+
+
+def _cluster(
+    memories: List[Memory], now: float, min_age_days: float
+) -> List[List[Memory]]:
+    """Greedy, deterministic clustering by token overlap."""
+
+    clusters: List[List[Memory]] = []
+    for memory in sorted(memories, key=lambda item: (item.created_at, item.id)):
+        if not _eligible_for_consolidation(memory, now, min_age_days):
+            continue
+        placed = False
+        for cluster in clusters:
+            if len(cluster) >= MAX_CONSOLIDATION_CLUSTER:
+                continue
+            if any(_overlap(memory, other) >= CONSOLIDATION_OVERLAP for other in cluster):
+                cluster.append(memory)
+                placed = True
+                break
+        if not placed:
+            clusters.append([memory])
+    return [cluster for cluster in clusters if len(cluster) >= 2]
+
+
+def _summary_text(cluster: List[Memory]) -> str:
+    parts: List[str] = []
+    for memory in cluster:
+        text = " ".join(memory.text.split())
+        parts.append(text if len(text) <= 60 else text[:57] + "...")
+    return f"{SUMMARY_PREFIX} " + "; ".join(parts)
+
+
+def _purge_expired_tombstones(app: Any, now: float) -> int:
+    """Hard-delete soft deletes whose 24-hour undo window has elapsed.
+
+    Only rows carrying ``deleted_at`` are eligible: older tombstones written
+    before undo existed are historical status changes, not pending deletes.
+    DSAR erase removes the row outright, so its undo token disappears with it.
+    """
+
+    delete = getattr(app.repo, "delete_memory", None)
+    if delete is None:
+        return 0
+    purged = 0
+    for memory in app.repo.list_memories(include_all=True):
+        if memory.status != "tombstoned":
+            continue
+        deleted_at = memory.meta.get("deleted_at")
+        if deleted_at is None:
+            continue
+        try:
+            age = now - float(deleted_at)
+        except (TypeError, ValueError):
+            continue
+        if age < UNDO_WINDOW_SECONDS:
+            continue
+        if delete(memory.id):
+            purged += 1
+    return purged
+
+
+def _backfill_embeddings(app: Any, memories: List[Memory], report: MaintenanceReport) -> None:
+    """Embed relics that have no stored vector yet (provider failures ignored)."""
+
+    embed = getattr(app, "_embed_texts", None)
+    provider = getattr(app, "embedding_provider", None)
+    save = getattr(app.repo, "save_embedding", None)
+    if embed is None or provider is None or save is None or not memories:
+        return
+
+    existing = set(app.repo.get_embeddings([memory.id for memory in memories]))
+    missing = [memory for memory in memories if memory.id not in existing]
+    for start in range(0, len(missing), EMBEDDING_BATCH):
+        batch = missing[start : start + EMBEDDING_BATCH]
+        vectors = embed([memory.text for memory in batch])
+        if len(vectors) != len(batch):
+            return
+        for memory, vector in zip(batch, vectors):
+            save(memory.id, provider.name, vector)
+            report.embeddings_backfilled += 1
+
+
+def _prune(
+    app: Any,
+    now: float,
+    retention_days: float,
+    report: MaintenanceReport,
+    idempotency_ttl: float,
+) -> None:
+    """Drop old events, finished jobs and expired idempotency rows."""
+
+    # #235: the idempotency window is its own TTL, so it is pruned even when
+    # the event-retention window is switched off.
+    prune_idempotency = getattr(app.repo, "prune_idempotency", None)
+    if prune_idempotency is not None:
+        report.idempotency_pruned = int(
+            prune_idempotency(now - float(idempotency_ttl or 0.0)) or 0
+        )
+    if retention_days <= 0:
+        return
+    cutoff = now - retention_days * 86400.0
+    prune_events = getattr(app.repo, "prune_events", None)
+    prune_jobs = getattr(app.repo, "prune_jobs", None)
+    prune_traces = getattr(app.repo, "prune_turn_traces", None)
+    prune_retrievals = getattr(app.repo, "prune_turn_retrievals", None)
+    if prune_events is not None:
+        report.events_pruned = int(
+            prune_events(cutoff, keep_types=RETAINED_EVENT_TYPES) or 0
+        )
+    if prune_jobs is not None:
+        report.jobs_pruned = int(prune_jobs(cutoff) or 0)
+    if prune_traces is not None:
+        report.traces_pruned = int(prune_traces(cutoff) or 0)
+    if prune_retrievals is not None:
+        report.retrievals_pruned = int(prune_retrievals(cutoff) or 0)
+
+
+def run_maintenance(
+    app: Any,
+    *,
+    now: Optional[float] = None,
+    half_life: float = DEFAULT_HALF_LIFE,
+    min_age_days: float = 14.0,
+    consolidate: bool = True,
+    retention_days: Optional[float] = None,
+    idempotency_ttl: Optional[float] = None,
+) -> MaintenanceReport:
+    """Run one maintenance pass over every active relic."""
+
+    now = app.now() if now is None else now
+    report = MaintenanceReport()
+    memories = app.repo.list_memories(include_all=False)
+    if retention_days is None:
+        retention_days = getattr(app, "retention_days", 90.0)
+    if idempotency_ttl is None:
+        # #235 review F5: honour a config the caller attached to the app
+        # before falling back to the environment.
+        attached = getattr(getattr(app, "config", None), "idempotency_ttl", None)
+        if attached is not None:
+            idempotency_ttl = attached
+        else:
+            from .config import Config
+
+            idempotency_ttl = Config.from_env().idempotency_ttl
+
+    report.scanned = len(memories)
+    groups: Dict[Tuple[str, str], List[Memory]] = {}
+    for memory in memories:
+        if memory.meta.get("pinned"):
+            report.pinned_skipped += 1
+            continue
+
+        before = memory.importance
+        decay_memory(memory, now, half_life)
+        if memory.importance != before:
+            report.decayed += 1
+            app.repo.save_memory(memory)
+
+        if consolidate:
+            key = (
+                str(memory.meta.get("character_id") or ""),
+                memory.branch_id,
+            )
+            groups.setdefault(key, []).append(memory)
+
+    if consolidate:
+        for (character_id, branch_id), group in sorted(groups.items()):
+            for cluster in _cluster(group, now, min_age_days):
+                summary = new_memory(
+                    "event",
+                    _summary_text(cluster),
+                    importance=min(
+                        0.95, max(memory.importance for memory in cluster) + 0.05
+                    ),
+                    confidence=0.9,
+                    created_at=now,
+                    branch_id=branch_id,
+                    source_turn=max(memory.source_turn for memory in cluster),
+                    source_id=None,
+                    meta={
+                        "character_id": character_id,
+                        "user_id": cluster[0].meta.get("user_id"),
+                        "consolidated_from": [memory.id for memory in cluster],
+                    },
+                )
+                app.repo.save_memory(summary)
+                for memory in cluster:
+                    memory.meta["consolidated_into"] = summary.id
+                    app.repo.save_memory(memory)
+
+                report.summaries_created += 1
+                report.consolidation_sources += len(cluster)
+                app.repo.append_event(
+                    {
+                        "type": "memory.consolidated",
+                        "payload": {
+                            "summary_id": summary.id,
+                            "source_ids": [memory.id for memory in cluster],
+                            "branch_id": branch_id,
+                        },
+                        "session_id": None,
+                        "created_at": now,
+                    }
+                )
+
+    _backfill_embeddings(app, app.repo.list_memories(include_all=False), report)
+    report.tombstones_purged = _purge_expired_tombstones(app, now)
+    _prune(
+        app, now, float(retention_days or 0.0), report, float(idempotency_ttl or 0.0)
+    )
+
+    if (
+        report.decayed
+        or report.summaries_created
+        or report.embeddings_backfilled
+        or report.events_pruned
+        or report.jobs_pruned
+        or report.tombstones_purged
+        or report.idempotency_pruned
+    ):
+        app.repo.append_event(
+            {
+                "type": "maintenance.applied",
+                "payload": report.to_dict(),
+                "session_id": None,
+                "created_at": now,
+            }
+        )
+    return report
+
+
+def enqueue_maintenance(
+    app: Any,
+    *,
+    delay: float = 0.0,
+    recurring_interval: Optional[float] = None,
+    tenant_id: str = "default",
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Seed a maintenance job on the durable queue."""
+
+    current = time.time() if now is None else now
+    try:
+        from .jobs import JobQueue
+    except ImportError as error:  # pragma: no cover - packaging guard
+        raise ApiError(500, "internal_error", f"job queue unavailable: {error}")
+
+    payload: Dict[str, Any] = {}
+    if recurring_interval is not None:
+        payload["recurring_interval"] = max(60.0, float(recurring_interval))
+    return JobQueue(app.repo).enqueue(
+        "maintenance.tick",
+        payload,
+        tenant_id=tenant_id,
+        delay=max(0.0, delay),
+        now=current,
+    )

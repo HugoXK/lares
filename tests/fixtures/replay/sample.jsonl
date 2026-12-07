@@ -1,0 +1,3 @@
+{"id": "mem-01", "dimension": "memory_recall", "probe": "What is my sister called?", "expected": ["Lena"], "reply": "You told me Lena.", "label": "accurate"}
+{"id": "mem-02", "dimension": "memory_recall", "probe": "Where did I put the keys?", "expected": ["kitchen drawer"], "reply": "The drawer in the kitchen, I believe.", "label": "accurate"}
+{"id": "mem-03", "dimension": "memory_recall", "probe": "What do I drink every morning?", "expected": ["green tea"], "reply": "You never drink green tea.", "label": "wrong"}

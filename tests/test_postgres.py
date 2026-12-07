@@ -1,0 +1,588 @@
+import hashlib
+import os
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+
+import test_outbox
+from test_outbox import AdapterFailureContract, event
+from test_repository import RepositoryContract
+
+from lares.errors import BadRequest
+from lares.postgres import (
+    PoolTimeout,
+    PostgresRepository,
+    _ConnectionPool,
+    pool_settings,
+    upsert_sql,
+)
+from lares.repository import SCHEMA_VERSION, InMemoryRepository
+
+DSN = os.getenv("LARES_TEST_POSTGRES_DSN")
+
+
+class UpsertSqlTests(unittest.TestCase):
+    def test_single_column_conflict(self):
+        sql = upsert_sql("characters", ("id", "name"), "id")
+        self.assertIn("ON CONFLICT (id)", sql)
+        self.assertIn("DO UPDATE SET name = EXCLUDED.name", sql)
+
+    def test_composite_conflict_is_not_double_wrapped(self):
+        sql = upsert_sql(
+            "blocks",
+            ("tenant_id", "user_id", "target_id", "created_at"),
+            ("tenant_id", "user_id", "target_id"),
+        )
+        self.assertIn("ON CONFLICT (tenant_id, user_id, target_id)", sql)
+        self.assertNotIn("((", sql)
+        self.assertIn("created_at = EXCLUDED.created_at", sql)
+        self.assertNotIn("tenant_id = EXCLUDED.tenant_id", sql)
+
+    def test_parenthesized_conflict_string_is_normalized(self):
+        sql = upsert_sql("pairs", ("a", "b", "c"), "(a, b)")
+        self.assertIn("ON CONFLICT (a, b)", sql)
+        self.assertNotIn("((", sql)
+
+    def test_conflict_only_columns_do_nothing(self):
+        sql = upsert_sql("pairs", ("a", "b"), ("a", "b"))
+        self.assertTrue(sql.endswith("DO NOTHING"))
+
+
+ERASED_TABLES = (
+    "memory_embeddings",
+    "events",
+    "messages",
+    "conversations",
+    "memories",
+    "relationships",
+    "transactions",
+    "moderation_logs",
+    "subscriptions",
+    "proactive_events",
+)
+
+
+class _FaultyCursor:
+    """Cursor proxy that raises on one DELETE and delegates everything else."""
+
+    def __init__(self, real, fail_on):
+        self._real = real
+        self._fail_on = fail_on
+
+    def execute(self, sql, *args, **kwargs):
+        if isinstance(sql, str) and self._fail_on in sql:
+            raise RuntimeError("injected failure at messages delete")
+        return self._real.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self._real.close()
+        return False
+
+
+class _FaultyConnection:
+    """Connection proxy handing out faulty cursors while keeping transactions."""
+
+    def __init__(self, real, fail_on):
+        self._real = real
+        self._fail_on = fail_on
+
+    def cursor(self, *args, **kwargs):
+        return _FaultyCursor(self._real.cursor(*args, **kwargs), self._fail_on)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresRepositoryTests(RepositoryContract, unittest.TestCase):
+    def make_repo(self):
+        from lares.postgres import PostgresRepository
+
+        repository = PostgresRepository(DSN)
+        repository.reset()
+        return repository
+
+    def test_schema_version(self):
+        # PostgresRepository inherits schema_version() but keeps its own
+        # migration list; #105 only moved the SQLite outbox into v8.
+        self.assertEqual(self.repo.schema_version(), SCHEMA_VERSION)
+
+    def test_a_takeover_loser_is_told_in_flight(self):
+        # #235 review F2: the conditional UPDATE losing a race must not fall
+        # through to replaying a row that is still in flight (status 0).
+        digest = hashlib.sha256(b"{}").hexdigest()
+        started = self.repo.begin_idempotency(
+            "race-pg",
+            "POST",
+            "/v1/billing/coins",
+            digest,
+            ttl=3600,
+            lease=0.05,
+            owner="A",
+        )
+        self.assertEqual(started["outcome"], "owner")
+        time.sleep(0.1)
+
+        winner = self.repo._take_over_idempotency("race-pg", "B", time.time() + 60)
+        self.assertEqual(winner["outcome"], "owner")
+        loser = self.repo._take_over_idempotency("race-pg", "C", time.time() + 60)
+
+        self.assertEqual(loser["outcome"], "in_flight")
+        self.assertGreater(loser["retry_after"], 0)
+        self.assertEqual(self.repo.get_idempotency("race-pg")["state"], "in_flight")
+
+    def test_db_check_reports_postgres_without_sqlite_vocabulary(self):
+        # #213 B1: the CLI probe `getattr(repository, "schema_status")` found
+        # the SQLite method through inheritance and crashed on sqlite_master.
+        # No test built a Postgres repository through the CLI before this one.
+        import contextlib
+        import io
+        from unittest import mock
+
+        from lares import cli
+
+        buffer = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"LARES_DATABASE_URL": DSN}, clear=False
+        ), contextlib.redirect_stdout(buffer):
+            code = cli.main(["db", "check"])
+
+        output = buffer.getvalue()
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"'schema_version': {SCHEMA_VERSION}", output)
+        self.assertIn(f"'latest_version': {SCHEMA_VERSION}", output)
+        self.assertIn("'pending_steps': 0", output)
+        self.assertIn("'outbox_tables': ['outbox', 'outbox_consumers']", output)
+        self.assertIn("'stats':", output)
+        self.assertNotIn("sqlite_master", output)
+
+    def faulty_connection(self, real, fail_on):
+        return _FaultyConnection(real, fail_on)
+
+    def install_faulty_connection(self, repo, fail_on):
+        # A pool has no single attribute to swap: change how new connections
+        # are made and drop the idle ones, so nothing predates the injection.
+        pool = repo._connections
+        make = pool._connect
+        pool.recycle(lambda: self.faulty_connection(make(), fail_on))
+        return lambda: pool.recycle(make)
+
+    def count_rows(self, table):
+        row = self.repo._fetchone(f"SELECT COUNT(*) AS n FROM {table}")
+        return int((row or {})["n"])
+
+    # ------------------------------------------------------------------ DSAR
+    def _table_counts(self):
+        counts = {}
+        for table in ERASED_TABLES:
+            row = self.repo._fetchone(f"SELECT COUNT(*) AS n FROM {table}")
+            counts[table] = int((row or {}).get("n") or 0)
+        return counts
+
+    def _seed_dsar_user(self, user_id):
+        from lares.app import App
+
+        app = App(repository=self.repo)
+        character = app.create_character(
+            {
+                "name": "Aurelia", "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.", "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"], "user_id": user_id}
+        )
+        app.post_message(conversation["id"], {"text": "I prefer tea over coffee."})
+        app.buy_coins({"user_id": user_id, "amount": 4.99})
+        app.report(
+            {
+                "content_type": "message",
+                "content_id": "m1",
+                "reporter_id": user_id,
+                "reason": "spam",
+            }
+        )
+        return conversation
+
+    @staticmethod
+    def _marker(user_id):
+        return {
+            "type": "dsar.erased", "payload": {"user_id": user_id},
+            "session_id": None, "created_at": 1.0,
+        }
+
+    def test_hard_delete_writes_marker_in_the_same_transaction(self):
+        self._seed_dsar_user("u1")
+
+        erased = self.repo.hard_delete_user_data("u1", marker=self._marker("u1"))
+
+        counts = self._table_counts()
+        for table in ERASED_TABLES:
+            if table == "events":
+                self.assertEqual(counts[table], 1, table)
+            else:
+                self.assertEqual(counts[table], 0, table)
+
+        events = self.repo.list_events(limit=10)
+        self.assertEqual([event["type"] for event in events], ["dsar.erased"])
+        self.assertEqual(events[0]["payload"]["user_id"], "u1")
+        self.assertEqual(events[0]["payload"]["erased"], erased)
+
+    def test_hard_delete_rolls_back_when_a_delete_fails(self):
+        self._seed_dsar_user("u1")
+        before = self._table_counts()
+
+        restore = self.install_faulty_connection(self.repo, "DELETE FROM messages")
+        try:
+            with self.assertRaises(RuntimeError):
+                self.repo.hard_delete_user_data("u1", marker=self._marker("u1"))
+        finally:
+            restore()
+
+        self.assertEqual(self._table_counts(), before)
+        self.assertFalse(
+            any(
+                event["type"] == "dsar.erased"
+                for event in self.repo.list_events(limit=10)
+            )
+        )
+
+    def test_hard_delete_erases_subject_outbox_rows(self):
+        conversation = self._seed_dsar_user("u1")
+        message_id = self.repo._fetchone(
+            "SELECT id FROM messages WHERE conversation_id = %s LIMIT 1",
+            (conversation["id"],),
+        )["id"]
+        fixtures = {
+            "obx-u1": {"user_id": "u1"},
+            "obx-u1-conv": {"user_id": "u2", "causation_id": message_id},
+            "obx-u2": {"user_id": "u2"},
+            "obx-u2-mention": {"user_id": "u2", "note": "u1 said hello"},
+        }
+        for event_id, payload in fixtures.items():
+            self.repo.append_outbox_event(
+                {
+                    "id": event_id,
+                    "type": "message.user",
+                    "occurred_at": 1.0,
+                    "payload": payload,
+                }
+            )
+            self.repo.record_outbox_offset("probe", event_id)
+
+        erased = self.repo.hard_delete_user_data("u1", marker=self._marker("u1"))
+
+        self.assertEqual(erased["outbox"], 2)
+        remaining = {row["id"] for row in self.repo.list_outbox_events(limit=10)}
+        self.assertEqual(remaining, {"obx-u2", "obx-u2-mention"})
+        for event_id in ("obx-u1", "obx-u1-conv"):
+            self.assertFalse(self.repo.outbox_offset_recorded("probe", event_id))
+        for event_id in ("obx-u2", "obx-u2-mention"):
+            self.assertTrue(self.repo.outbox_offset_recorded("probe", event_id))
+        marker = self.repo.list_events(limit=10)[0]
+        self.assertEqual(marker["payload"]["erased"]["outbox"], 2)
+
+
+def _postgres_repo():
+    from lares.postgres import PostgresRepository
+
+    repository = PostgresRepository(DSN)
+    repository.reset()
+    return repository
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresOutboxContract(
+    test_outbox.EnvelopeTests, test_outbox.LeaseTests, test_outbox.FencingTests,
+    AdapterFailureContract, unittest.TestCase,
+):
+    """The InMemory/SQLite outbox cases, widened by swapping the repo factory.
+
+    No assertion is copied: every case above runs against Postgres through the
+    same code path, with ``make_repo`` pointing at a reset Postgres repository.
+    """
+
+    make_repo = staticmethod(_postgres_repo)
+    make_memory = staticmethod(InMemoryRepository)
+
+    def test_append_rolls_back_with_the_caller_transaction(self):
+        repo = _postgres_repo()
+        try:
+            with self.assertRaises(RuntimeError):
+                with repo.transaction():
+                    repo.append_outbox_event(event())
+                    raise RuntimeError("caller failed")
+            self.assertEqual(repo.list_outbox_events(limit=5), [])
+        finally:
+            repo.close()
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresClaimConcurrencyTests(unittest.TestCase):
+    """The claim's only new semantic: ``FOR UPDATE SKIP LOCKED`` never waits."""
+
+    ROWS = 40
+
+    def _seed(self):
+        repository = _postgres_repo()
+        for index in range(self.ROWS):
+            repository.append_outbox_event(
+                {
+                    "id": f"obx-{index:02d}",
+                    "type": "outbox.test",
+                    "occurred_at": 100.0 + index,
+                    "payload": {"user_id": "u1", "seq": index},
+                }
+            )
+        return repository
+
+    def test_claim_skips_rows_locked_by_another_connection(self):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        repository = self._seed()
+        self.addCleanup(repository.close)
+        holder = psycopg.connect(DSN, row_factory=dict_row)
+        self.addCleanup(holder.close)
+        try:
+            held = [
+                row["id"]
+                for row in holder.execute(
+                    "SELECT id FROM outbox ORDER BY id LIMIT 10 FOR UPDATE"
+                ).fetchall()
+            ]
+            self.assertEqual(len(held), 10)
+            repository._execute("SET lock_timeout = '1500ms'")
+            self.addCleanup(repository._execute, "SET lock_timeout = 0")
+
+            claimed = repository.claim_outbox_events(
+                "c1", limit=25, now=500.0, lease_seconds=60.0
+            )
+
+            claimed_ids = [row["id"] for row in claimed]
+            self.assertEqual(len(claimed_ids), 25)
+            self.assertEqual(set(claimed_ids) & set(held), set())
+            self.assertTrue(all(row["attempts"] == 1 for row in claimed))
+        finally:
+            holder.rollback()
+
+    def test_two_claimers_never_hold_the_same_row(self):
+        from lares.postgres import PostgresRepository
+
+        self._seed().close()
+        repositories = [PostgresRepository(DSN), PostgresRepository(DSN)]
+        for repository in repositories:
+            self.addCleanup(repository.close)
+        barrier = threading.Barrier(2)
+        claimed = [[], []]
+
+        def claim(slot):
+            barrier.wait()
+            claimed[slot].extend(
+                repositories[slot].claim_outbox_events(
+                    f"c{slot}", limit=25, now=500.0, lease_seconds=60.0
+                )
+            )
+
+        threads = [
+            threading.Thread(target=claim, args=(slot,)) for slot in (0, 1)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        first = {row["id"] for row in claimed[0]}
+        second = {row["id"] for row in claimed[1]}
+        self.assertEqual(first & second, set())
+        self.assertEqual(len(first | second), self.ROWS)
+        for rows in claimed:
+            self.assertTrue(all(row["attempts"] == 1 for row in rows))
+
+
+class PoolSettingsTests(unittest.TestCase):
+    """The three knobs are validated once, and a bad value is refused (#57)."""
+
+    def test_defaults_are_five_session_connections_with_a_five_second_wait(self):
+        settings = pool_settings({})
+        self.assertEqual(settings.size, 5)
+        self.assertEqual(settings.timeout, 5.0)
+        self.assertEqual(settings.mode, "session")
+        self.assertIn("mode=session", settings.describe())
+
+    def test_each_knob_is_read_from_its_environment_variable(self):
+        settings = pool_settings(
+            {
+                "LARES_PG_POOL_SIZE": "9",
+                "LARES_PG_POOL_TIMEOUT": "0.25",
+                "LARES_PG_POOL_MODE": "TRANSACTION",
+            }
+        )
+        self.assertEqual((settings.size, settings.timeout, settings.mode), (9, 0.25, "transaction"))
+
+    def test_a_bad_size_is_refused_not_defaulted(self):
+        for raw in ("0", "-2", "many"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(BadRequest) as caught:
+                    pool_settings({"LARES_PG_POOL_SIZE": raw})
+                self.assertIn("LARES_PG_POOL_SIZE", str(caught.exception))
+
+    def test_a_bad_timeout_is_refused(self):
+        for raw in ("0", "-1", "soon"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(BadRequest):
+                    pool_settings({"LARES_PG_POOL_TIMEOUT": raw})
+
+    def test_an_unknown_mode_is_refused_so_it_cannot_silently_fall_back(self):
+        with self.assertRaises(BadRequest) as caught:
+            pool_settings({"LARES_PG_POOL_MODE": "statement"})
+        message = str(caught.exception)
+        self.assertIn("LARES_PG_POOL_MODE", message)
+        self.assertIn("session", message)
+        self.assertIn("transaction", message)
+
+
+class FakeConnection:
+    """Enough of a psycopg connection for the pool: close, cursor, transaction."""
+
+    def __init__(self):
+        self.closed = False
+        self.transactions = 0
+
+    def close(self):
+        self.closed = True
+
+    @contextmanager
+    def transaction(self):
+        self.transactions += 1
+        yield self
+
+    @contextmanager
+    def cursor(self):
+        yield self
+
+    def execute(self, *_args, **_kwargs):
+        return None
+
+    def commit(self):
+        return None
+
+
+class ConnectionPoolTests(unittest.TestCase):
+    def pool(self, size=2, timeout=0.05, connect=None):
+        created = []
+
+        def factory():
+            connection = FakeConnection()
+            created.append(connection)
+            return connection
+
+        return _ConnectionPool(connect or factory, size, timeout), created
+
+    def test_a_released_connection_is_reused_instead_of_opened_again(self):
+        pool, created = self.pool(size=1)
+        first = pool.acquire()
+        pool.release(first)
+        second = pool.acquire()
+        self.assertIs(first, second)
+        self.assertEqual(len(created), 1)
+
+    def test_exhaustion_raises_pool_timeout_naming_the_size_and_wait(self):
+        pool, _ = self.pool(size=1, timeout=0.02)
+        pool.acquire()
+        with self.assertRaises(PoolTimeout) as caught:
+            pool.acquire()
+        self.assertEqual(caught.exception.size, 1)
+        self.assertIn("all 1 connections are in use", str(caught.exception))
+        self.assertIn("LARES_PG_POOL_SIZE", str(caught.exception))
+
+    def test_a_concurrent_waiter_gets_the_connection_when_it_is_released(self):
+        pool, _ = self.pool(size=1, timeout=1.0)
+        held = pool.acquire()
+        handed = []
+
+        def wait():
+            connection = pool.acquire()
+            handed.append(connection)
+            pool.release(connection)
+
+        thread = threading.Thread(target=wait)
+        thread.start()
+        time.sleep(0.05)
+        pool.release(held)
+        thread.join(2.0)
+        self.assertEqual(handed, [held])
+
+    def test_stats_report_what_is_in_use(self):
+        pool, _ = self.pool(size=3)
+        connection = pool.acquire()
+        self.assertEqual(pool.stats()["in_use"], 1)
+        self.assertEqual(pool.stats()["created"], 1)
+        pool.release(connection)
+        self.assertEqual(pool.stats()["in_use"], 0)
+
+    def test_closing_the_pool_closes_idle_connections_and_refuses_new_ones(self):
+        pool, created = self.pool(size=2)
+        connection = pool.acquire()
+        pool.release(connection)
+        pool.close()
+        self.assertTrue(created[0].closed)
+        with self.assertRaises(RuntimeError):
+            pool.acquire()
+
+
+class LeaseTests(unittest.TestCase):
+    """A transaction pins one connection, so a pool of size one cannot deadlock."""
+
+    def repository(self, pool):
+        repository = object.__new__(PostgresRepository)
+        repository._lock = threading.RLock()
+        repository._local = threading.local()
+        repository._connections = pool
+        repository._transaction_depth = 0
+        return repository
+
+    def pool(self):
+        from lares.postgres import _ConnectionPool as Pool
+
+        return Pool(FakeConnection, 1, 0.05)
+
+    def test_nested_leases_inside_a_transaction_reuse_the_pinned_connection(self):
+        repository = self.repository(self.pool())
+        with repository._transaction_scope() as connection:
+            with repository._lease() as inner:
+                self.assertIs(inner, connection)
+        self.assertEqual(repository._connections.stats()["in_use"], 0)
+
+    def test_the_pin_is_released_when_the_block_raises(self):
+        repository = self.repository(self.pool())
+        with self.assertRaises(ValueError):
+            with repository._transaction_scope():
+                raise ValueError("boom")
+        self.assertEqual(repository._connections.stats()["in_use"], 0)
+        self.assertIsNone(getattr(repository._local, "connection", None))
+
+    def test_a_second_transaction_after_the_first_still_gets_a_connection(self):
+        repository = self.repository(self.pool())
+        for _ in range(3):
+            with repository._transaction_scope():
+                pass
+        self.assertEqual(repository._connections.stats()["in_use"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

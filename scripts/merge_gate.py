@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""The ``merge-gate`` status check (#351).
+
+Reads one pull request through the REST API and evaluates the five rules from
+the ruleset draft: seats, security anchor, Owner row, review ordering, state.
+Exit 0 only when all five pass; the last printed line is
+``MERGE-GATE PASS at <sha>`` or ``MERGE-GATE FAIL at <sha>``.
+
+    GITHUB_TOKEN=... python3 scripts/merge_gate.py --repo owner/name --pr 123
+
+The API reader is injectable (``fetcher``) so the tests never touch network.
+Every payload the rules read is validated first: a missing or unparseable
+required field is a FAIL, never a silently skipped item.
+
+The workflow that runs this file checks it out from the pull request's
+**base commit** (``.github/workflows/merge-gate.yml``), never from the merge
+ref: that commit supplies both this file and ``.github/agent/review-policy.json``,
+so a pull request that edits the gate is still evaluated by a copy it cannot
+edit. What the base checkout does not close is the workflow body itself: a
+pull request can keep the job name and replace the job with a step that exits
+0, so the required context reports success without this file running at all.
+Closing that needs the job definition to come from a trusted ref (the ruleset
+side), which is recorded in ``docs/OPERATIONS.md`` rather than waived here.
+The tier's seat count comes from ``review-policy.json`` at the base commit
+(``MERGE_GATE_POLICY`` overrides the path); the label defaults apply when the
+file is absent.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import re
+import sys
+import urllib.request
+
+BASE = "https://api.github.com"
+SHA = re.compile(r"^[0-9a-f]{40}$")
+# Two documented Owner-row forms: the delegated one and the canonical §11.16 one.
+OWNER_ROW = re.compile(r"^Owner approval — ([0-9a-f]{40})(?: — by | at )")
+# Only an explicit clearance clears a sensitive area. "Security: BLOCKED",
+# "Security: reviewed …" and every other phrasing stay FAIL.
+SECURITY_CLEAR = re.compile(r"^Security:\s*(?:no blocker|CLEAR)\b", re.IGNORECASE)
+SENSITIVE = {"area:security", "area:auth", "area:secrets", "area:deploy"}
+# A review only counts from an identity that has write access to this repo.
+# COLLABORATOR is the association the review account carries here (HugoXK-bot);
+# random contributors arrive as CONTRIBUTOR/NONE and never count.
+ALLOWED = {"OWNER", "MEMBER", "COLLABORATOR"}
+ALLOWLIST = {name for name in os.environ.get("MERGE_GATE_ALLOWLIST", "").split(",") if name}
+# The Owner row is stricter than a review: the repo owner, or an explicitly
+# named Chief/Owner login. A member with write access cannot write it.
+OWNER_LOGINS = {
+    name for name in os.environ.get("MERGE_GATE_OWNER_LOGINS", "").split(",") if name
+}
+# The documented risk labels, matched case-sensitively. Anything else is an
+# undecidable tier, not a T1/T2 default. The value is the number of declared
+# seats the tier needs; a base-ref policy may raise or lower it.
+RISK_TIERS = {"risk:T1": 1, "risk:T2": 1, "risk:T3": 2}
+# A review body states its seat ("Seat: 1 of 2 (Lares Review Lead)") and who
+# wrote it ("Reviewer: HugoXK-bot"); both accounts here share one login, so the
+# declared seat is what a second T3 seat is counted by.
+SEAT = re.compile(r"(?im)^\s*Seat:\s*(\d+)\s+of\s+(\d+)\b")
+REVIEWER = re.compile(r"(?im)^\s*Reviewer:\s*(.+?)\s*$")
+# The body is the immutable half of a review: `commit_id` can move to a newer
+# commit, a `Verdict: … at <sha>` line cannot.
+VERDICT_AT = re.compile(r"(?im)^\s*Verdict:.*?\bat\s+([0-9a-f]{40})\b")
+POLICY_DEFAULT = ".github/agent/review-policy.json"
+
+
+class ConfigError(Exception):
+    """A run that cannot start (no token), as opposed to a bad payload."""
+
+
+def policy_logins(policy):
+    if not policy:
+        return set()
+    return {login for login in policy.get("seatLogins") or [] if login}
+
+
+def authorised(item, policy=None):
+    """True only for a repo owner/member/collaborator or an explicit allowlist."""
+    user = item.get("user") or {}
+    if item.get("author_association") in ALLOWED:
+        return True
+    login = user.get("login")
+    return bool(login) and (login in ALLOWLIST or login in policy_logins(policy))
+
+
+def owner_authorised(item):
+    """The Owner row is written by the repo owner or a named Owner/Chief login."""
+    login = str((item.get("user") or {}).get("login") or "")
+    if item.get("author_association") == "OWNER":
+        return True
+    return bool(login) and login in OWNER_LOGINS
+
+
+def load_policy(path, required=False):
+    """The base-ref review policy, or ``None`` when the repo carries none."""
+    if not path:
+        return None
+    file = pathlib.Path(path)
+    if not file.exists():
+        if required:
+            raise ValueError(f"policy {path}: not found")
+        return None
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"policy {path}: unreadable ({exc})") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"policy {path}: not a JSON object")
+    if "t3Seats" in data:
+        seats = data["t3Seats"]
+        if isinstance(seats, bool) or not isinstance(seats, int) or seats < 1:
+            raise ValueError(f"policy {path}: t3Seats must be a positive integer")
+    if "seatLogins" in data:
+        logins = data["seatLogins"]
+        if not isinstance(logins, list) or not all(
+            isinstance(login, str) and login.strip() for login in logins
+        ):
+            raise ValueError(f"policy {path}: seatLogins must be a list of logins")
+    return data
+
+
+def http_json(url, token):
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "lares-merge-gate",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response), response.headers.get("Link", "")
+
+
+def rest_fetcher(token):
+    """A function ``path -> payload`` that follows ``Link: rel="next"``."""
+
+    def fetch(path):
+        url = f"{BASE}{path}?per_page=100"
+        payload, link = http_json(url, token)
+        if not isinstance(payload, list):
+            return payload
+        items = list(payload)
+        while 'rel="next"' in link:
+            url = link.split("<", 1)[1].split(">", 1)[0]
+            payload, link = http_json(url, token)
+            items.extend(payload)
+        return items
+
+    return fetch
+
+
+def collect(fetch, repo, number):
+    """The four payloads every rule reads (the head commit dates the reviews)."""
+    pr = fetch(f"/repos/{repo}/pulls/{number}")
+    head = None
+    if isinstance(pr, dict) and isinstance(pr.get("head"), dict):
+        candidate = pr["head"].get("sha")
+        if isinstance(candidate, str) and SHA.fullmatch(candidate):
+            head = candidate
+    commit = fetch(f"/repos/{repo}/commits/{head}") if head else {}
+    return (
+        pr,
+        commit,
+        fetch(f"/repos/{repo}/pulls/{number}/reviews"),
+        fetch(f"/repos/{repo}/issues/{number}/comments"),
+    )
+
+
+def _text(item, key, where):
+    value = item.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{where}: missing {key}")
+    return value
+
+
+def _sha(item, key, where):
+    value = _text(item, key, where)
+    if not SHA.fullmatch(value):
+        raise ValueError(f"{where}: {key} is not a full 40-hex commit sha")
+    return value
+
+
+def _parse_time(value, where, key):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{where}: missing {key}")
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{where}: unparseable {key} {value!r}") from exc
+
+
+def review_time(item, where="review"):
+    """A review's ``submitted_at``; there is no fallback to ``created_at``."""
+    return _parse_time(item.get("submitted_at"), where, "submitted_at")
+
+
+def comment_time(item, where="comment"):
+    """A comment's ``created_at``."""
+    return _parse_time(item.get("created_at"), where, "created_at")
+
+
+def commit_time(commit):
+    """The head commit's committer date; a review predating it is not at head."""
+    if not isinstance(commit, dict):
+        raise ValueError("head commit payload is not an object")
+    _sha(commit, "sha", "head commit")
+    block = commit.get("commit")
+    if not isinstance(block, dict):
+        raise ValueError("head commit: missing commit")
+    committer = block.get("committer")
+    if not isinstance(committer, dict):
+        raise ValueError("head commit: missing commit.committer")
+    return _parse_time(committer.get("date"), "head commit", "commit.committer.date")
+
+
+def _login(item, where):
+    user = item.get("user")
+    if not isinstance(user, dict):
+        raise ValueError(f"{where}: missing user")
+    if not isinstance(user.get("login"), str) or not user["login"].strip():
+        raise ValueError(f"{where}: missing user.login")
+    return user["login"]
+
+
+def validate(pr, commit, reviews, comments):
+    """Fail closed on a payload the rules cannot read, before any rule runs."""
+    if not isinstance(pr, dict):
+        raise ValueError("pull request payload is not an object")
+    head = pr.get("head")
+    if not isinstance(head, dict):
+        raise ValueError("pull request: missing head")
+    _sha(head, "sha", "pull request head")
+    labels = pr.get("labels")
+    if not isinstance(labels, list):
+        raise ValueError("pull request: missing labels")
+    for index, label in enumerate(labels):
+        if not isinstance(label, dict):
+            raise ValueError(f"label[{index}]: not an object")
+        if not isinstance(label.get("name"), str) or not label["name"].strip():
+            raise ValueError(f"label[{index}]: missing name")
+    for key in ("draft", "merged"):
+        if not isinstance(pr.get(key), bool):
+            raise ValueError(f"pull request: {key} is not a boolean")
+    commit_time(commit)
+    if commit.get("sha") != head["sha"]:
+        raise ValueError("head commit: sha does not match the pull request head")
+    if not isinstance(reviews, list):
+        raise ValueError("reviews payload is not a list")
+    for index, item in enumerate(reviews):
+        where = f"review[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where}: not an object")
+        _text(item, "state", where)
+        _sha(item, "commit_id", where)
+        review_time(item, where)
+        _login(item, where)
+    if not isinstance(comments, list):
+        raise ValueError("comments payload is not a list")
+    for index, item in enumerate(comments):
+        where = f"comment[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where}: not an object")
+        _text(item, "body", where)
+        comment_time(item, where)
+        _login(item, where)
+
+
+def labels_of(pr):
+    return {label["name"] for label in pr.get("labels") or []}
+
+
+def tier_of(labels):
+    """The single documented risk tier, or ``None`` when it is undecidable."""
+    risk = sorted(name for name in labels if name.startswith("risk:"))
+    if len(risk) != 1 or risk[0] not in RISK_TIERS:
+        return None, risk
+    return risk[0], risk
+
+
+def seats_required(tier, policy):
+    """The tier's seat count: the base-ref policy, else the documented default."""
+    if tier == "risk:T3" and policy and "t3Seats" in policy:
+        return policy["t3Seats"]
+    return RISK_TIERS[tier]
+
+
+def binds_head(review, sha, head_time):
+    """A review counts at the head only when its own bytes agree with it.
+
+    ``commit_id`` is mutable: #419's review ``6206078185`` was submitted for
+    ``57437af`` and now reports ``c7a4afee``. The body's ``Verdict: … at <sha>``
+    line is not mutable, and a review cannot predate the commit it reviews.
+    """
+    if review.get("commit_id") != sha:
+        return False
+    claimed = VERDICT_AT.search(review.get("body") or "")
+    if claimed and claimed.group(1) != sha:
+        return False
+    return review_time(review) >= head_time
+
+
+def approved_at(reviews, sha, head_time, policy=None):
+    return [
+        r for r in reviews
+        if r.get("state") == "APPROVED"
+        and authorised(r, policy)
+        and binds_head(r, sha, head_time)
+    ]
+
+
+def changes_at(reviews, sha, head_time, policy=None):
+    """Only an authorised reviewer can pin a PR red."""
+    return [
+        r for r in reviews
+        if r.get("state") == "CHANGES_REQUESTED"
+        and authorised(r, policy)
+        and binds_head(r, sha, head_time)
+    ]
+
+
+def declared_seat(review):
+    """The seat a review declares, or ``None`` when it declares none."""
+    body = review.get("body") or ""
+    match = SEAT.search(body)
+    if match:
+        return f"seat {int(match.group(1))} of {int(match.group(2))}"
+    match = REVIEWER.search(body)
+    if match:
+        return "reviewer " + " ".join(match.group(1).split()).lower()
+    return None
+
+
+def seat_identities(reviews, need):
+    """Distinct seats: one per account, or per declared seat when a tier needs two.
+
+    This repo's review accounts share a login (HugoXK-bot), so a T3 PR's two
+    seats are declared in the verdict body (`Seat: 1 of 2`, `Seat: 2 of 2`)
+    rather than by two different logins. Declarations only split seats inside
+    one account; two different accounts always count as two.
+    """
+    seats = set()
+    for review in reviews:
+        login = (review.get("user") or {}).get("login")
+        declared = declared_seat(review) if need > 1 else None
+        seats.add(f"{login}|{declared}" if declared else login)
+    return seats
+
+
+def owner_row(comments, sha, policy=None):
+    for comment in comments:
+        if not authorised(comment, policy) or not owner_authorised(comment):
+            continue
+        match = OWNER_ROW.match(comment.get("body") or "")
+        if match and match.group(1) == sha:
+            return comment
+    return None
+
+
+def security_state(comments, sha, policy=None):
+    """The head's Security state: ``True`` clearance, ``False`` veto, ``None`` unset.
+
+    Every authorised ``Security:`` comment that names the head sets the state:
+    a clearance form sets it true, a veto (``BLOCKED``) or an unrecognised
+    phrasing sets it false, ``Security: void`` clears it back to unset when it
+    names the head or names no sha. A comment about another sha is ignored, and
+    so is a void about another sha: a head-bound veto cannot be erased by a
+    comment that does not name the head (#455). A full sha names the head
+    exactly; a shorter 7+ hex prefix counts as naming it too when it carries a
+    hex letter, so dates and plain numbers do not read as shas. This is the one
+    body parser; R2 uses the tri-state so "no Security judgement" and "Security
+    said no" cannot be read as the same answer (#455).
+    """
+    # One token scan for both paths. A 40-hex token names a commit exactly; a
+    # 7-39 hex prefix names one only when it carries a hex letter, so dates and
+    # plain numbers do not read as shas. 12-hex prefixes are this repo's review
+    # convention, so clearance and veto rows written at one must still count.
+    token = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
+    head = sha.lower()
+    state = None
+    for comment in sorted(comments, key=lambda item: comment_time(item)):
+        if not authorised(comment, policy):
+            continue
+        body = (comment.get("body") or "").strip()
+        if not body.startswith("Security:"):
+            continue
+        tokens = [tok for tok in token.findall(body.lower())
+                  if len(tok) == 40 or re.search(r"[a-f]", tok)]
+        named = any(head.startswith(tok) for tok in tokens)
+        if "Security: void" in body:
+            # A void is head-scoped like every other form: one that names
+            # another sha must not erase a head-bound veto. A bare void names no
+            # head, so it still clears the state.
+            if named or not tokens:
+                state = None
+            continue
+        if not named:
+            continue
+        state = bool(SECURITY_CLEAR.match(body))
+    return state
+
+
+def security_anchor(comments, sha, policy=None):
+    """True only for an explicit, un-voided clearance from an authorised account."""
+    return security_state(comments, sha, policy) is True
+
+
+def evaluate(pr, commit, reviews, comments, policy=None):
+    """Return ``[(ok, rule, reason), ...]`` for the five rules."""
+    validate(pr, commit, reviews, comments)
+    head = pr["head"]["sha"]
+    head_time = commit_time(commit)
+    labels = labels_of(pr)
+    tier, risk = tier_of(labels)
+    t3 = tier == "risk:T3"
+    out = []
+
+    if tier is None:
+        detail = ", ".join(risk) if risk else "no risk:* label"
+        out.append((False, "R1 seats", f"tier undecidable ({detail})"))
+    else:
+        need = seats_required(tier, policy)
+        approvals_at_head = approved_at(reviews, head, head_time, policy)
+        seats = seat_identities(approvals_at_head, need)
+        out.append((len(seats) >= need, "R1 seats",
+                    f"{len(seats)} distinct authorised APPROVED at head (need {need})"))
+
+    sensitive = bool(labels & SENSITIVE)
+    security = security_state(comments, head, policy)
+    if "security-block" in labels:
+        # A stale label must not be read as clearance, and a clearance line
+        # cannot outvote it: only removing the label clears this route (#455).
+        out.append((False, "R2 security",
+                    "security-block is set: fails until the label is removed"))
+    elif security is False:
+        # The window between posting Security's veto and someone applying the
+        # label: the comment alone already blocks, at any tier and area (#455).
+        out.append((False, "R2 security",
+                    "Security: BLOCKED (or an unrecognised Security: form) at the head"))
+    elif t3 and sensitive:
+        out.append((bool(security), "R2 security",
+                    "explicit Security: clearance at the head" if security
+                    else "no explicit, un-voided Security: clearance at the head"))
+    else:
+        out.append((True, "R2 security", "n/a (not T3 + sensitive area)"))
+
+    if t3:
+        row = owner_row(comments, head, policy)
+        out.append((bool(row), "R3 owner",
+                    "Owner row at the head from the repo owner" if row
+                    else "no 'Owner approval — <head> — by|at ' comment from the Owner"))
+    else:
+        out.append((True, "R3 owner", "n/a (not risk:T3)"))
+
+    changes = changes_at(reviews, head, head_time, policy)
+    approvals = approved_at(reviews, head, head_time, policy)
+    if changes and approvals:
+        newest = max(review_time(r) for r in approvals)
+        fresh = [r for r in changes if review_time(r) > newest]
+        out.append((not fresh, "R4 ordering",
+                    f"{len(fresh)} CHANGES_REQUESTED after the newest approval"
+                    if fresh else "no change request after the newest approval"))
+    elif changes:
+        out.append((False, "R4 ordering",
+                    f"{len(changes)} CHANGES_REQUESTED at head with no approval"))
+    else:
+        out.append((True, "R4 ordering", "no CHANGES_REQUESTED at head"))
+
+    if pr["merged"]:
+        out.append((True, "R5 state", "n/a (merged; nothing left to gate)"))
+    else:
+        missing = "state:merge-ready" not in labels
+        held = "state:hold" in labels
+        draft = pr["draft"]
+        ok = not (draft or missing or held)
+        reason = "draft" if draft else ""
+        reason += ("; missing state:merge-ready" if missing else "")
+        reason += ("; state:hold" if held else "")
+        out.append((ok, "R5 state", reason or "ready, not held, not draft"))
+    return out
+
+
+def main(argv=None, fetcher=None):
+    parser = argparse.ArgumentParser(description="Evaluate the five merge-gate rules.")
+    parser.add_argument("--repo", required=True, help="owner/name")
+    parser.add_argument("--pr", required=True, type=int)
+    parser.add_argument("--policy", help=f"review-policy.json path (default {POLICY_DEFAULT})")
+    args = parser.parse_args(argv)
+    try:
+        fetch = fetcher
+        if fetch is None:
+            token = os.environ.get("GITHUB_TOKEN")
+            if not token:
+                raise ConfigError("GITHUB_TOKEN is not set")
+            fetch = rest_fetcher(token)
+        explicit = args.policy or os.environ.get("MERGE_GATE_POLICY")
+        policy = load_policy(explicit or POLICY_DEFAULT, required=bool(explicit))
+        pr, commit, reviews, comments = collect(fetch, args.repo, args.pr)
+        results = evaluate(pr, commit, reviews, comments, policy)
+        head = pr["head"]["sha"]
+    except ConfigError as exc:
+        print(f"FAIL R0 config: {exc}")
+        print("MERGE-GATE FAIL at unknown (config)")
+        return 1
+    except ValueError as exc:
+        print(f"FAIL R0 input: {exc}")
+        print("MERGE-GATE FAIL at unknown (invalid payload)")
+        return 1
+    except Exception as exc:  # noqa: BLE001 - a gate must fail closed
+        print(f"FAIL R0 api: {type(exc).__name__}: {exc}")
+        print(f"MERGE-GATE FAIL at unknown ({type(exc).__name__})")
+        return 1
+    for ok, rule, reason in results:
+        print(f"{'PASS' if ok else 'FAIL'} {rule}: {reason}")
+    passed = all(ok for ok, _, _ in results)
+    print(f"MERGE-GATE {'PASS' if passed else 'FAIL'} at {head}")
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

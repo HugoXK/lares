@@ -1,0 +1,3113 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Lares API",
+    "version": "0.1.0",
+    "description": "Agent-native AI companions that remember, live, and stay themselves."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8787",
+      "description": "Local reference"
+    }
+  ],
+  "tags": [
+    {
+      "name": "system"
+    },
+    {
+      "name": "auth"
+    },
+    {
+      "name": "characters"
+    },
+    {
+      "name": "conversations"
+    },
+    {
+      "name": "memories"
+    },
+    {
+      "name": "relationships"
+    },
+    {
+      "name": "proactive"
+    },
+    {
+      "name": "events"
+    },
+    {
+      "name": "billing"
+    },
+    {
+      "name": "moderation"
+    },
+    {
+      "name": "admin"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/v1/retrieve": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Retrieve scored relics",
+        "description": "Ranks the character's active relics for a query and returns scored items plus a public citation projection. Read-only: it writes no retrieval event and accepts a budget in tokens (4 characters per token).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrieveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Scored relics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetrieveResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/safety/screen": {
+      "post": {
+        "tags": [
+          "safety"
+        ],
+        "summary": "Screen text against the active policy",
+        "description": "Runs the same baseline policy as the chat path. Read-only: it writes no moderation log. ``action`` is allow, support (self-harm: answer with resources), or block.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScreenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Policy verdict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScreenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Liveness and counts",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Readiness check",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Ready"
+          },
+          "503": {
+            "description": "Not ready"
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Prometheus metrics",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Prometheus text"
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "This document",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OpenAPI document"
+          }
+        }
+      }
+    },
+    "/v1/auth/session": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Exchange an authenticated principal for an HMAC-signed session token",
+        "description": "The caller must already authenticate with the static operator token, a valid session, or an OIDC token. A member may only reissue for its own subject in its own tenant with roles it already holds. An admin or static operator may issue for another tenant or subject; every privileged issuance is recorded as an auth.session.issued audit event.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "user_id"
+                ],
+                "properties": {
+                  "user_id": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Required; may only differ from the caller's subject for an admin/static principal."
+                  },
+                  "tenant_id": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "description": "Defaults to the authenticated principal's tenant; a member may only use its own tenant."
+                  },
+                  "roles": {
+                    "description": "A list of roles or a single role string; a string is normalized to a list.",
+                    "maxItems": 5,
+                    "oneOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "member",
+                            "admin"
+                          ]
+                        }
+                      },
+                      {
+                        "type": "string",
+                        "enum": [
+                          "member",
+                          "admin"
+                        ]
+                      }
+                    ],
+                    "default": [
+                      "member"
+                    ]
+                  },
+                  "ttl": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 2592000,
+                    "default": 86400
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Session issued"
+          },
+          "400": {
+            "description": "Invalid request or auth_not_configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant, subject, or role escalation denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/auth/me": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Current authenticated principal",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The principal behind the bearer token"
+          }
+        }
+      }
+    },
+    "/v1/admin/stats": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Repository statistics for operators",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Counts per repository section"
+          }
+        }
+      }
+    },
+    "/v1/characters": {
+      "get": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "List Lares",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Create a Lar",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CharacterInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "400": {
+            "description": "Invalid body"
+          }
+        }
+      }
+    },
+    "/v1/characters/{characterId}": {
+      "get": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Character summary",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CharacterDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/v1/characters/{characterId}/memories": {
+      "get": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "List relics",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "all"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Write one relic with turn provenance",
+        "description": "``source_turn_id`` is required: a relic without a real turn would corrupt provenance, so a missing turn is a 400. Records one memory_write decision when the repository accepts the write.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "text",
+                  "source_turn_id"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "fact",
+                      "event",
+                      "preference",
+                      "promise",
+                      "relationship"
+                    ]
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "source_turn_id": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2147483647
+                      },
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    ],
+                    "description": "Required. Turn number, or <conversation>:<turn>, or a user-message id."
+                  },
+                  "source_id": {
+                    "type": "string",
+                    "description": "Optional message or span id."
+                  },
+                  "branch": {
+                    "type": "string",
+                    "default": "main"
+                  },
+                  "user_id": {
+                    "type": "string",
+                    "default": "keeper"
+                  },
+                  "importance": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0.5
+                  },
+                  "confidence": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0.8
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Written relic",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryWriteResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/conversations": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "List conversations",
+        "parameters": [
+          {
+            "name": "character_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Start a conversation",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "character_id"
+                ],
+                "properties": {
+                  "character_id": {
+                    "type": "string"
+                  },
+                  "user_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/v1/conversations/{conversationId}": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Conversation summary",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/v1/conversations/{conversationId}/messages": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Message history",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Send a message",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Reply",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatReply"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Policy blocked"
+          },
+          "402": {
+            "description": "Budget exhausted (quota_exceeded)"
+          }
+        }
+      }
+    },
+    "/v1/conversations/{conversationId}/regenerate": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Regenerate the last assistant reply",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Regenerated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatReply"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Budget exhausted (quota_exceeded)"
+          }
+        }
+      }
+    },
+    "/v1/conversations/{conversationId}/branch": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Fork a branch",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Branch created"
+          }
+        }
+      }
+    },
+    "/v1/conversations/{conversationId}/rollback": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Rollback to a turn",
+        "parameters": [
+          {
+            "name": "conversationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "to_turn"
+                ],
+                "properties": {
+                  "to_turn": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rolled back"
+          }
+        }
+      }
+    },
+    "/v1/memories/{memoryId}": {
+      "patch": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Correct a relic",
+        "parameters": [
+          {
+            "name": "memoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Corrected"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Tombstone a relic",
+        "parameters": [
+          {
+            "name": "memoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tombstoned"
+          }
+        }
+      }
+    },
+    "/v1/relationships/{characterId}": {
+      "get": {
+        "tags": [
+          "relationships"
+        ],
+        "summary": "Affinity and level",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "default": "keeper"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/v1/proactive/decide": {
+      "post": {
+        "tags": [
+          "proactive"
+        ],
+        "summary": "Run the proactive policy",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProactiveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decision"
+          }
+        }
+      }
+    },
+    "/v1/proactive": {
+      "get": {
+        "tags": [
+          "proactive"
+        ],
+        "summary": "Decision history",
+        "parameters": [
+          {
+            "name": "character_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          }
+        }
+      }
+    },
+    "/v1/events": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Life-log events",
+        "description": "The auth.session.issued event class is visible only to static/local operator principals.",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          }
+        }
+      }
+    },
+    "/v1/billing/subscribe": {
+      "post": {
+        "tags": [
+          "billing"
+        ],
+        "summary": "Set a subscription",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "user_id",
+                  "plan"
+                ],
+                "properties": {
+                  "user_id": {
+                    "type": "string"
+                  },
+                  "plan": {
+                    "type": "string",
+                    "enum": [
+                      "free",
+                      "plus",
+                      "pro"
+                    ]
+                  },
+                  "duration_days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 3650
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Subscribed"
+          }
+        }
+      }
+    },
+    "/v1/billing/coins": {
+      "post": {
+        "tags": [
+          "billing"
+        ],
+        "summary": "Record a coin purchase",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "user_id",
+                  "amount"
+                ],
+                "properties": {
+                  "user_id": {
+                    "type": "string"
+                  },
+                  "amount": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 10000
+                  },
+                  "sku": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Recorded"
+          }
+        }
+      }
+    },
+    "/v1/billing/subscription/{userId}": {
+      "get": {
+        "tags": [
+          "billing"
+        ],
+        "summary": "Subscription and transactions",
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/v1/moderation/report": {
+      "post": {
+        "tags": [
+          "moderation"
+        ],
+        "summary": "Report content",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "content_type"
+                ],
+                "properties": {
+                  "content_type": {
+                    "type": "string",
+                    "enum": [
+                      "message",
+                      "user",
+                      "character",
+                      "profile"
+                    ]
+                  },
+                  "content_id": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "maxLength": 2000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Received"
+          }
+        }
+      }
+    },
+    "/v1/moderation/block": {
+      "post": {
+        "tags": [
+          "moderation"
+        ],
+        "summary": "Block a target",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "user_id",
+                  "target_id"
+                ],
+                "properties": {
+                  "user_id": {
+                    "type": "string"
+                  },
+                  "target_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Blocked"
+          }
+        }
+      }
+    },
+    "/v1/moderation/logs": {
+      "get": {
+        "tags": [
+          "moderation"
+        ],
+        "summary": "Moderation log",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          }
+        }
+      }
+    },
+    "/v1/memories/{memoryId}/pin": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Pin a relic (pinned relics never decay)",
+        "parameters": [
+          {
+            "name": "memoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pinned relic"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/v1/memories/{memoryId}/unpin": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Unpin a relic",
+        "parameters": [
+          {
+            "name": "memoryId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unpinned relic"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/v1/memories/bulk/preview": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Preview a bulk patch or delete and sign a confirmation token",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "operation",
+                  "ids"
+                ],
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "patch",
+                      "delete"
+                    ]
+                  },
+                  "ids": {
+                    "type": "array",
+                    "maxItems": 400,
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "patch": {
+                    "type": "object",
+                    "properties": {
+                      "text": {
+                        "type": "string",
+                        "maxLength": 8000
+                      },
+                      "importance": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1
+                      },
+                      "pinned": {
+                        "type": "boolean"
+                      }
+                    }
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "user_profile",
+                      "character",
+                      "conversation",
+                      "world"
+                    ],
+                    "description": "Optional scope narrowing the selection (#465). Ids outside it are reported in `skipped` exactly like invisible ids; a scope never widens what the caller could already select."
+                  },
+                  "scope_id": {
+                    "type": "string",
+                    "nullable": true,
+                    "description": "Optional scope id paired with `scope` (#465). Must be a non-empty string of at most 256 characters with no surrounding whitespace."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Matched rows, samples, diffs and a token that expires in 300s"
+          },
+          "400": {
+            "description": "Bad operation, ids or patch keys"
+          }
+        }
+      }
+    },
+    "/v1/memories/bulk": {
+      "patch": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Apply a previewed bulk patch",
+        "description": "Verifies the signed preview token, re-reads every pinned id, and applies the patch in one transaction. Any row whose state changed since the preview returns 409 preview_stale and nothing is written.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "token"
+                ],
+                "properties": {
+                  "token": {
+                    "type": "string",
+                    "description": "The c1. confirmation token the preview returned."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Per-id results (updated for patch, deleted or not_found for delete) plus token_replay_safe: replaying the token cannot apply twice (a delete converges on not_found; a patch reports preview_stale)."
+          },
+          "400": {
+            "description": "invalid_token: the token is missing, malformed, or minted for another operation."
+          },
+          "403": {
+            "description": "invalid_token: the token was minted for another tenant or principal."
+          },
+          "409": {
+            "description": "preview_stale: at least one previewed row changed; nothing was written."
+          },
+          "410": {
+            "description": "preview_expired: the confirmation window has closed."
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Apply a previewed bulk delete",
+        "description": "Same one-transaction contract as the patch path. Rows are tombstoned with a 24h undo token; replaying the same token converges with not_found for rows that are already gone.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "token"
+                ],
+                "properties": {
+                  "token": {
+                    "type": "string",
+                    "description": "The c1. confirmation token the preview returned."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Per-id results (updated for patch, deleted or not_found for delete) plus token_replay_safe: replaying the token cannot apply twice (a delete converges on not_found; a patch reports preview_stale)."
+          },
+          "400": {
+            "description": "invalid_token: the token is missing, malformed, or minted for another operation."
+          },
+          "403": {
+            "description": "invalid_token: the token was minted for another tenant or principal."
+          },
+          "409": {
+            "description": "preview_stale: at least one previewed row changed; nothing was written."
+          },
+          "410": {
+            "description": "preview_expired: the confirmation window has closed."
+          }
+        }
+      }
+    },
+    "/v1/memories/forget-topic/preview": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Preview a semantic forget-topic cluster",
+        "description": "Scores the active relics selected by the optional character/scope filter against the topic (token overlap, plus embeddings when stored), returns bounded samples with the score breakdown, and signs the exact id list and state hashes. Nothing is deleted until the token is confirmed.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "topic"
+                ],
+                "properties": {
+                  "topic": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "selector": {
+                    "type": "object",
+                    "description": "Filter for the relics the topic match may sweep. Only the documented keys are accepted; any other key is 400 bad_request. The status is always forced to active.",
+                    "additionalProperties": false,
+                    "properties": {
+                      "character_id": {
+                        "type": "string",
+                        "description": "Restrict the pool to one character's relics."
+                      },
+                      "scope": {
+                        "type": "string",
+                        "enum": [
+                          "user_profile",
+                          "character",
+                          "conversation",
+                          "world"
+                        ],
+                        "description": "Only relics in this scope."
+                      },
+                      "scope_id": {
+                        "type": "string",
+                        "description": "Only relics owned by this scope id."
+                      },
+                      "text_contains": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "Case-insensitive substring filter."
+                      },
+                      "pinned": {
+                        "type": "boolean",
+                        "description": "Only pinned (or only unpinned) relics."
+                      },
+                      "kinds": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Only these memory kinds."
+                      },
+                      "branch": {
+                        "type": "string",
+                        "description": "Only relics on this branch."
+                      }
+                    }
+                  },
+                  "threshold": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "exclude_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 200,
+                    "description": "Per-item opt-out: matched ids to leave untouched."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Signed topic preview"
+          }
+        }
+      }
+    },
+    "/v1/memories/forget-topic": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Delete the confirmed forget-topic cluster",
+        "description": "Verifies the signed preview token and soft-deletes only the ids it pinned, returning the same per-id results and undo token as a bulk delete.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "topic",
+                  "confirmation_token"
+                ],
+                "properties": {
+                  "topic": {
+                    "type": "string"
+                  },
+                  "selector": {
+                    "type": "object",
+                    "description": "Filter for the relics the topic match may sweep. Only the documented keys are accepted; any other key is 400 bad_request. The status is always forced to active.",
+                    "additionalProperties": false,
+                    "properties": {
+                      "character_id": {
+                        "type": "string",
+                        "description": "Restrict the pool to one character's relics."
+                      },
+                      "scope": {
+                        "type": "string",
+                        "enum": [
+                          "user_profile",
+                          "character",
+                          "conversation",
+                          "world"
+                        ],
+                        "description": "Only relics in this scope."
+                      },
+                      "scope_id": {
+                        "type": "string",
+                        "description": "Only relics owned by this scope id."
+                      },
+                      "text_contains": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "Case-insensitive substring filter."
+                      },
+                      "pinned": {
+                        "type": "boolean",
+                        "description": "Only pinned (or only unpinned) relics."
+                      },
+                      "kinds": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Only these memory kinds."
+                      },
+                      "branch": {
+                        "type": "string",
+                        "description": "Only relics on this branch."
+                      }
+                    }
+                  },
+                  "threshold": {
+                    "type": "number"
+                  },
+                  "exclude_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Must match the preview for the token hash to verify."
+                  },
+                  "confirmation_token": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Per-id delete results with undo token"
+          },
+          "403": {
+            "description": "Invalid or mismatched confirmation"
+          },
+          "410": {
+            "description": "Confirmation expired"
+          }
+        }
+      }
+    },
+    "/v1/memories/undo": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Undo a soft delete inside the 24-hour window",
+        "description": "Restores every tombstone carrying the token inside the 24-hour window, one row at a time. The response reports each row as restored, expired, or failed; a failed row stays tombstoned and can be retried with the same token. When nothing was restored the answer is 410 undo_expired (all expired) or 500 undo_failed (every restorable row failed), with the ids, per-row results, and an audit decision id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "undo_token"
+                ],
+                "properties": {
+                  "undo_token": {
+                    "type": "string",
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Per-row results (restored / expired / failed) and the decision id."
+          },
+          "410": {
+            "description": "undo_expired with the expired ids and per-row results."
+          },
+          "500": {
+            "description": "undo_failed: every restorable row failed; failed_ids and per-row results are returned."
+          }
+        }
+      }
+    },
+    "/v1/memories/do-not-remember": {
+      "get": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "List the caller's do-not-remember rules",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 200
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Patterns"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Add a do-not-remember rule",
+        "description": "Stores a bounded, normalized rule for the caller and checks it at write admission. A broad rule is accepted with a warning; it never blocks the user from creating it.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "pattern"
+                ],
+                "properties": {
+                  "pattern": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "reason": {
+                    "type": "string",
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored rule and optional warning"
+          }
+        }
+      }
+    },
+    "/v1/memories/do-not-remember/{patternId}": {
+      "delete": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Remove a do-not-remember rule",
+        "parameters": [
+          {
+            "name": "patternId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed"
+          },
+          "404": {
+            "description": "Pattern not found for this caller"
+          }
+        }
+      }
+    },
+    "/v1/dsar/{userId}/export": {
+      "get": {
+        "tags": [
+          "dsar"
+        ],
+        "summary": "Export all stored data for a user (GDPR art. 15)",
+        "description": "Owner or admin only.",
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Data bundle"
+          },
+          "403": {
+            "description": "Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/dsar/{userId}/erase": {
+      "post": {
+        "tags": [
+          "dsar"
+        ],
+        "summary": "Hard-delete all stored data for a user (GDPR art. 17)",
+        "description": "Owner or admin only. The erase audit event survives.",
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Erasure counts"
+          },
+          "403": {
+            "description": "Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/turns/{turnId}/trace": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Read one turn's local provenance trace",
+        "description": "turnId is the composite <conversationId>:<turn>. Spans carry redacted attributes only; prompt text is represented by a SHA-256 digest and a redacted preview.",
+        "parameters": [
+          {
+            "name": "turnId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Turn trace"
+          },
+          "404": {
+            "description": "No trace for that turn"
+          }
+        }
+      }
+    },
+    "/v1/turns/{turnId}/retrieval": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "Read the retrieval snapshot behind one turn",
+        "description": "Every ranked candidate with the score breakdown used for the turn: jaccard, dense, importance, recency, trust, weights, and the final score. selected and dropped_reason explain the context budget. prompt_hash joins the turn trace; the raw query and prompt are never stored. Only ids that were candidates for this tenant and turn are returned.",
+        "parameters": [
+          {
+            "name": "turnId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Retrieval snapshot"
+          },
+          "404": {
+            "description": "No snapshot for that turn"
+          }
+        }
+      }
+    },
+    "/v1/maintenance/run": {
+      "post": {
+        "tags": [
+          "maintenance"
+        ],
+        "summary": "Run one decay + consolidation pass (admin)",
+        "responses": {
+          "200": {
+            "description": "Maintenance report"
+          }
+        }
+      }
+    },
+    "/v1/maintenance/schedule": {
+      "post": {
+        "tags": [
+          "maintenance"
+        ],
+        "summary": "Enqueue a maintenance job on the durable queue (admin)",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "delay": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "recurring_interval": {
+                    "type": "number",
+                    "minimum": 60
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Queued"
+          }
+        }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "summary": "OpenAI-compatible chat completion",
+        "description": "A facade over the native chat turn: persona, history, memory retrieval, safety screening, citations and persistence are the same. The conversation named by metadata.conversation_id is the history source; earlier messages entries are accepted for client compatibility but are not replayed. `model` must resolve through LARES_OPENAI_MODELS or the `lares:<character_id>` form.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatCompletionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A chat completion, or an SSE stream of chunks ending in [DONE]",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatCompletion"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, unknown model, missing conversation, mismatch, or blocked input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Conversation not found in this tenant"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "parameters": {
+      "LaresTraceId": {
+        "name": "X-Lares-Trace-Id",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "description": "Correlation id. A valid 32-hex value becomes the request trace id (with a fresh span); invalid values are ignored. Echoed only when tracing is enabled."
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid body",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Character not found",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "CharacterInput": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "personality": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "system_prompt": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "greeting": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "canon": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "card": {
+            "type": "object"
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "name"
+            ]
+          },
+          {
+            "required": [
+              "card"
+            ]
+          }
+        ]
+      },
+      "Memory": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fact",
+              "event",
+              "preference",
+              "promise",
+              "relationship"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "importance": {
+            "type": "number"
+          },
+          "confidence": {
+            "type": "number"
+          },
+          "branch_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "superseded",
+              "tombstoned"
+            ]
+          }
+        }
+      },
+      "ProactiveRequest": {
+        "type": "object",
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "relationship_gain": {
+                  "type": "number"
+                },
+                "event_value": {
+                  "type": "number"
+                },
+                "interruption_cost": {
+                  "type": "number"
+                },
+                "cost": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "state": {
+            "type": "object"
+          },
+          "character_id": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          }
+        }
+      },
+      "Citation": {
+        "type": "object",
+        "required": [
+          "memory_id",
+          "text",
+          "score"
+        ],
+        "description": "A prompt-selected relic supporting the reply; internal branch/source ids are never exposed.",
+        "properties": {
+          "memory_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "nullable": true
+          },
+          "score": {
+            "type": "number"
+          },
+          "components": {
+            "type": "object"
+          },
+          "matched_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "Grounding": {
+        "type": "object",
+        "required": [
+          "decision_id",
+          "input_hash",
+          "policy",
+          "policy_version",
+          "model",
+          "status",
+          "claims",
+          "supported",
+          "unsupported",
+          "support_rate",
+          "threshold",
+          "ambiguous_floor",
+          "sentences"
+        ],
+        "properties": {
+          "decision_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "input_hash": {
+            "type": "string",
+            "nullable": true
+          },
+          "policy": {
+            "type": "string"
+          },
+          "policy_version": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "grounded",
+              "partial",
+              "unsupported",
+              "no_claims",
+              "unavailable"
+            ]
+          },
+          "claims": {
+            "type": "integer"
+          },
+          "supported": {
+            "type": "integer"
+          },
+          "unsupported": {
+            "type": "integer"
+          },
+          "support_rate": {
+            "type": "number"
+          },
+          "threshold": {
+            "type": "number"
+          },
+          "ambiguous_floor": {
+            "type": "number"
+          },
+          "sentences": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "text",
+                "claim",
+                "supported",
+                "support",
+                "citations",
+                "reason"
+              ],
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "claim": {
+                  "type": "boolean"
+                },
+                "supported": {
+                  "type": "boolean",
+                  "nullable": true
+                },
+                "support": {
+                  "type": "number",
+                  "nullable": true
+                },
+                "citations": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "memory_id",
+                      "role",
+                      "support"
+                    ],
+                    "properties": {
+                      "memory_id": {
+                        "type": "string"
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "primary",
+                          "supporting"
+                        ]
+                      },
+                      "support": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ChatReply": {
+        "type": "object",
+        "description": "A reply with the relics it cites and the per-sentence grounding report.",
+        "required": [
+          "reply",
+          "engine",
+          "citations",
+          "grounding"
+        ],
+        "properties": {
+          "reply": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            }
+          },
+          "grounding": {
+            "$ref": "#/components/schemas/Grounding"
+          },
+          "memories_used": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "memory_written": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "critic": {
+            "type": "object",
+            "nullable": true
+          },
+          "relationship": {
+            "type": "object",
+            "nullable": true
+          },
+          "extraction": {
+            "type": "object",
+            "nullable": true
+          },
+          "turn": {
+            "type": "integer"
+          }
+        }
+      },
+      "RetrieveRequest": {
+        "type": "object",
+        "required": [
+          "character_id",
+          "query"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "character_id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "top_k": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 8
+          },
+          "budget_tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20000,
+            "default": 800
+          },
+          "branch": {
+            "type": "string",
+            "default": "main"
+          }
+        }
+      },
+      "RetrieveItem": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "id",
+          "text",
+          "score",
+          "rank"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fact",
+              "event",
+              "preference",
+              "promise",
+              "relationship"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "branch_id": {
+            "type": "string"
+          },
+          "source_turn": {
+            "type": "integer",
+            "nullable": true
+          },
+          "source_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "status": {
+            "type": "string"
+          },
+          "score": {
+            "type": "number"
+          },
+          "components": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "matched_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          },
+          "rank": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "RetrieveResponse": {
+        "type": "object",
+        "required": [
+          "character_id",
+          "query",
+          "branch",
+          "top_k",
+          "budget_tokens",
+          "max_chars",
+          "items",
+          "relics",
+          "citations"
+        ],
+        "properties": {
+          "character_id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "top_k": {
+            "type": "integer"
+          },
+          "budget_tokens": {
+            "type": "integer"
+          },
+          "max_chars": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetrieveItem"
+            }
+          },
+          "relics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetrieveItem"
+            }
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetrieveCitation"
+            }
+          }
+        }
+      },
+      "MemoryWriteRequest": {
+        "type": "object",
+        "required": [
+          "kind",
+          "text",
+          "source_turn_id"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fact",
+              "event",
+              "preference",
+              "promise",
+              "relationship"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "source_turn_id": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ],
+            "description": "Required. Turn number, or <conversation>:<turn>, or a user-message id."
+          },
+          "source_id": {
+            "type": "string",
+            "description": "Optional message or span id."
+          },
+          "branch": {
+            "type": "string",
+            "default": "main"
+          },
+          "user_id": {
+            "type": "string",
+            "default": "keeper"
+          },
+          "importance": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.5
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.8
+          }
+        }
+      },
+      "MemoryWriteResponse": {
+        "type": "object",
+        "required": [
+          "memory",
+          "citation",
+          "decision",
+          "decision_id"
+        ],
+        "properties": {
+          "memory": {
+            "$ref": "#/components/schemas/Memory"
+          },
+          "citation": {
+            "$ref": "#/components/schemas/RetrieveCitation"
+          },
+          "decision": {
+            "type": "object",
+            "description": "The memory_write decision document.",
+            "required": [
+              "decision_id",
+              "actor",
+              "action",
+              "outcome"
+            ],
+            "properties": {
+              "decision_id": {
+                "type": "string"
+              },
+              "actor": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "outcome": {
+                "type": "string"
+              },
+              "trace_id": {
+                "type": "string"
+              }
+            }
+          },
+          "decision_id": {
+            "type": "string"
+          }
+        }
+      },
+      "ScreenRequest": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 8000
+          }
+        }
+      },
+      "ScreenResponse": {
+        "type": "object",
+        "required": [
+          "allowed",
+          "action",
+          "labels"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "support",
+              "block"
+            ]
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CharacterPersona": {
+        "type": "object",
+        "description": "The compiled persona served to the dsh plugin (#50) and MCP persona_render (#51).",
+        "required": [
+          "sections",
+          "system_prompt",
+          "issues"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "The card's short self-description."
+          },
+          "personality": {
+            "type": "string",
+            "description": "The card's personality trait line."
+          },
+          "system_prompt": {
+            "type": "string"
+          },
+          "greeting": {
+            "type": "string"
+          },
+          "canon": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sections": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "identity, personality, voice, canon, examples (empty sections are omitted)."
+          },
+          "rendered": {
+            "type": "string",
+            "description": "The compiled system prompt (sections joined) the dsh plugin uses as its prefix."
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CharacterDetail": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "persona": {
+            "$ref": "#/components/schemas/CharacterPersona"
+          }
+        }
+      },
+      "ChatCompletionMessage": {
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "system",
+              "user",
+              "assistant"
+            ]
+          },
+          "content": {
+            "type": "string"
+          }
+        }
+      },
+      "ChatCompletionRequest": {
+        "type": "object",
+        "required": [
+          "model",
+          "messages",
+          "metadata"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "A LARES_OPENAI_MODELS key or lares:<character_id>."
+          },
+          "messages": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/ChatCompletionMessage"
+            }
+          },
+          "metadata": {
+            "type": "object",
+            "required": [
+              "conversation_id"
+            ],
+            "properties": {
+              "conversation_id": {
+                "type": "string"
+              },
+              "character_id": {
+                "type": "string",
+                "description": "Explicit character id; wins over model mapping and is tenant-scoped."
+              }
+            }
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false
+          },
+          "stream_options": {
+            "type": "object",
+            "properties": {
+              "include_usage": {
+                "type": "boolean"
+              }
+            }
+          },
+          "n": {
+            "type": "integer",
+            "enum": [
+              1
+            ],
+            "default": 1
+          }
+        },
+        "additionalProperties": true
+      },
+      "ChatCompletionUsage": {
+        "type": "object",
+        "required": [
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "estimated"
+        ],
+        "properties": {
+          "prompt_tokens": {
+            "type": "integer"
+          },
+          "completion_tokens": {
+            "type": "integer"
+          },
+          "total_tokens": {
+            "type": "integer"
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "True when the numbers were estimated from text because no metered ledger row existed."
+          }
+        }
+      },
+      "LaresCompletionMeta": {
+        "type": "object",
+        "required": [
+          "turn_id",
+          "citations",
+          "usage"
+        ],
+        "properties": {
+          "turn_id": {
+            "type": "string",
+            "description": "<conversation_id>:<turn>"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ChatCompletionUsage"
+          }
+        }
+      },
+      "ChatCompletionChoice": {
+        "type": "object",
+        "required": [
+          "index",
+          "message",
+          "finish_reason"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer"
+          },
+          "message": {
+            "type": "object",
+            "required": [
+              "role",
+              "content"
+            ],
+            "properties": {
+              "role": {
+                "type": "string",
+                "enum": [
+                  "assistant"
+                ]
+              },
+              "content": {
+                "type": "string"
+              }
+            }
+          },
+          "finish_reason": {
+            "type": "string",
+            "enum": [
+              "stop"
+            ]
+          }
+        }
+      },
+      "ChatCompletion": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage",
+          "lares"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string",
+            "enum": [
+              "chat.completion"
+            ]
+          },
+          "created": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatCompletionChoice"
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ChatCompletionUsage"
+          },
+          "lares": {
+            "$ref": "#/components/schemas/LaresCompletionMeta"
+          }
+        }
+      },
+      "ChatCompletionChunkChoice": {
+        "type": "object",
+        "required": [
+          "index",
+          "delta",
+          "finish_reason"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer"
+          },
+          "delta": {
+            "type": "object",
+            "properties": {
+              "role": {
+                "type": "string",
+                "enum": [
+                  "assistant"
+                ]
+              },
+              "content": {
+                "type": "string"
+              }
+            }
+          },
+          "finish_reason": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "stop",
+              null
+            ]
+          }
+        }
+      },
+      "ChatCompletionChunk": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string",
+            "enum": [
+              "chat.completion.chunk"
+            ]
+          },
+          "created": {
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChatCompletionChunkChoice"
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ChatCompletionUsage"
+          },
+          "lares": {
+            "$ref": "#/components/schemas/LaresCompletionMeta"
+          }
+        }
+      },
+      "RetrieveCitation": {
+        "type": "object",
+        "description": "Public retrieve citation: the chat projection plus the relic's provenance (#51).",
+        "required": [
+          "memory_id",
+          "kind",
+          "text",
+          "status",
+          "branch_id",
+          "score"
+        ],
+        "properties": {
+          "memory_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "branch_id": {
+            "type": "string"
+          },
+          "source_turn": {
+            "type": "integer"
+          },
+          "source_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "rank": {
+            "type": "integer"
+          },
+          "score": {
+            "type": "number"
+          },
+          "components": {
+            "type": "object"
+          },
+          "matched_terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

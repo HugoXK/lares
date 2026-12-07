@@ -1,0 +1,55 @@
+name: Nightly
+
+# #262: the full CompanionBench suite on a schedule. `ci.yml` runs the bench on
+# every push, but a regression that only appears after a dependency, fixture or
+# model-card change is nobody's push - it has to be asked for by the calendar.
+#
+# No secrets: every command here runs offline against the pinned baseline, so a
+# nightly failure is always a real regression rather than a missing credential.
+
+on:
+  schedule:
+    # 03:17 UTC, off the hour so the run does not queue behind the 00:00 jobs.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: nightly bench
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      # Keyed on the install inputs AND the fixtures: a changed fixture must
+      # miss the cache instead of being graded against stale evidence.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/lares
+          key: nightly-${{ runner.os }}-${{ hashFiles('pyproject.toml', 'requirements*.txt', 'Makefile', 'tests/fixtures/**') }}
+          restore-keys: nightly-${{ runner.os }}-
+      - name: Install
+        run: python -m pip install -e .
+      - name: Full bench suite
+        run: python -m lares bench all --json > nightly-report.json
+      - name: Gate against the pinned baseline
+        run: |
+          python -m lares bench gate \
+            --baseline benchmarks/pinned-baseline.json \
+            --current nightly-report.json
+      - name: Judge calibration floor
+        run: make bench-calibrate
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: nightly-report
+          path: nightly-report.json
+          retention-days: 14
+          if-no-files-found: warn

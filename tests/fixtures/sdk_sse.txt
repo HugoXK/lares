@@ -1,0 +1,31 @@
+: keep-alive comment before the first frame
+id: 1
+event: meta
+data: {"conversation_id": "conv_sdk", "turn": 1}
+
+id: 2
+event: chunk
+data: {"text": "Hello "}
+
+id: 3
+event: chunk
+data: {"text": "world"}
+
+id: 4
+event: multiline
+data: {
+data:   "text": "multi-line data",
+data:   "ok": true
+data: }
+
+id: 5
+event: done
+data: {"turn": 1, "done": true}
+
+id: 6
+data: [DONE]
+
+id: 7
+event: chunk
+data: {"text": "never"}
+

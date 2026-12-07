@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Lares — the household gods</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<a class="skip" href="#room">Skip to the room</a>
+
+<header class="masthead">
+  <div class="brand">
+    <span class="wordmark">lares</span>
+    <span class="latin">dii familiares</span>
+  </div>
+  <p class="motto">A companion is a room you keep coming back to.</p>
+  <div class="tools">
+    <button type="button" class="quiet" id="access-toggle" aria-expanded="false" aria-controls="access">Access</button>
+    <button type="button" class="primary" id="new-lar-toggle" aria-expanded="false" aria-controls="new-lar">New Lar</button>
+  </div>
+</header>
+
+<section class="access" id="access" hidden aria-labelledby="access-title">
+  <h2 id="access-title">Household access</h2>
+  <p>The gateway may inject a bearer token for same-origin use. Direct use needs one paste; it stays in this tab and is never printed into the page.</p>
+  <form id="token-form">
+    <label for="token">Bearer token</label>
+    <div class="row">
+      <input id="token" type="password" autocomplete="off" spellcheck="false">
+      <button type="submit" class="primary">Use token</button>
+      <button type="button" class="quiet" id="token-clear">Clear</button>
+    </div>
+    <label class="check"><input type="checkbox" id="token-remember"> Remember on this device</label>
+  </form>
+</section>
+
+<section class="new-lar" id="new-lar" hidden aria-labelledby="new-lar-title">
+  <p class="kicker">A new niche</p>
+  <h2 id="new-lar-title">Give the room someone to keep.</h2>
+  <p class="hint">A Lar is a name, a voice, and the things it refuses to forget. Canon entries are the non-negotiables.</p>
+  <form id="lar-form">
+    <div class="grid-2">
+      <label>Name<input id="lar-name-input" type="text" required maxlength="80" placeholder="Aurelia"></label>
+      <label>Greeting<input id="lar-greeting-input" type="text" maxlength="280" placeholder="You're back. The kettle is still warm."></label>
+    </div>
+    <label>Description<textarea id="lar-description-input" rows="2" maxlength="600" placeholder="A quiet archivist who remembers what the house was like before."></textarea></label>
+    <label>Personality<textarea id="lar-personality-input" rows="2" maxlength="600" placeholder="Warm, exacting, unhurried."></textarea></label>
+    <label>System prompt<textarea id="lar-system-input" rows="2" maxlength="1200" placeholder="You are Aurelia. Speak plainly. Never invent a memory you were not given."></textarea></label>
+    <label>Canon, one per line<textarea id="lar-canon-input" rows="3" maxlength="1200" placeholder="Tea before coffee.&#10;Never calls the house a project."></textarea></label>
+    <div class="form-foot">
+      <button type="submit" class="primary" id="create-lar">Set the Lar</button>
+      <p class="note" id="lar-note" role="status" aria-live="polite"></p>
+    </div>
+  </form>
+</section>
+
+<div class="lararium-layout">
+  <aside class="shelf" aria-labelledby="shelf-title">
+    <div class="shelf-head">
+      <h2 id="shelf-title">The Lararium</h2>
+      <span class="count" id="lar-count">0</span>
+    </div>
+    <ol class="niches" id="lar-list"></ol>
+    <p class="empty" id="shelf-empty" hidden>
+      The shelf is bare. Set the first Lar to open a room.
+    </p>
+  </aside>
+
+  <main class="room" id="room" tabindex="-1">
+    <section class="room-empty" id="room-empty">
+      <p class="kicker">The room</p>
+      <h1>Choose a Lar from the shelf.</h1>
+      <p>A Lar keeps a conversation, a ribbon of relics, and a small fire. Nothing here is generated until you speak.</p>
+    </section>
+
+    <section class="room-active" id="room-active" hidden>
+      <header class="room-head">
+        <p class="kicker" id="lar-code"></p>
+        <h1 id="lar-name-display"></h1>
+        <p class="greeting" id="lar-greeting-display"></p>
+        <div class="room-meta" id="room-meta"></div>
+        <div class="room-controls">
+          <button type="button" class="primary" id="start-conversation">Open a conversation</button>
+          <label>conversation
+            <select id="conversation-select"></select>
+          </label>
+          <label>branch
+            <select id="branch-select"></select>
+          </label>
+        </div>
+      </header>
+
+      <section class="hearth" id="hearth" aria-label="Hearth">
+        <div class="affinity">
+          <p class="kicker">the fire</p>
+          <div class="meter" role="img" id="affinity-meter" aria-label="affinity">
+            <span id="affinity-fill"></span>
+          </div>
+          <p class="affinity-line" id="affinity-line"></p>
+        </div>
+        <div class="checkin">
+          <p class="kicker">a small test of care</p>
+          <div class="checkin-row">
+            <label for="candidate-kind">reason</label>
+            <select id="candidate-kind">
+              <option value="check_in">check in</option>
+              <option value="milestone">milestone</option>
+              <option value="anniversary">anniversary</option>
+            </select>
+            <button type="button" id="consider">Consider</button>
+          </div>
+          <p class="note" id="hearth-note" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+
+      <ol class="messages" id="messages" aria-live="polite"></ol>
+      <p class="empty" id="messages-empty" hidden>
+        No turn yet. The greeting above is the only thing the Lar has said in this room.
+      </p>
+
+      <form class="composer" id="composer">
+        <label class="sr-only" for="message-text">Message</label>
+        <textarea id="message-text" rows="2" placeholder="Say something to the Lar…" spellcheck="true"></textarea>
+        <div class="composer-side">
+          <button type="submit" class="primary" id="send">Send</button>
+          <span class="note" id="room-note" role="status" aria-live="polite"></span>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <aside class="relics" aria-labelledby="relic-title">
+    <div class="relic-head">
+      <h2 id="relic-title">Relic ribbon</h2>
+      <span class="count" id="relic-count">0</span>
+    </div>
+    <p class="hint">What this Lar has kept, in the order it was learned. Pin a relic so it never fades.</p>
+    <label class="relic-filter">branch
+      <select id="relic-branch"></select>
+    </label>
+    <ol class="relic-list" id="relic-list"></ol>
+    <p class="empty" id="relic-empty" hidden>
+      No relic yet. A memory is written when the Lar learns something worth keeping.
+    </p>
+
+    <section class="branching" id="branching" hidden aria-label="Branch controls">
+      <h3>Branches</h3>
+      <button type="button" id="fork">Fork this conversation</button>
+      <div class="rollback-row">
+        <label for="rollback-turn">roll back to turn</label>
+        <input id="rollback-turn" type="number" min="0" value="0">
+        <button type="button" id="rollback">Roll back</button>
+      </div>
+      <p class="hint">A fork keeps a second history. A rollback tombstones the relics written after the turn and keeps the room.</p>
+    </section>
+  </aside>
+</div>
+
+<footer class="colophon">
+  <p>Lares is a local reference gateway. It keeps the contract honest: every memory has a branch, every proactive message has a cost, and nothing is recalled that was never written.</p>
+</footer>
+
+<script type="module" src="/assets/app.js"></script>
+</body>
+</html>

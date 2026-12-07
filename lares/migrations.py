@@ -1,0 +1,1783 @@
+"""Ordered migration registry: one entry per forward-only step (#232).
+
+The ladders in ``SqliteRepository`` and ``PostgresRepository`` used to carry a
+version number inside an ``INSERT``, inline SQL and no name, so the two copies
+had to agree by hand and nothing could enumerate the steps. This module is the
+single ordered source; the adapters only walk it.
+
+Each entry keeps the exact SQL text the card's ladder executed before. ``#224``
+hashes that text into ``schema_migrations.checksum``, so a byte edit here reads
+as drift on every existing database: move constants, never rewrite DDL.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
+
+SCHEMA_V1 = """
+CREATE TABLE IF NOT EXISTS characters (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    card TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    parent_id TEXT,
+    turn INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_character ON conversations(character_id);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    turn INTEGER NOT NULL,
+    engine TEXT,
+    created_at REAL NOT NULL,
+    meta TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    importance REAL NOT NULL,
+    confidence REAL NOT NULL,
+    created_at REAL NOT NULL,
+    last_accessed_at REAL NOT NULL,
+    last_decayed_at REAL NOT NULL,
+    branch_id TEXT NOT NULL,
+    source_turn INTEGER NOT NULL,
+    source_id TEXT,
+    status TEXT NOT NULL,
+    keywords TEXT NOT NULL,
+    parent_id TEXT,
+    meta TEXT NOT NULL,
+    character_id TEXT,
+    user_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_memories_character_branch
+    ON memories(character_id, branch_id, status);
+
+CREATE TABLE IF NOT EXISTS relationships (
+    character_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    affinity REAL NOT NULL,
+    level INTEGER NOT NULL,
+    interactions INTEGER NOT NULL,
+    last_interaction_at REAL,
+    PRIMARY KEY (character_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS lar_state (
+    lar_id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY,
+    session_id TEXT,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
+
+CREATE TABLE IF NOT EXISTS proactive_events (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proactive_character ON proactive_events(character_id);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    user_id TEXT PRIMARY KEY,
+    plan TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expires_at REAL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    amount REAL NOT NULL,
+    currency TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transactions_user ON transactions(user_id);
+
+CREATE TABLE IF NOT EXISTS moderation_logs (
+    id TEXT PRIMARY KEY,
+    content_type TEXT NOT NULL,
+    content_id TEXT,
+    action TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    reporter_id TEXT,
+    reason TEXT,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS blocks (
+    user_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (user_id, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key TEXT PRIMARY KEY,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    response TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+"""
+
+OUTBOX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',
+    type TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+    occurred_at REAL NOT NULL, trace_id TEXT NOT NULL DEFAULT '',
+    causation_id TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, available_at REAL NOT NULL,
+    locked_by TEXT, locked_at REAL, lease_expires_at REAL,
+    published_at REAL, last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(published_at, available_at);
+CREATE TABLE IF NOT EXISTS outbox_consumers (
+    consumer TEXT NOT NULL, event_id TEXT NOT NULL, consumed_at REAL NOT NULL,
+    PRIMARY KEY (consumer, event_id)
+);
+"""
+
+# #224: each Postgres step's DDL lives in one constant, so the text executed
+# and the text hashed are the same object. Frozen: whitespace edits change the
+# recorded digest. The tables themselves are created up front like before.
+POSTGRES_V5_TABLE = """
+    CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        available_at DOUBLE PRECISION NOT NULL,
+        locked_at DOUBLE PRECISION,
+        error TEXT,
+        created_at DOUBLE PRECISION NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL
+    )
+    """
+POSTGRES_V6_TABLE = """
+    CREATE TABLE IF NOT EXISTS webhook_events (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        UNIQUE(provider, event_id)
+    )
+    """
+POSTGRES_V7_TABLE = """
+    CREATE TABLE IF NOT EXISTS memory_embeddings (
+        memory_id TEXT PRIMARY KEY,
+        model TEXT NOT NULL,
+        vector TEXT NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL
+    )
+    """
+# #234: same forward-only step as the SQLite ladder. v8 (the outbox split) has
+# no Postgres counterpart in this ladder, so the step is recorded at 9 and a
+# fresh database reaches both tables in one open.
+POSTGRES_V9_RATE_LIMIT = (
+    "CREATE TABLE IF NOT EXISTS rate_limit_buckets ("
+    " bucket_key TEXT PRIMARY KEY, tokens DOUBLE PRECISION NOT NULL,"
+    " updated_at DOUBLE PRECISION NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS concurrency_leases ("
+    " tenant_id TEXT NOT NULL, slot INTEGER NOT NULL, holder TEXT NOT NULL,"
+    " expires_at DOUBLE PRECISION NOT NULL, PRIMARY KEY (tenant_id, slot))",
+)
+
+# #38 / P35a-2: per-user proactive preferences, one row per
+# ``(tenant_id, user_id)``. The fatigue policy already lives in
+# ``lares/proactive.py`` (P35a-1); this is its durable store.
+MIGRATION_V11_PROACTIVE_PREFS = """
+CREATE TABLE IF NOT EXISTS proactive_prefs (
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    fatigue REAL NOT NULL DEFAULT 0.0,
+    fatigue_updated_at REAL NOT NULL DEFAULT 0.0,
+    mute_until REAL,
+    snooze_until REAL,
+    last_feedback TEXT,
+    PRIMARY KEY (tenant_id, user_id)
+);
+"""
+
+POSTGRES_V11_PROACTIVE_PREFS = (
+    "CREATE TABLE IF NOT EXISTS proactive_prefs ("
+    " user_id TEXT NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " fatigue DOUBLE PRECISION NOT NULL DEFAULT 0.0,"
+    " fatigue_updated_at DOUBLE PRECISION NOT NULL DEFAULT 0.0,"
+    " mute_until DOUBLE PRECISION, snooze_until DOUBLE PRECISION,"
+    " last_feedback TEXT, PRIMARY KEY (tenant_id, user_id))",
+)
+
+# #20: unique per user, so create is idempotent without a read-then-write race.
+MIGRATION_V12_PATTERNS = """
+CREATE TABLE IF NOT EXISTS memory_patterns (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    warning TEXT,
+    created_at REAL NOT NULL,
+    meta TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_patterns_unique
+    ON memory_patterns(tenant_id, user_id, pattern);
+"""
+
+POSTGRES_V12_PATTERNS = (
+    "CREATE TABLE IF NOT EXISTS memory_patterns ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " user_id TEXT NOT NULL, pattern TEXT NOT NULL, warning TEXT,"
+    " created_at DOUBLE PRECISION NOT NULL, meta TEXT NOT NULL)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_patterns_unique "
+    "ON memory_patterns(tenant_id, user_id, pattern)",
+)
+
+# P05a-2 (#7): hashed, scoped API keys. ``key_prefix`` is the public lookup
+# handle, so it is unique across tenants; every accessor still filters on
+# ``tenant_id`` so a prefix alone cannot read another tenant's row. The secret
+# is never stored, only the scrypt digest ``lares/apikeys.py`` produced.
+# v12 is already taken by the memory-pattern store (#20), so this step is v13.
+MIGRATION_V13_API_KEYS = """
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    key_prefix TEXT NOT NULL UNIQUE,
+    key_hash TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    revoked_at REAL,
+    last_used_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id);
+"""
+
+POSTGRES_V13_API_KEYS = (
+    "CREATE TABLE IF NOT EXISTS api_keys ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " key_prefix TEXT NOT NULL UNIQUE, key_hash TEXT NOT NULL,"
+    " scopes_json TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,"
+    " revoked_at DOUBLE PRECISION, last_used_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id)",
+)
+
+# #53: outbound webhook endpoints and their delivery ledger. ``secret_hash`` is
+# a display/audit digest of ``secret``; nothing reads it on the send path and no
+# uniqueness is enforced on it (ADR 0006). ``secret`` is retained because an
+# outbound signature needs the key itself, not a one-way hash.
+MIGRATION_V14_WEBHOOKS = """
+CREATE TABLE IF NOT EXISTS webhook_endpoints (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    url TEXT NOT NULL,
+    secret_hash TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    events TEXT NOT NULL DEFAULT '[]',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_tenant
+    ON webhook_endpoints(tenant_id, active);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id TEXT PRIMARY KEY,
+    endpoint_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    response_code INTEGER,
+    response_snippet TEXT NOT NULL DEFAULT '',
+    next_attempt_at REAL,
+    created_at REAL NOT NULL,
+    delivered_at REAL,
+    replay_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status
+    ON webhook_deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint
+    ON webhook_deliveries(endpoint_id, created_at);
+"""
+
+POSTGRES_V14_WEBHOOKS = (
+    "CREATE TABLE IF NOT EXISTS webhook_endpoints ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " url TEXT NOT NULL, secret_hash TEXT NOT NULL, secret TEXT NOT NULL,"
+    " events TEXT NOT NULL DEFAULT '[]',"
+    " active INTEGER NOT NULL DEFAULT 1,"
+    " created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_tenant "
+    "ON webhook_endpoints(tenant_id, active)",
+    "CREATE TABLE IF NOT EXISTS webhook_deliveries ("
+    " id TEXT PRIMARY KEY, endpoint_id TEXT NOT NULL, event_id TEXT NOT NULL,"
+    " idempotency_key TEXT NOT NULL UNIQUE,"
+    " attempt INTEGER NOT NULL DEFAULT 0,"
+    " status TEXT NOT NULL DEFAULT 'pending', response_code INTEGER,"
+    " response_snippet TEXT NOT NULL DEFAULT '',"
+    " next_attempt_at DOUBLE PRECISION,"
+    " created_at DOUBLE PRECISION NOT NULL,"
+    " delivered_at DOUBLE PRECISION,"
+    " replay_count INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status "
+    "ON webhook_deliveries(status, next_attempt_at)",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint "
+    "ON webhook_deliveries(endpoint_id, created_at)",
+)
+
+# #12 P10a: the temporal columns that let a relic carry the time it is *about*
+# (``event_time``) and the half-open window it is true in
+# (``valid_from`` <= t < ``valid_to``). ``valid_to`` is NULL while a relic is
+# still current; supersession closes the window instead of deleting the row, so
+# an ``as_of`` read can still answer "what did we believe last week?".
+# ``temporal_confidence`` is 0 for backfilled rows: a pre-v15 relic has a
+# window (its creation instant) but nobody ever asserted when it happened.
+MIGRATION_V15_MEMORIES = (
+    "ALTER TABLE memories ADD COLUMN event_time REAL",
+    "ALTER TABLE memories ADD COLUMN valid_from REAL",
+    "ALTER TABLE memories ADD COLUMN valid_to REAL",
+    "ALTER TABLE memories ADD COLUMN superseded_by TEXT",
+    "ALTER TABLE memories ADD COLUMN temporal_confidence REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE memories ADD COLUMN tombstoned_at REAL",
+    "UPDATE memories SET valid_from = COALESCE(event_time, created_at) "
+    "WHERE valid_from IS NULL",
+    # A pre-v15 supersession left only the pointer in ``meta`` and no window
+    # end; promote the pointer into the new column, then close the row at the
+    # successor's start. A historical read after both statements then sees
+    # only the newer one instead of both.
+    "UPDATE memories SET superseded_by = "
+    "json_extract(meta, '$.superseded_by') "
+    "WHERE superseded_by IS NULL AND status = 'superseded' "
+    "AND json_extract(meta, '$.superseded_by') IS NOT NULL",
+    "UPDATE memories SET valid_to = ("
+    "SELECT successor.valid_from FROM memories AS successor "
+    "WHERE successor.id = memories.superseded_by) "
+    "WHERE valid_to IS NULL AND superseded_by IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_memories_valid_window "
+    "ON memories(character_id, branch_id, valid_from, valid_to)",
+    "CREATE TABLE IF NOT EXISTS write_decisions ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " character_id TEXT, branch_id TEXT, memory_id TEXT,"
+    " conversation_id TEXT, user_id TEXT,"
+    " action TEXT NOT NULL, reason_code TEXT NOT NULL, text TEXT NOT NULL,"
+    " scores_json TEXT NOT NULL, supersedes TEXT,"
+    " source_turn INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_tenant "
+    "ON write_decisions(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_memory "
+    "ON write_decisions(memory_id)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_conversation "
+    "ON write_decisions(conversation_id)",
+    "CREATE TABLE IF NOT EXISTS episodes ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " conversation_id TEXT NOT NULL, character_id TEXT,"
+    " branch_id TEXT NOT NULL DEFAULT 'main', ordinal INTEGER NOT NULL,"
+    " started_at REAL NOT NULL, ended_at REAL NOT NULL,"
+    " turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL,"
+    " boundary_reason TEXT NOT NULL, meta TEXT NOT NULL,"
+    " UNIQUE(tenant_id, conversation_id, ordinal))",
+    "CREATE INDEX IF NOT EXISTS idx_episodes_conversation "
+    "ON episodes(tenant_id, conversation_id, ordinal)",
+    "CREATE TABLE IF NOT EXISTS episode_memories ("
+    " episode_id TEXT NOT NULL, memory_id TEXT NOT NULL,"
+    " PRIMARY KEY (episode_id, memory_id))",
+    "CREATE INDEX IF NOT EXISTS idx_episode_memories_memory "
+    "ON episode_memories(memory_id)",
+)
+
+POSTGRES_V15_MEMORIES = (
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS event_time DOUBLE PRECISION",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS valid_from DOUBLE PRECISION",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS valid_to DOUBLE PRECISION",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS superseded_by TEXT",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS temporal_confidence "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS tombstoned_at DOUBLE PRECISION",
+    "UPDATE memories SET valid_from = COALESCE(event_time, created_at) "
+    "WHERE valid_from IS NULL",
+    "UPDATE memories SET superseded_by = (meta::jsonb ->> 'superseded_by') "
+    "WHERE superseded_by IS NULL AND status = 'superseded' "
+    "AND (meta::jsonb ->> 'superseded_by') IS NOT NULL",
+    "UPDATE memories SET valid_to = successor.valid_from "
+    "FROM memories AS successor "
+    "WHERE memories.superseded_by = successor.id AND memories.valid_to IS NULL",
+    "CREATE INDEX IF NOT EXISTS idx_memories_valid_window "
+    "ON memories(character_id, branch_id, valid_from, valid_to)",
+    "CREATE TABLE IF NOT EXISTS write_decisions ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " character_id TEXT, branch_id TEXT, memory_id TEXT,"
+    " conversation_id TEXT, user_id TEXT,"
+    " action TEXT NOT NULL, reason_code TEXT NOT NULL, text TEXT NOT NULL,"
+    " scores_json TEXT NOT NULL, supersedes TEXT,"
+    " source_turn INTEGER NOT NULL DEFAULT 0,"
+    " created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_tenant "
+    "ON write_decisions(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_memory "
+    "ON write_decisions(memory_id)",
+    "CREATE INDEX IF NOT EXISTS idx_write_decisions_conversation "
+    "ON write_decisions(conversation_id)",
+    "CREATE TABLE IF NOT EXISTS episodes ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " conversation_id TEXT NOT NULL, character_id TEXT,"
+    " branch_id TEXT NOT NULL DEFAULT 'main', ordinal INTEGER NOT NULL,"
+    " started_at DOUBLE PRECISION NOT NULL, ended_at DOUBLE PRECISION NOT NULL,"
+    " turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL,"
+    " boundary_reason TEXT NOT NULL, meta TEXT NOT NULL,"
+    " UNIQUE(tenant_id, conversation_id, ordinal))",
+    "CREATE INDEX IF NOT EXISTS idx_episodes_conversation "
+    "ON episodes(tenant_id, conversation_id, ordinal)",
+    "CREATE TABLE IF NOT EXISTS episode_memories ("
+    " episode_id TEXT NOT NULL, memory_id TEXT NOT NULL,"
+    " PRIMARY KEY (episode_id, memory_id))",
+    "CREATE INDEX IF NOT EXISTS idx_episode_memories_memory "
+    "ON episode_memories(memory_id)",)
+
+MIGRATION_V16_JOBS = (
+    "ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE jobs ADD COLUMN dead_at REAL",
+    "ALTER TABLE jobs ADD COLUMN last_error TEXT",
+    "ALTER TABLE jobs ADD COLUMN attempt_errors TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_priority "
+    "ON jobs(status, priority DESC, available_at)",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_tenant "
+    "ON jobs(status, tenant_id, available_at)",
+)
+
+#: v17: per-tenant deficit counters for claim fairness (#58). ``deficit`` is
+#: credits, not a queue: a tenant gains one per rotation and loses one per
+#: claim, so it accumulates a claim on future turns instead of restarting each
+#: tick. A tenant with no row is treated as 0 and created on its first claim.
+MIGRATION_V17_QUEUE_TENANTS = (
+    "CREATE TABLE IF NOT EXISTS queue_tenants ("
+    "tenant_id TEXT PRIMARY KEY, "
+    "deficit REAL NOT NULL DEFAULT 0, "
+    "updated_at REAL NOT NULL DEFAULT 0)"
+)
+
+# v18 (#31 slice 1): Tavern world-info entries as rows. The table and index are
+# written once and both dialects run that same text, so a column cannot exist on
+# one adapter and be missing on the other. The version lives in one constant:
+# the slice that loses the race for 18 moves one line and rebases.
+LORE_MIGRATION_VERSION = 18
+LORE_ENTRIES_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS lore_entries ("
+    "id TEXT PRIMARY KEY,"
+    "character_id TEXT NOT NULL,"
+    "keys_json TEXT NOT NULL DEFAULT '[]',"
+    "secondary_keys_json TEXT NOT NULL DEFAULT '[]',"
+    "content TEXT NOT NULL,"
+    "priority INTEGER NOT NULL DEFAULT 0,"
+    "position TEXT NOT NULL DEFAULT 'after',"
+    "recursive INTEGER NOT NULL DEFAULT 0,"
+    "enabled INTEGER NOT NULL DEFAULT 1,"
+    "embedding_json TEXT,"
+    "ordinal INTEGER NOT NULL DEFAULT 0,"
+    "created_at DOUBLE PRECISION NOT NULL)"
+)
+LORE_ENTRIES_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_lore_entries_character "
+    "ON lore_entries(character_id, priority DESC, ordinal ASC)"
+)
+POSTGRES_V18_LORE = (LORE_ENTRIES_TABLE_SQL, LORE_ENTRIES_INDEX_SQL)
+MIGRATION_V18_LORE = ";\n".join(POSTGRES_V18_LORE) + ";"
+
+# #403 (slice 1 of #372): the four facts a relic needs to be admitted and found
+# again without guessing - the scope that owns it, the id inside that scope, the
+# provenance tier that says how far it is trusted, and a reference back to the
+# source it came from. They were derivable from ``meta`` before, but a derivation
+# cannot be indexed, cannot be NOT NULL, and changes meaning the moment someone
+# edits ``meta``; retrieval orders by scope, so the column is the honest home. The
+# backfill below reproduces that derivation statement for statement - declared
+# scope (after lower/strip) wins, then conversation, then world, then the
+# character - and ``test_the_backfill_agrees_with_memory_scope`` holds the two
+# together over a corpus of ``meta`` shapes.
+#
+# ``scope_id`` carries ``''`` for a row that predates any owning id. That is a
+# sentinel, not a licence: a relic written from now on names its owner, so only
+# migrated rows can be ownerless and they stay readable.
+#
+# ``memory_embeddings`` gains the identity of the vector it stores: a stored
+# vector is comparable only to a query vector from the same model at the same
+# dimension, and ``index_version`` says which read path wrote it.
+_V19_MEMORY_TRUST_STATEMENTS = (
+    "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'character'",
+    "ALTER TABLE memories ADD COLUMN scope_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE memories ADD COLUMN source_trust TEXT NOT NULL "
+    "DEFAULT 'extracted'",
+    "ALTER TABLE memories ADD COLUMN provenance_ref TEXT",
+    # The data backfill is not SQL: it runs in Python (``_backfill_v19``) so it
+    # calls the same ``memory_scope`` / ``memory_scope_id`` /
+    # ``memory_trust_tier`` helpers the readers derive with. A hand-written SQL
+    # copy of that derivation drifted on the shapes imported data actually has -
+    # a declared scope with a trailing newline, ``world_id: ""``, ``0``/``false``
+    # as a provenance id, a non-array vector - and a backfill runs once, so every
+    # drift is frozen forever. The SQL below is only what SQL is needed for:
+    # columns and indexes.
+    "CREATE INDEX IF NOT EXISTS idx_memories_scope "
+    "ON memories(scope, scope_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_trust ON memories(source_trust)",
+    "ALTER TABLE memory_embeddings ADD COLUMN embedding_dim INTEGER",
+    "ALTER TABLE memory_embeddings ADD COLUMN index_version TEXT",
+)
+# One script, not a tuple of statements: ``Migration.up`` hands
+# ``statements[0]`` to ``executescript``, so a multi-element tuple would run only
+# its first statement on SQLite and then record the step as applied.
+MIGRATION_V19_MEMORY_TRUST = ";\n".join(_V19_MEMORY_TRUST_STATEMENTS) + ";"
+
+POSTGRES_V19_MEMORY_TRUST = (
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
+    "DEFAULT 'character'",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope_id TEXT NOT NULL "
+    "DEFAULT ''",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS source_trust TEXT NOT NULL "
+    "DEFAULT 'extracted'",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS provenance_ref TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_memories_scope "
+    "ON memories(scope, scope_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_trust ON memories(source_trust)",
+    "ALTER TABLE memory_embeddings "
+    "ADD COLUMN IF NOT EXISTS embedding_dim INTEGER",
+    "ALTER TABLE memory_embeddings "
+    "ADD COLUMN IF NOT EXISTS index_version TEXT",
+)
+
+# #224: the SQL each recorded version introduced, in execution order. A fresh
+# database records these digests; rows written before the column existed stay
+# NULL and report ``unverified``.
+POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
+    2: (
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS body_hash TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION",
+    ),
+    3: (
+        "ALTER TABLE characters "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE conversations "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "CREATE INDEX IF NOT EXISTS idx_characters_tenant "
+        "ON characters(tenant_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_conversations_tenant "
+        "ON conversations(tenant_id, created_at)",
+    ),
+    4: (
+        "ALTER TABLE subscriptions "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE transactions "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE moderation_logs "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE blocks "
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+        "ALTER TABLE subscriptions "
+        "DROP CONSTRAINT IF EXISTS subscriptions_pkey",
+        "ALTER TABLE subscriptions "
+        "ADD PRIMARY KEY (tenant_id, user_id)",
+        "ALTER TABLE blocks DROP CONSTRAINT IF EXISTS blocks_pkey",
+        "ALTER TABLE blocks "
+        "ADD PRIMARY KEY (tenant_id, user_id, target_id)",
+        "CREATE INDEX IF NOT EXISTS idx_transactions_tenant "
+        "ON transactions(tenant_id, user_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_moderation_tenant "
+        "ON moderation_logs(tenant_id, created_at)",
+    ),
+    5: (
+        POSTGRES_V5_TABLE,
+        "CREATE INDEX IF NOT EXISTS idx_jobs_claim "
+        "ON jobs(status, available_at)",
+    ),
+    6: (
+        POSTGRES_V6_TABLE,
+        "CREATE INDEX IF NOT EXISTS idx_webhook_tenant "
+        "ON webhook_events(tenant_id, created_at)",
+    ),
+    7: (POSTGRES_V7_TABLE,),
+    9: POSTGRES_V9_RATE_LIMIT,
+    # #235: the idempotency row gains its reservation lifecycle; the backfill
+    # turns rows written by the old cache-only writer into completed replays.
+    10: (
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'completed'",
+        "ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS status_code INTEGER",
+        "ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS response_headers TEXT",
+        "ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS owner TEXT",
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS lease_expires_at DOUBLE PRECISION",
+        "ALTER TABLE idempotency_keys "
+        "ADD COLUMN IF NOT EXISTS completed_at DOUBLE PRECISION",
+        "UPDATE idempotency_keys SET status_code = status "
+        "WHERE status_code IS NULL",
+    ),
+    11: POSTGRES_V11_PROACTIVE_PREFS,
+    12: POSTGRES_V12_PATTERNS,
+    13: POSTGRES_V13_API_KEYS,
+    14: POSTGRES_V14_WEBHOOKS,
+    15: POSTGRES_V15_MEMORIES,
+    16: (
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS "
+        "priority INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS dead_at DOUBLE PRECISION",
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS last_error TEXT",
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS attempt_errors TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_priority "
+        "ON jobs(status, priority DESC, available_at)",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_tenant "
+        "ON jobs(status, tenant_id, available_at)",
+    ),
+    17: (
+        "CREATE TABLE IF NOT EXISTS queue_tenants ("
+        "tenant_id TEXT PRIMARY KEY, "
+        "deficit DOUBLE PRECISION NOT NULL DEFAULT 0, "
+        "updated_at DOUBLE PRECISION NOT NULL DEFAULT 0)",
+    ),
+    18: POSTGRES_V18_LORE,
+    19: POSTGRES_V19_MEMORY_TRUST,
+}
+
+# #224: one tuple per forward-only step. The text that executes and the text
+# that is hashed are the same constant, so the digest is reproducible on the
+# next open. These constants are frozen: even whitespace edits change the
+# hash of every step that used them.
+MIGRATION_V2_SQL = (
+    "ALTER TABLE idempotency_keys "
+    "ADD COLUMN body_hash TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE idempotency_keys ADD COLUMN expires_at REAL",
+)
+MIGRATION_V3_SQL = (
+    "ALTER TABLE characters "
+    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+    "ALTER TABLE conversations "
+    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+    "CREATE INDEX IF NOT EXISTS idx_characters_tenant "
+    "ON characters(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_conversations_tenant "
+    "ON conversations(tenant_id, created_at)",
+)
+MIGRATION_V4_TABLES = """
+CREATE TABLE IF NOT EXISTS subscriptions_v4 (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expires_at REAL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, user_id)
+);
+INSERT OR IGNORE INTO subscriptions_v4
+    (tenant_id, user_id, plan, status, expires_at, updated_at)
+    SELECT 'default', user_id, plan, status, expires_at, updated_at
+    FROM subscriptions;
+DROP TABLE subscriptions;
+ALTER TABLE subscriptions_v4 RENAME TO subscriptions;
+
+CREATE TABLE IF NOT EXISTS blocks_v4 (
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, user_id, target_id)
+);
+INSERT OR IGNORE INTO blocks_v4
+    (tenant_id, user_id, target_id, created_at)
+    SELECT 'default', user_id, target_id, created_at FROM blocks;
+DROP TABLE blocks;
+ALTER TABLE blocks_v4 RENAME TO blocks;
+"""
+MIGRATION_V4_ALTERS = (
+    "ALTER TABLE transactions "
+    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+    "ALTER TABLE moderation_logs "
+    "ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_tenant "
+    "ON transactions(tenant_id, user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_moderation_tenant "
+    "ON moderation_logs(tenant_id, created_at)",
+)
+MIGRATION_V5_TABLES = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    available_at REAL NOT NULL,
+    locked_at REAL,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim
+    ON jobs(status, available_at);
+"""
+MIGRATION_V6_TABLES = """
+CREATE TABLE IF NOT EXISTS webhook_events (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(provider, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_tenant
+    ON webhook_events(tenant_id, created_at);
+"""
+MIGRATION_V7_TABLES = """
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    memory_id TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    vector TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""
+
+# #234: the shared bucket store and the concurrency leases P04c will enforce.
+# Leases are created here but nothing takes one yet: a reaper and a request-path
+# caller are separate slices, so an empty table is the correct state.
+MIGRATION_V9_RATE_LIMIT = """
+CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+    bucket_key TEXT PRIMARY KEY,
+    tokens REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS concurrency_leases (
+    tenant_id TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    holder TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, slot)
+);
+"""
+
+# #235: the idempotency cache becomes a reservation. SQLite has no
+# ``ADD COLUMN IF NOT EXISTS``, so the adder below checks ``PRAGMA
+# table_info`` first; the statements stay listed here because #224 hashes this
+# exact text into ``schema_migrations``.
+MIGRATION_V10_IDEMPOTENCY = (
+    "ALTER TABLE idempotency_keys "
+    "ADD COLUMN state TEXT NOT NULL DEFAULT 'completed'",
+    "ALTER TABLE idempotency_keys ADD COLUMN status_code INTEGER",
+    "ALTER TABLE idempotency_keys ADD COLUMN response_headers TEXT",
+    "ALTER TABLE idempotency_keys ADD COLUMN owner TEXT",
+    "ALTER TABLE idempotency_keys ADD COLUMN lease_expires_at REAL",
+    "ALTER TABLE idempotency_keys ADD COLUMN completed_at REAL",
+    "UPDATE idempotency_keys SET status_code = status WHERE status_code IS NULL",
+)
+
+
+class SqliteMigrationConnection:
+    """The two calls a SQLite step body needs.
+
+    A bare ``sqlite3.Connection`` cannot be handed to the registry: since
+    ``#226`` every script runs through ``SqliteRepository._exec_script``, which
+    splits on ``;`` inside the caller's transaction. ``executescript`` would
+    commit the migration lock away between steps. This adapter keeps that
+    guarantee and marks the connection as SQLite for :meth:`Migration.up`.
+    """
+
+    def __init__(
+        self,
+        execute: Callable[[str], Any],
+        executescript: Callable[[str], None],
+    ) -> None:
+        self._execute = execute
+        self._executescript = executescript
+
+    def execute(self, sql: str, parameters: Any = ()) -> Any:
+        """Run one statement, with bound parameters when a step needs them.
+
+        The data backfill reads a row and writes it back, so it cannot be an
+        ``executescript`` of literals without building SQL from stored text.
+        """
+
+        if parameters:
+            return self._execute(sql, parameters)
+        return self._execute(sql)
+
+    def executescript(self, script: str) -> None:
+        self._executescript(script)
+
+
+@dataclass(frozen=True)
+class Migration:
+    """One step: version, name, the SQL it runs, and its post-condition."""
+
+    version: int
+    name: str
+    statements: Tuple[str, ...]
+    postgres_statements: Tuple[str, ...] = ()
+    sqlite_up: Optional[Callable[[SqliteMigrationConnection], None]] = None
+    postgres_up: Optional[Callable[[Any], None]] = None
+    check_fn: Optional[Callable[[Any], None]] = None
+
+    def up(self, conn: Any) -> None:
+        """Run the step: SQLite adapter, or a Postgres cursor one call at a time.
+
+        The two dialects keep their own frozen text because ``#224`` hashes it
+        into the row this step writes; neither list is derived from the other.
+        """
+
+        if hasattr(conn, "executescript"):
+            if self.sqlite_up is not None:
+                self.sqlite_up(conn)
+            else:
+                conn.executescript(self.statements[0])
+            return
+        for statement in self.postgres_statements:
+            conn.execute(statement)
+        if self.postgres_up is not None:
+            self.postgres_up(conn)
+
+    def post_check(self, conn: Any) -> None:
+        """Assert the step's post-condition; a no-op unless one is declared."""
+
+        if self.check_fn is not None:
+            self.check_fn(conn)
+
+
+def _sqlite_columns(conn: SqliteMigrationConnection, table: str) -> set:
+    # ``PRAGMA table_info`` yields (cid, name, type, notnull, dflt_value, pk):
+    # index 1 is the column name. Index 0 is the cid, which never matches a
+    # name and would make every partial-column guard try the ALTER again.
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _sqlite_up_v2(conn: SqliteMigrationConnection) -> None:
+    columns = _sqlite_columns(conn, "idempotency_keys")
+    if "body_hash" not in columns:
+        conn.execute(MIGRATION_V2_SQL[0])
+    if "expires_at" not in columns:
+        conn.execute(MIGRATION_V2_SQL[1])
+
+
+def _sqlite_up_v3(conn: SqliteMigrationConnection) -> None:
+    if "tenant_id" not in _sqlite_columns(conn, "characters"):
+        conn.execute(MIGRATION_V3_SQL[0])
+    if "tenant_id" not in _sqlite_columns(conn, "conversations"):
+        conn.execute(MIGRATION_V3_SQL[1])
+    conn.execute(MIGRATION_V3_SQL[2])
+    conn.execute(MIGRATION_V3_SQL[3])
+
+
+def _sqlite_up_v4(conn: SqliteMigrationConnection) -> None:
+    conn.executescript(MIGRATION_V4_TABLES)
+    if "tenant_id" not in _sqlite_columns(conn, "transactions"):
+        conn.execute(MIGRATION_V4_ALTERS[0])
+    if "tenant_id" not in _sqlite_columns(conn, "moderation_logs"):
+        conn.execute(MIGRATION_V4_ALTERS[1])
+    conn.execute(MIGRATION_V4_ALTERS[2])
+    conn.execute(MIGRATION_V4_ALTERS[3])
+
+
+def _sqlite_up_v10(conn: SqliteMigrationConnection) -> None:
+    """Add only missing v10 columns, then always run the backfill (#235).
+
+    A test fixture (or a partially migrated database) can carry some of the
+    six columns already; replaying the step is then safe, while a database
+    that has none gets all of them.
+    """
+
+    columns = _sqlite_columns(conn, "idempotency_keys")
+    names = (
+        "state",
+        "status_code",
+        "response_headers",
+        "owner",
+        "lease_expires_at",
+        "completed_at",
+    )
+    for name, statement in zip(names, MIGRATION_V10_IDEMPOTENCY[:-1]):
+        if name not in columns:
+            conn.execute(statement)
+    conn.execute(MIGRATION_V10_IDEMPOTENCY[-1])
+
+
+def _sqlite_up_v16(conn: SqliteMigrationConnection) -> None:
+    """Add only the v16 columns a replay is missing, then always index.
+
+    ``ALTER TABLE ... ADD COLUMN`` is not idempotent in SQLite, and a replayed
+    fixture can already carry some of the four columns; the indexes are
+    ``IF NOT EXISTS`` so they can run unconditionally.
+    """
+
+    names = ("priority", "dead_at", "last_error", "attempt_errors")
+    columns = _sqlite_columns(conn, "jobs")
+    for name, statement in zip(names, MIGRATION_V16_JOBS[:4]):
+        if name not in columns:
+            conn.execute(statement)
+    for statement in MIGRATION_V16_JOBS[4:]:
+        conn.execute(statement)
+
+
+# ``ALTER TABLE <table> ADD COLUMN [IF NOT EXISTS] <column> ...``; matched rather
+# than split on whitespace so a reworded statement fails loudly instead of
+# skipping the existence check and dying on "duplicate column name".
+_V19_ADD_COLUMN = re.compile(
+    r"ALTER TABLE (?P<table>\w+) ADD COLUMN (?:IF NOT EXISTS )?(?P<column>\w+)"
+)
+
+
+class _MetaOnly:
+    """The one attribute the derivation helpers read, and nothing else.
+
+    ``memory_scope`` and friends are typed against ``Memory`` but only touch
+    ``.meta``; building a real ``Memory`` here would need a kind and a text a
+    relic that is already stored does not have to supply.
+    """
+
+    __slots__ = ("meta",)
+
+    def __init__(self, meta: Dict[str, Any]) -> None:
+        self.meta = meta
+
+
+def _v19_frozen(meta: Dict[str, Any]) -> Tuple[str, str, str, Optional[str]]:
+    """The four v19 values for one stored ``meta``, from the live helpers.
+
+    This is the whole point of the Python backfill: the column and the reader
+    cannot disagree afterwards, because there is one derivation. ``scope_id``
+    is a ``NOT NULL`` sentinel (``''``) rather than NULL, and ``provenance_ref``
+    is stored the way ``repository.save_memory`` stores it - a string, with a
+    structured value stringified - so a migrated row is indistinguishable from
+    a fresh one.
+    """
+
+    from .memory import memory_scope, memory_scope_id, memory_trust_tier
+
+    shim = _MetaOnly(dict(meta))
+    scope = memory_scope(shim)
+    scope_id = memory_scope_id(shim)
+    trust = memory_trust_tier(shim)
+    ref = meta.get("provenance_ref")
+    if ref is not None and not isinstance(ref, str):
+        ref = str(ref)
+    return scope, str(scope_id or ""), trust, ref
+
+
+def _v19_vector_dim(vector: Any) -> Optional[int]:
+    """The dimension a stored vector really has, or ``None``.
+
+    A JSON string that is not an array (``{"a": 1}``) has no dimension; writing
+    ``0`` there would be a lie a reader could divide by. MySQL-free and
+    dialect-free, which is also why SQLite and Postgres now agree.
+    """
+
+    if isinstance(vector, list):
+        return len(vector)
+    if not isinstance(vector, str):
+        return None
+    try:
+        parsed = json.loads(vector)
+    except (TypeError, ValueError):
+        return None
+    return len(parsed) if isinstance(parsed, list) else None
+
+
+def _v19_meta(text: Any) -> Optional[Dict[str, Any]]:
+    """Parse a stored ``meta``, or ``None`` when it is not a JSON object."""
+
+    if isinstance(text, dict):
+        return text
+    if not isinstance(text, str):
+        return None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _backfill_v19_sqlite(conn: SqliteMigrationConnection) -> None:
+    """Freeze the v19 columns for existing rows by running the derivation."""
+
+    rows = conn.execute("SELECT id, meta FROM memories").fetchall()
+    for memory_id, raw in rows:
+        meta = _v19_meta(raw)
+        if meta is None:
+            continue
+        scope, scope_id, trust, ref = _v19_frozen(meta)
+        conn.execute(
+            "UPDATE memories SET scope = ?, scope_id = ?, source_trust = ?, "
+            "provenance_ref = ? WHERE id = ?",
+            (scope, scope_id, trust, ref, memory_id),
+        )
+    for memory_id, vector in conn.execute(
+        "SELECT memory_id, vector FROM memory_embeddings"
+    ).fetchall():
+        conn.execute(
+            "UPDATE memory_embeddings SET embedding_dim = ?, index_version = ? "
+            "WHERE memory_id = ?",
+            (_v19_vector_dim(vector), "json", memory_id),
+        )
+
+
+def _v19_row(row: Any, column: str, index: int) -> Any:
+    """Read one column whether the cursor yields a mapping or a tuple.
+
+    Unpacking a ``dict_row`` mapping positionally hands back the column names,
+    so the Postgres backfill wrote nothing at all (#433).
+    """
+
+    if isinstance(row, dict):
+        return row[column]
+    return row[index]
+
+
+def _backfill_v19_postgres(conn: Any) -> None:
+    """The same derivation, through the same helpers, on a Postgres cursor."""
+
+    conn.execute("SELECT id, meta FROM memories")
+    for row in conn.fetchall():
+        meta = _v19_meta(_v19_row(row, "meta", 1))
+        if meta is None:
+            continue
+        memory_id = _v19_row(row, "id", 0)
+        scope, scope_id, trust, ref = _v19_frozen(meta)
+        conn.execute(
+            "UPDATE memories SET scope = %s, scope_id = %s, source_trust = %s, "
+            "provenance_ref = %s WHERE id = %s",
+            (scope, scope_id, trust, ref, memory_id),
+        )
+    conn.execute("SELECT memory_id, vector FROM memory_embeddings")
+    for row in conn.fetchall():
+        memory_id = _v19_row(row, "memory_id", 0)
+        conn.execute(
+            "UPDATE memory_embeddings SET embedding_dim = %s, "
+            "index_version = %s WHERE memory_id = %s",
+            (_v19_vector_dim(_v19_row(row, "vector", 1)), "json", memory_id),
+        )
+
+
+def _sqlite_up_v19(conn: SqliteMigrationConnection) -> None:
+    """Add only missing v19 columns, then always backfill and index.
+
+    SQLite has no ``ADD COLUMN IF NOT EXISTS``, and a replayed fixture - a
+    database whose ``schema_migrations`` was rolled back over a schema that
+    already carries some of the columns - would otherwise die on
+    "duplicate column name". Each ``ALTER`` is therefore conditional on
+    ``PRAGMA table_info``, and the backfill runs unconditionally because it is
+    idempotent: it recomputes every row from the same ``meta`` with the same
+    helpers, so a second run writes the values the first one wrote.
+    """
+
+    present = {
+        "memories": _sqlite_columns(conn, "memories"),
+        "memory_embeddings": _sqlite_columns(conn, "memory_embeddings"),
+    }
+    for statement in _V19_MEMORY_TRUST_STATEMENTS:
+        match = _V19_ADD_COLUMN.match(statement)
+        if match is not None:
+            table, column = match.group("table"), match.group("column")
+            if column in present.get(table, set()):
+                continue
+            present.setdefault(table, set()).add(column)
+        conn.execute(statement)
+    _backfill_v19_sqlite(conn)
+
+
+def _sqlite_up_v15(conn: SqliteMigrationConnection) -> None:
+    """Add only missing v15 columns, then always backfill and build tables.
+
+    A database can carry some of the six columns already (a replayed fixture,
+    or a hand-built test schema); replaying the step must then finish the rest
+    instead of failing on "duplicate column name".
+    """
+
+    names = ("event_time", "valid_from", "valid_to", "superseded_by",
+             "temporal_confidence", "tombstoned_at")
+    columns = _sqlite_columns(conn, "memories")
+    for name, statement in zip(names, MIGRATION_V15_MEMORIES[:6]):
+        if name not in columns:
+            conn.execute(statement)
+    for statement in MIGRATION_V15_MEMORIES[6:]:
+        conn.execute(statement)
+
+
+def _memory_timeline_exists(conn: Any) -> None:
+    """v15 post-check: the temporal column and the three new tables exist."""
+
+    if hasattr(conn, "executescript"):
+        names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        columns = _sqlite_columns(conn, "memories")
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+        conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'memories'"
+        )
+        columns = {row["column_name"] for row in conn.fetchall()}
+    missing = [
+        table
+        for table in ("write_decisions", "episodes", "episode_memories")
+        if table not in names
+    ]
+    if "valid_from" not in columns:
+        missing.append("memories.valid_from")
+    if missing:
+        raise RuntimeError(f"migration 15 post-check: missing {missing}")
+
+
+#: v17's exact shipped shape. ``CREATE TABLE IF NOT EXISTS`` is a no-op when
+#: any table already carries the name, so the post-check cannot trust the name:
+#: the claim path needs a text key, non-null real counters and their defaults.
+_QUEUE_TENANT_COLUMNS = ("tenant_id", "deficit", "updated_at")
+_QUEUE_TENANT_SQLITE_TYPES = {
+    "tenant_id": "TEXT",
+    "deficit": "REAL",
+    "updated_at": "REAL",
+}
+_QUEUE_TENANT_POSTGRES_TYPES = {
+    "tenant_id": "text",
+    "deficit": "double precision",
+    "updated_at": "double precision",
+}
+
+
+def _queue_tenant_zero_default(value: Any) -> bool:
+    """Whether a catalog default is the shipped ``DEFAULT 0``.
+
+    SQLite hands back the declaration text (``"0"``); Postgres hands back an
+    expression that may keep a cast (``"0"`` or ``"'0'::double precision"``).
+    Both are the same default, so compare the numeric value instead of text.
+    """
+
+    if value is None:
+        return False
+    text = str(value).strip()
+    if "::" in text:
+        text = text.split("::", 1)[0].strip()
+    text = text.strip("()").strip("'\"")
+    try:
+        return float(text) == 0.0
+    except ValueError:
+        return False
+
+
+def _queue_tenant_shape_problems(
+    actual_types: Dict[str, str],
+    not_null: Dict[str, bool],
+    defaults: Dict[str, Any],
+    primary_key: Sequence[str],
+    expected_types: Dict[str, str],
+) -> List[str]:
+    """Every way a pre-existing ``queue_tenants`` differs from v17's shape.
+
+    Extra columns are refused as well: the shipped step creates exactly these
+    three, so an unrelated column means the table came from somewhere else and
+    its writer may not satisfy the claim path's ``ON CONFLICT(tenant_id)``.
+    """
+
+    problems = [
+        f"queue_tenants.{column}"
+        for column in _QUEUE_TENANT_COLUMNS
+        if column not in actual_types
+    ]
+    problems.extend(
+        f"queue_tenants.{column} (unexpected column)"
+        for column in sorted(set(actual_types) - set(_QUEUE_TENANT_COLUMNS))
+    )
+    for column, expected in expected_types.items():
+        if column not in actual_types:
+            continue
+        if actual_types[column] != expected:
+            problems.append(
+                f"queue_tenants.{column} has type {actual_types[column]!r}, "
+                f"expected {expected!r}"
+            )
+        if column == "tenant_id":
+            continue
+        if not not_null.get(column):
+            problems.append(f"queue_tenants.{column} must be NOT NULL")
+        if not _queue_tenant_zero_default(defaults.get(column)):
+            problems.append(f"queue_tenants.{column} must default to 0")
+    if list(primary_key) != ["tenant_id"]:
+        problems.append(
+            f"queue_tenants primary key is {list(primary_key)!r}, "
+            "expected ['tenant_id']"
+        )
+    return problems
+
+
+def _queue_tenants_exists(conn: Any) -> None:
+    """v17 post-check: the deficit table exists with the shipped shape.
+
+    The step is one ``CREATE TABLE IF NOT EXISTS``, so a database that already
+    had a table by that name would look migrated while missing a primary key,
+    a type or a default the claim path writes through. Read columns, declared
+    types, nullability, defaults and the primary key on both dialects; an
+    unrelated extra column is refused too, because only the shipped step
+    creates this table and its writer expects exactly these three columns.
+    """
+
+    if hasattr(conn, "executescript"):
+        rows = list(conn.execute("PRAGMA table_info(queue_tenants)"))
+        if not rows:
+            raise RuntimeError(
+                "migration 17 post-check: missing ['queue_tenants']"
+            )
+        actual_types = {
+            str(row[1]): str(row[2]).strip().upper() for row in rows
+        }
+        not_null = {str(row[1]): bool(row[3]) for row in rows}
+        defaults = {str(row[1]): row[4] for row in rows}
+        primary_key = [
+            str(row[1]) for row in sorted(rows, key=lambda row: row[5]) if row[5]
+        ]
+        expected_types = _QUEUE_TENANT_SQLITE_TYPES
+    else:
+        conn.execute(
+            "SELECT column_name, data_type, is_nullable, column_default "
+            "FROM information_schema.columns "
+            "WHERE table_schema = current_schema() "
+            "AND table_name = 'queue_tenants' "
+            "ORDER BY ordinal_position"
+        )
+        rows = conn.fetchall()
+        if not rows:
+            raise RuntimeError(
+                "migration 17 post-check: missing ['queue_tenants']"
+            )
+        actual_types = {
+            str(row["column_name"]): str(row["data_type"]).strip().lower()
+            for row in rows
+        }
+        not_null = {
+            str(row["column_name"]): row["is_nullable"] == "NO" for row in rows
+        }
+        defaults = {
+            str(row["column_name"]): row["column_default"] for row in rows
+        }
+        # ``information_schema`` has the columns but not the column order of a
+        # multi-column key; pg_constraint plus WITH ORDINALITY keeps it.
+        conn.execute(
+            "SELECT a.attname AS column_name "
+            "FROM pg_constraint AS c "
+            "JOIN pg_class AS t ON t.oid = c.conrelid "
+            "JOIN pg_namespace AS n ON n.oid = t.relnamespace "
+            "JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) "
+            "ON TRUE "
+            "JOIN pg_attribute AS a "
+            "ON a.attrelid = t.oid AND a.attnum = k.attnum "
+            "WHERE n.nspname = current_schema() "
+            "AND t.relname = 'queue_tenants' AND c.contype = 'p' "
+            "ORDER BY k.ord"
+        )
+        primary_key = [str(row["column_name"]) for row in conn.fetchall()]
+        expected_types = _QUEUE_TENANT_POSTGRES_TYPES
+
+    problems = _queue_tenant_shape_problems(
+        actual_types, not_null, defaults, primary_key, expected_types
+    )
+    if problems:
+        raise RuntimeError(
+            "migration 17 post-check: " + "; ".join(problems)
+        )
+
+
+def _outbox_tables_exist(conn: Any) -> None:
+    """v8 post-check: the outbox step recorded last really built both tables."""
+
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        names = {row[0] for row in rows}
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+    missing = [name for name in ("outbox", "outbox_consumers") if name not in names]
+    if missing:
+        raise RuntimeError(f"migration 8 post-check: missing table(s) {missing}")
+
+
+# The head the registry must reach. It is a literal, deliberately: a registry
+# that lost its last step would otherwise validate against its own length and
+# migrate a database that is quietly one version short (#232 pin 5). Bumping the
+# schema means adding the step *and* moving this number; one edit alone fails
+# loudly on every use.
+SCHEMA_VERSION = 19
+
+STEPS: Tuple[Migration, ...] = (
+    Migration(1, "core schema", (SCHEMA_V1,)),
+    Migration(
+        2,
+        "idempotency key expiry",
+        MIGRATION_V2_SQL,
+        POSTGRES_MIGRATION_STEPS[2],
+        sqlite_up=_sqlite_up_v2,
+    ),
+    Migration(
+        3,
+        "tenant columns on characters and conversations",
+        MIGRATION_V3_SQL,
+        POSTGRES_MIGRATION_STEPS[3],
+        sqlite_up=_sqlite_up_v3,
+    ),
+    Migration(
+        4,
+        "tenant keys on subscriptions and blocks",
+        (MIGRATION_V4_TABLES,) + MIGRATION_V4_ALTERS,
+        POSTGRES_MIGRATION_STEPS[4],
+        sqlite_up=_sqlite_up_v4,
+    ),
+    Migration(5, "durable jobs", (MIGRATION_V5_TABLES,), POSTGRES_MIGRATION_STEPS[5]),
+    Migration(
+        6, "webhook events", (MIGRATION_V6_TABLES,), POSTGRES_MIGRATION_STEPS[6]
+    ),
+    Migration(
+        7,
+        "memory embeddings",
+        (MIGRATION_V7_TABLES,),
+        POSTGRES_MIGRATION_STEPS[7],
+    ),
+    Migration(
+        8,
+        "outbox",
+        (OUTBOX_SCHEMA,),
+        check_fn=_outbox_tables_exist,
+    ),
+    Migration(
+        9,
+        "rate limit buckets and concurrency leases",
+        (MIGRATION_V9_RATE_LIMIT,),
+        POSTGRES_MIGRATION_STEPS[9],
+    ),
+    Migration(
+        10,
+        "idempotency reservation lifecycle",
+        MIGRATION_V10_IDEMPOTENCY,
+        POSTGRES_MIGRATION_STEPS[10],
+        sqlite_up=_sqlite_up_v10,
+    ),
+    Migration(
+        11,
+        "proactive preferences",
+        (MIGRATION_V11_PROACTIVE_PREFS,),
+        POSTGRES_MIGRATION_STEPS[11],
+    ),
+    Migration(
+        12,
+        "memory patterns",
+        (MIGRATION_V12_PATTERNS,),
+        POSTGRES_MIGRATION_STEPS[12],
+    ),
+    Migration(
+        13,
+        "scoped api keys",
+        (MIGRATION_V13_API_KEYS,),
+        POSTGRES_MIGRATION_STEPS[13],
+    ),
+    Migration(
+        14,
+        "webhook endpoints and deliveries",
+        (MIGRATION_V14_WEBHOOKS,),
+        POSTGRES_MIGRATION_STEPS[14],
+    ),
+    Migration(
+        15,
+        "memory timeline, write decisions, episodes",
+        MIGRATION_V15_MEMORIES,
+        POSTGRES_MIGRATION_STEPS[15],
+        sqlite_up=_sqlite_up_v15,
+        check_fn=_memory_timeline_exists,
+    ),
+    Migration(
+        16,
+        "job priority and dead letters",
+        MIGRATION_V16_JOBS,
+        POSTGRES_MIGRATION_STEPS[16],
+        sqlite_up=_sqlite_up_v16,
+    ),
+    Migration(
+        17,
+        "queue tenant deficits",
+        (MIGRATION_V17_QUEUE_TENANTS,),
+        POSTGRES_MIGRATION_STEPS[17],
+        check_fn=_queue_tenants_exists,
+    ),
+    Migration(
+        LORE_MIGRATION_VERSION,
+        "lore entries",
+        (MIGRATION_V18_LORE,),
+        POSTGRES_MIGRATION_STEPS[LORE_MIGRATION_VERSION],
+    ),
+    Migration(
+        19,
+        "memory scope, trust and embedding identity",
+        (MIGRATION_V19_MEMORY_TRUST,),
+        POSTGRES_MIGRATION_STEPS[19],
+        sqlite_up=_sqlite_up_v19,
+        postgres_up=_backfill_v19_postgres,
+    ),
+)
+
+
+def validate_steps(steps: Sequence[Migration]) -> None:
+    """Refuse a registry that is short a step, duplicated or out of order.
+
+    A gap means a later step would run against a schema the missing one should
+    have built; the registry raises instead of silently skipping (#232). This
+    also runs on every use, so a patched ``STEPS`` is rejected too.
+    """
+
+    versions = [step.version for step in steps]
+    expected = list(range(1, SCHEMA_VERSION + 1))
+    if versions != expected:
+        raise RuntimeError(
+            "migration registry must be exactly 1..SCHEMA_VERSION, strictly "
+            f"increasing and duplicate-free; expected {expected}, got {versions}"
+        )
+
+
+def steps() -> Tuple[Migration, ...]:
+    """The registry, re-validated on every use.
+
+    Both adapters walk this, never ``STEPS`` directly: a test (or a future
+    plugin) that patches ``STEPS`` must be refused before one SQL statement
+    runs, not after the import already passed (#232).
+    """
+
+    validate_steps(STEPS)
+    return STEPS
+
+
+validate_steps(STEPS)
+
+# #224 reads these maps for digests and drift verdicts; both derive from the
+# registry, so a step's SQL and the text hashed for its row cannot diverge.
+MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
+    step.version: step.statements for step in STEPS
+}
+MIGRATION_NAMES: Dict[int, str] = {step.version: step.name for step in STEPS}
+POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
+    step.version: step.postgres_statements
+    for step in STEPS
+    if step.postgres_statements
+}
+
+
+def migration_checksum(statements: Union[str, Sequence[str]]) -> str:
+    """Lowercase hex sha256 of the exact SQL text a migration step executes.
+
+    A step built from several statements hashes their joined text in order, so
+    the digest is reproducible from ``MIGRATION_STEPS`` alone (#224).
+    """
+
+    text = statements if isinstance(statements, str) else "\n".join(statements)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def migration_checksum_verdict(
+    version: int, stored: Optional[str], steps: Dict[int, Tuple[str, ...]]
+) -> str:
+    """``ok`` / ``drift`` / ``unverified`` for one ``schema_migrations`` row.
+
+    A ``NULL`` checksum is a row applied before #224, never an error. An empty
+    string is not ``NULL``, so it is ``drift`` instead of a silent legacy row.
+    A version this code does not know is unverified: its text cannot be
+    recomputed here.
+    """
+
+    expected = steps.get(int(version))
+    if stored is None or expected is None:
+        return "unverified"
+    return "ok" if stored == migration_checksum(expected) else "drift"
+
+
+def pending_migrations(
+    applied: Iterable[int],
+    versions: Optional[Iterable[int]] = None,
+) -> List[Dict[str, Any]]:
+    """``{"version", "name"}`` for every registry step not recorded (#225).
+
+    Replaces the ``SCHEMA_VERSION - version`` subtraction: a deleted
+    intermediate row stays pending even though a later step is applied. The
+    step list is the registry itself, so a new ``Migration`` becomes pending
+    without a second literal range to update (#232). ``versions`` narrows the
+    ladder to the steps one adapter records (``db plan`` passes the Postgres
+    one).
+    """
+
+    ladder = list(steps())
+    if versions is not None:
+        wanted = {int(version) for version in versions}
+        ladder = [step for step in ladder if step.version in wanted]
+    recorded = {int(version) for version in applied}
+    return [
+        {"version": step.version, "name": step.name}
+        for step in ladder
+        if step.version not in recorded
+    ]
+
+
+# ------------------------------------------------------------------ db repair
+# P06f (#8): two drift kinds are safe to repair without guessing:
+#
+# * ``missing_row`` -- a gap below the highest recorded version. The ladder is
+#   forward-only, so a later version cannot have run without this one; the row
+#   can be re-inserted with the digest of the text that is in the registry.
+# * ``stale_checksum`` -- the stored digest matches one this project shipped
+#   before (a formatting-only edit). Any other mismatch is unrepairable: it may
+#   be a hotfix someone ran by hand, and re-recording it would make
+#   ``db check`` lie about what the database actually ran.
+#
+# Add the previous digest to ``HISTORICAL_CHECKSUMS`` when a release reformats
+# already-shipped SQL; until then the map is empty on purpose.
+HISTORICAL_CHECKSUMS: Dict[int, Tuple[str, ...]] = {}
+
+
+def migration_location(version: int) -> str:
+    """``<file>:<line>`` of the ``Migration(<version>, ...)`` entry.
+
+    An unrepairable finding names this location so an operator can open the
+    exact step instead of searching the registry by number.
+    """
+
+    import inspect
+    import os
+
+    path = inspect.getsourcefile(Migration) or "lares/migrations.py"
+    label = f"{os.path.basename(os.path.dirname(path))}/{os.path.basename(path)}"
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:  # pragma: no cover - source always present
+        return f"{label}:?"
+    previous = ""
+    for number, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if stripped.startswith(f"Migration({int(version)},"):
+            return f"{label}:{number}"
+        # The multi-line form keeps the version on the line after ``Migration(``.
+        if previous.strip() == "Migration(" and stripped.startswith(
+            f"{int(version)},"
+        ):
+            return f"{label}:{number}"
+        previous = line
+    # A step whose version is a named constant (#31: the number is one literal
+    # so a rebase moves one line) has no ``Migration(17,`` text to find. Its
+    # name is unique across the registry, so the same call is located by it.
+    name = MIGRATION_NAMES.get(int(version))
+    if name:
+        needle = f'"{name}",'
+        for index, line in enumerate(lines, start=1):
+            if line.strip().endswith(needle):
+                return f"{label}:{index}"
+    return f"{label}:?"
+
+
+def schema_repair_plan(
+    repository: Any,
+    steps_map: Optional[Dict[int, Tuple[str, ...]]] = None,
+) -> Dict[str, Any]:
+    """What ``db repair`` would change; reads only.
+
+    ``drift`` is ledger damage this command may repair; ``pending`` is every
+    step above the recorded head, which only ``db migrate`` may apply.
+
+    ``steps_map`` is the adapter's own recorded ladder (SQLite and Postgres
+    hash different text), so the expected digest is the one that adapter will
+    write, never a best-effort recomputation.
+    """
+
+    expected_steps = MIGRATION_STEPS if steps_map is None else steps_map
+    recorded_rows = repository.recorded_migrations()
+    recorded = {
+        int(row["version"]): row.get("checksum") for row in recorded_rows
+    }
+    findings: List[Dict[str, Any]] = []
+
+    for version in sorted(recorded):
+        if version > SCHEMA_VERSION or version not in expected_steps:
+            findings.append(
+                {
+                    "version": version,
+                    "kind": "unknown_version",
+                    "repairable": False,
+                    "detail": (
+                        f"schema_migrations records version {version}, which this "
+                        f"build (v{SCHEMA_VERSION}) does not know"
+                    ),
+                    "location": migration_location(version),
+                }
+            )
+
+    highest = max(recorded, default=0)
+    for version in range(1, highest + 1):
+        if version in recorded:
+            continue
+        repairable = version <= SCHEMA_VERSION and version in expected_steps
+        findings.append(
+            {
+                "version": version,
+                "kind": "missing_row",
+                "repairable": repairable,
+                "detail": (
+                    f"version {version} is below the recorded head v{highest} but "
+                    "has no schema_migrations row"
+                    if repairable
+                    else f"version {version} has no row and no registry step"
+                ),
+                "location": migration_location(version),
+            }
+        )
+
+    for version in sorted(recorded):
+        stored = recorded[version]
+        expected = expected_steps.get(version)
+        if stored is None or expected is None:
+            continue
+        current = migration_checksum(expected)
+        if stored == current:
+            continue
+        historical = HISTORICAL_CHECKSUMS.get(version, ())
+        repairable = stored in historical
+        findings.append(
+            {
+                "version": version,
+                "kind": "stale_checksum",
+                "repairable": repairable,
+                "detail": (
+                    f"version {version} recorded {stored!r}, expected {current!r}"
+                    + (
+                        " (matches a shipped baseline)"
+                        if repairable
+                        else " (not a shipped baseline; refusing to re-record it)"
+                    )
+                ),
+                "location": migration_location(version),
+            }
+        )
+
+    # Steps this database never recorded and this command must not fabricate:
+    # recording a row without running its SQL would make ``db check`` claim a
+    # schema the database does not have. A lost head row and a database that
+    # simply has not been migrated look identical in the ledger, so both are
+    # reported as pending instead of drift (#339 B1).
+    pending = [
+        {
+            "version": version,
+            "kind": "pending_step",
+            "location": migration_location(version),
+        }
+        for version in range(highest + 1, SCHEMA_VERSION + 1)
+        if version in expected_steps
+    ]
+
+    return {
+        "current": highest,
+        "latest_version": SCHEMA_VERSION,
+        "drift": findings,
+        "pending": pending,
+        "repairable": any(finding["repairable"] for finding in findings),
+        "unrepairable": any(not finding["repairable"] for finding in findings),
+    }
+
+
+def apply_schema_repair(
+    repository: Any,
+    plan: Optional[Dict[str, Any]] = None,
+    *,
+    now: Optional[float] = None,
+    steps_map: Optional[Dict[int, Tuple[str, ...]]] = None,
+    names: Optional[Dict[int, str]] = None,
+) -> Dict[str, Any]:
+    """Apply only the repairable findings; unrepairable ones are left alone.
+
+    The caller refuses the whole run when ``plan["unrepairable"]`` is true, so
+    this function never touches a database whose drift it does not understand.
+    """
+
+    import time as _time
+
+    if plan is None:
+        plan = schema_repair_plan(repository, steps_map)
+    if plan.get("unrepairable"):
+        raise RuntimeError("refusing to repair a database with unrepairable drift")
+    expected_steps = MIGRATION_STEPS if steps_map is None else steps_map
+    names_map = MIGRATION_NAMES if names is None else names
+    time_stamp = _time.time() if now is None else float(now)
+    repaired: List[Dict[str, Any]] = []
+    for finding in plan.get("drift", []):
+        version = int(finding["version"])
+        if not finding.get("repairable"):
+            continue
+        if finding["kind"] == "missing_row":
+            repository.record_migration_row(
+                version,
+                names_map.get(version, ""),
+                migration_checksum(expected_steps[version]),
+                time_stamp,
+            )
+        elif finding["kind"] == "stale_checksum":
+            repository.set_migration_checksum(
+                version, migration_checksum(expected_steps[version])
+            )
+        else:  # pragma: no cover - plan only emits the two kinds
+            continue
+        repaired.append({"version": version, "kind": finding["kind"]})
+    return {
+        "repaired": repaired,
+        "after": schema_repair_plan(repository, steps_map),
+    }

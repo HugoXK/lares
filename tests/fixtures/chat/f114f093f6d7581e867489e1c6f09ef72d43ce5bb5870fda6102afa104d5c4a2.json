@@ -1,0 +1,29 @@
+{
+  "chunks": [],
+  "model": "gpt-4o-mini",
+  "redaction_manifest": {
+    "redactions": {},
+    "version": 1
+  },
+  "reply": "I'm here. Tell me how today felt.",
+  "request": {
+    "messages": [
+      {
+        "content": "You are Miso, a warm companion.",
+        "role": "system"
+      },
+      {
+        "content": "I had a long day. Can we talk?",
+        "role": "user"
+      }
+    ],
+    "model": "gpt-4o-mini",
+    "params": {
+      "max_tokens": 512
+    },
+    "temperature": 0.85
+  },
+  "request_hash": "f114f093f6d7581e867489e1c6f09ef72d43ce5bb5870fda6102afa104d5c4a2",
+  "schema_version": 1,
+  "temperature": 0.85
+}
