@@ -1119,6 +1119,52 @@ console.log(JSON.stringify({ en, zh: mod.formatDate(stamp) }));
         self.assertIn("年", dates["zh"])
         self.assertIn("2026", dates["zh"])
 
+    def test_console_forget_asks_then_offers_an_undo(self):
+        status, body, headers = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        script = body.decode("utf-8")
+        # The ribbon lists tombstones so the 24-hour undo stays reachable.
+        self.assertIn("status=all", script)
+        self.assertIn('!== "superseded"', script)
+        # A first click only opens a confirmation; DELETE is sent from the
+        # confirmation button.
+        self.assertIn("Forget this relic?", script)
+        self.assertIn('method: "DELETE"', script)
+        # The tombstone shows when and why it was forgotten and can be undone
+        # until the service's window closes.
+        self.assertIn("deleted_at", script)
+        self.assertIn("tombstone_reason", script)
+        self.assertIn("/v1/memories/undo", script)
+        self.assertIn("undo_token", script)
+        self.assertIn("undo_expires_at", script)
+        self.assertIn("undo window closed", script)
+
+    def test_console_tombstone_row_omits_the_forgotten_body(self):
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        script = body.decode("utf-8")
+
+        # The row asks a helper whether the body is visible; a tombstoned
+        # memory gets no text node at all, not a styled/hidden copy.
+        helper = re.search(
+            r"function visibleRelicText\(memory\) \{(.*?)\n\}", script, re.S
+        )
+        self.assertIsNotNone(helper, "the row body guard is served")
+        guard = helper.group(1)
+        self.assertIn('memory.status === "tombstoned"', guard)
+        self.assertIn("return null", guard)
+        self.assertIn("return memory.text", guard)
+
+        render = re.search(r"function renderMemories\(\) \{.*?\n\}", script, re.S)
+        self.assertIsNotNone(render)
+        self.assertIn("visibleRelicText(memory)", render.group(0))
+        self.assertNotIn("text: memory.text", render.group(0))
+
+        tombstone = re.search(r"function tombstoneLine\(memory\) \{.*?\n\}", script, re.S)
+        self.assertIsNotNone(tombstone)
+        self.assertNotIn("memory.text", tombstone.group(0))
+
 
 class TraceParentServerTests(unittest.TestCase):
     """HTTP server spans and OTLP export at the edge."""
