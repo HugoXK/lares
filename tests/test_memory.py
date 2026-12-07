@@ -712,6 +712,59 @@ class RetrievalConflictWiringTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in payload["items"]], ["mem-mine"])
         self.assertEqual(payload["conflicts"], [])
 
+    def test_a_hidden_relic_does_not_suppress_the_visible_disagreement(self):
+        """A hidden relic is neither quoted nor allowed to replace a note.
+
+        The visible ``character`` and ``conversation`` relics disagree about
+        the home city, so the note must name both. A third relic in another
+        reader's conversation declares the same subject and disagrees too: it
+        must not appear in the note. Before #516 the pool was filled from the
+        store, so this note quoted the hidden text; reading only the visible
+        pool keeps the visible pair intact and excludes the other reader.
+        """
+
+        other = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u-2"}
+        )
+        self.relic("mem-character-home", "the user lives in Berlin", "character")
+        self.relic(
+            "mem-conversation-home",
+            "the user lives in Lisbon",
+            "conversation",
+            scope_id=self.conversation["id"],
+            conversation_id=self.conversation["id"],
+        )
+        self.relic(
+            "mem-other-home",
+            "the user lives in Munich",
+            "conversation",
+            scope_id=other["id"],
+            conversation_id=other["id"],
+        )
+        payload = self.app.retrieve(
+            {
+                "character_id": self.character["id"],
+                "query": "where does the user live",
+                "conversation_id": self.conversation["id"],
+                "top_k": 8,
+                "budget_tokens": 800,
+            }
+        )
+
+        ids = [item["id"] for item in payload["items"]]
+        self.assertEqual(
+            sorted(ids), ["mem-character-home", "mem-conversation-home"]
+        )
+        self.assertNotIn("mem-other-home", ids)
+        self.assertEqual(
+            payload["conflicts"],
+            [
+                "conflict: conversation says the user lives in Lisbon, "
+                "character says the user lives in Berlin"
+            ],
+        )
+        self.assertNotIn("Munich", payload["conflicts"][0])
+
     def test_a_retrieval_without_a_declared_subject_reports_no_conflicts(self):
         self.app.repo.save_memory(
             __import__("lares.memory", fromlist=["new_memory"]).new_memory(
