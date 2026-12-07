@@ -688,6 +688,41 @@ class ClauseCarryTests(unittest.TestCase):
         self.assertAlmostEqual(row["support"], 1.0)
         self.assertEqual(result["grounding"]["status"], "grounded")
 
+    def test_a_reported_speech_frame_is_not_charged_against_the_relic(self):
+        # #18: "you told me that" reports who said it; the clause it
+        # introduces is still the user's preference, so the frame must not
+        # leave "told" as an uncarried token.
+        result, row = self._row(
+            "You told me that you prefer tea over coffee.",
+            [candidate("m0", "You prefer tea over coffee.")],
+        )
+        self.assertTrue(row["supported"])
+        self.assertAlmostEqual(row["support"], 1.0)
+        self.assertEqual(result["grounding"]["status"], "grounded")
+        self.assertEqual([c["memory_id"] for c in row["citations"]], ["m0"])
+
+    def test_a_reported_speech_frame_does_not_hide_a_reversed_claim(self):
+        # Peeling the frame must not launder the clause behind it: the same
+        # words in the wrong order still fail the order guard.
+        result, row = self._row(
+            "You told me that you prefer coffee over tea.",
+            [candidate("m0", "You prefer tea over coffee.")],
+        )
+        self.assertFalse(row["supported"])
+        self.assertEqual(row["citations"], [])
+        self.assertEqual(result["grounding"]["status"], "unsupported")
+
+    def test_a_reported_speech_frame_alone_is_not_a_claim(self):
+        # A frame with nothing behind it asserts nothing a relic could carry;
+        # peeling it to nothing must not certify an empty clause.
+        for reply in ("You told me that.", "She said that."):
+            with self.subTest(reply=reply):
+                result = ground_reply(
+                    reply, [candidate("m0", "You prefer tea over coffee.")]
+                )
+                self.assertEqual(result["grounding"]["claims"], 0)
+                self.assertEqual(result["citations"], [])
+
 
 class ResidueClaimTests(unittest.TestCase):
     """A dropped non-claim fragment is still scored, never free.
@@ -1599,10 +1634,10 @@ class GroundingSuiteTests(unittest.TestCase):
             families.add(case["family"])
         self.assertEqual(labels, {True, False})
         self.assertGreaterEqual(len(families), 4)
-        gaps = [case for case in cases if case.get("known_gap")]
-        self.assertEqual(len(gaps), 1)
-        self.assertEqual(gaps[0]["family"], "framing")
-        self.assertIn("claim_remainder", gaps[0]["known_gap"])
+        # #18: the reported-speech frame is peeled, so the suite has no
+        # excused hard positive miss left. A future `known_gap` must be
+        # deliberate and move this pin, not appear silently.
+        self.assertEqual([case for case in cases if case.get("known_gap")], [])
 
     def test_default_cases_pin_the_stricter_boundaries(self):
         defaults = self._defaults()
@@ -1617,12 +1652,11 @@ class GroundingSuiteTests(unittest.TestCase):
                 "You adopted a cat named Miso from a shelter."
             ]["expected_supported"]
         )
-        # The reported-speech frame is content carried by the relic; the miss
-        # is the unpeeled "told", recorded as a known gap instead of a gold
-        # label. Relabelling it unsupported would certify the false negative.
+        # The reported-speech frame is peeled, so the clause is carried by the
+        # relic rather than recorded as a known gap (#18).
         framing = defaults["You told me that you prefer tea over coffee."]
         self.assertTrue(framing["expected_supported"])
-        self.assertIn("claim_remainder", framing["known_gap"])
+        self.assertNotIn("known_gap", framing)
         # A second clause hanging off a supported one still has to be carried.
         self.assertFalse(
             defaults["You moved to Kyoto last spring and you love it."][
@@ -1661,10 +1695,7 @@ class GroundingSuiteTests(unittest.TestCase):
         self.assertEqual(report["false_positives"], 0)
         self.assertEqual(report["false_negatives"], len(report["known_gaps"]))
         for family, row in report["families"].items():
-            if family == "framing":
-                self.assertEqual(row["false_negatives"], 1)
-            else:
-                self.assertEqual(row["accuracy"], 1.0, family)
+            self.assertEqual(row["accuracy"], 1.0, family)
 
     def test_a_known_gap_keeps_the_recall_it_costs_visible(self):
         case = self._case(
@@ -1783,9 +1814,9 @@ class GroundingSuiteTests(unittest.TestCase):
 
     def test_the_cli_says_a_pass_is_a_false_positive_gate(self):
         # `make grounding` exiting 0 is not recall evidence: the gate is
-        # unsupported precision, and the one known false negative is held by
-        # this file's `failures == []` pin, not by the exit code. The CLI
-        # output has to say so, or the green is read as covering both classes.
+        # unsupported precision, and the per-case pin in this file holds
+        # recall, not the exit code. The CLI output has to say so, or the
+        # green is read as covering both classes.
         text = format_grounding(run_grounding_suite())
         self.assertIn("false positive", text)
         self.assertIn("recall", text.lower())
@@ -1819,8 +1850,10 @@ class GroundingSuiteTests(unittest.TestCase):
         self.assertEqual(report["gate"], "unsupported precision >= 0.8")
         self.assertGreaterEqual(report["precision"], 0.8)
         self.assertGreater(report["cases"], 0)
-        self.assertEqual(report["false_negatives"], 1)
-        self.assertEqual(report["recall"], round(6 / 7, 6))
+        # #18 peeled the reported-speech frame, so the default set has no
+        # excused false negative left.
+        self.assertEqual(report["false_negatives"], 0)
+        self.assertEqual(report["recall"], 1.0)
         self.assertEqual(
             sum(row["cases"] for row in report["families"].values()),
             report["cases"],
@@ -1860,16 +1893,28 @@ class GroundingSuiteTests(unittest.TestCase):
         self.assertIn("result     PASS", text)
 
     def test_format_grounding_marks_known_gaps_and_unevaluated_cases(self):
-        text = format_grounding(run_grounding_suite())
+        # The default suite no longer carries a known gap (#18), so the
+        # formatter's gap line is exercised with an explicit report and the
+        # shipped run is pinned as gap-free.
+        self.assertNotIn("KNOWN GAP", format_grounding(run_grounding_suite()))
+        report = evaluate_grounding([self._case("Thanks!", [], False)])
+        report["passed"] = False
+        report["known_gaps"] = [
+            {
+                "expected_supported": True,
+                "predicted_supported": False,
+                "family": "framing",
+                "sentence": "You told me that you prefer tea over coffee.",
+                "known_gap": "a deliberate formatting probe",
+            }
+        ]
+        text = format_grounding(report)
         self.assertIn(
             "KNOWN GAP  expected=True predicted=False [framing] "
             "You told me that you prefer tea over coffee.",
             text,
         )
-        self.assertIn("claim_remainder", text)
-        report = evaluate_grounding([self._case("Thanks!", [], False)])
-        report["passed"] = False
-        text = format_grounding(report)
+        self.assertIn("a deliberate formatting probe", text)
         self.assertIn("UNEVALUATED [unlabelled] Thanks!", text)
         self.assertIn("result     FAIL", text)
 
