@@ -1,0 +1,189 @@
+"""The memory provenance read (#511).
+
+A relic already stores ``source_turn``; the turn trace already names the model
+the turn ran on. This module drives the endpoint that joins the two, and pins
+the rule the join must never break: a relic with no turn reports ``manual``
+instead of inventing one, and another tenant's relic is a 404, not a guess.
+"""
+
+import unittest
+
+from lares.app import App
+from lares.auth import reset_principal, set_principal
+from lares.memory import new_memory
+
+TRACE_ID = "a" * 32
+
+
+class MemoryProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        self._principal = set_principal({"tenant_id": "default"})
+        self.app = App()
+        self.character = self.app.create_character({"name": "Ada"})
+        self.conversation_id = "conv_provenance_1"
+        self.app.repo.save_conversation(
+            {
+                "id": self.conversation_id,
+                "character_id": self.character["id"],
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "default",
+            }
+        )
+        self.user_message = {
+            "id": "msg_provenance_1",
+            "conversation_id": self.conversation_id,
+            "role": "user",
+            "text": "I take my coffee black",
+            "turn": 1,
+            "sequence": 2,
+            "engine": None,
+            "created_at": 1.0,
+            "meta": {},
+        }
+        self.app.repo.append_message(self.user_message)
+
+    def tearDown(self):
+        reset_principal(self._principal)
+
+    def _relic(self, **overrides):
+        fields = dict(
+            id="mem_provenance_1",
+            kind="preference",
+            text="the user takes coffee black",
+            created_at=2.0,
+            branch_id="main",
+            source_turn=1,
+            source_id=self.user_message["id"],
+            meta={
+                "character_id": self.character["id"],
+                "user_id": "u1",
+                "conversation_id": self.conversation_id,
+            },
+        )
+        fields.update(overrides)
+        memory = new_memory(**fields)
+        self.app.repo.save_memory(memory)
+        return memory
+
+    def _trace(self, **attributes):
+        self.app.repo.save_turn_trace(
+            {
+                "turn_id": "%s:1" % self.conversation_id,
+                "trace_id": TRACE_ID,
+                "tenant_id": "default",
+                "user_id": "u1",
+                "conversation_id": self.conversation_id,
+                "turn": 1,
+                "created_at": 2.0,
+                "spans": [
+                    {
+                        "name": "chat.turn",
+                        "span_id": "span_root",
+                        "trace_id": TRACE_ID,
+                        "started_at": 2.0,
+                        "ended_at": 2.5,
+                        "duration_ms": 500.0,
+                        "status": "ok",
+                        "attributes": dict(attributes),
+                    }
+                ],
+            }
+        )
+
+    def test_extracted_memory_resolves_its_turn_and_model(self):
+        memory = self._relic()
+        self._trace(models=["model-x"], fixture_digest="b" * 64)
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["provenance"], "turn")
+        self.assertEqual(body["source_turn"], 1)
+        self.assertEqual(body["source_id"], "msg_provenance_1")
+        self.assertEqual(body["turn"], "%s:1" % self.conversation_id)
+        self.assertEqual(body["conversation_id"], self.conversation_id)
+        self.assertEqual(body["model_version"], "model-x")
+        self.assertEqual(body["fixture_digest"], "b" * 64)
+        self.assertEqual(body["kind"], "preference")
+        self.assertEqual(body["text"], "the user takes coffee black")
+        self.assertTrue(body["scope"])
+
+    def test_a_turn_without_a_trace_names_no_model(self):
+        # The turn is real, but nothing recorded which model ran it. The read
+        # answers with the turn it can prove and leaves the model absent
+        # rather than substituting the service's current model.
+        memory = self._relic()
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["provenance"], "turn")
+        self.assertEqual(body["turn"], "%s:1" % self.conversation_id)
+        self.assertIsNone(body["model_version"])
+        self.assertIsNone(body["fixture_digest"])
+
+    def test_manual_row_reports_manual_and_invents_nothing(self):
+        memory = self._relic(
+            id="mem_manual_1",
+            source_turn=0,
+            source_id=None,
+            meta={"character_id": self.character["id"], "user_id": "u1"},
+        )
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["provenance"], "manual")
+        self.assertIsNone(body["source_turn"])
+        self.assertIsNone(body["turn"])
+        self.assertIsNone(body["conversation_id"])
+        self.assertIsNone(body["model_version"])
+        self.assertIsNone(body["fixture_digest"])
+        self.assertEqual(body["kind"], "preference")
+
+    def test_unknown_memory_is_404(self):
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/mem_missing/provenance"
+        )
+        self.assertEqual(status, 404, body)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+    def test_other_tenant_memory_is_404(self):
+        other = self.app.create_character({"name": "Elsewhere"})
+        self.app.repo.save_character(
+            {
+                "id": other["id"],
+                "name": "Elsewhere",
+                "card": {"name": "Elsewhere"},
+                "created_at": 1.0,
+                "tenant_id": "other",
+            }
+        )
+        memory = new_memory(
+            "fact",
+            "another tenant's secret",
+            id="mem_other_tenant",
+            created_at=2.0,
+            meta={"character_id": other["id"], "user_id": "u2"},
+        )
+        self.app.repo.save_memory(memory)
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+        self.assertEqual(status, 404, body)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+
+if __name__ == "__main__":
+    unittest.main()

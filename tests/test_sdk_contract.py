@@ -183,6 +183,9 @@ class InProcessContractTests(unittest.TestCase):
             "post_memories_by_memory_id_unpin": (
                 lambda: c.post_memories_by_memory_id_unpin(memory_id=memory_id)
             ),
+            "get_memories_by_memory_id_provenance": (
+                lambda: c.get_memories_by_memory_id_provenance(memory_id=memory_id)
+            ),
             "get_relationships_by_character_id": (
                 lambda: c.get_relationships_by_character_id(
                     character_id=character_id, user_id="keeper"

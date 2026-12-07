@@ -216,6 +216,18 @@ Tombstone a relic
 
 **Responses**: `200`
 
+## GET /v1/memories/{memoryId}/provenance
+
+Resolve a relic to the turn it came from
+
+Returns the relic's kind, text and scope plus the turn that produced it: source_turn, the <conversationId>:<turn> key, the conversation id, the model_version the turn trace recorded, and the fixture digest when the turn came from a recorded fixture. A relic with no turn reports provenance=manual and null turn fields; it never invents one. The memory id is tenant-scoped: an id outside the caller's tenant is a 404.
+
+**Parameters**
+
+- `memoryId` in `path` (required)
+
+**Responses**: `200`, `404`
+
 ## GET /v1/relationships/{characterId}
 
 Affinity and level
