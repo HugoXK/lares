@@ -23,7 +23,11 @@ record.
   note instead of leaving it in the closed form; a Lar with no conversation
   shows the ready line, and the form status is cleared. The niche's accessible
   name is derived from its own visible text, so it is never an English label
-  around a Chinese room.
+  around a Chinese room. Service tokens (`block`/`support` screening verdicts,
+  `status.quarantined`, the Hearth's candidate kinds) and the `lar` badge now
+  resolve through one token-family table, so a Chinese room never prints an
+  English service word; a test derives those families from `app.js` and every
+  token in each has copy in both locales.
 
 - **The console keeps a day room and a hearth room (#66, #494)**: the palette
   is now one token contract with a light set and a dark set, and a masthead
