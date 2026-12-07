@@ -5834,6 +5834,14 @@ class App:
             for memory in self.repo.list_memories(include_all=True)
             if memory.meta.get("user_id") == user_id
         ]
+        # #466: the data subject can see which memory scope each relic belongs
+        # to before deciding what to forget. Every scope is present, including
+        # zeros, so a missing key never reads as "unknown".
+        scope_counts = {scope: 0 for scope in SCOPES}
+        for memory in memories:
+            scope = memory.get("scope")
+            if scope in scope_counts:
+                scope_counts[scope] += 1
 
         conversations = []
         for conversation in self.repo.list_conversations():
@@ -5945,6 +5953,7 @@ class App:
             "user_id": user_id,
             "version": __version__,
             "memories": memories,
+            "scope_counts": scope_counts,
             "conversations": conversations,
             "relationships": relationships,
             "transactions": transactions,
@@ -5961,23 +5970,34 @@ class App:
             "exemptions": dsar.export_exemptions(),
         }
 
-    def dsar_erase(self, user_id: str) -> Dict[str, Any]:
+    def dsar_erase(
+        self, user_id: str, scopes: Optional[Sequence[str]] = None
+    ) -> Dict[str, Any]:
         """Hard-delete every piece of stored data about one user (GDPR art. 17).
 
         Tombstones are the normal delete; this is erasure. Surviving records:
         the ``dsar.erased`` marker (``user_id`` + counts) and operator-only
         ``auth.session.issued`` rows; neither carries message text.
+
+        ``scopes`` narrows the erase to the named memory scopes (#466). The
+        marker records the selection, so the audit trail answers *what* was
+        erased, not merely that something was.
         """
 
         self._require_dsar_access(user_id)
+        selected = dsar.normalise_scopes(scopes)
+        payload: Dict[str, Any] = {"user_id": user_id}
+        if selected is not None:
+            payload["scopes"] = selected
         erased = self.repo.hard_delete_user_data(
             user_id,
             marker={
                 "type": "dsar.erased",
-                "payload": {"user_id": user_id},
+                "payload": payload,
                 "session_id": None,
                 "created_at": self.now(),
             },
+            scopes=selected,
         )
         return {"erased": erased}
 

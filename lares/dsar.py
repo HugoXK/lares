@@ -343,3 +343,36 @@ def export_exemptions() -> Dict[str, str]:
 
 def export_section(table: str) -> Optional[str]:
     return EXPORT_SECTIONS.get(table)
+
+
+# The memory scopes a subject erase may be narrowed to (#466). Imported from
+# :mod:`lares.memory` as the single source of truth; the tuple is repeated here
+# only so ``dsar`` stays importable without loading the memory runtime.
+def normalise_scopes(scopes: Optional[Iterable[str]]) -> Optional[List[str]]:
+    """Validate and de-duplicate a scoped-erase selection.
+
+    ``None`` keeps the whole-subject erase. A provided selection must name at
+    least one scope and every name must be one the retrieval model understands;
+    anything else raises ``ValueError`` before a single row is touched, so a
+    typo cannot silently erase nothing (or everything).
+    """
+
+    if scopes is None:
+        return None
+    if isinstance(scopes, (str, bytes)):
+        raise ValueError("scopes must be a sequence of scope names, not a string")
+    ordered: List[str] = []
+    from .memory import SCOPES
+
+    for scope in scopes:
+        if not isinstance(scope, str) or scope not in SCOPES:
+            raise ValueError(
+                "unknown memory scope: {!r}; expected one of {}".format(
+                    scope, ", ".join(SCOPES)
+                )
+            )
+        if scope not in ordered:
+            ordered.append(scope)
+    if not ordered:
+        raise ValueError("scopes must name at least one memory scope")
+    return ordered

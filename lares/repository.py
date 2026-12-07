@@ -35,7 +35,7 @@ from typing import (
 from urllib.parse import urlsplit
 
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
-from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
+from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest, EmbeddingDimensionMismatch
 from .extractor import evidence_error
 from .memory import (
@@ -1718,7 +1718,11 @@ class Repository(Protocol):
 
     def stats(self) -> Dict[str, int]: ...
     def hard_delete_user_data(
-        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+        self,
+        user_id: str,
+        marker: Optional[Dict[str, Any]] = None,
+        *,
+        scopes: Optional[Sequence[str]] = None,
     ) -> Dict[str, int]: ...
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
@@ -3198,8 +3202,77 @@ class InMemoryRepository:
             "events": len(self.events),
         }
 
+    def _hard_delete_scoped(
+        self,
+        user_id: str,
+        scopes: Sequence[str],
+        marker: Optional[Dict[str, Any]],
+    ) -> Dict[str, int]:
+        """Erase only the subject's relics in ``scopes`` (#466).
+
+        A scoped erase is a relic-level erase: a conversation may outlive the
+        ``conversation``-scoped facts mined from it, and a profile relic is
+        untouched when only ``conversation`` is named. Grants pointing at a
+        removed relic go with it; the subject's other grants stay.
+        """
+
+        wanted = set(scopes)
+        with self._list_lock:
+            memory_ids = [
+                memory_id
+                for memory_id, memory in self.memories.copy().items()
+                if memory.meta.get("user_id") == user_id
+                and memory_scope(memory) in wanted
+            ]
+            removed = set(memory_ids)
+            share_keys = [
+                key for key in self.memory_shares.copy() if key[1] in removed
+            ]
+            for key in share_keys:
+                del self.memory_shares[key]
+            embedding_count = sum(
+                1 for memory_id in memory_ids if memory_id in self.embeddings
+            )
+            # A decision row quotes the relic's text, so it is the relic's
+            # content too: the whole-subject erase removes it by memory id and
+            # a scoped erase must not leave a copy behind (#466).
+            before_decisions = len(self.write_decisions)
+            self.write_decisions = [
+                row
+                for row in self.write_decisions
+                if row.get("memory_id") not in removed
+            ]
+            decision_count = before_decisions - len(self.write_decisions)
+            for memory_id in memory_ids:
+                self.memories.pop(memory_id, None)
+                self.embeddings.pop(memory_id, None)
+        erased = {
+            "memories": len(memory_ids),
+            "embeddings": embedding_count,
+            "shares": len(share_keys),
+            "write_decisions": decision_count,
+        }
+        if marker is not None:
+            payload = dict(marker.get("payload") or {})
+            payload["erased"] = erased
+            with self._list_lock:
+                self.events.append(
+                    {
+                        "id": marker.get("id") or ("evt_" + uuid.uuid4().hex[:16]),
+                        "session_id": marker.get("session_id"),
+                        "type": marker["type"],
+                        "payload": payload,
+                        "created_at": float(marker.get("created_at", time.time())),
+                    }
+                )
+        return erased
+
     def hard_delete_user_data(
-        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+        self,
+        user_id: str,
+        marker: Optional[Dict[str, Any]] = None,
+        *,
+        scopes: Optional[Sequence[str]] = None,
     ) -> Dict[str, int]:
         """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
 
@@ -3208,6 +3281,11 @@ class InMemoryRepository:
         The in-memory store has no transaction, so it appends the marker after
         the deletions, exactly like the previous service-level behaviour.
 
+        ``scopes`` narrows the erase to relics in those memory scopes (#466).
+        Only the selected relics, their embeddings and the grants pointing at
+        them are removed; conversations, messages and the subject's relics in
+        other scopes stay. ``None`` keeps the whole-subject erase.
+
         Concurrency: mapping collections are read through an atomic ``.copy()``
         snapshot and the four list collections are rebuilt in place under
         ``_list_lock`` (also taken by their writers), so a row present at the
@@ -3215,6 +3293,10 @@ class InMemoryRepository:
         is still present when the erase returns. The erase never raises on a
         concurrent insert and never drops a row it did not select.
         """
+
+        scopes = normalise_scopes(scopes)
+        if scopes is not None:
+            return self._hard_delete_scoped(user_id, scopes, marker)
 
         erased: Dict[str, int] = {}
 
@@ -6511,8 +6593,79 @@ class SqliteRepository:
             "events": count("events"),
         }
 
+    def _hard_delete_scoped(
+        self,
+        user_id: str,
+        scopes: Sequence[str],
+        marker: Optional[Dict[str, Any]],
+    ) -> Dict[str, int]:
+        """Erase only the subject's relics in ``scopes``, atomically (#466)."""
+
+        erased: Dict[str, int] = {}
+        placeholders = ", ".join("?" for _ in scopes)
+        with self._lock:
+            try:
+                memory_ids = [
+                    row["id"]
+                    for row in self._connection.execute(
+                        "SELECT id FROM memories WHERE "
+                        "json_extract(meta, '$.user_id') = ? "
+                        f"AND scope IN ({placeholders})",
+                        (user_id, *scopes),
+                    )
+                ]
+                if memory_ids:
+                    id_placeholders = ", ".join("?" for _ in memory_ids)
+                    cursor = self._connection.execute(
+                        "DELETE FROM memory_shares WHERE memory_id IN "
+                        f"({id_placeholders})",
+                        tuple(memory_ids),
+                    )
+                    erased["shares"] = max(0, cursor.rowcount)
+                    cursor = self._connection.execute(
+                        "DELETE FROM memory_embeddings WHERE memory_id IN "
+                        f"({id_placeholders})",
+                        tuple(memory_ids),
+                    )
+                    erased["embeddings"] = max(0, cursor.rowcount)
+                    # A decision row stores the relic's raw text; the
+                    # whole-subject erase deletes it by memory id and the
+                    # scoped erase must not leave the text behind (#466).
+                    cursor = self._connection.execute(
+                        "DELETE FROM write_decisions WHERE memory_id IN "
+                        f"({id_placeholders})",
+                        tuple(memory_ids),
+                    )
+                    erased["write_decisions"] = max(0, cursor.rowcount)
+                    cursor = self._connection.execute(
+                        "DELETE FROM memories WHERE id IN "
+                        f"({id_placeholders})",
+                        tuple(memory_ids),
+                    )
+                    erased["memories"] = max(0, cursor.rowcount)
+                else:
+                    erased.update(
+                        {
+                            "memories": 0,
+                            "embeddings": 0,
+                            "shares": 0,
+                            "write_decisions": 0,
+                        }
+                    )
+                if marker is not None:
+                    self._insert_event(marker, erased)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        return erased
+
     def hard_delete_user_data(
-        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+        self,
+        user_id: str,
+        marker: Optional[Dict[str, Any]] = None,
+        *,
+        scopes: Optional[Sequence[str]] = None,
     ) -> Dict[str, int]:
         """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
 
@@ -6521,7 +6674,15 @@ class SqliteRepository:
         erased and the audit marker lands, or any failure rolls the whole erase
         back. ``marker["payload"]`` gets the per-table ``erased`` counts
         attached before it is stored.
+
+        ``scopes`` narrows the erase to relics in those scopes (#466): only
+        memories, their embeddings, the write decisions that quote them and the
+        grants pointing at them are removed.
         """
+
+        scopes = normalise_scopes(scopes)
+        if scopes is not None:
+            return self._hard_delete_scoped(user_id, scopes, marker)
 
         statements = (
             (
