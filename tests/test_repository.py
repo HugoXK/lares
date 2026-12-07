@@ -1803,8 +1803,17 @@ class ShareContract:
 
         ids = self.granted(tenant, "char_reader")
         self.assertEqual(ids, frozenset({"mem_profile_visible"}))
-        listed = self.repo.list_memories(character_id="char_reader", shared_ids=ids)
+        listed = self.repo.list_memories(
+            character_id="char_reader", shared_ids=ids, tenant_id=tenant
+        )
         self.assertEqual([memory.id for memory in listed], ["mem_profile_visible"])
+        # The row is the source relic, never a copy: id, scope and owner are
+        # the ones the store holds, so a citation still reads the original.
+        [profile] = listed
+        self.assertEqual(profile.id, "mem_profile_visible")
+        self.assertEqual(profile.meta.get("scope"), "user_profile")
+        self.assertEqual(profile.meta.get("user_id"), "u1")
+        self.assertEqual(profile.meta.get("character_id"), "lar_profile_" + tenant)
         # The row is still the user's: the read that admits it names the reader,
         # never the owner, so a grant cannot be mistaken for the owner's own read.
         self.assertTrue(
@@ -1851,33 +1860,112 @@ class ShareContract:
         self.assertTrue(self.revoke(**grant))
         self.assertEqual(self.granted(tenant, "char_reader"), frozenset())
         self.assertEqual(
-            [memory.id for memory in self.repo.list_memories(character_id="char_reader", shared_ids=self.granted(tenant, "char_reader"))],
+            [memory.id for memory in self.repo.list_memories(
+                character_id="char_reader",
+                shared_ids=self.granted(tenant, "char_reader"),
+                tenant_id=tenant,
+            )],
             [],
         )
 
     def test_no_cross_character_leak(self):
         tenant = self.share_tenant()
         self.seed_profile(tenant, "mem_profile_for_b")
-        self.repo.grant_share(
+        grant = dict(
             tenant_id=tenant,
             memory_id="mem_profile_for_b",
             grantee_kind="character",
             grantee_id="char_b",
-            granted_by="u1",
         )
-        other = self.seed_relic(tenant, "mem_char_a_fact", user_id="u1")
-
+        self.repo.grant_share(**grant, granted_by="u1")
+        # Seed a real relic id for another character. Returning the character
+        # id here was the old test's bug: it handed ``list_memories`` an id no
+        # relic (and no share) ever named, so the leak assertion could not fail.
+        other = "mem_char_a_fact"
+        other_owner = self.seed_relic(tenant, other, user_id="u1")
+        self.assertNotEqual(other_owner, other)
         self.assertEqual(
-            [memory.id for memory in self.repo.list_memories(character_id="char_c", shared_ids=self.granted(tenant, "char_c"))],
+            [memory.id for memory in self.repo.list_memories(
+                character_id=other_owner
+            )],
+            [other],
+        )
+        shared = self.granted(tenant, "char_b")
+        self.assertEqual(shared, frozenset({"mem_profile_for_b"}))
+
+        # No caller tenant means no row to bind the grant to: the set is a
+        # hint, not a licence. This is the shape of the old defect - any id
+        # handed in was admitted - and it must read nothing.
+        self.assertEqual(
+            [memory.id for memory in self.repo.list_memories(
+                character_id="char_c",
+                shared_ids=shared | {other},
+            )],
             [],
         )
-        # ``char_b`` reads its granted profile and nothing of another
-        # character's, even when the ids of both are handed to the same call.
+
+        # ``char_b`` reads its granted profile and not another character's
+        # relic, even when the other's real id is handed over in the same set.
         listed = self.repo.list_memories(
             character_id="char_b",
-            shared_ids=self.granted(tenant, "char_b") | {other},
+            shared_ids=shared | {other},
+            tenant_id=tenant,
         )
         self.assertEqual([memory.id for memory in listed], ["mem_profile_for_b"])
+
+        # A different character with the *same* id set is refused: the grant
+        # names ``char_b``, and an id alone cannot be lent to ``char_c``.
+        self.assertEqual(
+            [memory.id for memory in self.repo.list_memories(
+                character_id="char_c",
+                shared_ids=shared | {other},
+                tenant_id=tenant,
+            )],
+            [],
+        )
+
+        # The same character in a different tenant is refused: the share row
+        # and the relic's own row both belong to ``tenant``.
+        self.assertEqual(
+            [memory.id for memory in self.repo.list_memories(
+                character_id="char_b",
+                shared_ids=shared | {other},
+                tenant_id=tenant + "_other",
+            )],
+            [],
+        )
+
+        # An id set without a caller tenant is not a licence either; the
+        # admission point has no row to bind, so it fails closed.
+        self.assertEqual(
+            [memory.id for memory in self.repo.list_memories(
+                character_id="char_b",
+                shared_ids=shared | {other},
+            )],
+            [],
+        )
+
+        # A revoked grant is refused on the next read, even though the id is
+        # still in the caller's set.
+        self.assertTrue(self.revoke(**grant))
+        self.assertEqual(
+            [memory.id for memory in self.repo.list_memories(
+                character_id="char_b",
+                shared_ids=shared | {other},
+                tenant_id=tenant,
+            )],
+            [],
+        )
+
+        # Blank ids are not ids and never name a relic.
+        self.assertEqual(
+            [memory.id for memory in self.repo.list_memories(
+                character_id="char_b",
+                shared_ids={"", "   "},
+                tenant_id=tenant,
+            )],
+            [],
+        )
 
     def revoke(self, **grant) -> bool:
         return self.repo.revoke_share(
