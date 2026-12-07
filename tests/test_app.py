@@ -976,6 +976,66 @@ class MemoryControlsTests(unittest.TestCase):
         self.assertEqual(error.exception.status, 410)
         self.assertEqual(error.exception.code, "undo_expired")
 
+    def test_a_zero_row_delete_still_returns_an_undo_token_from_the_server(self):
+        # #443: the CLI stops printing the token for a no-op delete, but the
+        # HTTP response is unchanged. The server still mints an undo token for
+        # a confirmed delete whose result set is empty; if that asymmetry ever
+        # changes, this pin and the CLI promise must move together.
+        before = self._snapshot()
+        status, preview = self._preview(
+            operation="delete", ids=["mem_missing_a", "mem_missing_b"]
+        )
+        self.assertEqual((status, preview["matched"]), (200, 0))
+        self.assertEqual(
+            sorted(preview["skipped"]), ["mem_missing_a", "mem_missing_b"]
+        )
+
+        status, applied = self._execute("DELETE", preview["token"])
+        self.assertEqual(status, 200)
+        self.assertEqual(applied["operation"], "delete")
+        self.assertEqual(applied["results"], [])
+        self.assertTrue(applied["undo_token"])
+        self.assertGreater(applied["undo_expires_at"], 0)
+        self.assertEqual(self._snapshot(), before, "a no-op delete writes nothing")
+
+    def test_a_bulk_execute_ignores_scope_fields_in_the_body(self):
+        # #472: the preview signs both the selected ids and their scope. The
+        # execute body is {token}; a scope/scope_id there must not narrow or
+        # widen the signed selection. This drives the real app handler, so it
+        # fails if ``bulk_memories`` starts reading the body fields.
+        before = self._snapshot()
+        ids = sorted(before)
+        status, preview = self._preview(
+            operation="delete",
+            ids=ids,
+            scope="character",
+            scope_id=self.character["id"],
+        )
+        self.assertEqual((status, preview["matched"]), (200, len(ids)))
+        claims = verify_control(preview["token"], self.app._bulk_secret())
+        self.assertEqual(claims["sc"], "character")
+        self.assertEqual(claims["sid"], self.character["id"])
+
+        # The body names the conversation scope, which contains none of the
+        # signed targets. If the server read it, every target would be filtered
+        # out and the response would not carry the signed deletes.
+        status, applied = self.app.dispatch(
+            "DELETE",
+            "/v1/memories/bulk",
+            {
+                "token": preview["token"],
+                "scope": "conversation",
+                "scope_id": self.conversation["id"],
+            },
+            self.headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            applied["results"],
+            [{"id": memory_id, "status": "deleted"} for memory_id in ids],
+        )
+        self.assertEqual(self._memories(), [])
+
     def test_undo_reports_a_row_that_fails_mid_loop_and_keeps_it_tombstoned(self):
         before = self._snapshot()
         ids = sorted(before)
@@ -1148,7 +1208,7 @@ class MemoryControlsTests(unittest.TestCase):
         with self.assertRaises(ApiError) as error:
             app.undo_memories({"undo_token": deleted["undo_token"]})
         self.assertEqual(error.exception.status, 410)
-        self.assertEqual(error.exception.code, "undo_expired")
+        self.assertEqual(error.exception.code, "expired")
         self.assertEqual(error.exception.extra["expired_ids"], [memory["id"]])
         self.assertTrue(error.exception.extra["decision_id"])
         events = app.repo.list_events(owner_id="keeper")
@@ -1324,6 +1384,109 @@ class MemoryControlsTests(unittest.TestCase):
         created = self.app.create_do_not_remember({"pattern": "the"})
         self.assertIn("common word", created["warning"])
         self.assertEqual(created["pattern"]["warning"], created["warning"])
+
+
+class UndoCapabilityTests(unittest.TestCase):
+    """The undo token is a signed capability, not a bare bearer string."""
+
+    NOW = 1_000_000.0
+
+    def setUp(self):
+        self.now = [self.NOW]
+        self.app, self.character, _ = make_app(
+            auth_secret="undo-secret", clock=lambda: self.now[0]
+        )
+        self.memories = []
+        for text in ("alpha tea", "beta tea"):
+            memory = new_memory(
+                "fact",
+                text,
+                branch_id="main",
+                meta={"character_id": self.character["id"]},
+            )
+            self.app.repo.save_memory(memory)
+            self.memories.append(memory)
+
+    def _act_as(self, sub, tenant="default"):
+        token = set_principal(
+            {
+                "sub": sub,
+                "roles": ["member"],
+                "mode": "session",
+                "tenant_id": tenant,
+            }
+        )
+        self.addCleanup(reset_principal, token)
+
+    def _deleted(self, memory):
+        self._act_as("alice")
+        return self.app.delete_memory(memory.id)
+
+    def test_token_is_signed_and_bound_to_memory_subject_and_window(self):
+        deleted = self._deleted(self.memories[0])
+        token = deleted["undo_token"]
+        self.assertTrue(token.startswith("c1."))
+
+        claims = verify_control(token, "undo-secret", now=self.now[0])
+        self.assertEqual(claims["kind"], "memory.undo")
+        self.assertEqual(claims["mid"], self.memories[0].id)
+        self.assertEqual(claims["ids"], [self.memories[0].id])
+        self.assertEqual(claims["sub"], "alice")
+        self.assertEqual(claims["tid"], "default")
+        self.assertLessEqual(claims["exp"] - claims["iat"], UNDO_WINDOW_SECONDS)
+
+    def test_another_subject_cannot_spend_the_token(self):
+        deleted = self._deleted(self.memories[0])
+
+        self._act_as("bob")
+        with self.assertRaises(ApiError) as error:
+            self.app.undo_memories({"undo_token": deleted["undo_token"]})
+
+        self.assertEqual(error.exception.status, 403)
+        self.assertEqual(error.exception.code, "subject_mismatch")
+        row = self.app.repo.get_memory(self.memories[0].id, tenant_id=None)
+        self.assertEqual(row.status, "tombstoned")
+
+    def test_expired_token_is_refused(self):
+        deleted = self._deleted(self.memories[0])
+        self.now[0] += UNDO_WINDOW_SECONDS + 1
+
+        with self.assertRaises(ApiError) as error:
+            self.app.undo_memories({"undo_token": deleted["undo_token"]})
+
+        self.assertEqual(error.exception.status, 410)
+        self.assertEqual(error.exception.code, "expired")
+        self.assertEqual(error.exception.extra["expired_ids"], [self.memories[0].id])
+        row = self.app.repo.get_memory(self.memories[0].id, tenant_id=None)
+        self.assertEqual(row.status, "tombstoned")
+
+    def test_bad_token_is_refused(self):
+        self._act_as("alice")
+        with self.assertRaises(ApiError) as error:
+            self.app.undo_memories({"undo_token": "not-a-signed-capability"})
+
+        self.assertEqual(error.exception.status, 400)
+        self.assertEqual(error.exception.code, "bad_token")
+
+    def test_a_token_for_one_memory_cannot_undo_another(self):
+        first = self._deleted(self.memories[0])
+        self._deleted(self.memories[1])
+
+        # Simulate the token reaching a row it was not issued for: the signed
+        # capability still names only the first memory.
+        other = self.app.repo.get_memory(self.memories[1].id, tenant_id=None)
+        other.meta["undo_token"] = first["undo_token"]
+        self.app.repo.save_memory(other)
+
+        with self.assertRaises(ApiError) as error:
+            self.app.undo_memories({"undo_token": first["undo_token"]})
+
+        self.assertEqual(error.exception.status, 403)
+        self.assertEqual(error.exception.code, "memory_mismatch")
+        self.assertEqual(
+            self.app.repo.get_memory(self.memories[1].id, tenant_id=None).status,
+            "tombstoned",
+        )
 
 
 if __name__ == "__main__":

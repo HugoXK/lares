@@ -1077,6 +1077,10 @@ def _operations_doc(spec: Mapping[str, Any], header: str) -> str:
         "Every method is generated from `lares/openapi.json`. Do not hand-edit",
         "`sdks/python`; run `python3 scripts/gen_sdk.py` instead.",
         "",
+        "Request bodies are free-form dicts whose fields are defined in",
+        "`lares/openapi.json` (the operation's `requestBody` schema), not",
+        "rendered here; read the spec for field-level rules such as `scope`.",
+        "",
         "| SDK method | HTTP | Path | Summary |",
         "| --- | --- | --- | --- |",
     ]

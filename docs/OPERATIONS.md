@@ -918,6 +918,15 @@ every span attribute and preview. A JSON array (rather than a comma-separated
 string) keeps a pattern such as `\\d{2,3}` in one piece; invalid JSON or an
 invalid regex fails startup instead of redacting nothing.
 
+An MCP `tools/call` is its own provenance row: `mcp.request` is the root,
+`tool.call` is its child, and the tool's retrieval or write is a child of the
+tool span. A caller may send a `traceparent` beside `arguments` or in `_meta`
+to join its own trace, and the result returns `_meta.trace_id`, `span_id`,
+`turn_id`, and `traceparent`. The tool span stores the tool name, argument key
+names, a SHA-256 argument digest, and a bounded redacted `key=value` preview;
+raw arguments are never stored. The preview is local-only: it is not in the
+default OTLP allowlist. See `docs/MCP.md`.
+
 Async extraction runs after the HTTP span closed. It starts a linked collector
 with the recorded trace id and the same `<conversation_id>:<turn>` id, then
 merges by span id inside the adapter's lock or transaction, so the extraction
@@ -1554,14 +1563,25 @@ that calls `append_outbox_event`.
 If you do produce events, a `Dispatcher` with registered handlers must be
 running to deliver them — nothing consumes the table otherwise, so undelivered
 rows accumulate (and DSAR erase still removes the subject's rows and offsets).
-`lares events list|dlq|replay` inspect and requeue. `lares events dispatch`
+`lares events list|dlq|replay` inspect and requeue. `list` and `dlq` accept
+`--tenant`, `--type` and `--since`; without `--tenant` they inspect every
+tenant, and with it they read that tenant only. `replay` accepts the same
+filters alone or one or more explicit ids (never both). A filtered replay
+selects pending rows in `(available_at, id)` order, resets only those rows, and
+stops at `--limit`. The repository API treats an omitted `tenant_id` as the
+same `default` sentinel storage stamps on an envelope that names no tenant;
+only `list_outbox_events(all_tenants=True)` reads every tenant, which is what
+DSAR export uses. `--tenant` keeps one tenant's consumer from claiming or
+replaying another tenant's payload. `lares events dispatch --tenant <id>`
 delivers one batch with the handler map the server registers
-(`App.outbox_handlers()`); pass `--handlers module:attribute` to supply a
-different map. When no handlers are registered it refuses before claiming
-anything — exit 1, `no handlers registered; refusing to claim outbox events`,
-no row touched and no dead-letter movement — so it can never burn the queue
-into failures. The default registry is empty in this release for the reason
-above; outbound webhook delivery is registered on the job worker instead.
+(`App.outbox_handlers()`); the tenant is required, and an unscoped dispatch is
+refused with exit 2 and `tenant_required` before anything is claimed. Pass
+`--handlers module:attribute` to supply a different map. When no handlers are
+registered it refuses before claiming anything — exit 1, `no handlers
+registered; refusing to claim outbox events`, no row touched and no
+dead-letter movement — so it can never burn the queue into failures. The
+default registry is empty in this release for the reason above; outbound
+webhook delivery is registered on the job worker instead.
 
 ## Outbound webhooks
 

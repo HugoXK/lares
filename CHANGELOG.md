@@ -12,6 +12,33 @@ record.
   re-run via `/regenerate`. Citations are live-only (not persisted yet).
   Messages and memories follow `next_cursor` because a first page is the oldest
   rows; switching rooms aborts the stream. No API or persistence change.
+
+- **The console speaks English and Chinese as one page (#66, #493)**: a
+  masthead switch (EN / 中) rewrites the static chrome, the dynamic notes,
+  labels and buttons, and the date/time formatters together, persists in
+  `localStorage`, and sets `<html lang>`. `lares/web/locale.js` is a small
+  classic boot that owns the single `[English, Chinese]` table and rewrites the
+  tagged chrome from the saved locale before the page is shown, so a Chinese
+  choice never flashes English; `lares/web/i18n.js` keeps the no-build module
+  for runtime switching and the date/time formatters. The page keeps English
+  fallbacks for a browser without scripts, and `Intl.DateTimeFormat` now takes
+  the chosen locale instead of `undefined`, so an English page never prints
+  年月日 and a Chinese page is Chinese through its dates. A test derives every
+  `t()`/`plural()` key and every `data-i18n` key from the shipped files, and
+  fails when either locale is missing or empty. No API or persistence change.
+
+- **The console forgets a relic only after confirmation, and can undo it
+  (#66, #485)**: the relic ribbon now sends `DELETE /v1/memories/{id}` only
+  from an inline `Forget this relic?` confirmation, so a first click cannot
+  destroy anything. It lists memories with `status=all`, hides only
+  `superseded` rows, and keeps a forgotten relic visible as a dated tombstone
+  (`meta.deleted_at`, `meta.tombstone_reason`). While
+  `meta.undo_expires_at` is open, `Undo` calls `POST /v1/memories/undo` with
+  `meta.undo_token` and restores the row; an expired tombstone says
+  `undo window closed` instead of offering a token the service would reject.
+  The shared date formatter now reads the service's epoch-second timestamps,
+  which also fixes the transcript's dates. No API or persistence change.
+
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the
@@ -689,6 +716,19 @@ record.
   `LARES_TRACE_ENABLED=0` also stops `http.request` collection and the response
   `Traceparent`, not only chat turns. Durable extraction jobs carry `traceparent` so a worker joins
   the originating trace without a live context.
+- **MCP tool provenance (P03 slice 3, #5)**: an MCP `tools/call` is now its own
+  trace row. `mcp.request` is the root, `tool.call` is its child, and the
+  retrieval or write the tool performs through the service layer is a child of
+  the tool span. A caller may send a W3C `traceparent` beside `arguments` or in
+  `_meta` to join its own trace; the result returns `_meta.trace_id`,
+  `_meta.span_id`, `_meta.turn_id`, and `_meta.traceparent`. The `tool.call`
+  span carries the tool name, sorted argument keys, a SHA-256 argument digest,
+  and a bounded `key=value` preview passed through the same redactor as
+  prompts; raw arguments are never stored, and `tool.argument_preview` stays
+  local because it is not in the default OTLP allowlist. `lares audit traces`
+  counts tool rows under `tool_calls` so they no longer read as orphaned chat
+  turns. A tracing or exporter failure leaves the tool result and local trace
+  intact; an exporter factory that cannot start is disabled, not fatal.
 - **Retrieval inspection (P16, #18)**: every chat turn writes one bounded
   `turn_retrievals` snapshot with every ranked candidate, the score breakdown
   (`jaccard`, `dense`, `graph`, `importance`, `recency`, `trust`, weights,

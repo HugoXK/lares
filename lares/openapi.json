@@ -1369,6 +1369,21 @@
                         "type": "boolean"
                       }
                     }
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "user_profile",
+                      "character",
+                      "conversation",
+                      "world"
+                    ],
+                    "description": "Optional scope narrowing the selection (#465). Ids outside it are reported in `skipped` exactly like invisible ids; a scope never widens what the caller could already select."
+                  },
+                  "scope_id": {
+                    "type": "string",
+                    "nullable": true,
+                    "description": "Optional scope id paired with `scope` (#465). Must be a non-empty string of at most 256 characters with no surrounding whitespace."
                   }
                 }
               }

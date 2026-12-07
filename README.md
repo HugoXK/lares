@@ -453,12 +453,19 @@ python3 -m lares serve --port 8787
 The design is a lararium: characters sit in wall niches around one room, and
 opening a niche turns it into the room for that character — the conversation,
 the memories with their branch and provenance, the relationship state, and a
-relic ribbon where a memory can be pinned, corrected or rolled back. The room
-streams a reply over SSE, shows the relics it used, the critic score and the
-citations behind the reply, and can regenerate the latest turn; the transcript
-and the ribbon page through the whole history instead of stopping at the first
-page. It uses the same `/v1` routes the CLI uses, including branch, rollback,
-pin and proactive decisions.
+relic ribbon where a memory can be pinned, corrected, rolled back, or forgotten
+behind an inline confirmation; a forgotten relic stays as a dated tombstone
+with a 24-hour undo while the service's window is open. The room streams a
+reply over SSE, shows the relics it used, the critic score and the citations
+behind the reply, and can regenerate the latest turn; the transcript and the
+ribbon page through the whole history instead of stopping at the first page. It
+uses the same `/v1` routes the CLI uses, including branch, rollback, pin and
+proactive decisions.
+
+The console is bilingual: a masthead switch (EN / 中) changes the chrome, the
+labels and every date and timestamp together, remembers the choice, and sets
+`<html lang>`. `lares/web/i18n.js` is the only dictionary; there is still no
+build step and no external request.
 
 When `LARES_TOKEN` is set, a same-origin deployment can inject the bearer token
 at its proxy and the browser never sees it; otherwise the page asks once and
