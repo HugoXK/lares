@@ -462,6 +462,11 @@ labels and every date and timestamp together, remembers the choice, and sets
 `<html lang>`. `lares/web/i18n.js` is the only dictionary; there is still no
 build step and no external request.
 
+It also has two rooms: a day palette and a warm hearth palette. The masthead
+toggle follows the system preference until you choose, remembers the choice,
+and sets `data-theme` before the stylesheet paints so the night page does not
+flash light.
+
 When `LARES_TOKEN` is set, a same-origin deployment can inject the bearer token
 at its proxy and the browser never sees it; otherwise the page asks once and
 keeps the token in the tab, with an opt-in to remember it on the device. The

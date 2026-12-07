@@ -4,8 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#ece3d2">
 <title>Lares — the household gods</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<script src="/assets/theme.js"></script>
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
@@ -18,6 +20,10 @@
   </div>
   <p class="motto" data-i18n="motto">A companion is a room you keep coming back to.</p>
   <div class="tools">
+    <button type="button" class="quiet theme-toggle" id="theme-toggle" aria-pressed="false" aria-label="Theme">
+      <span id="theme-glyph" aria-hidden="true">◐</span>
+      <span id="theme-word">Theme</span>
+    </button>
     <div class="lang" role="group" aria-label="Language" data-i18n-label="lang.label">
       <button type="button" class="lang-btn" data-locale="en" aria-pressed="true">EN</button>
       <button type="button" class="lang-btn" data-locale="zh" aria-pressed="false">中</button>
