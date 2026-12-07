@@ -866,6 +866,7 @@ def retrieve_with_candidates(
     conversation_id: Optional[str] = None,
     user_id: Optional[str] = None,
     shared_ids: Optional[Iterable[str]] = None,
+    pool_out: Optional[List[Memory]] = None,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them.
 
@@ -875,6 +876,12 @@ def retrieve_with_candidates(
     scope the turn did not ask for cannot occupy a ranking slot or reach the
     prompt. Default ``None`` keeps every existing caller unchanged: the scope
     is opt-in at the reader, not a silent change to what ``retrieve`` returns.
+
+    ``pool_out`` receives the post-``filter_visible`` pool: the relics the
+    ranking was allowed to see. A caller that reasons about candidates the
+    budget dropped (#464's conflict note) must read this, not the store — a
+    note built from an unfiltered pool would quote a relic the reader may not
+    read, which is a disclosure even when ``items`` is correct.
     """
 
     pool = list(memories)
@@ -887,6 +894,8 @@ def retrieve_with_candidates(
             user_id=user_id,
             shared_ids=shared_ids,
         )
+    if pool_out is not None:
+        pool_out.extend(pool)
     candidates = rank_candidates(
         pool,
         query,

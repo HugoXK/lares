@@ -1191,8 +1191,6 @@ class App:
                 embeddings = self.repo.get_embeddings(
                     [memory.id for memory in pool]
                 )
-            if pool_out is not None:
-                pool_out.extend(pool)
             used, candidates = retrieve_with_candidates(
                 pool,
                 text,
@@ -1208,6 +1206,7 @@ class App:
                 conversation_id=conversation_id,
                 user_id=user_id,
                 shared_ids=shared_ids,
+                pool_out=pool_out,
             )
             for memory in used:
                 self.repo.save_memory(memory)

@@ -681,6 +681,37 @@ class RetrievalConflictWiringTests(unittest.TestCase):
         self.assertEqual(len(payload["items"]), 1)
         self.assertEqual(len(payload["conflicts"]), 1)
 
+    def test_another_readers_relic_never_reaches_the_note(self):
+        """The disclosure case: the note must not quote what ``items`` hides.
+
+        Both relics are in the character's store and in different conversations.
+        The reader of one conversation may not read the other's, and
+        ``filter_visible`` enforces that for ``items``. A note built from the
+        unfiltered store would have leaked the other conversation's text.
+        """
+
+        other = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u-2"}
+        )
+        self.relic("mem-mine", "the user lives in Berlin", "character")
+        self.relic(
+            "mem-theirs",
+            "the user lives in Munich",
+            "conversation",
+            scope_id=other["id"],
+            conversation_id=other["id"],
+        )
+        payload = self.app.retrieve(
+            {
+                "character_id": self.character["id"],
+                "query": "where does the user live",
+                "conversation_id": self.conversation["id"],
+            }
+        )
+
+        self.assertEqual([item["id"] for item in payload["items"]], ["mem-mine"])
+        self.assertEqual(payload["conflicts"], [])
+
     def test_a_retrieval_without_a_declared_subject_reports_no_conflicts(self):
         self.app.repo.save_memory(
             __import__("lares.memory", fromlist=["new_memory"]).new_memory(
