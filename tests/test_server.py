@@ -862,6 +862,7 @@ class StaticConsoleTests(unittest.TestCase):
             "/assets/app.js": "text/javascript",
             "/assets/i18n.js": "text/javascript",
             "/assets/locale.js": "text/javascript",
+            "/assets/theme.js": "text/javascript",
             "/assets/style.css": "text/css",
             "/assets/favicon.svg": "image/svg+xml",
         }
@@ -1294,6 +1295,118 @@ main().catch((error) => {
         tombstone = re.search(r"function tombstoneLine\(memory\) \{.*?\n\}", script, re.S)
         self.assertIsNotNone(tombstone)
         self.assertNotIn("memory.text", tombstone.group(0))
+
+    def test_console_translates_the_room_it_renders(self):
+        status, body, _ = self._get("/assets/locale.js")
+        self.assertEqual(status, 200)
+        module = body.decode("utf-8")
+        for key in (
+            "note.used",
+            "note.written",
+            "note.room.ready",
+            "relic.pin",
+            "relic.importance",
+            "hearth.meter",
+            "status.tombstoned",
+            "memory.preference",
+            "note.forgetting",
+            "note.forgotten",
+            "note.restoring",
+            "note.restored",
+        ):
+            self.assertIn(f'"{key}"', module)
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        script = body.decode("utf-8")
+        for needle in (
+            't("note.listening")',
+            't("note.room.open")',
+            't("note.room.ready")',
+            'say(roomNote, t("note.lar.opened"',
+            'plural(used, "relic")',
+            "kindLabel(memory.kind)",
+            't("hearth.line"',
+            't("note.forgetting")',
+            't("note.forgotten")',
+            't("note.restoring")',
+            't("note.restored")',
+        ):
+            self.assertIn(needle, script)
+        # The rendered room must not build an English sentence inline.
+        self.assertNotIn("The Lar is listening", script)
+        self.assertNotIn('relic${used === 1', script)
+        for phrase in (
+            "Forgetting the relic",
+            "Relic forgotten.",
+            "Restoring the relic",
+            "Relic restored.",
+        ):
+            self.assertNotIn(phrase, script)
+
+    def test_console_offers_a_persisted_hearth_theme(self):
+        status, body, headers = self._get("/assets/theme.js")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        boot = body.decode("utf-8")
+        for needle in (
+            "prefers-color-scheme: dark",
+            "localStorage.getItem(KEY)",
+            "root.dataset.theme",
+        ):
+            self.assertIn(needle, boot)
+        status, body, headers = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        app = body.decode("utf-8")
+        for needle in (
+            '"lares.theme"',
+            "applyTheme",
+            'themeToggle.setAttribute("aria-pressed"',
+            'meta[name="theme-color"]',
+        ):
+            self.assertIn(needle, app)
+        status, body, headers = self._get("/assets/style.css")
+        self.assertEqual(status, 200)
+        css = body.decode("utf-8")
+        self.assertIn(':root[data-theme="dark"]', css)
+        self.assertIn("--plaster: #14100c", css)
+        status, body, _ = self._get("/")
+        page = body.decode("utf-8")
+        self.assertIn('id="theme-toggle"', page)
+        self.assertIn('name="theme-color"', page)
+
+    def test_console_has_a_lararium_identity(self):
+        status, body, _ = self._get("/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        for needle in (
+            'class="mast-seal"',
+            'id="lar-monogram"',
+            'class="room-art"',
+        ):
+            self.assertIn(needle, page)
+
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        app = body.decode("utf-8")
+        for needle in (
+            '$("#lar-monogram").textContent',
+            'class: "chip"',
+            "status: memory.status",
+        ):
+            self.assertIn(needle, app)
+
+        status, body, _ = self._get("/assets/style.css")
+        self.assertEqual(status, 200)
+        css = body.decode("utf-8")
+        for needle in (
+            ".lar-seal",
+            ".room-meta .chip",
+            ".turn::before",
+            '.relic[data-status="tombstoned"]',
+            "@keyframes ember-breathe",
+            "position: sticky",
+        ):
+            self.assertIn(needle, css)
 
 
 class TraceParentServerTests(unittest.TestCase):

@@ -467,6 +467,19 @@ labels and every date and timestamp together, remembers the choice, and sets
 `<html lang>`. `lares/web/i18n.js` is the only dictionary; there is still no
 build step and no external request.
 
+It also has two rooms: a day palette and a warm hearth palette. The masthead
+toggle follows the system preference until you choose, remembers the choice,
+and sets `data-theme` before the stylesheet paints so the night page does not
+flash light.
+
+The lararium is drawn, not just labelled: an altar seal in the masthead, a
+monogram seal and meta chips in the room header, an ember strip instead of a
+plain progress bar, a turn rail down the transcript, diamonds and status marks
+in the relic archive, and line art for an empty room. On a phone the composer
+stays pinned to the bottom of the room so the conversation is always one
+gesture away. All of it is CSS and inline SVG inside the existing static
+files; there is no new asset, dependency or build step.
+
 When `LARES_TOKEN` is set, a same-origin deployment can inject the bearer token
 at its proxy and the browser never sees it; otherwise the page asks once and
 keeps the token in the tab, with an opt-in to remember it on the device. The

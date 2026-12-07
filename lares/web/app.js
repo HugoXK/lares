@@ -205,10 +205,45 @@ function repaint() {
   renderMessages();
   renderMemories();
   renderHearth();
+  applyTheme(currentTheme());
   say(statusNode, "");
-  say(roomNote, "");
+  say(roomNote, t("note.listening"));
   say(hearthNote, "");
 }
+
+/* ------------------------------------------------------------------ theme */
+
+const THEME_KEY = "lares.theme";
+const themeToggle = $("#theme-toggle");
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+  const dark = theme === "dark";
+  themeToggle.setAttribute("aria-pressed", String(dark));
+  const word = t(dark ? "theme.hearth" : "theme.day");
+  $("#theme-word").textContent = word;
+  themeToggle.setAttribute("aria-label", t("theme.named", { name: word }));
+  $("#theme-glyph").textContent = dark ? "☾" : "☀";
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = dark ? "#14100c" : "#ece3d2";
+}
+
+themeToggle.addEventListener("click", () => {
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  try {
+    localStorage.setItem(THEME_KEY, next);
+  } catch {
+    // The page keeps the choice in memory.
+  }
+  applyTheme(next);
+});
+
+applyTheme(currentTheme());
 
 /* ---------------------------------------------------------------- access */
 
@@ -280,12 +315,13 @@ $("#lar-form").addEventListener("submit", async (event) => {
   say(statusNode, t("note.lar.setting"));
   try {
     const created = await api("/v1/characters", { method: "POST", body });
-    say(statusNode, t("note.lar.opened", { name: created.name }));
     $("#lar-form").reset();
     newLar.hidden = true;
     $("#new-lar-toggle").setAttribute("aria-expanded", "false");
     await loadCharacters();
-    await selectCharacter(created.id);
+    await selectCharacter(created.id, { silent: true });
+    say(roomNote, t("note.lar.opened", { name: created.name }));
+    say(statusNode, "");
   } catch (error) {
     say(statusNode, error.message, { error: true });
   } finally {
@@ -377,6 +413,7 @@ async function selectCharacter(id, { silent = false, conversationHint = null } =
       await Promise.all([loadMemories("main"), loadRelationship()]);
       renderBranchSelect();
       setHash();
+      if (!silent) say(roomNote, t("note.room.ready"));
       return;
     }
 
@@ -397,6 +434,7 @@ function renderCharacter() {
   $("#room-active").hidden = false;
   $("#lar-code").textContent = `lar ${shortId(character.id)}`;
   $("#lar-name-display").textContent = character.name;
+  $("#lar-monogram").textContent = Array.from(character.name)[0] || "·";
   $("#lar-greeting-display").textContent = character.greeting || "";
   $("#message-text").placeholder = t("composer.say", { name: character.name });
 
@@ -408,7 +446,7 @@ function renderCharacter() {
     [t("meta.opened"), date(character.created_at)],
     [t("meta.id"), character.id],
   ]) {
-    meta.append(el("span", {}, `${label} `, el("strong", { text: value })));
+    meta.append(el("span", { class: "chip" }, `${label} `, el("strong", { text: value })));
   }
 }
 
@@ -956,7 +994,7 @@ function renderMemories() {
     }
     const item = el("li", {
       class: tombstoned ? "relic relic-tombstone" : "relic",
-      dataset: { pinned: String(pinned), memoryId: memory.id },
+      dataset: { pinned: String(pinned), memoryId: memory.id, status: memory.status },
       tabindex: "-1",
     },
       el("div", { class: "relic-top" },
@@ -1037,11 +1075,11 @@ async function deleteMemory(memory, button) {
   if (state.relicBusy) return;
   state.relicBusy = true;
   if (button) button.disabled = true;
-  say(roomNote, "Forgetting the relic…");
+  say(roomNote, t("note.forgetting"));
   try {
     await api(`/v1/memories/${encodeURIComponent(memory.id)}`, { method: "DELETE" });
     await loadMemories(state.branch);
-    say(roomNote, "Relic forgotten. Undo stays available for 24 hours.");
+    say(roomNote, t("note.forgotten"));
     const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
     if (row) row.focus();
   } catch (error) {
@@ -1057,11 +1095,11 @@ async function undoMemory(memory) {
   const token = memory.meta && memory.meta.undo_token;
   if (!token) return;
   state.relicBusy = true;
-  say(roomNote, "Restoring the relic…");
+  say(roomNote, t("note.restoring"));
   try {
     await api("/v1/memories/undo", { method: "POST", body: { undo_token: token } });
     await loadMemories(state.branch);
-    say(roomNote, "Relic restored.");
+    say(roomNote, t("note.restored"));
     const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
     if (row) row.focus();
   } catch (error) {
