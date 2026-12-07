@@ -290,6 +290,25 @@ stored only as a scrypt digest; after the deadline auth answers `401 key_expired
 --overlap 3600` stores the replacement first, then keeps the predecessor valid
 for one hour (`--overlap 0` revokes immediately).
 
+**Who may mint keys: the CLI, and that is admin by construction.** There is no
+separate admin principal in v1 — `lares keys …` runs in the operator's own shell
+with the database credentials, so a `--user`-style check would be an `if` that
+cannot be enforced. Treat shell access to the database as key-management access,
+and give it only to people who may already read every memory in the tenant. The
+HTTP surface intentionally exposes no key-management route; a guard test fails
+if one appears before its caller auth is decided (`tests/test_serve_auth.py`,
+`test_the_http_surface_has_no_key_management_route`).
+
+**Keys travel in one place: `Authorization: Bearer lares_…`.** A key in the query
+string (`?token=`, `?api_key=`, `?key=`) is refused with `400
+key_in_query_string` rather than accepted, because URLs are logged by proxies,
+kept in shell history and shared in bug reports. A deployment that cannot
+authenticate keys at all (an in-memory repository keeps no `api_keys` table)
+refuses a presented `lares_` key with a named `401` instead of serving it as the
+local admin: a credential that is shown must never buy less identity than no
+credential. Non-key bearer tokens (the OpenAI SDK's `api_key=…` string) stay on
+the local-admin path.
+
 > **Upgrade note (#19) — release blocker.** Deployments upgrading across the
 > principal-bound session fix MUST rotate `LARES_AUTH_SECRET` (and any
 > previously exposed `LARES_TOKEN`) in the same release window. Pre-fix

@@ -171,12 +171,22 @@ class ServeAuthTests(unittest.TestCase):
         self.assertEqual(status, 401, payload)
         self.assertEqual(payload["error"]["code"], "invalid_key")
 
-    def test_a_key_presented_to_a_deployment_without_a_key_store_stays_local(self):
-        # The OpenAI SDK always sends a bearer token; a local deployment that
-        # never minted a key keeps answering it as the local admin, which is
-        # what `test_openai_compat`'s SDK roundtrip relies on.
+    def test_a_key_presented_to_a_deployment_without_a_key_store_is_refused(self):
+        # The silent downgrade was worse than not implementing keys: showing a
+        # credential bought *less* identity than showing nothing, because a
+        # `lares_` token to an in-memory deployment fell through to anonymous
+        # local admin. `lares-local` (which `test_openai_compat`'s SDK sends) is
+        # not a key, so the SDK roundtrip is untouched.
         app = App()
         character = app.create_character(dict(CHARACTER))
+        status, payload = app.dispatch(
+            "GET",
+            "/v1/characters/%s/memories" % character["id"],
+            headers={"Authorization": "Bearer lares_abc_def"},
+        )
+        self.assertEqual(status, 401, payload)
+        self.assertIn("cannot authenticate lares_ keys", payload["error"]["message"])
+
         status, payload = app.dispatch(
             "GET",
             "/v1/characters/%s/memories" % character["id"],
@@ -263,6 +273,31 @@ class ServeAuthTests(unittest.TestCase):
             self.assertEqual(status, 400, payload)
 
         self.assertEqual(self.request("GET", path + "?token=" + token, token=token)[0], 200)
+
+    def test_the_http_surface_has_no_key_management_route(self):
+        """A management route without its own auth is a hole in the future.
+
+        `#7` ruling 2: keys are minted, rotated and revoked by the CLI, which
+        already holds the database. The HTTP surface has none of that, and this
+        guard fails the day someone adds one before deciding who may call it.
+        """
+
+        with open(
+            os.path.join(os.path.dirname(__file__), "..", "lares", "openapi.json"),
+            encoding="utf-8",
+        ) as handle:
+            spec = json.load(handle)
+        offenders = [
+            path
+            for path in spec["paths"]
+            if "key" in path.lower() or "apikey" in path.lower()
+        ]
+        self.assertEqual(offenders, [], offenders)
+        for path, operations in spec["paths"].items():
+            for method, operation in operations.items():
+                text = json.dumps(operation).lower()
+                self.assertNotIn("api key management", text, path)
+                self.assertNotIn("mint an api key", text, path)
 
     def test_the_audit_event_names_the_key_and_never_the_secret(self):
         token, record = self.mint("memory:read")
