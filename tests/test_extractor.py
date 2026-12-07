@@ -1,6 +1,8 @@
 """P08a: the extractor port, evidence spans, and repository enforcement (#10)."""
 
 import json
+import logging
+import traceback
 import unittest
 
 from lares.errors import BadRequest
@@ -376,6 +378,74 @@ class _ScriptedCompletion:
     def __call__(self, prompt):
         self.prompts.append(prompt)
         return self.reply
+
+
+class _ExplodingCompletion:
+    """A provider that fails while carrying the prompt back in its message."""
+
+    def __init__(self, message):
+        self.message = message
+        self.prompts = []
+
+    def __call__(self, prompt):
+        self.prompts.append(prompt)
+        raise RuntimeError(self.message)
+
+
+class _Records(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def emit(self, record):
+        self.seen.append(record)
+
+
+class ProviderFailureLogTests(unittest.TestCase):
+    """#474: a failed call must not write model text into the log."""
+
+    CANARY = "CANARY-7f3c9a1d-turn-text"
+
+    def extract_with(self, model, message):
+        logger = logging.getLogger("lares.extractor")
+        handler = _Records()
+        previous = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            self.assertEqual(model.extract(message), [])
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(previous)
+        return handler.seen
+
+    def rendered(self, records):
+        lines = []
+        for record in records:
+            lines.append(record.getMessage())
+            if record.exc_info:
+                lines.append("".join(traceback.format_exception(*record.exc_info)))
+        return "\n".join(lines)
+
+    def test_a_provider_failure_is_logged_without_the_turn_text(self):
+        message = f"My cat is called Miso! I said {self.CANARY} out loud."
+        model = ModelExtractor(
+            _ExplodingCompletion(f"provider said: {message}"), nonce="c0ffee"
+        )
+        records = self.extract_with(model, message)
+
+        self.assertTrue(records, "a failed extraction is still worth a log line")
+        rendered = self.rendered(records)
+        self.assertNotIn(self.CANARY, rendered)
+        # The diagnostic value stays: the class, not the payload.
+        self.assertIn("RuntimeError", rendered)
+
+    def test_a_provider_failure_names_only_the_class(self):
+        model = ModelExtractor(_ExplodingCompletion("boom"), nonce="c0ffee")
+        records = self.extract_with(model, "My cat is called Miso!")
+        # ``exc_info=False`` is the whole fix: an empty slot, not a traceback
+        # whose frames hold the prompt in local variables.
+        self.assertEqual([record.exc_info for record in records], [None])
 
 
 class ModelExtractorTests(unittest.TestCase):

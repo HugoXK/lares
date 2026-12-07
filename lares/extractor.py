@@ -148,9 +148,16 @@ class ModelExtractor:
         try:
             raw = self.complete(prompt)
             items = self._json_items(raw)
-        except Exception:  # a model or decoder failure must not fail the turn
+        except Exception as exc:  # a model or decoder failure must not fail the turn
+            # The class, never the payload (#474): a provider is free to raise
+            # with the prompt in its message, and a traceback keeps that string
+            # in the frames and in ``__context__``. ``exc_info=False`` and a
+            # fixed message keep the operational signal - which kind of failure,
+            # at which stage - without writing turn text to a log that outlives
+            # the turn and is read by people who are not the user.
             LOGGER.warning(
-                "model extractor call failed; dropping candidates", exc_info=True
+                "model extractor call failed (%s); dropping candidates",
+                type(exc).__name__,
             )
             return []
         candidates: List[Dict[str, Any]] = []
