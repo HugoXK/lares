@@ -9,6 +9,8 @@ import test_outbox
 from test_outbox import AdapterFailureContract, event
 from test_repository import RepositoryContract, ShareContract
 
+from lares import apikeys
+from lares.app import App
 from lares.errors import BadRequest
 from lares.postgres import (
     PoolTimeout,
@@ -18,6 +20,7 @@ from lares.postgres import (
     upsert_sql,
 )
 from lares.repository import SCHEMA_VERSION, InMemoryRepository
+from lares.store import create_key_record, revoke_key
 
 DSN = os.getenv("LARES_TEST_POSTGRES_DSN")
 
@@ -618,6 +621,80 @@ class LeaseTests(unittest.TestCase):
             with repository._transaction_scope():
                 pass
         self.assertEqual(repository._connections.stats()["in_use"], 0)
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresApiKeyAuthTests(unittest.TestCase):
+    """`api_keys` create/verify/revoke against Postgres (#7 DoD gap).
+
+    The SQLite tests prove the logic; this proves the same rows survive the
+    adapter's placeholders, JSON scope column and transaction boundaries. No
+    DSN means a skip, and the `postgres integration` job is what actually runs
+    it.
+    """
+
+    def setUp(self):
+        repository = PostgresRepository(DSN)
+        repository.reset()
+        self.addCleanup(repository.close)
+        self.repo = repository
+        self.app = App(repository=repository)
+        self.character = self.app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "personality": "Warm.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+            }
+        )
+
+    def mint(self, **overrides):
+        plaintext, minted = apikeys.mint_key("default", "pg", ("memory:read",))
+        record = create_key_record(
+            self.repo,
+            tenant_id=minted["tenant_id"],
+            key_prefix=minted["key_prefix"],
+            key_hash=minted["key_hash"],
+            scopes=minted["scopes"],
+            key_id=minted["id"],
+            now=minted["created_at"],
+            **overrides,
+        )
+        return plaintext, record
+
+    def memories(self, token):
+        return self.app.dispatch(
+            "GET",
+            "/v1/characters/%s/memories" % self.character["id"],
+            headers={"Authorization": "Bearer " + token},
+        )
+
+    def test_a_key_minted_in_postgres_authenticates_and_stamps_use(self):
+        token, record = self.mint()
+        status, payload = self.memories(token)
+        self.assertEqual(status, 200, payload)
+        row = self.repo._fetchone(
+            "SELECT last_used_at FROM api_keys WHERE id = ?", (record["id"],)
+        )
+        self.assertIsNotNone(row["last_used_at"])
+
+    def test_a_revoked_key_in_postgres_is_key_revoked(self):
+        token, record = self.mint()
+        self.assertEqual(self.memories(token)[0], 200)
+        self.assertTrue(revoke_key(self.repo, tenant_id="default", key_id=record["id"]))
+        status, payload = self.memories(token)
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"]["code"], "unauthorized")
+        self.assertIn("key_revoked", payload["error"]["message"])
+
+    def test_an_expired_key_in_postgres_is_key_expired(self):
+        token, _record = self.mint(expires_at=time.time() - 60)
+        status, payload = self.memories(token)
+        self.assertEqual(status, 401, payload)
+        self.assertIn("key_expired", payload["error"]["message"])
 
 
 if __name__ == "__main__":
