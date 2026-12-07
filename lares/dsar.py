@@ -67,6 +67,13 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "slot bookkeeping for concurrent requests (tenant, slot, holder, "
         "expiry); the row expires on its own and carries no subject content (#234)"
     ),
+    # #508: the named single-writer lease. A row names a schedule and the
+    # process that holds it; there is no user column to select on and the
+    # deadline frees it, so a subject erase has nothing to remove.
+    "leases": (
+        "named single-writer locks (name, owner, expires_at): a process lease "
+        "with no user or subject content, freed by its own deadline (#508)"
+    ),
     "characters": (
         "tenant-owned persona definition; no user_id column (subject content "
         "lives in conversations/memories)"
@@ -139,6 +146,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "concurrency_leases": (
         "in-flight slot bookkeeping (tenant, slot, holder, expiry); it carries "
         "no subject content to return (#234)"
+    ),
+    # #508: which process holds a named loop, not what a subject said.
+    "leases": (
+        "named single-writer locks (name, owner, expires_at) that say which "
+        "process may run a loop; nothing here belongs to a subject (#508)"
     ),
     "memory_embeddings": (
         "derived from memories; the vectors are recomputed from the exported "

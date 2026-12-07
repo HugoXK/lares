@@ -1674,6 +1674,33 @@ class Repository(Protocol):
         tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]: ...
 
+    # --------------------------------------------------------------- leases
+    def acquire_lease(
+        self,
+        name: str,
+        owner: str,
+        ttl_seconds: float,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Take the named single-writer lease for ``ttl_seconds``.
+
+        ``True`` means this call holds it: the name was absent or expired, or
+        ``owner`` already held it and this call only moved its deadline.
+        ``False`` means a different live owner holds it, and the caller must
+        not start its loop this round. ``now`` is injected so a caller and its
+        tests share one clock instead of reading the wall twice.
+        """
+
+    def release_lease(
+        self, name: str, owner: str, now: Optional[float] = None
+    ) -> bool:
+        """Drop a lease ``owner`` still holds; ``False`` when it holds none.
+
+        An already expired lease is not released: the deadline frees it, and
+        the next acquirer overwrites the row. Release never touches a row
+        another owner wrote, so it cannot hand a name to the wrong process.
+        """
+
     def record_webhook_event(
         self,
         provider: str,
@@ -1769,6 +1796,9 @@ class InMemoryRepository:
         self.blocks: set = set()
         self.idempotency: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
+        # name -> {"name", "owner", "expires_at"}; the named single-writer
+        # leases v23 persists, in the adapter that has no SQL (#508).
+        self.leases: Dict[str, Dict[str, Any]] = {}
         # tenant -> {"deficit": float, "updated_at": float}; the persisted
         # balance v17 keeps in queue_tenants, in the adapter that has no SQL.
         self.tenant_deficits: Dict[str, Dict[str, float]] = {}
@@ -2992,6 +3022,47 @@ class InMemoryRepository:
         ]
         values.sort(key=lambda job: float(job["created_at"]), reverse=True)
         return [copy.deepcopy(job) for job in values[:limit]]
+
+    # --------------------------------------------------------------- leases
+    def acquire_lease(
+        self,
+        name: str,
+        owner: str,
+        ttl_seconds: float,
+        now: Optional[float] = None,
+    ) -> bool:
+        stamp = time.time() if now is None else now
+        with self._list_lock:
+            row = self.leases.get(name)
+            if (
+                row is not None
+                and float(row["expires_at"]) > stamp
+                and row["owner"] != owner
+            ):
+                return False
+            # Absent, expired or ours: one write covers all three, and a
+            # renewal is why the expiry is rewritten rather than kept.
+            self.leases[name] = {
+                "name": name,
+                "owner": owner,
+                "expires_at": stamp + float(ttl_seconds),
+            }
+            return True
+
+    def release_lease(
+        self, name: str, owner: str, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else now
+        with self._list_lock:
+            row = self.leases.get(name)
+            if (
+                row is None
+                or row["owner"] != owner
+                or float(row["expires_at"]) <= stamp
+            ):
+                return False
+            del self.leases[name]
+            return True
 
     def record_webhook_event(
         self,
@@ -6301,6 +6372,42 @@ class SqliteRepository:
             (*parameters, int(limit)),
         )
         return [self._job_from_row(row) for row in rows]
+
+    # --------------------------------------------------------------- leases
+    def acquire_lease(
+        self,
+        name: str,
+        owner: str,
+        ttl_seconds: float,
+        now: Optional[float] = None,
+    ) -> bool:
+        # One statement decides the winner (#508 review F1). A read followed by
+        # an unconditional write lets two processes both read "expired" and both
+        # report a win -- and on Postgres the pair would even read and write on
+        # different pooled connections, so the adapter lock hides nothing. The
+        # upsert's WHERE *is* the test: absent inserts, expired takes over, our
+        # own renews, a live other owner changes no row and rowcount 0 says so.
+        stamp = time.time() if now is None else now
+        acquired = self._execute_count(
+            "INSERT INTO leases (name, owner, expires_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, "
+            "expires_at = excluded.expires_at "
+            "WHERE leases.expires_at <= ? OR leases.owner = excluded.owner",
+            (name, owner, stamp + float(ttl_seconds), stamp),
+        )
+        return acquired > 0
+
+    def release_lease(
+        self, name: str, owner: str, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else now
+        with self._lock:
+            released = self._execute_count(
+                "DELETE FROM leases WHERE name = ? AND owner = ? "
+                "AND expires_at > ?",
+                (name, owner, stamp),
+            )
+        return released > 0
 
     # --------------------------------------------------------------- webhooks
     def record_webhook_event(
