@@ -91,6 +91,7 @@ const DICT = {
   "note.room.reading": ["Reading the conversation…", "正在读取对话…"],
   "note.room.starting": ["Opening a conversation…", "正在开始对话…"],
   "note.room.open": ["Room open. Say something.", "房间开了。说点什么吧。"],
+  "note.room.ready": ["The room is ready. Open the first conversation.", "房间收好了。开始第一场对话吧。"],
   "composer.disabled": ["Open a conversation first.", "先开始一场对话。"],
   "composer.say": ["Say something to {name}…", "对 {name} 说点什么…"],
   "meta.copied": ["carried from a fork", "从一个分支带过来"],

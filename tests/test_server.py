@@ -922,6 +922,7 @@ class StaticConsoleTests(unittest.TestCase):
         for key in (
             "note.used",
             "note.written",
+            "note.room.ready",
             "relic.pin",
             "relic.importance",
             "hearth.meter",
@@ -935,6 +936,8 @@ class StaticConsoleTests(unittest.TestCase):
         for needle in (
             't("note.listening")',
             't("note.room.open")',
+            't("note.room.ready")',
+            'say(roomNote, t("note.lar.opened"',
             'plural(used, "relic")',
             "kindLabel(memory.kind)",
             't("hearth.line"',

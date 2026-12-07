@@ -231,12 +231,13 @@ $("#lar-form").addEventListener("submit", async (event) => {
   say(statusNode, t("note.lar.setting"));
   try {
     const created = await api("/v1/characters", { method: "POST", body });
-    say(statusNode, t("note.lar.opened", { name: created.name }));
     $("#lar-form").reset();
     newLar.hidden = true;
     $("#new-lar-toggle").setAttribute("aria-expanded", "false");
     await loadCharacters();
-    await selectCharacter(created.id);
+    await selectCharacter(created.id, { silent: true });
+    say(roomNote, t("note.lar.opened", { name: created.name }));
+    say(statusNode, "");
   } catch (error) {
     say(statusNode, error.message, { error: true });
   } finally {
@@ -327,6 +328,7 @@ async function selectCharacter(id, { silent = false, conversationHint = null } =
       await Promise.all([loadMemories("main"), loadRelationship()]);
       renderBranchSelect();
       setHash();
+      if (!silent) say(roomNote, t("note.room.ready"));
       return;
     }
 
