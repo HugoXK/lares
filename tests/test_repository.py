@@ -2235,6 +2235,85 @@ class SqliteRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase
                 first.acquire_lease("tick", "dev-1", 30.0, now=131.0)
             )
 
+    def test_lease_acquire_is_atomic_under_a_barrier(self):
+        """Two handles released together must not both win: one statement."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "leases.db")
+            first = SqliteRepository(path)
+            self.addCleanup(first.close)
+            second = SqliteRepository(path)
+            self.addCleanup(second.close)
+
+            barrier = threading.Barrier(2)
+            results = {}
+
+            def take(handle, tag):
+                barrier.wait(timeout=5)
+                results[tag] = handle.acquire_lease("tick", tag, 300.0, now=1000.0)
+
+            threads = [
+                threading.Thread(target=take, args=(first, "dev-1")),
+                threading.Thread(target=take, args=(second, "dev-2")),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertEqual(sorted(results.values()), [False, True], results)
+
+    def test_lease_acquire_survives_a_paused_read(self):
+        """A reader paused between read and write must not make both win.
+
+        This is the shape of the two-process race in #508 review: two handles
+        both read "expired", then both write. The winner must be decided by the
+        write itself, so pausing a ``SELECT FROM leases`` cannot turn two
+        readers into two winners.
+        """
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "leases.db")
+            first = SqliteRepository(path)
+            self.addCleanup(first.close)
+            second = SqliteRepository(path)
+            self.addCleanup(second.close)
+
+            reached = threading.Barrier(2)
+            gate = threading.Barrier(2)
+
+            def pause_between_read_and_write(handle):
+                real = handle._fetchone
+
+                def fetchone(sql, params=()):
+                    row = real(sql, params)
+                    if "FROM leases" in sql:
+                        # Both reads land before either write proceeds.
+                        reached.wait(timeout=5)
+                        gate.wait(timeout=5)
+                    return row
+
+                handle._fetchone = fetchone
+
+            pause_between_read_and_write(first)
+            pause_between_read_and_write(second)
+
+            results = {}
+
+            def take(handle, tag):
+                results[tag] = handle.acquire_lease("tick", tag, 300.0, now=1000.0)
+
+            threads = [
+                threading.Thread(target=take, args=(first, "dev-1")),
+                threading.Thread(target=take, args=(second, "dev-2")),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertEqual(sorted(results.values()), [False, True], results)
+
 
 if __name__ == "__main__":
     unittest.main()

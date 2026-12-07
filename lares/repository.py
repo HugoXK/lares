@@ -6381,28 +6381,21 @@ class SqliteRepository:
         ttl_seconds: float,
         now: Optional[float] = None,
     ) -> bool:
-        # Read-then-write under the adapter lock, exactly as ``claim_job``
-        # decides its winner: SQLite serialises writers on this one connection,
-        # and a second process's read below sees what the first committed
-        # (``leases`` is migrated, not a bootstrap table, so it is never absent).
+        # One statement decides the winner (#508 review F1). A read followed by
+        # an unconditional write lets two processes both read "expired" and both
+        # report a win -- and on Postgres the pair would even read and write on
+        # different pooled connections, so the adapter lock hides nothing. The
+        # upsert's WHERE *is* the test: absent inserts, expired takes over, our
+        # own renews, a live other owner changes no row and rowcount 0 says so.
         stamp = time.time() if now is None else now
-        with self._lock:
-            row = self._fetchone(
-                "SELECT owner, expires_at FROM leases WHERE name = ?", (name,)
-            )
-            if (
-                row is not None
-                and float(row["expires_at"]) > stamp
-                and row["owner"] != owner
-            ):
-                return False
-            self._execute(
-                "INSERT INTO leases (name, owner, expires_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, "
-                "expires_at = excluded.expires_at",
-                (name, owner, stamp + float(ttl_seconds)),
-            )
-            return True
+        acquired = self._execute_count(
+            "INSERT INTO leases (name, owner, expires_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, "
+            "expires_at = excluded.expires_at "
+            "WHERE leases.expires_at <= ? OR leases.owner = excluded.owner",
+            (name, owner, stamp + float(ttl_seconds), stamp),
+        )
+        return acquired > 0
 
     def release_lease(
         self, name: str, owner: str, now: Optional[float] = None
