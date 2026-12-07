@@ -422,11 +422,13 @@ def evaluate(pr, commit, reviews, comments, policy=None):
     t3 = tier == "risk:T3"
     out = []
 
+    need = seats_required(tier, policy) if tier is not None else None
+    out = []
+
     if tier is None:
         detail = ", ".join(risk) if risk else "no risk:* label"
         out.append((False, "R1 seats", f"tier undecidable ({detail})"))
     else:
-        need = seats_required(tier, policy)
         approvals_at_head = approved_at(reviews, head, head_time, policy)
         seats = seat_identities(approvals_at_head, need)
         out.append((len(seats) >= need, "R1 seats",
@@ -444,7 +446,9 @@ def evaluate(pr, commit, reviews, comments, policy=None):
         # label: the comment alone already blocks, at any tier and area (#455).
         out.append((False, "R2 security",
                     "Security: BLOCKED (or an unrecognised Security: form) at the head"))
-    elif t3 and sensitive:
+    elif t3 and (sensitive or need == 1):
+        # #525: the policy note says a one-seat T3 carries a Security row
+        # besides the review object; the area list is not a second gate on it.
         out.append((bool(security), "R2 security",
                     "explicit Security: clearance at the head" if security
                     else "no explicit, un-voided Security: clearance at the head"))
