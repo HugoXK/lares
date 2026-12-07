@@ -53,9 +53,14 @@ def _envelope_trace(event: Mapping[str, Any]) -> Optional[TraceContext]:
     if parsed is not None:
         return parsed
     lowered = raw.lower()
-    if BARE_TRACE_ID_RE.match(lowered):
-        return TraceContext(trace_id=lowered, span_id=new_span_id())
-    return None
+    if not BARE_TRACE_ID_RE.match(lowered):
+        return None
+    if set(lowered) == {"0"}:
+        # W3C trace-context treats an all-zero trace id as invalid, and
+        # ``parse_traceparent`` already refuses it; a bare id means the same
+        # thing, so it runs untraced rather than binding a zero trace (#538).
+        return None
+    return TraceContext(trace_id=lowered, span_id=new_span_id())
 
 
 @contextlib.contextmanager

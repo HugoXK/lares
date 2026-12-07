@@ -382,11 +382,13 @@ class DispatcherTraceBindingTests(unittest.TestCase):
         repo.append_outbox_event(event(
             trace_id="00-" + "0" * 32 + "-" + "0" * 16 + "-01",
             payload={"user_id": "u3"}))
+        repo.append_outbox_event(event(trace_id="0" * 32,
+                                       payload={"user_id": "u4"}))
         dispatcher = Dispatcher(
             repo, {"webhook.deliver": lambda row: seen.append(current_trace_id())},
             consumer="c", tenant_id="default")
-        self.assertEqual(dispatcher.run_once(), 3)
-        self.assertEqual(seen, [None, None, None])
+        self.assertEqual(dispatcher.run_once(), 4)
+        self.assertEqual(seen, [None, None, None, None])
 
     def test_a_bare_trace_id_is_bound_with_a_fresh_span(self):
         seen = []
