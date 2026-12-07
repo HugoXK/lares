@@ -190,6 +190,9 @@ class Config:
     otlp_timeout: float = 5.0
     otlp_headers: Tuple[Tuple[str, str], ...] = ()
     history_max_chars: int = 2400
+    #: One token budget for the whole turn (persona/canon, relics, history and
+    #: the user turn). ``None`` keeps the legacy ``history_max_chars`` cap.
+    context_budget_tokens: Optional[int] = None
     openai_models: Tuple[Tuple[str, str], ...] = ()
     maintenance_interval: float = 6 * 3600
     consolidation_min_age_days: float = 14.0
@@ -305,6 +308,7 @@ class Config:
             otlp_timeout=max(0.1, _env_float("LARES_OTLP_TIMEOUT", 5.0)),
             otlp_headers=_env_headers("LARES_OTLP_HEADERS"),
             history_max_chars=_env_int("LARES_HISTORY_MAX_CHARS", 2400),
+            context_budget_tokens=_env_int("LARES_CONTEXT_BUDGET_TOKENS", 0) or None,
             openai_models=_env_str_map("LARES_OPENAI_MODELS"),
             maintenance_interval=_env_float("LARES_MAINTENANCE_INTERVAL", 6 * 3600),
             consolidation_min_age_days=_env_float(

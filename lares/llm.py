@@ -23,6 +23,8 @@ import urllib.request
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Sequence
 
 from .config import Config
+from .context_budget import Section as BudgetSection
+from .context_budget import plan as plan_sections
 from .errors import UpstreamError
 from .fixtures import ChatRequest, FixtureStore
 from .memory import Memory
@@ -31,6 +33,12 @@ from .tracing import current_collector, record_prompt
 from .usage import ObservedGateway, attempt_context, estimate_tokens, publish_leaf_usage
 
 DEFAULT_MAX_HISTORY_CHARS = 2400
+# A recalled relic is worth more than a raw turn: the history band tops out at
+# 1.0 in ``context_budget.sections_from_turn``, so ranking relics above it keeps
+# overflow on the oldest conversation turns first.
+RELIC_UTILITY_TOP = 2.0
+RELIC_UTILITY_STEP = 0.001
+RELIC_UTILITY_FLOOR = 1.01
 _CHUNK_RE = re.compile(r"\S+\s*|\s+")
 LOGGER = logging.getLogger("lares.llm")
 
@@ -64,6 +72,103 @@ def fit_history(
     return selected
 
 
+def _history_turns(
+    history: Optional[Sequence[Mapping[str, Any]]],
+) -> List[tuple[str, str]]:
+    """The user/assistant turns of ``history`` that may be spent, oldest first."""
+
+    turns: List[tuple[str, str]] = []
+    for item in history or ():
+        role = str(item.get("role") or "")
+        text = str(item.get("text") or item.get("content") or "")
+        if role in ("user", "assistant") and text:
+            turns.append((role, text))
+    return turns
+
+
+def _legacy_messages(
+    spec: PersonaSpec,
+    memories: Sequence[Memory],
+    user_text: str,
+    history: Optional[Sequence[Mapping[str, Any]]],
+    max_history_chars: int,
+) -> List[Dict[str, str]]:
+    """The pre-P20a assembly: one character cap on history and nothing else."""
+
+    system = spec.render_system_prompt()
+    if memories:
+        system = f"{system}\n\n## Relevant memories\n{_memory_block(memories)}"
+    messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
+    messages.extend(fit_history(history or (), max_history_chars))
+    messages.append({"role": "user", "content": user_text})
+    return messages
+
+
+def _budgeted_messages(
+    spec: PersonaSpec,
+    memories: Sequence[Memory],
+    user_text: str,
+    history: Optional[Sequence[Mapping[str, Any]]],
+    budget_tokens: int,
+) -> tuple[List[Dict[str, str]], Any]:
+    """Spend one token budget across the turn and return its allocation too.
+
+    The pinned sections -- the rendered persona/canon and the user's turn -- are
+    kept whole at any budget; when they alone exceed it the turn still renders
+    and ``Allocation.over_budget`` says so. That is the one overflow policy this
+    repository has (``context_budget``): no exception and no second rule.
+
+    A recalled relic is worth more than a raw turn (relics rank above the
+    history band's ceiling of 1.0), so overflow spends the oldest history first
+    and only then the least relevant memory.
+    """
+
+    turns = _history_turns(history)
+    relics = list(memories or ())
+    sections = [
+        BudgetSection(name="system", text=spec.render_system_prompt(), droppable=False)
+    ]
+    for index, memory in enumerate(relics):
+        sections.append(
+            BudgetSection(
+                name=f"relics:{index:04d}",
+                text=f"- {memory.text}",
+                utility=max(
+                    RELIC_UTILITY_FLOOR,
+                    RELIC_UTILITY_TOP - RELIC_UTILITY_STEP * index,
+                ),
+                droppable=True,
+                item_id=str(getattr(memory, "id", "") or f"relic-{index}"),
+            )
+        )
+    count = len(turns)
+    for index, (role, text) in enumerate(turns):
+        sections.append(
+            BudgetSection(
+                name=f"history:{index:04d}",
+                text=text,
+                utility=(index + 1) / count if count else 0.0,
+                droppable=True,
+                item_id=f"history:{index:04d}",
+            )
+        )
+    sections.append(BudgetSection(name="user", text=user_text, droppable=False))
+
+    allocation = plan_sections(sections, int(budget_tokens))
+    kept = [row for row in allocation.sections if not row["dropped"]]
+    system_text = next(row["text"] for row in kept if row["name"] == "system")
+    relic_lines = [row["text"] for row in kept if row["name"].startswith("relics:")]
+    if relic_lines:
+        system_text = f"{system_text}\n\n## Relevant memories\n" + "\n".join(relic_lines)
+    messages: List[Dict[str, str]] = [{"role": "system", "content": system_text}]
+    kept_names = {row["name"] for row in kept}
+    for index, (role, text) in enumerate(turns):
+        if f"history:{index:04d}" in kept_names:
+            messages.append({"role": role, "content": text})
+    messages.append({"role": "user", "content": user_text})
+    return messages, allocation
+
+
 def assemble_messages(
     spec: PersonaSpec,
     memories: Sequence[Memory],
@@ -71,16 +176,23 @@ def assemble_messages(
     history: Sequence[Mapping[str, Any]] = (),
     *,
     max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+    budget_tokens: Optional[int] = None,
 ) -> List[Dict[str, str]]:
-    """Build the exact chat-completions message list for one turn."""
+    """Build the exact chat-completions message list for one turn.
 
-    system = spec.render_system_prompt()
-    if memories:
-        system = f"{system}\n\n## Relevant memories\n{_memory_block(memories)}"
-    messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
-    messages.extend(fit_history(history, max_history_chars))
-    messages.append({"role": "user", "content": user_text})
-    return messages
+    With ``budget_tokens`` set, the whole turn is spent from one token budget
+    (persona/canon, relics, history, user turn) and overflow drops the oldest
+    history first. With it unset or ``0`` the legacy character cap on history is
+    unchanged, so an operator who has not configured a budget keeps the old
+    prompt byte for byte.
+    """
+
+    if budget_tokens and budget_tokens > 0:
+        messages, _ = _budgeted_messages(
+            spec, memories, user_text, history, int(budget_tokens)
+        )
+        return messages
+    return _legacy_messages(spec, memories, user_text, history, max_history_chars)
 
 
 @contextlib.contextmanager
@@ -119,23 +231,41 @@ def _record_prompt(
     *,
     model: str,
     max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+    budget_tokens: Optional[int] = None,
 ) -> List[Dict[str, str]]:
     """Assemble the prompt and publish its digest to the active turn trace."""
 
     collector = current_collector()
-    messages = assemble_messages(
-        spec, memories, user_text, history, max_history_chars=max_history_chars
-    )
+    allocation = None
+    if budget_tokens and budget_tokens > 0:
+        messages, allocation = _budgeted_messages(
+            spec, memories, user_text, history, int(budget_tokens)
+        )
+    else:
+        messages = _legacy_messages(
+            spec, memories, user_text, history, max_history_chars
+        )
     if collector is None:
         return messages
-    with collector.span(
-        "prompt.assemble",
-        {
-            "model": model,
-            "message_count": len(messages),
-            "history_messages": max(0, len(messages) - 2),
-        },
-    ):
+    attributes: Dict[str, Any] = {
+        "model": model,
+        "message_count": len(messages),
+        "history_messages": max(0, len(messages) - 2),
+    }
+    if allocation is not None:
+        # An over-budget turn is a decision, not an error: it stays on the trace
+        # with what was dropped and what the pinned sections cost, so an operator
+        # can answer "why did this prompt not fit" from the trace alone.
+        attributes.update(
+            {
+                "context_budget_tokens": allocation.budget,
+                "context_tokens_used": allocation.tokens_used,
+                "context_over_budget": allocation.over_budget,
+                "context_dropped_ids": list(allocation.dropped_ids),
+                "context_section_count": len(allocation.sections),
+            }
+        )
+    with collector.span("prompt.assemble", attributes):
         record_prompt(messages)
     return messages
 
@@ -178,6 +308,9 @@ class DeterministicGateway:
     name = "reference"
     provider = "reference"
 
+    def __init__(self, budget_tokens: Optional[int] = None) -> None:
+        self.budget_tokens = budget_tokens
+
     def reply(
         self,
         spec: PersonaSpec,
@@ -186,7 +319,12 @@ class DeterministicGateway:
         history: Sequence[Mapping[str, Any]] = (),
     ) -> str:
         messages = _record_prompt(
-            spec, memories, user_text, history, model=self.name
+            spec,
+            memories,
+            user_text,
+            history,
+            model=self.name,
+            budget_tokens=self.budget_tokens,
         )
         collector = current_collector()
         if collector is None:
@@ -217,7 +355,12 @@ class DeterministicGateway:
         history: Sequence[Mapping[str, Any]] = (),
     ) -> Iterator[str]:
         messages = _record_prompt(
-            spec, memories, user_text, history, model=self.name
+            spec,
+            memories,
+            user_text,
+            history,
+            model=self.name,
+            budget_tokens=self.budget_tokens,
         )
         collector = current_collector()
         text = compose_reference_reply(spec, memories, user_text, history)
@@ -343,6 +486,7 @@ class OpenAICompatibleGateway:
         temperature: float = 0.85,
         max_tokens: int = 512,
         max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        budget_tokens: Optional[int] = None,
         stream_include_usage: bool = True,
     ) -> None:
         if not base_url:
@@ -356,6 +500,7 @@ class OpenAICompatibleGateway:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.max_history_chars = max_history_chars
+        self.budget_tokens = budget_tokens
         self.stream_include_usage = bool(stream_include_usage)
         # Probe mirror only: billing reads the per-call context sink, never
         # these fields, because one gateway is shared by concurrent calls.
@@ -376,6 +521,7 @@ class OpenAICompatibleGateway:
             history,
             model=self.model,
             max_history_chars=self.max_history_chars,
+            budget_tokens=self.budget_tokens,
         )
 
     def _request(self, body: Dict[str, Any]) -> urllib.request.Request:
@@ -650,6 +796,7 @@ class FixtureGateway:
         model: str = "fixture",
         temperature: float = 0.85,
         max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        budget_tokens: Optional[int] = None,
     ) -> None:
         if mode not in ("record", "replay"):
             raise ValueError("fixture mode must be record or replay")
@@ -661,6 +808,7 @@ class FixtureGateway:
         self.model = model
         self.temperature = temperature
         self.max_history_chars = max_history_chars
+        self.budget_tokens = budget_tokens
         self.name = f"fixture({mode})"
         self.provider = getattr(inner, "provider", "fixture") if inner else "fixture"
 
@@ -678,6 +826,7 @@ class FixtureGateway:
             history,
             model=self.model,
             max_history_chars=self.max_history_chars,
+            budget_tokens=self.budget_tokens,
         )
         return ChatRequest(
             model=self.model, messages=messages, temperature=self.temperature
@@ -726,6 +875,7 @@ def build_gateway(
     timeout: Optional[float] = None,
     usage_recorder: Optional[Any] = None,
     fixture_store: Optional[FixtureStore] = None,
+    budget_tokens: Optional[int] = None,
 ) -> ModelGateway:
     """Build a gateway from explicit values or a ``Config``.
 
@@ -749,6 +899,13 @@ def build_gateway(
     resolved_include_usage = (
         config.stream_include_usage if config is not None else True
     )
+    # One token budget for the whole turn (#23). ``None``/0 keeps the legacy
+    # character cap, so an operator who never set it sees the old prompt.
+    resolved_budget = (
+        budget_tokens
+        if budget_tokens is not None
+        else (config.context_budget_tokens if config is not None else None)
+    )
 
     def observed(leaf: ModelGateway) -> ModelGateway:
         if usage_recorder is None:
@@ -763,11 +920,12 @@ def build_gateway(
                 resolved_key,
                 resolved_model,
                 timeout=resolved_timeout,
+                budget_tokens=resolved_budget,
                 stream_include_usage=resolved_include_usage,
             )
         )
     else:
-        primary = observed(DeterministicGateway())
+        primary = observed(DeterministicGateway(budget_tokens=resolved_budget))
 
     retries = config.model_retries if config else 0
     backoff = config.model_retry_backoff if config else 0.2
@@ -784,6 +942,7 @@ def build_gateway(
                 fallback_key,
                 fallback_model or resolved_model,
                 timeout=resolved_timeout,
+                budget_tokens=resolved_budget,
                 stream_include_usage=resolved_include_usage,
             )
         )
@@ -1000,13 +1159,15 @@ def as_messages(
     user_text: str,
     history: Sequence[Mapping[str, Any]] = (),
     max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+    budget_tokens: Optional[int] = None,
 ) -> List[Dict[str, str]]:
     """Expose the prompt shape for tests and debugging."""
 
-    system = spec.render_system_prompt()
-    if memories:
-        system += "\n\n## Relevant memories\n" + _memory_block(memories)
-    messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
-    messages.extend(fit_history(history, max_history_chars))
-    messages.append({"role": "user", "content": user_text})
-    return messages
+    return assemble_messages(
+        spec,
+        memories,
+        user_text,
+        history,
+        max_history_chars=max_history_chars,
+        budget_tokens=budget_tokens,
+    )
