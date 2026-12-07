@@ -890,6 +890,27 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
 
+    def test_console_forget_asks_then_offers_an_undo(self):
+        status, body, headers = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        script = body.decode("utf-8")
+        # The ribbon lists tombstones so the 24-hour undo stays reachable.
+        self.assertIn("status=all", script)
+        self.assertIn('!== "superseded"', script)
+        # A first click only opens a confirmation; DELETE is sent from the
+        # confirmation button.
+        self.assertIn("Forget this relic?", script)
+        self.assertIn('method: "DELETE"', script)
+        # The tombstone shows when and why it was forgotten and can be undone
+        # until the service's window closes.
+        self.assertIn("deleted_at", script)
+        self.assertIn("tombstone_reason", script)
+        self.assertIn("/v1/memories/undo", script)
+        self.assertIn("undo_token", script)
+        self.assertIn("undo_expires_at", script)
+        self.assertIn("undo window closed", script)
+
 
 class TraceParentServerTests(unittest.TestCase):
     """HTTP server spans and OTLP export at the edge."""

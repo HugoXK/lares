@@ -5,6 +5,17 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The console forgets a relic only after confirmation, and can undo it
+  (#66, #485)**: the relic ribbon now sends `DELETE /v1/memories/{id}` only
+  from an inline `Forget this relic?` confirmation, so a first click cannot
+  destroy anything. It lists memories with `status=all`, hides only
+  `superseded` rows, and keeps a forgotten relic visible as a dated tombstone
+  (`meta.deleted_at`, `meta.tombstone_reason`). While
+  `meta.undo_expires_at` is open, `Undo` calls `POST /v1/memories/undo` with
+  `meta.undo_token` and restores the row; an expired tombstone says
+  `undo window closed` instead of offering a token the service would reject.
+  The shared date formatter now reads the service's epoch-second timestamps,
+  which also fixes the transcript's dates. No API or persistence change.
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the

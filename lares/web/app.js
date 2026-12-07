@@ -41,6 +41,7 @@ const state = {
   memories: [],
   relationship: null,
   sendSeq: 0,
+  relicBusy: false,
 };
 
 function getToken() {
@@ -101,13 +102,20 @@ async function api(path, options = {}) {
 const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 const stampFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
+function toDate(value) {
+  if (typeof value === "number" && Number.isFinite(value) && value < 1e12) {
+    return new Date(value * 1000);
+  }
+  return new Date(value);
+}
+
 function date(value) {
-  const parsed = new Date(value);
+  const parsed = toDate(value);
   return Number.isNaN(parsed.getTime()) ? "—" : dateFmt.format(parsed);
 }
 
 function stamp(value) {
-  const parsed = new Date(value);
+  const parsed = toDate(value);
   return Number.isNaN(parsed.getTime()) ? "—" : stampFmt.format(parsed);
 }
 
@@ -349,7 +357,7 @@ async function selectConversation(id, { silent = false } = {}) {
   try {
     const [messages, memories, relationship] = await Promise.all([
       api(`/v1/conversations/${encodeURIComponent(id)}/messages?limit=100`),
-      api(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&limit=100`),
+      api(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all&limit=100`),
       api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=keeper`),
     ]);
     state.messages = messages.items || [];
@@ -417,7 +425,7 @@ $("#relic-branch").addEventListener("change", async (event) => {
 
 async function loadMemories(branch) {
   try {
-    const payload = await api(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&limit=100`);
+    const payload = await api(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all&limit=100`);
     state.memories = payload.items || [];
     renderMemories();
   } catch (error) {
@@ -532,7 +540,7 @@ async function refreshConversation() {
   if (!state.conversationId) return;
   const [messages, memories, conversation] = await Promise.all([
     api(`/v1/conversations/${encodeURIComponent(state.conversationId)}/messages?limit=100`),
-    api(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&limit=100`),
+    api(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all&limit=100`),
     api(`/v1/conversations/${encodeURIComponent(state.conversationId)}`),
   ]);
   state.messages = messages.items || [];
@@ -551,16 +559,15 @@ async function refreshConversation() {
 
 function renderMemories() {
   const list = clear($("#relic-list"));
-  $("#relic-count").textContent = state.memories.length;
-  $("#relic-empty").hidden = state.memories.length > 0;
-  const active = state.memories.filter((memory) => memory.status !== "tombstoned");
-  if (active.length === 0) {
-    $("#relic-empty").hidden = false;
-  }
-  for (const memory of state.memories) {
-    const pinned = Boolean(memory.meta && memory.meta.pinned);
+  const visible = state.memories.filter((memory) => memory.status !== "superseded");
+  $("#relic-count").textContent = visible.length;
+  $("#relic-empty").hidden = visible.length > 0;
+  for (const memory of visible) {
+    const meta = memory.meta || {};
+    const pinned = Boolean(meta.pinned);
+    const tombstoned = memory.status === "tombstoned";
     const actions = el("div", { class: "relic-actions" });
-    if (memory.status !== "tombstoned") {
+    if (!tombstoned) {
       actions.append(
         el("button", {
           type: "button",
@@ -576,11 +583,15 @@ function renderMemories() {
           type: "button",
           class: "danger",
           text: "tombstone",
-          onclick: () => deleteMemory(memory),
+          onclick: () => requestForget(memory, item),
         }),
       );
     }
-    const item = el("li", { class: "relic", dataset: { pinned: String(pinned) } },
+    const item = el("li", {
+      class: tombstoned ? "relic relic-tombstone" : "relic",
+      dataset: { pinned: String(pinned), memoryId: memory.id },
+      tabindex: "-1",
+    },
       el("div", { class: "relic-top" },
         el("span", { class: "relic-kind", text: memory.kind }),
         el("span", { text: `importance ${pct(memory.importance)}` }),
@@ -590,11 +601,114 @@ function renderMemories() {
         el("span", { text: memory.status || "active" }),
         el("span", { text: `turn ${memory.source_turn}` }),
       ),
-      actions,
     );
+    if (tombstoned) {
+      item.append(tombstoneLine(memory));
+    }
+    item.append(actions);
     list.append(item);
   }
 }
+
+function tombstoneLine(memory) {
+  const meta = memory.meta || {};
+  const when = meta.deleted_at ? date(meta.deleted_at) : "an unknown date";
+  const reason = meta.tombstone_reason || "forgotten";
+  const line = el("p", { class: "relic-tombstone-line", text: `Tombstone · forgotten ${when} · ${reason}` });
+  const token = meta.undo_token;
+  const expires = Number(meta.undo_expires_at);
+  const open = Boolean(token) && (!Number.isFinite(expires) || expires > Date.now() / 1000);
+  const holder = el("span", { class: "relic-undo" });
+  if (open) {
+    holder.append(
+      el("button", {
+        type: "button",
+        text: "undo",
+        "aria-label": `Undo relic: ${memory.text}`,
+        onclick: () => undoMemory(memory),
+      }),
+    );
+  } else if (token) {
+    holder.append(el("span", { text: "undo window closed" }));
+  }
+  line.append(" ", holder);
+  return line;
+}
+
+function requestForget(memory, item) {
+  if (state.relicBusy || item.querySelector(".relic-confirm")) return;
+  const existing = $("#relic-list .relic-confirm");
+  if (existing) existing.remove();
+  const confirm = el("div", {
+    class: "relic-confirm",
+    role: "group",
+    "aria-label": `Forget relic: ${memory.text}`,
+  },
+    el("span", { text: "Forget this relic?" }),
+  );
+  const keep = el("button", {
+    type: "button",
+    text: "keep",
+    onclick: () => {
+      confirm.remove();
+      const trigger = item.querySelector(".relic-actions .danger");
+      if (trigger) trigger.focus();
+    },
+  });
+  const forget = el("button", {
+    type: "button",
+    class: "danger",
+    text: "forget",
+    onclick: () => deleteMemory(memory, forget),
+  });
+  confirm.append(forget, keep);
+  item.append(confirm);
+  forget.focus();
+}
+
+async function deleteMemory(memory, button) {
+  if (state.relicBusy) return;
+  state.relicBusy = true;
+  if (button) button.disabled = true;
+  say(roomNote, "Forgetting the relic…");
+  try {
+    await api(`/v1/memories/${encodeURIComponent(memory.id)}`, { method: "DELETE" });
+    await loadMemories(state.branch);
+    say(roomNote, "Relic forgotten. Undo stays available for 24 hours.");
+    const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
+    if (row) row.focus();
+  } catch (error) {
+    say(roomNote, error.message, { error: true });
+    if (button && button.isConnected) button.disabled = false;
+  } finally {
+    state.relicBusy = false;
+  }
+}
+
+async function undoMemory(memory) {
+  if (state.relicBusy) return;
+  const token = memory.meta && memory.meta.undo_token;
+  if (!token) return;
+  state.relicBusy = true;
+  say(roomNote, "Restoring the relic…");
+  try {
+    await api("/v1/memories/undo", { method: "POST", body: { undo_token: token } });
+    await loadMemories(state.branch);
+    say(roomNote, "Relic restored.");
+    const row = $(`#relic-list [data-memory-id="${cssEscape(memory.id)}"]`);
+    if (row) row.focus();
+  } catch (error) {
+    say(roomNote, error.message, { error: true });
+  } finally {
+    state.relicBusy = false;
+  }
+}
+
+function cssEscape(value) {
+  if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(String(value));
+  return String(value).replace(/["\\]/g, "\\$&");
+}
+
 
 function openEdit(memory, item) {
   if (item.querySelector(".relic-edit")) return;
@@ -632,17 +746,6 @@ async function pinMemory(memory, pinned) {
     await api(`/v1/memories/${encodeURIComponent(memory.id)}/${pinned ? "pin" : "unpin"}`, { method: "POST", body: {} });
     await loadMemories(state.branch);
     say(roomNote, pinned ? "Pinned. It will not decay." : "Unpinned. It may fade again.");
-  } catch (error) {
-    say(roomNote, error.message, { error: true });
-  }
-}
-
-async function deleteMemory(memory) {
-  say(roomNote, "Tombstoning the relic…");
-  try {
-    await api(`/v1/memories/${encodeURIComponent(memory.id)}`, { method: "DELETE" });
-    await loadMemories(state.branch);
-    say(roomNote, "Tombstoned. The text stays as a record, but it is no longer recalled.");
   } catch (error) {
     say(roomNote, error.message, { error: true });
   }
