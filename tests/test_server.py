@@ -4,6 +4,7 @@ import hmac
 import http.client
 import json
 import os
+import pathlib
 import re
 import shutil
 import subprocess
@@ -18,6 +19,23 @@ from lares.config import Config
 from lares.observability import Metrics
 from lares.server import LaresServer
 from lares.service import PUBLIC_CITATION_FIELDS
+
+APP_JS = pathlib.Path(__file__).resolve().parents[1] / "lares" / "web" / "app.js"
+
+
+def extract_js_function(source: str, signature: str) -> str:
+    """Return one balanced JavaScript function from the console source."""
+
+    start = source.index(signature)
+    depth = 0
+    for index in range(start, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : index + 1]
+    raise AssertionError(f"unbalanced JavaScript function at {signature!r}")
 
 
 class ServerTests(unittest.TestCase):
@@ -844,6 +862,7 @@ class StaticConsoleTests(unittest.TestCase):
             "/assets/app.js": "text/javascript",
             "/assets/i18n.js": "text/javascript",
             "/assets/locale.js": "text/javascript",
+            "/assets/theme.js": "text/javascript",
             "/assets/style.css": "text/css",
             "/assets/favicon.svg": "image/svg+xml",
         }
@@ -1119,6 +1138,118 @@ console.log(JSON.stringify({ en, zh: mod.formatDate(stamp) }));
         self.assertIn("年", dates["zh"])
         self.assertIn("2026", dates["zh"])
 
+    def test_console_streams_and_cites_the_turn(self):
+        status, body, headers = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        script = body.decode("utf-8")
+        # A first page is the oldest rows, so the client must follow the cursor;
+        # replies arrive over SSE with the evidence behind them; a bad reply can
+        # be re-run; and a late frame must not write into another room.
+        for needle in (
+            "next_cursor", "cursor=", "stream=1", 'event === "chunk"',
+            'event === "done"', "TextDecoder", "citations", "grounding",
+            "memories_used", "memory_written", "/regenerate", "AbortController",
+            "matched_terms", "ReadableStream",
+        ):
+            self.assertIn(needle, script)
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to drive the console pager")
+    def test_console_paging_helper_walks_every_message_and_stops_on_a_stuck_cursor(self):
+        helper = extract_js_function(
+            APP_JS.read_text(encoding="utf-8"), "async function apiAll(path) {"
+        )
+        harness = """
+const PAGE_LIMIT = 100;
+const MAX_PAGES = 50;
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+const transcript = Array.from({ length: 120 }, (_, index) => ({
+  id: `msg_${String(index).padStart(3, "0")}`,
+}));
+let calls = 0;
+let mode = "walk";
+
+async function api(url) {
+  calls += 1;
+  const params = new URL(url, "http://localhost").searchParams;
+  const size = Math.min(Number(params.get("limit")) || 0, 50);
+  const raw = params.get("cursor");
+  if (mode === "stuck") {
+    return { items: transcript.slice(0, size), next_cursor: "stuck" };
+  }
+  if (mode === "endless") {
+    return { items: transcript.slice(0, size), next_cursor: `cursor-${calls}` };
+  }
+  const offset = raw ? Number(raw.slice("cursor-".length)) : 0;
+  return {
+    items: transcript.slice(offset, offset + size),
+    next_cursor: offset + size < transcript.length ? `cursor-${offset + size}` : null,
+  };
+}
+
+__APIALL__
+
+async function main() {
+  const walked = await apiAll("/v1/conversations/conv_1/messages");
+  const walkedCalls = calls;
+
+  calls = 0;
+  mode = "stuck";
+  let stuck = null;
+  try {
+    await apiAll("/v1/conversations/conv_1/messages");
+  } catch (error) {
+    stuck = { message: error.message, calls };
+  }
+
+  calls = 0;
+  mode = "endless";
+  let capped = null;
+  try {
+    await apiAll("/v1/conversations/conv_1/messages");
+  } catch (error) {
+    capped = { message: error.message, calls };
+  }
+
+  console.log(JSON.stringify({
+    ids: walked.map((item) => item.id),
+    walkedCalls,
+    stuck,
+    capped,
+  }));
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+"""
+        completed = subprocess.run(
+            ["node", "-e", harness.replace("__APIALL__", helper)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        expected = [f"msg_{index:03d}" for index in range(120)]
+        self.assertEqual(len(result["ids"]), 120)
+        self.assertEqual(len(set(result["ids"])), 120)
+        self.assertEqual(result["ids"], expected)
+        self.assertEqual(result["ids"], sorted(result["ids"]))
+        self.assertEqual(result["walkedCalls"], 3)
+        self.assertIsNotNone(result["stuck"], "a repeated cursor must stop the walk")
+        self.assertIn("could not page further", result["stuck"]["message"].lower())
+        self.assertEqual(result["stuck"]["calls"], 2)
+        self.assertIsNotNone(result["capped"], "the page cap must not truncate silently")
+        self.assertIn("could not page further", result["capped"]["message"].lower())
+        self.assertEqual(result["capped"]["calls"], 50)
+
     def test_console_forget_asks_then_offers_an_undo(self):
         status, body, headers = self._get("/assets/app.js")
         self.assertEqual(status, 200)
@@ -1164,6 +1295,118 @@ console.log(JSON.stringify({ en, zh: mod.formatDate(stamp) }));
         tombstone = re.search(r"function tombstoneLine\(memory\) \{.*?\n\}", script, re.S)
         self.assertIsNotNone(tombstone)
         self.assertNotIn("memory.text", tombstone.group(0))
+
+    def test_console_translates_the_room_it_renders(self):
+        status, body, _ = self._get("/assets/locale.js")
+        self.assertEqual(status, 200)
+        module = body.decode("utf-8")
+        for key in (
+            "note.used",
+            "note.written",
+            "note.room.ready",
+            "relic.pin",
+            "relic.importance",
+            "hearth.meter",
+            "status.tombstoned",
+            "memory.preference",
+            "note.forgetting",
+            "note.forgotten",
+            "note.restoring",
+            "note.restored",
+        ):
+            self.assertIn(f'"{key}"', module)
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        script = body.decode("utf-8")
+        for needle in (
+            't("note.listening")',
+            't("note.room.open")',
+            't("note.room.ready")',
+            'say(roomNote, t("note.lar.opened"',
+            'plural(used, "relic")',
+            "kindLabel(memory.kind)",
+            't("hearth.line"',
+            't("note.forgetting")',
+            't("note.forgotten")',
+            't("note.restoring")',
+            't("note.restored")',
+        ):
+            self.assertIn(needle, script)
+        # The rendered room must not build an English sentence inline.
+        self.assertNotIn("The Lar is listening", script)
+        self.assertNotIn('relic${used === 1', script)
+        for phrase in (
+            "Forgetting the relic",
+            "Relic forgotten.",
+            "Restoring the relic",
+            "Relic restored.",
+        ):
+            self.assertNotIn(phrase, script)
+
+    def test_console_offers_a_persisted_hearth_theme(self):
+        status, body, headers = self._get("/assets/theme.js")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        boot = body.decode("utf-8")
+        for needle in (
+            "prefers-color-scheme: dark",
+            "localStorage.getItem(KEY)",
+            "root.dataset.theme",
+        ):
+            self.assertIn(needle, boot)
+        status, body, headers = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        app = body.decode("utf-8")
+        for needle in (
+            '"lares.theme"',
+            "applyTheme",
+            'themeToggle.setAttribute("aria-pressed"',
+            'meta[name="theme-color"]',
+        ):
+            self.assertIn(needle, app)
+        status, body, headers = self._get("/assets/style.css")
+        self.assertEqual(status, 200)
+        css = body.decode("utf-8")
+        self.assertIn(':root[data-theme="dark"]', css)
+        self.assertIn("--plaster: #14100c", css)
+        status, body, _ = self._get("/")
+        page = body.decode("utf-8")
+        self.assertIn('id="theme-toggle"', page)
+        self.assertIn('name="theme-color"', page)
+
+    def test_console_has_a_lararium_identity(self):
+        status, body, _ = self._get("/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        for needle in (
+            'class="mast-seal"',
+            'id="lar-monogram"',
+            'class="room-art"',
+        ):
+            self.assertIn(needle, page)
+
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        app = body.decode("utf-8")
+        for needle in (
+            '$("#lar-monogram").textContent',
+            'class: "chip"',
+            "status: memory.status",
+        ):
+            self.assertIn(needle, app)
+
+        status, body, _ = self._get("/assets/style.css")
+        self.assertEqual(status, 200)
+        css = body.decode("utf-8")
+        for needle in (
+            ".lar-seal",
+            ".room-meta .chip",
+            ".turn::before",
+            '.relic[data-status="tombstoned"]',
+            "@keyframes ember-breathe",
+            "position: sticky",
+        ):
+            self.assertIn(needle, css)
 
 
 class TraceParentServerTests(unittest.TestCase):

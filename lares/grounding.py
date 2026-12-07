@@ -45,6 +45,16 @@ _IMPERATIVE_OPENERS = frozenset(("tell", "say", "let", "please", "share"))
 # the shipped reply shape into a false negative (#281 round 4).
 _RECALL_SUBJECTS = frozenset(("i", "we"))
 _RECALL_VERBS = frozenset(("remember", "recall"))
+# Reported speech ("you told me that ...", "she said ...") is a frame too: the
+# words before the clause say who reported it, not what is claimed. Charging
+# "told" against the relic turned a fully carried clause into a false negative;
+# the frame is peeled and the clause behind it is scored normally. Only a
+# closed subject/verb/object list is peeled, so an unrelated verb cannot hide
+# content by looking like reporting.
+_REPORTING_SUBJECTS = frozenset(("i", "we", "you", "he", "she", "they"))
+_REPORTED_SPEECH_VERBS = frozenset(
+    ("told", "said", "says", "mention", "mentioned")
+)
 _GREETING_OPENERS = frozenset(
     (
         "hi",
@@ -543,6 +553,20 @@ def _peel_frame(sentence: str) -> Tuple[Optional[str], bool]:
         ):
             # Peel the frame and keep scoring the claim it introduces.
             consumed = 2
+        if (
+            not consumed
+            and len(lowered) > 2
+            and lowered[0] in _REPORTING_SUBJECTS
+            and lowered[1] in _REPORTED_SPEECH_VERBS
+        ):
+            # "You told me that ..." / "she said that ...": score the reported
+            # clause, not the reporting act. A ``that`` is required, so a
+            # transitive verb keeps its content object ("you said birds",
+            # "he told them") and a bare reporting verb stays free.
+            for offset in (2, 3):
+                if lowered[offset : offset + 1] == ["that"]:
+                    consumed = offset + 1
+                    break
         if not consumed:
             break
         text = " ".join(words[consumed:]).lstrip(" ,:;.!?。！？-—").strip()
@@ -1532,17 +1556,13 @@ def _default_cases() -> List[Dict[str, Any]]:
             "expected_supported": False,
         },
         # A reported-speech frame is not content: the relic carries the clause
-        # "you prefer tea over coffee." and only the unpeeled "told" refuses it.
-        # The expectation stays supported; the miss is a known gap, not a gold
-        # label (see `evaluate_grounding`).
+        # "you prefer tea over coffee.", so the frame ("you told me that") is
+        # peeled and the clause behind it is scored normally.
         {
             "family": "framing",
             "sentence": "You told me that you prefer tea over coffee.",
             "candidates": [tea],
             "expected_supported": True,
-            "known_gap": (
-                "reported-speech frame 'told' is not peeled by claim_remainder"
-            ),
         },
         {
             "family": "extra",
