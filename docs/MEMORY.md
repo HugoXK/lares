@@ -56,8 +56,23 @@ the token stream (offline, zero dependencies); setting
 `LARES_EMBEDDING_BASE_URL/_API_KEY/_MODEL` switches to any OpenAI-compatible
 `POST /embeddings` endpoint. Missing vectors, provider errors, and dimension
 mismatches fall back to the keyword score, so retrieval degrades instead of
-failing. The production upgrade path is a pgvector column behind the same
-repository port.
+failing.
+
+A stored vector carries its identity, and a tenant's table may hold only one:
+`memory_embeddings` writes `model` and `embedding_dim` (v19), `save_embedding`
+compares the offered `(model, dim)` with the same tenant's stored rows and
+refuses a disagreement with `EmbeddingDimensionMismatch` naming both identities.
+Mixing them silently is how a table ends up holding vectors cosine cannot
+compare. Re-embedding under a new model is deliberate: `delete_embeddings` the
+old vectors, then write.
+
+`exact_embedding_scan(tenant_id, vector, k)` is the reference reader: the
+tenant's stored JSON vectors ranked by cosine, descending, tie-broken by memory
+id. The production upgrade path is a pgvector column behind the same repository
+port; the Postgres adapter probes for the `vector` extension once at startup,
+reports the mode through `embedding_index_mode()` (`json` or `pgvector`), and
+orders by `<=>` when it is installed. Without the extension it keeps the JSON
+path and never raises.
 
 `retrieve` also enforces `max_chars` and touches selected relics, so recency
 reflects use.

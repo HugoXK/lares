@@ -131,6 +131,102 @@ class RepositoryContract:
             },
         )
 
+    # -- #460: the exact scan over the stored vectors -------------------------
+    def _seed_vectors(
+        self, character_id: str, vectors: dict, tenant_id: str = "default"
+    ):
+        self.repo.save_character(
+            {
+                "id": character_id,
+                "name": character_id,
+                "card": {},
+                "created_at": 1.0,
+                "tenant_id": tenant_id,
+            }
+        )
+        seeded = []
+        for memory_id, vector in vectors.items():
+            memory = new_memory(
+                "fact", f"{memory_id} fact", meta={"character_id": character_id}
+            )
+            memory.id = memory_id
+            self.repo.save_memory(memory)
+            self.repo.save_embedding(memory_id, "model-a", vector)
+            seeded.append(memory_id)
+        return seeded
+
+    def test_exact_scan_matches_bruteforce_cosine(self):
+        # Six three-dim vectors, recomputed here by hand: a scan that only
+        # agrees with itself cannot pass this.
+        fixture = {
+            "mem_a": [1.0, 0.0, 0.0],
+            "mem_b": [0.0, 1.0, 0.0],
+            "mem_c": [0.8, 0.6, 0.0],
+            "mem_d": [-1.0, 0.0, 0.0],
+            "mem_e": [0.2, -0.9, 0.1],
+            "mem_f": [0.0, 0.0, 1.0],
+        }
+        self._seed_vectors("chr_scan", fixture)
+        query = [0.9, 0.4, 0.1]
+        expected = []
+        for memory_id, vector in fixture.items():
+            dot = sum(a * b for a, b in zip(query, vector))
+            norm = (sum(a * a for a in query) ** 0.5) * (
+                sum(b * b for b in vector) ** 0.5
+            )
+            expected.append((memory_id, dot / norm))
+        expected.sort(key=lambda item: (-item[1], item[0]))
+
+        scanned = self.repo.exact_embedding_scan("default", query, 6)
+        self.assertEqual([row["memory_id"] for row in scanned], [m for m, _ in expected])
+        for row, (_, score) in zip(scanned, expected):
+            self.assertAlmostEqual(row["score"], score, places=9)
+
+    def test_exact_scan_is_tenant_scoped(self):
+        mine = self._seed_vectors(
+            "chr_scan_a", {"mem_mine": [1.0, 0.0, 0.0]}, tenant_id="tenant-a"
+        )
+        self._seed_vectors(
+            "chr_scan_b", {"mem_theirs": [1.0, 0.0, 0.0]}, tenant_id="tenant-b"
+        )
+        rows = self.repo.exact_embedding_scan("tenant-a", [1.0, 0.0, 0.0], 10)
+        self.assertEqual([row["memory_id"] for row in rows], mine)
+
+    def test_exact_scan_orders_descending_and_honours_k(self):
+        self._seed_vectors(
+            "chr_rank",
+            {
+                "mem_close": [1.0, 0.1, 0.0],
+                "mem_far": [0.0, 0.0, 1.0],
+                "mem_mid": [1.0, 1.0, 0.0],
+            },
+        )
+        rows = self.repo.exact_embedding_scan("default", [1.0, 0.0, 0.0], 2)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["memory_id"], "mem_close")
+        self.assertGreaterEqual(rows[0]["score"], rows[1]["score"])
+        self.assertEqual(self.repo.exact_embedding_scan("default", [1.0, 0.0, 0.0], 0), [])
+
+    def test_an_unowned_memory_is_checked_under_default(self):
+        # A relic with no ``character_id`` has no characters row: the tenant
+        # read is a LEFT JOIN, so it belongs to ``default`` like memory_tenant
+        # says. An inner join dropped it from the comparison and from the scan,
+        # which let the one path without a character mix identities and vanish
+        # from its own tenant's scan (#475 review).
+        orphan = new_memory("fact", "an orphan fact")
+        self.repo.save_memory(orphan)
+        self.repo.save_embedding(orphan.id, "model-a", [0.1, 0.2])
+        scanned = [
+            row["memory_id"]
+            for row in self.repo.exact_embedding_scan("default", [0.1, 0.2], 10)
+        ]
+        self.assertIn(orphan.id, scanned)
+
+        second = new_memory("fact", "another orphan fact")
+        self.repo.save_memory(second)
+        with self.assertRaises(EmbeddingDimensionMismatch):
+            self.repo.save_embedding(second.id, "model-a", [0.1, 0.2, 0.3])
+
     def test_lore_entries_replace_all_and_keep_activation_order(self):
         # #31 slice 1: one contract for in-memory, SQLite and (by inheritance)
         # Postgres; the id is test-derived so an untruncated database still

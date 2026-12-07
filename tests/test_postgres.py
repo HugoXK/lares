@@ -111,6 +111,42 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         repository.reset()
         return repository
 
+    def test_index_mode_reports_json_or_pgvector(self):
+        # #461: the mode is reported by the adapter's own probe, so this runs
+        # on a plain server (json) and on a pgvector server (pgvector) without
+        # either being a silent skip.
+        mode = self.repo.embedding_index_mode()
+        self.assertIn(mode, ("json", "pgvector"))
+
+    def test_pgvector_orders_by_cosine_distance(self):
+        # The ordering must equal the exact scan built from the same fixture,
+        # whichever path answers: on a plain server the JSON path is compared,
+        # on a pgvector server ``<=>`` is. The expected order is recomputed
+        # here, so neither path can pass by agreeing with itself.
+        fixture = {
+            "mem_pg_a": [1.0, 0.0, 0.0],
+            "mem_pg_b": [0.0, 1.0, 0.0],
+            "mem_pg_c": [0.8, 0.6, 0.0],
+            "mem_pg_d": [-1.0, 0.0, 0.0],
+            "mem_pg_e": [0.2, -0.9, 0.1],
+            "mem_pg_f": [0.0, 0.0, 1.0],
+        }
+        self._seed_vectors("chr_pg_scan", fixture)
+        query = [0.9, 0.4, 0.1]
+        expected = []
+        for memory_id, vector in fixture.items():
+            dot = sum(a * b for a, b in zip(query, vector))
+            norm = (sum(a * a for a in query) ** 0.5) * (
+                sum(b * b for b in vector) ** 0.5
+            )
+            expected.append((memory_id, dot / norm))
+        expected.sort(key=lambda item: (-item[1], item[0]))
+
+        ranked = self.repo.exact_embedding_scan("default", query, 6)
+        self.assertEqual([row["memory_id"] for row in ranked], [m for m, _ in expected])
+        for row, (_, score) in zip(ranked, expected):
+            self.assertAlmostEqual(row["score"], score, places=6)
+
     def test_schema_version(self):
         # PostgresRepository inherits schema_version() but keeps its own
         # migration list; #105 only moved the SQLite outbox into v8.
