@@ -224,11 +224,8 @@ class BidirectionalRouteTests(unittest.TestCase):
                 self.assertIn(path, self.spec["paths"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class BulkScopeSpecTests(unittest.TestCase):
-    """#472: the bulk preview must declare the scope fields it accepts."""
+    """#472 as amended: only the preview declares the selector's scope."""
 
     def test_the_bulk_preview_declares_scope_and_scope_id(self):
         spec = json.loads(SPEC.read_text(encoding="utf-8"))
@@ -261,3 +258,39 @@ class BulkScopeSpecTests(unittest.TestCase):
             ]["application/json"]["schema"]
             self.assertEqual(list(schema["properties"]), ["token"])
 
+    def test_the_bulk_scope_lives_in_the_token_not_the_execute_bodies(self):
+        """Pin the #472 amendment, not its original "all three operations" text.
+
+        The preview declares ``scope``/``scope_id``. The two execute bodies
+        stay ``{token}``: ``bulk_memories`` reads the signed selection's scope
+        from ``claims["sc"]`` and ``claims["sid"]`` (``lares/service.py``), so
+        a scope field on either execute body would advertise input the server
+        never reads.
+        """
+        from lares.service import MAX_BULK_SCOPE_ID
+
+        spec = json.loads(SPEC.read_text(encoding="utf-8"))
+        preview = spec["paths"]["/v1/memories/bulk/preview"]["post"]["requestBody"][
+            "content"
+        ]["application/json"]["schema"]
+        self.assertTrue({"scope", "scope_id"} <= set(preview["properties"]))
+        self.assertEqual(
+            preview["properties"]["scope"]["enum"],
+            ["user_profile", "character", "conversation", "world"],
+        )
+        self.assertTrue(preview["properties"]["scope_id"]["nullable"])
+        self.assertIn(
+            f"at most {MAX_BULK_SCOPE_ID} characters",
+            preview["properties"]["scope_id"]["description"],
+        )
+
+        for method in ("patch", "delete"):
+            execute = spec["paths"]["/v1/memories/bulk"][method]["requestBody"][
+                "content"
+            ]["application/json"]["schema"]
+            self.assertEqual(list(execute["properties"]), ["token"], method)
+            self.assertEqual(execute.get("required"), ["token"], method)
+
+
+if __name__ == "__main__":
+    unittest.main()

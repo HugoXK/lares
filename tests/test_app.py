@@ -976,6 +976,28 @@ class MemoryControlsTests(unittest.TestCase):
         self.assertEqual(error.exception.status, 410)
         self.assertEqual(error.exception.code, "undo_expired")
 
+    def test_a_zero_row_delete_still_returns_an_undo_token_from_the_server(self):
+        # #443: the CLI stops printing the token for a no-op delete, but the
+        # HTTP response is unchanged. The server still mints an undo token for
+        # a confirmed delete whose result set is empty; if that asymmetry ever
+        # changes, this pin and the CLI promise must move together.
+        before = self._snapshot()
+        status, preview = self._preview(
+            operation="delete", ids=["mem_missing_a", "mem_missing_b"]
+        )
+        self.assertEqual((status, preview["matched"]), (200, 0))
+        self.assertEqual(
+            sorted(preview["skipped"]), ["mem_missing_a", "mem_missing_b"]
+        )
+
+        status, applied = self._execute("DELETE", preview["token"])
+        self.assertEqual(status, 200)
+        self.assertEqual(applied["operation"], "delete")
+        self.assertEqual(applied["results"], [])
+        self.assertTrue(applied["undo_token"])
+        self.assertGreater(applied["undo_expires_at"], 0)
+        self.assertEqual(self._snapshot(), before, "a no-op delete writes nothing")
+
     def test_undo_reports_a_row_that_fails_mid_loop_and_keeps_it_tombstoned(self):
         before = self._snapshot()
         ids = sorted(before)
