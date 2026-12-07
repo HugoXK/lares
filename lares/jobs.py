@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .observability import Metrics, series
 from .repository import Repository
+from .tracing import current_trace, format_traceparent
 
 
 class JobQueue:
@@ -29,6 +30,14 @@ class JobQueue:
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         current = time.time() if now is None else now
+        row_payload = dict(payload or {})
+        # A job that starts inside a trace carries the producer's context, so
+        # the worker can run the handler as a child of that span instead of
+        # starting an unrelated trace. No active trace leaves the payload
+        # exactly as the caller built it (#510).
+        parent = current_trace()
+        if parent is not None:
+            row_payload["traceparent"] = format_traceparent(parent)
         return self.repository.enqueue_job(
             {
                 # Normalised here, once: the worker already treats a missing
@@ -36,7 +45,7 @@ class JobQueue:
                 # second spelling the skip filter could not match (#58 review).
                 "tenant_id": tenant_id or "default",
                 "type": job_type,
-                "payload": dict(payload or {}),
+                "payload": row_payload,
                 "max_attempts": max(1, int(max_attempts)),
                 "available_at": current + max(0.0, float(delay)),
                 "created_at": current,
