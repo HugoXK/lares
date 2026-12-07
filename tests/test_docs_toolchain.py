@@ -1,0 +1,144 @@
+"""The reference pages are generated, and each gate fails on real drift.
+
+The cases mutate a temp copy (OpenAPI document, a parser, a docs tree) rather
+than trusting the committed page, so a generator that silently truncates or a
+link checker that always passes fails here.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import check_docs_links  # noqa: E402
+import gen_docs_reference  # noqa: E402
+
+from lares.cli import build_parser  # noqa: E402
+
+OPERATIONS = ("get", "post", "put", "patch", "delete", "head", "options")
+
+
+def _operations() -> int:
+    document = json.loads((ROOT / "lares" / "openapi.json").read_text())
+    return sum(
+        1
+        for item in document["paths"].values()
+        for method in item
+        if method in OPERATIONS
+    )
+
+
+class ApiReferenceTests(unittest.TestCase):
+    def test_the_committed_page_is_current(self):
+        completed = subprocess.run(
+            [sys.executable, "scripts/gen_docs_reference.py", "--api", "--check"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_the_page_names_every_operation(self):
+        # Count headings instead of trusting the generator to write them all:
+        # a silently truncated page fails the pin even though it still parses.
+        page = (ROOT / "docs" / "reference" / "API.md").read_text()
+        headings = [
+            line
+            for line in page.splitlines()
+            if line.startswith("## ") and line.split()[1] in {m.upper() for m in OPERATIONS}
+        ]
+        self.assertEqual(len(headings), _operations())
+        document = json.loads((ROOT / "lares" / "openapi.json").read_text())
+        for path in document["paths"]:
+            self.assertIn(path, page)
+
+    def test_adding_a_path_makes_the_api_check_fail(self):
+        document = json.loads((ROOT / "lares" / "openapi.json").read_text())
+        document["paths"]["/v1/__drift__"] = {
+            "get": {"summary": "drift probe", "responses": {"200": {}}}
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            changed = pathlib.Path(directory) / "openapi.json"
+            changed.write_text(json.dumps(document))
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "scripts/gen_docs_reference.py",
+                    "--api",
+                    "--check",
+                    "--openapi",
+                    str(changed),
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("/v1/__drift__", completed.stdout)
+
+
+class CliReferenceTests(unittest.TestCase):
+    def test_the_committed_page_is_current(self):
+        completed = subprocess.run(
+            [sys.executable, "scripts/gen_docs_reference.py", "--cli", "--check"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_adding_a_subparser_changes_the_rendered_page(self):
+        # The generator imports the real parser, so a new subcommand is drift
+        # without editing the generator. ``--check`` compares the same string.
+        committed = (ROOT / "docs" / "reference" / "CLI.md").read_text()
+        parser = build_parser()
+        self.assertEqual(gen_docs_reference.render_cli(parser), committed)
+        for action in parser._actions:
+            if hasattr(action, "add_parser"):
+                action.add_parser("__drift__", help="drift probe")
+                break
+        self.assertNotEqual(gen_docs_reference.render_cli(parser), committed)
+        self.assertIn("lares __drift__", gen_docs_reference.render_cli(parser))
+
+
+class LinkCheckTests(unittest.TestCase):
+    def test_a_broken_relative_link_and_anchor_are_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            docs = root / "docs"
+            docs.mkdir()
+            (docs / "INTRO.md").write_text(
+                "# Hello\n\n"
+                "[missing file](MISSING.md)\n"
+                "[missing anchor](#nope)\n"
+                "[good anchor](#hello)\n"
+            )
+            (root / "README.md").write_text("[good page](docs/INTRO.md)\n")
+            errors = check_docs_links.check(root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("MISSING.md" in error for error in errors))
+        self.assertTrue(any("#nope" in error for error in errors))
+
+    def test_the_committed_tree_has_no_broken_links(self):
+        self.assertEqual(check_docs_links.check(ROOT), [])
+
+
+class PackagingTests(unittest.TestCase):
+    def test_no_runtime_dependency_was_added(self):
+        # The docs toolchain must not leak into the shipped package.
+        text = (ROOT / "pyproject.toml").read_text()
+        project = text.split("[project]", 1)[1].split("[project.", 1)[0]
+        self.assertIn("dependencies = []", project)
+
+
+if __name__ == "__main__":
+    unittest.main()

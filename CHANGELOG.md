@@ -55,6 +55,14 @@ record.
   Auth answers `key_expired` distinctly from `key_revoked`, and `lares keys
   list` prints the expiry.
 
+- **The API and CLI references are generated and drift-checked (#70)**: the
+  Lares CLI parser lives in `build_parser()` so a stdlib generator
+  (`scripts/gen_docs_reference.py`) renders `docs/reference/API.md` from
+  `lares/openapi.json` and `docs/reference/CLI.md` from the real argparse tree;
+  `--check` exits `1` on any drift. `scripts/check_docs_links.py` fails on a
+  relative link or `#anchor` that does not resolve. No runtime dependency was
+  added (`pyproject.toml` still declares `dependencies = []`).
+
 - **A reported-speech frame no longer hides a carried claim (#18)**: the
   grounding scorer charged the reporting words against the relic, so
   `You told me that you prefer tea over coffee.` was reported unsupported
