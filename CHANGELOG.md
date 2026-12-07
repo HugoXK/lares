@@ -31,6 +31,16 @@ record.
   The shared date formatter now reads the service's epoch-second timestamps,
   which also fixes the transcript's dates. No API or persistence change.
 
+- **A reported-speech frame no longer hides a carried claim (#18)**: the
+  grounding scorer charged the reporting words against the relic, so
+  `You told me that you prefer tea over coffee.` was reported unsupported
+  against the relic `I prefer tea over coffee.` even though the clause was
+  fully carried. `You told me that` / `she said that` is now peeled before the
+  claim is scored, while a frame with nothing behind it is still not a claim
+  and a reversed clause (`prefer coffee over tea`) still fails the order guard.
+  Default grounding suite: framing recall `0.000 → 1.000`, overall recall
+  `0.857 → 1.000`, precision unchanged at `1.000`.
+
 - **The room says what just happened, where it happened (#66, #497)**: creating
   a Lar selects it silently and writes “{name} has moved in.” into the room
   note instead of leaving it in the closed form; a Lar with no conversation
