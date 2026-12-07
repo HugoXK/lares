@@ -4,7 +4,10 @@ import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-DIRECTORIES = (ROOT / "examples" / "common", ROOT / "examples" / "cli_companion")
+EXAMPLES = ROOT / "examples"
+# Deliberately SDK-specific: this sample drives the official OpenAI client and
+# is not one of the copyable stdlib examples.
+SDK_SAMPLES = {"examples/openai_compat.py"}
 
 
 def imported_roots(tree):
@@ -24,12 +27,18 @@ class ExampleStdlibTests(unittest.TestCase):
         allowed = set(getattr(sys, "stdlib_module_names", ()))
         allowed.update({"examples", "__future__"})
         failures = []
-        for directory in DIRECTORIES:
-            for path in sorted(directory.glob("**/*.py")):
-                extra = sorted(
-                    imported_roots(ast.parse(path.read_text(encoding="utf-8")))
-                    - allowed
-                )
-                if extra:
-                    failures.append("{}: {}".format(path.relative_to(ROOT), extra))
+        scanned = []
+        for path in sorted(EXAMPLES.glob("**/*.py")):
+            relative = path.relative_to(ROOT).as_posix()
+            if relative in SDK_SAMPLES:
+                continue
+            scanned.append(relative)
+            extra = sorted(
+                imported_roots(ast.parse(path.read_text(encoding="utf-8")))
+                - allowed
+            )
+            if extra:
+                failures.append("{}: {}".format(relative, extra))
+        self.assertIn("examples/common/client.py", scanned)
+        self.assertIn("examples/cli_companion/main.py", scanned)
         self.assertEqual(failures, [], "non-stdlib imports in examples")

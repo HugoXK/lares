@@ -16,7 +16,7 @@ htmlcov
 docs
 tests
 examples
-# The CLI companion image COPYs this directory; the root image never does.
+# The CLI companion image COPYs this directory; the root image does not.
 !examples
 plugins
 assets
