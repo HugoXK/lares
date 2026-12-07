@@ -890,6 +890,21 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
 
+    def test_console_streams_and_cites_the_turn(self):
+        status, body, headers = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        script = body.decode("utf-8")
+        # A first page is the oldest rows, so the client must follow the cursor;
+        # replies arrive over SSE with the evidence behind them; a bad reply can
+        # be re-run; and a late frame must not write into another room.
+        for needle in (
+            "next_cursor", "cursor=", "stream=1", 'event === "chunk"',
+            'event === "done"', "TextDecoder", "citations", "grounding",
+            "memories_used", "memory_written", "/regenerate", "AbortController",
+        ):
+            self.assertIn(needle, script)
+
 
 class TraceParentServerTests(unittest.TestCase):
     """HTTP server spans and OTLP export at the edge."""

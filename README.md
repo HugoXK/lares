@@ -453,7 +453,11 @@ python3 -m lares serve --port 8787
 The design is a lararium: characters sit in wall niches around one room, and
 opening a niche turns it into the room for that character — the conversation,
 the memories with their branch and provenance, the relationship state, and a
-relic ribbon where a memory can be pinned, corrected or rolled back. It uses
+relic ribbon where a memory can be pinned, corrected or rolled back. The room
+streams a reply over SSE, shows the relics it used, the critic score and the
+citations behind the reply, and can regenerate the latest turn; the transcript
+and the ribbon page through the whole history instead of stopping at the first
+page. It uses
 the same `/v1` routes the CLI uses, including branch, rollback, pin and
 proactive decisions.
 

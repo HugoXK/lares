@@ -336,6 +336,37 @@ a { color: var(--terracotta-deep); }
 .critic-bar { width: 42px; height: 2px; background: var(--rule); }
 .critic-bar span { display: block; height: 2px; background: var(--bronze); }
 
+.turn-pending .turn-text { color: var(--ink-soft); }
+.turn-pending .turn-text::after {
+  content: "▍"; margin-left: 2px; color: var(--bronze);
+  animation: caret 1s steps(2, start) infinite;
+}
+@keyframes caret { 50% { opacity: 0; } }
+.turn-actions { display: flex; gap: 14px; margin-top: 9px; }
+.turn-action {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--terracotta-deep);
+  border-bottom: 1px solid var(--terracotta-deep);
+}
+.turn-action:disabled { color: var(--muted); border-bottom-color: transparent; cursor: progress; }
+.grounding { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 9px; }
+.grounding-status {
+  font-family: var(--mono); font-size: 9px; letter-spacing: .08em;
+  text-transform: uppercase; color: var(--sage);
+}
+.grounding-status.warn { color: var(--terracotta-deep); }
+.citation {
+  max-width: 36ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 2px 9px; border: 1px solid var(--rule); border-radius: 999px;
+  background: var(--plaster-high); font-family: var(--serif);
+  font-size: 12px; color: var(--ink-soft); text-align: left;
+}
+.citation:hover, .citation:focus-visible { border-color: var(--bronze); color: var(--ink); }
+.relic.flash { background: var(--plaster-high); outline: 1px solid var(--bronze); outline-offset: 3px; }
+
 .composer {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

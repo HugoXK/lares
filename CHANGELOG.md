@@ -5,6 +5,13 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The console streams a reply and shows what grounded it (#66, #487)**: the
+  room posts to `...messages?stream=1` and reads `meta`/`chunk`/`done`; the
+  `done` payload becomes the turn's evidence (relics used and written, critic,
+  grounding, and one citation chip per relic), and the latest reply can be
+  re-run via `/regenerate`. Citations are live-only (not persisted yet).
+  Messages and memories follow `next_cursor` because a first page is the oldest
+  rows; switching rooms aborts the stream. No API or persistence change.
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the
