@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The console streams a reply and shows what grounded it (#66, #487)**: the
+  room posts to `...messages?stream=1` and reads `meta`/`chunk`/`done`; the
+  `done` payload becomes the turn's evidence (relics used and written, critic,
+  grounding, and one citation chip per relic), and the latest reply can be
+  re-run via `/regenerate`. Citations are live-only (not persisted yet).
+  Messages and memories follow `next_cursor` because a first page is the oldest
+  rows; switching rooms aborts the stream. No API or persistence change.
+
 - **The console speaks English and Chinese as one page (#66, #493)**: a
   masthead switch (EN / 中) rewrites the static chrome, the dynamic notes,
   labels and buttons, and the date/time formatters together, persists in
@@ -30,6 +38,7 @@ record.
   `undo window closed` instead of offering a token the service would reject.
   The shared date formatter now reads the service's epoch-second timestamps,
   which also fixes the transcript's dates. No API or persistence change.
+
 - **A reported-speech frame no longer hides a carried claim (#18)**: the
   grounding scorer charged the reporting words against the relic, so
   `You told me that you prefer tea over coffee.` was reported unsupported
