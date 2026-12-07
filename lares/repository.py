@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -34,7 +35,7 @@ from typing import (
 from urllib.parse import urlsplit
 
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
-from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate
+from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest, EmbeddingDimensionMismatch
 from .extractor import evidence_error
 from .memory import (
@@ -931,7 +932,7 @@ def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
     user_id = payload.get("user_id")
     if not isinstance(user_id, str) or not user_id:
         raise BadRequest("outbox payload must carry user_id")
-    tenant_id = str(event.get("tenant_id") or "default")
+    tenant_id = str(event.get("tenant_id") or "").strip() or OUTBOX_DEFAULT_TENANT
     if _outbox_payload_has_foreign_tenant(payload, tenant_id):
         raise BadRequest("outbox payload carries another tenant's id")
     try:
@@ -956,6 +957,64 @@ def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
         "published_at": None,
         "last_error": None,
     }
+
+
+#: The tenant storage stamps on an envelope that names none, and the tenant a
+#: query without ``tenant_id`` reads. The outbox column default and the query
+#: rule must be the same value; ``all_tenants`` is the only read that escapes it.
+OUTBOX_DEFAULT_TENANT = "default"
+
+
+def _outbox_tenant(tenant_id: Any) -> str:
+    """The one tenant sentinel storage and every query agree on.
+
+    An envelope that names no tenant is stored as ``OUTBOX_DEFAULT_TENANT`` (the
+    column default). A query that omits the tenant therefore means that same
+    tenant, never "every tenant": the old ``None``-as-wildcard rule let an
+    unscoped claim pick up tenants ``a`` and ``b`` even though storage had
+    stamped their rows differently. All-tenant inspection is an explicit,
+    read-only opt-in on ``list_outbox_events``.
+    """
+
+    if tenant_id is None:
+        return OUTBOX_DEFAULT_TENANT
+    value = str(tenant_id).strip()
+    if not value:
+        raise BadRequest("outbox tenant_id must be a non-empty string")
+    return value
+
+
+def _outbox_list_tenant(tenant_id: Any, all_tenants: bool) -> Optional[str]:
+    """The list filter: one tenant, or ``None`` only when asked for explicitly."""
+
+    if all_tenants:
+        if tenant_id is not None and str(tenant_id).strip():
+            raise BadRequest(
+                "outbox all_tenants cannot be combined with tenant_id"
+            )
+        return None
+    return _outbox_tenant(tenant_id)
+
+
+def _outbox_event_type(event_type: Any) -> Optional[str]:
+    if event_type is None:
+        return None
+    value = str(event_type).strip()
+    if not value:
+        raise BadRequest("outbox event type must be a non-empty string")
+    return value
+
+
+def _outbox_since(since: Any) -> Optional[float]:
+    if since is None:
+        return None
+    try:
+        value = float(since)
+    except (TypeError, ValueError):
+        raise BadRequest("outbox since must be a timestamp")
+    if not math.isfinite(value):
+        raise BadRequest("outbox since must be a finite timestamp")
+    return value
 
 
 def _identified(record: Dict[str, Any], prefix: str) -> Dict[str, Any]:
@@ -1382,8 +1441,20 @@ class Repository(Protocol):
         branch: Optional[str] = None,
         include_all: bool = False,
         as_of: Optional[float] = None,
+        shared_ids: Optional[Iterable[str]] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Memory]:
         """Read relics, either as of now or as the store saw them at ``as_of``.
+
+        ``shared_ids`` admits relics another owner granted this reader: they come
+        back even though their own ``character_id`` names somebody else, because
+        a share is a grant over the source row and never a copy of it (ADR 0011).
+
+        The supplied set is never trusted on its own. An id is admitted only
+        when the relic's row resolves to ``tenant_id`` and a live share in that
+        tenant names ``character_id`` as the grantee. Missing either binding —
+        or a blank/absent ``tenant_id`` — fails closed, so a caller that cannot
+        prove the grant reads its own rows and nothing else.
 
         The current view is status-led and **clock-free**: ``status ==
         "active"`` only (``include_all`` widens it) and the start of the
@@ -1647,7 +1718,11 @@ class Repository(Protocol):
 
     def stats(self) -> Dict[str, int]: ...
     def hard_delete_user_data(
-        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+        self,
+        user_id: str,
+        marker: Optional[Dict[str, Any]] = None,
+        *,
+        scopes: Optional[Sequence[str]] = None,
     ) -> Dict[str, int]: ...
     def save_embedding(
         self, memory_id: str, model: str, vector: Sequence[float]
@@ -1670,6 +1745,10 @@ class Repository(Protocol):
 
 class InMemoryRepository:
     """Thread-unsafe in-memory adapter for tests and single-process demos."""
+
+    # Its transaction journal covers the outbox only, not domain collections,
+    # so atomic dispatch must not treat it as a durable transaction.
+    durable_transactions = False
 
     def __init__(self) -> None:
         self.characters: Dict[str, Dict[str, Any]] = {}
@@ -1933,13 +2012,30 @@ class InMemoryRepository:
         branch: Optional[str] = None,
         include_all: bool = False,
         as_of: Optional[float] = None,
+        shared_ids: Optional[Iterable[str]] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Memory]:
         result = []
+        shared = frozenset(
+            str(memory_id)
+            for memory_id in (shared_ids or ())
+            if isinstance(memory_id, str) and memory_id.strip()
+        )
+        # Without a declared tenant there is no row to bind the grant to, so
+        # the supplied ids admit nothing. The set is a hint from the caller;
+        # the live share row is the authority.
+        read_tenant = tenant_id if character_id is not None else None
         # Snapshot the values view first: ``save_memory`` can run on another
         # thread (async extraction) and mutating a dict mid-iteration raises
         # ``RuntimeError: dictionary changed size during iteration`` (#150).
         for memory in list(self.memories.values()):
-            if character_id is not None and memory.meta.get("character_id") != character_id:
+            if (
+                character_id is not None
+                and memory.meta.get("character_id") != character_id
+                and not self._shared_memory_readable(
+                    memory, shared, read_tenant, character_id
+                )
+            ):
                 continue
             if branch is not None and memory.branch_id != branch:
                 continue
@@ -1959,6 +2055,37 @@ class InMemoryRepository:
             result.append(Memory.from_dict(memory.to_dict()))
         result.sort(key=lambda item: (item.status != "active", -item.importance))
         return result
+
+    def _shared_memory_readable(
+        self,
+        memory: Memory,
+        shared: frozenset,
+        tenant_id: Optional[str],
+        character_id: str,
+    ) -> bool:
+        """Whether a caller-supplied shared id survives the admission checks.
+
+        The id must be in the set, the row must belong to the caller's tenant,
+        and a live share in that tenant must name this character as grantee.
+        Anything else is refused rather than read.
+        """
+
+        if not shared or tenant_id is None or not character_id:
+            return False
+        if memory.id not in shared:
+            return False
+        row = self.memory_shares.get(
+            (tenant_id, memory.id, "character", character_id)
+        )
+        if row is None or row["revoked_at"] is not None:
+            return False
+        return (
+            memory_tenant(
+                memory,
+                lambda owner: (self.characters.get(owner) or {}).get("tenant_id"),
+            )
+            == tenant_id
+        )
 
     # ---------------------------------------------------- write decisions
     def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]:
@@ -3075,8 +3202,77 @@ class InMemoryRepository:
             "events": len(self.events),
         }
 
+    def _hard_delete_scoped(
+        self,
+        user_id: str,
+        scopes: Sequence[str],
+        marker: Optional[Dict[str, Any]],
+    ) -> Dict[str, int]:
+        """Erase only the subject's relics in ``scopes`` (#466).
+
+        A scoped erase is a relic-level erase: a conversation may outlive the
+        ``conversation``-scoped facts mined from it, and a profile relic is
+        untouched when only ``conversation`` is named. Grants pointing at a
+        removed relic go with it; the subject's other grants stay.
+        """
+
+        wanted = set(scopes)
+        with self._list_lock:
+            memory_ids = [
+                memory_id
+                for memory_id, memory in self.memories.copy().items()
+                if memory.meta.get("user_id") == user_id
+                and memory_scope(memory) in wanted
+            ]
+            removed = set(memory_ids)
+            share_keys = [
+                key for key in self.memory_shares.copy() if key[1] in removed
+            ]
+            for key in share_keys:
+                del self.memory_shares[key]
+            embedding_count = sum(
+                1 for memory_id in memory_ids if memory_id in self.embeddings
+            )
+            # A decision row quotes the relic's text, so it is the relic's
+            # content too: the whole-subject erase removes it by memory id and
+            # a scoped erase must not leave a copy behind (#466).
+            before_decisions = len(self.write_decisions)
+            self.write_decisions = [
+                row
+                for row in self.write_decisions
+                if row.get("memory_id") not in removed
+            ]
+            decision_count = before_decisions - len(self.write_decisions)
+            for memory_id in memory_ids:
+                self.memories.pop(memory_id, None)
+                self.embeddings.pop(memory_id, None)
+        erased = {
+            "memories": len(memory_ids),
+            "embeddings": embedding_count,
+            "shares": len(share_keys),
+            "write_decisions": decision_count,
+        }
+        if marker is not None:
+            payload = dict(marker.get("payload") or {})
+            payload["erased"] = erased
+            with self._list_lock:
+                self.events.append(
+                    {
+                        "id": marker.get("id") or ("evt_" + uuid.uuid4().hex[:16]),
+                        "session_id": marker.get("session_id"),
+                        "type": marker["type"],
+                        "payload": payload,
+                        "created_at": float(marker.get("created_at", time.time())),
+                    }
+                )
+        return erased
+
     def hard_delete_user_data(
-        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+        self,
+        user_id: str,
+        marker: Optional[Dict[str, Any]] = None,
+        *,
+        scopes: Optional[Sequence[str]] = None,
     ) -> Dict[str, int]:
         """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
 
@@ -3085,6 +3281,11 @@ class InMemoryRepository:
         The in-memory store has no transaction, so it appends the marker after
         the deletions, exactly like the previous service-level behaviour.
 
+        ``scopes`` narrows the erase to relics in those memory scopes (#466).
+        Only the selected relics, their embeddings and the grants pointing at
+        them are removed; conversations, messages and the subject's relics in
+        other scopes stay. ``None`` keeps the whole-subject erase.
+
         Concurrency: mapping collections are read through an atomic ``.copy()``
         snapshot and the four list collections are rebuilt in place under
         ``_list_lock`` (also taken by their writers), so a row present at the
@@ -3092,6 +3293,10 @@ class InMemoryRepository:
         is still present when the erase returns. The erase never raises on a
         concurrent insert and never drops a row it did not select.
         """
+
+        scopes = normalise_scopes(scopes)
+        if scopes is not None:
+            return self._hard_delete_scoped(user_id, scopes, marker)
 
         erased: Dict[str, int] = {}
 
@@ -3514,9 +3719,11 @@ class InMemoryRepository:
 
     def claim_outbox_events(self, consumer: str, limit: int = 10, lease_seconds: float = 60.0,
                             *, now: Optional[float] = None,
-                            max_attempts: Optional[int] = None) -> List[Dict[str, Any]]:
+                            max_attempts: Optional[int] = None,
+                            tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:
         if not str(consumer or "").strip():
             raise BadRequest("outbox consumer requires a name")
+        tenant = _outbox_tenant(tenant_id)
         current = time.time() if now is None else float(now)
         cap = None if max_attempts is None else max(0, int(max_attempts))
         claimed: List[Dict[str, Any]] = []
@@ -3524,6 +3731,8 @@ class InMemoryRepository:
             for row in self.outbox:
                 if len(claimed) >= max(0, int(limit)):
                     break
+                if str(row.get("tenant_id") or OUTBOX_DEFAULT_TENANT) != tenant:
+                    continue
                 if cap is not None and int(row["attempts"]) >= cap:
                     continue
                 if row["published_at"] is not None or float(row["available_at"]) > current:
@@ -3584,29 +3793,79 @@ class InMemoryRepository:
                 return True
         return False
 
-    def replay_outbox_event(self, event_id: str, *, now: Optional[float] = None) -> bool:
+    def replay_outbox_event(self, event_id: str, *, now: Optional[float] = None,
+                            tenant_id: Optional[str] = None) -> bool:
+        tenant = _outbox_tenant(tenant_id)
         current = time.time() if now is None else float(now)
         with self._outbox_lock:
             for row in self.outbox:
                 if row["id"] != event_id or row["published_at"] is not None:
+                    continue
+                if str(row.get("tenant_id") or OUTBOX_DEFAULT_TENANT) != tenant:
                     continue
                 row.update(attempts=0, last_error=None, available_at=current,
                            locked_by=None, locked_at=None, lease_expires_at=None)
                 return True
         return False
 
+    def replay_outbox_events(self, *, since: Optional[float] = None,
+                             event_type: Optional[str] = None,
+                             tenant_id: Optional[str] = None, limit: int = 50,
+                             now: Optional[float] = None) -> List[str]:
+        tenant = _outbox_tenant(tenant_id)
+        wanted_type = _outbox_event_type(event_type)
+        stamp = _outbox_since(since)
+        current = time.time() if now is None else float(now)
+        selected: List[str] = []
+        with self._outbox_lock:
+            rows = sorted(
+                (row for row in self.outbox if row["published_at"] is None),
+                key=lambda row: (float(row["available_at"]), str(row["id"])),
+            )
+            for row in rows:
+                if len(selected) >= max(0, int(limit)):
+                    break
+                if str(row.get("tenant_id") or OUTBOX_DEFAULT_TENANT) != tenant:
+                    continue
+                if wanted_type is not None and str(row.get("type")) != wanted_type:
+                    continue
+                if stamp is not None and float(row["occurred_at"]) < stamp:
+                    continue
+                row.update(attempts=0, last_error=None, available_at=current,
+                           locked_by=None, locked_at=None, lease_expires_at=None)
+                selected.append(str(row["id"]))
+        return selected
+
     def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
-                           max_attempts: int = 5) -> List[Dict[str, Any]]:
+                           max_attempts: int = 5, tenant_id: Optional[str] = None,
+                           event_type: Optional[str] = None,
+                           since: Optional[float] = None,
+                           all_tenants: bool = False) -> List[Dict[str, Any]]:
+        tenant = _outbox_list_tenant(tenant_id, all_tenants)
+        wanted_type = _outbox_event_type(event_type)
+        stamp = _outbox_since(since)
         with self._outbox_lock:
             rows = [copy.deepcopy(row) for row in self.outbox
                     if row["published_at"] is None]
+        if tenant is not None:
+            rows = [row for row in rows
+                    if str(row.get("tenant_id") or OUTBOX_DEFAULT_TENANT) == tenant]
+        if wanted_type is not None:
+            rows = [row for row in rows if str(row.get("type")) == wanted_type]
+        if stamp is not None:
+            rows = [row for row in rows if float(row["occurred_at"]) >= stamp]
         if dead_letter:
             rows = [row for row in rows if int(row["attempts"]) >= int(max_attempts)
                     and row.get("last_error")]
+        rows.sort(key=lambda row: (float(row["available_at"]), str(row["id"])))
         return rows[: max(0, int(limit))]
 
 class SqliteRepository:
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
+
+    # BEGIN IMMEDIATE covers domain writes and outbox writes together, which is
+    # what lets an atomic dispatch roll back a crashed handler's side effect.
+    durable_transactions = True
 
     def __init__(
         self,
@@ -4310,12 +4569,37 @@ class SqliteRepository:
         branch: Optional[str] = None,
         include_all: bool = False,
         as_of: Optional[float] = None,
+        shared_ids: Optional[Iterable[str]] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Memory]:
         sql = "SELECT * FROM memories WHERE 1=1"
         params: List[Any] = []
+        shared = [
+            str(memory_id)
+            for memory_id in (shared_ids or ())
+            if isinstance(memory_id, str) and memory_id.strip()
+        ]
+        bound = bool(shared) and character_id is not None and tenant_id is not None
         if character_id is not None:
-            sql += " AND character_id = ?"
-            params.append(character_id)
+            if bound:
+                marks = ", ".join("?" for _ in shared)
+                # The EXISTS is the admission point: the row must carry the
+                # caller's tenant and a live share naming this character. An
+                # id handed in by another character or another tenant matches
+                # neither half and stays unreadable.
+                sql += (
+                    f" AND (character_id = ? OR (id IN ({marks}) AND EXISTS ("
+                    "SELECT 1 FROM memory_shares AS share "
+                    "WHERE share.tenant_id = ? AND share.memory_id = memories.id "
+                    "AND share.grantee_kind = 'character' "
+                    "AND share.grantee_id = ? AND share.revoked_at IS NULL)))"
+                )
+                params.append(character_id)
+                params.extend(shared)
+                params.extend((tenant_id, character_id))
+            else:
+                sql += " AND character_id = ?"
+                params.append(character_id)
         if branch is not None:
             sql += " AND branch_id = ?"
             params.append(branch)
@@ -4333,7 +4617,22 @@ class SqliteRepository:
             sql += " AND status = 'active'"
         sql += " ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, importance DESC"
         rows = self._fetchall(sql, params)
-        return [self._memory_from_row(row) for row in rows]
+        memories = [self._memory_from_row(row) for row in rows]
+        if bound:
+            # The share row's tenant is checked in SQL; the relic's own tenant
+            # is derived from its character path and checked here, so a row
+            # that moved tenant after the grant cannot ride the old permission.
+            shared_set = frozenset(shared)
+            memories = [
+                memory
+                for memory in memories
+                if memory.meta.get("character_id") == character_id
+                or (
+                    memory.id in shared_set
+                    and memory_tenant(memory, self._character_tenant) == tenant_id
+                )
+            ]
+        return memories
 
     # ---------------------------------------------------- write decisions
     def _replace_row(
@@ -6294,8 +6593,79 @@ class SqliteRepository:
             "events": count("events"),
         }
 
+    def _hard_delete_scoped(
+        self,
+        user_id: str,
+        scopes: Sequence[str],
+        marker: Optional[Dict[str, Any]],
+    ) -> Dict[str, int]:
+        """Erase only the subject's relics in ``scopes``, atomically (#466)."""
+
+        erased: Dict[str, int] = {}
+        placeholders = ", ".join("?" for _ in scopes)
+        with self._lock:
+            try:
+                memory_ids = [
+                    row["id"]
+                    for row in self._connection.execute(
+                        "SELECT id FROM memories WHERE "
+                        "json_extract(meta, '$.user_id') = ? "
+                        f"AND scope IN ({placeholders})",
+                        (user_id, *scopes),
+                    )
+                ]
+                if memory_ids:
+                    id_placeholders = ", ".join("?" for _ in memory_ids)
+                    cursor = self._connection.execute(
+                        "DELETE FROM memory_shares WHERE memory_id IN "
+                        f"({id_placeholders})",
+                        tuple(memory_ids),
+                    )
+                    erased["shares"] = max(0, cursor.rowcount)
+                    cursor = self._connection.execute(
+                        "DELETE FROM memory_embeddings WHERE memory_id IN "
+                        f"({id_placeholders})",
+                        tuple(memory_ids),
+                    )
+                    erased["embeddings"] = max(0, cursor.rowcount)
+                    # A decision row stores the relic's raw text; the
+                    # whole-subject erase deletes it by memory id and the
+                    # scoped erase must not leave the text behind (#466).
+                    cursor = self._connection.execute(
+                        "DELETE FROM write_decisions WHERE memory_id IN "
+                        f"({id_placeholders})",
+                        tuple(memory_ids),
+                    )
+                    erased["write_decisions"] = max(0, cursor.rowcount)
+                    cursor = self._connection.execute(
+                        "DELETE FROM memories WHERE id IN "
+                        f"({id_placeholders})",
+                        tuple(memory_ids),
+                    )
+                    erased["memories"] = max(0, cursor.rowcount)
+                else:
+                    erased.update(
+                        {
+                            "memories": 0,
+                            "embeddings": 0,
+                            "shares": 0,
+                            "write_decisions": 0,
+                        }
+                    )
+                if marker is not None:
+                    self._insert_event(marker, erased)
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+        return erased
+
     def hard_delete_user_data(
-        self, user_id: str, marker: Optional[Dict[str, Any]] = None
+        self,
+        user_id: str,
+        marker: Optional[Dict[str, Any]] = None,
+        *,
+        scopes: Optional[Sequence[str]] = None,
     ) -> Dict[str, int]:
         """Erase every row belonging to ``user_id``. DSAR only; no tombstones.
 
@@ -6304,7 +6674,15 @@ class SqliteRepository:
         erased and the audit marker lands, or any failure rolls the whole erase
         back. ``marker["payload"]`` gets the per-table ``erased`` counts
         attached before it is stored.
+
+        ``scopes`` narrows the erase to relics in those scopes (#466): only
+        memories, their embeddings, the write decisions that quote them and the
+        grants pointing at them are removed.
         """
+
+        scopes = normalise_scopes(scopes)
+        if scopes is not None:
+            return self._hard_delete_scoped(user_id, scopes, marker)
 
         statements = (
             (
@@ -6798,27 +7176,32 @@ class SqliteRepository:
 
     def claim_outbox_events(self, consumer: str, limit: int = 10, lease_seconds: float = 60.0,
                             *, now: Optional[float] = None,
-                            max_attempts: Optional[int] = None) -> List[Dict[str, Any]]:
+                            max_attempts: Optional[int] = None,
+                            tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:
         if not str(consumer or "").strip():
             raise BadRequest("outbox consumer requires a name")
+        tenant = _outbox_tenant(tenant_id)
         if self._transaction_depth:
             raise RuntimeError("cannot claim outbox events inside a transaction")
         current = time.time() if now is None else float(now)
         cap = None if max_attempts is None else max(0, int(max_attempts))
+        sql = (
+            "SELECT id FROM outbox WHERE published_at IS NULL "
+            "AND available_at <= ? "
+            "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
+            "AND tenant_id = ? "
+        )
+        params: List[Any] = [current, current, tenant]
+        if cap is not None:
+            sql += "AND attempts < ? "
+            params.append(cap)
+        sql += "ORDER BY available_at, id LIMIT ?"
+        params.append(max(0, int(limit)))
         with self._lock:
             self._connection.execute("BEGIN IMMEDIATE")
             try:
                 ids = [
-                    row["id"] for row in self._connection.execute(
-                        "SELECT id FROM outbox WHERE published_at IS NULL "
-                        "AND available_at <= ? "
-                        "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
-                        + ("" if cap is None else "AND attempts < ? ")
-                        + "ORDER BY available_at, id LIMIT ?",
-                        (current, current)
-                        + (() if cap is None else (cap,))
-                        + (max(0, int(limit)),),
-                    ).fetchall()
+                    row["id"] for row in self._connection.execute(sql, tuple(params)).fetchall()
                 ]
                 claimed = []
                 for event_id in ids:
@@ -6880,20 +7263,67 @@ class SqliteRepository:
         )
         return max(0, cursor.rowcount) > 0
 
-    def replay_outbox_event(self, event_id: str, *, now: Optional[float] = None) -> bool:
+    def replay_outbox_event(self, event_id: str, *, now: Optional[float] = None,
+                            tenant_id: Optional[str] = None) -> bool:
+        tenant = _outbox_tenant(tenant_id)
         current = time.time() if now is None else float(now)
-        cursor = self._sqlite_run(
+        sql = (
             "UPDATE outbox SET attempts = 0, last_error = NULL, available_at = ?, "
             "locked_by = NULL, locked_at = NULL, lease_expires_at = NULL "
-            "WHERE id = ? AND published_at IS NULL",
-            (current, str(event_id)),
+            "WHERE id = ? AND published_at IS NULL AND tenant_id = ?"
         )
+        params: List[Any] = [current, str(event_id), tenant]
+        cursor = self._sqlite_run(sql, tuple(params))
         return max(0, cursor.rowcount) > 0
 
+    def replay_outbox_events(self, *, since: Optional[float] = None,
+                             event_type: Optional[str] = None,
+                             tenant_id: Optional[str] = None, limit: int = 50,
+                             now: Optional[float] = None) -> List[str]:
+        tenant = _outbox_tenant(tenant_id)
+        wanted_type = _outbox_event_type(event_type)
+        stamp = _outbox_since(since)
+        current = time.time() if now is None else float(now)
+        sql = "SELECT id FROM outbox WHERE published_at IS NULL AND tenant_id = ?"
+        params: List[Any] = [tenant]
+        if wanted_type is not None:
+            sql += " AND type = ?"
+            params.append(wanted_type)
+        if stamp is not None:
+            sql += " AND occurred_at >= ?"
+            params.append(stamp)
+        sql += " ORDER BY available_at, id LIMIT ?"
+        params.append(max(0, int(limit)))
+        with self.transaction():
+            ids = [str(row["id"]) for row in self._fetchall(sql, tuple(params))]
+            for event_id in ids:
+                self._sqlite_run(
+                    "UPDATE outbox SET attempts = 0, last_error = NULL, available_at = ?, "
+                    "locked_by = NULL, locked_at = NULL, lease_expires_at = NULL "
+                    "WHERE id = ? AND published_at IS NULL",
+                    (current, event_id),
+                )
+        return ids
+
     def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
-                           max_attempts: int = 5) -> List[Dict[str, Any]]:
+                           max_attempts: int = 5, tenant_id: Optional[str] = None,
+                           event_type: Optional[str] = None,
+                           since: Optional[float] = None,
+                           all_tenants: bool = False) -> List[Dict[str, Any]]:
+        tenant = _outbox_list_tenant(tenant_id, all_tenants)
+        wanted_type = _outbox_event_type(event_type)
+        stamp = _outbox_since(since)
         sql = "SELECT * FROM outbox WHERE published_at IS NULL"
         params: List[Any] = []
+        if tenant is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant)
+        if wanted_type is not None:
+            sql += " AND type = ?"
+            params.append(wanted_type)
+        if stamp is not None:
+            sql += " AND occurred_at >= ?"
+            params.append(stamp)
         if dead_letter:
             sql += " AND attempts >= ? AND last_error IS NOT NULL"
             params.append(int(max_attempts))

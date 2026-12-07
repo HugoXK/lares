@@ -1,7 +1,15 @@
+import contextlib
+import io
+import json
+import os
+import tempfile
 import unittest
 import warnings
+from unittest.mock import patch
 
+from lares import cli
 from lares.app import App
+from lares.memory import SCOPES, Memory
 from lares.repository import InMemoryRepository, SqliteRepository
 
 # Every table ``hard_delete_user_data`` touches, for atomicity assertions.
@@ -91,6 +99,196 @@ class DsarTests(unittest.TestCase):
             all(memory["meta"]["user_id"] == "u1" for memory in payload["memories"])
         )
         self.assertEqual(other_conversation["user_id"], "u2")
+
+    def _seed_scoped_relics(self, app, user_id="u1"):
+        relics = {}
+        for scope, text in (
+            ("user_profile", "I live in Berlin."),
+            ("character", "Aurelia keeps the ledger."),
+            ("conversation", "We talked about tea."),
+        ):
+            memory = Memory(
+                id="relic_" + scope,
+                kind="fact",
+                text=text,
+                importance=0.5,
+                created_at=app.now(),
+                meta={"user_id": user_id, "scope": scope},
+            )
+            app.repo.save_memory(memory)
+            relics[scope] = memory.id
+        return relics
+
+    def _relic_texts(self, app):
+        return {
+            memory.text
+            for memory in app.repo.list_memories(include_all=True)
+            if memory.meta.get("user_id") == "u1"
+        }
+
+    def test_export_reports_per_scope_counts(self):
+        relics = self._seed_scoped_relics(self.app)
+
+        status, payload = self._dispatch("GET", "/v1/dsar/u1/export")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(payload["scope_counts"]), set(SCOPES))
+        for scope in relics:
+            self.assertGreaterEqual(payload["scope_counts"][scope], 1)
+
+    def test_erase_limited_to_named_scopes(self):
+        relics = self._seed_scoped_relics(self.app)
+
+        payload = self.app.dsar_erase("u1", scopes=["user_profile"])
+        self.assertEqual(payload["erased"]["memories"], 1)
+
+        remaining = {
+            memory.id
+            for memory in self.app.repo.list_memories(include_all=True)
+        }
+        self.assertNotIn(relics["user_profile"], remaining)
+        self.assertIn(relics["character"], remaining)
+        self.assertIn(relics["conversation"], remaining)
+
+    def test_erase_leaves_unrequested_scopes_intact(self):
+        self._seed_scoped_relics(self.app)
+        before = self._relic_texts(self.app)
+
+        self.app.dsar_erase("u1", scopes=["conversation"])
+
+        after = self._relic_texts(self.app)
+        self.assertIn("I live in Berlin.", after)
+        self.assertIn("Aurelia keeps the ledger.", after)
+        self.assertNotIn("We talked about tea.", after)
+        self.assertEqual(before - {"We talked about tea."}, after)
+
+    def test_scoped_erase_removes_write_decision_text(self):
+        relics = self._seed_scoped_relics(self.app)
+        erased_decision = self.app.repo.save_write_decision(
+            {
+                "memory_id": relics["conversation"],
+                "user_id": "u1",
+                "action": "written",
+                "reason_code": "admitted",
+                "text": "We talked about tea.",
+            }
+        )
+        kept = self.app.repo.save_write_decision(
+            {
+                "memory_id": relics["user_profile"],
+                "user_id": "u1",
+                "action": "written",
+                "reason_code": "admitted",
+                "text": "I live in Berlin.",
+            }
+        )
+
+        payload = self.app.dsar_erase("u1", scopes=["conversation"])
+        self.assertEqual(payload["erased"]["write_decisions"], 1)
+
+        remaining = self.app.repo.list_write_decisions(limit=1000)
+        remaining_ids = {row["id"] for row in remaining}
+        self.assertNotIn(erased_decision["id"], remaining_ids)
+        self.assertIn(kept["id"], remaining_ids)
+        self.assertNotIn(
+            "We talked about tea.", [row["text"] for row in remaining]
+        )
+        remaining_memory_ids = {
+            memory.id
+            for memory in self.app.repo.list_memories(include_all=True)
+        }
+        self.assertNotIn(relics["conversation"], remaining_memory_ids)
+        self.assertIn(relics["user_profile"], remaining_memory_ids)
+
+    def test_scoped_erase_hides_write_decision_text_from_audit_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repo = SqliteRepository(path)
+            self.addCleanup(repo.close)
+            app, _ = make_app(repository=repo)
+            relics = self._seed_scoped_relics(app)
+            repo.save_write_decision(
+                {
+                    "memory_id": relics["conversation"],
+                    "user_id": "u1",
+                    "action": "written",
+                    "reason_code": "admitted",
+                    "text": "We talked about tea.",
+                }
+            )
+
+            app.dsar_erase("u1", scopes=["conversation"])
+
+            remaining = repo.list_write_decisions(limit=1000)
+            self.assertFalse(
+                any(row.get("text") == "We talked about tea." for row in remaining)
+            )
+            out = io.StringIO()
+            url = "sqlite:///" + path
+            with patch.dict(os.environ, {"LARES_DATABASE_URL": url}, clear=False):
+                with contextlib.redirect_stdout(out):
+                    code = cli.main(["audit", "writes", "--json"])
+            self.assertEqual(code, 0)
+            self.assertNotIn("We talked about tea.", out.getvalue())
+            self.assertEqual(json.loads(out.getvalue()), [])
+
+    def test_scoped_erase_records_its_selection_in_the_marker(self):
+        self._seed_scoped_relics(self.app)
+
+        self.app.dsar_erase("u1", scopes=["user_profile"])
+
+        marker = next(
+            event
+            for event in self.app.repo.list_events(limit=1000)
+            if event["type"] == "dsar.erased"
+        )
+        self.assertEqual(marker["payload"]["scopes"], ["user_profile"])
+        self.assertEqual(marker["payload"]["erased"]["memories"], 1)
+
+    def test_erase_is_atomic_when_one_scope_fails(self):
+        class FaultyConnection:
+            """Proxy that fails on the embeddings delete, delegates the rest."""
+
+            def __init__(self, real, fail_on):
+                self._real = real
+                self._fail_on = fail_on
+
+            def execute(self, sql, *args, **kwargs):
+                if isinstance(sql, str) and sql.startswith(self._fail_on):
+                    raise RuntimeError("injected failure at embeddings delete")
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        app, character = make_app(repository=SqliteRepository(":memory:"))
+        repo = app.repo
+        self.addCleanup(repo.close)
+        self._seed_scoped_relics(app)
+        before = {
+            memory.id
+            for memory in repo.list_memories(include_all=True)
+        }
+
+        real_connection = repo._connection
+        repo._connection = FaultyConnection(
+            real_connection, "DELETE FROM memory_embeddings"
+        )
+        try:
+            with self.assertRaises(RuntimeError):
+                app.dsar_erase("u1", scopes=["user_profile"])
+        finally:
+            repo._connection = real_connection
+
+        self.assertEqual(
+            {memory.id for memory in repo.list_memories(include_all=True)},
+            before,
+        )
+        self.assertFalse(
+            any(
+                event["type"] == "dsar.erased"
+                for event in repo.list_events(limit=1000)
+            )
+        )
 
     def test_erase_does_not_mix_numbered_and_unnamed_placeholders(self):
         """Python 3.14 rejects mixing numbered with unnamed placeholders.

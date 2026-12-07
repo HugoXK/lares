@@ -613,6 +613,20 @@ POSTGRES_V20_MEMORY_SHARES = (
     "ON memory_shares(tenant_id, grantee_kind, grantee_id)",
 )
 
+# v21 (#3): the outbox relay now claims and reads by ``tenant_id`` first, then
+# ``type`` / ``occurred_at``, and the queue scan orders a tenant's ready rows by
+# ``available_at``. The v8 table predates those predicates, so its only index
+# (``published_at, available_at``) cannot serve a tenant-scoped claim without
+# touching every other tenant's rows. v8 is frozen because #224 hashes its text;
+# adding the indexes here keeps every existing database forward-only.
+OUTBOX_TENANT_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_outbox_tenant_type "
+    "ON outbox(tenant_id, type, occurred_at)",
+    "CREATE INDEX IF NOT EXISTS idx_outbox_tenant_available "
+    "ON outbox(tenant_id, available_at)",
+)
+MIGRATION_V21_OUTBOX_INDEXES = ";\n".join(OUTBOX_TENANT_INDEXES) + ";"
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1413,7 +1427,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1533,6 +1547,12 @@ STEPS: Tuple[Migration, ...] = (
         (MIGRATION_V20_MEMORY_SHARES,),
         POSTGRES_MIGRATION_STEPS[20],
         check_fn=_memory_shares_exist,
+    ),
+    Migration(
+        21,
+        "outbox tenant indexes",
+        (MIGRATION_V21_OUTBOX_INDEXES,),
+        OUTBOX_TENANT_INDEXES,
     ),
 )
 

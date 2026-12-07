@@ -8,15 +8,28 @@ record.
 - **The console speaks English and Chinese as one page (#66, #493)**: a
   masthead switch (EN / 中) rewrites the static chrome, the dynamic notes,
   labels and buttons, and the date/time formatters together, persists in
-  `localStorage`, and sets `<html lang>`. `lares/web/i18n.js` is a no-build
-  module with one `[English, Chinese]` table; a first-paint boot reads the
-  saved locale before the page is shown, so a Chinese choice never flashes
-  English, the page keeps English fallbacks for a browser without scripts, and
-  `Intl.DateTimeFormat` now takes the chosen locale instead of `undefined`, so
-  an English page never prints 年月日 and a Chinese page is Chinese through its
-  dates. A test derives every `t()`/`plural()` key and every `data-i18n` key
-  from the shipped files and fails when either locale is missing or empty. No
-  API or persistence change.
+  `localStorage`, and sets `<html lang>`. `lares/web/locale.js` is a small
+  classic boot that owns the single `[English, Chinese]` table and rewrites the
+  tagged chrome from the saved locale before the page is shown, so a Chinese
+  choice never flashes English; `lares/web/i18n.js` keeps the no-build module
+  for runtime switching and the date/time formatters. The page keeps English
+  fallbacks for a browser without scripts, and `Intl.DateTimeFormat` now takes
+  the chosen locale instead of `undefined`, so an English page never prints
+  年月日 and a Chinese page is Chinese through its dates. A test derives every
+  `t()`/`plural()` key and every `data-i18n` key from the shipped files, and
+  fails when either locale is missing or empty. No API or persistence change.
+
+- **The console forgets a relic only after confirmation, and can undo it
+  (#66, #485)**: the relic ribbon now sends `DELETE /v1/memories/{id}` only
+  from an inline `Forget this relic?` confirmation, so a first click cannot
+  destroy anything. It lists memories with `status=all`, hides only
+  `superseded` rows, and keeps a forgotten relic visible as a dated tombstone
+  (`meta.deleted_at`, `meta.tombstone_reason`). While
+  `meta.undo_expires_at` is open, `Undo` calls `POST /v1/memories/undo` with
+  `meta.undo_token` and restores the row; an expired tombstone says
+  `undo window closed` instead of offering a token the service would reject.
+  The shared date formatter now reads the service's epoch-second timestamps,
+  which also fixes the transcript's dates. No API or persistence change.
 
 - **The room says what just happened, where it happened (#66, #497)**: creating
   a Lar selects it silently and writes “{name} has moved in.” into the room
