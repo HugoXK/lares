@@ -1,0 +1,38 @@
+name: tmp evidence 7
+
+on:
+  push:
+    branches: [tmp/evidence-7]
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 07bab9ddda079e42a46a7265b9bebfa6e31bd621
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: sign the bundle with the repository key
+        env:
+          LARES_EVIDENCE_KEY: ${{ secrets.LARES_EVIDENCE_KEY }}
+        run: |
+          python -m lares evidence create \
+            --feature "#7 expire API keys and rotate with an overlap window" \
+            --commit 07bab9ddda079e42a46a7265b9bebfa6e31bd621 \
+            --metric "plaintext key occurrences on create stdout=1:0" \
+            --metric "apikeys CLI test cases=10:13" \
+            --replay "python3 -m unittest tests.test_apikeys_cli tests.test_apikeys_store tests.test_apikeys -q" \
+            --limitation "signed by the repository LARES_EVIDENCE_KEY in CI; a local runner without that key cannot verify it" \
+            --out evidence/7
+          python -m lares evidence verify evidence/7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: evidence-7
+          path: evidence/7
+          if-no-files-found: error
