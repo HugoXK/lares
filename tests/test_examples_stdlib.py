@@ -18,7 +18,7 @@ def imported_roots(tree):
 
 
 class ExampleStdlibTests(unittest.TestCase):
-    """The copyable examples stay stdlib-only and never import ``lares``."""
+    """The copyable clients stay stdlib-only; the OpenAI sample is SDK-specific."""
 
     def test_examples_import_only_the_standard_library(self):
         allowed = set(getattr(sys, "stdlib_module_names", ()))
