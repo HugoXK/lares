@@ -89,10 +89,15 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[15]["checksum"],
             "d2754794fd813b4390276df830b59db995009a9596aa8703ded0141a9640a37c",
         )
-        # v20 (#462): memory shares. The version and the row count move
-        # together; a step added without moving this pin fails here first.
+        # v21 (#3): the outbox tenant indexes. The newest version and the row
+        # count move together; a step added without moving this pin fails here
+        # first.
+        self.assertEqual(
+            rows[20]["checksum"],
+            "66d714440f096f580e394f5fdbde77e6c486519303adc66593e194094ae50923",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 20)
+        self.assertEqual(SCHEMA_VERSION, 21)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):
