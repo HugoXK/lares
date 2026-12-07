@@ -73,8 +73,10 @@ Out of scope:
   subject the caller may speak for. A person naming another conversation or
   another person gets `403 subject_mismatch`; an admin or service-mode token may
   speak for another subject, and a deployment with auth disabled keeps the ids
-  it was given. An id that does not resolve stays "no relic", never "not
-  yours".
+  it was given. An unprivileged caller gets that same `403 subject_mismatch` for
+  a conversation id that does not resolve, so the route cannot answer "does this
+  conversation exist"; an admin or service-mode token (and a deployment with
+  auth disabled) keeps the empty result.
 - Tenant isolation now covers session issuance, billing, and moderation reads
   and writes. It must still be audited before a multi-tenant launch.
 

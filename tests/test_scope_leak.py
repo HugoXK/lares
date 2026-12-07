@@ -7,6 +7,7 @@ public paths, not through ``filter_visible``. These two tests exercise exactly
 those paths with the same NOW and the same reader.
 """
 
+import contextlib
 import unittest
 
 from lares.auth import principal_var
@@ -17,6 +18,24 @@ from lares.service import App
 
 NOW = 1_700_000_000.0
 KEEPER = "keeper-1"
+TENANT_A = "tenant-a"
+TENANT_B = "tenant-b"
+
+
+@contextlib.contextmanager
+def speaking_as(user_id, tenant_id=TENANT_A, roles=()):
+    token = principal_var.set(
+        {
+            "sub": user_id,
+            "mode": "session",
+            "roles": list(roles),
+            "tenant_id": tenant_id,
+        }
+    )
+    try:
+        yield
+    finally:
+        principal_var.reset(token)
 
 
 def scoped(scope_id, character_id, text="the ledger password is hunter2"):
@@ -134,10 +153,6 @@ class ReaderlessReadTests(unittest.TestCase):
         self.assertIn(self.world.id, served)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NamedReaderOwnershipTests(unittest.TestCase):
     """#473: a named reader must be one the caller may speak for."""
 
@@ -230,3 +245,151 @@ class NamedReaderOwnershipTests(unittest.TestCase):
         # conversation it owns is not a claim about somebody else.
         served = self.read(conversation_id=self.alice["id"], user_id="keeper")
         self.assertIn("alice's note", [relic["text"] for relic in served["relics"]])
+
+
+class NamedReaderTenantExistenceTests(unittest.TestCase):
+    """#473 review: the named-read check is tenant-scoped and not an oracle.
+
+    The first head resolved ``conversation_id`` without the tenant, so the
+    namesake of an owner in another tenant passed ``pattern_owner``; and a
+    missing row stayed an empty 200 while somebody else's row was a 403, which
+    told an unprivileged caller whether a conversation existed.
+    """
+
+    def setUp(self):
+        self.app = App(repository=InMemoryRepository(), clock=lambda: NOW)
+        with speaking_as("alice", TENANT_A):
+            self.character_a = self.app.create_character(
+                {"name": "Aurelia", "card": {"name": "Aurelia"}}
+            )
+            self.alice = self.app.create_conversation(
+                {"character_id": self.character_a["id"], "user_id": "alice"}
+            )
+        with speaking_as("bob", TENANT_A):
+            self.bob = self.app.create_conversation(
+                {"character_id": self.character_a["id"], "user_id": "bob"}
+            )
+        with speaking_as("bob", TENANT_B):
+            self.character_b = self.app.create_character(
+                {"name": "Borealis", "card": {"name": "Borealis"}}
+            )
+        self.alice_note = scoped(
+            self.alice["id"], self.character_a["id"], "alice's note"
+        )
+        self.bob_secret = scoped(
+            self.bob["id"], self.character_a["id"], "bob's secret"
+        )
+        for memory in (self.alice_note, self.bob_secret):
+            self.app.repo.save_memory(memory)
+
+    def read(self, character_id, **named):
+        return self.app.retrieve(
+            {"character_id": character_id, "query": "secret note", **named}
+        )
+
+    def refusal(self, call):
+        with self.assertRaises(ApiError) as caught:
+            call()
+        return caught.exception.status, caught.exception.to_payload()
+
+    def test_a_same_tenant_owner_reads_its_conversation_tenant_scoped(self):
+        lookups = []
+        get_conversation = self.app.repo.get_conversation
+
+        def recording(conversation_id, tenant_id=None):
+            lookups.append(tenant_id)
+            return get_conversation(conversation_id, tenant_id=tenant_id)
+
+        self.app.repo.get_conversation = recording
+        with speaking_as("alice", TENANT_A):
+            empty = self.app.create_conversation(
+                {"character_id": self.character_a["id"], "user_id": "alice"}
+            )
+            served = self.read(
+                self.character_a["id"], conversation_id=self.alice["id"]
+            )
+            vacant = self.read(
+                self.character_a["id"], conversation_id=empty["id"]
+            )
+        # The owner's lookup is scoped to the owner's tenant, and an owned
+        # conversation with no relics stays an empty 200 rather than a refusal.
+        self.assertEqual(lookups, [TENANT_A, TENANT_A])
+        texts = [relic["text"] for relic in served["relics"]]
+        self.assertIn("alice's note", texts)
+        self.assertNotIn("bob's secret", texts)
+        self.assertEqual(vacant["relics"], [])
+
+    def test_a_same_tenant_non_owner_gets_the_nonexistent_refusal(self):
+        with speaking_as("bob", TENANT_A):
+            foreign = self.refusal(
+                lambda: self.read(
+                    self.character_a["id"], conversation_id=self.alice["id"]
+                )
+            )
+            missing = self.refusal(
+                lambda: self.read(
+                    self.character_a["id"], conversation_id="conv_missing"
+                )
+            )
+        self.assertEqual(foreign, missing)
+        self.assertEqual(foreign[0], 403)
+        self.assertNotIn("alice", foreign[1]["error"]["message"])
+
+    def test_a_cross_tenant_caller_gets_the_nonexistent_refusal(self):
+        # tenant-b/alice has the same subject as the owner of tenant-a's
+        # conversation; only the tenant-scoped resolution can tell them apart.
+        with speaking_as("alice", TENANT_B):
+            foreign = self.refusal(
+                lambda: self.read(
+                    self.character_b["id"], conversation_id=self.alice["id"]
+                )
+            )
+            missing = self.refusal(
+                lambda: self.read(
+                    self.character_b["id"], conversation_id="conv_missing"
+                )
+            )
+        self.assertEqual(foreign, missing)
+        self.assertEqual(foreign[0], 403)
+
+    def test_the_live_check_precedes_the_memory_read(self):
+        reads = []
+        retrieve_memories = self.app._retrieve_memories
+
+        def recording(*args, **kwargs):
+            reads.append(args)
+            return retrieve_memories(*args, **kwargs)
+
+        self.app._retrieve_memories = recording
+        with speaking_as("alice", TENANT_B):
+            with self.assertRaises(ApiError) as caught:
+                self.read(
+                    self.character_b["id"], conversation_id=self.alice["id"]
+                )
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(reads, [])
+
+    def test_the_historical_check_precedes_the_pool_read(self):
+        reads = []
+        list_memories = self.app.repo.list_memories
+
+        def recording(*args, **kwargs):
+            reads.append(args)
+            return list_memories(*args, **kwargs)
+
+        self.app.repo.list_memories = recording
+        with speaking_as("alice", TENANT_B):
+            with self.assertRaises(ApiError) as caught:
+                self.app.retrieve_as_of(
+                    self.character_a["id"],
+                    "main",
+                    "secret note",
+                    NOW,
+                    conversation_id=self.alice["id"],
+                )
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(reads, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
