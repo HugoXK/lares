@@ -384,7 +384,7 @@ TRUNCATE_TABLES = (
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
-    "queue_tenants, lore_entries, memory_shares"
+    "queue_tenants, lore_entries, memory_shares, leases"
 )
 
 

@@ -635,6 +635,20 @@ MIGRATION_V22_API_KEY_EXPIRY = (
 POSTGRES_V22_API_KEY_EXPIRY = (
     "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION",
 )
+# #508 (P76a): one named single-writer lease. v9's ``concurrency_leases`` is a
+# ``(tenant, slot)`` semaphore nothing reads; a long-lived loop needs a name it
+# can claim so two processes never tick the same schedule. ``expires_at`` is
+# epoch seconds, so a crashed holder frees the name by passing its deadline:
+# no reaper and no clock of its own. A renewal overwrites the row.
+MIGRATION_V23_LEASES = (
+    "CREATE TABLE IF NOT EXISTS leases ("
+    "name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at REAL NOT NULL)",
+)
+POSTGRES_V23_LEASES = (
+    "CREATE TABLE IF NOT EXISTS leases ("
+    " name TEXT PRIMARY KEY, owner TEXT NOT NULL,"
+    " expires_at DOUBLE PRECISION NOT NULL)",
+)
 
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
@@ -1448,7 +1462,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1581,6 +1595,12 @@ STEPS: Tuple[Migration, ...] = (
         MIGRATION_V22_API_KEY_EXPIRY,
         POSTGRES_V22_API_KEY_EXPIRY,
         sqlite_up=_sqlite_up_v22,
+    ),
+    Migration(
+        23,
+        "named leases",
+        MIGRATION_V23_LEASES,
+        POSTGRES_V23_LEASES,
     ),
 )
 

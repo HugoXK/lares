@@ -46,6 +46,7 @@ PINNED_DIGESTS = {
     20: "67c1a2397fc46d069a887394b3f8b792c06040d09a27fbf138a0d173ae067f30",
     21: "66d714440f096f580e394f5fdbde77e6c486519303adc66593e194094ae50923",
     22: "900bd529e3350afbe242a9873465827d98a491ea60b609609eaa33cc2ea3925f",
+    23: "60901e8c79232f41f6fc86b9801fd851368e5243994f5d48520e11dc9c3a4beb",
 }
 
 # The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
@@ -72,6 +73,7 @@ PINNED_POSTGRES_DIGESTS = {
     20: "3d94bb7446d18d95b4f00a9e2a716118a3292ed316842974b34fa1e77679bb3e",
     21: "81541d490f4b5e3159fbb6cbee6b0ef3b12de2cd5ec3decde5b181b5607e89b1",
     22: "04577b3cacdd8ab1c0143e9b0a41528185b8a33f16273940314b1d87d7a39d70",
+    23: "a35bed33a9b313857fe0502be746f0fc130e4332596f7f6db81b8c910bbe8bf1",
 }
 
 
@@ -125,7 +127,7 @@ class RegistryShapeTests(unittest.TestCase):
     def test_postgres_ladder_skips_the_sqlite_only_steps(self):
         self.assertEqual(
             [step.version for step in STEPS if step.postgres_statements],
-            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
             "v1 (core schema) and v8 (outbox) have no Postgres step",
         )
 
@@ -147,6 +149,7 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 20, "name": "memory shares"},
                 {"version": 21, "name": "outbox tenant indexes"},
                 {"version": 22, "name": "api key expiry"},
+                {"version": 23, "name": "named leases"},
             ],
         )
         self.assertEqual(pending_migrations(()), [

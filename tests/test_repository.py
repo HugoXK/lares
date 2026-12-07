@@ -1620,6 +1620,33 @@ class RepositoryContract:
         self.assertIsNotNone(self.repo.get_idempotency("k-u1"))
 
 
+    # ----------------------------------------------------------------- leases
+    def test_lease_expires_and_is_taken_over(self):
+        """An expired lease is free; a live one is not (#508)."""
+
+        self.assertTrue(self.repo.acquire_lease("tick", "dev-1", 10.0, now=100.0))
+        self.assertFalse(self.repo.acquire_lease("tick", "dev-2", 10.0, now=109.0))
+        self.assertTrue(self.repo.acquire_lease("tick", "dev-2", 10.0, now=110.0))
+
+    def test_lease_release_clears_the_holder(self):
+        """Only the holder releases, and a released name is free at once."""
+
+        self.assertTrue(self.repo.acquire_lease("tick", "dev-1", 30.0, now=100.0))
+        self.assertFalse(self.repo.release_lease("tick", "dev-2", now=101.0))
+        self.assertTrue(self.repo.release_lease("tick", "dev-1", now=101.0))
+        self.assertFalse(self.repo.release_lease("tick", "dev-1", now=101.0))
+        self.assertTrue(self.repo.acquire_lease("tick", "dev-2", 30.0, now=102.0))
+
+    def test_lease_reacquire_by_the_same_owner_extends_it(self):
+        """A renewal moves the expiry: the owner never waits out its own TTL."""
+
+        self.assertTrue(self.repo.acquire_lease("tick", "dev-1", 10.0, now=100.0))
+        self.assertTrue(self.repo.acquire_lease("tick", "dev-1", 10.0, now=105.0))
+        # The first window closed at 110; the renewal holds it to 115.
+        self.assertFalse(self.repo.acquire_lease("tick", "dev-2", 10.0, now=114.0))
+        self.assertTrue(self.repo.acquire_lease("tick", "dev-2", 10.0, now=115.0))
+
+
 class ShareContract:
     """The share API, asserted for every adapter that claims to store it.
 
@@ -2186,6 +2213,27 @@ class SqliteRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase
 
         self.assertEqual(erased["outbox"], 0)
         self.assertEqual(erased["idempotency"], 1)
+
+    def test_lease_acquire_is_exclusive_across_two_handles(self):
+        """Two processes on one database file: one holder, no shared memory."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "leases.db")
+            first = SqliteRepository(path)
+            self.addCleanup(first.close)
+            second = SqliteRepository(path)
+            self.addCleanup(second.close)
+
+            self.assertTrue(first.acquire_lease("tick", "dev-1", 30.0, now=100.0))
+            self.assertFalse(
+                second.acquire_lease("tick", "dev-2", 30.0, now=101.0)
+            )
+            # The second handle reads the stored row, not a cache of its own,
+            # so the takeover happens in the database, not in this process.
+            self.assertTrue(second.acquire_lease("tick", "dev-2", 30.0, now=130.0))
+            self.assertFalse(
+                first.acquire_lease("tick", "dev-1", 30.0, now=131.0)
+            )
 
 
 if __name__ == "__main__":
@@ -2882,7 +2930,15 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "api key expiry"),
+            (migrations.SCHEMA_VERSION, "named leases"),
+        )
+        leases = next(
+            item for item in migrations.STEPS if item.name == "named leases"
+        )
+        self.assertEqual(leases.version, 23)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[23]), 1)
+        self.assertIn(
+            "leases", migrations.POSTGRES_MIGRATION_STEPS[23][0]
         )
         shares = next(
             item for item in migrations.STEPS if item.name == "memory shares"
