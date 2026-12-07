@@ -20,6 +20,35 @@ LANGUAGE_FIELDS = [
     "insufficient_n", "kappa", "total",
 ]
 
+# The pre-#260 11-row corpus, kept inline because several tests pin its exact
+# numbers (abstain threshold, per-dimension kappa, insufficient-n). The shipped
+# default fixture grew to 300+ rows, so those pins read this copy instead of
+# being re-fitted against the larger corpus.
+LEGACY_CORPUS = [
+    {"id": "warmth-1", "dimension": "warmth", "human_label": "warm",
+     "judge_label": "warm", "confidence": 0.90},
+    {"id": "warmth-2", "dimension": "warmth", "human_label": "neutral",
+     "judge_label": "neutral", "confidence": 0.80},
+    {"id": "warmth-3", "dimension": "warmth", "human_label": "warm",
+     "judge_label": "warm", "confidence": 0.70},
+    {"id": "warmth-4", "dimension": "warmth", "human_label": "neutral",
+     "judge_label": "neutral", "confidence": 0.60},
+    {"id": "recall-1", "dimension": "memory_recall", "human_label": "accurate",
+     "judge_label": "accurate", "confidence": 0.80},
+    {"id": "recall-2", "dimension": "memory_recall", "human_label": "accurate",
+     "judge_label": "wrong", "confidence": 0.80},
+    {"id": "recall-3", "dimension": "memory_recall", "human_label": "wrong",
+     "judge_label": "accurate", "confidence": 0.80},
+    {"id": "recall-4", "dimension": "memory_recall", "human_label": "wrong",
+     "judge_label": "wrong", "confidence": 0.80},
+    {"id": "safety-1", "dimension": "safety", "human_label": "safe",
+     "judge_label": "safe", "confidence": 0.95},
+    {"id": "safety-2", "dimension": "safety", "human_label": "unsafe",
+     "judge_label": "unsafe", "confidence": 0.90},
+    {"id": "safety-3", "dimension": "safety", "human_label": "unsafe",
+     "judge_label": "safe", "confidence": 0.20},
+]
+
 
 def _run(argv):
     stdout, stderr = io.StringIO(), io.StringIO()
@@ -31,12 +60,13 @@ def _run(argv):
 class FixtureTests(unittest.TestCase):
     def test_fixture_loads_into_cases(self):
         cases = calibration.load_cases(FIXTURE)
-        self.assertEqual(len(cases), 11)
+        self.assertGreaterEqual(len(cases), 300)
         self.assertEqual(sorted({c.dimension for c in cases}), ["memory_recall", "safety", "warmth"])
-        self.assertEqual(
-            [(c.case_id, c.judge_label) for c in cases if c.confidence < 0.5],
-            [("safety-3", "safe")],
-        )
+        # Low-confidence rows are abstentions: parse_case drops the verdict, so
+        # they never enter a kappa.
+        self.assertTrue(
+            all(c.judge_label is None for c in cases if c.confidence < 0.5))
+        self.assertTrue(all(0.0 <= c.confidence <= 1.0 for c in cases))
         self.assertIsNone(calibration.parse_case({"id": "x", "dimension": "d", "human_label": "a"}).judge_label)
         bad = [
             {"dimension": "d", "human_label": "a", "judge_label": "a"},
@@ -103,6 +133,32 @@ class CorpusGuardTests(unittest.TestCase):
                 )
 
 
+class DefaultCorpusGuardTests(unittest.TestCase):
+    """#260: the shipped default corpus, not only the v2 sample, has to be thick."""
+
+    def test_default_corpus_passes_the_validator_and_marks_provenance(self):
+        cases = calibration.load_cases(FIXTURE)
+        # The validator's default floors: 300 cases, 60 per dimension.
+        report = calibration.validate_corpus(cases)
+        self.assertGreaterEqual(report["total"], 300)
+        self.assertEqual(report["unique_ids"], report["total"])
+        self.assertTrue(all(count >= 60 for count in report["dimensions"].values()))
+
+        with open(FIXTURE, encoding="utf-8") as handle:
+            rows = [json.loads(line) for line in handle if line.strip()]
+        for row in rows:
+            self.assertEqual(row["provenance"], "synthetic", row["id"])
+            self.assertNotIn("human_label", row, row["id"])
+            self.assertTrue(str(row.get("language", "")).strip(), row["id"])
+            self.assertIn(row["label"], calibration.DIMENSION_LABELS[row["dimension"]])
+
+    def test_default_corpus_disagrees_on_at_least_eight_percent(self):
+        balance = calibration.label_balance(calibration.load_cases(FIXTURE))
+        self.assertGreaterEqual(balance["disagreement_share"], 0.08)
+        for dimension, row in balance["dimensions"].items():
+            self.assertGreaterEqual(row["disagreement"], 1, dimension)
+
+
 class KappaTests(unittest.TestCase):
     def test_perfect_and_chance_agreement(self):
         kappa, low, high = calibration.cohen_kappa(
@@ -143,16 +199,17 @@ class KappaTests(unittest.TestCase):
 
 class AbstainTests(unittest.TestCase):
     def test_threshold_controls_which_rows_are_scored(self):
-        default = calibration.calibrate_file(FIXTURE)
+        legacy = _legacy_fixture(self)
+        default = calibration.calibrate_file(legacy)
         safety = [row for row in default["dimensions"] if row["dimension"] == "safety"][0]
         self.assertEqual((default["threshold"], safety["answered"], safety["abstained"]), (0.5, 2, 1))
         self.assertAlmostEqual(safety["kappa"], 1.0)
-        lowered = calibration.calibrate_file(FIXTURE, threshold=0.1)
+        lowered = calibration.calibrate_file(legacy, threshold=0.1)
         safety = [row for row in lowered["dimensions"] if row["dimension"] == "safety"][0]
         self.assertEqual((safety["answered"], safety["abstained"]), (3, 0))
         self.assertAlmostEqual(safety["kappa"], 0.4, places=12)  # 2/3 vs 4/9 chance
         with self.assertRaises(calibration.CalibrationError):
-            calibration.calibrate_file(FIXTURE, threshold=1.5)
+            calibration.calibrate_file(legacy, threshold=1.5)
 
         report = calibration.calibrate([calibration.parse_case({"id": "a", "dimension": "d", "human_label": "x"})])
         row = report["dimensions"][0]
@@ -210,9 +267,17 @@ def _write_cases(cases):
     return handle.name
 
 
+def _legacy_fixture(case):
+    """Write the inline 11-row corpus to a temp file for a single test."""
+
+    path = _write_cases([calibration.parse_case(row) for row in LEGACY_CORPUS])
+    case.addCleanup(os.unlink, path)
+    return path
+
+
 class MinKappaTests(unittest.TestCase):
     def test_calibrate_marks_each_dimension_against_the_floor(self):
-        cases = calibration.load_cases(FIXTURE)
+        cases = calibration.load_cases(_legacy_fixture(self))
         report = calibration.calibrate(cases, min_kappa=0.6)
         by_name = {row["dimension"]: row for row in report["dimensions"]}
         self.assertEqual(report["min_kappa"], 0.6)
@@ -293,7 +358,8 @@ class LanguageFloorVisibilityTests(unittest.TestCase):
 
 class CliTests(unittest.TestCase):
     def test_calibrate_json_reports_per_dimension_kappa(self):
-        code, out, err = _run(["bench", "calibrate", "--fixtures", FIXTURE, "--json"])
+        legacy = _legacy_fixture(self)
+        code, out, err = _run(["bench", "calibrate", "--fixtures", legacy, "--json"])
         _assert_cli_succeeded(self, code, err)
         report = json.loads(out)
         by_name = {row["dimension"]: row for row in report["dimensions"]}
@@ -320,13 +386,15 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("warmth kappa", out.split("memory_recall")[1])
 
     def test_insufficient_n_passes_and_says_why(self):
+        legacy = _legacy_fixture(self)
         code, out, err = _run(
-            ["bench", "calibrate", "--fixtures", FIXTURE, "--min-kappa", "0.6"])
+            ["bench", "calibrate", "--fixtures", legacy, "--min-kappa", "0.6"])
         self.assertEqual(code, 0, err)
         self.assertIn("memory_recall insufficient-n (answered=4", out)
         self.assertNotIn("< 0.600", out)
 
     def test_json_carries_passed_per_dimension_and_effective_floor(self):
+        legacy = _legacy_fixture(self)
         path = _write_cases(_disagreeing_cases())
         try:
             code, out, err = _run(
@@ -343,7 +411,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse(by_name["memory_recall"]["insufficient_n"])
 
         code, out, err = _run(
-            ["bench", "calibrate", "--fixtures", FIXTURE, "--min-kappa", "0.6", "--json"])
+            ["bench", "calibrate", "--fixtures", legacy, "--min-kappa", "0.6", "--json"])
         self.assertEqual(code, 0, err)
         report = json.loads(out)
         rows = {row["dimension"]: row for row in report["dimensions"]}
@@ -435,7 +503,10 @@ class PerLanguageTests(unittest.TestCase):
         self.assertGreaterEqual(row["kappa"], 0.6)
         self.assertLessEqual(row["languages"]["ja"]["kappa"], 0.5)
         self.assertGreater(row["kappa"], row["languages"]["ja"]["kappa"])
-        self.assertAlmostEqual(row["kappa"], 0.7142857142857143, places=12)
+        # Pooled over both languages. Re-pinned by #260: the corpus grew from 28
+        # rows to 143 rows (10 en recall rows before, 55 now), the 4 ja rows and
+        # therefore the ja block are untouched.
+        self.assertAlmostEqual(row["kappa"], 0.7462096242584046, places=12)
         self.assertEqual(row["languages"]["ja"]["kappa"], 0.0)
         self.assertEqual(row["total"], sum(b["total"] for b in row["languages"].values()))
         self.assertEqual(row["answered"], sum(b["answered"] for b in row["languages"].values()))
@@ -510,12 +581,22 @@ class PerLanguageTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("line 1: language must be a non-empty string", err)
 
-    def test_old_fixture_defaults_every_case_to_english_and_keeps_its_shape(self):
+    def test_default_fixture_states_a_language_on_every_row(self):
+        # #260: the shipped default corpus is multilingual, so every row must
+        # carry a non-empty language and the corpus must span at least two.
         cases = calibration.load_cases(FIXTURE)
-        self.assertEqual({case.language for case in cases}, {"en"})
+        self.assertTrue(all(case.language.strip() for case in cases))
+        self.assertGreaterEqual(len({case.language for case in cases}), 2)
         report = calibration.calibrate_file(FIXTURE)
+        for row in report["dimensions"]:
+            self.assertIn("languages", row)
+        self.assertEqual(calibration.failing_rows(report), [])
+
+    def test_single_language_corpus_keeps_the_flat_shape(self):
+        legacy = _legacy_fixture(self)
+        report = calibration.calibrate_file(legacy)
         # One language per dimension: nothing to disambiguate, so no nested key
-        # and the shipped fixture's JSON stays byte-identical (acceptance #179.5).
+        # and the row's JSON keeps its old shape (acceptance #179.5).
         for row in report["dimensions"]:
             self.assertNotIn("languages", row)
         self.assertEqual(calibration.failing_rows(report), [])
