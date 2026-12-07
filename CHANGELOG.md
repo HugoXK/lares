@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The console streams a reply and shows what grounded it (#66, #487)**: the
+  room posts to `...messages?stream=1` and reads `meta`/`chunk`/`done`; the
+  `done` payload becomes the turn's evidence (relics used and written, critic,
+  grounding, and one citation chip per relic), and the latest reply can be
+  re-run via `/regenerate`. Citations are live-only (not persisted yet).
+  Messages and memories follow `next_cursor` because a first page is the oldest
+  rows; switching rooms aborts the stream. No API or persistence change.
+
 - **The console speaks English and Chinese as one page (#66, #493)**: a
   masthead switch (EN / 中) rewrites the static chrome, the dynamic notes,
   labels and buttons, and the date/time formatters together, persists in
@@ -30,6 +38,7 @@ record.
   `undo window closed` instead of offering a token the service would reject.
   The shared date formatter now reads the service's epoch-second timestamps,
   which also fixes the transcript's dates. No API or persistence change.
+
 - **The API and CLI references are generated and drift-checked (#70)**: the
   Lares CLI parser lives in `build_parser()` so a stdlib generator
   (`scripts/gen_docs_reference.py`) renders `docs/reference/API.md` from
@@ -47,6 +56,35 @@ record.
   and a reversed clause (`prefer coffee over tea`) still fails the order guard.
   Default grounding suite: framing recall `0.000 → 1.000`, overall recall
   `0.857 → 1.000`, precision unchanged at `1.000`.
+
+- **The room says what just happened, where it happened (#66, #497)**: creating
+  a Lar selects it silently and writes “{name} has moved in.” into the room
+  note instead of leaving it in the closed form; a Lar with no conversation
+  shows the ready line, and the form status is cleared. The niche's accessible
+  name is derived from its own visible text, so it is never an English label
+  around a Chinese room. Service tokens (`block`/`support` screening verdicts,
+  `status.quarantined`, the Hearth's candidate kinds) and the `lar` badge now
+  resolve through one token-family table, so a Chinese room never prints an
+  English service word; a test derives those families from `app.js` and every
+  token in each has copy in both locales.
+
+- **The console keeps a day room and a hearth room (#66, #494)**: the palette
+  is now one token contract with a light set and a dark set, and a masthead
+  toggle stores `lares.theme`, flips `data-theme` and `color-scheme` on
+  `<html>`, and updates `meta[name=theme-color]`. `lares/web/theme.js` resolves
+  the first value from the stored choice or `prefers-color-scheme` before the
+  stylesheet paints, so the night theme never flashes light. Muted, bronze and
+  sage text tokens were raised to at least 4.5:1 on their own ground in both
+  themes. No API or persistence change.
+
+- **The console has a lararium face, not a generic three-column app (#66,
+  #495)**: an altar seal in the masthead, a monogram seal and chip meta in the
+  room header, an ember strip and breathing glow in place of a progress bar, a
+  transcript rail with a diamond per turn, an archive rail with dashed
+  tombstone marks, and line art for the empty room. On a phone the composer
+  sticks to the bottom of the room. Inline SVG and CSS only: no new asset,
+  dependency or build step, and no API or persistence change.
+
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the

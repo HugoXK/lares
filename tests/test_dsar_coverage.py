@@ -1021,6 +1021,8 @@ TRUNCATED_SECTIONS = {
     "traces": False,
     "retrievals": False,
     "patterns": False,
+    # #464
+    "shares": False,
 }
 
 
