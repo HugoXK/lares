@@ -254,7 +254,7 @@
     ui.draftTo.textContent = character.name;
     clearErrors();
 
-    const conversations = await fetchAll(
+    let conversations = await fetchAll(
       `/v1/conversations?character_id=${encodeURIComponent(character.id)}`,
     );
     if (selection !== state.selection) return;
