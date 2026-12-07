@@ -258,8 +258,23 @@ class ServeAuthTests(unittest.TestCase):
                 now[0] = 1061.0
                 self.assertEqual(self.memories(token)[0], 200)
                 self.assertEqual(stamp.call_count, 2)
-        self.assertEqual(self.memories(token)[0], 200)
-        self.assertIsNotNone(self.stored(record["key_prefix"])["last_used_at"])
+
+            # The real writer runs inside the same mocked clock: mixing a mocked
+            # stamp with the process clock is what made this assertion depend on
+            # the host's uptime instead of on the throttle.
+            now[0] = 1122.0
+            self.assertEqual(self.memories(token)[0], 200)
+            self.assertIsNotNone(self.stored(record["key_prefix"])["last_used_at"])
+
+    def test_a_backwards_clock_step_writes_instead_of_suppressing(self):
+        token, _record = self.mint("memory:read")
+        now = [5000.0]
+        with mock.patch("lares.service.time.monotonic", side_effect=lambda: now[0]):
+            with mock.patch("lares.service.touch_last_used") as stamp:
+                self.assertEqual(self.memories(token)[0], 200)
+                now[0] = 10.0  # a different clock domain, not 4990s of silence
+                self.assertEqual(self.memories(token)[0], 200)
+                self.assertEqual(stamp.call_count, 2)
 
     def test_a_key_in_the_query_string_is_a_named_400(self):
         token, _record = self.mint("memory:read")

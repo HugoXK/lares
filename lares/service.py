@@ -3171,7 +3171,11 @@ class App:
         stamp_key = "%s:%s" % (record["tenant_id"], record["id"])
         now = time.monotonic()
         previous = stamps.get(stamp_key)
-        if previous is not None and now - previous < KEY_USE_STAMP_SECONDS:
+        # A backwards step means the stored stamp came from a different clock
+        # domain (a test double, or an attribute reused after a restart). Honour
+        # the write rather than suppressing it until the real clock catches up.
+        elapsed = None if previous is None else now - previous
+        if elapsed is not None and 0 <= elapsed < KEY_USE_STAMP_SECONDS:
             return False
         stamps[stamp_key] = now
         return True
