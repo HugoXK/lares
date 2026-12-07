@@ -11,7 +11,10 @@ record.
   deadline and `lares keys rotate --overlap` stores the replacement before
   retiring the predecessor at the deadline; `--overlap 0` revokes immediately.
   Auth answers `key_expired` distinctly from `key_revoked`, and `lares keys
-  list` prints the expiry.
+  list` prints the expiry. `create` and `rotate` now require `--key-file`: the
+  secret is written there with mode 0600, and stdout prints only the prefix and
+  a digest fingerprint, so key material never reaches a terminal, a CI
+  transcript or a log.
 
 - **The console forgets a relic only after confirmation, and can undo it
   (#66, #485)**: the relic ribbon now sends `DELETE /v1/memories/{id}` only

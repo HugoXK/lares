@@ -1,11 +1,13 @@
 """P05a-3 (#7): ``lares keys`` mints, lists, rotates and revokes API keys.
 
-The plaintext secret is shown exactly once, by ``create``/``rotate``. Nothing
-else may echo it: ``list`` prints the prefix and the timestamps, and a full
-string scan of its output must not find a 43-character secret.
+The plaintext secret is delivered exactly once, by ``create``/``rotate``, and
+only into the ``--key-file`` (mode 0600). Nothing may echo it on stdout or
+stderr: those print the prefix, the timestamps and a digest fingerprint, and a
+full string scan of every output must not find a 43-character secret.
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -27,6 +29,7 @@ class KeysCliTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.tmp = tmp
         self.path = os.path.join(tmp.name, "lares.db")
         patcher = mock.patch.dict(
             os.environ, {"LARES_DATABASE_URL": "sqlite:///" + self.path}
@@ -60,19 +63,82 @@ class KeysCliTests(unittest.TestCase):
         finally:
             repository.close()
 
-    def create(self, scopes="memory:read"):
-        code, out, err = self.run_cli("create", "--scopes", scopes)
-        self.assertEqual(code, 0, err)
-        return out.strip()
+    def key_file(self, name="key.txt"):
+        return os.path.join(self.tmp.name, name)
 
-    def test_create_prints_the_whole_key_once_and_stores_only_the_hash(self):
-        token = self.create()
+    def read_key(self, path):
+        with open(path, "r", encoding="ascii") as handle:
+            return handle.read().strip()
+
+    def create(self, scopes="memory:read", name="created.txt"):
+        path = self.key_file(name)
+        code, out, err = self.run_cli(
+            "create", "--scopes", scopes, "--key-file", path
+        )
+        self.assertEqual(code, 0, err)
+        return self.read_key(path)
+
+    def rotate(self, prefix, *extra, name="rotated.txt"):
+        path = self.key_file(name)
+        code, out, err = self.run_cli(
+            "rotate", "--prefix", prefix, "--key-file", path, *extra
+        )
+        return path, code, out, err
+
+    def test_create_writes_the_whole_key_once_and_stores_only_the_hash(self):
+        path = self.key_file()
+        code, out, err = self.run_cli(
+            "create", "--scopes", "memory:read", "--key-file", path
+        )
+        self.assertEqual(code, 0, err)
+        token = self.read_key(path)
         prefix, secret = apikeys.parse_key(token)
         self.assertNotIn(secret, "".join(str(row) for row in self.rows()))
+        self.assertNotIn(secret, out + err)
+        self.assertNotIn(SECRET_RE.search(token).group(0), out + err)
         (row,) = self.rows()
         self.assertEqual(row["key_prefix"], prefix)
         self.assertIsNone(row["revoked_at"])
         self.assertEqual(json.loads(row["scopes_json"]), ["memory:read"])
+        if os.name != "nt":
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_create_prints_a_fingerprint_but_not_the_secret(self):
+        path = self.key_file()
+        code, out, err = self.run_cli(
+            "create", "--scopes", "memory:read", "--key-file", path, "--json"
+        )
+        self.assertEqual(code, 0, err)
+        token = self.read_key(path)
+        _, secret = apikeys.parse_key(token)
+        payload = json.loads(out)
+        self.assertNotIn("key", payload)
+        self.assertEqual(payload["key_file"], path)
+        self.assertEqual(
+            payload["fingerprint"],
+            hashlib.sha256(token.encode("utf-8")).hexdigest()[:12],
+        )
+        self.assertNotIn(secret, out + err)
+
+    def test_create_without_a_key_file_refuses_before_writing(self):
+        code, out, err = self.run_cli("create", "--scopes", "memory:read")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--key-file", err)
+        # The refusal happens before a repository is opened, so a forgotten
+        # delivery path cannot create (or migrate) a database as a side effect.
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_create_refuses_to_overwrite_an_existing_key_file(self):
+        path = self.key_file("existing.txt")
+        with open(path, "w", encoding="ascii") as handle:
+            handle.write("keep me\n")
+        code, out, err = self.run_cli(
+            "create", "--scopes", "memory:read", "--key-file", path
+        )
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("already exists", err)
+        self.assertEqual(self.read_key(path), "keep me")
+        self.assertFalse(os.path.exists(self.path))
 
     def test_create_without_a_scope_is_an_error(self):
         code, out, err = self.run_cli("create")
@@ -102,10 +168,11 @@ class KeysCliTests(unittest.TestCase):
     def test_rotate_revokes_the_old_key_and_returns_a_new_one(self):
         old = self.create("memory:read,chat:read")
         old_prefix, _ = apikeys.parse_key(old)
-        code, out, err = self.run_cli("rotate", "--prefix", old_prefix)
+        path, code, out, err = self.rotate(old_prefix)
         self.assertEqual(code, 0, err)
-        new = out.strip()
+        new = self.read_key(path)
         self.assertNotEqual(new, old)
+        self.assertNotIn(apikeys.parse_key(new)[1], out + err)
         new_prefix, _ = apikeys.parse_key(new)
         self.assertNotEqual(new_prefix, old_prefix)
         by_prefix = {row["key_prefix"]: row for row in self.rows()}
@@ -126,34 +193,45 @@ class KeysCliTests(unittest.TestCase):
             side_effect=RuntimeError("database is locked"),
         ):
             with self.assertRaises(RuntimeError):
-                self.run_cli("rotate", "--prefix", old_prefix)
+                self.rotate(old_prefix)
         (row,) = self.rows()
         self.assertEqual(row["key_prefix"], old_prefix)
         self.assertIsNone(row["revoked_at"])
+        self.assertFalse(os.path.exists(self.key_file("rotated.txt")))
 
     def test_rotate_of_an_unknown_prefix_fails_without_writing(self):
-        code, out, err = self.run_cli("rotate", "--prefix", "0" * 12)
+        path, code, out, err = self.rotate("0" * 12)
         self.assertEqual((code, out), (2, ""))
         self.assertIn("unknown", err)
         self.assertEqual(self.rows(), [])
+        self.assertFalse(os.path.exists(path))
 
     def test_create_with_ttl_stores_an_expiry(self):
+        path = self.key_file("ttl.txt")
         code, out, err = self.run_cli(
-            "create", "--scopes", "memory:read", "--ttl", "120", "--json"
+            "create",
+            "--scopes",
+            "memory:read",
+            "--ttl",
+            "120",
+            "--json",
+            "--key-file",
+            path,
         )
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         (row,) = self.rows()
         self.assertAlmostEqual(row["expires_at"], row["created_at"] + 120.0, places=3)
         self.assertEqual(payload["expires_at"], row["expires_at"])
-        found = apikeys.parse_key(payload["key"])
-        self.assertTrue(found[0])
+        prefix, secret = apikeys.parse_key(self.read_key(path))
+        self.assertEqual(payload["prefix"], prefix)
+        self.assertNotIn(secret, out + err)
 
     def test_rotate_with_overlap_keeps_the_old_key_until_its_deadline(self):
         old = self.create("memory:read")
         old_prefix, _ = apikeys.parse_key(old)
-        code, out, err = self.run_cli(
-            "rotate", "--prefix", old_prefix, "--overlap", "3600", "--json"
+        path, code, out, err = self.rotate(
+            old_prefix, "--overlap", "3600", "--json"
         )
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
@@ -167,7 +245,9 @@ class KeysCliTests(unittest.TestCase):
         self.assertGreater(old_row["expires_at"], old_row["created_at"])
         # The replacement is usable immediately; the predecessor until its
         # deadline and not one second after it.
-        new_prefix, _ = apikeys.parse_key(payload["key"])
+        new_token = self.read_key(path)
+        self.assertNotIn(apikeys.parse_key(new_token)[1], out + err)
+        new_prefix, _ = apikeys.parse_key(new_token)
         self.assertIsNone(by_prefix[new_prefix]["expires_at"])
         from lares.store import lookup_by_prefix
 
@@ -203,9 +283,9 @@ class KeysCliTests(unittest.TestCase):
         )
         self.assertIn(old_prefix, self.events()[0]["payload"])
 
-        code, out, err = self.run_cli("rotate", "--prefix", old_prefix)
+        path, code, out, err = self.rotate(old_prefix)
         self.assertEqual(code, 0, err)
-        new_prefix, new_secret = apikeys.parse_key(out.strip())
+        new_prefix, new_secret = apikeys.parse_key(self.read_key(path))
         code, out, err = self.run_cli("revoke", "--prefix", new_prefix)
         self.assertEqual(code, 0, err)
 

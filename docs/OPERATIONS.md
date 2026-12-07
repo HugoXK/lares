@@ -284,11 +284,16 @@ addresses are normalised to their IPv4 form before the bind.
 
 ### Scoped API keys
 
-`lares keys create --scopes memory:read --ttl 86400` mints a key shown once and
-stored only as a scrypt digest; after the deadline auth answers `401 key_expired`
-(distinct from `invalid_key` and `key_revoked`). `lares keys rotate --prefix <p>
---overlap 3600` stores the replacement first, then keeps the predecessor valid
-for one hour (`--overlap 0` revokes immediately).
+`lares keys create --scopes memory:read --ttl 86400 --key-file ./key.txt` mints
+a key stored only as a scrypt digest; the secret is written once to the named
+file with mode 0600 and is never printed, while stdout carries the prefix, a
+digest fingerprint and the expiry. After the deadline auth answers `401
+key_expired` (distinct from `invalid_key` and `key_revoked`). `lares keys rotate
+--prefix <p> --overlap 3600 --key-file ./new.txt` stores the replacement first,
+then keeps the predecessor valid for one hour (`--overlap 0` revokes
+immediately). `--key-file` is required for `create` and `rotate`: an
+undeliverable secret would be a credential nobody can use, and a printed secret
+would be a secret in a log.
 
 > **Upgrade note (#19) — release blocker.** Deployments upgrading across the
 > principal-bound session fix MUST rotate `LARES_AUTH_SECRET` (and any

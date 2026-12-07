@@ -8,6 +8,7 @@ and a proactive policy that respects the user.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -696,13 +697,50 @@ def _key_scopes(values: Optional[Sequence[str]]) -> List[str]:
     return scopes
 
 
+def _key_fingerprint(plaintext: str) -> str:
+    """A short digest of the whole token, safe to print and to log.
+
+    The prefix already identifies the row; the fingerprint additionally lets an
+    operator prove that the file they hold is the one that was minted, without
+    putting the 43-character secret anywhere a reader could reuse it.
+    """
+
+    return hashlib.sha256(plaintext.encode("utf-8")).hexdigest()[:12]
+
+
+def _write_key_file(path: str, plaintext: str) -> None:
+    """Write the one copy of a new secret, mode 0600, and never overwrite."""
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        os.write(descriptor, (plaintext + "\n").encode("ascii"))
+    except OSError:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(descriptor)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        # Windows has no POSIX mode bits and reports as much; the file is
+        # still created under the caller's ACL, so this is not a key loss.
+        pass
+
+
 def _keys(args: argparse.Namespace) -> int:
     """Mint, list, rotate and revoke scoped API keys (#283, #7).
 
     The plaintext leaves this process exactly once, on ``create`` and on
-    ``rotate``. Every other verb prints the prefix and the timestamps, so a
-    key can be managed without the holder handing the secret back. Keys may
-    expire; ``rotate --overlap`` leaves the predecessor valid until a deadline.
+    ``rotate``, and only into the file named by ``--key-file`` (created 0600).
+    It is never printed: stdout carries the prefix, the scopes, the timestamps
+    and a digest *fingerprint*, so an operator can identify a key without
+    putting its material in a log, a shell history or a CI transcript. Every
+    other verb prints the prefix and the timestamps. Keys may expire;
+    ``rotate --overlap`` leaves the predecessor valid until a deadline.
     """
 
     import json
@@ -735,6 +773,25 @@ def _keys(args: argparse.Namespace) -> int:
     if float(getattr(args, "overlap", 0.0) or 0.0) < 0:
         print("error: --overlap cannot be negative", file=sys.stderr)
         return 2
+    key_file = getattr(args, "key_file", None)
+    if args.action in ("create", "rotate"):
+        if not key_file:
+            # A minted key that is not written anywhere is a credential nobody
+            # can use. Refuse before touching the database, so a forgotten
+            # --key-file cannot create (or rotate) a key by accident.
+            print(
+                "error: --key-file PATH is required: the secret is written "
+                "there with mode 0600, never to stdout",
+                file=sys.stderr,
+            )
+            return 2
+        if os.path.exists(key_file):
+            print(
+                "error: --key-file %r already exists; refusing to overwrite "
+                "a file that may hold a key" % (key_file,),
+                file=sys.stderr,
+            )
+            return 2
 
     tenant = args.tenant or "default"
     repository = build_repository(Config.from_env())
@@ -826,11 +883,23 @@ def _keys(args: argparse.Namespace) -> int:
                     raise
                 continue
             break
+        # Deliver the secret exactly once, into the operator's 0600 file. It is
+        # never printed, logged or appended to an event: a terminal is a log,
+        # and a key in a CI transcript is a key an attacker already has. If the
+        # file cannot be written the new row is revoked, so a stored key is
+        # never left without a holder (and a rotate leaves the predecessor
+        # alive, because retirement happens after this point).
+        try:
+            _write_key_file(key_file, plaintext)
+        except OSError as error:
+            revoke_key(repository, tenant_id=tenant, key_id=record["id"])
+            print(
+                "error: cannot write %r: %s" % (key_file, error), file=sys.stderr
+            )
+            return 2
         if args.action == "rotate":
-            # Mint-then-retire: the replacement is already stored, so retiring
-            # the old key here cannot strand the operator with a dead key and
-            # no successor. An overlap of zero is an immediate revoke; a
-            # positive one leaves the old row valid until its deadline.
+            # Mint-then-retire: the replacement is already stored and handed
+            # over, so retiring the old key here cannot strand the operator.
             if overlap > 0:
                 retires_at = time.time() + overlap
                 retire_key(
@@ -841,28 +910,33 @@ def _keys(args: argparse.Namespace) -> int:
                 )
             else:
                 revoke_key(repository, tenant_id=tenant, key_id=target["id"])
-        if args.action in ("create", "rotate"):
-            repository.append_event(
-                apikeys.audit_event(
-                    "created" if args.action == "create" else "rotated", record
-                )
+        repository.append_event(
+            apikeys.audit_event(
+                "created" if args.action == "create" else "rotated", record
             )
-        # The minted key is shown exactly once, to the operator, over stdout; it
-        # is never logged, persisted or sent anywhere else. Stdout is the
-        # delivery channel here (the same contract as `gh auth token`), so the
-        # suppression below is deliberate rather than a hidden finding.
+        )
+        fingerprint = _key_fingerprint(plaintext)
         if args.json:
             payload = {
-                "key": plaintext,
                 "prefix": record["key_prefix"],
+                "fingerprint": fingerprint,
+                "key_file": key_file,
                 "scopes": record["scopes"],
                 "expires_at": record.get("expires_at"),
             }
             if retires_at is not None:
                 payload["old_retires_at"] = retires_at
-            print(json.dumps(payload, ensure_ascii=False))  # codeql[py/clear-text-logging-sensitive-data]
+            print(json.dumps(payload, ensure_ascii=False))
         else:
-            print(plaintext)  # codeql[py/clear-text-logging-sensitive-data]
+            print(
+                "%s %s fingerprint %s key_file %s"
+                % (
+                    "created" if args.action == "create" else "rotated",
+                    record["key_prefix"],
+                    fingerprint,
+                    key_file,
+                )
+            )
             if retires_at is not None:
                 print(
                     "old key %s retires at %.0f (overlap %.0fs)"
@@ -3099,7 +3173,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     keys_sub = keys_parser.add_subparsers(dest="action")
     keys_create_parser = keys_sub.add_parser(
-        "create", help="mint one key; the secret is printed once"
+        "create",
+        help="mint one key; the secret is written once to a 0600 file",
     )
     keys_create_parser.add_argument(
         "--scopes", action="append", default=[],
@@ -3112,6 +3187,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         metavar="SECONDS",
         help="expire the key after this many seconds (default: never)",
+    )
+    keys_create_parser.add_argument(
+        "--key-file",
+        default=None,
+        metavar="PATH",
+        help="write the new secret here with mode 0600 (required; never stdout)",
     )
     keys_list_parser = keys_sub.add_parser(
         "list", help="prefix and timestamps only, never the secret"
@@ -3130,6 +3211,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "keep the old key valid this long after the replacement is stored "
             "(default 0: revoke immediately)"
         ),
+    )
+    keys_rotate_parser.add_argument(
+        "--key-file",
+        default=None,
+        metavar="PATH",
+        help="write the replacement secret here with mode 0600 (required)",
     )
     keys_revoke_parser = keys_sub.add_parser(
         "revoke", help="revoke a key; a second revoke is a no-op"
