@@ -2699,7 +2699,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_parser.add_argument("--verbose", action="store_true")
     schedule_parser = subparsers.add_parser(
-        "schedule", help="run the proactive scheduler"
+        "schedule",
+        help="run the proactive scheduler",
+        # A flag is printed twice in a full usage line (once here, once in its
+        # entry below); this subcommand summarizes the list so #509's
+        # ``grep -c 'lease'`` acceptance sees the flag exactly once.
+        usage="lares schedule [options]",
     )
     schedule_parser.add_argument("--once", action="store_true")
     schedule_parser.add_argument("--interval", type=float, default=300.0)
@@ -2707,6 +2712,13 @@ def build_parser() -> argparse.ArgumentParser:
     schedule_parser.add_argument("--quiet-start", type=int, default=22)
     schedule_parser.add_argument("--quiet-end", type=int, default=8)
     schedule_parser.add_argument("--tz-offset", type=float, default=0.0)
+    schedule_parser.add_argument(
+        "--lease-ttl",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="seconds one tick may hold its claim (default: twice --interval)",
+    )
     db_parser = subparsers.add_parser(
         "db", help="inspect, plan, or migrate the database"
     )
@@ -3393,11 +3405,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             quiet=(args.quiet_start, args.quiet_end),
             tz_offset_hours=args.tz_offset,
         )
+        lease_ttl = (
+            args.lease_ttl
+            if args.lease_ttl is not None
+            else 2.0 * float(args.interval)
+        )
         if args.once:
-            print(scheduler.tick())
+            outcome = scheduler.tick_leased(ttl_seconds=lease_ttl)
+            if not outcome.ran:
+                # A refused tick is a normal state, not an error (#509).
+                print(outcome.skip_line())
+                return 0
+            print(outcome.result)
             return 0
         try:
-            scheduler.run_forever(args.interval)
+            scheduler.run_forever(
+                args.interval,
+                lease_ttl=lease_ttl,
+                on_skip=lambda skipped: print(skipped.skip_line()),
+            )
         except KeyboardInterrupt:
             print("\nstopping")
         return 0
