@@ -34,6 +34,14 @@ record.
   sage text tokens were raised to at least 4.5:1 on their own ground in both
   themes. No API or persistence change.
 
+- **The console has a lararium face, not a generic three-column app (#66,
+  #495)**: an altar seal in the masthead, a monogram seal and chip meta in the
+  room header, an ember strip and breathing glow in place of a progress bar, a
+  transcript rail with a diamond per turn, an archive rail with dashed
+  tombstone marks, and line art for the empty room. On a phone the composer
+  sticks to the bottom of the room. Inline SVG and CSS only: no new asset,
+  dependency or build step, and no API or persistence change.
+
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the

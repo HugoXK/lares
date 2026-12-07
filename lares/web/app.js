@@ -392,6 +392,7 @@ function renderCharacter() {
   $("#room-active").hidden = false;
   $("#lar-code").textContent = `lar ${shortId(character.id)}`;
   $("#lar-name-display").textContent = character.name;
+  $("#lar-monogram").textContent = Array.from(character.name)[0] || "·";
   $("#lar-greeting-display").textContent = character.greeting || "";
   $("#message-text").placeholder = t("composer.say", { name: character.name });
 
@@ -403,7 +404,7 @@ function renderCharacter() {
     [t("meta.opened"), date(character.created_at)],
     [t("meta.id"), character.id],
   ]) {
-    meta.append(el("span", {}, `${label} `, el("strong", { text: value })));
+    meta.append(el("span", { class: "chip" }, `${label} `, el("strong", { text: value })));
   }
 }
 
@@ -653,7 +654,7 @@ function renderMemories() {
         }),
       );
     }
-    const item = el("li", { class: "relic", dataset: { pinned: String(pinned) } },
+    const item = el("li", { class: "relic", dataset: { pinned: String(pinned), status: memory.status } },
       el("div", { class: "relic-top" },
         el("span", { class: "relic-kind", text: kindLabel(memory.kind) }),
         el("span", { text: t("relic.importance", { pct: pct(memory.importance) }) }),

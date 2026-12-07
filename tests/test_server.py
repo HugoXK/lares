@@ -1034,6 +1034,40 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertIn('id="theme-toggle"', page)
         self.assertIn('name="theme-color"', page)
 
+    def test_console_has_a_lararium_identity(self):
+        status, body, _ = self._get("/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        for needle in (
+            'class="mast-seal"',
+            'id="lar-monogram"',
+            'class="room-art"',
+        ):
+            self.assertIn(needle, page)
+
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        app = body.decode("utf-8")
+        for needle in (
+            '$("#lar-monogram").textContent',
+            'class: "chip"',
+            "status: memory.status",
+        ):
+            self.assertIn(needle, app)
+
+        status, body, _ = self._get("/assets/style.css")
+        self.assertEqual(status, 200)
+        css = body.decode("utf-8")
+        for needle in (
+            ".lar-seal",
+            ".room-meta .chip",
+            ".turn::before",
+            '.relic[data-status="tombstoned"]',
+            "@keyframes ember-breathe",
+            "position: sticky",
+        ):
+            self.assertIn(needle, css)
+
 
 class TraceParentServerTests(unittest.TestCase):
     """HTTP server spans and OTLP export at the edge."""

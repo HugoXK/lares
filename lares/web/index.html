@@ -31,6 +31,13 @@
 
 <header class="masthead">
   <div class="brand">
+    <span class="mast-seal" aria-hidden="true">
+      <svg viewBox="0 0 32 32" focusable="false">
+        <path class="seal-ring" d="M7 27V14a9 9 0 0 1 18 0v13"/>
+        <path class="seal-flame" d="M16 24c2.6-1.8 2.2-4.3.8-6.2-1 1.5-1 2.4-1.8 3.1-1.9-1.2-2.6-2.4-2.4-4.1-1.9 2.1-2.1 5.6 3.4 7.2Z"/>
+        <path class="seal-base" d="M5 27h22"/>
+      </svg>
+    </span>
     <span class="wordmark">lares</span>
     <span class="latin">dii familiares</span>
   </div>
@@ -97,6 +104,14 @@
 
   <main class="room" id="room" tabindex="-1">
     <section class="room-empty" id="room-empty">
+      <figure class="room-art" aria-hidden="true">
+        <svg viewBox="0 0 180 120" focusable="false">
+          <path class="art-arch" d="M30 110V56a60 60 0 0 1 120 0v54"/>
+          <path class="art-niche" d="M62 110V76a28 28 0 0 1 56 0v34"/>
+          <path class="art-flame" d="M90 101c8-5 7-14 3-20-3 5-3 8-6 10-6-4-8-8-8-13-6 7-7 18 11 23Z"/>
+          <path class="art-base" d="M20 110h140"/>
+        </svg>
+      </figure>
       <p class="kicker" data-i18n="room.kicker">The room</p>
       <h1 data-i18n="room.empty.title">Choose a Lar from the shelf.</h1>
       <p data-i18n="room.empty.body">A Lar keeps a conversation, a ribbon of relics, and a small fire. Nothing here is generated until you speak.</p>
@@ -104,9 +119,14 @@
 
     <section class="room-active" id="room-active" hidden>
       <header class="room-head">
-        <p class="kicker" id="lar-code"></p>
-        <h1 id="lar-name-display"></h1>
-        <p class="greeting" id="lar-greeting-display"></p>
+        <div class="room-identity">
+          <span class="lar-seal" aria-hidden="true"><span id="lar-monogram"></span></span>
+          <div class="room-title">
+            <p class="kicker" id="lar-code"></p>
+            <h1 id="lar-name-display"></h1>
+            <p class="greeting" id="lar-greeting-display"></p>
+          </div>
+        </div>
         <div class="room-meta" id="room-meta"></div>
         <div class="room-controls">
           <button type="button" class="primary" id="start-conversation" data-i18n="room.open">Open a conversation</button>
