@@ -2069,10 +2069,44 @@ def _memory_bulk(args: argparse.Namespace) -> int:
     from .config import Config
     from .errors import LaresError
     from .factory import build_app
+    from .service import BULK_MAX_IDS
 
     config = Config.from_env()
     app = build_app(config)
     try:
+        if args.preview and args.confirm:
+            print(
+                "error: --preview and --confirm are mutually exclusive",
+                file=sys.stderr,
+            )
+            return 2
+        # The bound is a client-side copy of the server constant (BULK_MAX_IDS
+        # in service.py): the CLI refuses an oversized call before it is sent.
+        # --max-ids may tighten that bound but never raises it: a larger flag
+        # is clamped, so the effective ceiling is always min(N, BULK_MAX_IDS)
+        # (#467).
+        requested = BULK_MAX_IDS if args.max_ids is None else args.max_ids
+        if requested < 1:
+            print("error: --max-ids must be at least 1", file=sys.stderr)
+            return 2
+        max_ids = min(requested, BULK_MAX_IDS)
+        named = args.ids or []
+        if isinstance(named, str):
+            named = named.split(",")
+        named = [item for item in named if str(item).strip()]
+        if len(named) > max_ids:
+            clamped = (
+                "; --max-ids {} clamped to the server bound".format(requested)
+                if requested > BULK_MAX_IDS
+                else ""
+            )
+            print(
+                "error: {} ids exceeds --max-ids {} (server bound: {}){}".format(
+                    len(named), max_ids, BULK_MAX_IDS, clamped
+                ),
+                file=sys.stderr,
+            )
+            return 2
         if args.confirm:
             token = args.confirm
             if args.patch_file:
@@ -2095,10 +2129,17 @@ def _memory_bulk(args: argparse.Namespace) -> int:
                 if error.status == 409 or error.code == "preview_stale":
                     return 3
                 return 4
+            rows = result["results"]
+            # A row can come back as something other than applied: a replayed
+            # delete converges to ``not_found``, and a row outside the caller's
+            # scope is reported rather than written. Exit 0 there would tell the
+            # operator work happened when none did (#467).
+            unapplied = [
+                row for row in rows if row["status"] not in ("updated", "deleted")
+            ]
             if args.json:
                 print(json.dumps(result, sort_keys=True))
             else:
-                rows = result["results"]
                 for row in rows:
                     print("{}: {}".format(row["id"], row["status"]))
                 print("token consumed: yes")
@@ -2114,6 +2155,14 @@ def _memory_bulk(args: argparse.Namespace) -> int:
                     )
                 elif result.get("undo_token"):
                     print("undo token: " + result["undo_token"])
+            if unapplied:
+                print(
+                    "error: {} of {} rows were not applied".format(
+                        len(unapplied), len(rows)
+                    ),
+                    file=sys.stderr,
+                )
+                return 5
             return 0
 
         if args.patch_file:
@@ -2792,7 +2841,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--ids", default=None, help="comma-separated memory ids to preview"
     )
     memory_bulk_parser.add_argument(
-        "--confirm", default=None, metavar="TOKEN", help="apply this preview token"
+        "--preview",
+        action="store_true",
+        help="preview only, never write (the default when --confirm is absent)",
+    )
+    memory_bulk_parser.add_argument(
+        "--max-ids",
+        dest="max_ids",
+        type=int,
+        default=400,
+        metavar="N",
+        help=(
+            "refuse a call naming more than N ids (default: 400, the server "
+            "bound; a larger N is clamped to 400, never raised above it)"
+        ),
+    )
+    memory_bulk_parser.add_argument(
+        "--confirm",
+        default=None,
+        metavar="TOKEN",
+        help=(
+            "apply this preview token; the command exits 5 when any named id "
+            "comes back as anything other than updated or deleted"
+        ),
     )
     memory_bulk_parser.add_argument("--json", action="store_true")
 
