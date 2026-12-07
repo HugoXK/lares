@@ -918,6 +918,15 @@ every span attribute and preview. A JSON array (rather than a comma-separated
 string) keeps a pattern such as `\\d{2,3}` in one piece; invalid JSON or an
 invalid regex fails startup instead of redacting nothing.
 
+An MCP `tools/call` is its own provenance row: `mcp.request` is the root,
+`tool.call` is its child, and the tool's retrieval or write is a child of the
+tool span. A caller may send a `traceparent` beside `arguments` or in `_meta`
+to join its own trace, and the result returns `_meta.trace_id`, `span_id`,
+`turn_id`, and `traceparent`. The tool span stores the tool name, argument key
+names, a SHA-256 argument digest, and a bounded redacted `key=value` preview;
+raw arguments are never stored. The preview is local-only: it is not in the
+default OTLP allowlist. See `docs/MCP.md`.
+
 Async extraction runs after the HTTP span closed. It starts a linked collector
 with the recorded trace id and the same `<conversation_id>:<turn>` id, then
 merges by span id inside the adapter's lock or transaction, so the extraction

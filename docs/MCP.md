@@ -158,12 +158,46 @@ Input schema: `character_id` (string, required). Calls
   returns `-32002` and does not reveal whether the character exists.
 - The server does not implement resource templates, writes, or subscriptions.
 
+## Tracing
+
+Each `tools/call` writes one local provenance row rooted at `mcp.request`, with
+a `tool.call` child and the `memory.retrieve` or `memory.write` span the tool
+performs through the service layer. The call is a provenance unit of its own;
+it does not pretend to be a chat turn, so `lares audit traces` counts it under
+`tool_calls` and keeps it out of chat coverage.
+
+```bash
+lares trace show mcp:6f2c...          # the turn_id from the result
+lares trace show mcp:6f2c... --json
+```
+
+A caller can join its own trace by sending a W3C `traceparent` either beside
+`arguments` or in `_meta`. The result carries the stable ids back:
+
+```json
+"_meta": {
+  "trace_id": "0123456789abcdef0123456789abcdef",
+  "span_id": "89abcdef01234567",
+  "turn_id": "mcp:6f2c...",
+  "traceparent": "00-0123456789abcdef0123456789abcdef-89abcdef01234567-01"
+}
+```
+
+Raw tool arguments never enter a span. The `tool.call` span stores the tool
+name, the argument key names, a SHA-256 argument digest, and a bounded
+`key=value` preview that passes through the same redactor as prompts (emails,
+bearer/API keys, AWS keys, phone-shaped numbers, and configured patterns).
+`tool.argument_preview` is local-only; it is not in the default OTLP export
+allowlist. The `LARES_OTLP_ENDPOINT` mirror is opt-in and best-effort: an
+exporter that cannot start or a collector that rejects a payload never changes
+the tool result or removes the local trace.
+
 ## Audit
 
 Every executed tool call appends one `mcp.tool.called` event with `tool`,
-`tenant_id`, `user_id`, `latency_ms`, `result_count`, `ok`, and either
-`decision_id` or `error_code`. Refused and failed calls are recorded too. The
-event holds no query text or memory text.
+`tenant_id`, `user_id`, `latency_ms`, `result_count`, `ok`, `trace_id`, and
+either `decision_id` or `error_code`. Refused and failed calls are recorded too.
+The event holds no query text or memory text.
 
 ```bash
 lares audit mcp                 # human table
