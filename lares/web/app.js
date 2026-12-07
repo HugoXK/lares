@@ -715,7 +715,8 @@ async function sendTurn(conversationId, text) {
   let donePayload = null;
   try {
     let streamed = false;
-    let sawEvent = false;
+    let sawChunk = false;
+    let sawError = false;
     if (typeof fetch === "function" && typeof ReadableStream === "function") {
       try {
         const headers = { accept: "text/event-stream", "content-type": "application/json" };
@@ -754,8 +755,8 @@ async function sendTurn(conversationId, text) {
           throw new ApiError("Streaming is unavailable in this browser.", 502);
         }
         await readEventStream(response.body, (event, data) => {
-          sawEvent = true;
           if (event === "chunk") {
+            sawChunk = true;
             const node = pending.querySelector(".turn-text");
             if (node.textContent === "…") node.textContent = "";
             node.textContent += data.text || "";
@@ -764,6 +765,7 @@ async function sendTurn(conversationId, text) {
             donePayload = data;
             rememberTurn(conversationId, data);
           } else if (event === "error") {
+            sawError = true;
             throw new ApiError(data.message || "The reply stream failed.", 502, data);
           }
         });
@@ -772,9 +774,10 @@ async function sendTurn(conversationId, text) {
       } catch (error) {
         if (error.name === "AbortError" || error.status === 401) throw error;
         // Once a chunk arrived the turn is partly on screen, so retrying would
-        // duplicate it. Before the first frame nothing was shown: fall back to
-        // the blocking route so the turn still completes.
-        if (sawEvent) throw error;
+        // duplicate it. A server-sent ``error`` is a verdict, not a transport
+        // failure. Otherwise nothing was shown yet: fall back to the blocking
+        // route so the turn still completes.
+        if (sawChunk || sawError) throw error;
       }
     }
     if (!streamed) {
