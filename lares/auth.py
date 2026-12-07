@@ -259,20 +259,28 @@ def authenticate(
 
     Returns a principal dict when a token is configured and valid, ``None`` when
     authentication is disabled (no static token, signing secret, OIDC verifier
-    or API-key store). HMAC session tokens start with ``v1.``; a ``lares_``
+    or API-key store). A ``lares_`` key presented to a deployment that cannot
+    authenticate it is refused by name rather than served as the local admin:
+    showing a credential must never buy *less* identity than showing nothing. HMAC session tokens start with ``v1.``; a ``lares_``
     token is resolved through ``api_key_store``; other tokens go to the OIDC
     verifier when one is configured.
     """
 
+    token = bearer_token(headers)
     if (
         not static_token
         and not auth_secret
         and oidc_verifier is None
         and api_key_store is None
     ):
+        if token is not None and token.startswith(apikeys.KEY_PREFIX):
+            raise Unauthorized(
+                "this deployment cannot authenticate %s keys: it has no "
+                "api_keys store (in-memory repositories do not keep keys)"
+                % apikeys.KEY_PREFIX
+            )
         return None
 
-    token = bearer_token(headers)
     if not token:
         raise Unauthorized("missing bearer token")
 

@@ -171,12 +171,22 @@ class ServeAuthTests(unittest.TestCase):
         self.assertEqual(status, 401, payload)
         self.assertEqual(payload["error"]["code"], "invalid_key")
 
-    def test_a_key_presented_to_a_deployment_without_a_key_store_stays_local(self):
-        # The OpenAI SDK always sends a bearer token; a local deployment that
-        # never minted a key keeps answering it as the local admin, which is
-        # what `test_openai_compat`'s SDK roundtrip relies on.
+    def test_a_key_presented_to_a_deployment_without_a_key_store_is_refused(self):
+        # The silent downgrade was worse than not implementing keys: showing a
+        # credential bought *less* identity than showing nothing, because a
+        # `lares_` token to an in-memory deployment fell through to anonymous
+        # local admin. `lares-local` (which `test_openai_compat`'s SDK sends) is
+        # not a key, so the SDK roundtrip is untouched.
         app = App()
         character = app.create_character(dict(CHARACTER))
+        status, payload = app.dispatch(
+            "GET",
+            "/v1/characters/%s/memories" % character["id"],
+            headers={"Authorization": "Bearer lares_abc_def"},
+        )
+        self.assertEqual(status, 401, payload)
+        self.assertIn("cannot authenticate lares_ keys", payload["error"]["message"])
+
         status, payload = app.dispatch(
             "GET",
             "/v1/characters/%s/memories" % character["id"],
@@ -234,6 +244,75 @@ class ServeAuthTests(unittest.TestCase):
         self.assertIsNone(self.stored(record["key_prefix"])["last_used_at"])
         self.assertEqual(self.memories(token)[0], 200)
         self.assertIsNotNone(self.stored(record["key_prefix"])["last_used_at"])
+
+    def test_last_used_is_written_once_per_minute_per_key(self):
+        token, record = self.mint("memory:read")
+        now = [1000.0]
+        with mock.patch("lares.service.time.monotonic", side_effect=lambda: now[0]):
+            with mock.patch("lares.service.touch_last_used") as stamp:
+                self.assertEqual(self.memories(token)[0], 200)
+                now[0] = 1030.0
+                self.assertEqual(self.memories(token)[0], 200)
+                self.assertEqual(stamp.call_count, 1)
+
+                now[0] = 1061.0
+                self.assertEqual(self.memories(token)[0], 200)
+                self.assertEqual(stamp.call_count, 2)
+
+            # The real writer runs inside the same mocked clock: mixing a mocked
+            # stamp with the process clock is what made this assertion depend on
+            # the host's uptime instead of on the throttle.
+            now[0] = 1122.0
+            self.assertEqual(self.memories(token)[0], 200)
+            self.assertIsNotNone(self.stored(record["key_prefix"])["last_used_at"])
+
+    def test_a_backwards_clock_step_writes_instead_of_suppressing(self):
+        token, _record = self.mint("memory:read")
+        now = [5000.0]
+        with mock.patch("lares.service.time.monotonic", side_effect=lambda: now[0]):
+            with mock.patch("lares.service.touch_last_used") as stamp:
+                self.assertEqual(self.memories(token)[0], 200)
+                now[0] = 10.0  # a different clock domain, not 4990s of silence
+                self.assertEqual(self.memories(token)[0], 200)
+                self.assertEqual(stamp.call_count, 2)
+
+    def test_a_key_in_the_query_string_is_a_named_400(self):
+        token, _record = self.mint("memory:read")
+        path = "/v1/characters/%s/memories" % self.character["id"]
+        status, payload = self.request("GET", path + "?token=" + token)
+        self.assertEqual(status, 400, payload)
+        self.assertIn("key_in_query_string", payload["error"]["message"])
+
+        for name in ("api_key", "key"):
+            status, payload = self.request("GET", path + "?%s=%s" % (name, token))
+            self.assertEqual(status, 400, payload)
+
+        self.assertEqual(self.request("GET", path + "?token=" + token, token=token)[0], 200)
+
+    def test_the_http_surface_has_no_key_management_route(self):
+        """A management route without its own auth is a hole in the future.
+
+        `#7` ruling 2: keys are minted, rotated and revoked by the CLI, which
+        already holds the database. The HTTP surface has none of that, and this
+        guard fails the day someone adds one before deciding who may call it.
+        """
+
+        with open(
+            os.path.join(os.path.dirname(__file__), "..", "lares", "openapi.json"),
+            encoding="utf-8",
+        ) as handle:
+            spec = json.load(handle)
+        offenders = [
+            path
+            for path in spec["paths"]
+            if "key" in path.lower() or "apikey" in path.lower()
+        ]
+        self.assertEqual(offenders, [], offenders)
+        for path, operations in spec["paths"].items():
+            for method, operation in operations.items():
+                text = json.dumps(operation).lower()
+                self.assertNotIn("api key management", text, path)
+                self.assertNotIn("mint an api key", text, path)
 
     def test_the_audit_event_names_the_key_and_never_the_secret(self):
         token, record = self.mint("memory:read")

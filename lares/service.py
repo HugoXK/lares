@@ -588,6 +588,30 @@ def _bearer_token(headers: Mapping[str, str]) -> Optional[str]:
     return None
 
 
+KEY_QUERY_PARAMS = ("token", "api_key", "key")
+KEY_USE_STAMP_SECONDS = 60.0
+
+
+def _refuse_key_in_query_string(
+    headers: Mapping[str, str], query: Mapping[str, Any]
+) -> None:
+    """Refuse a key pasted into the URL, by name (#7).
+
+    Reading only the header made this a 401 "missing bearer token", which is
+    the right outcome with a misleading cause: the caller did present a key,
+    the request just carried it somewhere it gets logged, cached and shared.
+    A named 400 tells them that, and keeps the URL out of the credential path.
+    """
+
+    if any(name in query for name in KEY_QUERY_PARAMS):
+        if _bearer_token(headers) is not None:
+            return
+        raise BadRequest(
+            "key_in_query_string: API keys go in the Authorization header, "
+            "never in the query string"
+        )
+
+
 def _presents_api_key(headers: Mapping[str, str]) -> bool:
     """Whether the request presents a ``lares_`` key rather than no credential."""
 
@@ -3137,8 +3161,33 @@ class App:
             require_scope(scope)
         self._record_key_use(principal)
 
+    def _key_use_is_fresh(self, record: Mapping[str, Any]) -> bool:
+        """Whether this key's last-used stamp is older than the window (#7)."""
+
+        stamps = getattr(self, "_key_use_stamps", None)
+        if stamps is None:
+            stamps = {}
+            self._key_use_stamps = stamps
+        stamp_key = "%s:%s" % (record["tenant_id"], record["id"])
+        now = time.monotonic()
+        previous = stamps.get(stamp_key)
+        # A backwards step means the stored stamp came from a different clock
+        # domain (a test double, or an attribute reused after a restart). Honour
+        # the write rather than suppressing it until the real clock catches up.
+        elapsed = None if previous is None else now - previous
+        if elapsed is not None and 0 <= elapsed < KEY_USE_STAMP_SECONDS:
+            return False
+        stamps[stamp_key] = now
+        return True
+
     def _record_key_use(self, principal: Mapping[str, Any]) -> None:
-        """Stamp the successful use; the event carries identity, no secret."""
+        """Stamp the successful use; the event carries identity, no secret.
+
+        The stamp is throttled to one write per key per minute (#7): charging a
+        row update to every authorised request turns a read-mostly service into
+        a write-heavy one and exhausts the connection pool for no information —
+        a key used 60 times in a minute is in use either way.
+        """
 
         record = {
             "id": principal.get("key_id"),
@@ -3147,11 +3196,12 @@ class App:
             "scopes": list(principal.get("scopes") or ()),
             "name": None,
         }
-        touch_last_used(
-            self.repo,
-            tenant_id=record["tenant_id"],
-            key_id=str(record["id"]),
-        )
+        if self._key_use_is_fresh(record):
+            touch_last_used(
+                self.repo,
+                tenant_id=record["tenant_id"],
+                key_id=str(record["id"]),
+            )
         self.repo.append_event(apikeys.audit_event("used", record))
 
     def stream_message(
@@ -6746,6 +6796,8 @@ class App:
 
         principal_token = None
         try:
+            if parts not in (["health"], ["ready"], ["metrics"], ["openapi.json"]):
+                _refuse_key_in_query_string(headers, query)
             if parsed.path == "/v1/auth/session":
                 if headers.get("Authorization") or headers.get("authorization"):
                     principal = self._authenticate(headers)
