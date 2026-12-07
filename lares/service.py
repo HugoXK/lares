@@ -140,6 +140,7 @@ from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import PersonaSpec, score_reply
+from .planner import plan as plan_proactive
 from .proactive import Candidate
 from .proactive import select as select_proactive
 from .proactive import utility as candidate_utility
@@ -6170,14 +6171,53 @@ class App:
         user_id = payload.get("user_id")
         if character_id and current_principal():
             self._require_character(str(character_id))
+
+        # P34a: a selected send is composed from one relic the caller already
+        # has, and the plan is recorded with the decision so the row explains
+        # the text, the ids it came from, and why this candidate won. The
+        # planner is pure; it makes no model call, and an empty or exhausted
+        # candidate set records `no_send` instead of inventing content.
+        planned = None
+        if selected and character_id:
+            recent_messages = payload.get("recent_messages") or []
+            if not isinstance(recent_messages, list):
+                recent_messages = []
+            recent_sends = [
+                row
+                for row in self.repo.list_proactive(str(character_id), 100)
+                if row.get("kind") == "send"
+            ]
+            planned = plan_proactive(
+                {
+                    "selected": [asdict(candidate) for candidate in selected],
+                    "recent_sends": recent_sends,
+                },
+                self.repo.list_memories(str(character_id)),
+                recent_messages,
+                str(payload.get("channel") or "inbox"),
+                now=now,
+            )
+            result["planned"] = asdict(planned)
+
         if character_id and user_id:
+            recorded = {"candidates": len(candidates)}
+            if planned is not None:
+                recorded.update(
+                    {
+                        "text": planned.text,
+                        "memory_ids": list(planned.memory_ids),
+                        "reason_code": planned.reason_code,
+                        "format": planned.format,
+                        "subject": planned.subject,
+                    }
+                )
             self.repo.append_proactive(
                 {
                     "id": "pro_" + uuid.uuid4().hex[:16],
                     "character_id": character_id,
                     "user_id": user_id,
                     "kind": "decision",
-                    "payload": {"candidates": len(candidates)},
+                    "payload": recorded,
                     "decision": result,
                     "created_at": now,
                 }
