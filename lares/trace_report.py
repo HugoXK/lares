@@ -14,7 +14,7 @@ import json
 import time
 from typing import Any, Dict, List, Mapping, Optional
 
-from .tracing import MODEL_SPANS, REQUIRED_CHAT_SPANS
+from .tracing import MCP_ROOT_SPAN, MODEL_SPANS, REQUIRED_CHAT_SPANS
 
 REQUIRED = REQUIRED_CHAT_SPANS
 
@@ -55,6 +55,7 @@ def build_trace_audit(
     complete = 0
     bypassed = 0
     proactive = 0
+    tool_calls = 0
     expired = 0
 
     for row in rows:
@@ -66,6 +67,10 @@ def build_trace_audit(
             bypassed += 1
         elif "proactive.decide" in names and "chat.turn" not in names:
             proactive += 1
+        elif (
+            "tool.call" in names or MCP_ROOT_SPAN in names
+        ) and "chat.turn" not in names:
+            tool_calls += 1
         elif "chat.turn" not in names:
             orphaned.append(str(row.get("turn_id")))
         else:
@@ -80,13 +85,14 @@ def build_trace_audit(
             expired += 1
 
     total = len(rows)
-    measured = max(0, total - bypassed - proactive)
+    measured = max(0, total - bypassed - proactive - tool_calls)
     return {
         "turns": total,
         "complete": complete,
         "coverage": round(complete / measured, 4) if measured else 1.0,
         "safety_bypass": bypassed,
         "proactive": proactive,
+        "tool_calls": tool_calls,
         "errors": errors,
         "missing_spans": missing_counts,
         "orphaned_extraction": sorted(orphaned),
@@ -107,6 +113,7 @@ def render_trace_audit(
         f"({float(audit.get('coverage') or 0) * 100:.1f}%)",
         f"bypass      {audit.get('safety_bypass', 0)} safety turn(s)",
         f"proactive   {audit.get('proactive', 0)} decision(s)",
+        f"tools       {audit.get('tool_calls', 0)} MCP tool call(s)",
         f"errors      {audit.get('errors', 0)}",
         f"retention   {audit.get('retention_lag', 0)} row(s) older than "
         f"{audit.get('retention_days')} days",

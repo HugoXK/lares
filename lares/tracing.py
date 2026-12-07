@@ -82,6 +82,12 @@ REQUIRED_CHAT_SPANS = (
 )
 MODEL_SPANS = ("model.call", "model.stream")
 
+# An MCP tool call is its own provenance unit: the request root owns the
+# ``tool.call`` child, which in turn owns the retrieval or write spans the tool
+# performs through the service layer.
+MCP_ROOT_SPAN = "mcp.request"
+TOOL_SPAN = "tool.call"
+
 
 @dataclass(frozen=True)
 class TraceContext:
@@ -232,8 +238,23 @@ def redact_identifier(value: str) -> str:
     return text
 
 
+def _safe_redact(value: str) -> str:
+    """Redaction is a privacy boundary: if it fails, never pass text through.
+
+    ``configure_redaction`` validates operator patterns at startup, but a
+    replacement can still fail on an unusual string at runtime. Turning that
+    into ``[redaction-failed]`` keeps a span write from breaking the turn it
+    observes and, more importantly, never exports the unredacted value.
+    """
+
+    try:
+        return redact_text(value)
+    except Exception:
+        return "[redaction-failed]"
+
+
 def _clean_key(value: Any) -> str:
-    return redact_text(str(value))[:64]
+    return _safe_redact(str(value))[:64]
 
 
 def _clean_value(value: Any, depth: int = 0, key: Any = None) -> Any:
@@ -241,10 +262,13 @@ def _clean_value(value: Any, depth: int = 0, key: Any = None) -> Any:
         return value
     if isinstance(value, str):
         if key is not None and is_identifier_key(str(key)):
-            return redact_identifier(value)[:MAX_ATTRIBUTE_LENGTH]
-        return redact_text(value)[:MAX_ATTRIBUTE_LENGTH]
+            try:
+                return redact_identifier(value)[:MAX_ATTRIBUTE_LENGTH]
+            except Exception:
+                return "[redaction-failed]"
+        return _safe_redact(value)[:MAX_ATTRIBUTE_LENGTH]
     if depth >= 2:
-        return redact_text(str(value))[:MAX_ATTRIBUTE_LENGTH]
+        return _safe_redact(str(value))[:MAX_ATTRIBUTE_LENGTH]
     if isinstance(value, (list, tuple)):
         return [
             _clean_value(item, depth + 1, key)
@@ -257,7 +281,7 @@ def _clean_value(value: Any, depth: int = 0, key: Any = None) -> Any:
                 item, depth + 1, nested_key
             )
         return cleaned
-    return redact_text(str(value))[:MAX_ATTRIBUTE_LENGTH]
+    return _safe_redact(str(value))[:MAX_ATTRIBUTE_LENGTH]
 
 
 def clean_attributes(attributes: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -269,6 +293,80 @@ def clean_attributes(attributes: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
             continue
         cleaned[_clean_key(key)] = _clean_value(value, key=key)
     return cleaned
+
+
+def canonical_digest(value: Any) -> str:
+    """A stable SHA-256 over a JSON value, used instead of raw arguments."""
+
+    canonical = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def redact_arguments(
+    arguments: Optional[Mapping[str, Any]],
+    limit: int = PROMPT_PREVIEW_CHARS,
+) -> str:
+    """A bounded, redacted ``key=value`` summary of tool arguments.
+
+    This is the only place argument values enter a trace, and every key and
+    value passes through the same redactor as prompts. The summary stays local:
+    ``tool.argument_preview`` is not in the default OTLP allowlist.
+    """
+
+    if not arguments:
+        return ""
+    parts: List[str] = []
+    for key, value in list(arguments.items())[:MAX_ATTRIBUTES]:
+        if isinstance(value, str):
+            rendered = value
+        else:
+            try:
+                rendered = json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                    separators=(",", ":"),
+                )
+            except (TypeError, ValueError):
+                rendered = str(value)
+        parts.append(
+            "{}={}".format(_safe_redact(str(key)), _safe_redact(rendered))
+        )
+    return " | ".join(parts)[: max(0, limit)]
+
+
+def tool_attributes(
+    name: str,
+    arguments: Optional[Mapping[str, Any]] = None,
+    **extra: Any,
+) -> Dict[str, Any]:
+    """Attributes for one ``tool.call`` span.
+
+    Raw arguments never enter a span. The caller gets the redacted tool name,
+    the argument keys, a SHA-256 digest, and a bounded redacted preview; the
+    preview is local-only because it is not part of the default export
+    allowlist.
+    """
+
+    payload: Dict[str, Any] = {
+        "tool.name": _safe_redact(str(name))[:80],
+        "tool.argument_hash": canonical_digest(arguments or {}),
+        "tool.argument_keys": sorted(
+            {_safe_redact(str(key))[:64] for key in (arguments or {})}
+        )[:MAX_LIST_ITEMS],
+    }
+    preview = redact_arguments(arguments)
+    if preview:
+        payload["tool.argument_preview"] = preview
+    payload.update(extra)
+    return clean_attributes(payload)
 
 
 def prompt_digest(messages: Sequence[Mapping[str, Any]]) -> str:
@@ -287,7 +385,7 @@ def prompt_preview(
     for message in messages:
         role = str(message.get("role") or "")
         content = str(message.get("content") or "")
-        parts.append(f"{role}: {redact_text(content)}")
+        parts.append(f"{role}: {_safe_redact(content)}")
     return " | ".join(parts)[: max(0, limit)]
 
 
@@ -458,6 +556,8 @@ class TraceCollector:
                     "extract.run",
                     "proactive.decide",
                     "http.request",
+                    MCP_ROOT_SPAN,
+                    TOOL_SPAN,
                 )
                 and span["status"] == "ok"
                 and span["duration_ms"] < SLOW_SPAN_MS
@@ -479,6 +579,8 @@ class TraceCollector:
                     "extract.run",
                     "proactive.decide",
                     "http.request",
+                    MCP_ROOT_SPAN,
+                    TOOL_SPAN,
                 )
             ]
             if not candidates:
