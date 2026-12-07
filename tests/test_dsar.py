@@ -872,3 +872,70 @@ class DsarShareExportTests(unittest.TestCase):
         self.assertEqual(len(named), 1)
         self.assertEqual(named[0]["direction"], "granted_to_subject")
         self.assertEqual(named[0]["memory_id"], "mem-foreign")
+
+
+class DsarEraseShareTests(unittest.TestCase):
+    """#462's behaviour, pinned: erase clears grants on both sides, and keeps
+    somebody else's."""
+
+    def setUp(self):
+        from lares.memory import new_memory
+
+        self.repo = InMemoryRepository()
+        self.app, self.character = make_app(self.repo)
+        self.new_memory = new_memory
+        self.repo.save_memory(
+            new_memory(
+                "fact",
+                "the subject's own relic",
+                id="mem-subject",
+                meta={"scope": "user_profile", "user_id": "u-1"},
+            )
+        )
+        self.repo.save_memory(
+            new_memory(
+                "fact",
+                "another subject's relic",
+                id="mem-other",
+                meta={"scope": "user_profile", "user_id": "u-2"},
+            )
+        )
+
+    def test_erase_removes_the_subjects_grants_and_grants_over_their_relics(self):
+        self.repo.grant_share(
+            tenant_id="default",
+            memory_id="mem-subject",
+            grantee_kind="character",
+            grantee_id=self.character["id"],
+            granted_by="u-1",
+        )
+        self.repo.grant_share(
+            tenant_id="default",
+            memory_id="mem-other",
+            grantee_kind="user",
+            grantee_id="u-1",
+            granted_by="u-2",
+        )
+        self.app.dsar_erase("u-1")
+
+        rows = self.repo.list_shares(tenant_id="default", include_revoked=True)
+        self.assertEqual(
+            [row for row in rows if row["memory_id"] == "mem-subject"], []
+        )
+        self.assertEqual([row for row in rows if row["grantee_id"] == "u-1"], [])
+
+    def test_erase_leaves_another_subjects_grants_intact(self):
+        self.repo.grant_share(
+            tenant_id="default",
+            memory_id="mem-other",
+            grantee_kind="character",
+            grantee_id=self.character["id"],
+            granted_by="u-2",
+        )
+        self.app.dsar_erase("u-1")
+
+        rows = self.repo.list_shares(tenant_id="default", include_revoked=True)
+        self.assertEqual(
+            [(row["memory_id"], row["granted_by"]) for row in rows],
+            [("mem-other", "u-2")],
+        )
