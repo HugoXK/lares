@@ -1,3 +1,5 @@
+import { applyChrome, formatDate, formatStamp, getLocale, plural, setLocale, t } from "./i18n.js";
+
 const $ = (selector, root = document) => root.querySelector(selector);
 
 function el(tag, attrs = {}, ...children) {
@@ -77,7 +79,7 @@ async function api(path, options = {}) {
   });
   if (response.status === 401) {
     setAccessOpen(true);
-    throw new ApiError("The gateway needs a bearer token.", 401);
+    throw new ApiError(t("err.token"), 401);
   }
   const text = await response.text();
   let payload = null;
@@ -89,7 +91,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const error = payload && typeof payload === "object" ? payload.error : null;
     throw new ApiError(
-      (error && (error.message || error.code)) || `Request failed (${response.status})`,
+      (error && (error.message || error.code)) || t("err.request", { status: response.status }),
       response.status,
       payload,
     );
@@ -99,25 +101,8 @@ async function api(path, options = {}) {
 
 /* ---------------------------------------------------------------- format */
 
-const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
-const stampFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-
-function toDate(value) {
-  if (typeof value === "number" && Number.isFinite(value) && value < 1e12) {
-    return new Date(value * 1000);
-  }
-  return new Date(value);
-}
-
-function date(value) {
-  const parsed = toDate(value);
-  return Number.isNaN(parsed.getTime()) ? "—" : dateFmt.format(parsed);
-}
-
-function stamp(value) {
-  const parsed = toDate(value);
-  return Number.isNaN(parsed.getTime()) ? "—" : stampFmt.format(parsed);
-}
+const date = (value) => formatDate(value);
+const stamp = (value) => formatStamp(value);
 
 function pct(value) {
   return typeof value === "number" && Number.isFinite(value) ? `${Math.round(value * 100)}%` : "—";
@@ -127,8 +112,26 @@ function shortId(id) {
   return String(id || "").replace(/^lar_|^conv_|^mem_|^msg_/, "").slice(0, 6);
 }
 
-function plural(count, one, many) {
-  return `${count} ${count === 1 ? one : many}`;
+/* Service values are stable tokens, not copy. Translate a known one and keep
+   an unknown one visible instead of hiding the record. */
+function statusLabel(status) {
+  const key = `status.${status || "active"}`;
+  const text = t(key);
+  return text === key ? String(status || "") : text;
+}
+
+function kindLabel(kind) {
+  const key = `memory.${kind}`;
+  const text = t(key);
+  return text === key ? String(kind || "") : text;
+}
+
+/* A screening verdict is a service token (block/support/yes), never prose;
+   translate the known ones and keep an unknown one visible. */
+function screenLabel(action) {
+  const key = `screen.${action || "yes"}`;
+  const text = t(key);
+  return text === key ? String(action || "") : text;
 }
 
 const statusNode = $("#lar-note");
@@ -139,6 +142,32 @@ function say(node, text, { error = false } = {}) {
   clear(node);
   node.dataset.error = error ? "true" : "false";
   if (text) node.textContent = text;
+}
+
+/* ---------------------------------------------------------------- locale */
+
+for (const button of document.querySelectorAll("[data-locale]")) {
+  button.addEventListener("click", () => {
+    if (button.dataset.locale === getLocale()) return;
+    setLocale(button.dataset.locale);
+    repaint();
+  });
+}
+
+/* Everything the page derives from the language — dates, counts, the labels
+   inside a rendered list — is rebuilt in place; the choice itself is stored by
+   the i18n module. */
+function repaint() {
+  renderShelf();
+  if (state.character) renderCharacter();
+  renderConversationSelect();
+  renderBranchSelect();
+  renderMessages();
+  renderMemories();
+  renderHearth();
+  say(statusNode, "");
+  say(roomNote, "");
+  say(hearthNote, "");
 }
 
 /* ---------------------------------------------------------------- access */
@@ -161,14 +190,14 @@ $("#token-form").addEventListener("submit", (event) => {
   putToken(token, $("#token-remember").checked);
   $("#token").value = "";
   setAccessOpen(false);
-  say(roomNote, "Token stored for this tab.");
+  say(roomNote, t("note.token.stored"));
   reload();
 });
 
 $("#token-clear").addEventListener("click", () => {
   sessionStorage.removeItem(STORE.token);
   localStorage.removeItem(STORE.token);
-  say(roomNote, "Token cleared from this browser.");
+  say(roomNote, t("note.token.cleared"));
 });
 
 /* ------------------------------------------------------------------ new */
@@ -185,7 +214,7 @@ $("#lar-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const name = $("#lar-name-input").value.trim();
   if (!name) {
-    say(statusNode, "A Lar needs a name.", { error: true });
+    say(statusNode, t("note.name.required"), { error: true });
     $("#lar-name-input").focus();
     return;
   }
@@ -208,10 +237,10 @@ $("#lar-form").addEventListener("submit", async (event) => {
 
   const button = $("#create-lar");
   button.disabled = true;
-  say(statusNode, "Setting the Lar…");
+  say(statusNode, t("note.lar.setting"));
   try {
     const created = await api("/v1/characters", { method: "POST", body });
-    say(statusNode, `${created.name} opened a niche.`);
+    say(statusNode, t("note.lar.opened", { name: created.name }));
     $("#lar-form").reset();
     newLar.hidden = true;
     $("#new-lar-toggle").setAttribute("aria-expanded", "false");
@@ -249,16 +278,15 @@ function renderShelf() {
           type: "button",
           class: "niche",
           "aria-current": active ? "true" : "false",
-          "aria-label": `${character.name}, ${plural(character.canon_count, "canon entry", "canon entries")}${issues ? `, ${plural(issues, "issue", "issues")}` : ""}`,
           onclick: () => selectCharacter(character.id),
         },
           el("span", { class: "niche-name", text: character.name }),
-          el("span", { class: "niche-greeting", text: character.greeting || "No greeting recorded." }),
+          el("span", { class: "niche-greeting", text: character.greeting || t("shelf.no.greeting") }),
           el("span", { class: "niche-foot" },
-            el("span", { text: `${plural(character.canon_count, "canon", "canon")}` }),
+            el("span", { text: plural(character.canon_count, "canon") }),
             issues
-              ? el("span", { class: "spec-warn", text: `${issues} issue${issues === 1 ? "" : "s"}` })
-              : el("span", { text: "kept" }),
+              ? el("span", { class: "spec-warn", text: plural(issues, "spec.issue") })
+              : el("span", { text: t("shelf.kept") }),
           ),
         ),
       ),
@@ -286,7 +314,7 @@ function readHash() {
 }
 
 async function selectCharacter(id, { silent = false, conversationHint = null } = {}) {
-  if (!silent) say(roomNote, "Opening the room…");
+  if (!silent) say(roomNote, t("note.room.opening"));
   try {
     const [character, conversations] = await Promise.all([
       api(`/v1/characters/${encodeURIComponent(id)}`),
@@ -329,14 +357,15 @@ function renderCharacter() {
   $("#lar-code").textContent = `lar ${shortId(character.id)}`;
   $("#lar-name-display").textContent = character.name;
   $("#lar-greeting-display").textContent = character.greeting || "";
-  $("#message-text").placeholder = `Say something to ${character.name}…`;
+  $("#message-text").placeholder = t("composer.say", { name: character.name });
 
   const meta = clear($("#room-meta"));
+  const issues = (character.spec_issues || []).length;
   for (const [label, value] of [
-    ["canon", String(character.canon_count)],
-    ["spec", (character.spec_issues || []).length ? `${character.spec_issues.length} issues` : "clean"],
-    ["opened", date(character.created_at)],
-    ["id", character.id],
+    [t("meta.canon"), String(character.canon_count)],
+    [t("meta.spec"), issues ? plural(issues, "spec.issue") : t("meta.clean")],
+    [t("meta.opened"), date(character.created_at)],
+    [t("meta.id"), character.id],
   ]) {
     meta.append(el("span", {}, `${label} `, el("strong", { text: value })));
   }
@@ -353,7 +382,7 @@ async function selectConversation(id, { silent = false } = {}) {
   setComposerEnabled(true);
   renderConversationSelect();
   renderBranchSelect();
-  if (!silent) say(roomNote, "Reading the conversation…");
+  if (!silent) say(roomNote, t("note.room.reading"));
   try {
     const [messages, memories, relationship] = await Promise.all([
       api(`/v1/conversations/${encodeURIComponent(id)}/messages?limit=100`),
@@ -377,7 +406,7 @@ function renderConversationSelect() {
   for (const conversation of state.conversations) {
     select.append(el("option", {
       value: conversation.id,
-      text: `${shortId(conversation.id)} · ${conversation.branch_id === "main" ? "main" : "branch"} · turn ${conversation.turn}`,
+      text: `${shortId(conversation.id)} · ${conversation.branch_id === "main" ? t("branch.main") : t("branch.other", { id: shortId(conversation.branch_id) })} · ${t("turn", { n: conversation.turn })}`,
       selected: conversation.id === state.conversationId,
     }));
   }
@@ -391,7 +420,7 @@ function renderBranchSelect() {
     for (const branch of branches) {
       select.append(el("option", {
         value: branch,
-        text: branch === "main" ? "main" : `branch ${shortId(branch)}`,
+        text: branch === "main" ? t("branch.main") : t("branch.other", { id: shortId(branch) }),
         selected: branch === state.branch,
       }));
     }
@@ -446,7 +475,7 @@ $("#start-conversation").addEventListener("click", async () => {
   if (!state.characterId) return;
   const button = $("#start-conversation");
   button.disabled = true;
-  say(roomNote, "Opening a conversation…");
+  say(roomNote, t("note.room.starting"));
   try {
     const conversation = await api("/v1/conversations", {
       method: "POST",
@@ -455,7 +484,7 @@ $("#start-conversation").addEventListener("click", async () => {
     state.conversations.unshift(conversation);
     renderConversationSelect();
     await selectConversation(conversation.id, { silent: true });
-    say(roomNote, "Room open. Say something.");
+    say(roomNote, t("note.room.open"));
     $("#message-text").focus();
   } catch (error) {
     say(roomNote, error.message, { error: true });
@@ -469,9 +498,9 @@ function setComposerEnabled(enabled) {
   $("#message-text").disabled = !enabled;
   $("#send").disabled = !enabled;
   if (!enabled) {
-    $("#message-text").placeholder = "Open a conversation first.";
+    $("#message-text").placeholder = t("composer.disabled");
   } else if (state.character) {
-    $("#message-text").placeholder = `Say something to ${state.character.name}…`;
+    $("#message-text").placeholder = t("composer.say", { name: state.character.name });
   }
 }
 
@@ -482,12 +511,12 @@ function renderMessages() {
     const role = message.role === "user" ? "user" : "assistant";
     const meta = el("div", { class: "turn-meta" });
     if (message.engine) meta.append(el("span", { text: message.engine }));
-    if (message.meta && message.meta.copied_from) meta.append(el("span", { text: "carried from a fork" }));
-    if (message.meta && message.meta.screened) meta.append(el("span", { text: `screened: ${message.meta.screen_action || "yes"}` }));
+    if (message.meta && message.meta.copied_from) meta.append(el("span", { text: t("meta.copied") }));
+    if (message.meta && message.meta.screened) meta.append(el("span", { text: t("meta.screened", { action: screenLabel(message.meta.screen_action) }) }));
     meta.append(el("time", { datetime: message.created_at, text: stamp(message.created_at) }));
     list.append(
       el("li", { class: "turn", dataset: { role } },
-        el("span", { class: "turn-mark", text: role === "user" ? "you" : "lar" }),
+        el("span", { class: "turn-mark", text: role === "user" ? t("role.you") : t("role.lar") }),
         el("div", {},
           el("p", { class: "turn-text", text: message.text }),
           meta,
@@ -504,7 +533,7 @@ $("#composer").addEventListener("submit", async (event) => {
   const seq = ++state.sendSeq;
   const button = $("#send");
   button.disabled = true;
-  say(roomNote, "The Lar is listening…");
+  say(roomNote, t("note.listening"));
   try {
     const result = await api(`/v1/conversations/${encodeURIComponent(state.conversationId)}/messages`, {
       method: "POST",
@@ -516,9 +545,9 @@ $("#composer").addEventListener("submit", async (event) => {
     const written = (result.memory_written || []).length;
     const critic = result.critic;
     const parts = [`${result.engine}`];
-    parts.push(`${used} relic${used === 1 ? "" : "s"} used`);
-    if (written) parts.push(`${written} written`);
-    if (critic && typeof critic.score === "number") parts.push(`critic ${critic.score}`);
+    parts.push(t("note.used", { relics: plural(used, "relic") }));
+    if (written) parts.push(t("note.written", { n: written }));
+    if (critic && typeof critic.score === "number") parts.push(t("note.critic", { score: critic.score }));
     say(roomNote, parts.join(" · "));
     await refreshConversation();
     $("#message-text").focus();
@@ -580,18 +609,18 @@ function renderMemories() {
       actions.append(
         el("button", {
           type: "button",
-          text: pinned ? "unpin" : "pin",
+          text: pinned ? t("relic.unpin") : t("relic.pin"),
           onclick: () => pinMemory(memory, !pinned),
         }),
         el("button", {
           type: "button",
-          text: "correct",
+          text: t("relic.correct"),
           onclick: () => openEdit(memory, item),
         }),
         el("button", {
           type: "button",
           class: "danger",
-          text: "tombstone",
+          text: t("relic.tombstone"),
           onclick: () => requestForget(memory, item),
         }),
       );
@@ -602,13 +631,13 @@ function renderMemories() {
       tabindex: "-1",
     },
       el("div", { class: "relic-top" },
-        el("span", { class: "relic-kind", text: memory.kind }),
-        el("span", { text: `importance ${pct(memory.importance)}` }),
+        el("span", { class: "relic-kind", text: kindLabel(memory.kind) }),
+        el("span", { text: t("relic.importance", { pct: pct(memory.importance) }) }),
       ),
       body === null ? null : el("p", { class: "relic-text", text: body }),
       el("div", { class: "relic-top" },
-        el("span", { text: memory.status || "active" }),
-        el("span", { text: `turn ${memory.source_turn}` }),
+        el("span", { text: statusLabel(memory.status) }),
+        el("span", { text: t("turn", { n: memory.source_turn }) }),
       ),
     );
     if (tombstoned) {
@@ -721,10 +750,10 @@ function cssEscape(value) {
 
 function openEdit(memory, item) {
   if (item.querySelector(".relic-edit")) return;
-  const input = el("input", { type: "text", value: memory.text, "aria-label": "Corrected memory text" });
+  const input = el("input", { type: "text", value: memory.text, "aria-label": t("relic.edit.label") });
   const save = el("button", {
     type: "button",
-    text: "Save",
+    text: t("relic.save"),
     onclick: async () => {
       const text = input.value.trim();
       if (!text) return input.focus();
@@ -734,7 +763,7 @@ function openEdit(memory, item) {
           method: "PATCH",
           body: { text },
         });
-        say(roomNote, "Relic corrected. The old one is superseded, not erased.");
+        say(roomNote, t("note.corrected"));
         await loadMemories(state.branch);
       } catch (error) {
         say(roomNote, error.message, { error: true });
@@ -750,11 +779,11 @@ function openEdit(memory, item) {
 }
 
 async function pinMemory(memory, pinned) {
-  say(roomNote, pinned ? "Pinning the relic…" : "Unpinning the relic…");
+  say(roomNote, pinned ? t("note.pinning") : t("note.unpinning"));
   try {
     await api(`/v1/memories/${encodeURIComponent(memory.id)}/${pinned ? "pin" : "unpin"}`, { method: "POST", body: {} });
     await loadMemories(state.branch);
-    say(roomNote, pinned ? "Pinned. It will not decay." : "Unpinned. It may fade again.");
+    say(roomNote, pinned ? t("note.pinned") : t("note.unpinned"));
   } catch (error) {
     say(roomNote, error.message, { error: true });
   }
@@ -766,13 +795,21 @@ function renderHearth() {
   const relationship = state.relationship;
   const affinity = relationship ? Number(relationship.affinity) || 0 : 0;
   $("#affinity-fill").style.width = `${Math.round(affinity * 100)}%`;
-  $("#affinity-meter").setAttribute("aria-label", `affinity ${Math.round(affinity * 100)} percent`);
+  $("#affinity-meter").setAttribute("aria-label", t("hearth.meter", { pct: pct(affinity) }));
   if (!relationship) {
-    $("#affinity-line").textContent = "No fire lit yet.";
+    $("#affinity-line").textContent = t("hearth.none");
     return;
   }
   const interactions = relationship.interactions || 0;
-  $("#affinity-line").textContent = `Level ${relationship.level ?? 0} · affinity ${pct(affinity)} · ${plural(interactions, "interaction", "interactions")}${relationship.last_interaction_at ? ` · last ${date(relationship.last_interaction_at)}` : ""}`;
+  const last = relationship.last_interaction_at
+    ? t("hearth.last", { date: date(relationship.last_interaction_at) })
+    : "";
+  $("#affinity-line").textContent = t("hearth.line", {
+    level: relationship.level ?? 0,
+    affinity: pct(affinity),
+    interactions: plural(interactions, "interaction"),
+    last,
+  });
 }
 
 $("#consider").addEventListener("click", async () => {
@@ -781,7 +818,7 @@ $("#consider").addEventListener("click", async () => {
   const now = Date.now() / 1000;
   const button = $("#consider");
   button.disabled = true;
-  say(hearthNote, "Weighing the interruption…");
+  say(hearthNote, t("note.weighing"));
   try {
     const result = await api("/v1/proactive/decide", {
       method: "POST",
@@ -813,9 +850,10 @@ $("#consider").addEventListener("click", async () => {
     const utilities = result.utilities || [];
     say(
       hearthNote,
-      selected
-        ? `A ${kind} would be sent. Utility ${(utilities[0]?.utility ?? 0).toFixed(2)} clears the bar.`
-        : `A ${kind} stays unsent. Utility ${(utilities[0]?.utility ?? 0).toFixed(2)} does not justify the interruption.`,
+      t(selected ? "hearth.sent" : "hearth.unsent", {
+        kind: t(`hearth.kind.${kind}`),
+        utility: (utilities[0]?.utility ?? 0).toFixed(2),
+      }),
     );
   } catch (error) {
     say(hearthNote, error.message, { error: true });
@@ -830,7 +868,7 @@ $("#fork").addEventListener("click", async () => {
   if (!state.conversationId) return;
   const button = $("#fork");
   button.disabled = true;
-  say(roomNote, "Forking the room…");
+  say(roomNote, t("note.forking"));
   try {
     const child = await api(`/v1/conversations/${encodeURIComponent(state.conversationId)}/branch`, {
       method: "POST",
@@ -839,7 +877,7 @@ $("#fork").addEventListener("click", async () => {
     state.conversations.unshift(child);
     renderConversationSelect();
     await selectConversation(child.id, { silent: true });
-    say(roomNote, "Forked. The new branch carries the history and its relics.");
+    say(roomNote, t("note.forked"));
     setHash();
   } catch (error) {
     say(roomNote, error.message, { error: true });
@@ -857,7 +895,7 @@ $("#rollback").addEventListener("click", async () => {
   }
   const button = $("#rollback");
   button.disabled = true;
-  say(roomNote, `Rolling back to turn ${toTurn}…`);
+  say(roomNote, t("note.rolling", { n: toTurn }));
   try {
     const result = await api(`/v1/conversations/${encodeURIComponent(state.conversationId)}/rollback`, {
       method: "POST",
@@ -865,7 +903,7 @@ $("#rollback").addEventListener("click", async () => {
     });
     const tombstoned = (result.rolled_back || []).length;
     await refreshConversation();
-    say(roomNote, `Rolled back to turn ${toTurn}. ${plural(tombstoned, "relic", "relics")} tombstoned.`);
+    say(roomNote, t("note.rolled", { n: toTurn, relics: plural(tombstoned, "relic") }));
   } catch (error) {
     say(roomNote, error.message, { error: true });
   } finally {
