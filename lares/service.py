@@ -5830,11 +5830,12 @@ class App:
         self._require_dsar_access(user_id)
         now = self.now()
 
-        memories = [
-            memory.to_dict()
+        owned = [
+            memory
             for memory in self.repo.list_memories(include_all=True)
             if memory.meta.get("user_id") == user_id
         ]
+        memories = [memory.to_dict() for memory in owned]
         # #466: the data subject can see which memory scope each relic belongs
         # to before deciding what to forget. Every scope is present, including
         # zeros, so a missing key never reads as "unknown".
@@ -5878,6 +5879,7 @@ class App:
             "traces": False,
             "retrievals": False,
             "patterns": False,
+            "shares": False,
         }
 
         transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
@@ -5949,6 +5951,40 @@ class App:
         truncated["patterns"] = len(pattern_rows) >= cap
         patterns = pattern_rows
 
+        # #464: grants are permissions, not content. The listing carries ids and
+        # directions so the subject can see who may read what, and so a grant
+        # that outlived its relic is visible as a dangling id rather than
+        # silently missing. A grant the subject issued and a grant naming them
+        # are both theirs to know about; anything else in the tenant is not.
+        # ``list_shares`` is tenant-scoped and there is no cross-tenant walk, so
+        # this section is scoped to the request's tenant and says so.
+        tenant = current_tenant()
+        owned_ids = {memory["id"] for memory in memories}
+        hangs = []
+        if tenant:
+            hang_rows = self.repo.list_shares(tenant_id=tenant, include_revoked=False)
+            truncated["shares"] = len(hang_rows) >= cap
+            hangs = hang_rows
+        shares = []
+        for row in hangs[:cap]:
+            issued = row.get("memory_id") in owned_ids
+            named = (
+                row.get("grantee_kind") == "user"
+                and row.get("grantee_id") == user_id
+            )
+            if not (issued or named):
+                continue
+            shares.append(
+                {
+                    "memory_id": row.get("memory_id"),
+                    "grantee_kind": row.get("grantee_kind"),
+                    "grantee_id": row.get("grantee_id"),
+                    "granted_by": row.get("granted_by"),
+                    "granted_at": row.get("granted_at"),
+                    "direction": "granted_to_subject" if named else "granted_by_subject",
+                }
+            )
+
         return {
             "generated_at": now,
             "user_id": user_id,
@@ -5967,6 +6003,7 @@ class App:
             "traces": traces,
             "retrievals": retrievals,
             "patterns": patterns,
+            "shares": shares,
             "truncated": truncated,
             "exemptions": dsar.export_exemptions(),
         }

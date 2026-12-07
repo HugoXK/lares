@@ -790,13 +790,114 @@ class MemoryBulkCliTests(unittest.TestCase):
         self.assertEqual(code, 4, output)
         self.assertEqual(json.loads(output)["error"]["code"], "invalid_token")
 
-    def test_help_names_the_id_and_match_bounds(self):
+    # -- #467: the bulk CLI names its bounds and refuses a call that wrote
+    # nothing. --------------------------------------------------------------
+    def test_bulk_cli_preview_prints_per_id_status(self):
+        code, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", ",".join(self.ids)]
+        )
+        self.assertEqual(code, 2, output)
+        for memory_id in self.ids:
+            self.assertIn("{}: tombstoned".format(memory_id), output)
+
+    def test_bulk_cli_exits_nonzero_on_unapplied_id(self):
+        # The token replay converges: the second apply writes nothing and
+        # reports every row as ``not_found``. Exit 0 there would tell the
+        # operator work happened when none did (#467).
+        _, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", ",".join(self.ids), "--json"]
+        )
+        token = json.loads(output)["token"]
+        argv = [
+            "memory",
+            "bulk",
+            "--delete",
+            "--ids",
+            ",".join(self.ids),
+            "--confirm",
+            token,
+        ]
+        self.assertEqual(self._run(argv)[0], 0)
+        code, _, err = self._run(argv)
+        self.assertEqual(code, 5)
+        self.assertIn("not applied", err)
+
+    def test_bulk_cli_rejects_unknown_flag(self):
+        with self.assertRaises(SystemExit) as raised:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                cli.main(["memory", "bulk", "--nope"])
+        self.assertNotEqual(raised.exception.code, 0)
+
+    def test_bulk_cli_refuses_more_than_max_ids(self):
+        code, _, err = self._run(
+            [
+                "memory",
+                "bulk",
+                "--delete",
+                "--ids",
+                ",".join(self.ids),
+                "--max-ids",
+                "1",
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("exceeds --max-ids 1", err)
+
+    def test_bulk_cli_refuses_an_oversized_call_above_the_server_bound(self):
+        # --max-ids can tighten the client bound but never raise it past
+        # BULK_MAX_IDS (400): with 401 ids the CLI must refuse before calling
+        # the service, whatever the flag says (#467).
+        ids = ["missing-{}".format(index) for index in range(401)]
+        for requested in ("401", "500"):
+            with self.subTest(max_ids=requested), patch.object(
+                App,
+                "preview_bulk_memories",
+                side_effect=AssertionError("the CLI must refuse before the call"),
+            ):
+                code, output, err = self._run(
+                    [
+                        "memory",
+                        "bulk",
+                        "--delete",
+                        "--ids",
+                        ",".join(ids),
+                        "--max-ids",
+                        requested,
+                    ]
+                )
+                self.assertEqual(code, 2, err)
+                self.assertIn("401 ids exceeds --max-ids 400", err)
+                self.assertIn("server bound: 400", err)
+                self.assertEqual(output, "")
+
+    def test_bulk_cli_clamps_max_ids_without_refusing_a_legal_batch(self):
+        # A clamp, not a rejection: an oversized --max-ids still previews a
+        # batch the server would accept.
+        code, output, _ = self._run(
+            [
+                "memory",
+                "bulk",
+                "--delete",
+                "--ids",
+                ",".join(self.ids),
+                "--max-ids",
+                "500",
+            ]
+        )
+        self.assertEqual(code, 2, output)
+        self.assertIn("confirm with", output)
+
+    def test_help_names_preview_max_ids_and_confirm(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             with self.assertRaises(SystemExit) as raised:
                 cli.main(["memory", "bulk", "--help"])
         self.assertEqual(raised.exception.code, 0)
         text = out.getvalue()
+        self.assertIn("--preview", text)
+        self.assertIn("--max-ids", text)
+        self.assertIn("--confirm", text)
         self.assertIn("400", text)
         self.assertIn("200", text)
         self.assertIn("ids", text.split("400", 1)[1].split("\n", 1)[0].lower())

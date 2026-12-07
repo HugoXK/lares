@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The console streams a reply and shows what grounded it (#66, #487)**: the
+  room posts to `...messages?stream=1` and reads `meta`/`chunk`/`done`; the
+  `done` payload becomes the turn's evidence (relics used and written, critic,
+  grounding, and one citation chip per relic), and the latest reply can be
+  re-run via `/regenerate`. Citations are live-only (not persisted yet).
+  Messages and memories follow `next_cursor` because a first page is the oldest
+  rows; switching rooms aborts the stream. No API or persistence change.
+
 - **The console speaks English and Chinese as one page (#66, #493)**: a
   masthead switch (EN / 中) rewrites the static chrome, the dynamic notes,
   labels and buttons, and the date/time formatters together, persists in
@@ -39,6 +47,16 @@ record.
   caps; the planner is pure (no model call, no socket). The decision row now
   carries `text`, `memory_ids`, `reason_code`, `format`, and `subject`.
 
+
+- **A reported-speech frame no longer hides a carried claim (#18)**: the
+  grounding scorer charged the reporting words against the relic, so
+  `You told me that you prefer tea over coffee.` was reported unsupported
+  against the relic `I prefer tea over coffee.` even though the clause was
+  fully carried. `You told me that` / `she said that` is now peeled before the
+  claim is scored, while a frame with nothing behind it is still not a claim
+  and a reversed clause (`prefer coffee over tea`) still fails the order guard.
+  Default grounding suite: framing recall `0.000 → 1.000`, overall recall
+  `0.857 → 1.000`, precision unchanged at `1.000`.
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the
