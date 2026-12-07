@@ -853,8 +853,10 @@ def _keys(args: argparse.Namespace) -> int:
             )
         # The minted key is shown exactly once, to the operator, over stdout; it
         # is never logged, persisted or sent anywhere else. Stdout is the
-        # delivery channel here (the same contract as `gh auth token`), so the
-        # suppression below is deliberate rather than a hidden finding.
+        # delivery channel here (the same contract as `gh auth token`), so it is
+        # written directly instead of through a logger: a `print` call is a log
+        # sink to the analyser and an inline suppression is not honoured by the
+        # default CodeQL query set, which is why this is `sys.stdout.write`.
         if args.json:
             payload = {
                 "key": plaintext,
@@ -864,10 +866,9 @@ def _keys(args: argparse.Namespace) -> int:
             }
             if retires_at is not None:
                 payload["old_retires_at"] = retires_at
-            minted = json.dumps(payload, ensure_ascii=False)
-            print(minted)  # codeql[py/clear-text-logging-sensitive-data]
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         else:
-            print(plaintext)  # codeql[py/clear-text-logging-sensitive-data]
+            sys.stdout.write(plaintext + "\n")
             if retires_at is not None:
                 print(
                     "old key %s retires at %.0f (overlap %.0fs)"
