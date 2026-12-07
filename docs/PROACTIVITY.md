@@ -41,7 +41,28 @@ A candidate is only eligible when **all** hold:
 - the minimum gap since the last message has passed (default 4h);
 - the utility is above the threshold.
 
-## 5. Feedback
+## 5. Composition
+
+A selected candidate is composed by `lares/planner.py::plan`, a pure function
+over the decision, the relics retrieval already returned, the recent messages,
+and the recent sends. It makes no model call and opens no socket.
+
+- `text` is built around exactly one relic's text; `memory_ids` names that relic
+  and is never empty for a `sent` message.
+- A candidate is refused as `redundant` when its text shares at least
+  `novelty_max_overlap` (default 0.6) of its tokens with the last
+  `novelty_window` (default 5) messages, and as `used_recently` when its relic
+  was sent within `novelty_days` (default 14). When no message is produced the
+  plan is `no_send` with empty text; `refusal` names the last candidate refusal
+  (`redundant` or `used_recently`) when there was one. Either way the caller
+  must not invent content.
+- `format` is the channel. `inbox` is multi-sentence (1000 chars), `push` is
+  one line (160), `email` carries a non-empty subject (body 2000).
+- The plan is recorded on the proactive decision row (`text`, `memory_ids`,
+  `reason_code`, `format`, `subject`), so the row explains a send without a new
+  table.
+
+## 6. Feedback
 
 Every proactive message is an experiment:
 
@@ -50,7 +71,7 @@ Every proactive message is an experiment:
 - muted → suppress the kind for a cooldown;
 - reported → disable and review.
 
-## 6. Ethics
+## 7. Ethics
 
 - No guilt, no fake urgency, no "I'll be sad if you leave".
 - No proactive message about self-harm or crisis.
@@ -58,7 +79,7 @@ Every proactive message is an experiment:
 - Never pretend a message is from a human.
 - Cap emotional pressure; the product should not optimize for dependency.
 
-## 7. Metrics
+## 8. Metrics
 
 | Metric | Target |
 | --- | --- |
