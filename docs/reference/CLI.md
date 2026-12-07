@@ -110,6 +110,7 @@ Lares — agent-native companions that remember.
 - `--quiet-start`
 - `--quiet-end`
 - `--tz-offset`
+- `--lease-ttl`: seconds one tick may hold its claim (default: twice --interval)
 
 ## lares db
 

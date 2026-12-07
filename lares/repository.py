@@ -1701,6 +1701,17 @@ class Repository(Protocol):
         another owner wrote, so it cannot hand a name to the wrong process.
         """
 
+    def lease_holder(
+        self, name: str, now: Optional[float] = None
+    ) -> Optional[str]:
+        """The live owner of ``name``, or ``None`` when nobody holds it.
+
+        ``acquire_lease`` only tells a loser that it lost; naming the holder in
+        its skip line needs this read (#509). An expired row is not a holder,
+        so the answer agrees with the next ``acquire_lease`` that would take
+        the name over.
+        """
+
     def record_webhook_event(
         self,
         provider: str,
@@ -3063,6 +3074,16 @@ class InMemoryRepository:
                 return False
             del self.leases[name]
             return True
+
+    def lease_holder(
+        self, name: str, now: Optional[float] = None
+    ) -> Optional[str]:
+        stamp = time.time() if now is None else now
+        with self._list_lock:
+            row = self.leases.get(name)
+            if row is None or float(row["expires_at"]) <= stamp:
+                return None
+            return str(row["owner"])
 
     def record_webhook_event(
         self,
@@ -6408,6 +6429,16 @@ class SqliteRepository:
                 (name, owner, stamp),
             )
         return released > 0
+
+    def lease_holder(
+        self, name: str, now: Optional[float] = None
+    ) -> Optional[str]:
+        stamp = time.time() if now is None else now
+        row = self._fetchone(
+            "SELECT owner FROM leases WHERE name = ? AND expires_at > ?",
+            (name, stamp),
+        )
+        return None if row is None else str(row["owner"])
 
     # --------------------------------------------------------------- webhooks
     def record_webhook_event(
