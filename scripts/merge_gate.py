@@ -24,6 +24,13 @@ side), which is recorded in ``docs/OPERATIONS.md`` rather than waived here.
 The tier's seat count comes from ``review-policy.json`` at the base commit
 (``MERGE_GATE_POLICY`` overrides the path); the label defaults apply when the
 file is absent.
+
+The gate's own trust root (#532) is a fixed list of three literal paths in this
+file: the review policy, this script, and the workflow that runs it. A pull
+request that writes any of them is R2-sensitive at every ``area:*``, so it needs
+the same explicit, un-voided ``Security:`` clearance at the head as a sensitive
+area does. A ``t3Seats`` value above one is refused by ``load_policy`` unless the
+same file names that many reviewer logins in ``reviewers``.
 """
 
 from __future__ import annotations
@@ -68,6 +75,18 @@ REVIEWER = re.compile(r"(?im)^\s*Reviewer:\s*(.+?)\s*$")
 # commit, a `Verdict: … at <sha>` line cannot.
 VERDICT_AT = re.compile(r"(?im)^\s*Verdict:.*?\bat\s+([0-9a-f]{40})\b")
 POLICY_DEFAULT = ".github/agent/review-policy.json"
+# The gate's trust root (#532): the policy that sets its seats, the script that
+# applies it, and the workflow that runs it. A pull request touching one of these
+# literal paths is R2-sensitive whatever `area:*` labels it carries - a gate
+# cannot certify its own rewrite, so an explicit Security clearance is required.
+TRUST_ROOT = frozenset({
+    ".github/agent/review-policy.json",
+    "scripts/merge_gate.py",
+    ".github/workflows/merge-gate.yml",
+})
+# #535: the files endpoint truncates at 3000 entries, so a payload at the cap
+# is a prefix; the gate must fail closed rather than certify what it cannot see.
+MAX_FILES = 3000
 
 
 class ConfigError(Exception):
@@ -116,6 +135,20 @@ def load_policy(path, required=False):
         seats = data["t3Seats"]
         if isinstance(seats, bool) or not isinstance(seats, int) or seats < 1:
             raise ValueError(f"policy {path}: t3Seats must be a positive integer")
+        reviewers = data.get("reviewers")
+        named = (
+            {login for login in reviewers if isinstance(login, str) and login.strip()}
+            if isinstance(reviewers, list) else set()
+        )
+        if seats > 1 and seats > len(named):
+            # #532: raising the T3 seat count is only sound when the same file
+            # names that many reviewer logins. This counts logins; binding a seat
+            # to an identity stays R1's job. One seat needs no reviewer, so a
+            # one-seat policy stays valid.
+            raise ValueError(
+                f"policy {path}: t3Seats {seats} needs {seats} reviewer logins "
+                f"in reviewers (found {len(named)})"
+            )
     if "seatLogins" in data:
         logins = data["seatLogins"]
         if not isinstance(logins, list) or not all(
@@ -158,7 +191,7 @@ def rest_fetcher(token):
 
 
 def collect(fetch, repo, number):
-    """The four payloads every rule reads (the head commit dates the reviews)."""
+    """The five payloads every rule reads (the files list locates the trust root)."""
     pr = fetch(f"/repos/{repo}/pulls/{number}")
     head = None
     if isinstance(pr, dict) and isinstance(pr.get("head"), dict):
@@ -171,6 +204,7 @@ def collect(fetch, repo, number):
         commit,
         fetch(f"/repos/{repo}/pulls/{number}/reviews"),
         fetch(f"/repos/{repo}/issues/{number}/comments"),
+        fetch(f"/repos/{repo}/pulls/{number}/files"),
     )
 
 
@@ -230,7 +264,7 @@ def _login(item, where):
     return user["login"]
 
 
-def validate(pr, commit, reviews, comments):
+def validate(pr, commit, reviews, comments, files):
     """Fail closed on a payload the rules cannot read, before any rule runs."""
     if not isinstance(pr, dict):
         raise ValueError("pull request payload is not an object")
@@ -271,10 +305,53 @@ def validate(pr, commit, reviews, comments):
         _text(item, "body", where)
         comment_time(item, where)
         _login(item, where)
+    if not isinstance(files, list):
+        raise ValueError("pull request files payload is not a list")
+    for index, item in enumerate(files):
+        where = f"file[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where}: not an object")
+        _text(item, "filename", where)
+        previous = item.get("previous_filename")
+        if previous is not None and (not isinstance(previous, str) or not previous.strip()):
+            raise ValueError(f"{where}: previous_filename is not a non-empty string")
+    changed_files = pr.get("changed_files")
+    if isinstance(changed_files, bool) or not isinstance(changed_files, int):
+        raise ValueError("pull request: changed_files is not an integer")
+    if len(files) >= MAX_FILES:
+        raise ValueError(
+            f"pull request files payload has {len(files)} entries, at or past the "
+            f"{MAX_FILES}-file API cap, so the touched set is incomplete"
+        )
+    if len(files) != changed_files:
+        # #535: a payload shorter than the PR's own count is a prefix.
+        raise ValueError(
+            f"pull request files payload has {len(files)} entries but changed_files "
+            f"is {changed_files}; the touched set is incomplete"
+        )
 
 
 def labels_of(pr):
     return {label["name"] for label in pr.get("labels") or []}
+
+
+def changed_paths(files):
+    """Every touched filename, both sides of a rename (#535).
+
+    ``git mv`` out of the trust root plus a rewrite must not read as an
+    unrelated file, so ``previous_filename`` is part of the set.
+    """
+    paths = set()
+    for item in files:
+        paths.add(item["filename"])
+        if item.get("previous_filename"):
+            paths.add(item["previous_filename"])
+    return paths
+
+
+def trust_root_touched(files):
+    """True when the pull request writes the gate's own trust root (#532)."""
+    return bool(changed_paths(files) & TRUST_ROOT)
 
 
 def tier_of(labels):
@@ -412,9 +489,9 @@ def security_anchor(comments, sha, policy=None):
     return security_state(comments, sha, policy) is True
 
 
-def evaluate(pr, commit, reviews, comments, policy=None):
+def evaluate(pr, commit, reviews, comments, files, policy=None):
     """Return ``[(ok, rule, reason), ...]`` for the five rules."""
-    validate(pr, commit, reviews, comments)
+    validate(pr, commit, reviews, comments, files)
     head = pr["head"]["sha"]
     head_time = commit_time(commit)
     labels = labels_of(pr)
@@ -435,6 +512,7 @@ def evaluate(pr, commit, reviews, comments, policy=None):
                     f"{len(seats)} distinct authorised APPROVED at head (need {need})"))
 
     sensitive = bool(labels & SENSITIVE)
+    trust = trust_root_touched(files)
     security = security_state(comments, head, policy)
     if "security-block" in labels:
         # A stale label must not be read as clearance, and a clearance line
@@ -446,12 +524,17 @@ def evaluate(pr, commit, reviews, comments, policy=None):
         # label: the comment alone already blocks, at any tier and area (#455).
         out.append((False, "R2 security",
                     "Security: BLOCKED (or an unrecognised Security: form) at the head"))
-    elif t3 and (sensitive or need == 1):
+    elif trust or (t3 and (sensitive or need == 1)):
         # #525: the policy note says a one-seat T3 carries a Security row
         # besides the review object; the area list is not a second gate on it.
+        # #532: the gate's own trust root bypasses the area list entirely, so a
+        # rewrite of the policy, the script or the workflow always needs it.
+        required_by = ("the trust root (#532)" if trust
+                       else "a sensitive area" if sensitive else "a one-seat T3")
         out.append((bool(security), "R2 security",
-                    "explicit Security: clearance at the head" if security
-                    else "no explicit, un-voided Security: clearance at the head"))
+                    f"explicit Security: clearance at the head ({required_by})" if security
+                    else "no explicit, un-voided Security: clearance at the head "
+                         f"({required_by})"))
     else:
         out.append((True, "R2 security", "n/a (not T3 + sensitive area)"))
 
@@ -506,8 +589,8 @@ def main(argv=None, fetcher=None):
             fetch = rest_fetcher(token)
         explicit = args.policy or os.environ.get("MERGE_GATE_POLICY")
         policy = load_policy(explicit or POLICY_DEFAULT, required=bool(explicit))
-        pr, commit, reviews, comments = collect(fetch, args.repo, args.pr)
-        results = evaluate(pr, commit, reviews, comments, policy)
+        pr, commit, reviews, comments, files = collect(fetch, args.repo, args.pr)
+        results = evaluate(pr, commit, reviews, comments, files, policy)
         head = pr["head"]["sha"]
     except ConfigError as exc:
         print(f"FAIL R0 config: {exc}")
