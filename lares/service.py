@@ -202,8 +202,9 @@ FORGET_TOPIC_SELECTOR_KEYS = (
     "branch",
 )
 # A signed capability is longer than the old 32-hex bearer string: the payload
-# carries the row id, subject, tenant and expiry plus an HMAC.
-MAX_UNDO_TOKEN_LENGTH = 4096
+# carries the row ids (a bulk delete can name BULK_MAX_MEMORIES), subject,
+# tenant and expiry plus an HMAC.
+MAX_UNDO_TOKEN_LENGTH = 65536
 MAX_DO_NOT_REMEMBER = 200
 
 POLICY_FALLBACK_REPLY = (
