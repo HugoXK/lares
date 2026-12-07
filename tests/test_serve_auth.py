@@ -16,6 +16,7 @@ from unittest import mock
 
 from lares import apikeys
 from lares.app import App
+from lares.memory import new_memory
 from lares.repository import SqliteRepository
 from lares.server import LaresServer
 from lares.service import api_keys_required
@@ -104,6 +105,54 @@ class ServeAuthTests(unittest.TestCase):
         self.assertEqual(status, 403, payload)
         self.assertEqual(payload["error"]["code"], "forbidden")
         self.assertEqual(payload["error"]["required_scope"], "chat:write")
+
+    def _seed_relic(self, memory_id):
+        memory = new_memory(
+            "preference",
+            "the user takes coffee black",
+            id=memory_id,
+            created_at=1.0,
+            branch_id="main",
+            source_turn=0,
+            meta={"character_id": self.character["id"], "user_id": "u1"},
+        )
+        self.repo.save_memory(memory)
+        return memory
+
+    def test_a_memory_read_key_reads_provenance(self):
+        # #536: the route that exists to serve memory provenance was missing
+        # from API_KEY_ROUTE_SCOPES, so the key holding the read scope was
+        # refused on it. A `memory:read` key must get 200 for its own tenant's
+        # relic and the ordinary 404 for an id that does not resolve.
+        token, _ = self.mint("memory:read")
+        memory = self._seed_relic("mem_serve_provenance")
+
+        status, payload = self.request(
+            "GET", "/v1/memories/%s/provenance" % memory.id, token=token
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["memory_id"], memory.id)
+        self.assertEqual(payload["provenance"], "manual")
+
+        status, payload = self.request(
+            "GET", "/v1/memories/mem_serve_missing/provenance", token=token
+        )
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(payload["error"]["code"], "not_found")
+
+    def test_a_key_without_memory_read_is_refused_on_provenance(self):
+        # Adding the route must not make it reachable by every key: a key that
+        # only holds `memory:write` is still refused, and the refusal names the
+        # scope it lacks rather than the allowlist.
+        token, _ = self.mint("memory:write")
+        memory = self._seed_relic("mem_serve_provenance_write")
+
+        status, payload = self.request(
+            "GET", "/v1/memories/%s/provenance" % memory.id, token=token
+        )
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload["error"]["code"], "forbidden")
+        self.assertEqual(payload["error"]["required_scope"], "memory:read")
 
     def test_a_route_outside_the_allowlist_is_refused_by_the_allowlist(self):
         # `GET /v1/characters` is neither in `API_KEY_ROUTE_SCOPES` nor behind

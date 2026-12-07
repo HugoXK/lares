@@ -256,6 +256,44 @@ class MemoryProvenanceTests(unittest.TestCase):
         self.assertEqual(body["turn"], "%s:1" % self.conversation_id)
         self.assertIsNone(body["model_version"])
 
+    def test_a_non_numeric_source_turn_is_not_a_500(self):
+        # #536: the read coerced `source_turn` with int(), so a corrupt row
+        # raised and the route answered 500. A value that is not a turn number
+        # cannot name a turn, so it is the route's documented not-found shape.
+        memory = self._relic(id="mem_corrupt_turn", source_turn="keep-me")
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 404, body)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+    def test_a_negative_source_turn_is_refused_not_read_as_manual(self):
+        # Zero is the boundary that means "written by hand": a negative number
+        # is not that boundary, it is a value no producer writes, so it must
+        # not be silently reported as manual provenance.
+        memory = self._relic(id="mem_negative_turn", source_turn=-1)
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 404, body)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+    def test_a_boolean_source_turn_is_refused(self):
+        # True == 1 in Python; a boolean is not a turn number and must not be
+        # read as turn 1 of some conversation.
+        memory = self._relic(id="mem_bool_turn", source_turn=True)
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 404, body)
+        self.assertEqual(body["error"]["code"], "not_found")
+
     def test_unknown_memory_is_404(self):
         status, body = self.app.dispatch(
             "GET", "/v1/memories/mem_missing/provenance"
