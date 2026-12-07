@@ -2315,6 +2315,48 @@ def _evidence(args: argparse.Namespace) -> int:
         return 1
 
 
+def _memory_why(args: argparse.Namespace) -> int:
+    """Print where one memory came from, through the same service method as HTTP.
+
+    ``#512``: an operator holding a memory id had to curl the API to answer
+    "where did this come from". The document is ``App.memory_provenance``'s
+    return value, unchanged, so the CLI and the endpoint cannot disagree about
+    a turn, a conversation id or a model version that the store cannot prove.
+    """
+
+    from .config import Config
+    from .errors import LaresError
+    from .factory import build_app
+
+    app = build_app(Config.from_env())
+    try:
+        provenance = app.memory_provenance(args.memory_id)
+    except LaresError as error:
+        if args.json:
+            print(json.dumps(error.to_payload(), ensure_ascii=False, sort_keys=True))
+        else:
+            print(f"error: {error.code}: {error.message}", file=sys.stderr)
+        return 2
+    finally:
+        app.repo.close()
+    if args.json:
+        print(json.dumps(provenance, ensure_ascii=False, sort_keys=True))
+        return 0
+    text = str(provenance.get("text") or "")
+    print(f"memory       {provenance['memory_id']}")
+    print(f"kind         {provenance['kind']}")
+    print(f"text         {text[:72]}{'…' if len(text) > 72 else ''}")
+    print(f"provenance   {provenance['provenance']}")
+    if provenance["provenance"] == "manual":
+        print("turn         -")
+    else:
+        print(f"turn         {provenance['source_turn']}")
+    print(f"conversation {provenance.get('conversation_id') or '-'}")
+    print(f"model        {provenance.get('model_version') or '-'}")
+    print(f"fixture      {provenance.get('fixture_digest') or '-'}")
+    return 0
+
+
 def _audit_memory(args: argparse.Namespace) -> int:
     """List memory activity recorded for one user, newest first."""
 
@@ -2955,6 +2997,22 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     memory_bulk_parser.add_argument("--json", action="store_true")
+
+
+    memory_why_parser = memory_sub.add_parser(
+        "why",
+        help="print where a memory came from: turn, conversation, model, fixture",
+        description=(
+            "Print the provenance of one memory: its kind and text, the turn that "
+            "wrote it, the conversation and model that turn belongs to, and the "
+            "fixture digest when the turn recorded one. A memory with no source "
+            "turn reports `manual`. The document is the same one the HTTP "
+            "`/v1/memories/{id}/provenance` route returns, so the two cannot drift. "
+            "Exit 2 `not_found` when the id does not exist in this tenant."
+        ),
+    )
+    memory_why_parser.add_argument("memory_id", help="the memory id to explain")
+    memory_why_parser.add_argument("--json", action="store_true")
 
     usage_parser = subparsers.add_parser(
         "usage", help="report token and cost totals from the usage ledger"
@@ -3734,6 +3792,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "memory":
         if args.action == "undo":
             return _memory_undo(args)
+        if args.action == "why":
+            return _memory_why(args)
         if args.action == "bulk":
             args.ids = [
                 item.strip() for item in (args.ids or "").split(",") if item.strip()
