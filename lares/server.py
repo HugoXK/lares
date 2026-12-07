@@ -24,13 +24,14 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .app import App
-from .auth import bearer_token
+from .auth import bearer_token, current_tenant, set_principal
 from .config import Config
 from .errors import LaresError
 from .factory import build_app
@@ -72,6 +73,12 @@ MAX_IDEMPOTENCY_KEY_LENGTH = 255
 # collector still sees fresh numbers while a tight `curl` loop cannot turn a
 # scrape into unbounded aggregate queries.
 QUEUE_METRICS_TTL = 1.0
+# #519: bounds on one SSE response's replayable frames and on the turns the
+# window holds. A long turn is trimmed head-first and the oldest turn is
+# dropped, so a chatty process cannot grow this without limit.
+SSE_REPLAY_MAX_FRAMES = 1024
+SSE_REPLAY_MAX_TURNS = 64
+SSE_REPLAY_TTL = 300.0
 access_logger = logging.getLogger("lares.access")
 
 WEB_DIR = Path(__file__).resolve().with_name("web")
@@ -283,6 +290,114 @@ def _public_bind_warning(host: str) -> str:
         f"non-loopback host {host!r}; {DSAR_ENDPOINTS} are reachable without "
         "credentials from the network."
     )
+
+
+class StreamReplay:
+    """Bounded, process-local window of the frames one turn streamed (#519).
+
+    A client that loses its connection keeps the cursor from the last frame it
+    read (``Last-Event-ID``) and re-POSTs the same request; answering from here
+    replays what it missed instead of opening a second turn. Deliberately
+    in-process: a replica that never saw the turn answers 404 rather than
+    inventing a reply. Turns are keyed by ``(tenant_id, turn_id)``: a turn id is
+    guessable, so the tenant is part of the lookup rather than a check after it.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_frames: int = SSE_REPLAY_MAX_FRAMES,
+        max_turns: int = SSE_REPLAY_MAX_TURNS,
+        ttl: float = SSE_REPLAY_TTL,
+        clock: Optional[Any] = None,
+    ) -> None:
+        self.max_frames = max(1, int(max_frames))
+        self.max_turns = max(1, int(max_turns))
+        self.ttl = max(0.0, float(ttl))
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+        self._turns: "OrderedDict[Tuple[str, str], Dict[str, Any]]" = OrderedDict()
+        # Turn ids that aged out, with the last seq they reached. Without them
+        # an evicted turn looks like one that never existed, and the client
+        # would be told 404 instead of "gap, the reply is still fetchable".
+        self._gone: "OrderedDict[Tuple[str, str], int]" = OrderedDict()
+        # Enough tombstones to outlive the turns that displaced them, still
+        # finite: a process that streams forever cannot grow this unbounded.
+        self.max_gone = max_turns * 8
+
+    def open(self, tenant_id: str, turn_id: str) -> None:
+        """Register a turn that is about to emit frames."""
+
+        with self._lock:
+            self._expire()
+            key = (tenant_id, turn_id)
+            self._turns[key] = {
+                "frames": [],
+                "done": None,
+                "last_seq": 0,
+                "touched": self._clock(),
+            }
+            self._turns.move_to_end(key)
+            while len(self._turns) > self.max_turns:
+                evicted, turn = self._turns.popitem(last=False)
+                self._remember(evicted, turn["last_seq"])
+
+    def append(
+        self, tenant_id: str, turn_id: str, event: str, payload: Any
+    ) -> Optional[int]:
+        """Record one frame and return its seq, or ``None`` if untracked."""
+
+        key = (tenant_id, turn_id)
+        with self._lock:
+            turn = self._turns.get(key)
+            if turn is None:
+                return None
+            turn["last_seq"] += 1
+            seq = turn["last_seq"]
+            frames = turn["frames"]
+            frames.append((seq, event, payload))
+            if len(frames) > self.max_frames:
+                del frames[: len(frames) - self.max_frames]
+            if event == "done":
+                turn["done"] = payload
+            turn["touched"] = self._clock()
+            self._turns.move_to_end(key)
+            return seq
+
+    def resume(self, tenant_id: str, turn_id: str, after_seq: int) -> Dict[str, Any]:
+        """Frames after ``after_seq``, or why the gap cannot be filled."""
+
+        key = (tenant_id, turn_id)
+        with self._lock:
+            self._expire()
+            turn = self._turns.get(key)
+            if turn is None:
+                if key in self._gone:
+                    return {"status": "evicted", "last_seq": self._gone[key]}
+                return {"status": "unknown", "last_seq": None}
+            frames = [frame for frame in turn["frames"] if frame[0] > after_seq]
+            if frames and frames[0][0] != after_seq + 1:
+                # The head was trimmed, so seq+1..N is not contiguous with what
+                # is held: replaying it would hand over a stream with a hole.
+                return {"status": "evicted", "last_seq": turn["last_seq"]}
+            turn["touched"] = self._clock()
+            self._turns.move_to_end(key)
+            return {"status": "frames", "frames": frames, "last_seq": turn["last_seq"]}
+
+    def _expire(self) -> None:
+        cutoff = self._clock() - self.ttl
+        while self.ttl > 0 and self._turns:
+            key, turn = next(iter(self._turns.items()))
+            if turn["touched"] >= cutoff:
+                return
+            self._turns.pop(key)
+            self._remember(key, turn["last_seq"])
+
+    def _remember(self, key: Tuple[str, str], last_seq: int) -> None:
+        self._gone[key] = last_seq
+        self._gone.move_to_end(key)
+        while len(self._gone) > self.max_gone:
+            self._gone.popitem(last=False)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -577,6 +692,8 @@ class _Handler(BaseHTTPRequestHandler):
             and idempotency_key
             and self.command in ("POST", "PATCH", "DELETE")
             and not wants_stream
+            # A resume replays frames; a cached JSON body is not a stream.
+            and not self.headers.get("Last-Event-ID")
         ):
             if len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LENGTH:
                 self._send_json(
@@ -655,9 +772,13 @@ class _Handler(BaseHTTPRequestHandler):
             assert outcome == "owner"
 
         if (
-            wants_stream
-            and self.command == "POST"
+            self.command == "POST"
             and parsed.path.endswith("/messages")
+            # A reconnect names the turn it wants to continue. Routing on the
+            # header as well as the query means a client that re-sends its last
+            # request verbatim (without ?stream=1) still replays instead of
+            # generating a duplicate turn (#519).
+            and (wants_stream or self.headers.get("Last-Event-ID"))
         ):
             return self._dispatch_stream(parsed, body, request_id, origin)
 
@@ -752,6 +873,12 @@ class _Handler(BaseHTTPRequestHandler):
             return status
         conversation_id = parts[2]
 
+        last_event_id = self.headers.get("Last-Event-ID")
+        if last_event_id:
+            return self._resume_stream(
+                conversation_id, last_event_id, request_id=request_id, origin=origin
+            )
+
         try:
             handle = self.server.app.open_stream(
                 conversation_id, body or {}, dict(self.headers)
@@ -774,6 +901,120 @@ class _Handler(BaseHTTPRequestHandler):
             return 500
 
         self._send_stream(handle, request_id=request_id, origin=origin)
+        return 200
+
+    @staticmethod
+    def _parse_event_id(raw: str) -> Tuple[Optional[str], int]:
+        """Split ``<turn_id>:<seq>`` from the right: the turn id has a colon."""
+
+        turn, _, seq = raw.strip().rpartition(":")
+        if not turn or not seq.isdigit():
+            return None, 0
+        return turn, int(seq)
+
+    def _resume_tenant(self, conversation_id: str) -> Optional[str]:
+        """The tenant a resume may read, or ``None`` if it may read nothing.
+
+        Mirrors ``open_stream``'s chain on purpose: authenticate, set the
+        principal, enforce the key's stream scope, then load the conversation
+        under ``current_tenant()``. The load is also the erasure check -- a
+        conversation that is gone has no stream to continue.
+        """
+
+        app = self.server.app
+        try:
+            principal = app._authenticate(dict(self.headers))
+            if principal is None:
+                principal = {
+                    "sub": "local",
+                    "mode": "local",
+                    "tenant_id": "default",
+                    "roles": ["admin"],
+                }
+            set_principal(principal)
+            app._authorise_key(
+                "POST", ["v1", "conversations", conversation_id, "stream"]
+            )
+            if (
+                app.repo.get_conversation(
+                    conversation_id, tenant_id=current_tenant()
+                )
+                is None
+            ):
+                return None
+            return current_tenant()
+        except Exception:
+            return None
+        finally:
+            app.clear_principal()
+
+    def _resume_stream(
+        self,
+        conversation_id: str,
+        last_event_id: str,
+        *,
+        request_id: Optional[str],
+        origin: Optional[str],
+    ) -> int:
+        """Replay the frames a reconnecting client missed (#519).
+
+        The request body is ignored on purpose: the turn already exists, so
+        running it again would be the duplicate-write this route exists to
+        prevent. Nothing here opens a turn, so nothing here can create one.
+
+        Every refusal is 404 ``unknown_turn`` with the same body as a turn that
+        never existed: an unauthenticated caller, a key from another tenant and
+        an erased conversation must not learn that frames were ever here.
+        """
+
+        turn_id, seq = self._parse_event_id(last_event_id)
+        # A replay hands out the same frames a stream would, so it has to pass
+        # the same gate: authentication, the key's stream scope, and a
+        # conversation load under that tenant (``open_stream``,
+        # ``service.py:3037-3051``). Turn ids are guessable
+        # (``<conversation>:<turn>``), so the tenant is part of the window key
+        # rather than a check after the lookup.
+        tenant_id = self._resume_tenant(conversation_id)
+        if (
+            tenant_id is None
+            or turn_id is None
+            or not turn_id.startswith(f"{conversation_id}:")
+        ):
+            window = {"status": "unknown"}
+        else:
+            window = self.server.stream_replay.resume(tenant_id, turn_id, seq)
+        if window["status"] == "unknown":
+            self._send_json(
+                404,
+                {
+                    "error": {
+                        "code": "unknown_turn",
+                        "message": "Last-Event-ID does not name a streamable turn",
+                    }
+                },
+                request_id=request_id,
+                origin=origin,
+            )
+            return 404
+
+        self._open_sse(turn_id=turn_id, request_id=request_id, origin=origin)
+        if window["status"] == "evicted":
+            # The reply itself is persisted and fetchable from
+            # GET /v1/conversations/{id}/messages; only the live frames are
+            # gone. Say so instead of replaying a stream with a hole in it, and
+            # deliberately do not fake a ``done``.
+            self._sse(
+                "stream_gap",
+                {
+                    "turn_id": turn_id,
+                    "last_seq": window["last_seq"],
+                    "reason": "evicted",
+                },
+            )
+            return 200
+
+        for frame_seq, event, payload in window["frames"]:
+            self._sse(event, payload, frame_id=f"{turn_id}:{frame_seq}")
         return 200
 
     def _dispatch_chat_completions_stream(
@@ -945,10 +1186,11 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _send_stream(
+    def _open_sse(
         self,
-        handle: Any,
         *,
+        turn_id: Optional[str] = None,
+        trace_id: Optional[str] = None,
         request_id: Optional[str] = None,
         origin: Optional[str] = None,
     ) -> None:
@@ -958,22 +1200,50 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
         extra = {}
-        if handle.meta.get("turn_id"):
-            extra["X-Lares-Turn-Id"] = str(handle.meta["turn_id"])
-        if handle.meta.get("trace_id"):
-            extra["X-Lares-Trace-Id"] = str(handle.meta["trace_id"])
+        if turn_id:
+            extra["X-Lares-Turn-Id"] = str(turn_id)
+        if trace_id:
+            extra["X-Lares-Trace-Id"] = str(trace_id)
         self._common_headers(request_id, origin, extra or None)
         self.end_headers()
         self.close_connection = True
 
+    def _send_stream(
+        self,
+        handle: Any,
+        *,
+        request_id: Optional[str] = None,
+        origin: Optional[str] = None,
+    ) -> None:
+        self._open_sse(
+            turn_id=handle.meta.get("turn_id"),
+            trace_id=handle.meta.get("trace_id"),
+            request_id=request_id,
+            origin=origin,
+        )
+
+        turn_id = handle.meta.get("turn_id")
+        tenant_id = current_tenant()
+        replay = self.server.stream_replay
+
+        def emit(event: str, data: Dict[str, Any]) -> None:
+            # Record before the write: a frame that dies on the socket is still
+            # part of the turn the client is about to resume.
+            seq = (
+                replay.append(tenant_id, turn_id, event, data) if turn_id else None
+            )
+            self._sse(event, data, frame_id=f"{turn_id}:{seq}" if seq else None)
+
         try:
-            self._sse("meta", handle.meta)
+            if turn_id:
+                replay.open(tenant_id, turn_id)
+            emit("meta", handle.meta)
             for frame in handle.events:
                 event = frame.get("event")
                 if event == "chunk":
-                    self._sse("chunk", {"text": frame.get("text")})
+                    emit("chunk", {"text": frame.get("text")})
                 else:
-                    self._sse(str(event), frame.get("payload") or {})
+                    emit(str(event), frame.get("payload") or {})
         finally:
             # A client that vanishes mid-stream leaves the generator suspended
             # at a yield. Close it here so the partial attempt is billed instead
@@ -983,9 +1253,25 @@ class _Handler(BaseHTTPRequestHandler):
                 close()
             self.server.app.clear_principal()
 
-    def _sse(self, event: str, data: Dict[str, Any]) -> None:
+    def _sse(
+        self,
+        event: str,
+        data: Dict[str, Any],
+        *,
+        frame_id: Optional[str] = None,
+    ) -> None:
+        """Write one frame.
+
+        ``frame_id`` is the reconnect cursor (#519) and goes first: a client
+        that dies mid-frame must still be able to tell which frame it holds,
+        and SSE readers take the last complete ``id:`` they parsed. The id is
+        turn-scoped (``<turn_id>:<seq>``) because seq restarts at 1 per turn.
+        """
+
+        prefix = f"id: {frame_id}\n" if frame_id else ""
         frame = (
-            f"event: {event}\ndata: "
+            prefix
+            + f"event: {event}\ndata: "
             + json.dumps(data, ensure_ascii=False, default=_project_unserializable)
             + "\n\n"
         )
@@ -1148,6 +1434,9 @@ class LaresServer(ThreadingHTTPServer):
         self.app = app
         self.config = config or Config()
         self.verbose = verbose
+        # #519: the SSE replay window. Per-server, not module-global, so two
+        # servers in one process (and two tests) never share frames.
+        self.stream_replay = StreamReplay()
         self.metrics = getattr(app, "metrics", None) or Metrics()
         # #380: one queue snapshot per second, shared by every scrape this
         # server answers. Kept per-server rather than module-global so two
