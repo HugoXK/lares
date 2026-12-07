@@ -47,6 +47,13 @@ record.
   caps; the planner is pure (no model call, no socket). The decision row now
   carries `text`, `memory_ids`, `reason_code`, `format`, and `subject`.
 
+- **API keys expire, and rotation can overlap (#7)**: `api_keys` gains
+  `expires_at` through a forward-only, replay-safe v22 step (NULL means never
+  expires, so existing rows are unchanged). `lares keys create --ttl` sets a
+  deadline and `lares keys rotate --overlap` stores the replacement before
+  retiring the predecessor at the deadline; `--overlap 0` revokes immediately.
+  Auth answers `key_expired` distinctly from `key_revoked`, and `lares keys
+  list` prints the expiry.
 
 - **A reported-speech frame no longer hides a carried claim (#18)**: the
   grounding scorer charged the reporting words against the relic, so

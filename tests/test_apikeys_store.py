@@ -20,6 +20,7 @@ from lares.store import (
     ApiKeyPrefixConflict,
     create_key_record,
     lookup_by_prefix,
+    retire_key,
     revoke_key,
     touch_last_used,
 )
@@ -33,6 +34,7 @@ COLUMNS = [
     "created_at",
     "revoked_at",
     "last_used_at",
+    "expires_at",
 ]
 
 
@@ -60,8 +62,8 @@ class ApiKeySchemaTests(unittest.TestCase):
         self.repo = SqliteRepository(self.path)
         self.addCleanup(self.repo.close)
 
-    def test_v13_creates_the_pinned_table_and_indexes(self):
-        self.assertGreaterEqual(SCHEMA_VERSION, 13)
+    def test_the_migrated_table_has_the_pinned_shape(self):
+        self.assertGreaterEqual(SCHEMA_VERSION, 21)
         columns = [
             row["name"]
             for row in self.repo._fetchall("PRAGMA table_info(api_keys)")
@@ -306,6 +308,82 @@ class ApiKeyStoreTests(unittest.TestCase):
             lookup_by_prefix(
                 self.repo, tenant_id="acme", key_prefix=prefix
             )["last_used_at"]
+        )
+
+    def test_expiry_is_stored_and_rejects_the_key_after_it(self):
+        plaintext, minted = apikeys.mint_key(
+            "acme", "ci", ["memory:read"], ttl=500, now=1000.0
+        )
+        stored = create_key_record(
+            self.repo,
+            tenant_id="acme",
+            key_prefix=minted["key_prefix"],
+            key_hash=minted["key_hash"],
+            scopes=minted["scopes"],
+            now=1000.0,
+            expires_at=minted["expires_at"],
+        )
+        self.assertEqual(stored["expires_at"], 1500.0)
+        prefix = apikeys.parse_key(plaintext)[0]
+        found = lookup_by_prefix(self.repo, tenant_id="acme", key_prefix=prefix)
+
+        self.assertEqual(
+            apikeys.principal_for(found, now=1499.0)["key_id"], stored["id"]
+        )
+        with self.assertRaises(Unauthorized) as caught:
+            apikeys.principal_for(found, now=1501.0)
+        self.assertEqual(caught.exception.code, "key_expired")
+
+    def test_retire_key_keeps_the_earlier_deadline_and_never_revives(self):
+        _plaintext, stored = make_record(self.repo, "acme", ["memory:read"])
+        self.assertTrue(
+            retire_key(
+                self.repo,
+                tenant_id="acme",
+                key_id=stored["id"],
+                at=2000.0,
+            )
+        )
+        found = lookup_by_prefix(
+            self.repo, tenant_id="acme", key_prefix=stored["key_prefix"]
+        )
+        self.assertEqual(found["expires_at"], 2000.0)
+        self.assertIsNone(found["revoked_at"])
+        # A later retirement cannot extend the predecessor's life.
+        self.assertFalse(
+            retire_key(
+                self.repo,
+                tenant_id="acme",
+                key_id=stored["id"],
+                at=3000.0,
+            )
+        )
+        found = lookup_by_prefix(
+            self.repo, tenant_id="acme", key_prefix=stored["key_prefix"]
+        )
+        self.assertEqual(found["expires_at"], 2000.0)
+        self.assertEqual(
+            apikeys.principal_for(found, now=1999.0)["key_id"], stored["id"]
+        )
+        with self.assertRaises(Unauthorized) as caught:
+            apikeys.principal_for(found, now=2001.0)
+        self.assertEqual(caught.exception.code, "key_expired")
+
+        # Revocation is final: a later retire must not touch a dead row.
+        _other, second = make_record(self.repo, "acme", ["memory:read"])
+        revoke_key(self.repo, tenant_id="acme", key_id=second["id"], now=1000.0)
+        self.assertFalse(
+            retire_key(
+                self.repo,
+                tenant_id="acme",
+                key_id=second["id"],
+                at=2000.0,
+            )
+        )
+        self.assertIsNone(
+            lookup_by_prefix(
+                self.repo, tenant_id="acme", key_prefix=second["key_prefix"]
+            )["expires_at"]
         )
 
 

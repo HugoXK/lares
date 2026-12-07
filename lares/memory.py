@@ -129,6 +129,74 @@ def memory_scope_id(memory: "Memory") -> Optional[str]:
     return memory.meta.get("scope_id") or memory.meta.get("character_id")
 
 
+# #464: the key a writer uses to say "these relics are about the same thing".
+# Retrieval cannot infer that from text — "likes jazz" and "likes jazz, hates
+# clubs" share almost every word and do not disagree — so the subject is
+# declared, never guessed. A relic without this key never conflicts.
+SUBJECT_META_KEY = "about"
+
+
+def _conflict_display(memory: "Memory") -> str:
+    return " ".join(str(memory.text or "").split())
+
+
+def _conflict_text(memory: "Memory") -> str:
+    return _conflict_display(memory).casefold()
+
+
+def memory_conflicts(memories: Iterable["Memory"]) -> List[str]:
+    """Notes for relics that disagree about one declared subject.
+
+    A conflict needs three things at once: two relics declare the same
+    non-empty ``meta["about"]``, they resolve to different scopes, and their
+    normalised text differs. Same text is agreement, not a conflict; a relic
+    with no ``about`` is never compared, because nothing says what it is about.
+
+    Each note names both scopes and both values, so a reader sees the
+    disagreement rather than a winner. Pairs are emitted in ``SCOPE_ORDER``,
+    then by text, so two replicas over the same store produce the same notes.
+    Agreement never launders a disagreement: with three relics on one subject,
+    the disagreeing pair is still reported even though one text matches another.
+    """
+
+    groups: Dict[str, List["Memory"]] = {}
+    for memory in memories:
+        about = str(memory.meta.get(SUBJECT_META_KEY) or "").strip().casefold()
+        if about:
+            groups.setdefault(about, []).append(memory)
+
+    notes: List[str] = []
+    for about in sorted(groups):
+        rows = [
+            memory
+            for memory in groups[about]
+            if memory_scope(memory) in SCOPE_ORDER and _conflict_text(memory)
+        ]
+        if len({_conflict_text(memory) for memory in rows}) < 2:
+            continue
+        rows.sort(
+            key=lambda memory: (
+                SCOPE_ORDER.index(memory_scope(memory)),
+                _conflict_text(memory),
+            )
+        )
+        for index, left in enumerate(rows):
+            for right in rows[index + 1 :]:
+                if memory_scope(left) == memory_scope(right):
+                    continue
+                if _conflict_text(left) == _conflict_text(right):
+                    continue
+                note = "conflict: %s says %s, %s says %s" % (
+                    memory_scope(left),
+                    _conflict_display(left),
+                    memory_scope(right),
+                    _conflict_display(right),
+                )
+                if note not in notes:
+                    notes.append(note)
+    return notes
+
+
 def memory_trust_tier(memory: "Memory") -> str:
     """The trust tier a relic carries: one derivation for every reader.
 
