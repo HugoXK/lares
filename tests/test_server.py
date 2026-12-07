@@ -1,8 +1,12 @@
+import base64
 import hashlib
 import hmac
 import http.client
 import json
+import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import unittest
@@ -839,6 +843,7 @@ class StaticConsoleTests(unittest.TestCase):
         types = {
             "/assets/app.js": "text/javascript",
             "/assets/i18n.js": "text/javascript",
+            "/assets/locale.js": "text/javascript",
             "/assets/theme.js": "text/javascript",
             "/assets/style.css": "text/css",
             "/assets/favicon.svg": "image/svg+xml",
@@ -892,87 +897,277 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body)["error"]["code"], "not_found")
 
-    def test_console_ships_a_locale_switch_and_locale_dates(self):
-        status, body, headers = self._get("/assets/i18n.js")
+    def test_every_console_string_resolves_in_both_locales(self):
+        """Both locales must carry every key the shipped shell asks for.
+
+        The keys are derived from what actually ships - each t("...") and
+        plural(..., "...") literal plus every data-i18n* attribute - so a
+        removed or half-written entry fails here instead of degrading to the
+        key at runtime.
+        """
+
+        status, body, headers = self._get("/assets/locale.js")
         self.assertEqual(status, 200)
         self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
-        module = body.decode("utf-8")
-        for needle in (
-            "zh-CN",
-            "applyChrome",
-            "formatDate",
-            "formatStamp",
-            "setLocale",
-            "Intl.DateTimeFormat(TAG[locale]",
-        ):
-            self.assertIn(needle, module)
-        # The UI language, not the browser's ambient default, owns the format.
-        status, body, _ = self._get("/assets/app.js")
-        self.assertNotIn("Intl.DateTimeFormat(undefined", body.decode("utf-8"))
-        # The page carries an explicit switch and a fallback string per node.
-        status, body, _ = self._get("/")
-        page = body.decode("utf-8")
-        self.assertIn('data-locale="zh"', page)
-        self.assertIn('data-i18n="motto"', page)
-        self.assertIn('data-i18n-placeholder="composer.placeholder"', page)
-
-    def test_every_console_string_exists_in_both_locales(self):
-        """A key the shell asks for, or a dictionary entry that is half-empty,
-        must fail here rather than degrade to the key at runtime."""
-
-        status, body, _ = self._get("/assets/i18n.js")
-        self.assertEqual(status, 200)
-        module = body.decode("utf-8")
+        boot = body.decode("utf-8")
         entries = {}
         pattern = re.compile(
-            r'^\s*"([a-z0-9._]+)"\s*:\s*\[(.*)\],?\s*$', re.MULTILINE
+            r'^\s*"([a-z0-9._]+)"\s*:\s*(\[.*\]),?\s*$', re.MULTILINE
         )
-        for match in pattern.finditer(module):
+        for match in pattern.finditer(boot):
             key, raw = match.group(1), match.group(2)
-            values = json.loads("[" + raw + "]")
+            values = json.loads(raw)
             self.assertEqual(len(values), 2, key)
-            self.assertTrue(
-                all(isinstance(value, str) and value.strip() for value in values),
-                key,
-            )
+            self.assertTrue(all(isinstance(value, str) for value in values), key)
             entries[key] = values
         self.assertGreater(len(entries), 50)
 
-        status, body, _ = self._get("/assets/app.js")
+        used = set()
+        for path in ("/assets/app.js", "/assets/i18n.js"):
+            status, body, _ = self._get(path)
+            self.assertEqual(status, 200, path)
+            script = body.decode("utf-8")
+            self.assertNotIn("Intl.DateTimeFormat(undefined", script, path)
+            used.update(re.findall(r'\bt\(\s*"([^"]+)"', script))
+            used.update(re.findall(r'\bplural\(\s*[^,]+,\s*"([^"]+)"', script))
+
+        status, body, _ = self._get("/")
         self.assertEqual(status, 200)
-        app = body.decode("utf-8")
-        used = set(re.findall(r'\bt\(\s*"([^"]+)"', app))
-        used.update(re.findall(r'\bplural\(\s*[^,]+,\s*"([^"]+)"', app))
+        page = body.decode("utf-8")
+        # The page carries an explicit switch and a fallback string per node.
+        self.assertIn('data-locale="zh"', page)
+        self.assertIn('data-i18n="motto"', page)
+        self.assertIn('data-i18n-placeholder="composer.placeholder"', page)
+        used.update(re.findall(r'data-i18n(?:-[a-z]+)?="([^"]+)"', page))
+
+        self.assertGreater(len(used), 50)
         self.assertEqual(
             sorted(key for key in used if key not in entries),
             [],
-            "app.js t()/plural() keys missing from the dictionary",
+            "the served shell asks for keys the dictionary does not carry",
         )
+        # Both locales must render real text, never the key itself.
+        for key in sorted(used):
+            english, chinese = entries[key]
+            self.assertTrue(english.strip(), key)
+            self.assertTrue(chinese.strip(), key)
+            self.assertNotEqual(english, key, key)
+            self.assertNotEqual(chinese, key, key)
 
+    def test_locale_boot_blocks_before_the_stylesheet(self):
         status, body, _ = self._get("/")
         self.assertEqual(status, 200)
         page = body.decode("utf-8")
-        tagged = set(
-            re.findall(r'data-i18n(?:-placeholder|-label|-title)?="([^"]+)"', page)
+        boot = page.find('<script src="/assets/locale.js"></script>')
+        self.assertGreaterEqual(boot, 0, "the pre-paint locale boot is missing")
+        stylesheet = page.find('<link rel="stylesheet"')
+        self.assertGreaterEqual(stylesheet, 0)
+        self.assertLess(boot, stylesheet, "the boot must block before the stylesheet")
+        tag = re.search(r'<script[^>]*src="/assets/locale.js"[^>]*>', page)
+        self.assertIsNotNone(tag)
+        for attribute in ("async", "defer", "module"):
+            self.assertNotIn(
+                attribute, tag.group(0), "the boot must run before the page paints"
+            )
+        # The console policy is script-src/style-src 'self', so an inline boot
+        # or an inline no-flash rule would be dropped; both ship as files.
+        self.assertNotIn("<style", page)
+        self.assertEqual(re.findall(r"<script(?![^>]*\bsrc=)", page), [])
+        _, css, _ = self._get("/assets/style.css")
+        self.assertIn(b"html[data-booting] body", css)
+
+        _, body, headers = self._get("/assets/locale.js")
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        source = body.decode("utf-8")
+        self.assertIn('var STORE = "lares.locale"', source)
+        self.assertIn("localStorage.getItem(STORE)", source)
+        self.assertIn("document.documentElement", source)
+        self.assertIn("[data-i18n]", source)
+        self.assertIn("root.dataset.booting", source)
+        # The stored choice wins over the browser's ambient language.
+        self.assertLess(
+            source.index("localStorage.getItem(STORE)"),
+            source.index("navigator.language"),
         )
+        # One dictionary, owned by the blocking boot instead of the module.
+        _, module, _ = self._get("/assets/i18n.js")
+        module = module.decode("utf-8")
+        self.assertIn("LaresI18nData", module)
+        self.assertNotIn('"motto":', module)
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the boot")
+    def test_locale_boot_honours_the_stored_locale(self):
+        _, body, _ = self._get("/assets/locale.js")
+        harness = r"""
+const fs = require("fs");
+const store = { "lares.locale": "zh" };
+const nodes = [{ dataset: { i18n: "motto" }, textContent: "English" }];
+const listeners = {};
+global.localStorage = { getItem: (key) => (key in store ? store[key] : null) };
+global.navigator = { language: "en-US" };
+const root = { lang: "en", dataset: {} };
+global.document = {
+  readyState: "loading",
+  title: "",
+  documentElement: root,
+  querySelectorAll: (selector) => (selector === "[data-i18n]" ? nodes : []),
+  addEventListener: (name, fn) => { listeners[name] = fn; },
+};
+eval(fs.readFileSync(0, "utf8"));
+const before = {
+  lang: root.lang,
+  locale: root.dataset.locale,
+  booting: root.dataset.booting,
+};
+document.readyState = "interactive";
+listeners.readystatechange();
+console.log(JSON.stringify({
+  before,
+  lang: root.lang,
+  locale: root.dataset.locale,
+  booting: root.dataset.booting,
+  title: document.title,
+  motto: nodes[0].textContent,
+}));
+"""
+        result = subprocess.run(
+            ["node", "-e", harness], input=body, capture_output=True, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
+        painted = json.loads(result.stdout.decode("utf-8"))
+        # lang is set while the blocking script runs; the text follows with the
+        # parsed DOM, and the no-flash attribute is gone once it has.
+        self.assertEqual(painted["before"]["lang"], "zh-CN")
+        self.assertEqual(painted["before"]["booting"], "true")
+        self.assertEqual(painted["lang"], "zh-CN")
+        self.assertEqual(painted["locale"], "zh")
+        self.assertNotIn("booting", painted)
+        self.assertEqual(painted["title"], "Lares — 家灵")
+        self.assertEqual(painted["motto"], "陪伴，是一间你会一再回来的房间。")
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the module")
+    def test_missing_translation_falls_back_to_english(self):
+        _, body, _ = self._get("/assets/i18n.js")
+        encoded = base64.b64encode(body).decode("ascii")
+        harness = r"""
+globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+Object.defineProperty(globalThis, "navigator", {
+  value: { language: "en-US" },
+  configurable: true,
+});
+globalThis.LaresI18nData = {
+  STORE: "lares.locale",
+  LOCALES: ["en", "zh"],
+  TAG: { en: "en", zh: "zh-CN" },
+  DICT: { "half.written": ["English side", ""] },
+};
+const mod = await import("data:text/javascript;base64," + process.argv[1]);
+const en = mod.t("half.written");
+mod.setLocale("zh");
+console.log(JSON.stringify({
+  en,
+  zh: mod.t("half.written"),
+  plural: mod.plural(2, "half.written"),
+  locale: mod.getLocale(),
+}));
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", harness, encoded],
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
+        rendered = json.loads(result.stdout.decode("utf-8"))
+        self.assertEqual(rendered["en"], "English side")
         self.assertEqual(
-            sorted(key for key in tagged if key not in entries),
-            [],
-            "index.html data-i18n keys missing from the dictionary",
+            rendered["zh"], "English side", "an empty translation falls back to English"
         )
+        self.assertEqual(rendered["plural"], "2 English side")
+        self.assertEqual(rendered["locale"], "zh")
 
-    def test_console_boots_the_saved_locale_before_first_paint(self):
-        status, body, _ = self._get("/")
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the module")
+    def test_dates_follow_the_chosen_locale(self):
+        _, body, _ = self._get("/assets/i18n.js")
+        encoded = base64.b64encode(body).decode("ascii")
+        harness = r"""
+Object.defineProperty(globalThis, "navigator", {
+  value: { language: "en-US" },
+  configurable: true,
+});
+globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+globalThis.LaresI18nData = {
+  STORE: "lares.locale",
+  LOCALES: ["en", "zh"],
+  TAG: { en: "en", zh: "zh-CN" },
+  DICT: {},
+};
+const mod = await import("data:text/javascript;base64," + process.argv[1]);
+const stamp = "2026-12-07T12:00:00Z";
+const en = mod.formatDate(stamp);
+mod.setLocale("zh");
+console.log(JSON.stringify({ en, zh: mod.formatDate(stamp) }));
+"""
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", harness, encoded],
+            capture_output=True,
+            check=False,
+            env={**os.environ, "TZ": "UTC"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
+        dates = json.loads(result.stdout.decode("utf-8"))
+        self.assertEqual(dates["en"], "Dec 7, 2026")
+        self.assertNotIn("年", dates["en"])
+        self.assertIn("年", dates["zh"])
+        self.assertIn("2026", dates["zh"])
+
+    def test_console_forget_asks_then_offers_an_undo(self):
+        status, body, headers = self._get("/assets/app.js")
         self.assertEqual(status, 200)
-        page = body.decode("utf-8")
-        boot = page.index("localStorage.getItem(\"lares.locale\")")
-        self.assertGreater(boot, 0)
-        self.assertLess(boot, page.index("<title>"))
-        self.assertIn("data-booting", page)
-        self.assertIn("delete root.dataset.booting", self._get("/assets/i18n.js")[1].decode("utf-8"))
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+        script = body.decode("utf-8")
+        # The ribbon lists tombstones so the 24-hour undo stays reachable.
+        self.assertIn("status=all", script)
+        self.assertIn('!== "superseded"', script)
+        # A first click only opens a confirmation; DELETE is sent from the
+        # confirmation button.
+        self.assertIn("Forget this relic?", script)
+        self.assertIn('method: "DELETE"', script)
+        # The tombstone shows when and why it was forgotten and can be undone
+        # until the service's window closes.
+        self.assertIn("deleted_at", script)
+        self.assertIn("tombstone_reason", script)
+        self.assertIn("/v1/memories/undo", script)
+        self.assertIn("undo_token", script)
+        self.assertIn("undo_expires_at", script)
+        self.assertIn("undo window closed", script)
+
+    def test_console_tombstone_row_omits_the_forgotten_body(self):
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        script = body.decode("utf-8")
+
+        # The row asks a helper whether the body is visible; a tombstoned
+        # memory gets no text node at all, not a styled/hidden copy.
+        helper = re.search(
+            r"function visibleRelicText\(memory\) \{(.*?)\n\}", script, re.S
+        )
+        self.assertIsNotNone(helper, "the row body guard is served")
+        guard = helper.group(1)
+        self.assertIn('memory.status === "tombstoned"', guard)
+        self.assertIn("return null", guard)
+        self.assertIn("return memory.text", guard)
+
+        render = re.search(r"function renderMemories\(\) \{.*?\n\}", script, re.S)
+        self.assertIsNotNone(render)
+        self.assertIn("visibleRelicText(memory)", render.group(0))
+        self.assertNotIn("text: memory.text", render.group(0))
+
+        tombstone = re.search(r"function tombstoneLine\(memory\) \{.*?\n\}", script, re.S)
+        self.assertIsNotNone(tombstone)
+        self.assertNotIn("memory.text", tombstone.group(0))
 
     def test_console_translates_the_room_it_renders(self):
-        status, body, _ = self._get("/assets/i18n.js")
+        status, body, _ = self._get("/assets/locale.js")
         self.assertEqual(status, 200)
         module = body.decode("utf-8")
         for key in (

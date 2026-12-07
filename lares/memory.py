@@ -206,6 +206,23 @@ def resolve_scopes(scopes: Iterable[str]) -> Tuple[str, ...]:
     return tuple(scope for scope in SCOPE_ORDER if scope in wanted)
 
 
+def shared_scope_ids(shares: Iterable[Mapping[str, Any]]) -> frozenset:
+    """The relic ids a set of share rows makes readable right now.
+
+    The rows are whatever ``list_shares`` returned for one grantee; this is the
+    half that decides *which* of them still count. A revoked grant keeps its row
+    (ADR 0011) but stops granting, so the filter is ``revoked_at is None`` and
+    nothing else - the tenant, grantee kind and grantee id were already the
+    query's business, and repeating those checks here would let the two drift.
+    """
+
+    return frozenset(
+        str(row["memory_id"])
+        for row in shares
+        if row.get("memory_id") and row.get("revoked_at") is None
+    )
+
+
 def visible_in_scope(
     memory: "Memory",
     *,
@@ -213,6 +230,7 @@ def visible_in_scope(
     conversation_id: Optional[str] = None,
     user_id: Optional[str] = None,
     scopes: Optional[Iterable[str]] = None,
+    shared_ids: Optional[Iterable[str]] = None,
 ) -> bool:
     """Whether a relic may take part in a read by this character in this turn.
 
@@ -227,6 +245,11 @@ def visible_in_scope(
     that wants only what was said here passes ``("conversation",)`` and does not
     get world knowledge mixed in. The owner rule still applies inside each of
     them, so narrowing never widens.
+
+    ``shared_ids`` is the set of relics a live share names this character on
+    (``shared_scope_ids``). It only ever *admits* a ``user_profile`` relic the
+    character was granted; it cannot widen any other scope, and an id-less read
+    stays unable to use a grant because ``character_id`` is what the grant names.
     """
 
     scope = memory_scope(memory)
@@ -238,7 +261,11 @@ def visible_in_scope(
     if not owner:
         return False
     if scope == "user_profile":
-        return bool(user_id) and owner == user_id
+        if bool(user_id) and owner == user_id:
+            return True
+        return bool(character_id) and memory.id in (
+            frozenset(shared_ids) if shared_ids is not None else frozenset()
+        )
     if scope == "conversation":
         return bool(conversation_id) and owner == conversation_id
     return bool(character_id) and owner == character_id
@@ -248,7 +275,12 @@ def filter_visible(
     memories: Iterable["Memory"],
     **scope: Any,
 ) -> List["Memory"]:
-    """``visible_in_scope`` as a filter, keeping the caller's order."""
+    """``visible_in_scope`` as a filter, keeping the caller's order.
+
+    ``scope`` is passed through untouched, so a caller that gained a new
+    narrowing argument (``shared_ids``) does not have to teach this function
+    about it.
+    """
 
     return [memory for memory in memories if visible_in_scope(memory, **scope)]
 
@@ -765,6 +797,7 @@ def retrieve_with_candidates(
     character_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
     user_id: Optional[str] = None,
+    shared_ids: Optional[Iterable[str]] = None,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them.
 
@@ -784,6 +817,7 @@ def retrieve_with_candidates(
             character_id=character_id,
             conversation_id=conversation_id,
             user_id=user_id,
+            shared_ids=shared_ids,
         )
     candidates = rank_candidates(
         pool,

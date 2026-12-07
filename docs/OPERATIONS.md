@@ -1563,14 +1563,25 @@ that calls `append_outbox_event`.
 If you do produce events, a `Dispatcher` with registered handlers must be
 running to deliver them — nothing consumes the table otherwise, so undelivered
 rows accumulate (and DSAR erase still removes the subject's rows and offsets).
-`lares events list|dlq|replay` inspect and requeue. `lares events dispatch`
+`lares events list|dlq|replay` inspect and requeue. `list` and `dlq` accept
+`--tenant`, `--type` and `--since`; without `--tenant` they inspect every
+tenant, and with it they read that tenant only. `replay` accepts the same
+filters alone or one or more explicit ids (never both). A filtered replay
+selects pending rows in `(available_at, id)` order, resets only those rows, and
+stops at `--limit`. The repository API treats an omitted `tenant_id` as the
+same `default` sentinel storage stamps on an envelope that names no tenant;
+only `list_outbox_events(all_tenants=True)` reads every tenant, which is what
+DSAR export uses. `--tenant` keeps one tenant's consumer from claiming or
+replaying another tenant's payload. `lares events dispatch --tenant <id>`
 delivers one batch with the handler map the server registers
-(`App.outbox_handlers()`); pass `--handlers module:attribute` to supply a
-different map. When no handlers are registered it refuses before claiming
-anything — exit 1, `no handlers registered; refusing to claim outbox events`,
-no row touched and no dead-letter movement — so it can never burn the queue
-into failures. The default registry is empty in this release for the reason
-above; outbound webhook delivery is registered on the job worker instead.
+(`App.outbox_handlers()`); the tenant is required, and an unscoped dispatch is
+refused with exit 2 and `tenant_required` before anything is claimed. Pass
+`--handlers module:attribute` to supply a different map. When no handlers are
+registered it refuses before claiming anything — exit 1, `no handlers
+registered; refusing to claim outbox events`, no row touched and no
+dead-letter movement — so it can never burn the queue into failures. The
+default registry is empty in this release for the reason above; outbound
+webhook delivery is registered on the job worker instead.
 
 ## Outbound webhooks
 

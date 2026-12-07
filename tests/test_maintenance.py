@@ -1,6 +1,7 @@
 import time
 import unittest
 
+from lares.memory import Memory, memory_scope
 from lares.service import App
 from lares.worker import Worker
 
@@ -159,6 +160,62 @@ class MaintenanceTests(unittest.TestCase):
         second = self.app.run_maintenance(min_age_days=0.0)
         self.assertEqual(first["summaries_created"], 1)
         self.assertEqual(second["summaries_created"], 0)
+
+    def test_maintenance_after_scoped_erase_does_not_resurrect_the_scope(self):
+        old = time.time() - 30 * 86400
+        for memory_id, text in (
+            ("source_a", "I visited the tea house in spring."),
+            ("source_b", "I visited the tea house again with my sister."),
+        ):
+            self.app.repo.save_memory(
+                Memory(
+                    id=memory_id,
+                    kind="event",
+                    text=text,
+                    importance=0.5,
+                    created_at=old,
+                    meta={
+                        "character_id": self.character["id"],
+                        "user_id": "u1",
+                        "scope": "user_profile",
+                    },
+                )
+            )
+        self.app.repo.save_memory(
+            Memory(
+                id="relic_character",
+                kind="event",
+                text="Aurelia keeps the ledger.",
+                importance=0.5,
+                created_at=old,
+                meta={
+                    "character_id": self.character["id"],
+                    "user_id": "u1",
+                    "scope": "character",
+                },
+            )
+        )
+
+        payload = self.app.dsar_erase("u1", scopes=["character"])
+        self.assertEqual(payload["erased"]["memories"], 1)
+
+        report = self.app.run_maintenance(min_age_days=0.0)
+        self.assertEqual(report["summaries_created"], 1)
+
+        scopes = {
+            memory_scope(memory)
+            for memory in self._memories(include_all=True)
+            if memory.meta.get("user_id") == "u1"
+        }
+        self.assertEqual(scopes, {"user_profile"})
+        summaries = [
+            memory
+            for memory in self._memories(include_all=True)
+            if memory.meta.get("consolidated_from")
+        ]
+        self.assertEqual(
+            [memory_scope(memory) for memory in summaries], ["user_profile"]
+        )
 
     def test_maintenance_http_route(self):
         status, payload = self.app.dispatch("POST", "/v1/maintenance/run", {})

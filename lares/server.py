@@ -80,6 +80,7 @@ STATIC_FILES = {
     "app.js": "text/javascript; charset=utf-8",
     "i18n.js": "text/javascript; charset=utf-8",
     "theme.js": "text/javascript; charset=utf-8",
+    "locale.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
     "favicon.svg": "image/svg+xml",
 }
@@ -94,6 +95,7 @@ STATIC_ROUTES = {
     "/assets/app.js": "app.js",
     "/assets/i18n.js": "i18n.js",
     "/assets/theme.js": "theme.js",
+    "/assets/locale.js": "locale.js",
     "/assets/style.css": "style.css",
     "/assets/favicon.svg": "favicon.svg",
 }

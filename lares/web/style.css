@@ -1,3 +1,8 @@
+/* The classic locale boot in <head> tags the root before the body is parsed.
+   Keep the English fallbacks out of the first paint until it rewrites them;
+   the boot clears the attribute as soon as it has. */
+html[data-booting] body { visibility: hidden; }
+
 :root {
   --plaster: #ece3d2;
   --plaster-deep: #e1d4bc;
@@ -567,6 +572,50 @@ a { color: var(--terracotta-deep); }
 .relic-edit { display: flex; gap: 5px; margin-top: 6px; }
 .relic-edit input { flex: 1; min-width: 0; border: 1px solid var(--rule-strong); background: var(--plaster-high); padding: 5px 7px; font-size: 12.5px; }
 .relic-edit button { border: 1px solid var(--ink); background: var(--ink); color: var(--plaster-high); padding: 5px 9px; font-size: 11px; }
+
+.relic-tombstone .relic-text { color: var(--ink-soft); text-decoration: line-through; text-decoration-thickness: 1px; }
+.relic-tombstone::before { border-color: var(--muted); background: transparent; }
+.relic-tombstone-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 0;
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+}
+.relic-undo { display: inline-flex; }
+.relic-undo button {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--terracotta-deep);
+  border-bottom: 1px solid var(--terracotta-deep);
+}
+.relic-confirm {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--terracotta);
+  background: var(--plaster-high);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+.relic-confirm button {
+  border: 1px solid var(--rule-strong);
+  padding: 3px 8px;
+  font: inherit;
+}
+.relic-confirm .danger { border-color: var(--terracotta-deep); color: var(--terracotta-deep); }
 
 .branching { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--ink); }
 .branching h3 { margin: 0 0 8px; font-family: var(--mono); font-size: 10px; letter-spacing: .18em; text-transform: uppercase; font-weight: 600; }
