@@ -14,6 +14,12 @@ from unittest import mock
 from lares.errors import BadRequest
 from lares.outbox import Dispatcher
 from lares.repository import InMemoryRepository, SqliteRepository
+from lares.tracing import (
+    TraceContext,
+    current_trace,
+    current_trace_id,
+    format_traceparent,
+)
 
 FORK_SUPPORTED = hasattr(os, "fork")
 
@@ -338,6 +344,102 @@ class DispatcherTests(unittest.TestCase):
     def _boom(_event):
         raise RuntimeError("handler exploded")
 
+
+TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+PARENT_SPAN = "00f067aa0ba902b7"
+
+
+class DispatcherTraceBindingTests(unittest.TestCase):
+    """#522: a delivery runs inside the trace its producer stamped on the envelope."""
+
+    @staticmethod
+    def _traceparent(trace_id=TRACE_ID, span_id=PARENT_SPAN):
+        return format_traceparent(TraceContext(trace_id=trace_id, span_id=span_id))
+
+    def _repo(self):
+        repo = InMemoryRepository()
+        self.addCleanup(repo.close)
+        return repo
+
+    def test_handler_runs_inside_the_envelope_trace(self):
+        seen = []
+        repo = self._repo()
+        repo.append_outbox_event(event(trace_id=self._traceparent()))
+        dispatcher = Dispatcher(
+            repo, {"webhook.deliver": lambda row: seen.append(current_trace())},
+            consumer="c", tenant_id="default")
+        self.assertEqual(dispatcher.run_once(), 1)
+        self.assertEqual(seen[0].trace_id, TRACE_ID)
+        self.assertEqual(seen[0].span_id, PARENT_SPAN)
+        self.assertIsNone(current_trace_id())  # the binding does not leak out
+
+    def test_an_envelope_without_a_trace_runs_untraced(self):
+        seen = []
+        repo = self._repo()
+        repo.append_outbox_event(event(trace_id=""))
+        repo.append_outbox_event(event(trace_id="not-a-traceparent",
+                                       payload={"user_id": "u2"}))
+        repo.append_outbox_event(event(
+            trace_id="00-" + "0" * 32 + "-" + "0" * 16 + "-01",
+            payload={"user_id": "u3"}))
+        dispatcher = Dispatcher(
+            repo, {"webhook.deliver": lambda row: seen.append(current_trace_id())},
+            consumer="c", tenant_id="default")
+        self.assertEqual(dispatcher.run_once(), 3)
+        self.assertEqual(seen, [None, None, None])
+
+    def test_a_bare_trace_id_is_bound_with_a_fresh_span(self):
+        seen = []
+        repo = self._repo()
+        repo.append_outbox_event(event(trace_id=TRACE_ID))
+        dispatcher = Dispatcher(
+            repo, {"webhook.deliver": lambda row: seen.append(current_trace())},
+            consumer="c", tenant_id="default")
+        self.assertEqual(dispatcher.run_once(), 1)
+        self.assertEqual(seen[0].trace_id, TRACE_ID)
+        self.assertRegex(seen[0].span_id, r"^[0-9a-f]{16}$")
+        self.assertNotEqual(seen[0].span_id, PARENT_SPAN)
+
+    def test_a_failing_handler_still_fails_under_the_envelope_trace(self):
+        seen = []
+        repo = self._repo()
+        repo.append_outbox_event(event(trace_id=self._traceparent()))
+
+        def boom(row):
+            seen.append(current_trace_id())
+            raise RuntimeError("handler exploded")
+
+        dispatcher = Dispatcher(
+            repo, {"webhook.deliver": boom}, consumer="c", tenant_id="default",
+            max_attempts=3, backoff=10.0, now=lambda: 100.0)
+        self.assertEqual(dispatcher.run_once(), 0)
+        row = repo.list_outbox_events(limit=5)[0]
+        self.assertEqual(seen, [TRACE_ID])
+        self.assertEqual((row["attempts"], row["last_error"]),
+                         (1, "handler exploded"))
+        self.assertIsNone(current_trace_id())
+
+    def test_an_atomic_retry_rebinds_the_same_trace(self):
+        seen, clock = [], [100.0]
+        repo = SqliteRepository(os.path.join(tempfile.mkdtemp(), "trace.db"))
+        self.addCleanup(repo.close)
+        repo.append_outbox_event(event(trace_id=self._traceparent()))
+
+        def explode(row):
+            seen.append(current_trace_id())
+            if len(seen) == 1:
+                raise RuntimeError("first attempt fails")
+            return None
+
+        dispatcher = Dispatcher(
+            repo, {"webhook.deliver": explode}, consumer="c",
+            tenant_id="default", atomic=True, max_attempts=3, backoff=10.0,
+            now=lambda: clock[0])
+        self.assertEqual(dispatcher.run_once(), 0)
+        self.assertEqual(seen, [TRACE_ID])
+        clock[0] = 130.0  # past the backoff; the retry re-binds the same trace
+        self.assertEqual(dispatcher.run_once(), 1)
+        self.assertEqual(seen, [TRACE_ID, TRACE_ID])
 
 class OutboxIndexMigrationTests(unittest.TestCase):
     """v21 adds the indexes the tenant/type/since predicates use."""
