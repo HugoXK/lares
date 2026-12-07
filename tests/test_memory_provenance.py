@@ -151,7 +151,7 @@ class MemoryProvenanceTests(unittest.TestCase):
         self.assertIsNone(body["fixture_digest"])
         self.assertEqual(body["kind"], "preference")
 
-    def test_a_rolled_back_turn_never_names_a_foreign_conversation(self):
+    def test_a_rolled_back_relic_is_refused_not_named_as_a_foreign_conversation(self):
         # Security's repro on #511: an extraction-path relic (no declared
         # conversation) whose source message a rollback removed must not be
         # matched to a different conversation of the same character that
@@ -214,11 +214,47 @@ class MemoryProvenanceTests(unittest.TestCase):
             "GET", "/v1/memories/%s/provenance" % memory.id
         )
 
+        # The rollback tombstoned the relic. A tombstone is a refusal, not a
+        # window (#536), so the read answers 404: the foreign conversation is
+        # not named, and the refused text is not served either.
+        self.assertEqual(status, 404, body)
+        self.assertEqual(body["error"]["code"], "not_found")
+        self.assertNotIn("conversation_id", body)
+        self.assertNotIn("text", body)
+
+    def test_an_active_relic_whose_source_message_is_gone_names_no_conversation(self):
+        # The source message is the only address. An active row whose message
+        # was removed without a tombstone still answers, but names no
+        # conversation, turn or model: a removed source message is not a
+        # licence to pick whichever conversation owns that turn number (#511).
+        memory = self._relic(
+            meta={"character_id": self.character["id"], "user_id": "u1"}
+        )
+        self.app.repo.replace_messages(self.conversation_id, [])
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
         self.assertEqual(status, 200, body)
-        self.assertNotEqual(body["conversation_id"], other_conversation)
+        self.assertEqual(body["provenance"], "turn")
+        self.assertEqual(body["source_turn"], 1)
         self.assertIsNone(body["conversation_id"])
         self.assertIsNone(body["turn"])
         self.assertIsNone(body["model_version"])
+
+    def test_a_quarantined_relic_is_refused(self):
+        # Quarantine is a refusal too (#536), not a narrower text read: the
+        # store hides these rows from unqualified reads, provenance included.
+        memory = self._relic(id="mem_quarantined", status="quarantined")
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 404, body)
+        self.assertEqual(body["error"]["code"], "not_found")
+        self.assertNotIn("text", body)
 
     def test_a_trace_without_the_turn_span_names_no_model(self):
         # A synthetic trace whose first span is a retrieval call must not pass

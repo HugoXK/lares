@@ -4143,6 +4143,10 @@ class App:
     def memory_provenance(self, memory_id: str) -> Dict[str, Any]:
         """Resolve one relic back to the turn that produced it (#511).
 
+        A tombstone and a quarantined write are refusals, not windows: every
+        unqualified store read hides them, so this read answers the same
+        not-found as an unknown id instead of repeating their text (#536).
+
         The relic names a turn number; the turn trace names the model that ran
         it. This read joins them for the caller who has the memory id, and it
         answers only what the store can prove: a relic with no turn is
@@ -4155,7 +4159,7 @@ class App:
         """
 
         memory = self.repo.get_memory(str(memory_id), tenant_id=current_tenant())
-        if memory is None:
+        if memory is None or memory.status in ("tombstoned", "quarantined"):
             raise ApiError(404, "not_found", "memory not found")
         payload = memory.to_dict()
         provenance: Dict[str, Any] = {
