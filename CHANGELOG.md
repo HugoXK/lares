@@ -18,6 +18,13 @@ record.
   from the shipped files and fails when either locale is missing or empty. No
   API or persistence change.
 
+- **The room says what just happened, where it happened (#66, #497)**: creating
+  a Lar selects it silently and writes “{name} has moved in.” into the room
+  note instead of leaving it in the closed form; a Lar with no conversation
+  shows the ready line, and the form status is cleared. The niche's accessible
+  name is derived from its own visible text, so it is never an English label
+  around a Chinese room.
+
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the

@@ -970,6 +970,35 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertIn("data-booting", page)
         self.assertIn("delete root.dataset.booting", self._get("/assets/i18n.js")[1].decode("utf-8"))
 
+    def test_console_translates_the_room_it_renders(self):
+        status, body, _ = self._get("/assets/i18n.js")
+        self.assertEqual(status, 200)
+        module = body.decode("utf-8")
+        for key in (
+            "note.used",
+            "note.written",
+            "relic.pin",
+            "relic.importance",
+            "hearth.meter",
+            "status.tombstoned",
+            "memory.preference",
+        ):
+            self.assertIn(f'"{key}"', module)
+        status, body, _ = self._get("/assets/app.js")
+        self.assertEqual(status, 200)
+        script = body.decode("utf-8")
+        for needle in (
+            't("note.listening")',
+            't("note.room.open")',
+            'plural(used, "relic")',
+            "kindLabel(memory.kind)",
+            't("hearth.line"',
+        ):
+            self.assertIn(needle, script)
+        # The rendered room must not build an English sentence inline.
+        self.assertNotIn("The Lar is listening", script)
+        self.assertNotIn('relic${used === 1', script)
+
 
 class TraceParentServerTests(unittest.TestCase):
     """HTTP server spans and OTLP export at the edge."""
