@@ -6179,14 +6179,32 @@ class App:
         # candidate set records `no_send` instead of inventing content.
         planned = None
         if selected and character_id:
-            recent_messages = payload.get("recent_messages") or []
-            if not isinstance(recent_messages, list):
-                recent_messages = []
-            recent_sends = [
+            # `list_proactive` returns newest first. The rows this service
+            # writes are `kind="decision"` and carry the plan under `payload`;
+            # a row records an emitted message exactly when its reason is
+            # `sent`. Reading those rows (rather than a `send` kind no code
+            # path creates) is what makes the novelty budget span turns,
+            # including scheduler ticks that pass no `recent_messages`.
+            stored = self.repo.list_proactive(str(character_id), 100)
+            emitted = [
                 row
-                for row in self.repo.list_proactive(str(character_id), 100)
-                if row.get("kind") == "send"
+                for row in stored
+                if row.get("kind") == "decision"
+                and (row.get("payload") or {}).get("reason_code") == "sent"
             ]
+            recent_sends = emitted
+            if payload.get("recent_messages") is not None:
+                recent_messages = payload.get("recent_messages") or []
+                if not isinstance(recent_messages, list):
+                    recent_messages = []
+            else:
+                # Chronological order: the planner compares the newest
+                # `novelty_window` entries at the tail of the sequence.
+                recent_messages = [
+                    {"text": (row.get("payload") or {}).get("text") or ""}
+                    for row in reversed(emitted)
+                    if (row.get("payload") or {}).get("text")
+                ]
             planned = plan_proactive(
                 {
                     "selected": [asdict(candidate) for candidate in selected],

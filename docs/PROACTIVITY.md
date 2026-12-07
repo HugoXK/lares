@@ -52,8 +52,10 @@ and the recent sends. It makes no model call and opens no socket.
 - A candidate is refused as `redundant` when its text shares at least
   `novelty_max_overlap` (default 0.6) of its tokens with the last
   `novelty_window` (default 5) messages, and as `used_recently` when its relic
-  was sent within `novelty_days` (default 14). An exhausted set is `no_send`
-  with empty text: the caller must not invent content.
+  was sent within `novelty_days` (default 14). When no message is produced the
+  plan is `no_send` with empty text; `refusal` names the last candidate refusal
+  (`redundant` or `used_recently`) when there was one. Either way the caller
+  must not invent content.
 - `format` is the channel. `inbox` is multi-sentence (1000 chars), `push` is
   one line (160), `email` carries a non-empty subject (body 2000).
 - The plan is recorded on the proactive decision row (`text`, `memory_ids`,

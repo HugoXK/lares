@@ -46,7 +46,8 @@ class PlannerTests(unittest.TestCase):
             "inbox",
             now=1000.0,
         )
-        self.assertEqual(result.reason_code, "redundant")
+        self.assertEqual(result.reason_code, "no_send")
+        self.assertEqual(result.refusal, "redundant")
         self.assertEqual(result.text, "")
 
     def test_only_the_novelty_window_is_compared(self):
@@ -69,7 +70,8 @@ class PlannerTests(unittest.TestCase):
             "inbox",
             now=1000.0,
         )
-        self.assertEqual(result.reason_code, "used_recently")
+        self.assertEqual(result.reason_code, "no_send")
+        self.assertEqual(result.refusal, "used_recently")
 
     def test_the_novelty_horizon_expires(self):
         old = 1000.0 - DEFAULT_POLICY.novelty_days * 86400.0 - 1
@@ -81,6 +83,24 @@ class PlannerTests(unittest.TestCase):
             now=1000.0,
         )
         self.assertEqual(result.reason_code, "sent")
+
+    def test_an_exhausted_candidate_set_reports_the_last_refusal_with_no_text(self):
+        # docs/PROACTIVITY.md: when every candidate is refused, the plan names
+        # the last refusal (not a send) and stays empty.
+        result = plan(
+            decision(recent_sends=[{"memory_ids": ["used"], "sent_at": 900.0}]),
+            [
+                memory("used", "I take my tea without sugar.", importance=0.9),
+                memory("repeat", "I prefer tea over coffee.", importance=0.8),
+            ],
+            [{"text": "I prefer tea over coffee."}],
+            "inbox",
+            now=1000.0,
+        )
+        self.assertEqual(result.reason_code, "no_send")
+        self.assertEqual(result.refusal, "redundant")
+        self.assertEqual(result.text, "")
+        self.assertEqual(result.memory_ids, ())
 
     def test_each_channel_adapts_within_its_documented_cap(self):
         fact = "I prefer tea over coffee. " * 30
@@ -131,7 +151,7 @@ class PlannerIntegrationTests(unittest.TestCase):
             self.conversation["id"], {"text": "I prefer tea over coffee."}
         )
 
-    def _decide(self):
+    def _decide(self, now=12 * 3600):
         return self.app.decide_proactive(
             {
                 "candidates": [
@@ -148,13 +168,13 @@ class PlannerIntegrationTests(unittest.TestCase):
                 "user_id": "user-1",
                 "channel": "inbox",
             },
-            now=12 * 3600,
+            now=now,
         )
 
     def test_the_recorded_decision_carries_the_grounded_plan(self):
         result = self._decide()
         planned = result["planned"]
-        self.assertIn(planned["reason_code"], ("sent", "no_send"))
+        self.assertEqual(planned["reason_code"], "sent")
         stored = self.app.repo.list_proactive(self.character["id"])[0]
         payload = stored["payload"]
         self.assertEqual(payload["reason_code"], planned["reason_code"])
@@ -162,6 +182,45 @@ class PlannerIntegrationTests(unittest.TestCase):
         self.assertEqual(payload["text"], planned["text"])
         active = {item.id for item in self.app.repo.list_memories(self.character["id"])}
         self.assertTrue(set(payload["memory_ids"]) <= active)
+
+    def test_a_second_service_turn_suppresses_the_first_turn(self):
+        first = self._decide(now=12 * 3600)
+        self.assertEqual(first["planned"]["reason_code"], "sent")
+        self.assertTrue(first["planned"]["text"])
+
+        second = self._decide(now=12 * 3600 + 60)
+        self.assertEqual(second["planned"]["reason_code"], "no_send")
+        self.assertEqual(second["planned"]["refusal"], "used_recently")
+        self.assertEqual(second["planned"]["text"], "")
+        self.assertEqual(second["planned"]["memory_ids"], ())
+        # The first turn's own `kind="decision"` row is what the novelty
+        # budget reads; nothing writes a `kind="send"` row.
+        stored = self.app.repo.list_proactive(self.character["id"])
+        self.assertEqual(stored[0]["kind"], "decision")
+        self.assertEqual(stored[0]["payload"]["reason_code"], "no_send")
+
+    def test_stored_plan_text_also_suppresses_a_repeat_without_recent_messages(
+        self,
+    ):
+        first = self._decide(now=12 * 3600)
+        self.assertEqual(first["planned"]["reason_code"], "sent")
+        # A different relic with the same text is not caught by the memory-id
+        # budget, so only the stored plan text can refuse it.
+        self.app.delete_memory(first["planned"]["memory_ids"][0])
+        self.app.create_memory(
+            self.character["id"],
+            {
+                "kind": "preference",
+                "text": "I prefer tea over coffee.",
+                "importance": 0.9,
+                "source_turn_id": 1,
+                "user_id": "keeper",
+            },
+        )
+        second = self._decide(now=12 * 3600 + 60)
+        self.assertEqual(second["planned"]["reason_code"], "no_send")
+        self.assertEqual(second["planned"]["refusal"], "redundant")
+        self.assertEqual(second["planned"]["text"], "")
 
 
 if __name__ == "__main__":

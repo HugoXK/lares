@@ -7,9 +7,11 @@ be explained (and replayed) without trusting a generator.
 
 A planned message is *grounded*: its ``text`` is built around one relic's text,
 ``memory_ids`` names that relic, and every id is one the caller passed in. A
-candidate is refused with ``redundant`` when its text repeats a recent message,
-with ``used_recently`` when its relic was sent inside the novelty window, and
-with ``no_send`` when nothing is left -- the caller must not invent content.
+candidate is refused with ``redundant`` when its text repeats a recent message
+and with ``used_recently`` when its relic was sent inside the novelty window.
+When no message is produced the plan is ``no_send`` with empty text, and
+``refusal`` names the last candidate's refusal (if any) -- the caller must not
+invent content.
 """
 
 from __future__ import annotations
@@ -48,6 +50,10 @@ class PlannedMessage:
     reason_code: str = "no_send"
     format: str = ""
     subject: str = ""
+    #: Why the last candidate was refused (``used_recently``/``redundant``);
+    #: empty when there was nothing to consider. ``reason_code`` stays
+    #: ``no_send`` whenever no message was produced.
+    refusal: str = ""
 
 
 def _text(item: Any) -> str:
@@ -173,17 +179,17 @@ def plan(
     )
 
     recent_sends = list(decision.get("recent_sends") or [])
-    reason = "no_send"
+    refusal = ""
     for memory in candidates:
         memory_id = _memory_id(memory)
         fact = _text(memory).strip()
         if not fact:
             continue
         if _used_recently(memory_id, recent_sends, now=timestamp, policy=policy):
-            reason = "used_recently"
+            refusal = "used_recently"
             continue
         if _redundant(fact, recent_messages, policy):
-            reason = "redundant"
+            refusal = "redundant"
             continue
         body, subject = _format(channel, fact)
         return PlannedMessage(
@@ -193,4 +199,4 @@ def plan(
             format=channel,
             subject=subject,
         )
-    return PlannedMessage(reason_code=reason, format=channel)
+    return PlannedMessage(reason_code="no_send", format=channel, refusal=refusal)
