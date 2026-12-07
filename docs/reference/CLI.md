@@ -241,7 +241,9 @@ Preview a bulk patch or delete of explicit ids. The preview writes nothing and p
 - `--patch`: JSON object with text, importance and/or pinned
 - `--delete`: tombstone every named id
 - `--ids`: comma-separated memory ids to preview
-- `--confirm`: apply this preview token
+- `--preview`: preview only, never write (the default when --confirm is absent)
+- `--max-ids`: refuse a call naming more than N ids (default: 400, the server bound; a larger N is clamped to 400, never raised above it)
+- `--confirm`: apply this preview token; the command exits 5 when any named id comes back as anything other than updated or deleted
 - `--json`
 
 ## lares usage

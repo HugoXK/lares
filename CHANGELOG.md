@@ -30,7 +30,6 @@ record.
   `undo window closed` instead of offering a token the service would reject.
   The shared date formatter now reads the service's epoch-second timestamps,
   which also fixes the transcript's dates. No API or persistence change.
-
 - **The API and CLI references are generated and drift-checked (#70)**: the
   Lares CLI parser lives in `build_parser()` so a stdlib generator
   (`scripts/gen_docs_reference.py`) renders `docs/reference/API.md` from
@@ -39,6 +38,15 @@ record.
   relative link or `#anchor` that does not resolve. No runtime dependency was
   added (`pyproject.toml` still declares `dependencies = []`).
 
+- **A reported-speech frame no longer hides a carried claim (#18)**: the
+  grounding scorer charged the reporting words against the relic, so
+  `You told me that you prefer tea over coffee.` was reported unsupported
+  against the relic `I prefer tea over coffee.` even though the clause was
+  fully carried. `You told me that` / `she said that` is now peeled before the
+  claim is scored, while a frame with nothing behind it is still not a claim
+  and a reversed clause (`prefer coffee over tea`) still fails the order guard.
+  Default grounding suite: framing recall `0.000 → 1.000`, overall recall
+  `0.857 → 1.000`, precision unchanged at `1.000`.
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
   reaches the model only inside the nonce-delimited, escaped block, and the
