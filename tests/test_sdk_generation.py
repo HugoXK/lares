@@ -241,6 +241,14 @@ class BulkScopeSpecTests(unittest.TestCase):
             ["user_profile", "character", "conversation", "world"],
         )
         self.assertTrue(props["scope_id"]["nullable"])
+        # #479 review (blocking): the spec must state the limit the service
+        # enforces, not a second number. ``_bulk_scope`` rejects a longer id
+        # with ``f"{MAX_BULK_SCOPE_ID} characters"``, so the prose quotes it.
+        from lares.service import MAX_BULK_SCOPE_ID
+
+        self.assertIn(
+            f"at most {MAX_BULK_SCOPE_ID} characters", props["scope_id"]["description"]
+        )
 
     def test_the_execute_bodies_stay_token_only(self):
         # The two execute endpoints take ``{token}``; the preview's scope is

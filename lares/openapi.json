@@ -1383,7 +1383,7 @@
                   "scope_id": {
                     "type": "string",
                     "nullable": true,
-                    "description": "Optional scope id paired with `scope` (#465). Must be a non-empty string of at most 200 characters with no surrounding whitespace."
+                    "description": "Optional scope id paired with `scope` (#465). Must be a non-empty string of at most 256 characters with no surrounding whitespace."
                   }
                 }
               }
