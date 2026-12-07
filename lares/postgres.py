@@ -48,6 +48,9 @@ from .repository import (
     _normalize_turn_retrieval,
     _normalize_turn_trace,
     _normalize_usage_record,
+    _outbox_event_type,
+    _outbox_since,
+    _outbox_tenant,
     _usage_bucket,
     aging_sql_params,
     migration_checksum,
@@ -1307,9 +1310,11 @@ class PostgresRepository(SqliteRepository):
     def claim_outbox_events(self, consumer: str, limit: int = 10,
                             lease_seconds: float = 60.0, *,
                             now: Optional[float] = None,
-                            max_attempts: Optional[int] = None) -> List[Dict[str, Any]]:
+                            max_attempts: Optional[int] = None,
+                            tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:
         if not str(consumer or "").strip():
             raise BadRequest("outbox consumer requires a name")
+        tenant = _outbox_tenant(tenant_id)
         if self._transaction_depth:
             raise RuntimeError("cannot claim outbox events inside a transaction")
         current = time.time() if now is None else float(now)
@@ -1320,10 +1325,13 @@ class PostgresRepository(SqliteRepository):
             "SELECT id FROM outbox WHERE published_at IS NULL "
             "AND available_at <= %s AND (lease_expires_at IS NULL "
             "OR lease_expires_at <= %s) "
+            + ("AND tenant_id = %s " if tenant is not None else "")
             + ("AND attempts < %s " if cap is not None else "")
             + "ORDER BY available_at, id LIMIT %s FOR UPDATE SKIP LOCKED) RETURNING *")
         params: List[Any] = [str(consumer), current,
                              current + float(lease_seconds), current, current]
+        if tenant is not None:
+            params.append(tenant)
         if cap is not None:
             params.append(cap)
         params.append(max(0, int(limit)))
@@ -1376,19 +1384,72 @@ class PostgresRepository(SqliteRepository):
         ) > 0
 
     def replay_outbox_event(self, event_id: str, *,
-                            now: Optional[float] = None) -> bool:
+                            now: Optional[float] = None,
+                            tenant_id: Optional[str] = None) -> bool:
+        tenant = _outbox_tenant(tenant_id)
         current = time.time() if now is None else float(now)
-        return self._execute_count(
+        sql = (
             "UPDATE outbox SET attempts = 0, last_error = NULL, "
             "available_at = %s, locked_by = NULL, locked_at = NULL, "
-            "lease_expires_at = NULL WHERE id = %s AND published_at IS NULL",
-            (current, str(event_id)),
-        ) > 0
+            "lease_expires_at = NULL WHERE id = %s AND published_at IS NULL"
+        )
+        params: List[Any] = [current, str(event_id)]
+        if tenant is not None:
+            sql += " AND tenant_id = %s"
+            params.append(tenant)
+        return self._execute_count(sql, tuple(params)) > 0
+
+    def replay_outbox_events(self, *, since: Optional[float] = None,
+                             event_type: Optional[str] = None,
+                             tenant_id: Optional[str] = None, limit: int = 50,
+                             now: Optional[float] = None) -> List[str]:
+        tenant = _outbox_tenant(tenant_id)
+        wanted_type = _outbox_event_type(event_type)
+        stamp = _outbox_since(since)
+        current = time.time() if now is None else float(now)
+        sql = "SELECT id FROM outbox WHERE published_at IS NULL"
+        params: List[Any] = []
+        if tenant is not None:
+            sql += " AND tenant_id = %s"
+            params.append(tenant)
+        if wanted_type is not None:
+            sql += " AND type = %s"
+            params.append(wanted_type)
+        if stamp is not None:
+            sql += " AND occurred_at >= %s"
+            params.append(stamp)
+        sql += " ORDER BY available_at, id LIMIT %s"
+        params.append(max(0, int(limit)))
+        with self.transaction():
+            ids = [str(row["id"]) for row in self._fetchall(sql, tuple(params))]
+            for event_id in ids:
+                self._execute(
+                    "UPDATE outbox SET attempts = 0, last_error = NULL, "
+                    "available_at = %s, locked_by = NULL, locked_at = NULL, "
+                    "lease_expires_at = NULL "
+                    "WHERE id = %s AND published_at IS NULL",
+                    (current, event_id),
+                )
+        return ids
 
     def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
-                           max_attempts: int = 5) -> List[Dict[str, Any]]:
+                           max_attempts: int = 5, tenant_id: Optional[str] = None,
+                           event_type: Optional[str] = None,
+                           since: Optional[float] = None) -> List[Dict[str, Any]]:
+        tenant = _outbox_tenant(tenant_id)
+        wanted_type = _outbox_event_type(event_type)
+        stamp = _outbox_since(since)
         sql = "SELECT * FROM outbox WHERE published_at IS NULL"
         params: List[Any] = []
+        if tenant is not None:
+            sql += " AND tenant_id = %s"
+            params.append(tenant)
+        if wanted_type is not None:
+            sql += " AND type = %s"
+            params.append(wanted_type)
+        if stamp is not None:
+            sql += " AND occurred_at >= %s"
+            params.append(stamp)
         if dead_letter:
             sql += " AND attempts >= %s AND last_error IS NOT NULL"
             params.append(int(max_attempts))

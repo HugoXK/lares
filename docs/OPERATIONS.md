@@ -1554,7 +1554,12 @@ that calls `append_outbox_event`.
 If you do produce events, a `Dispatcher` with registered handlers must be
 running to deliver them — nothing consumes the table otherwise, so undelivered
 rows accumulate (and DSAR erase still removes the subject's rows and offsets).
-`lares events list|dlq|replay` inspect and requeue. `lares events dispatch`
+`lares events list|dlq|replay` inspect and requeue. `list` and `dlq` accept
+`--tenant`, `--type` and `--since`; `replay` accepts the same filters alone or
+one or more explicit ids (never both). A filtered replay selects pending rows in
+`(available_at, id)` order, resets only those rows, and stops at `--limit`.
+`--tenant` keeps one tenant's consumer from claiming or replaying another
+tenant's payload. `lares events dispatch`
 delivers one batch with the handler map the server registers
 (`App.outbox_handlers()`); pass `--handlers module:attribute` to supply a
 different map. When no handlers are registered it refuses before claiming

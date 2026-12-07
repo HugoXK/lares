@@ -4,6 +4,10 @@ Nothing runs unless a caller constructs :class:`Dispatcher` or invokes
 ``lares events dispatch``. Delivery is at-least-once; the ``(consumer,
 event_id)`` offset keeps that harmless and an already-recorded offset skips the
 handler while still completing the row, so nothing is stranded.
+
+With ``atomic=True`` the handler, its offset and the row completion share one
+repository transaction. A process that dies mid-handler leaves neither the
+side effect nor the offset behind, so the redelivery is still exactly-once.
 """
 
 from __future__ import annotations
@@ -25,21 +29,29 @@ class Dispatcher:
         handlers: Mapping[str, Handler],
         *,
         consumer: str = "dispatcher",
+        tenant_id: Optional[str] = None,
         lease_seconds: float = DEFAULT_LEASE_SECONDS,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         backoff: float = DEFAULT_BACKOFF,
         batch: int = DEFAULT_BATCH,
+        atomic: bool = False,
         now: Optional[Callable[[], float]] = None,
     ) -> None:
         if not str(consumer or "").strip():
             raise ValueError("dispatcher requires a consumer name")
         self.repo, self.handlers, self.consumer = repo, dict(handlers), str(consumer)
+        self.tenant_id = tenant_id
         self.lease_seconds, self.backoff = float(lease_seconds), max(0.0, float(backoff))
         self.max_attempts, self.batch = max(1, int(max_attempts)), max(1, int(batch))
+        self.atomic = bool(atomic)
         self._now = now or time.time
 
     def _clock(self) -> float:
         return float(self._now())
+
+    def _transactional(self) -> bool:
+        return self.atomic and bool(
+            getattr(self.repo, "durable_transactions", False))
 
     def run_once(self) -> int:
         """Deliver one batch; expired leases are reclaimed by the claim itself."""
@@ -47,17 +59,33 @@ class Dispatcher:
         delivered = 0
         claimed = self.repo.claim_outbox_events(
             self.consumer, self.batch, self.lease_seconds,
-            now=self._clock(), max_attempts=self.max_attempts)
+            now=self._clock(), max_attempts=self.max_attempts,
+            tenant_id=self.tenant_id)
         for event in claimed:
             event_id = str(event["id"])
             if self.repo.outbox_offset_recorded(self.consumer, event_id):
                 # The side effect already happened before a crash; keep the row
                 # moving instead of re-running the handler.
-                self.repo.complete_outbox_event(self.consumer, event_id, now=self._clock())
+                self.repo.complete_outbox_event(
+                    self.consumer, event_id, now=self._clock())
                 continue
             handler = self.handlers.get(str(event.get("type")))
             if handler is None:
                 self._fail(event, "no handler for type " + str(event.get("type")))
+                continue
+            if self._transactional():
+                try:
+                    with self.repo.transaction():
+                        handler(event)
+                        self.repo.record_outbox_offset(
+                            self.consumer, event_id, now=self._clock())
+                        completed = self.repo.complete_outbox_event(
+                            self.consumer, event_id, now=self._clock())
+                except Exception as error:  # handler failure is data, not a crash
+                    self._fail(event, error)
+                    continue
+                if completed:
+                    delivered += 1
                 continue
             try:
                 handler(event)
