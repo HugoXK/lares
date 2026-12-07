@@ -152,26 +152,33 @@ function shortId(id) {
   return String(id || "").replace(/^lar_|^conv_|^mem_|^msg_/, "").slice(0, 6);
 }
 
-/* Service values are stable tokens, not copy. Translate a known one and keep
-   an unknown one visible instead of hiding the record. */
-function statusLabel(status) {
-  const key = `status.${status || "active"}`;
+/* Service values are stable tokens, not copy. The families list every token
+   the service can send, so the dictionary test can prove each one has copy in
+   both locales; an unknown token still stays visible instead of hiding the
+   record. A screening verdict (block/support/yes) is one of these families. */
+const LABEL_TOKENS = {
+  status: ["active", "superseded", "tombstoned", "quarantined"],
+  memory: ["fact", "event", "preference", "promise", "relationship"],
+  screen: ["block", "support", "yes"],
+  "hearth.kind": ["check_in", "milestone", "anniversary"],
+};
+
+function tokenLabel(family, token, fallback = "") {
+  const key = `${family}.${token || fallback}`;
   const text = t(key);
-  return text === key ? String(status || "") : text;
+  return text === key ? String(token || "") : text;
+}
+
+function statusLabel(status) {
+  return tokenLabel("status", status, "active");
 }
 
 function kindLabel(kind) {
-  const key = `memory.${kind}`;
-  const text = t(key);
-  return text === key ? String(kind || "") : text;
+  return tokenLabel("memory", kind);
 }
 
-/* A screening verdict is a service token (block/support/yes), never prose;
-   translate the known ones and keep an unknown one visible. */
 function screenLabel(action) {
-  const key = `screen.${action || "yes"}`;
-  const text = t(key);
-  return text === key ? String(action || "") : text;
+  return tokenLabel("screen", action, "yes");
 }
 
 const statusNode = $("#lar-note");
@@ -432,7 +439,7 @@ function renderCharacter() {
   const character = state.character;
   $("#room-empty").hidden = true;
   $("#room-active").hidden = false;
-  $("#lar-code").textContent = `lar ${shortId(character.id)}`;
+  $("#lar-code").textContent = t("lar.code", { id: shortId(character.id) });
   $("#lar-name-display").textContent = character.name;
   $("#lar-monogram").textContent = Array.from(character.name)[0] || "·";
   $("#lar-greeting-display").textContent = character.greeting || "";
@@ -1218,7 +1225,7 @@ $("#consider").addEventListener("click", async () => {
     say(
       hearthNote,
       t(selected ? "hearth.sent" : "hearth.unsent", {
-        kind: t(`hearth.kind.${kind}`),
+        kind: tokenLabel("hearth.kind", kind),
         utility: (utilities[0]?.utility ?? 0).toFixed(2),
       }),
     );
