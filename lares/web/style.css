@@ -1,3 +1,8 @@
+/* The classic locale boot in <head> tags the root before the body is parsed.
+   Keep the English fallbacks out of the first paint until it rewrites them;
+   the boot clears the attribute as soon as it has. */
+html[data-booting] body { visibility: hidden; }
+
 :root {
   --plaster: #ece3d2;
   --plaster-deep: #e1d4bc;

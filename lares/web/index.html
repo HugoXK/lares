@@ -4,24 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<style>html[data-booting] body{visibility:hidden}</style>
-<script>
-  /* First paint must already be in the saved locale: the deferred module runs
-     after the document is parsed, so boot the language (and hide the English
-     fallback until it is rewritten) before anything is painted. */
-  try {
-    var saved = localStorage.getItem("lares.locale");
-    var lang = saved === "zh" || (!saved && (navigator.language || "").toLowerCase().indexOf("zh") === 0) ? "zh" : "en";
-    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
-    document.documentElement.dataset.locale = lang;
-    document.documentElement.dataset.booting = "true";
-    setTimeout(function () { delete document.documentElement.dataset.booting; }, 1500);
-  } catch (error) {
-    delete document.documentElement.dataset.booting;
-  }
-</script>
 <title>Lares — the household gods</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<script src="/assets/locale.js"></script>
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>

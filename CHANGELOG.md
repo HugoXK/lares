@@ -8,15 +8,16 @@ record.
 - **The console speaks English and Chinese as one page (#66, #493)**: a
   masthead switch (EN / 中) rewrites the static chrome, the dynamic notes,
   labels and buttons, and the date/time formatters together, persists in
-  `localStorage`, and sets `<html lang>`. `lares/web/i18n.js` is a no-build
-  module with one `[English, Chinese]` table; a first-paint boot reads the
-  saved locale before the page is shown, so a Chinese choice never flashes
-  English, the page keeps English fallbacks for a browser without scripts, and
-  `Intl.DateTimeFormat` now takes the chosen locale instead of `undefined`, so
-  an English page never prints 年月日 and a Chinese page is Chinese through its
-  dates. A test derives every `t()`/`plural()` key and every `data-i18n` key
-  from the shipped files and fails when either locale is missing or empty. No
-  API or persistence change.
+  `localStorage`, and sets `<html lang>`. `lares/web/locale.js` is a small
+  classic boot that owns the single `[English, Chinese]` table and rewrites the
+  tagged chrome from the saved locale before the page is shown, so a Chinese
+  choice never flashes English; `lares/web/i18n.js` keeps the no-build module
+  for runtime switching and the date/time formatters. The page keeps English
+  fallbacks for a browser without scripts, and `Intl.DateTimeFormat` now takes
+  the chosen locale instead of `undefined`, so an English page never prints
+  年月日 and a Chinese page is Chinese through its dates. A test derives every
+  `t()`/`plural()` key and every `data-i18n` key from the shipped files, and
+  fails when either locale is missing or empty. No API or persistence change.
 
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text
