@@ -774,6 +774,73 @@ class MemoryBulkCliTests(unittest.TestCase):
         self.assertEqual(code, 4, output)
         self.assertEqual(json.loads(output)["error"]["code"], "invalid_token")
 
+    # -- #467: the bulk CLI names its bounds and refuses a call that wrote
+    # nothing. --------------------------------------------------------------
+    def test_bulk_cli_preview_prints_per_id_status(self):
+        code, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", ",".join(self.ids)]
+        )
+        self.assertEqual(code, 2, output)
+        for memory_id in self.ids:
+            self.assertIn("{}: tombstoned".format(memory_id), output)
+
+    def test_bulk_cli_exits_nonzero_on_unapplied_id(self):
+        # The token replay converges: the second apply writes nothing and
+        # reports every row as ``not_found``. Exit 0 there would tell the
+        # operator work happened when none did (#467).
+        _, output, _ = self._run(
+            ["memory", "bulk", "--delete", "--ids", ",".join(self.ids), "--json"]
+        )
+        token = json.loads(output)["token"]
+        argv = [
+            "memory",
+            "bulk",
+            "--delete",
+            "--ids",
+            ",".join(self.ids),
+            "--confirm",
+            token,
+        ]
+        self.assertEqual(self._run(argv)[0], 0)
+        code, _, err = self._run(argv)
+        self.assertEqual(code, 5)
+        self.assertIn("not applied", err)
+
+    def test_bulk_cli_rejects_unknown_flag(self):
+        with self.assertRaises(SystemExit) as raised:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                cli.main(["memory", "bulk", "--nope"])
+        self.assertNotEqual(raised.exception.code, 0)
+
+    def test_bulk_cli_refuses_more_than_max_ids(self):
+        code, _, err = self._run(
+            [
+                "memory",
+                "bulk",
+                "--delete",
+                "--ids",
+                ",".join(self.ids),
+                "--max-ids",
+                "1",
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("exceeds --max-ids 1", err)
+
+    def test_help_names_preview_max_ids_and_confirm(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            with self.assertRaises(SystemExit) as raised:
+                cli.main(["memory", "bulk", "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        text = out.getvalue()
+        self.assertIn("--preview", text)
+        self.assertIn("--max-ids", text)
+        self.assertIn("--confirm", text)
+        self.assertIn("400", text)
+
+
 class JobsCliTests(unittest.TestCase):
     """The replay verb is the one place a dead job can come back, so the
     refusal path matters as much as the happy path (#58)."""
