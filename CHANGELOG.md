@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The console streams a reply and shows what grounded it (#66, #487)**: the
+  room posts to `...messages?stream=1` and reads `meta`/`chunk`/`done`; the
+  `done` payload becomes the turn's evidence (relics used and written, critic,
+  grounding, and one citation chip per relic), and the latest reply can be
+  re-run via `/regenerate`. Citations are live-only (not persisted yet).
+  Messages and memories follow `next_cursor` because a first page is the oldest
+  rows; switching rooms aborts the stream. No API or persistence change.
+
 - **The console speaks English and Chinese as one page (#66, #493)**: a
   masthead switch (EN / 中) rewrites the static chrome, the dynamic notes,
   labels and buttons, and the date/time formatters together, persists in
@@ -60,6 +68,14 @@ record.
   stylesheet paints, so the night theme never flashes light. Muted, bronze and
   sage text tokens were raised to at least 4.5:1 on their own ground in both
   themes. No API or persistence change.
+
+- **The console has a lararium face, not a generic three-column app (#66,
+  #495)**: an altar seal in the masthead, a monogram seal and chip meta in the
+  room header, an ember strip and breathing glow in place of a progress bar, a
+  transcript rail with a diamond per turn, an archive rail with dashed
+  tombstone marks, and line art for the empty room. On a phone the composer
+  sticks to the bottom of the room. Inline SVG and CSS only: no new asset,
+  dependency or build step, and no API or persistence change.
 
 - **A model-backed extractor declares its output external (#21 21c)**:
   `ModelExtractor` is the first caller of `extraction_payload()`: the turn text

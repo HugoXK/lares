@@ -453,10 +453,13 @@ python3 -m lares serve --port 8787
 The design is a lararium: characters sit in wall niches around one room, and
 opening a niche turns it into the room for that character — the conversation,
 the memories with their branch and provenance, the relationship state, and a
-relic ribbon where a memory can be pinned, corrected, or forgotten behind an
-inline confirmation; a forgotten relic stays as a dated tombstone with a
-24-hour undo while the service's window is open. It uses
-the same `/v1` routes the CLI uses, including branch, rollback, pin and
+relic ribbon where a memory can be pinned, corrected, rolled back, or forgotten
+behind an inline confirmation; a forgotten relic stays as a dated tombstone
+with a 24-hour undo while the service's window is open. The room streams a
+reply over SSE, shows the relics it used, the critic score and the citations
+behind the reply, and can regenerate the latest turn; the transcript and the
+ribbon page through the whole history instead of stopping at the first page. It
+uses the same `/v1` routes the CLI uses, including branch, rollback, pin and
 proactive decisions.
 
 The console is bilingual: a masthead switch (EN / 中) changes the chrome, the
@@ -468,6 +471,14 @@ It also has two rooms: a day palette and a warm hearth palette. The masthead
 toggle follows the system preference until you choose, remembers the choice,
 and sets `data-theme` before the stylesheet paints so the night page does not
 flash light.
+
+The lararium is drawn, not just labelled: an altar seal in the masthead, a
+monogram seal and meta chips in the room header, an ember strip instead of a
+plain progress bar, a turn rail down the transcript, diamonds and status marks
+in the relic archive, and line art for an empty room. On a phone the composer
+stays pinned to the bottom of the room so the conversation is always one
+gesture away. All of it is CSS and inline SVG inside the existing static
+files; there is no new asset, dependency or build step.
 
 When `LARES_TOKEN` is set, a same-origin deployment can inject the bearer token
 at its proxy and the browser never sees it; otherwise the page asks once and

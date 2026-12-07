@@ -43,6 +43,9 @@ const state = {
   memories: [],
   relationship: null,
   sendSeq: 0,
+  streamAbort: null,
+  streamBusy: false,
+  turns: new Map(),
   relicBusy: false,
 };
 
@@ -97,6 +100,43 @@ async function api(path, options = {}) {
     );
   }
   return payload;
+}
+
+const PAGE_LIMIT = 100;
+const MAX_PAGES = 50;
+
+async function apiAll(path) {
+  // ``paginate`` walks the list forwards, so a caller that stops at the first
+  // page sees the oldest rows and never the newest. Follow the cursor instead:
+  // the ribbon and the transcript must never silently lose their tail.
+  const items = [];
+  const seen = new Set();
+  let cursor = null;
+  for (let page = 0; ; page += 1) {
+    if (page >= MAX_PAGES) {
+      throw new ApiError(
+        `Could not page further: ${path} did not end within ${MAX_PAGES} pages.`,
+        502,
+      );
+    }
+    const params = [`limit=${PAGE_LIMIT}`];
+    if (cursor) params.push(`cursor=${encodeURIComponent(cursor)}`);
+    const separator = path.includes("?") ? "&" : "?";
+    const payload = await api(`${path}${separator}${params.join("&")}`);
+    items.push(...(payload.items || []));
+    const next = payload.next_cursor;
+    if (!next) return items;
+    if (seen.has(next)) {
+      // A stuck cursor would append the same page forever; stop and say so
+      // rather than returning a truncated history as if it were complete.
+      throw new ApiError(
+        `Could not page further: the server repeated the cursor for ${path}.`,
+        502,
+      );
+    }
+    seen.add(next);
+    cursor = next;
+  }
 }
 
 /* ---------------------------------------------------------------- format */
@@ -357,6 +397,7 @@ function readHash() {
 }
 
 async function selectCharacter(id, { silent = false, conversationHint = null } = {}) {
+  abortStream();
   if (!silent) say(roomNote, t("note.room.opening"));
   try {
     const [character, conversations] = await Promise.all([
@@ -400,6 +441,7 @@ function renderCharacter() {
   $("#room-active").hidden = false;
   $("#lar-code").textContent = t("lar.code", { id: shortId(character.id) });
   $("#lar-name-display").textContent = character.name;
+  $("#lar-monogram").textContent = Array.from(character.name)[0] || "·";
   $("#lar-greeting-display").textContent = character.greeting || "";
   $("#message-text").placeholder = t("composer.say", { name: character.name });
 
@@ -411,7 +453,7 @@ function renderCharacter() {
     [t("meta.opened"), date(character.created_at)],
     [t("meta.id"), character.id],
   ]) {
-    meta.append(el("span", {}, `${label} `, el("strong", { text: value })));
+    meta.append(el("span", { class: "chip" }, `${label} `, el("strong", { text: value })));
   }
 }
 
@@ -420,6 +462,7 @@ function renderCharacter() {
 async function selectConversation(id, { silent = false } = {}) {
   const conversation = state.conversations.find((item) => item.id === id);
   if (!conversation) return;
+  abortStream();
   state.conversationId = id;
   state.conversation = conversation;
   state.branch = conversation.branch_id || "main";
@@ -429,14 +472,14 @@ async function selectConversation(id, { silent = false } = {}) {
   if (!silent) say(roomNote, t("note.room.reading"));
   try {
     const [messages, memories, relationship] = await Promise.all([
-      api(`/v1/conversations/${encodeURIComponent(id)}/messages?limit=100`),
-      api(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all&limit=100`),
+      apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages`),
+      apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
       api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=keeper`),
     ]);
-    state.messages = messages.items || [];
-    state.memories = memories.items || [];
+    state.messages = messages;
+    state.memories = memories;
     state.relationship = relationship;
-    renderMessages();
+    renderMessages({ stick: true });
     renderMemories();
     renderHearth();
     setHash();
@@ -498,8 +541,8 @@ $("#relic-branch").addEventListener("change", async (event) => {
 
 async function loadMemories(branch) {
   try {
-    const payload = await api(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all&limit=100`);
-    state.memories = payload.items || [];
+    const items = await apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(branch)}&status=all`);
+    state.memories = items;
     renderMemories();
   } catch (error) {
     say(roomNote, error.message, { error: true });
@@ -548,58 +591,345 @@ function setComposerEnabled(enabled) {
   }
 }
 
-function renderMessages() {
+function nearBottom() {
+  return window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 180;
+}
+
+function scrollToLatest() {
+  window.scrollTo({ top: document.documentElement.scrollHeight });
+}
+
+function abortStream() {
+  // A turn belongs to the room that started it: bump the sequence so a late
+  // frame cannot write into the room the user moved to.
+  state.sendSeq += 1;
+  if (state.streamAbort) state.streamAbort.abort();
+  state.streamAbort = null;
+  state.streamBusy = false;
+  $("#messages").setAttribute("aria-live", "polite");
+}
+
+function rememberTurn(conversationId, payload) {
+  if (!payload || typeof payload.turn !== "number") return;
+  state.turns.set(`${conversationId}:${payload.turn}`, {
+    used: (payload.memories_used || []).length,
+    written: (payload.memory_written || []).length,
+    critic: payload.critic || null,
+    citations: payload.citations || [],
+    grounding: payload.grounding || null,
+  });
+}
+
+function summarizeTurn(payload) {
+  const used = (payload.memories_used || []).length;
+  const written = (payload.memory_written || []).length;
+  const parts = [payload.engine || "reply", t("note.used", { relics: plural(used, "relic") })];
+  if (written) parts.push(t("note.written", { n: written }));
+  if (payload.critic && typeof payload.critic.score === "number") parts.push(t("note.critic", { score: payload.critic.score }));
+  return parts.join(" · ");
+}
+
+function groundingBlock(record) {
+  const grounding = record.grounding || {};
+  const claims = Number(grounding.claims) || 0;
+  const supported = Number(grounding.supported) || 0;
+  const labels = {
+    grounded: t("grounding.grounded", { supported, claims }),
+    partial: t("grounding.partial", { supported, claims }),
+    unsupported: t("grounding.unsupported", { claims: plural(claims, "claim") }),
+    no_claims: t("grounding.none"),
+  };
+  const box = el("div", { class: "grounding" },
+    el("span", {
+      class: grounding.status === "unsupported" ? "grounding-status warn" : "grounding-status",
+      text: labels[grounding.status] || t("grounding.unknown"),
+    }),
+  );
+  for (const citation of record.citations || []) {
+    const terms = Array.isArray(citation.matched_terms)
+      ? citation.matched_terms.filter((term) => typeof term === "string" && term)
+      : [];
+    const why = [
+      citation.reason,
+      terms.length ? t("citation.matched", { terms: terms.join(", ") }) : "",
+      typeof citation.score === "number" ? t("citation.score", { score: citation.score.toFixed(2) }) : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    box.append(el("button", {
+      type: "button", class: "citation", title: why,
+      "aria-label": t("citation.relic", { text: citation.text }),
+      onclick: () => focusRelic(citation.memory_id),
+    }, `“${citation.text}”`));
+  }
+  return box;
+}
+
+function focusRelic(memoryId) {
+  const row = $(`#relic-list [data-memory-id="${cssEscape(memoryId)}"]`);
+  if (!row) {
+    say(roomNote, t("note.relic.missing"));
+    return;
+  }
+  row.classList.add("flash");
+  row.scrollIntoView({ block: "center" });
+  row.focus();
+  setTimeout(() => row.classList.remove("flash"), 1200);
+}
+
+function cssEscape(value) {
+  if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(String(value));
+  return String(value).replace(/["\\]/g, "\\$&");
+}
+
+function appendPendingTurn(role, text) {
+  $("#messages-empty").hidden = true;
+  const node = el("li", { class: "turn turn-pending", dataset: { role } },
+    el("span", { class: "turn-mark", text: role === "user" ? t("role.you") : t("role.lar") }),
+    el("div", {}, el("p", { class: "turn-text", text: text || "…" })));
+  $("#messages").append(node);
+  return node;
+}
+
+function renderMessages({ stick = false } = {}) {
   const list = clear($("#messages"));
+  const keep = stick || nearBottom();
   $("#messages-empty").hidden = state.messages.length > 0;
+  const last = state.messages[state.messages.length - 1];
+  const latestAssistant = last && last.role === "assistant" ? last.id : null;
   for (const message of state.messages) {
     const role = message.role === "user" ? "user" : "assistant";
+    const record = role === "assistant"
+      ? state.turns.get(`${state.conversationId}:${message.turn}`)
+      : null;
     const meta = el("div", { class: "turn-meta" });
     if (message.engine) meta.append(el("span", { text: message.engine }));
     if (message.meta && message.meta.copied_from) meta.append(el("span", { text: t("meta.copied") }));
     if (message.meta && message.meta.screened) meta.append(el("span", { text: t("meta.screened", { action: screenLabel(message.meta.screen_action) }) }));
+    if (record) {
+      if (record.used) meta.append(el("span", { class: "used", text: t("note.used", { relics: plural(record.used, "relic") }) }));
+      if (record.written) meta.append(el("span", { class: "written", text: t("note.written", { n: record.written }) }));
+      if (record.critic && typeof record.critic.score === "number") {
+        const bar = el("span", { class: "critic-bar" }, el("span", {}));
+        bar.firstElementChild.style.width = `${Math.max(0, Math.min(100, Number(record.critic.score) || 0))}%`;
+        meta.append(el("span", { class: "critic" }, el("span", { text: t("note.critic", { score: record.critic.score }) }), bar));
+      }
+    }
+    meta.append(el("span", { text: t("turn", { n: message.turn }) }));
     meta.append(el("time", { datetime: message.created_at, text: stamp(message.created_at) }));
+    const body = el("div", {},
+      el("p", { class: "turn-text", text: message.text }),
+      meta,
+    );
+    if (record) body.append(groundingBlock(record));
+    if (message.id === latestAssistant) {
+      body.append(el("div", { class: "turn-actions" },
+        el("button", {
+          type: "button", class: "turn-action",
+          text: state.streamBusy ? t("turn.regenerating") : t("turn.regenerate"),
+          disabled: state.streamBusy,
+          onclick: () => regenerateLatest(),
+        })));
+    }
     list.append(
       el("li", { class: "turn", dataset: { role } },
         el("span", { class: "turn-mark", text: role === "user" ? t("role.you") : t("role.lar") }),
-        el("div", {},
-          el("p", { class: "turn-text", text: message.text }),
-          meta,
-        ),
+        body,
       ),
     );
+  }
+  if (keep) scrollToLatest();
+}
+
+function parseFrame(frame) {
+  let event = "message";
+  const data = [];
+  for (const line of frame.split("\n")) {
+    if (line.startsWith("event:")) event = line.slice(6).trim();
+    else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+  }
+  if (!data.length) return null;
+  try { return { event, data: JSON.parse(data.join("\n")) }; } catch { return null; }
+}
+
+async function readEventStream(body, onEvent) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      for (let cut = buffer.indexOf("\n\n"); cut >= 0; cut = buffer.indexOf("\n\n")) {
+        const frame = parseFrame(buffer.slice(0, cut));
+        buffer = buffer.slice(cut + 2);
+        if (frame) onEvent(frame.event, frame.data);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function sendTurn(conversationId, text) {
+  abortStream();
+  const seq = ++state.sendSeq;
+  const controller = new AbortController();
+  state.streamAbort = controller;
+  state.streamBusy = true;
+  $("#send").disabled = true;
+  $("#messages").setAttribute("aria-live", "off");
+
+  appendPendingTurn("user", text);
+  const pending = appendPendingTurn("assistant", "…");
+  scrollToLatest();
+  say(roomNote, t("note.replying"));
+
+  let donePayload = null;
+  try {
+    let streamed = false;
+    let sawChunk = false;
+    let sawError = false;
+    if (typeof fetch === "function" && typeof ReadableStream === "function") {
+      try {
+        const headers = { accept: "text/event-stream", "content-type": "application/json" };
+        const token = getToken();
+        if (token) headers.authorization = `Bearer ${token}`;
+        const response = await fetch(
+          `/v1/conversations/${encodeURIComponent(conversationId)}/messages?stream=1`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ text }),
+            cache: "no-store",
+            signal: controller.signal,
+          },
+        );
+        if (response.status === 401) {
+          setAccessOpen(true);
+          throw new ApiError("The gateway needs a bearer token.", 401);
+        }
+        if (!response.ok) {
+          const raw = await response.text();
+          let payload = null;
+          try {
+            payload = raw ? JSON.parse(raw) : null;
+          } catch {
+            payload = null;
+          }
+          const error = payload && payload.error;
+          throw new ApiError(
+            (error && (error.message || error.code)) || `Request failed (${response.status})`,
+            response.status,
+            payload,
+          );
+        }
+        if (!response.body || typeof response.body.getReader !== "function") {
+          throw new ApiError("Streaming is unavailable in this browser.", 502);
+        }
+        await readEventStream(response.body, (event, data) => {
+          if (event === "chunk") {
+            sawChunk = true;
+            const node = pending.querySelector(".turn-text");
+            if (node.textContent === "…") node.textContent = "";
+            node.textContent += data.text || "";
+            if (nearBottom()) scrollToLatest();
+          } else if (event === "done") {
+            donePayload = data;
+            rememberTurn(conversationId, data);
+          } else if (event === "error") {
+            sawError = true;
+            throw new ApiError(data.message || "The reply stream failed.", 502, data);
+          }
+        });
+        if (!donePayload) throw new ApiError("The reply stream ended early.", 502);
+        streamed = true;
+      } catch (error) {
+        if (error.name === "AbortError" || error.status === 401) throw error;
+        // Once a chunk arrived the turn is partly on screen, so retrying would
+        // duplicate it. A server-sent ``error`` is a verdict, not a transport
+        // failure. Otherwise nothing was shown yet: fall back to the blocking
+        // route so the turn still completes.
+        if (sawChunk || sawError) throw error;
+      }
+    }
+    if (!streamed) {
+      donePayload = await api(
+        `/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
+        { method: "POST", body: { text } },
+      );
+      if (!donePayload) throw new ApiError("The reply did not return a turn.", 502);
+      rememberTurn(conversationId, donePayload);
+    }
+    if (conversationId === state.conversationId) {
+      $("#messages").querySelectorAll(".turn-pending").forEach((node) => node.remove());
+      await refreshConversation({ stick: true });
+      say(roomNote, summarizeTurn(donePayload));
+    }
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    if (conversationId === state.conversationId) {
+      $("#messages").querySelectorAll(".turn-pending").forEach((node) => node.remove());
+      try {
+        await refreshConversation();
+      } catch {
+        // The error below is the one worth showing.
+      }
+      const persisted = state.messages.some((message) => message.role === "user" && message.text === text);
+      if (!persisted) $("#message-text").value = text;
+      say(roomNote, error.message, { error: true });
+    }
+  } finally {
+    if (state.streamAbort === controller) state.streamAbort = null;
+    if (seq === state.sendSeq) {
+      state.streamBusy = false;
+      $("#messages").setAttribute("aria-live", "polite");
+      if (state.conversationId) {
+        setComposerEnabled(true);
+        renderMessages();
+        $("#message-text").focus();
+      }
+    }
+  }
+}
+
+async function regenerateLatest() {
+  if (state.streamBusy || !state.conversationId) return;
+  const conversationId = state.conversationId;
+  const seq = ++state.sendSeq;
+  state.streamBusy = true;
+  renderMessages();
+  say(roomNote, t("note.regenerating"));
+  try {
+    const result = await api(`/v1/conversations/${encodeURIComponent(conversationId)}/regenerate`, {
+      method: "POST",
+      body: {},
+    });
+    rememberTurn(conversationId, result);
+    if (conversationId === state.conversationId) {
+      await refreshConversation({ stick: true });
+      say(roomNote, t("note.regenerated", { summary: summarizeTurn(result) }));
+    }
+  } catch (error) {
+    say(roomNote, error.message, { error: true });
+  } finally {
+    if (seq === state.sendSeq) {
+      state.streamBusy = false;
+      if (conversationId === state.conversationId) {
+        renderMessages();
+        $("#message-text").focus();
+      }
+    }
   }
 }
 
 $("#composer").addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = $("#message-text").value.trim();
-  if (!text || !state.conversationId) return;
-  const seq = ++state.sendSeq;
-  const button = $("#send");
-  button.disabled = true;
-  say(roomNote, t("note.listening"));
-  try {
-    const result = await api(`/v1/conversations/${encodeURIComponent(state.conversationId)}/messages`, {
-      method: "POST",
-      body: { text },
-    });
-    if (seq !== state.sendSeq) return;
-    $("#message-text").value = "";
-    const used = (result.memories_used || []).length;
-    const written = (result.memory_written || []).length;
-    const critic = result.critic;
-    const parts = [`${result.engine}`];
-    parts.push(t("note.used", { relics: plural(used, "relic") }));
-    if (written) parts.push(t("note.written", { n: written }));
-    if (critic && typeof critic.score === "number") parts.push(t("note.critic", { score: critic.score }));
-    say(roomNote, parts.join(" · "));
-    await refreshConversation();
-    $("#message-text").focus();
-  } catch (error) {
-    if (seq === state.sendSeq) say(roomNote, error.message, { error: true });
-  } finally {
-    button.disabled = false;
-  }
+  if (!text || !state.conversationId || state.streamBusy) return;
+  $("#message-text").value = "";
+  await sendTurn(state.conversationId, text);
 });
 
 $("#message-text").addEventListener("keydown", (event) => {
@@ -609,19 +939,19 @@ $("#message-text").addEventListener("keydown", (event) => {
   }
 });
 
-async function refreshConversation() {
+async function refreshConversation({ stick = false } = {}) {
   if (!state.conversationId) return;
   const [messages, memories, conversation] = await Promise.all([
-    api(`/v1/conversations/${encodeURIComponent(state.conversationId)}/messages?limit=100`),
-    api(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all&limit=100`),
+    apiAll(`/v1/conversations/${encodeURIComponent(state.conversationId)}/messages`),
+    apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
     api(`/v1/conversations/${encodeURIComponent(state.conversationId)}`),
   ]);
-  state.messages = messages.items || [];
-  state.memories = memories.items || [];
+  state.messages = messages;
+  state.memories = memories;
   state.conversation = conversation;
   const index = state.conversations.findIndex((item) => item.id === conversation.id);
   if (index >= 0) state.conversations[index] = conversation;
-  renderMessages();
+  renderMessages({ stick });
   renderMemories();
   renderConversationSelect();
   renderBranchSelect();
@@ -671,7 +1001,7 @@ function renderMemories() {
     }
     const item = el("li", {
       class: tombstoned ? "relic relic-tombstone" : "relic",
-      dataset: { pinned: String(pinned), memoryId: memory.id },
+      dataset: { pinned: String(pinned), memoryId: memory.id, status: memory.status },
       tabindex: "-1",
     },
       el("div", { class: "relic-top" },
