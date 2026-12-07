@@ -282,6 +282,14 @@ addresses are normalised to their IPv4 form before the bind.
 - Characters and conversations are tenant-scoped; cross-tenant reads return
   `404`.
 
+### Scoped API keys
+
+`lares keys create --scopes memory:read --ttl 86400` mints a key shown once and
+stored only as a scrypt digest; after the deadline auth answers `401 key_expired`
+(distinct from `invalid_key` and `key_revoked`). `lares keys rotate --prefix <p>
+--overlap 3600` stores the replacement first, then keeps the predecessor valid
+for one hour (`--overlap 0` revokes immediately).
+
 > **Upgrade note (#19) — release blocker.** Deployments upgrading across the
 > principal-bound session fix MUST rotate `LARES_AUTH_SECRET` (and any
 > previously exposed `LARES_TOKEN`) in the same release window. Pre-fix

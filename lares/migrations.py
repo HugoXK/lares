@@ -613,6 +613,16 @@ POSTGRES_V20_MEMORY_SHARES = (
     "ON memory_shares(tenant_id, grantee_kind, grantee_id)",
 )
 
+# #7 (P05a-4): the expiry ``apikeys.mint_key`` has produced since #280. v13 is
+# frozen, so this is an additive column rather than an edit to its DDL. NULL is
+# "never expires", which is what every row written before this step means.
+MIGRATION_V21_API_KEY_EXPIRY = (
+    "ALTER TABLE api_keys ADD COLUMN expires_at REAL",
+)
+POSTGRES_V21_API_KEY_EXPIRY = (
+    "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION",
+)
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -723,6 +733,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
     18: POSTGRES_V18_LORE,
     19: POSTGRES_V19_MEMORY_TRUST,
     20: POSTGRES_V20_MEMORY_SHARES,
+    21: POSTGRES_V21_API_KEY_EXPIRY,
 }
 
 # #224: one tuple per forward-only step. The text that executes and the text
@@ -1170,6 +1181,18 @@ def _sqlite_up_v19(conn: SqliteMigrationConnection) -> None:
     _backfill_v19_sqlite(conn)
 
 
+def _sqlite_up_v21(conn: SqliteMigrationConnection) -> None:
+    """Add ``expires_at`` only when it is missing.
+
+    The v19 replay case applies here too: SQLite has no ``ADD COLUMN IF NOT
+    EXISTS``, and a database whose ``schema_migrations`` lags a schema that
+    already carries the column must not die on "duplicate column name".
+    """
+
+    if "expires_at" not in _sqlite_columns(conn, "api_keys"):
+        conn.execute(MIGRATION_V21_API_KEY_EXPIRY[0])
+
+
 def _sqlite_up_v15(conn: SqliteMigrationConnection) -> None:
     """Add only missing v15 columns, then always backfill and build tables.
 
@@ -1413,7 +1436,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1533,6 +1556,13 @@ STEPS: Tuple[Migration, ...] = (
         (MIGRATION_V20_MEMORY_SHARES,),
         POSTGRES_MIGRATION_STEPS[20],
         check_fn=_memory_shares_exist,
+    ),
+    Migration(
+        21,
+        "api key expiry",
+        MIGRATION_V21_API_KEY_EXPIRY,
+        POSTGRES_MIGRATION_STEPS[21],
+        sqlite_up=_sqlite_up_v21,
     ),
 )
 

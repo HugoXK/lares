@@ -92,7 +92,7 @@ class ChecksumMigrationTests(unittest.TestCase):
         # v20 (#462): memory shares. The version and the row count move
         # together; a step added without moving this pin fails here first.
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 20)
+        self.assertEqual(SCHEMA_VERSION, 21)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

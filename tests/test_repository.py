@@ -2665,12 +2665,24 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "memory shares"),
+            (migrations.SCHEMA_VERSION, "api key expiry"),
         )
+        shares = next(
+            item for item in migrations.STEPS if item.name == "memory shares"
+        )
+        self.assertEqual(shares.version, 20)
         self.assertEqual(
-            len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
-            len(newest.statements[0].split(";")) - 1,
+            len(migrations.POSTGRES_MIGRATION_STEPS[shares.version]),
+            len(shares.statements[0].split(";")) - 1,
             "v20 must run the same three statements on both dialects",
+        )
+        expiry = next(
+            item for item in migrations.STEPS if item.name == "api key expiry"
+        )
+        self.assertEqual(expiry.version, 21)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[21]), 1)
+        self.assertIn(
+            "api_keys ADD COLUMN", migrations.POSTGRES_MIGRATION_STEPS[21][0]
         )
         lore = next(item for item in migrations.STEPS if item.name == "lore entries")
         self.assertEqual(lore.version, 18)

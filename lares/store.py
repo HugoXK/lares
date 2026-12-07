@@ -139,6 +139,7 @@ API_KEY_COLUMNS = (
     "created_at",
     "revoked_at",
     "last_used_at",
+    "expires_at",
 )
 _SELECT_RECORD = "SELECT " + ", ".join(API_KEY_COLUMNS) + " FROM api_keys"
 
@@ -182,12 +183,13 @@ def create_key_record(
     scopes: Iterable[str],
     now: Optional[float] = None,
     key_id: Optional[str] = None,
+    expires_at: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Insert one ``api_keys`` row and return it; the plaintext never enters.
 
-    ``mint_key`` also returns ``name`` and ``expires_at``; neither has a v13
-    column, so they stay in the caller's hands (P05a-3 owns expiry, and it
-    needs an additive column, not a reinterpretation of this one).
+    ``name`` still has no column. ``expires_at`` does since v21: ``None`` is
+    "never expires", and a finite value is the instant from which
+    ``principal_for`` answers ``key_expired``.
     """
 
     tenant = _tenant(tenant_id)
@@ -202,12 +204,14 @@ def create_key_record(
         str(key_hash),
         json.dumps(list(apikeys.normalize_scopes(scopes))),
         created,
+        None if expires_at is None else float(expires_at),
     )
     try:
         repository._execute(
             "INSERT INTO api_keys "
-            "(id, tenant_id, key_prefix, key_hash, scopes_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "(id, tenant_id, key_prefix, key_hash, scopes_json, created_at, "
+            "expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             values,
         )
     except Exception as exc:
@@ -253,6 +257,31 @@ def revoke_key(
             _tenant(tenant_id),
             str(key_id),
         ),
+    )
+    return changed > 0
+
+
+def retire_key(
+    repository: Any,
+    *,
+    tenant_id: str,
+    key_id: str,
+    at: float,
+) -> bool:
+    """Make a live key stop working at ``at``, keeping it usable until then.
+
+    This is rotation's overlap window: the replacement is already stored, and
+    the old row keeps its scopes until the deadline. An earlier deadline is
+    never extended, and a row that is already revoked or expired is left
+    alone, so a second rotate cannot revive a predecessor.
+    """
+
+    deadline = float(at)
+    changed = repository._execute_count(
+        "UPDATE api_keys SET expires_at = ? "
+        "WHERE tenant_id = ? AND id = ? AND revoked_at IS NULL "
+        "AND (expires_at IS NULL OR expires_at > ?)",
+        (deadline, _tenant(tenant_id), str(key_id), deadline),
     )
     return changed > 0
 
