@@ -269,7 +269,6 @@ function renderShelf() {
           type: "button",
           class: "niche",
           "aria-current": active ? "true" : "false",
-          "aria-label": `${character.name}, ${plural(character.canon_count, "canon.entry")}${issues ? `, ${plural(issues, "spec.issue")}` : ""}`,
           onclick: () => selectCharacter(character.id),
         },
           el("span", { class: "niche-name", text: character.name }),

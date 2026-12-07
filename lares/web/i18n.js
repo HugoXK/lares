@@ -81,7 +81,6 @@ const DICT = {
   "shelf.no.greeting": ["No greeting recorded.", "还没有留下问候。"],
   "shelf.kept": ["kept", "已守护"],
   "canon": ["canon|canon", "条 canon"],
-  "canon.entry": ["canon entry|canon entries", "条 canon"],
   "spec.issue": ["issue|issues", "个问题"],
   "meta.clean": ["clean", "干净"],
   "meta.canon": ["canon", "canon"],
