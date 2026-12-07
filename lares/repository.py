@@ -1382,8 +1382,20 @@ class Repository(Protocol):
         branch: Optional[str] = None,
         include_all: bool = False,
         as_of: Optional[float] = None,
+        shared_ids: Optional[Iterable[str]] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Memory]:
         """Read relics, either as of now or as the store saw them at ``as_of``.
+
+        ``shared_ids`` admits relics another owner granted this reader: they come
+        back even though their own ``character_id`` names somebody else, because
+        a share is a grant over the source row and never a copy of it (ADR 0011).
+
+        The supplied set is never trusted on its own. An id is admitted only
+        when the relic's row resolves to ``tenant_id`` and a live share in that
+        tenant names ``character_id`` as the grantee. Missing either binding —
+        or a blank/absent ``tenant_id`` — fails closed, so a caller that cannot
+        prove the grant reads its own rows and nothing else.
 
         The current view is status-led and **clock-free**: ``status ==
         "active"`` only (``include_all`` widens it) and the start of the
@@ -1933,13 +1945,30 @@ class InMemoryRepository:
         branch: Optional[str] = None,
         include_all: bool = False,
         as_of: Optional[float] = None,
+        shared_ids: Optional[Iterable[str]] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Memory]:
         result = []
+        shared = frozenset(
+            str(memory_id)
+            for memory_id in (shared_ids or ())
+            if isinstance(memory_id, str) and memory_id.strip()
+        )
+        # Without a declared tenant there is no row to bind the grant to, so
+        # the supplied ids admit nothing. The set is a hint from the caller;
+        # the live share row is the authority.
+        read_tenant = tenant_id if character_id is not None else None
         # Snapshot the values view first: ``save_memory`` can run on another
         # thread (async extraction) and mutating a dict mid-iteration raises
         # ``RuntimeError: dictionary changed size during iteration`` (#150).
         for memory in list(self.memories.values()):
-            if character_id is not None and memory.meta.get("character_id") != character_id:
+            if (
+                character_id is not None
+                and memory.meta.get("character_id") != character_id
+                and not self._shared_memory_readable(
+                    memory, shared, read_tenant, character_id
+                )
+            ):
                 continue
             if branch is not None and memory.branch_id != branch:
                 continue
@@ -1959,6 +1988,37 @@ class InMemoryRepository:
             result.append(Memory.from_dict(memory.to_dict()))
         result.sort(key=lambda item: (item.status != "active", -item.importance))
         return result
+
+    def _shared_memory_readable(
+        self,
+        memory: Memory,
+        shared: frozenset,
+        tenant_id: Optional[str],
+        character_id: str,
+    ) -> bool:
+        """Whether a caller-supplied shared id survives the admission checks.
+
+        The id must be in the set, the row must belong to the caller's tenant,
+        and a live share in that tenant must name this character as grantee.
+        Anything else is refused rather than read.
+        """
+
+        if not shared or tenant_id is None or not character_id:
+            return False
+        if memory.id not in shared:
+            return False
+        row = self.memory_shares.get(
+            (tenant_id, memory.id, "character", character_id)
+        )
+        if row is None or row["revoked_at"] is not None:
+            return False
+        return (
+            memory_tenant(
+                memory,
+                lambda owner: (self.characters.get(owner) or {}).get("tenant_id"),
+            )
+            == tenant_id
+        )
 
     # ---------------------------------------------------- write decisions
     def save_write_decision(self, decision: Dict[str, Any]) -> Dict[str, Any]:
@@ -4310,12 +4370,37 @@ class SqliteRepository:
         branch: Optional[str] = None,
         include_all: bool = False,
         as_of: Optional[float] = None,
+        shared_ids: Optional[Iterable[str]] = None,
+        tenant_id: Optional[str] = None,
     ) -> List[Memory]:
         sql = "SELECT * FROM memories WHERE 1=1"
         params: List[Any] = []
+        shared = [
+            str(memory_id)
+            for memory_id in (shared_ids or ())
+            if isinstance(memory_id, str) and memory_id.strip()
+        ]
+        bound = bool(shared) and character_id is not None and tenant_id is not None
         if character_id is not None:
-            sql += " AND character_id = ?"
-            params.append(character_id)
+            if bound:
+                marks = ", ".join("?" for _ in shared)
+                # The EXISTS is the admission point: the row must carry the
+                # caller's tenant and a live share naming this character. An
+                # id handed in by another character or another tenant matches
+                # neither half and stays unreadable.
+                sql += (
+                    f" AND (character_id = ? OR (id IN ({marks}) AND EXISTS ("
+                    "SELECT 1 FROM memory_shares AS share "
+                    "WHERE share.tenant_id = ? AND share.memory_id = memories.id "
+                    "AND share.grantee_kind = 'character' "
+                    "AND share.grantee_id = ? AND share.revoked_at IS NULL)))"
+                )
+                params.append(character_id)
+                params.extend(shared)
+                params.extend((tenant_id, character_id))
+            else:
+                sql += " AND character_id = ?"
+                params.append(character_id)
         if branch is not None:
             sql += " AND branch_id = ?"
             params.append(branch)
@@ -4333,7 +4418,22 @@ class SqliteRepository:
             sql += " AND status = 'active'"
         sql += " ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, importance DESC"
         rows = self._fetchall(sql, params)
-        return [self._memory_from_row(row) for row in rows]
+        memories = [self._memory_from_row(row) for row in rows]
+        if bound:
+            # The share row's tenant is checked in SQL; the relic's own tenant
+            # is derived from its character path and checked here, so a row
+            # that moved tenant after the grant cannot ride the old permission.
+            shared_set = frozenset(shared)
+            memories = [
+                memory
+                for memory in memories
+                if memory.meta.get("character_id") == character_id
+                or (
+                    memory.id in shared_set
+                    and memory_tenant(memory, self._character_tenant) == tenant_id
+                )
+            ]
+        return memories
 
     # ---------------------------------------------------- write decisions
     def _replace_row(

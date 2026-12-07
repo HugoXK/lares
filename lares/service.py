@@ -42,6 +42,7 @@ from . import __version__, apikeys, dsar, openai_compat
 from .auth import (
     ROLES,
     ControlTokenExpired,
+    ControlTokenInvalid,
     authenticate,
     current_principal,
     current_tenant,
@@ -129,6 +130,7 @@ from .memory import (
     resolve_candidate_text,
     retrieve_with_candidates,
     rollback,
+    shared_scope_ids,
 )
 from .memory import (
     score as memory_score,
@@ -200,7 +202,10 @@ FORGET_TOPIC_SELECTOR_KEYS = (
     "kinds",
     "branch",
 )
-MAX_UNDO_TOKEN_LENGTH = 200
+# A signed capability is longer than the old 32-hex bearer string: the payload
+# carries the row ids (a bulk delete can name BULK_MAX_MEMORIES), subject,
+# tenant and expiry plus an HMAC.
+MAX_UNDO_TOKEN_LENGTH = 65536
 MAX_DO_NOT_REMEMBER = 200
 
 # A named read the caller cannot resolve and a named read it may not speak for
@@ -687,6 +692,11 @@ class App:
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
+        # Local dev runs without auth_secret; undo capabilities still need a
+        # signing key that is not guessable from the token contents. A static
+        # token is used when present so a multi-worker deployment keeps the
+        # same key; otherwise this process owns a throwaway key.
+        self._local_undo_secret = uuid.uuid4().hex
         # #392: when enabled, an empty key table is not local-admin mode. The
         # env switch is read once at construction so a request cannot change it.
         self.require_api_keys = (
@@ -1039,6 +1049,23 @@ class App:
         except Exception:  # pragma: no cover - defensive
             return
 
+    def _shared_scope_ids(self, tenant_id: str, character_id: str) -> frozenset:
+        """The relics a live share names this character on, in this tenant.
+
+        One derivation for the read path: ``list_shares`` is already bound to
+        the tenant and the named grantee, and ``shared_scope_ids`` keeps only
+        the rows that still grant. The repository re-checks both bindings when
+        the ids reach ``list_memories``; this is the source, not the authority.
+        """
+
+        return shared_scope_ids(
+            self.repo.list_shares(
+                tenant_id=tenant_id,
+                grantee_kind="character",
+                grantee_id=character_id,
+            )
+        )
+
     def _retrieve_memories(
         self,
         character_id: str,
@@ -1074,6 +1101,11 @@ class App:
         the pool is narrowed by ``filter_visible`` before ranking, and the warm
         layer is keyed by that same reader, so a pool cached for one reader can
         never answer for another (#404, #457).
+
+        A live share is derived here too (``shared_scope_ids`` over this
+        tenant's rows for this character) and passed to both the repository and
+        the ranking. The repository re-checks the tenant and the grantee before
+        admitting an id, so this is the source of the set, not its authority.
         """
 
         scopes = (
@@ -1081,12 +1113,17 @@ class App:
             if conversation_id is not None or user_id is not None
             else READERLESS_SCOPES
         )
+        tenant_id = current_tenant()
+        shared_ids = self._shared_scope_ids(tenant_id, character_id)
         # The warm entry is keyed by who asked, not only by what was asked: a
         # pool cached for one reader must never answer for another (#457).
+        # A live share is reader state the cache key does not carry, so a read
+        # that has one always takes the cold path; granting, revoking and
+        # re-granting then show up on the next read instead of after a TTL.
         reader = retrieval_reader(scopes, conversation_id, user_id)
         key = (
             None
-            if candidates_out is not None
+            if candidates_out is not None or shared_ids
             else self._retrieval_key(
                 character_id, branch, text, k=k, max_chars=max_chars, reader=reader
             )
@@ -1137,7 +1174,12 @@ class App:
             else contextlib.nullcontext()
         )
         with span_context as span:
-            pool = self.repo.list_memories(character_id, branch)
+            pool = self.repo.list_memories(
+                character_id,
+                branch,
+                shared_ids=shared_ids,
+                tenant_id=tenant_id,
+            )
             query_embedding = self._embed_query(text)
             embeddings: Dict[str, List[float]] = {}
             if query_embedding:
@@ -1158,6 +1200,7 @@ class App:
                 character_id=character_id,
                 conversation_id=conversation_id,
                 user_id=user_id,
+                shared_ids=shared_ids,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -2112,7 +2155,15 @@ class App:
             raise BadRequest("as_of must be a finite number")
         if instant != instant or instant in (float("inf"), float("-inf")):
             raise BadRequest("as_of must be a finite number")
-        pool = self.repo.list_memories(character_id, branch, as_of=instant)
+        tenant_id = current_tenant()
+        shared_ids = self._shared_scope_ids(tenant_id, character_id)
+        pool = self.repo.list_memories(
+            character_id,
+            branch,
+            as_of=instant,
+            shared_ids=shared_ids,
+            tenant_id=tenant_id,
+        )
         scopes = (
             TURN_SCOPES
             if conversation_id is not None or user_id is not None
@@ -2130,6 +2181,7 @@ class App:
             character_id=character_id,
             conversation_id=conversation_id,
             user_id=user_id,
+            shared_ids=shared_ids,
         )
         return {
             "as_of": instant,
@@ -4441,6 +4493,35 @@ class App:
         )
         return {"memory": corrected.to_dict(), "superseded": old.to_dict()}
 
+    def _undo_secret(self) -> str:
+        """The key that signs undo capabilities.
+
+        A deployment that configures ``auth_secret`` (or a static ``token``)
+        gets a stable key; local dev without either gets a per-process key so a
+        token is still signed and cannot be forged by guessing its payload.
+        """
+
+        return str(self.auth_secret or self.token or self._local_undo_secret)
+
+    def _sign_undo(self, ids: Iterable[str], *, now: float) -> Tuple[str, int]:
+        """Issue a 24-hour capability bound to these rows and this subject."""
+
+        memory_ids = [str(memory_id) for memory_id in ids]
+        claims: Dict[str, Any] = {
+            "kind": "memory.undo",
+            "ids": memory_ids,
+            "tid": current_tenant(),
+            "sub": str(current_principal().get("sub") or ""),
+        }
+        if len(memory_ids) == 1:
+            claims["mid"] = memory_ids[0]
+        return sign_control(
+            claims,
+            self._undo_secret(),
+            ttl=UNDO_WINDOW_SECONDS,
+            now=now,
+        )
+
     def delete_memory(self, memory_id: str) -> Dict[str, Any]:
         memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
         if memory is None:
@@ -4449,7 +4530,7 @@ class App:
         if current_principal() and character_id:
             self._require_character(str(character_id))
         now = self.now()
-        token = uuid.uuid4().hex
+        token, undo_expires_at = self._sign_undo([memory.id], now=now)
         actor = str(current_principal().get("sub") or "operator")
         revision = int(memory.meta.get("revision") or 0)
         soft_delete(memory, token=token, now=now, actor=actor)
@@ -4478,7 +4559,7 @@ class App:
         return {
             "memory": memory.to_dict(),
             "undo_token": token,
-            "undo_expires_at": now + UNDO_WINDOW_SECONDS,
+            "undo_expires_at": undo_expires_at,
             "decision_id": decision_id,
         }
 
@@ -4779,7 +4860,12 @@ class App:
                 extra={"ids": sorted(stale)},
             )
 
-        undo_token = uuid.uuid4().hex if operation == "delete" else None
+        undo_token = None
+        undo_expires_at = None
+        if operation == "delete":
+            undo_token, undo_expires_at = self._sign_undo(
+                [memory.id for memory in targets], now=now
+            )
         changed_text: List[Memory] = []
         with self.repo.transaction():
             for memory in targets:
@@ -4847,7 +4933,7 @@ class App:
         }
         if undo_token:
             response["undo_token"] = undo_token
-            response["undo_expires_at"] = now + UNDO_WINDOW_SECONDS
+            response["undo_expires_at"] = undo_expires_at
         return response
 
     def _visible_memory(self, memory: Any) -> bool:
@@ -5001,7 +5087,7 @@ class App:
         results: List[Dict[str, Any]] = []
         changed: List[Any] = []
         counts = {"applied": 0, "conflict": 0, "not_found": 0, "failed": 0}
-        undo_token = uuid.uuid4().hex
+        undo_token, undo_expires_at = self._sign_undo(ids, now=now)
         for memory_id in ids:
             memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
             if memory is None or not self._visible_memory(memory):
@@ -5070,7 +5156,7 @@ class App:
             "failed": counts["failed"],
             "decision_id": decision_id,
             "undo_token": undo_token,
-            "undo_expires_at": now + UNDO_WINDOW_SECONDS,
+            "undo_expires_at": undo_expires_at,
         }
 
     # ---------------------------------------------------------- forget topic
@@ -5273,26 +5359,117 @@ class App:
 
     # ------------------------------------------------------------------ undo
     def undo_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Restore every tombstone carrying ``undo_token`` within 24 hours.
+        """Restore the tombstones a signed undo capability names, within 24h.
+
+        The token is a server-issued HMAC capability over the memory id(s), the
+        subject and tenant it was issued to, and an ``exp`` no longer than the
+        24-hour window. A token for one memory cannot be spent on another, and
+        another subject's token is refused (``403 subject_mismatch``). A
+        malformed or tampered token is ``400 bad_token``; a correctly signed
+        token past its ``exp`` is ``410 expired``.
 
         Rows are applied and reported one by one. A row whose save fails stays
         tombstoned (a copy is restored, so the stored row is never mutated in
         place) and is named in ``failed_ids``; replaying the token restores it.
-        Rows past the window are reported, not silently restored. When no row
-        could be restored the answer is ``410 undo_expired`` (all expired) or
-        ``500 undo_failed`` (every restorable row failed), each with its ids
+        Rows past the row window are reported, not silently restored. When no
+        row could be restored the answer is ``410 undo_expired`` (all expired)
+        or ``500 undo_failed`` (every restorable row failed), each with its ids
         and an audit event.
         """
 
         token = require_str(payload, "undo_token", max_length=MAX_UNDO_TOKEN_LENGTH)
         now = self.now()
         actor = str(current_principal().get("sub") or "operator")
-        matched = [
+        subject = str(current_principal().get("sub") or "")
+        try:
+            claims = verify_control(token, self._undo_secret(), now=now)
+        except ControlTokenExpired:
+            rows = [
+                memory
+                for memory in self.repo.list_memories(include_all=True)
+                if str(memory.meta.get("undo_token") or "") == token
+                and self._visible_memory(memory)
+            ]
+            expired_ids = [memory.id for memory in rows]
+            decision_id = hashlib.sha256(
+                (
+                    token
+                    + ":"
+                    + ",".join(sorted(expired_ids))
+                    + f":{UNDO_POLICY}:{UNDO_POLICY_VERSION}"
+                ).encode("utf-8")
+            ).hexdigest()
+            self._append_event(
+                "memory.undo_failed",
+                {
+                    "user_id": rows[0].meta.get("user_id") if rows else None,
+                    "actor": actor,
+                    "expired_ids": expired_ids,
+                    "failed_ids": [],
+                    "reason": "undo_expired",
+                    "policy": UNDO_POLICY,
+                    "policy_version": UNDO_POLICY_VERSION,
+                    "decision_id": decision_id,
+                },
+            )
+            raise ApiError(
+                410,
+                "expired",
+                "undo capability expired",
+                extra={
+                    "undo_token": token,
+                    "restored": 0,
+                    "expired": len(expired_ids),
+                    "expired_ids": expired_ids,
+                    "failed": 0,
+                    "failed_ids": [],
+                    "decision_id": decision_id,
+                },
+            )
+        except (ControlTokenInvalid, ValueError, TypeError):
+            raise ApiError(400, "bad_token", "undo token is not valid")
+
+        if claims.get("kind") != "memory.undo":
+            raise ApiError(400, "bad_token", "undo token has the wrong kind")
+        # A request with a principal must match the capability's subject. A
+        # direct service call in local dev has no principal, which is the same
+        # anonymous subject the token was issued under.
+        if claims.get("tid") != current_tenant() or (
+            current_principal()
+            and str(claims.get("sub") or "") != subject
+        ):
+            raise ApiError(
+                403,
+                "subject_mismatch",
+                "undo token was issued for another subject or tenant",
+            )
+        issued = int(claims.get("iat") or 0)
+        expires = int(claims.get("exp") or 0)
+        if issued <= 0 or expires <= 0 or expires - issued > UNDO_WINDOW_SECONDS:
+            raise ApiError(400, "bad_token", "undo token lifetime exceeds 24 hours")
+
+        # A single-row capability names its memory exactly; a bulk capability
+        # names the set it was issued for. Anything else carrying this token is
+        # a mismatch, not a row to restore.
+        if claims.get("mid"):
+            allowed = {str(claims["mid"])}
+        else:
+            allowed = {str(memory_id) for memory_id in claims.get("ids") or []}
+        if not allowed:
+            raise ApiError(400, "bad_token", "undo token names no memory")
+        candidates = [
             memory
             for memory in self.repo.list_memories(include_all=True)
             if str(memory.meta.get("undo_token") or "") == token
             and self._visible_memory(memory)
         ]
+        if any(memory.id not in allowed for memory in candidates):
+            raise ApiError(
+                403,
+                "memory_mismatch",
+                "undo token was issued for another memory",
+            )
+        matched = candidates
         restored: List[Any] = []
         expired: List[Any] = []
         failed: List[Tuple[Any, str]] = []
