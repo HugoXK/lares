@@ -123,6 +123,7 @@ from .memory import (
     WritePlan,
     admit_write,
     fork,
+    memory_conflicts,
     memory_scope,
     memory_scope_id,
     new_memory,
@@ -1397,6 +1398,11 @@ class App:
             # (#51); keeping both avoids two divergent read paths.
             "relics": items,
             "citations": citations,
+            # #464: a disagreement is stated, not ranked away. The note spans
+            # every relic the query considered, not just the ones under the
+            # budget: two scopes that disagree are worth saying even when one
+            # of them did not fit in ``items``.
+            "conflicts": memory_conflicts(by_id.values()),
         }
 
     def _attribution(

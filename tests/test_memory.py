@@ -495,3 +495,162 @@ class CitationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MemoryConflictTests(unittest.TestCase):
+    """#464: disagreeing scopes are noted, never merged or ranked away."""
+
+    def memory(self, text, scope, **meta):
+        from lares.memory import new_memory
+
+        return new_memory("fact", text, meta={"scope": scope, **meta})
+
+    def test_same_scope_is_not_a_cross_scope_conflict(self):
+        from lares.memory import memory_conflicts
+
+        rows = [
+            self.memory("the user lives in Berlin", "user_profile", about="home"),
+            self.memory("the user lives in Munich", "user_profile", about="home"),
+        ]
+        self.assertEqual(memory_conflicts(rows), [])
+
+    def test_relics_without_a_declared_subject_are_never_compared(self):
+        from lares.memory import memory_conflicts
+
+        rows = [
+            self.memory("the user lives in Berlin", "user_profile"),
+            self.memory("the user lives in Munich", "character"),
+            self.memory("a relic that resolves by provenance", "world"),
+        ]
+        self.assertEqual(memory_conflicts(rows), [])
+
+    def test_agreement_in_two_scopes_is_not_a_conflict(self):
+        from lares.memory import memory_conflicts
+
+        rows = [
+            self.memory("the user lives in Berlin", "user_profile", about="home"),
+            self.memory("The user   lives in berlin", "character", about="Home"),
+        ]
+        self.assertEqual(memory_conflicts(rows), [])
+
+    def test_disagreeing_scopes_produce_one_note_naming_both(self):
+        from lares.memory import memory_conflicts
+
+        rows = [
+            self.memory("the user lives in Berlin", "user_profile", about="home"),
+            self.memory("the user lives in Munich", "character", about="home"),
+        ]
+        self.assertEqual(
+            memory_conflicts(rows),
+            [
+                "conflict: character says the user lives in Munich, "
+                "user_profile says the user lives in Berlin"
+            ],
+        )
+
+    def test_agreement_does_not_launder_a_third_disagreement(self):
+        from lares.memory import memory_conflicts
+
+        rows = [
+            self.memory("the user lives in Berlin", "user_profile", about="home"),
+            self.memory("the user lives in Berlin", "character", about="home"),
+            self.memory("the user lives in Munich", "conversation", about="home"),
+        ]
+        notes = memory_conflicts(rows)
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(all("Munich" in note for note in notes))
+
+    def test_notes_are_deterministic_regardless_of_input_order(self):
+        from lares.memory import memory_conflicts
+
+        rows = [
+            self.memory("the user lives in Berlin", "user_profile", about="home"),
+            self.memory("the user lives in Munich", "character", about="home"),
+            self.memory("the user lives in Lisbon", "world", about="home"),
+        ]
+        self.assertEqual(memory_conflicts(rows), memory_conflicts(list(reversed(rows))))
+
+
+class RetrievalConflictWiringTests(unittest.TestCase):
+    """#464: the note reaches the caller without changing ``relics``."""
+
+    def setUp(self):
+        from lares.app import App
+
+        self.app = App()
+        self.character = self.app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": [],
+            }
+        )
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u-1"}
+        )
+
+    def relic(self, memory_id, text, scope, **meta):
+        from lares.memory import new_memory
+
+        self.app.repo.save_memory(
+            new_memory(
+                "fact",
+                text,
+                id=memory_id,
+                meta={
+                    "scope": scope,
+                    "scope_id": self.character["id"],
+                    "character_id": self.character["id"],
+                    "about": "home city",
+                    "branch_id": "main",
+                    **meta,
+                },
+            )
+        )
+
+    def test_retrieve_reports_conflicts_beside_the_relics(self):
+        self.relic("mem-character-home", "the user lives in Munich", "character")
+        self.relic(
+            "mem-conversation-home",
+            "the user lives in Berlin",
+            "conversation",
+            scope_id=self.conversation["id"],
+            conversation_id=self.conversation["id"],
+        )
+        payload = self.app.retrieve(
+            {
+                "character_id": self.character["id"],
+                "query": "where does the user live",
+                "conversation_id": self.conversation["id"],
+                "top_k": 8,
+            }
+        )
+
+        self.assertIn("relics", payload)
+        self.assertEqual(
+            payload["conflicts"],
+            [
+                "conflict: conversation says the user lives in Berlin, "
+                "character says the user lives in Munich"
+            ],
+        )
+
+    def test_a_retrieval_without_a_declared_subject_reports_no_conflicts(self):
+        self.app.repo.save_memory(
+            __import__("lares.memory", fromlist=["new_memory"]).new_memory(
+                "fact",
+                "the user lives in Munich",
+                id="mem-no-subject",
+                meta={
+                    "scope": "character",
+                    "character_id": self.character["id"],
+                    "branch_id": "main",
+                },
+            )
+        )
+        payload = self.app.retrieve(
+            {"character_id": self.character["id"], "query": "home city"}
+        )
+        self.assertEqual(payload["conflicts"], [])
