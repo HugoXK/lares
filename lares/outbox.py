@@ -8,6 +8,12 @@ at-least-once; the ``(consumer, event_id)`` offset keeps that harmless and an
 already-recorded offset skips the handler while still completing the row, so
 nothing is stranded.
 
+A delivery runs inside the trace its producer stamped on the envelope
+(``trace_id``: a W3C ``traceparent`` or a bare 32-hex trace id), so the handler's
+spans hang off the turn that produced the event. An envelope without a usable
+trace id runs untraced, and the binding is released before the offset is
+recorded (#522).
+
 With ``atomic=True`` the handler, its offset and the row completion share one
 repository transaction. A process that dies mid-handler leaves neither the
 side effect nor the offset behind, so the redelivery is still exactly-once.
@@ -18,12 +24,50 @@ constructor refuses ``atomic=True`` on an adapter that lacks
 
 from __future__ import annotations
 
+import contextlib
+import re
 import time
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional
+
+from .tracing import TraceContext, bind_trace, new_span_id, parse_traceparent
 
 DEFAULT_MAX_ATTEMPTS, DEFAULT_BACKOFF = 5, 2.0
 DEFAULT_LEASE_SECONDS, DEFAULT_BATCH = 60.0, 10
 Handler = Callable[[Dict[str, Any]], Any]
+BARE_TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _envelope_trace(event: Mapping[str, Any]) -> Optional[TraceContext]:
+    """Resolve the trace an envelope carries, or ``None`` when it carries none.
+
+    A producer stores either a W3C ``traceparent`` or a bare 32-hex trace id in
+    ``trace_id`` (#76). A ``traceparent`` keeps the producer's span as the
+    parent; a bare id starts a fresh span under the same trace; anything else
+    (empty, malformed, all-zero) runs untraced, exactly as before (#522).
+    """
+
+    raw = str(event.get("trace_id") or "").strip()
+    if not raw:
+        return None
+    parsed = parse_traceparent(raw)
+    if parsed is not None:
+        return parsed
+    lowered = raw.lower()
+    if BARE_TRACE_ID_RE.match(lowered):
+        return TraceContext(trace_id=lowered, span_id=new_span_id())
+    return None
+
+
+@contextlib.contextmanager
+def _bound_to_envelope(event: Mapping[str, Any]) -> Iterator[None]:
+    """Bind the envelope trace around one handler call; unbind afterwards."""
+
+    resolved = _envelope_trace(event)
+    if resolved is None:
+        yield
+        return
+    with bind_trace(resolved):
+        yield
 
 
 class Dispatcher:
@@ -88,7 +132,8 @@ class Dispatcher:
             if self._transactional():
                 try:
                     with self.repo.transaction():
-                        handler(event)
+                        with _bound_to_envelope(event):
+                            handler(event)
                         self.repo.record_outbox_offset(
                             self.consumer, event_id, now=self._clock())
                         completed = self.repo.complete_outbox_event(
@@ -100,7 +145,8 @@ class Dispatcher:
                     delivered += 1
                 continue
             try:
-                handler(event)
+                with _bound_to_envelope(event):
+                    handler(event)
             except Exception as error:  # handler failure is data, not a crash
                 self._fail(event, error)
                 continue
