@@ -932,7 +932,7 @@ def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
     user_id = payload.get("user_id")
     if not isinstance(user_id, str) or not user_id:
         raise BadRequest("outbox payload must carry user_id")
-    tenant_id = str(event.get("tenant_id") or "default")
+    tenant_id = str(event.get("tenant_id") or "").strip() or OUTBOX_DEFAULT_TENANT
     if _outbox_payload_has_foreign_tenant(payload, tenant_id):
         raise BadRequest("outbox payload carries another tenant's id")
     try:
@@ -959,15 +959,41 @@ def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _outbox_tenant(tenant_id: Any) -> Optional[str]:
-    """Normalise the optional tenant predicate shared by every adapter."""
+#: The tenant storage stamps on an envelope that names none, and the tenant a
+#: query without ``tenant_id`` reads. The outbox column default and the query
+#: rule must be the same value; ``all_tenants`` is the only read that escapes it.
+OUTBOX_DEFAULT_TENANT = "default"
+
+
+def _outbox_tenant(tenant_id: Any) -> str:
+    """The one tenant sentinel storage and every query agree on.
+
+    An envelope that names no tenant is stored as ``OUTBOX_DEFAULT_TENANT`` (the
+    column default). A query that omits the tenant therefore means that same
+    tenant, never "every tenant": the old ``None``-as-wildcard rule let an
+    unscoped claim pick up tenants ``a`` and ``b`` even though storage had
+    stamped their rows differently. All-tenant inspection is an explicit,
+    read-only opt-in on ``list_outbox_events``.
+    """
 
     if tenant_id is None:
-        return None
+        return OUTBOX_DEFAULT_TENANT
     value = str(tenant_id).strip()
     if not value:
         raise BadRequest("outbox tenant_id must be a non-empty string")
     return value
+
+
+def _outbox_list_tenant(tenant_id: Any, all_tenants: bool) -> Optional[str]:
+    """The list filter: one tenant, or ``None`` only when asked for explicitly."""
+
+    if all_tenants:
+        if tenant_id is not None and str(tenant_id).strip():
+            raise BadRequest(
+                "outbox all_tenants cannot be combined with tenant_id"
+            )
+        return None
+    return _outbox_tenant(tenant_id)
 
 
 def _outbox_event_type(event_type: Any) -> Optional[str]:
@@ -3563,7 +3589,7 @@ class InMemoryRepository:
             for row in self.outbox:
                 if len(claimed) >= max(0, int(limit)):
                     break
-                if tenant is not None and str(row.get("tenant_id") or "default") != tenant:
+                if str(row.get("tenant_id") or OUTBOX_DEFAULT_TENANT) != tenant:
                     continue
                 if cap is not None and int(row["attempts"]) >= cap:
                     continue
@@ -3633,7 +3659,7 @@ class InMemoryRepository:
             for row in self.outbox:
                 if row["id"] != event_id or row["published_at"] is not None:
                     continue
-                if tenant is not None and str(row.get("tenant_id") or "default") != tenant:
+                if str(row.get("tenant_id") or OUTBOX_DEFAULT_TENANT) != tenant:
                     continue
                 row.update(attempts=0, last_error=None, available_at=current,
                            locked_by=None, locked_at=None, lease_expires_at=None)
@@ -3657,7 +3683,7 @@ class InMemoryRepository:
             for row in rows:
                 if len(selected) >= max(0, int(limit)):
                     break
-                if tenant is not None and str(row.get("tenant_id") or "default") != tenant:
+                if str(row.get("tenant_id") or OUTBOX_DEFAULT_TENANT) != tenant:
                     continue
                 if wanted_type is not None and str(row.get("type")) != wanted_type:
                     continue
@@ -3671,8 +3697,9 @@ class InMemoryRepository:
     def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
                            max_attempts: int = 5, tenant_id: Optional[str] = None,
                            event_type: Optional[str] = None,
-                           since: Optional[float] = None) -> List[Dict[str, Any]]:
-        tenant = _outbox_tenant(tenant_id)
+                           since: Optional[float] = None,
+                           all_tenants: bool = False) -> List[Dict[str, Any]]:
+        tenant = _outbox_list_tenant(tenant_id, all_tenants)
         wanted_type = _outbox_event_type(event_type)
         stamp = _outbox_since(since)
         with self._outbox_lock:
@@ -3680,7 +3707,7 @@ class InMemoryRepository:
                     if row["published_at"] is None]
         if tenant is not None:
             rows = [row for row in rows
-                    if str(row.get("tenant_id") or "default") == tenant]
+                    if str(row.get("tenant_id") or OUTBOX_DEFAULT_TENANT) == tenant]
         if wanted_type is not None:
             rows = [row for row in rows if str(row.get("type")) == wanted_type]
         if stamp is not None:
@@ -6901,11 +6928,9 @@ class SqliteRepository:
             "SELECT id FROM outbox WHERE published_at IS NULL "
             "AND available_at <= ? "
             "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
+            "AND tenant_id = ? "
         )
-        params: List[Any] = [current, current]
-        if tenant is not None:
-            sql += "AND tenant_id = ? "
-            params.append(tenant)
+        params: List[Any] = [current, current, tenant]
         if cap is not None:
             sql += "AND attempts < ? "
             params.append(cap)
@@ -6984,12 +7009,9 @@ class SqliteRepository:
         sql = (
             "UPDATE outbox SET attempts = 0, last_error = NULL, available_at = ?, "
             "locked_by = NULL, locked_at = NULL, lease_expires_at = NULL "
-            "WHERE id = ? AND published_at IS NULL"
+            "WHERE id = ? AND published_at IS NULL AND tenant_id = ?"
         )
-        params: List[Any] = [current, str(event_id)]
-        if tenant is not None:
-            sql += " AND tenant_id = ?"
-            params.append(tenant)
+        params: List[Any] = [current, str(event_id), tenant]
         cursor = self._sqlite_run(sql, tuple(params))
         return max(0, cursor.rowcount) > 0
 
@@ -7001,11 +7023,8 @@ class SqliteRepository:
         wanted_type = _outbox_event_type(event_type)
         stamp = _outbox_since(since)
         current = time.time() if now is None else float(now)
-        sql = "SELECT id FROM outbox WHERE published_at IS NULL"
-        params: List[Any] = []
-        if tenant is not None:
-            sql += " AND tenant_id = ?"
-            params.append(tenant)
+        sql = "SELECT id FROM outbox WHERE published_at IS NULL AND tenant_id = ?"
+        params: List[Any] = [tenant]
         if wanted_type is not None:
             sql += " AND type = ?"
             params.append(wanted_type)
@@ -7028,8 +7047,9 @@ class SqliteRepository:
     def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
                            max_attempts: int = 5, tenant_id: Optional[str] = None,
                            event_type: Optional[str] = None,
-                           since: Optional[float] = None) -> List[Dict[str, Any]]:
-        tenant = _outbox_tenant(tenant_id)
+                           since: Optional[float] = None,
+                           all_tenants: bool = False) -> List[Dict[str, Any]]:
+        tenant = _outbox_list_tenant(tenant_id, all_tenants)
         wanted_type = _outbox_event_type(event_type)
         stamp = _outbox_since(since)
         sql = "SELECT * FROM outbox WHERE published_at IS NULL"

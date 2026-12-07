@@ -5657,7 +5657,7 @@ class App:
         # Ownership, not reference: only rows whose payload names the subject
         # as its user. Referential rows stay out (see ``exemptions``), and
         # delivered rows are named there too (#149).
-        outbox_rows = self.repo.list_outbox_events(limit=cap)
+        outbox_rows = self.repo.list_outbox_events(limit=cap, all_tenants=True)
         truncated["outbox"] = len(outbox_rows) >= cap
         outbox = [
             row

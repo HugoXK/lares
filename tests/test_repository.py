@@ -2665,12 +2665,12 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "memory shares"),
+            (migrations.SCHEMA_VERSION, "outbox tenant indexes"),
         )
         self.assertEqual(
             len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
             len(newest.statements[0].split(";")) - 1,
-            "v20 must run the same three statements on both dialects",
+            "v21 must run the same two statements on both dialects",
         )
         lore = next(item for item in migrations.STEPS if item.name == "lore entries")
         self.assertEqual(lore.version, 18)

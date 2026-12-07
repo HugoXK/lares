@@ -24,6 +24,15 @@ def cli_handlers():
     return {event()["type"]: lambda _stored: None}
 
 
+def recording_handlers():
+    """A CLI handler map that records the tenant of every row it receives."""
+
+    return {event()["type"]: lambda stored: DISPATCHED.append(stored["tenant_id"])}
+
+
+DISPATCHED = []
+
+
 def event(**overrides):
     value = {
         "type": "webhook.deliver",
@@ -264,7 +273,7 @@ class DispatcherTests(unittest.TestCase):
         repo, calls, clock = InMemoryRepository(), [], [100.0]
         stored = repo.append_outbox_event(event())
         dispatcher = Dispatcher(repo, {"webhook.deliver": calls.append}, consumer="c",
-                                now=lambda: clock[0])
+                                tenant_id="default", now=lambda: clock[0])
         self.assertEqual(dispatcher.run_once(), 1)
         self.assertEqual([item["id"] for item in calls], [stored["id"]])
         self.assertEqual(dispatcher.run_once(), 0)
@@ -284,7 +293,7 @@ class DispatcherTests(unittest.TestCase):
             stored["id"])
         self.assertEqual(repo.claim_outbox_events("b", lease_seconds=5.0, now=103.0), [])
         dispatcher = Dispatcher(repo, {"webhook.deliver": calls.append}, consumer="b",
-                                now=lambda: 106.0)
+                                tenant_id="default", now=lambda: 106.0)
         self.assertEqual(dispatcher.run_once(), 1)
         self.assertFalse(repo.complete_outbox_event("a", stored["id"], now=106.0))
 
@@ -292,6 +301,7 @@ class DispatcherTests(unittest.TestCase):
         repo, clock = InMemoryRepository(), [100.0]
         repo.append_outbox_event(event())
         dispatcher = Dispatcher(repo, {"webhook.deliver": self._boom}, consumer="c",
+                                tenant_id="default",
                                 max_attempts=3, backoff=10.0, now=lambda: clock[0])
         dispatcher.run_once()
         row = repo.list_outbox_events(limit=5)[0]
@@ -306,9 +316,50 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual((dead[0]["attempts"], dead[0]["last_error"]), (3, "handler exploded"))
         self.assertEqual(repo.claim_outbox_events("c", max_attempts=3, now=10**6), [])
 
+    def test_a_dispatcher_cannot_be_constructed_without_a_tenant(self):
+        repo = InMemoryRepository()
+        self.addCleanup(repo.close)
+        with self.assertRaises(TypeError):
+            Dispatcher(repo, {"webhook.deliver": lambda _row: None}, consumer="c")
+        with self.assertRaises(ValueError):
+            Dispatcher(repo, {"webhook.deliver": lambda _row: None}, consumer="c",
+                       tenant_id="  ")
+
+    def test_atomic_without_durable_transactions_is_refused_not_downgraded(self):
+        repo = InMemoryRepository()
+        self.addCleanup(repo.close)
+        self.assertFalse(repo.durable_transactions)
+        with self.assertRaises(ValueError):
+            Dispatcher(
+                repo, {"webhook.deliver": lambda _row: None}, consumer="c",
+                tenant_id="default", atomic=True)
+
     @staticmethod
     def _boom(_event):
         raise RuntimeError("handler exploded")
+
+
+class OutboxIndexMigrationTests(unittest.TestCase):
+    """v21 adds the indexes the tenant/type/since predicates use."""
+
+    def test_tenant_predicate_indexes_exist(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        names = {
+            row["name"] for row in repo._fetchall("PRAGMA index_list(outbox)")
+        }
+        self.assertIn("idx_outbox_tenant_type", names)
+        self.assertIn("idx_outbox_tenant_available", names)
+        columns = [
+            row["name"]
+            for row in repo._fetchall("PRAGMA index_info(idx_outbox_tenant_type)")
+        ]
+        self.assertEqual(columns, ["tenant_id", "type", "occurred_at"])
+        columns = [
+            row["name"]
+            for row in repo._fetchall("PRAGMA index_info(idx_outbox_tenant_available)")
+        ]
+        self.assertEqual(columns, ["tenant_id", "available_at"])
 
 
 class EventsCliTests(unittest.TestCase):
@@ -337,12 +388,12 @@ class EventsCliTests(unittest.TestCase):
         self.assertEqual((code, json.loads(out)["replayed"]), (0, [stored["id"]]))
         code, out, _ = self._run(["events", "replay", "missing", "--json"])
         self.assertEqual((code, json.loads(out)["unknown"]), (1, ["missing"]))
-        code, out, errors = self._run(["events", "dispatch", "--json"])
+        code, out, errors = self._run(["events", "dispatch", "--json", "--tenant", "default"])
         self.assertEqual(code, 1)
         self.assertEqual(out.strip(), "")
         self.assertIn("no handlers registered", errors)
         code, out, _ = self._run([
-            "events", "dispatch", "--json",
+            "events", "dispatch", "--json", "--tenant", "default",
             "--handlers", __name__ + ":cli_handlers",
         ])
         self.assertEqual((code, "delivered" in json.loads(out)), (0, True))
@@ -373,7 +424,8 @@ class EventsCliTests(unittest.TestCase):
             repository.close()
         before = json.dumps(self._raw_row(stored["id"]), sort_keys=True)
 
-        code, out, errors = self._run(["events", "dispatch", "--json"])
+        code, out, errors = self._run(
+            ["events", "dispatch", "--json", "--tenant", "default"])
 
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
@@ -395,7 +447,7 @@ class EventsCliTests(unittest.TestCase):
             repository.close()
 
         code, out, errors = self._run([
-            "events", "dispatch", "--json",
+            "events", "dispatch", "--json", "--tenant", "default",
             "--handlers", __name__ + ":cli_handlers",
         ])
 
@@ -411,6 +463,48 @@ class EventsCliTests(unittest.TestCase):
         finally:
             repository.close()
         self.assertEqual(self._dead_letters(), [])
+
+    def test_dispatch_is_tenant_bound_and_refuses_an_unscoped_run(self):
+        repo = SqliteRepository(self.path)
+        try:
+            tenant_a = repo.append_outbox_event(
+                event(tenant_id="a", payload={"user_id": "ua", "event_id": "a1"}))
+            tenant_b = repo.append_outbox_event(
+                event(tenant_id="b", payload={"user_id": "ub", "event_id": "b1"}))
+        finally:
+            repo.close()
+
+        DISPATCHED.clear()
+        self.addCleanup(DISPATCHED.clear)
+        code, out, errors = self._run([
+            "events", "dispatch", "--json", "--tenant", "a",
+            "--handlers", __name__ + ":recording_handlers",
+        ])
+        self.assertEqual((code, json.loads(out)), (0, {"delivered": 1}), errors)
+        self.assertEqual(DISPATCHED, ["a"])
+        self.assertIsNotNone(self._raw_row(tenant_a["id"])["published_at"])
+        pending = self._raw_row(tenant_b["id"])
+        self.assertIsNone(pending["published_at"])
+        self.assertEqual(int(pending["attempts"]), 0)
+
+        # With handlers present, an unscoped run would otherwise deliver both
+        # tenants; it must be refused before the first claim instead.
+        code, out, errors = self._run([
+            "events", "dispatch", "--json",
+            "--handlers", __name__ + ":recording_handlers",
+        ])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("tenant_required", errors)
+        self.assertEqual(DISPATCHED, ["a"])
+        self.assertIsNone(self._raw_row(tenant_b["id"])["published_at"])
+
+        code, out, errors = self._run([
+            "events", "dispatch", "--json", "--tenant", "b",
+            "--handlers", __name__ + ":recording_handlers",
+        ])
+        self.assertEqual((code, json.loads(out)), (0, {"delivered": 1}), errors)
+        self.assertEqual(DISPATCHED, ["a", "b"])
 
     def test_corrupt_payload_is_reported_without_a_traceback(self):
         repo = SqliteRepository(self.path)
@@ -447,6 +541,7 @@ class ExactBodyCommandTests(unittest.TestCase):
         event_id = repo.append_outbox_event(event())["id"]
         boom = mock.Mock(side_effect=RuntimeError("boom"))
         dispatcher = Dispatcher(repo, {"webhook.deliver": boom}, consumer="t",
+                                tenant_id="default",
                                 max_attempts=cap, now=lambda: clock[0])
         for _ in range(cap):
             clock[0] += 1000
@@ -511,10 +606,44 @@ class TenantIsolationContract:
 
         self.assertFalse(repo.replay_outbox_event(tenant_b["id"], tenant_id="a"))
         self.assertTrue(repo.replay_outbox_event(tenant_a["id"], tenant_id="a"))
-        rows = {row["id"]: row for row in repo.list_outbox_events(limit=10)}
+        rows = {
+            row["id"]: row
+            for row in repo.list_outbox_events(limit=10, all_tenants=True)
+        }
         self.assertEqual((rows[tenant_a["id"]]["attempts"], rows[tenant_a["id"]]["last_error"]),
                          (0, None))
         self.assertEqual(rows[tenant_b["id"]]["attempts"], 0)
+
+    def test_unscoped_storage_and_queries_use_the_default_tenant_sentinel(self):
+        repo = self.make_repo()
+        self.addCleanup(repo.close)
+        tenant_a = repo.append_outbox_event(
+            event(tenant_id="a", payload={"user_id": "ua", "event_id": "a1"}))
+        tenant_b = repo.append_outbox_event(
+            event(tenant_id="b", payload={"user_id": "ub", "event_id": "b1"}))
+        # No tenant_id in the envelope at all: storage stamps the same sentinel
+        # a query without tenant_id reads, so it cannot become invisible.
+        unscoped = repo.append_outbox_event(
+            {"type": "webhook.deliver", "occurred_at": 50.0,
+             "payload": {"user_id": "u0", "event_id": "unscoped"}})
+        self.assertEqual(unscoped["tenant_id"], "default")
+
+        claimed = repo.claim_outbox_events("c", now=100.0)
+        self.assertEqual([row["id"] for row in claimed], [unscoped["id"]])
+        self.assertEqual(
+            [row["id"] for row in repo.list_outbox_events()],
+            [unscoped["id"]],
+        )
+        # The explicit all-tenant read still sees the other tenants' rows.
+        self.assertEqual(
+            {row["id"] for row in repo.list_outbox_events(all_tenants=True)},
+            {tenant_a["id"], tenant_b["id"], unscoped["id"]},
+        )
+        # An unscoped replay is the default tenant's replay, not every tenant's.
+        self.assertFalse(repo.replay_outbox_event(tenant_a["id"]))
+        self.assertTrue(repo.replay_outbox_event(unscoped["id"]))
+        with self.assertRaises(BadRequest):
+            repo.list_outbox_events(all_tenants=True, tenant_id="a")
 
     def test_blank_tenant_is_rejected(self):
         repo = self.make_repo()
@@ -569,7 +698,10 @@ class ReplayFilterContract:
                 since=150.0, event_type="webhook.deliver", tenant_id="a"),
             [new["id"]],
         )
-        listed = {row["id"] for row in repo.list_outbox_events(limit=10)}
+        listed = {
+            row["id"]
+            for row in repo.list_outbox_events(limit=10, all_tenants=True)
+        }
         self.assertEqual(listed, {old["id"], new["id"], other_type["id"], other_tenant["id"]})
 
     def test_replay_limit_is_bounded(self):
@@ -668,7 +800,9 @@ class EventsFilterCliTests(unittest.TestCase):
         # Deliver both rows once so the (consumer, event) offsets exist.
         repo = SqliteRepository(self.path)
         try:
-            Dispatcher(repo, {"webhook.deliver": handler}, consumer="sink").run_once()
+            Dispatcher(
+                repo, {"webhook.deliver": handler}, consumer="sink",
+                tenant_id="a").run_once()
         finally:
             repo.close()
         self.assertEqual(len(calls), 2)
@@ -681,7 +815,9 @@ class EventsFilterCliTests(unittest.TestCase):
             self.assertEqual(code, 0, errors)
             repo = SqliteRepository(self.path)
             try:
-                Dispatcher(repo, {"webhook.deliver": handler}, consumer="sink").run_once()
+                Dispatcher(
+                    repo, {"webhook.deliver": handler}, consumer="sink",
+                    tenant_id="a").run_once()
             finally:
                 repo.close()
         # The offset, not the replay, is what prevents a second side effect.
@@ -730,6 +866,7 @@ elif mode == "commit":
 else:
     seed()
     Dispatcher(repo, {"webhook.deliver": effect}, consumer="sink",
+               tenant_id="default",
                atomic=True, lease_seconds=1.0).run_once()
 """
 
@@ -760,7 +897,8 @@ class AtomicDispatchCrashTests(unittest.TestCase):
                 {"type": "effect.applied", "payload": {"event_id": event["id"]}})
 
         dispatcher = Dispatcher(
-            repo, {"webhook.deliver": effect}, consumer="sink", atomic=True,
+            repo, {"webhook.deliver": effect}, consumer="sink",
+            tenant_id="default", atomic=True,
             lease_seconds=60.0, now=lambda: time.time() + 120.0)
         first = dispatcher.run_once()
         second = dispatcher.run_once()
@@ -801,7 +939,8 @@ class AtomicDispatchCrashTests(unittest.TestCase):
             raise RuntimeError("boom")
 
         dispatcher = Dispatcher(
-            repo, {"webhook.deliver": boom}, consumer="c", atomic=True,
+            repo, {"webhook.deliver": boom}, consumer="c",
+            tenant_id="default", atomic=True,
             now=lambda: 100.0)
         self.assertEqual(dispatcher.run_once(), 0)
         self.assertEqual(repo.list_events(event_type="effect.applied", limit=10), [])
@@ -827,7 +966,7 @@ dispatcher = Dispatcher(repo, {"webhook.deliver": effect}, consumer="sink",
 deadline = time.time() + 60
 while time.time() < deadline:
     dispatcher.run_once()
-    if not repo.list_outbox_events(limit=1):
+    if not repo.list_outbox_events(limit=1, tenant_id="shared"):
         break
     time.sleep(0.01)
 repo.close()
@@ -869,7 +1008,8 @@ class TwoProcessSqliteClaimTests(unittest.TestCase):
             # Every event delivered, none delivered twice, and the queue drained.
             self.assertEqual(len(delivered), len(ids))
             self.assertEqual(set(delivered), ids)
-            self.assertEqual(repo.list_outbox_events(limit=50), [])
+            self.assertEqual(
+                repo.list_outbox_events(limit=50, tenant_id="shared"), [])
         finally:
             repo.close()
 

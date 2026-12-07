@@ -865,6 +865,7 @@ def _events(args: argparse.Namespace) -> int:
                         limit=args.limit, dead_letter=args.action == "dlq",
                         max_attempts=_outbox_cap(getattr(args, "max_attempts", None)),
                         tenant_id=getattr(args, "tenant", None),
+                        all_tenants=getattr(args, "tenant", None) is None,
                         event_type=getattr(args, "event_type", None),
                         since=since)
                 except BadRequest as error:
@@ -923,7 +924,16 @@ def _events(args: argparse.Namespace) -> int:
 
     # Dispatch: the handler map must be the one the server would run. Claiming
     # with no handlers would fail every event and burn the outbox into the DLQ,
-    # so refuse before the first claim instead.
+    # so refuse before the first claim instead. A dispatcher is tenant-bound by
+    # construction, so a production dispatch without a tenant is refused too:
+    # otherwise one handler would receive every tenant's events.
+    tenant = str(getattr(args, "tenant", None) or "").strip()
+    if not tenant:
+        print(
+            "error: events dispatch requires --tenant (tenant_required)",
+            file=sys.stderr,
+        )
+        return 2
     app = build_app(config)
     try:
         target = getattr(args, "handlers", None)
@@ -943,7 +953,8 @@ def _events(args: argparse.Namespace) -> int:
         from .outbox import Dispatcher
 
         delivered = Dispatcher(
-            app.repo, handlers, consumer="cli", batch=args.limit,
+            app.repo, handlers, consumer="cli", tenant_id=tenant,
+            batch=args.limit,
             max_attempts=_outbox_cap(getattr(args, "max_attempts", None)),
         ).run_once()
         print(json.dumps({"delivered": delivered}) if args.json else delivered)
@@ -2651,6 +2662,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 help="only events that occurred at or after this time",
             )
         if action == "dispatch":
+            action_parser.add_argument(
+                "--tenant", default=None,
+                help="required: deliver only this tenant's events (tenant_required)",
+            )
             action_parser.add_argument(
                 "--handlers", default=None, metavar="MODULE:ATTRIBUTE",
                 help="override the handler map (default: the app registry)",

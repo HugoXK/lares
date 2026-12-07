@@ -49,6 +49,7 @@ from .repository import (
     _normalize_turn_trace,
     _normalize_usage_record,
     _outbox_event_type,
+    _outbox_list_tenant,
     _outbox_since,
     _outbox_tenant,
     _usage_bucket,
@@ -1325,13 +1326,11 @@ class PostgresRepository(SqliteRepository):
             "SELECT id FROM outbox WHERE published_at IS NULL "
             "AND available_at <= %s AND (lease_expires_at IS NULL "
             "OR lease_expires_at <= %s) "
-            + ("AND tenant_id = %s " if tenant is not None else "")
+            "AND tenant_id = %s "
             + ("AND attempts < %s " if cap is not None else "")
             + "ORDER BY available_at, id LIMIT %s FOR UPDATE SKIP LOCKED) RETURNING *")
         params: List[Any] = [str(consumer), current,
-                             current + float(lease_seconds), current, current]
-        if tenant is not None:
-            params.append(tenant)
+                             current + float(lease_seconds), current, current, tenant]
         if cap is not None:
             params.append(cap)
         params.append(max(0, int(limit)))
@@ -1391,12 +1390,10 @@ class PostgresRepository(SqliteRepository):
         sql = (
             "UPDATE outbox SET attempts = 0, last_error = NULL, "
             "available_at = %s, locked_by = NULL, locked_at = NULL, "
-            "lease_expires_at = NULL WHERE id = %s AND published_at IS NULL"
+            "lease_expires_at = NULL WHERE id = %s AND published_at IS NULL "
+            "AND tenant_id = %s"
         )
-        params: List[Any] = [current, str(event_id)]
-        if tenant is not None:
-            sql += " AND tenant_id = %s"
-            params.append(tenant)
+        params: List[Any] = [current, str(event_id), tenant]
         return self._execute_count(sql, tuple(params)) > 0
 
     def replay_outbox_events(self, *, since: Optional[float] = None,
@@ -1407,11 +1404,8 @@ class PostgresRepository(SqliteRepository):
         wanted_type = _outbox_event_type(event_type)
         stamp = _outbox_since(since)
         current = time.time() if now is None else float(now)
-        sql = "SELECT id FROM outbox WHERE published_at IS NULL"
-        params: List[Any] = []
-        if tenant is not None:
-            sql += " AND tenant_id = %s"
-            params.append(tenant)
+        sql = "SELECT id FROM outbox WHERE published_at IS NULL AND tenant_id = %s"
+        params: List[Any] = [tenant]
         if wanted_type is not None:
             sql += " AND type = %s"
             params.append(wanted_type)
@@ -1435,8 +1429,9 @@ class PostgresRepository(SqliteRepository):
     def list_outbox_events(self, *, limit: int = 50, dead_letter: bool = False,
                            max_attempts: int = 5, tenant_id: Optional[str] = None,
                            event_type: Optional[str] = None,
-                           since: Optional[float] = None) -> List[Dict[str, Any]]:
-        tenant = _outbox_tenant(tenant_id)
+                           since: Optional[float] = None,
+                           all_tenants: bool = False) -> List[Dict[str, Any]]:
+        tenant = _outbox_list_tenant(tenant_id, all_tenants)
         wanted_type = _outbox_event_type(event_type)
         stamp = _outbox_since(since)
         sql = "SELECT * FROM outbox WHERE published_at IS NULL"
