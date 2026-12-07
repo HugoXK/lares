@@ -509,11 +509,14 @@ class OutboxDispatchCliTests(unittest.TestCase):
         finally:
             repository.close()
 
-    def _dispatch(self, *extra):
+    def _dispatch(self, *extra, tenant="default"):
         out, err = io.StringIO(), io.StringIO()
+        argv = ["events", "dispatch", *extra]
+        if tenant is not None:
+            argv += ["--tenant", tenant]
         with patch.dict(os.environ, self.env, clear=False), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cli.main(["events", "dispatch", *extra])
+            code = cli.main(argv)
         return code, out.getvalue(), err.getvalue()
 
     def test_refuses_without_handlers_with_a_named_message(self):
@@ -526,6 +529,19 @@ class OutboxDispatchCliTests(unittest.TestCase):
         self.assertEqual(code, 1, out + err)
         self.assertEqual(out, "")
         self.assertIn("no handlers registered; refusing to claim outbox events", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_unscoped_dispatch_is_refused_even_when_handlers_exist(self):
+        self._seed()
+
+        with patch.object(
+            App, "outbox_handlers", return_value={"outbox.test": lambda _row: None}
+        ):
+            code, out, err = self._dispatch(tenant=None)
+
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("tenant_required", err)
         self.assertNotIn("Traceback", err)
 
     def test_invalid_handlers_target_exits_2(self):

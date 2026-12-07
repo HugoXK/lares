@@ -845,16 +845,29 @@ def _events(args: argparse.Namespace) -> int:
     from .config import Config
     from .errors import BadRequest
     from .factory import build_app, build_repository
+    from .usage_report import parse_window
 
     config = Config.from_env()
     if args.action in ("list", "dlq", "replay"):
         repository = build_repository(config)
         try:
+            try:
+                since = parse_window(getattr(args, "since", None))
+            except BadRequest as error:
+                if args.json:
+                    print(json.dumps({"error": str(error)}))
+                else:
+                    print("error: " + str(error), file=sys.stderr)
+                return 2
             if args.action in ("list", "dlq"):
                 try:
                     rows = repository.list_outbox_events(
                         limit=args.limit, dead_letter=args.action == "dlq",
-                        max_attempts=_outbox_cap(getattr(args, "max_attempts", None)))
+                        max_attempts=_outbox_cap(getattr(args, "max_attempts", None)),
+                        tenant_id=getattr(args, "tenant", None),
+                        all_tenants=getattr(args, "tenant", None) is None,
+                        event_type=getattr(args, "event_type", None),
+                        since=since)
                 except BadRequest as error:
                     if args.json:
                         print(json.dumps({"error": str(error)}))
@@ -870,12 +883,39 @@ def _events(args: argparse.Namespace) -> int:
                             row.get("last_error") or "-"))
                 return 0
             ids = list(args.ids) + list(args.id or [])
-            if not ids:
-                print("error: events replay needs at least one event id",
-                      file=sys.stderr)
+            tenant = getattr(args, "tenant", None)
+            event_type = getattr(args, "event_type", None)
+            if ids and (tenant is not None or event_type is not None
+                        or since is not None):
+                print(
+                    "error: events replay takes ids or filters, not both",
+                    file=sys.stderr,
+                )
                 return 2
-            replayed = [i for i in ids if repository.replay_outbox_event(i)]
-            unknown = [i for i in ids if i not in replayed]
+            if not ids:
+                if tenant is None and event_type is None and since is None:
+                    print(
+                        "error: events replay needs at least one event id or a filter",
+                        file=sys.stderr,
+                    )
+                    return 2
+                try:
+                    replayed = repository.replay_outbox_events(
+                        since=since, event_type=event_type, tenant_id=tenant,
+                        limit=args.limit)
+                except BadRequest as error:
+                    print("error: " + str(error), file=sys.stderr)
+                    return 2
+                unknown = []
+            else:
+                try:
+                    replayed = [
+                        i for i in ids
+                        if repository.replay_outbox_event(i, tenant_id=tenant)]
+                except BadRequest as error:
+                    print("error: " + str(error), file=sys.stderr)
+                    return 2
+                unknown = [i for i in ids if i not in replayed]
             print(json.dumps({"replayed": replayed, "unknown": unknown})
                   if args.json else {"replayed": len(replayed), "unknown": unknown})
             return 1 if unknown else 0
@@ -884,7 +924,16 @@ def _events(args: argparse.Namespace) -> int:
 
     # Dispatch: the handler map must be the one the server would run. Claiming
     # with no handlers would fail every event and burn the outbox into the DLQ,
-    # so refuse before the first claim instead.
+    # so refuse before the first claim instead. A dispatcher is tenant-bound by
+    # construction, so a production dispatch without a tenant is refused too:
+    # otherwise one handler would receive every tenant's events.
+    tenant = str(getattr(args, "tenant", None) or "").strip()
+    if not tenant:
+        print(
+            "error: events dispatch requires --tenant (tenant_required)",
+            file=sys.stderr,
+        )
+        return 2
     app = build_app(config)
     try:
         target = getattr(args, "handlers", None)
@@ -904,7 +953,8 @@ def _events(args: argparse.Namespace) -> int:
         from .outbox import Dispatcher
 
         delivered = Dispatcher(
-            app.repo, handlers, consumer="cli", batch=args.limit,
+            app.repo, handlers, consumer="cli", tenant_id=tenant,
+            batch=args.limit,
             max_attempts=_outbox_cap(getattr(args, "max_attempts", None)),
         ).run_once()
         print(json.dumps({"delivered": delivered}) if args.json else delivered)
@@ -2609,7 +2659,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action_parser = events_sub.add_parser(action, help=action_help)
         action_parser.add_argument("--limit", type=int, default=50)
         action_parser.add_argument("--json", action="store_true")
+        if action in ("list", "dlq"):
+            action_parser.add_argument(
+                "--tenant", default=None,
+                help="only events for this tenant",
+            )
+            action_parser.add_argument(
+                "--type", default=None, dest="event_type",
+                help="only events of this type",
+            )
+            action_parser.add_argument(
+                "--since", default=None, metavar="WHEN",
+                help="only events that occurred at or after this time",
+            )
         if action == "dispatch":
+            action_parser.add_argument(
+                "--tenant", default=None,
+                help="required: deliver only this tenant's events (tenant_required)",
+            )
             action_parser.add_argument(
                 "--handlers", default=None, metavar="MODULE:ATTRIBUTE",
                 help="override the handler map (default: the app registry)",
@@ -2622,9 +2689,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
     replay_parser = events_sub.add_parser("replay", help="re-deliver selected events")
     replay_parser.add_argument("ids", nargs="*")
+    replay_parser.add_argument("--limit", type=int, default=50)
     replay_parser.add_argument(
         "--id", action="append", default=None, metavar="EVENT_ID",
         help="event id to re-deliver; repeatable, and mixes with positional ids",
+    )
+    replay_parser.add_argument(
+        "--tenant", default=None, help="only events for this tenant",
+    )
+    replay_parser.add_argument(
+        "--type", default=None, dest="event_type",
+        help="only events of this type",
+    )
+    replay_parser.add_argument(
+        "--since", default=None, metavar="WHEN",
+        help="only events that occurred at or after this time",
     )
     replay_parser.add_argument("--json", action="store_true")
 
