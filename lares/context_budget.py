@@ -265,6 +265,8 @@ def sections_from_turn(
     user_text: str = "",
     summary_tokens: int = 0,
     history_tokens: int = 0,
+    max_item_tokens: Optional[int] = None,
+    collapse_duplicates: bool = True,
 ) -> List[Section]:
     """Build the canonical section list from a turn's parts.
 
@@ -274,6 +276,18 @@ def sections_from_turn(
     token charged, so a much longer recent turn can still lose to a short older
     one. The caller owns retrieval and formatting; this function only names what
     may be spent.
+
+    ``max_item_tokens`` caps every relic at that many tokens (``Section.
+    max_tokens``), so ``plan()`` truncates one oversized memory instead of
+    spending the budget on text that cannot be used whole. A capped relic is not
+    ``compressible``: it is shortened, not summarised. ``None`` leaves relics
+    uncapped, which is today's shape.
+
+    ``collapse_duplicates`` keeps one relic per ``text.strip()`` — the
+    highest-utility copy, ties to the earliest position — so the same text is
+    charged once. Collapsed copies never reach ``plan()``, which is what keeps
+    ``Allocation.dropped_ids`` naming exactly the ids the allocator refused and
+    not ids that were never candidates.
     """
 
     sections: List[Section] = [
@@ -292,14 +306,28 @@ def sections_from_turn(
                 max_tokens=summary_tokens or None,
             )
         )
-    for index, (memory_id, text, utility) in enumerate(relics):
+    indexed: List[Tuple[int, str, str, float]] = [
+        (index, memory_id, text, float(utility))
+        for index, (memory_id, text, utility) in enumerate(relics)
+    ]
+    if collapse_duplicates:
+        best: Dict[str, Tuple[int, str, str, float]] = {}
+        for entry in indexed:
+            key = entry[2].strip()
+            current = best.get(key)
+            # Strictly greater, so a tie keeps the earlier copy.
+            if current is None or entry[3] > current[3]:
+                best[key] = entry
+        indexed = sorted(best.values())
+    for index, memory_id, text, utility in indexed:
         sections.append(
             Section(
                 name=f"relics:{index:04d}:{memory_id}",
                 text=text,
-                utility=float(utility),
+                utility=utility,
                 droppable=True,
                 item_id=memory_id,
+                max_tokens=max_item_tokens,
             )
         )
     for index, (role, text) in enumerate(history):

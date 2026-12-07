@@ -45,6 +45,78 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(estimate_tokens("abcdefgh", calibration=0.5), 1)
 
 
+class RelicShapingTests(unittest.TestCase):
+    """#521: cap one oversized relic, and charge duplicate text once."""
+
+    def test_one_huge_relic_is_capped_and_still_ranked(self):
+        huge = "- ledger note " * 200  # ~700 tokens: more than the whole budget
+        sections = sections_from_turn(
+            system_text="You are Aurelia.",
+            relics=[("m-huge", huge, 0.9), ("m-small", "- the cat is Miso", 0.4)],
+            user_text="hi",
+            max_item_tokens=40,
+        )
+        allocation = plan(sections, 80)
+        rows = {row["name"]: row for row in allocation.sections}
+        huge_row = rows["relics:0000:m-huge"]
+        # Capped, not silently dropped: the huge memory still reaches the prompt.
+        self.assertFalse(huge_row["dropped"])
+        self.assertTrue(huge_row["truncated"])
+        self.assertLessEqual(huge_row["tokens"], 40)
+        self.assertIn("relics:0000:m-huge", allocation.compressed)
+        # And it no longer eats the room the other relic needs.
+        self.assertFalse(rows["relics:0001:m-small"]["dropped"])
+        self.assertLessEqual(allocation.tokens_used, allocation.budget)
+
+    def test_the_cap_is_opt_in_so_the_default_shape_is_unchanged(self):
+        sections = sections_from_turn(
+            system_text="s",
+            relics=[("m-a", "- a" * 50, 0.9)],
+            user_text="u",
+        )
+        relics = [section for section in sections if section.name.startswith("relics:")]
+        self.assertEqual([section.max_tokens for section in relics], [None])
+        self.assertFalse(any(section.compressible for section in relics))
+
+    def test_duplicate_relic_text_is_charged_once(self):
+        text = "- the keeper adopted a cat named Miso"
+        parts = dict(
+            system_text="s",
+            user_text="u",
+            relics=[("m-a", text, 0.5), ("m-b", "  " + text + "  ", 0.9)],
+        )
+        sections = sections_from_turn(**parts)
+        relics = [section for section in sections if section.name.startswith("relics:")]
+        # Same text once whitespace is stripped: the highest-utility copy wins.
+        self.assertEqual([section.item_id for section in relics], ["m-b"])
+        self.assertEqual(relics[0].utility, 0.9)
+        alone = sections_from_turn(
+            system_text="s", user_text="u",
+            relics=[("m-b", "  " + text + "  ", 0.9)],
+        )
+        self.assertEqual(plan(sections, 1000).tokens_used, plan(alone, 1000).tokens_used)
+
+        # A tie keeps the earliest position, so the choice is deterministic.
+        tied = sections_from_turn(
+            system_text="s", user_text="u",
+            relics=[("first", text, 0.5), ("second", text, 0.5)],
+        )
+        self.assertEqual(
+            [section.item_id for section in tied if section.name.startswith("relics:")],
+            ["first"],
+        )
+        # And the caller can turn the collapse off.
+        kept = sections_from_turn(
+            system_text="s", user_text="u",
+            relics=[("first", text, 0.5), ("second", text, 0.5)],
+            collapse_duplicates=False,
+        )
+        self.assertEqual(
+            [section.item_id for section in kept if section.name.startswith("relics:")],
+            ["first", "second"],
+        )
+
+
 class PlanTests(unittest.TestCase):
     def test_protected_sections_survive_a_tiny_budget(self):
         allocation = plan(turn(), 1)
