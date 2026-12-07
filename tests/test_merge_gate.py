@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts.merge_gate import collect, evaluate, main, security_state
+from scripts.merge_gate import TRUST_ROOT, collect, evaluate, load_policy, main, security_state
 
 HEAD = "a" * 40
 OTHER = "b" * 40
@@ -32,13 +32,16 @@ def comment(body, at="2026-01-01T00:00:00Z", login="owner", assoc="OWNER"):
 
 
 def payloads(labels=(), reviews=(), comments=(), draft=False, merged=False,
-             head_at="2026-01-01T00:00:00Z"):
+             head_at="2026-01-01T00:00:00Z", files=(), changed_files=None):
+    if changed_files is None:
+        changed_files = len(files)
     return {
         "/repos/o/r/pulls/7": {
             "head": {"sha": HEAD},
             "labels": [{"name": n} for n in labels],
             "draft": draft,
             "merged": merged,
+            "changed_files": changed_files,
         },
         "/repos/o/r/commits/" + HEAD: {
             "sha": HEAD,
@@ -46,6 +49,7 @@ def payloads(labels=(), reviews=(), comments=(), draft=False, merged=False,
         },
         "/repos/o/r/pulls/7/reviews": list(reviews),
         "/repos/o/r/issues/7/comments": list(comments),
+        "/repos/o/r/pulls/7/files": list(files),
     }
 
 
@@ -66,7 +70,9 @@ def two_seat_policy(directory):
     count instead of inheriting whatever the repo currently says.
     """
     path = pathlib.Path(directory) / "two-seat-policy.json"
-    path.write_text(json.dumps({"t3Seats": 2}), encoding="utf-8")
+    # #532: two seats need two reviewer logins in the same policy file.
+    path.write_text(json.dumps(
+        {"t3Seats": 2, "reviewers": ["HugoXK-bot", "Lares Review 2"]}), encoding="utf-8")
     return path
 
 
@@ -216,6 +222,7 @@ class MergeGateRuleTests(unittest.TestCase):
             "/repos/o/r/pulls/7": {},
             "/repos/o/r/pulls/7/reviews": [],
             "/repos/o/r/issues/7/comments": [],
+            "/repos/o/r/pulls/7/files": [],
         }
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -905,6 +912,137 @@ class TamperedGateCopyTests(unittest.TestCase):
         self.assertIn("MERGE-GATE PASS", runs["pr"].stdout)
         self.assertEqual(runs["base"].returncode, 1)
         self.assertIn("FAIL R0 config: GITHUB_TOKEN is not set", runs["base"].stdout)
+
+
+TRUST_PATHS = (
+    ".github/agent/review-policy.json",
+    "scripts/merge_gate.py",
+    ".github/workflows/merge-gate.yml",
+)
+
+TRUST_LABELS = ("risk:T2", "state:merge-ready", "area:core")
+
+
+def touched(*names):
+    """The files payload the API returns for a pull request touching ``names``."""
+    return [{"filename": name, "status": "modified", "additions": 3, "deletions": 1}
+            for name in names]
+
+
+class TrustRootTests(unittest.TestCase):
+    """#532: the gate's own trust root is R2-sensitive at every area:*."""
+
+    def gate(self, labels, files=(), comments=(), changed_files=None):
+        data = payloads(labels=labels, files=files, comments=comments,
+                        reviews=[review("alice", "APPROVED")],
+                        changed_files=changed_files)
+        return evaluate(*collect(lambda path: data[path], "o/r", 7))
+
+    @staticmethod
+    def r2(result):
+        return [row for row in result if row[1] == "R2 security"][0]
+
+    def test_the_trust_root_is_the_three_gate_paths(self):
+        # The list lives in the script, so the base copy decides it (#532).
+        self.assertEqual(set(TRUST_ROOT), set(TRUST_PATHS))
+
+    def test_each_trust_path_needs_a_clearance_at_t2(self):
+        for path in TRUST_PATHS:
+            with self.subTest(path=path):
+                result = self.gate(TRUST_LABELS, files=touched(path))
+                self.assertFalse(status(result)["R2 security"])
+                self.assertIn("trust root", self.r2(result)[2])
+
+    def test_each_trust_path_passes_with_a_head_bound_clearance(self):
+        clearance = comment(f"Security: no blocker at {HEAD}", login="sec", assoc="MEMBER")
+        for path in TRUST_PATHS:
+            with self.subTest(path=path):
+                rc, out = run_main(labels=TRUST_LABELS, files=touched(path),
+                                   reviews=[review("alice", "APPROVED")],
+                                   comments=[clearance])
+                self.assertEqual(rc, 0, out)
+                self.assertIn("PASS R2 security: explicit Security: clearance at the head "
+                              "(the trust root (#532))", out)
+
+    def test_the_gate_prints_the_missing_clearance_for_a_trust_path(self):
+        rc, out = run_main(labels=TRUST_LABELS,
+                           files=touched("scripts/merge_gate.py"),
+                           reviews=[review("alice", "APPROVED")])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL R2 security: no explicit, un-voided Security: clearance "
+                      "at the head (the trust root (#532))", out)
+
+    def test_a_clearance_at_another_sha_does_not_clear_the_trust_root(self):
+        result = self.gate(TRUST_LABELS, files=touched("scripts/merge_gate.py"),
+                           comments=[comment(f"Security: no blocker at {OTHER}",
+                                             login="sec", assoc="MEMBER")])
+        self.assertFalse(status(result)["R2 security"])
+
+    def test_a_non_trust_t2_path_keeps_n_a(self):
+        result = self.gate(TRUST_LABELS, files=touched("lares/context_budget.py"))
+        self.assertTrue(status(result)["R2 security"])
+        self.assertEqual(self.r2(result)[2], "n/a (not T3 + sensitive area)")
+
+    def test_a_rename_through_the_trust_root_is_touched(self):
+        # #535: both sides of a rename count, so a move out or into the trust
+        # root cannot hide a rewrite behind an unrelated filename.
+        for previous, name in (("scripts/merge_gate.py", "moved.py"),
+                               ("moved.py", "scripts/merge_gate.py")):
+            with self.subTest(previous=previous):
+                files = [{"filename": name, "previous_filename": previous,
+                          "status": "renamed"}]
+                self.assertFalse(status(self.gate(TRUST_LABELS, files=files))["R2 security"])
+
+    def test_a_truncated_files_payload_fails_closed(self):
+        # #535: a payload shorter than the PR's own changed_files is a prefix.
+        with self.assertRaisesRegex(ValueError, "touched set is incomplete"):
+            self.gate(TRUST_LABELS, files=touched("moved.py"), changed_files=2)
+
+    def test_the_files_cap_fails_closed(self):
+        # #535: the files endpoint stops at 3000; a payload at the cap is a
+        # prefix, so the gate must not certify it.
+        files = [{"filename": f"f{index}.py"} for index in range(3000)]
+        with self.assertRaisesRegex(ValueError, "3000-file API cap"):
+            self.gate(TRUST_LABELS, files=files)
+
+
+class T3SeatsReviewerTests(unittest.TestCase):
+    """#532: raising t3Seats needs a reviewer login per seat in the same file."""
+
+    def policy(self, data):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = pathlib.Path(tmp.name, "review-policy.json")
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def gate(self, path):
+        data = payloads(labels=T3, reviews=two_seats(), comments=[owner_row()])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--repo", "o/r", "--pr", "7", "--policy", str(path)],
+                      fetcher=lambda item: data[item])
+        return rc, out.getvalue()
+
+    def test_two_seats_without_a_second_reviewer_is_refused(self):
+        path = self.policy({"t3Seats": 2, "reviewers": ["HugoXK-bot"]})
+        with self.assertRaises(ValueError) as caught:
+            load_policy(str(path), required=True)
+        self.assertIn("t3Seats 2 needs 2 reviewer logins in reviewers (found 1)",
+                      str(caught.exception))
+        rc, out = self.gate(path)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL R0 input: policy", out)
+
+    def test_two_seats_with_a_second_reviewer_is_accepted(self):
+        rc, out = self.gate(self.policy(
+            {"t3Seats": 2, "reviewers": ["HugoXK-bot", "Lares Review 2"]}))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS R1 seats: 2 distinct authorised APPROVED at head (need 2)", out)
+
+    def test_the_shipped_policy_still_loads(self):
+        policy = load_policy(str(ROOT / ".github/agent/review-policy.json"), required=True)
+        self.assertEqual(policy["t3Seats"], 1)
 
 
 if __name__ == "__main__":
