@@ -168,10 +168,13 @@ class GateBitesTests(unittest.TestCase):
             "memory_recall insufficient-n (answered=8", run.stdout)
         self.assertNotIn("< 0.600", run.stdout)
 
-    def test_the_shipped_fixture_passes_because_it_is_insufficient_n(self):
+    def test_the_shipped_fixture_now_clears_the_floor_on_its_own(self):
+        # #260: the shipped corpus grew from 11 rows to 300+, so the floor bites
+        # on real numbers instead of being exempted by insufficient-n.
         run = _calibrate(FIXTURES, "--min-kappa", "0.6")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("memory_recall insufficient-n (answered=4", run.stdout)
+        self.assertRegex(run.stdout, r"memory_recall\s+kappa \+0\.\d{3}")
+        self.assertNotIn("memory_recall insufficient-n", run.stdout)
         self.assertNotIn("< 0.600", run.stdout)
 
     def test_the_floor_is_opt_in_so_plain_calibrate_still_reports(self):
