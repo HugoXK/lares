@@ -10,9 +10,20 @@ from unittest import mock
 
 from lares.cli import main
 from lares.observability import JsonFormatter, log_event
-from lares.pii import _valid_cn_id, detect, redact, scan_lines, scan_records
+from lares.pii import (
+    _valid_cn_id,
+    detect,
+    evaluate_corpora,
+    redact,
+    scan_lines,
+    scan_records,
+)
 from lares.repository import InMemoryRepository, SqliteRepository
 from lares.tracing import TraceCollector
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+POSITIVE = os.path.join(HERE, "fixtures", "pii_positive.jsonl")
+BENIGN = os.path.join(HERE, "fixtures", "pii_benign.jsonl")
 
 CANARIES = {
     "email": "canary@example.com",
@@ -99,6 +110,15 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(exports, text)
         with self.assertRaises(ValueError):
             redact(text, "no-such-surface")
+
+    def test_committed_corpora_meet_recall_and_false_positive_floors(self):
+        report = evaluate_corpora(POSITIVE, BENIGN)
+        self.assertTrue(report["recall_ok"], report["recall"])
+        self.assertTrue(report["fpr_ok"], report)
+        for pii_class, value in report["recall"].items():
+            self.assertGreaterEqual(value, 0.95, pii_class)
+        self.assertLess(report["fpr"], 0.02)
+        self.assertGreater(report["benign"], 0)
 
 
 class LogRedactionTests(unittest.TestCase):
@@ -211,6 +231,36 @@ class AuditCliTests(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertIn("1 residual", out)
         self.assertIn("email 1", out)
+
+    def test_corpus_scan_prints_recall_and_fpr(self):
+        code, out, err = self._run(
+            [
+                "audit",
+                "pii",
+                "--corpus",
+                "--positive",
+                POSITIVE,
+                "--benign",
+                BENIGN,
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertTrue(report["recall_ok"])
+        self.assertTrue(report["fpr_ok"])
+        self.assertEqual(report["false_positives"], 0)
+        self.assertEqual(
+            set(report["recall"]),
+            {"email", "phone", "card", "gov_id", "iban"},
+        )
+
+        code, out, _ = self._run(
+            ["audit", "pii", "--corpus", "--positive", POSITIVE, "--benign", BENIGN]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("recall email", out)
+        self.assertIn("fpr", out)
 
     def test_traces_scan_reads_stored_turn_traces(self):
         with tempfile.TemporaryDirectory() as tmp:

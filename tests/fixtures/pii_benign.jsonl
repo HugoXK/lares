@@ -1,0 +1,60 @@
+{"text": "order ORD-20241123-0001 shipped"}
+{"text": "PO 2026 001 42 approved"}
+{"text": "invoice INV/2026/000123 due"}
+{"text": "fictional number (555) 010-0199"}
+{"text": "fictional number 555-0142"}
+{"text": "fictional number 1-555-0100"}
+{"text": "call the 555 exchange, not a real line"}
+{"text": "2026-12-08T12:34:56Z"}
+{"text": "2026-12-08 12:34:56.789"}
+{"text": "started at 2026-12-08 and ended 2026-12-09"}
+{"text": "1999-01-01 is the epoch-ish date"}
+{"text": "epoch 1765194000 seconds"}
+{"text": "epoch 1765194000123 milliseconds"}
+{"text": "epoch 1765194000123456 microseconds"}
+{"text": "uuid 123e4567-e89b-12d3-a456-426614174000"}
+{"text": "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}
+{"text": "git commit 06d1887aec06c0ff1e13e7d0a92d1a0f4f4d6a10"}
+{"text": "IPv4 192.168.1.10 and 10.0.0.1"}
+{"text": "IPv6 2001:0db8:85a3:0000:0000:8a2e:0370:7334"}
+{"text": "version v1.2.3 on Python 3.13.0"}
+{"text": "price $1,234.56 before tax"}
+{"text": "price EUR 99.00"}
+{"text": "coordinates 37.7749,-122.4194"}
+{"text": "near card 4111 1111 1111 1112 fails luhn"}
+{"text": "near card 5500-0000-0000-0005 fails luhn"}
+{"text": "loyalty card 0000 0000 0000 0000"}
+{"text": "invalid ssn 000-12-3456"}
+{"text": "invalid ssn 666-12-3456"}
+{"text": "invalid ssn 900-12-3456"}
+{"text": "invalid ssn 123-00-6789"}
+{"text": "tracking 9400111899223197428490"}
+{"text": "tracking 1Z999AA10123456784"}
+{"text": "build 20241208.123456"}
+{"text": "semver 2.0.0-rc.1+build.5"}
+{"text": "ratio 1234567890/9876543210"}
+{"text": "port 8080 and 5432"}
+{"text": "HTTP 404 at 2026-12-08T12:34:56Z"}
+{"text": "request req_ab12cd34ef56"}
+{"text": "conversation conv_423730561100"}
+{"text": "message id msg_0011223344556677"}
+{"text": "tenant default and user u1"}
+{"text": "currency USD amount 42"}
+{"text": "temperature 37.2 C"}
+{"text": "latency 12.345 ms"}
+{"text": "throughput 1000 rps"}
+{"text": "checksum 0xdeadbeef"}
+{"text": "base64 aGVsbG8gd29ybGQ="}
+{"text": "IBAN-like GB00WEST12345698765432 has a bad check"}
+{"text": "IBAN-like XX12ABCDEFGHIJKLMNOP has no country"}
+{"text": "code AB12CD34EF56GH78"}
+{"text": "filename report-2026-12-08.csv"}
+{"text": "row 42 column 7"}
+{"text": "line 99 of 120"}
+{"text": "score 99.95 percentile"}
+{"text": "discount 20 percent"}
+{"text": "order 12345678901234567890 is too long for a card"}
+{"text": "serial 1234-5678-9012-3456-7890"}
+{"text": "zip 94107 and postcode SW1A 1AA"}
+{"text": "fictional 555 0199 with spaces"}
+{"text": "invoice total 1234567890123 cents"}

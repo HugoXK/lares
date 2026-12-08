@@ -1660,20 +1660,24 @@ def _audit_traces(args: argparse.Namespace) -> int:
 
 
 def _audit_pii(args: argparse.Namespace) -> int:
-    """Post-hoc residual-PII scan over emitted logs or stored turn traces."""
+    """Post-hoc residual-PII scan over logs, traces, or the committed corpora."""
 
     from .errors import BadRequest
-    from .pii import scan_lines, scan_records
+    from .pii import evaluate_corpora, scan_lines, scan_records
     from .usage_report import parse_window
 
     try:
         since = parse_window(getattr(args, "since", None))
-        if args.surface == "logs":
+        if getattr(args, "corpus", False):
+            report = evaluate_corpora(args.positive, args.benign)
+            report["surface"] = "corpus"
+        elif args.surface == "logs":
             if args.input and args.input != "-":
                 with open(args.input, "r", encoding="utf-8") as handle:
                     report = scan_lines(handle, since=since)
             else:
                 report = scan_lines(sys.stdin, since=since)
+            report["surface"] = "logs"
         elif args.surface == "traces":
             from .config import Config
             from .factory import build_repository
@@ -1686,16 +1690,43 @@ def _audit_pii(args: argparse.Namespace) -> int:
             finally:
                 repository.close()
             report = scan_records(rows)
+            report["surface"] = "traces"
         else:
-            raise BadRequest("--surface must be logs or traces")
+            raise BadRequest("--surface is required unless --corpus is set")
     except (BadRequest, OSError, ValueError) as error:
         print("error: " + str(error), file=sys.stderr)
         return 2
-    report["surface"] = args.surface
     report["since"] = since
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
-        return 0 if report["total"] == 0 else 1
+        return 0 if _pii_report_ok(report) else 1
+
+    if report["surface"] == "corpus":
+        print(
+            "pii corpus: %d positives, %d benign"
+            % (report["positives"], report["benign"])
+        )
+        for pii_class, value in report["recall"].items():
+            print(
+                "  recall %-8s %.3f (floor %.2f) %s"
+                % (
+                    pii_class,
+                    value,
+                    report["recall_floor"],
+                    "ok" if value >= report["recall_floor"] else "FAIL",
+                )
+            )
+        print(
+            "  fpr      %.4f (%d/%d, ceiling %.2f) %s"
+            % (
+                report["fpr"],
+                report["false_positives"],
+                report["benign"],
+                report["fpr_ceiling"],
+                "ok" if report["fpr_ok"] else "FAIL",
+            )
+        )
+        return 0 if _pii_report_ok(report) else 1
 
     print(
         "pii audit %s: %d records, %d residual"
@@ -1704,6 +1735,12 @@ def _audit_pii(args: argparse.Namespace) -> int:
     for pii_class, count in report["residual"].items():
         print("  %s %d" % (pii_class, count))
     return 0 if report["total"] == 0 else 1
+
+
+def _pii_report_ok(report: Dict[str, Any]) -> bool:
+    if report.get("surface") == "corpus":
+        return bool(report.get("recall_ok")) and bool(report.get("fpr_ok"))
+    return int(report.get("total") or 0) == 0
 
 
 def _audit_writes(args: argparse.Namespace) -> int:
@@ -3216,7 +3253,7 @@ def build_parser() -> argparse.ArgumentParser:
         "pii", help="post-hoc residual-PII scan over emitted logs or turn traces"
     )
     audit_pii_parser.add_argument(
-        "--surface", choices=("logs", "traces"), required=True,
+        "--surface", choices=("logs", "traces"), default=None,
         help="scan emitted log records (JSONL) or stored turn traces",
     )
     audit_pii_parser.add_argument(
@@ -3228,6 +3265,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
     )
     audit_pii_parser.add_argument("--limit", type=int, default=1000)
+    audit_pii_parser.add_argument(
+        "--corpus", action="store_true",
+        help="print per-class recall and false-positive rate on the fixtures",
+    )
+    audit_pii_parser.add_argument(
+        "--positive", default="tests/fixtures/pii_positive.jsonl"
+    )
+    audit_pii_parser.add_argument(
+        "--benign", default="tests/fixtures/pii_benign.jsonl"
+    )
     audit_pii_parser.add_argument("--json", action="store_true")
 
     audit_retrieval_parser = audit_sub.add_parser(

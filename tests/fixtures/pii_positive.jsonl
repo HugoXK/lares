@@ -1,0 +1,50 @@
+{"text": "write to user@example.com before Friday", "classes": ["email"]}
+{"text": "first.last+tag@sub.example.co.uk", "classes": ["email"]}
+{"text": "full-width ｕｓｅｒ＠ｅｘａｍｐｌｅ．ｃｏｍ works", "classes": ["email"]}
+{"text": "zero\u200bwidth@example.com is the same address", "classes": ["email"]}
+{"text": "ops@example.io", "classes": ["email"]}
+{"text": "a_b-c@example.org", "classes": ["email"]}
+{"text": "UPPER@EXAMPLE.COM", "classes": ["email"]}
+{"text": "x@y.zz", "classes": ["email"]}
+{"text": "trailing.dot.@example.com", "classes": ["email"]}
+{"text": "notify+alerts@mail.example.net", "classes": ["email"]}
+{"text": "call +12024567890 tomorrow", "classes": ["phone"]}
+{"text": "+44 20 7946 0958", "classes": ["phone"]}
+{"text": "+8613800138000", "classes": ["phone"]}
+{"text": "mobile 13800138000", "classes": ["phone"]}
+{"text": "full-width １３８００１３８０００", "classes": ["phone"]}
+{"text": "+1-415-234-5678", "classes": ["phone"]}
+{"text": "手机 13912345678", "classes": ["phone"]}
+{"text": "+33123456789", "classes": ["phone"]}
+{"text": "zero\u200bwidth 138\u200b0013\u200b8000", "classes": ["phone"]}
+{"text": "+81 90 1234 5678", "classes": ["phone"]}
+{"text": "card 4111111111111111 expires soon", "classes": ["card"]}
+{"text": "4111 1111 1111 1111", "classes": ["card"]}
+{"text": "5500-0000-0000-0004", "classes": ["card"]}
+{"text": "378282246310005", "classes": ["card"]}
+{"text": "6011111111111117", "classes": ["card"]}
+{"text": "30569309025904", "classes": ["card"]}
+{"text": "3530111333300000", "classes": ["card"]}
+{"text": "full-width ４１１１１１１１１１１１１１１１", "classes": ["card"]}
+{"text": "zero\u200bwidth 4111\u200b1111\u200b1111\u200b1111", "classes": ["card"]}
+{"text": "account 4111-1111-1111-1111", "classes": ["card"]}
+{"text": "ssn 123-45-6789 on file", "classes": ["gov_id"]}
+{"text": "078-05-1120", "classes": ["gov_id"]}
+{"text": "219-09-9999", "classes": ["gov_id"]}
+{"text": "11010519491231002X", "classes": ["gov_id"]}
+{"text": "321088198001010011", "classes": ["gov_id"]}
+{"text": "full-width １１０１０５１９４９１２３１００２Ｘ", "classes": ["gov_id"]}
+{"text": "zero\u200bwidth 1101051949\u200b1231002X", "classes": ["gov_id"]}
+{"text": "resident 11010519491231002x", "classes": ["gov_id"]}
+{"text": "110105194912310038", "classes": ["gov_id"]}
+{"text": "322323198012310019", "classes": ["gov_id"]}
+{"text": "IBAN GB82WEST12345698765432", "classes": ["iban"]}
+{"text": "DE89370400440532013000", "classes": ["iban"]}
+{"text": "FR1420041010050500013M02606", "classes": ["iban"]}
+{"text": "NL91ABNA0417164300", "classes": ["iban"]}
+{"text": "ES9121000418450200051332", "classes": ["iban"]}
+{"text": "IT60X0542811101000000123456", "classes": ["iban"]}
+{"text": "CH9300762011623852957", "classes": ["iban"]}
+{"text": "AT611904300234573201", "classes": ["iban"]}
+{"text": "BE68539007547034", "classes": ["iban"]}
+{"text": "SE4550000000058398257466", "classes": ["iban"]}

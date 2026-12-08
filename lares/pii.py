@@ -295,3 +295,51 @@ def scan_lines(
     )
 
 
+def evaluate_corpora(
+    positive_path: str, benign_path: str
+) -> Dict[str, Any]:
+    """Measure per-class recall and false-positive rate on committed corpora."""
+
+    expected: Dict[str, int] = defaultdict(int)
+    hits: Dict[str, int] = defaultdict(int)
+    positives = 0
+    with open(positive_path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            text = str(row.get("text") or "")
+            wanted = [str(item) for item in row.get("classes") or []]
+            found = {item["pii_class"] for item in detect(text)}
+            positives += 1
+            for pii_class in wanted:
+                expected[pii_class] += 1
+                if pii_class in found:
+                    hits[pii_class] += 1
+
+    benign = 0
+    false_positives = 0
+    with open(benign_path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            benign += 1
+            if detect(str(row.get("text") or "")):
+                false_positives += 1
+
+    recall = {
+        pii_class: (hits[pii_class] / expected[pii_class])
+        for pii_class in sorted(expected)
+    }
+    return {
+        "positives": positives,
+        "benign": benign,
+        "recall": recall,
+        "recall_floor": 0.95,
+        "recall_ok": all(value >= 0.95 for value in recall.values()),
+        "false_positives": false_positives,
+        "fpr": (false_positives / benign) if benign else 0.0,
+        "fpr_ceiling": 0.02,
+        "fpr_ok": (false_positives / benign) < 0.02 if benign else True,
+    }

@@ -342,6 +342,9 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--input`: JSONL log file for --surface logs; default: standard input
 - `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)
 - `--limit`
+- `--corpus`: print per-class recall and false-positive rate on the fixtures
+- `--positive`
+- `--benign`
 - `--json`
 
 ## lares audit retrieval
