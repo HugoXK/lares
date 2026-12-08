@@ -1240,11 +1240,14 @@ class PostgresRepository(SqliteRepository):
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
         subject: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
-        clauses: List[str] = []
-        params: List[Any] = []
+        window, window_params = self._event_window(since, until)
+        clauses: List[str] = list(window)
+        params: List[Any] = list(window_params)
         if owner_id is not None:
             clauses.append(
                 event_owner_predicate("?", "(payload::jsonb ->> 'user_id')")

@@ -282,6 +282,9 @@ def delivery_key(endpoint_id: str, event_id: str) -> str:
 # #53: the public event catalog. Every event the service appends is delivered
 # when an endpoint subscribes, so this table is the contract test's oracle.
 EVENT_CATALOG: Dict[str, str] = {
+    "admin.job.replayed": (
+        "An operator replayed a dead job. An audit row, never delivered."
+    ),
     "age_verification": "Age verification completed or failed.",
     "auth.session.issued": "A signed-in session was issued.",
     "billing.coins": "Coin balance changed.",
