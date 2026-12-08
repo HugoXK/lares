@@ -4229,7 +4229,14 @@ class App:
                             "created_at": self.now(),
                         }
                     )
-                self.repo.replace_messages(conversation_id, messages)
+                # #583: the write is the guard. A conversation erased while
+                # this turn ran is not written into, so the erase stands and
+                # the route reports the same ``not_found`` the settlement
+                # route does instead of resurrecting the messages.
+                if not self.repo.replace_messages(conversation_id, messages):
+                    raise ApiError(
+                        404, "not_found", "conversation not found"
+                    )
                 self._append_event(
                     "message.regenerated",
                     {"turn": turn},

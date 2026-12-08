@@ -1390,7 +1390,9 @@ class Repository(Protocol):
         self, message: Dict[str, Any]
     ) -> bool: ...
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]: ...
-    def replace_messages(self, conversation_id: str, messages: Sequence[Dict[str, Any]]) -> None: ...
+    def replace_messages(
+        self, conversation_id: str, messages: Sequence[Dict[str, Any]]
+    ) -> bool: ...
 
     def save_memory(
         self, memory: Memory, *, require_evidence: bool = False
@@ -2011,8 +2013,31 @@ class InMemoryRepository:
 
     def replace_messages(
         self, conversation_id: str, messages: Sequence[Dict[str, Any]]
-    ) -> None:
-        self.messages[conversation_id] = [copy.deepcopy(message) for message in messages]
+    ) -> bool:
+        """Replace the list only while the conversation row is still there.
+
+        ``#583``: ``regenerate`` reads the conversation and its messages, then
+        writes the list back after the model call. An erase that lands in that
+        window takes the conversation row and its messages with it, and an
+        unguarded write would put the messages back into a conversation the
+        subject has already erased -- readable through ``list_messages`` and
+        the DSAR export.
+
+        The check and the write are one critical section over the same lock
+        ``hard_delete_user_data`` takes, so the erase either runs first (and
+        this call answers ``False``) or runs after the replaced list (and pops
+        it with the conversation). A missing conversation is not an error the
+        store raises: the caller decides what to report, which is why this
+        returns a boolean rather than throwing.
+        """
+
+        with self._list_lock:
+            if conversation_id not in self.conversations:
+                return False
+            self.messages[conversation_id] = [
+                copy.deepcopy(message) for message in messages
+            ]
+            return True
 
     def save_memory(
         self, memory: Memory, *, require_evidence: bool = False
@@ -4729,28 +4754,57 @@ class SqliteRepository:
 
     def replace_messages(
         self, conversation_id: str, messages: Sequence[Dict[str, Any]]
-    ) -> None:
-        with self._lock:
-            self._connection.execute(
-                "DELETE FROM messages WHERE conversation_id = ?", (conversation_id,)
+    ) -> bool:
+        """Replace the list only while the conversation row is still there.
+
+        ``#583``: the route reads the messages, calls the model, then writes
+        the list back. An erase that commits inside that window removes the
+        conversation and its messages, and an unguarded write would put them
+        back. ``BEGIN IMMEDIATE`` takes SQLite's writer lock before the
+        existence check, so the erase either commits first (and this returns
+        ``False`` with nothing written) or runs after the replaced list and
+        sweeps it with the conversation.
+        """
+
+        if self._transaction_depth:
+            return self._replace_messages_within_transaction(
+                conversation_id, messages
             )
-            for message in messages:
-                self._connection.execute(
-                    "INSERT INTO messages "
-                    "(id, conversation_id, role, text, turn, engine, created_at, meta) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        message["id"],
-                        message["conversation_id"],
-                        message["role"],
-                        message["text"],
-                        int(message.get("turn", 0)),
-                        message.get("engine"),
-                        float(message["created_at"]),
-                        json.dumps(message.get("meta", {}), ensure_ascii=False),
-                    ),
-                )
-            self._connection.commit()
+        with self.transaction():
+            return self._replace_messages_within_transaction(
+                conversation_id, messages
+            )
+
+    def _replace_messages_within_transaction(
+        self, conversation_id: str, messages: Sequence[Dict[str, Any]]
+    ) -> bool:
+        if (
+            self._fetchone(
+                "SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)
+            )
+            is None
+        ):
+            return False
+        self._sqlite_run(
+            "DELETE FROM messages WHERE conversation_id = ?", (conversation_id,)
+        )
+        for message in messages:
+            self._sqlite_run(
+                "INSERT INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    message["id"],
+                    message["conversation_id"],
+                    message["role"],
+                    message["text"],
+                    int(message.get("turn", 0)),
+                    message.get("engine"),
+                    float(message["created_at"]),
+                    json.dumps(message.get("meta", {}), ensure_ascii=False),
+                ),
+            )
+        return True
 
     # ---------------------------------------------------------------- memories
     def save_memory(

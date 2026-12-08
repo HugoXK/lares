@@ -1270,3 +1270,143 @@ class DsarEraseTraceWindowTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(export["traces"], [])
         self.assertNotIn(self.TEXT, json.dumps(export))
+
+
+class _EraseBeforeReplaceMessages:
+    """A store that runs the erase at the write ``regenerate`` makes.
+
+    ``#583`` is a window between the read ``regenerate`` takes and the write it
+    makes: the route loads the conversation and its messages, generates a new
+    reply, and only then replaces the message list. This probe fires the real
+    erase on that ``replace_messages`` call and then delegates, so the ordering
+    is exact rather than timed:
+
+    * at the parent commit the store writes the list anyway, so the erased
+      conversation's messages come back -- the resurrection the card is about;
+    * at the fix the existence check travels with the write and the store
+      refuses, leaving the erase standing.
+
+    The probe also answers ``replace_messages`` with the store's return value,
+    so the route sees the refusal instead of guessing.
+    """
+
+    def __init__(self, repo, erase, conversation_id):
+        self._repo = repo
+        self._erase = erase
+        self._conversation_id = conversation_id
+        self._armed = False
+        self.fired = False
+
+    def arm(self):
+        self._armed = True
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    def replace_messages(self, conversation_id, messages):
+        if (
+            not self.fired
+            and self._armed
+            and conversation_id == self._conversation_id
+        ):
+            self.fired = True
+            self._erase()
+        return self._repo.replace_messages(conversation_id, messages)
+
+
+class DsarRegenerateEraseWindowTests(unittest.TestCase):
+    """#583: ``regenerate`` may not write into a conversation erased mid-turn."""
+
+    TEXT = "Write the ledger down."
+
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u1"}
+        )
+        self.app.post_message(self.conversation["id"], {"text": self.TEXT})
+
+    def _erase(self):
+        status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["erased"]["conversations"], 1)
+        return payload
+
+    def test_erase_between_the_read_and_the_write_keeps_the_conversation_gone(
+        self,
+    ):
+        conversation_id = self.conversation["id"]
+        repo = self.app.repo
+        probe = _EraseBeforeReplaceMessages(repo, self._erase, conversation_id)
+        self.app.repo = probe
+        try:
+            probe.arm()
+            status, payload = self.app.dispatch(
+                "POST", f"/v1/conversations/{conversation_id}/regenerate", {}
+            )
+        finally:
+            self.app.repo = repo
+
+        # The interleave has to have happened, or this test proves nothing.
+        self.assertTrue(probe.fired)
+
+        # The erase stands. The write the route made after it must not have
+        # brought the conversation or its messages back.
+        self.assertEqual(repo.list_messages(conversation_id), [])
+        self.assertIsNone(repo.get_conversation(conversation_id))
+
+        # A missing conversation is reported the way the settlement route
+        # reports it (#567): a typed 404, not a 500 and not a silent success.
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"]["code"], "not_found")
+
+        # Neither the replaced reply nor a regenerated event may survive, and
+        # the export must not hand the erased text back through any channel.
+        events = [
+            event
+            for event in repo.list_events(limit=1000)
+            if event.get("session_id") == conversation_id
+        ]
+        self.assertNotIn(
+            "message.regenerated", [event["type"] for event in events]
+        )
+        self.assertNotIn("message.assistant", [event["type"] for event in events])
+        self.assertEqual(repo.list_turn_traces(user_id="u1"), [])
+
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["conversations"], [])
+        self.assertEqual(export["memories"], [])
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))
+
+    def test_a_live_conversation_still_regenerates(self):
+        """The guard is about a missing conversation, not about refusing writes.
+
+        A blanket refusal would keep the erase safe and break the feature, so
+        the fast path is asserted next to the race: the second reply replaces
+        the first and the event is emitted.
+        """
+
+        conversation_id = self.conversation["id"]
+        result = self.app.regenerate(conversation_id, {})
+
+        self.assertEqual(result["turn"], 1)
+        messages = self.app.repo.list_messages(conversation_id)
+        self.assertEqual([message["role"] for message in messages], [
+            "user",
+            "assistant",
+        ])
+        self.assertEqual(messages[-1]["id"], result["message_id"])
+        self.assertEqual(
+            messages[-1]["text"], result["reply"]
+        )
+        self.assertIsNotNone(self.app.repo.get_conversation(conversation_id))
+        self.assertIn(
+            "message.regenerated",
+            [
+                event["type"]
+                for event in self.app.repo.list_events(limit=1000)
+                if event.get("session_id") == conversation_id
+            ],
+        )
