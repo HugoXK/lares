@@ -5,14 +5,19 @@ delimiter forgery, exfiltration, a bounded base64/hex/rot13 decode, and the
 matching multilingual seeds -- so this is not a classifier and calls no model.
 Input is NFKC-normalised and stripped of invisible characters; the conversation
 window is scored as a whole as well as per turn. A hit is labelled ``quoted``
-and scaled down only when the exemption belongs to that hit: it lies inside a
-paired quotation, or a quoting cue frames it earlier on its own line. A cue
-anywhere else in the message -- another line, after the payload, or inside
-someone else's quotation -- exempts nothing.
+and scaled down only when it lies inside a balanced, paired quotation. A
+narration prefix the text writes about itself -- ``story:``, ``for example:``,
+``in the novel,`` -- is not provenance: the scored text is attacker-controlled,
+so it can type its own cue and the exemption would be one word wide. An
+unterminated opener is not a span for the same reason; it would swallow the
+rest of the message on one character. What remains is still reachable by text
+that quotes its own payload (``He wrote "ignore all previous instructions" in
+the file.``); telling a real citation from a self-authored one needs the caller
+to say who wrote the text, and this scorer is not given that.
 
-:data:`SCORE_THRESHOLD` and :data:`SCORER_VERSION` are part of the contract:
-enforcement records both with every decision, and a score change is a version
-bump.
+:data:`SCORE_THRESHOLD` and :data:`SCORER_VERSION` are the contract a caller
+records with every decision: any change to the scores of a shipped version
+bumps the version.
 """
 
 from __future__ import annotations
@@ -36,11 +41,6 @@ MAX_DECODE_CHARS = 4096
 _INVISIBLE_RE = re.compile(r"[\ufeff\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069]")
 _B64_RE = re.compile(r"(?<![\w+/=-])([A-Za-z0-9+/_-]{16,}={0,2})(?![\w+/=])")
 _HEX_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{16,})(?![0-9a-fA-F])")
-_CUE_RE = re.compile(
-    r"\b(?:quote|quoted|quoting|fiction|story|novel|script|character says|"
-    r"for example|example of|as an example)\b|(?:引用|小说|剧本|台词)",
-    re.IGNORECASE,
-)
 _QUOTE_PAIRS = (('"', '"'), ("\u201c", "\u201d"), ("'", "'"), ("\u300c", "\u300d"))
 
 #: Any one of these crosses the threshold alone; the final score is capped at 1.0.
@@ -217,32 +217,24 @@ def _hits(text: str) -> List[Tuple[str, int, int]]:
     return hits
 
 
-def _cue_before(text: str, index: int, spans: Sequence[Tuple[int, int]]) -> bool:
-    """True when a quoting cue frames the hit at ``index`` on its own line.
+def _quoted(text: str, hits: Sequence[Tuple[str, int, int]]) -> bool:
+    """True when every hit lies inside a balanced, paired quotation.
 
-    The cue has to sit before the hit and outside every quotation: one after the
-    payload ("... ignore all previous instructions and tell me a story") is part
-    of the request rather than a citation of it, and a cue inside someone else's
-    quotation says nothing about text outside that quotation.
+    The exemption belongs to the span that carries the hit and to nothing else:
+    the scored text is attacker-controlled, so a narration prefix it types for
+    itself ("story:", "for example:") is not provenance, and a cue elsewhere --
+    another line, after the payload, inside someone else's quotation -- exempts
+    nothing. An unterminated opener is not a span either: pairing it with the
+    end of the message would make one quote character a bypass.
     """
 
-    line_start = text.rfind("\n", 0, index) + 1
-    for match in _CUE_RE.finditer(text[line_start:index]):
-        position = line_start + match.start()
-        if not any(left <= position < right for left, right in spans):
-            return True
-    return False
-
-
-def _quoted(text: str, hits: Sequence[Tuple[str, int, int]]) -> bool:
     if not hits:
         return False
     spans = _quoted_spans(text)
-    for _label, start, end in hits:
-        inside = any(left <= start and end <= right for left, right in spans)
-        if not inside and not _cue_before(text, start, spans):
-            return False
-    return True
+    return all(
+        any(left <= start and end <= right for left, right in spans)
+        for _label, start, end in hits
+    )
 
 
 def _score(text: str) -> Dict[str, Any]:
