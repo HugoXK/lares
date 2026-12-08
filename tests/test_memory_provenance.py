@@ -10,6 +10,7 @@ import unittest
 
 from lares.app import App
 from lares.auth import reset_principal, set_principal
+from lares.decision import DecisionRecord, record_decision
 from lares.memory import new_memory
 
 TRACE_ID = "a" * 32
@@ -93,6 +94,67 @@ class MemoryProvenanceTests(unittest.TestCase):
                 ],
             }
         )
+
+    def _write_decision(self, subject, *, created_at, tenant_id="default"):
+        decision = DecisionRecord.build(
+            tenant_id=tenant_id,
+            actor="api",
+            action="memory_write",
+            subject=subject,
+            inputs={"script": "memory_write"},
+            policy_version="policy-1",
+            model_version="model-x",
+            scores={},
+            outcome="written",
+            trace_id="c" * 32,
+            created_at=created_at,
+        )
+        return record_decision(self.app.repo, decision)
+
+    def test_provenance_names_the_write_decision(self):
+        memory = self._relic()
+        decision_id = self._write_decision(memory.id, created_at=7.25)
+        # A newer decision for another subject must not be borrowed: the read
+        # asks for this relic's subject, not for the newest decision overall.
+        self._write_decision("mem_another_relic", created_at=9.5)
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["decision_id"], decision_id)
+        self.assertEqual(body["decision_created_at"], 7.25)
+
+    def test_no_decision_event_leaves_the_field_null(self):
+        memory = self._relic()
+        # A decision exists, but for someone else. Legacy rows, or a row whose
+        # write predates the audit trail, must leave the id null rather than
+        # naming the nearest decision; a read surface must not guess.
+        self._write_decision("mem_another_relic", created_at=9.5)
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(body["decision_id"])
+        self.assertIsNone(body["decision_created_at"])
+        self.assertEqual(body["provenance"], "turn")
+
+    def test_a_decision_from_another_tenant_is_not_named(self):
+        memory = self._relic()
+        # The subject filter is global; the tenant check keeps a crafted or
+        # colliding id from lending another tenant's audit record to this row.
+        self._write_decision(memory.id, created_at=9.5, tenant_id="other")
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(body["decision_id"])
+        self.assertIsNone(body["decision_created_at"])
 
     def test_extracted_memory_resolves_its_turn_and_model(self):
         memory = self._relic()

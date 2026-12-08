@@ -1113,3 +1113,137 @@ class JobsCliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("usage: lares jobs", self.errors)
 
+
+
+_FORGED_MEMORY_TEXT = "black coffee\x1b[2J\nfixture: forged"
+
+
+class CliOutputEscapingTests(unittest.TestCase):
+    """Human output must not let stored text repaint or forge a line (#547)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        self.env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
+        self.repository = SqliteRepository(self.path)
+        self.addCleanup(self.repository.close)
+        self.memory = new_memory(
+            id="mem_cli_escape",
+            kind="fact",
+            text=_FORGED_MEMORY_TEXT,
+            created_at=1.0,
+            branch_id="main",
+            source_turn=0,
+            source_id=None,
+            meta={},
+        )
+        self.repository.save_memory(self.memory)
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env, clear=False), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _demo_output(self):
+        buffer = io.StringIO()
+        with patch.object(cli, "retrieve", return_value=[self.memory]), \
+                contextlib.redirect_stdout(buffer):
+            self.assertEqual(cli.demo(), 0)
+        return buffer.getvalue()
+
+    def _ask_output(self, query):
+        buffer = io.StringIO()
+        with patch.object(cli, "retrieve", return_value=[self.memory]), \
+                contextlib.redirect_stdout(buffer):
+            self.assertEqual(cli.ask(query), 0)
+        return buffer.getvalue()
+
+    def assertNoInjection(self, output):
+        self.assertNotIn("\x1b", output, "a raw ESC byte reached stdout")
+        for line in output.splitlines():
+            self.assertFalse(
+                line.startswith("fixture:"),
+                "stored text forged a stdout line: %r" % (line,),
+            )
+
+    def test_demo_memory_list_is_escaped(self):
+        output = self._demo_output()
+        self.assertNoInjection(output)
+        self.assertIn(
+            "  - [fact] black coffee\\x1b[2J\\x0afixture: forged", output
+        )
+
+    def test_demo_draft_is_escaped(self):
+        output = self._demo_output()
+        self.assertNoInjection(output)
+        self.assertIn(
+            "I remember: black coffee\\x1b[2J\\x0afixture: forged", output
+        )
+
+    def test_compose_reply_escapes_spliced_memory_text(self):
+        spec = cli.PersonaSpec.from_card(cli.DEMO_CARD)
+        composed = cli._compose_reply(spec, [self.memory])
+        self.assertNotIn("\x1b", composed)
+        self.assertNotIn("\n", composed)
+        self.assertIn(
+            "I remember: black coffee\\x1b[2J\\x0afixture: forged", composed
+        )
+
+    def test_ask_query_echo_is_escaped(self):
+        output = self._ask_output(_FORGED_MEMORY_TEXT)
+        self.assertNoInjection(output)
+        self.assertIn(
+            "Query: black coffee\\x1b[2J\\x0afixture: forged", output
+        )
+
+    def test_ask_memory_list_is_escaped(self):
+        output = self._ask_output(_FORGED_MEMORY_TEXT)
+        self.assertNoInjection(output)
+        self.assertIn(
+            "  - [fact] black coffee\\x1b[2J\\x0afixture: forged", output
+        )
+
+    def test_ask_draft_is_escaped(self):
+        output = self._ask_output(_FORGED_MEMORY_TEXT)
+        self.assertNoInjection(output)
+        draft = output.split("Draft: ", 1)[1]
+        self.assertIn(
+            "I remember: black coffee\\x1b[2J\\x0afixture: forged", draft
+        )
+
+    def test_memory_why_escapes_the_text_field(self):
+        code, output, err = self._run(["memory", "why", self.memory.id])
+        self.assertEqual(code, 0, err)
+        self.assertNoInjection(output)
+        self.assertIn(
+            "text         black coffee\\x1b[2J\\x0afixture: forged", output
+        )
+
+    def test_audit_writes_escapes_the_text_column(self):
+        self.repository.save_write_decision(
+            {
+                "id": "wd_cli_escape",
+                "action": "written",
+                "reason_code": "salient",
+                "text": _FORGED_MEMORY_TEXT,
+                "source_turn": 1,
+                "created_at": 1.0,
+            }
+        )
+        code, output, err = self._run(["audit", "writes"])
+        self.assertEqual(code, 0, err)
+        self.assertNoInjection(output)
+        self.assertIn("black coffee\\x1b[2J", output)
+
+    def test_memory_why_json_is_not_touched_by_the_sanitizer(self):
+        code, output, err = self._run(["memory", "why", self.memory.id, "--json"])
+        self.assertEqual(code, 0, err)
+        repository = SqliteRepository(self.path)
+        self.addCleanup(repository.close)
+        document = App(repository=repository).memory_provenance(self.memory.id)
+        expected = json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n"
+        self.assertEqual(output, expected)
+        self.assertEqual(json.loads(output)["text"], _FORGED_MEMORY_TEXT)

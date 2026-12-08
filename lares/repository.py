@@ -1514,6 +1514,7 @@ class Repository(Protocol):
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
@@ -2278,6 +2279,7 @@ class InMemoryRepository:
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
@@ -2298,6 +2300,12 @@ class InMemoryRepository:
             ]
         if event_type is not None:
             values = [event for event in values if event.get("type") == event_type]
+        if subject is not None:
+            values = [
+                event
+                for event in values
+                if (event.get("payload") or {}).get("subject") == subject
+            ]
         if owner_id is not None:
             conversation_ids = {
                 conversation_id
@@ -5054,22 +5062,24 @@ class SqliteRepository:
         )
 
     @staticmethod
-    def _event_window(since: Optional[float], until: Optional[float]) -> Tuple[str, List[Any]]:
-        """The ``created_at`` bounds as SQL plus its parameters.
+    def _event_window(
+        since: Optional[float], until: Optional[float]
+    ) -> Tuple[List[str], List[Any]]:
+        """The ``created_at`` bounds as query clauses plus their parameters.
 
         Shared by both adapters so the audit window is one predicate, written
         once, rather than a filter applied after a page of rows was chosen.
         """
 
-        clause = ""
+        clauses: List[str] = []
         params: List[Any] = []
         if since is not None:
-            clause += " AND created_at >= ?"
+            clauses.append("created_at >= ?")
             params.append(float(since))
         if until is not None:
-            clause += " AND created_at <= ?"
+            clauses.append("created_at <= ?")
             params.append(float(until))
-        return clause, params
+        return clauses, params
 
     def list_events(
         self,
@@ -5077,48 +5087,35 @@ class SqliteRepository:
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
         window, window_params = self._event_window(since, until)
+        clauses: List[str] = list(window)
+        params: List[Any] = list(window_params)
         if owner_id is not None:
-            predicate = event_owner_predicate(
-                "?", "json_extract(payload, '$.user_id')"
+            clauses.append(
+                event_owner_predicate("?", "json_extract(payload, '$.user_id')")
             )
-            sql = f"SELECT * FROM events WHERE {predicate}"
-            params: List[Any] = [owner_id, owner_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql}{window} ORDER BY rowid DESC LIMIT ?",
-                (*params, *window_params, int(limit)),
-            )
-        elif session_id is None:
-            if event_type is None:
-                rows = self._fetchall(
-                    f"SELECT * FROM events WHERE 1 = 1{window} "
-                    "ORDER BY rowid DESC LIMIT ?",
-                    (*window_params, int(limit)),
-                )
-            else:
-                rows = self._fetchall(
-                    "SELECT * FROM events WHERE type = ?"
-                    f"{window} ORDER BY rowid DESC LIMIT ?",
-                    (event_type, *window_params, int(limit)),
-                )
-        else:
-            sql = "SELECT * FROM events WHERE session_id = ?"
-            params = [session_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql}{window} ORDER BY rowid DESC LIMIT ?",
-                (*params, *window_params, int(limit)),
-            )
+            params.extend([owner_id, owner_id])
+        elif session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if event_type is not None:
+            clauses.append("type = ?")
+            params.append(event_type)
+        if subject is not None:
+            clauses.append("json_extract(payload, '$.subject') = ?")
+            params.append(subject)
+        sql = "SELECT * FROM events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        rows = self._fetchall(
+            f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
+        )
         return [
             {
                 "id": row["id"],

@@ -88,7 +88,7 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
-from .decision import DecisionRecord, record_decision
+from .decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
 from .episodes import (
     DEFAULT_GAP_SECONDS,
@@ -755,6 +755,13 @@ class App:
         self._api_key_warned = False
         self.policy = policy or Policy()
         self.repo: Repository = repository or InMemoryRepository()
+        # #545: a transport that keeps process-local state derived from a
+        # conversation (the SSE replay window) subscribes here instead of the
+        # erase path importing that transport -- ``service`` must not import
+        # ``server``. Each hook takes ``(tenant_id, conversation_ids)``.
+        self.conversation_erase_hooks: List[
+            Callable[[str, Sequence[str]], None]
+        ] = []
         self.gateway: ModelGateway = gateway or DeterministicGateway()
         self.budget = budget
         self._clock = clock or time.time
@@ -2776,6 +2783,22 @@ class App:
 
         if trace is None:
             return
+        if (
+            trace.conversation_id is not None
+            and self.repo.get_conversation(trace.conversation_id) is None
+        ):
+            # #567: an erase can land while the turn is still running. The trace
+            # is then the last surviving copy of the turn: ``prompt_preview``
+            # holds the prompt verbatim, so a row written here would hand the
+            # erased text back through ``dsar_export``, which selects traces by
+            # ``user_id``. A turn whose conversation is gone therefore records
+            # nothing -- the same absence ``_append_message`` refuses to settle
+            # into -- and no row reaches the store or the exporter.
+            self.metrics.inc(
+                "lares_trace_dropped_total",
+                labels={"reason": "conversation_erased"},
+            )
+            return
         try:
             rows = self.repo.list_usage_records(
                 conversation_id=trace.conversation_id,
@@ -3254,7 +3277,9 @@ class App:
                             "engine": "safety",
                             "critic": None,
                         },
-                        events=self._support_stream(context),
+                        events=self._erase_aware_frames(
+                            self._support_stream(context)
+                        ),
                     )
             trace.finish()
             return handle
@@ -3299,17 +3324,44 @@ class App:
         }
         handle = StreamHandle(
             meta=meta,
-            events=self._stream_events(
-                context,
-                used,
-                streamer,
-                engine,
-                extraction=extraction,
-                trace=trace,
-                candidates=candidates,
+            events=self._erase_aware_frames(
+                self._stream_events(
+                    context,
+                    used,
+                    streamer,
+                    engine,
+                    extraction=extraction,
+                    trace=trace,
+                    candidates=candidates,
+                )
             ),
         )
         return handle
+
+    def _erase_aware_frames(
+        self, events: Iterator[Dict[str, Any]]
+    ) -> Iterator[Dict[str, Any]]:
+        """Name a mid-stream erase in the stream instead of cutting it (#567).
+
+        The settlement writes into the conversation the turn started from, and
+        an erase can land while the reply is still being streamed. That refusal
+        is raised from inside the frame generator, after the SSE transport has
+        already sent its headers, so nothing else would tell the client why the
+        stream stopped: the native transport only special-cases ``LaresError``
+        it can see, and a bare exception there closes the connection. The turn
+        is reported as failed, not sold as a ``done`` for a reply no route can
+        read back.
+        """
+
+        try:
+            yield from events
+        except LaresError as error:
+            if error.status != 404:
+                raise
+            yield {
+                "event": "error",
+                "payload": {"code": error.code, "message": error.message},
+            }
 
     def _support_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
         turn = context["turn"]
@@ -4122,6 +4174,34 @@ class App:
         engine: Optional[str] = None,
         meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        """Append one message, but only into a conversation that still exists.
+
+        The append is the write that settles a turn, and a turn can be running
+        when the subject erases their data (``dsar_erase``). The erase deletes
+        the conversation row and its messages; a message written afterwards has
+        no conversation to belong to, yet it is a row: ``list_messages`` would
+        hand it back and the erased text would have returned (#567). Absence is
+        therefore a refusal, checked here rather than at the read, because the
+        write is the side that must not happen.
+
+        The lookup is by id and not by tenant on purpose: the turn's prelude
+        already resolved this conversation under the caller's tenant, and a
+        settlement that runs in a demoted context (a worker finishing a stream)
+        must not lose a legitimate message to a default tenant. A scoped erase
+        (#466) keeps the conversation and passes, which is right: it removes
+        relics, not turns.
+
+        This check and the insert are not one store operation. The erase is
+        atomic for the rows it selects, so the surviving interleaving is an
+        append whose check passes just before the erase commits its delete and
+        whose insert lands just after; closing that needs a constraint or an
+        erase marker the store enforces, i.e. a schema change this card
+        excludes.
+        """
+
+        if self.repo.get_conversation(conversation_id) is None:
+            raise ApiError(404, "not_found", "conversation not found")
+
         message = {
             "id": "msg_" + uuid.uuid4().hex[:12],
             "conversation_id": conversation_id,
@@ -4168,6 +4248,12 @@ class App:
         another tenant's relic is a 404 instead of a leak. A stored turn that
         is not a turn number is refused as not found rather than crashing the
         read or being passed off as ``manual`` (#536).
+
+        The write path also appends a ``decision.recorded`` event whose
+        ``subject`` is the memory id (#513). This read names that event's
+        ``decision_id`` and its ``created_at``; a relic with no such event --
+        one written before the audit trail, or a manual row -- reports both as
+        null instead of borrowing the newest decision in the tenant.
         """
 
         memory = self.repo.get_memory(str(memory_id), tenant_id=current_tenant())
@@ -4186,7 +4272,13 @@ class App:
             "conversation_id": None,
             "model_version": None,
             "fixture_digest": None,
+            "decision_id": None,
+            "decision_created_at": None,
         }
+        decision = self._write_decision(memory.id)
+        if decision is not None:
+            provenance["decision_id"] = decision["decision_id"]
+            provenance["decision_created_at"] = decision["created_at"]
         turn = self._stored_source_turn(memory)
         if turn == 0:
             return provenance
@@ -4210,6 +4302,40 @@ class App:
                 str(digest) if isinstance(digest, str) and digest else None
             )
         return provenance
+
+    def _write_decision(self, memory_id: str) -> Optional[Dict[str, Any]]:
+        """The ``memory_write`` decision that admitted one relic, if any.
+
+        ``list_events`` filters by ``subject`` now, so this read asks for the
+        events whose subject is the memory id instead of loading the tenant's
+        whole decision log. Two further checks keep the answer honest: only a
+        ``memory_write`` action names a write (a later event for the same
+        subject must not be passed off as the admission), and the record's
+        tenant must be the caller's, so a crafted or colliding id cannot lend
+        another tenant's audit id to this relic. No matching event returns
+        ``None`` -- the caller reports null rather than guessing.
+        """
+
+        tenant = str(current_tenant())
+        events = self.repo.list_events(
+            subject=memory_id,
+            limit=100,
+            event_type=DECISION_EVENT_TYPE,
+        )
+        for event in events:
+            payload = event.get("payload") or {}
+            if payload.get("action") != "memory_write":
+                continue
+            if str(payload.get("tenant_id", "")) != tenant:
+                continue
+            decision_id = payload.get("decision_id")
+            created_at = event.get("created_at")
+            if not isinstance(decision_id, str) or not decision_id:
+                continue
+            if not isinstance(created_at, (int, float)):
+                continue
+            return {"decision_id": decision_id, "created_at": float(created_at)}
+        return None
 
     @staticmethod
     def _stored_source_turn(memory: Any) -> int:
@@ -6251,6 +6377,19 @@ class App:
         payload: Dict[str, Any] = {"user_id": user_id}
         if selected is not None:
             payload["scopes"] = selected
+        # A whole-subject erase deletes their conversations too; a scoped erase
+        # is relic-level and leaves them (#466). Collect the ids first, because
+        # the rows are gone by the time the erase returns, and keep the tenant
+        # each one lived under: the replay window is keyed by ``(tenant, turn)``.
+        erased_conversations: Dict[str, List[str]] = {}
+        if selected is None:
+            for conversation in self.repo.list_conversations():
+                if conversation.get("user_id") != user_id:
+                    continue
+                tenant_id = str(conversation.get("tenant_id") or "default")
+                erased_conversations.setdefault(tenant_id, []).append(
+                    conversation["id"]
+                )
         erased = self.repo.hard_delete_user_data(
             user_id,
             marker={
@@ -6261,6 +6400,9 @@ class App:
             },
             scopes=selected,
         )
+        for tenant_id, conversation_ids in erased_conversations.items():
+            for hook in self.conversation_erase_hooks:
+                hook(tenant_id, conversation_ids)
         return {"erased": erased}
 
     # ------------------------------------------------------------ relationships

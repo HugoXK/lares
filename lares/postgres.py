@@ -1239,48 +1239,36 @@ class PostgresRepository(SqliteRepository):
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
         window, window_params = self._event_window(since, until)
+        clauses: List[str] = list(window)
+        params: List[Any] = list(window_params)
         if owner_id is not None:
-            predicate = event_owner_predicate(
-                "?", "(payload::jsonb ->> 'user_id')"
+            clauses.append(
+                event_owner_predicate("?", "(payload::jsonb ->> 'user_id')")
             )
-            sql = f"SELECT * FROM events WHERE {predicate}"
-            params: List[Any] = [owner_id, owner_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql}{window} ORDER BY created_at DESC, id DESC LIMIT ?",
-                (*params, *window_params, int(limit)),
-            )
-        elif session_id is None:
-            if event_type is None:
-                rows = self._fetchall(
-                    "SELECT * FROM events WHERE 1 = 1"
-                    f"{window} ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (*window_params, int(limit)),
-                )
-            else:
-                rows = self._fetchall(
-                    "SELECT * FROM events WHERE type = ?"
-                    f"{window} ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (event_type, *window_params, int(limit)),
-                )
-        else:
-            sql = "SELECT * FROM events WHERE session_id = ?"
-            params = [session_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql}{window} ORDER BY created_at DESC, id DESC LIMIT ?",
-                (*params, *window_params, int(limit)),
-            )
+            params.extend([owner_id, owner_id])
+        elif session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if event_type is not None:
+            clauses.append("type = ?")
+            params.append(event_type)
+        if subject is not None:
+            clauses.append("(payload::jsonb ->> 'subject') = ?")
+            params.append(subject)
+        sql = "SELECT * FROM events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        rows = self._fetchall(
+            f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*params, int(limit)),
+        )
         return [
             {
                 "id": row["id"],
