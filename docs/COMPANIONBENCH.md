@@ -201,9 +201,16 @@ unknown dimensions, out-of-vocabulary labels and thin dimensions, and
 both the reference label and the judge under test, a kappa on this corpus is
 generator self-consistency: it shows the port reproduces its own construction,
 not that it agrees with people. It must not be used to certify a human-agreement
-floor. The hand-written `tests/fixtures/judge_labels.jsonl` remains the fixture
-for any such gate, and a larger human-labelled corpus is still pending
-Owner-provided labels.
+floor. Both `tests/fixtures/judge_labels.jsonl` (320 rows) and
+`tests/fixtures/judge_labels_v2.jsonl` are synthetic and generator-produced;
+there is no hand-written, human-labelled corpus in the tree yet, and a
+human-agreement floor stays pending Owner-provided labels.
+
+`judge_labels.jsonl` is a fixed evaluation input rather than a regenerable
+artifact: it carries the generator's label columns but not the
+`probe`/`expected`/`reply` inputs that `judge_labels_v2.jsonl` carries, and
+`scripts/gen_calibration_corpus.py` writes `judge_labels_v2.jsonl` only. Do not
+re-run the generator expecting a byte-identical `judge_labels.jsonl`.
 
 Regenerate the fixture (same seed ⇒ byte-identical output):
 
