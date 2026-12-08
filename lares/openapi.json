@@ -324,6 +324,27 @@
         }
       }
     },
+    "/v1/admin/tenants": {
+      "$ref": "#/components/x-pathItems/admin-tenants"
+    },
+    "/v1/admin/tenants/{id}": {
+      "$ref": "#/components/x-pathItems/admin-tenant"
+    },
+    "/v1/admin/jobs": {
+      "$ref": "#/components/x-pathItems/admin-jobs"
+    },
+    "/v1/admin/jobs/{id}": {
+      "$ref": "#/components/x-pathItems/admin-job"
+    },
+    "/v1/admin/jobs/{id}/replay": {
+      "$ref": "#/components/x-pathItems/admin-job-replay"
+    },
+    "/v1/admin/moderation": {
+      "$ref": "#/components/x-pathItems/admin-moderation"
+    },
+    "/v1/admin/audit": {
+      "$ref": "#/components/x-pathItems/admin-audit"
+    },
     "/v1/characters": {
       "get": {
         "tags": [
@@ -2035,6 +2056,15 @@
     }
   },
   "components": {
+    "x-pathItems": {
+      "admin-tenants": {"get": {"tags": ["admin"], "summary": "List visible tenants", "security": [{"bearerAuth": []}], "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "default": 20}}, {"name": "cursor", "in": "query", "schema": {"type": "string"}}, {"name": "tenant", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "Page"}, "400": {"description": "Invalid input"}, "403": {"description": "Admin role required"}}}},
+      "admin-tenant": {"get": {"tags": ["admin"], "summary": "One tenant summary", "security": [{"bearerAuth": []}], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "tenant", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "Tenant summary"}, "403": {"description": "Admin role required"}, "404": {"description": "Out of scope"}}}},
+      "admin-jobs": {"get": {"tags": ["admin"], "summary": "List jobs", "security": [{"bearerAuth": []}], "parameters": [{"name": "status", "in": "query", "schema": {"type": "string"}}, {"name": "tenant", "in": "query", "schema": {"type": "string"}}, {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 20}}, {"name": "cursor", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "Page"}, "400": {"description": "Invalid input"}, "403": {"description": "Admin role required"}}}},
+      "admin-job": {"get": {"tags": ["admin"], "summary": "One job", "security": [{"bearerAuth": []}], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "tenant", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "Job"}, "403": {"description": "Admin role required"}, "404": {"description": "Out of scope"}}}},
+      "admin-job-replay": {"post": {"tags": ["admin"], "summary": "Preview or replay a dead job", "security": [{"bearerAuth": []}], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "confirm", "in": "query", "schema": {"type": "boolean", "default": false}}, {"name": "tenant", "in": "query", "schema": {"type": "string"}}], "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"reason": {"type": "string", "maxLength": 500}}}}}}, "responses": {"200": {"description": "Preview or replay"}, "400": {"description": "Missing reason"}, "403": {"description": "Admin role required"}, "404": {"description": "Out of scope"}, "409": {"description": "Not a dead job"}}}},
+      "admin-moderation": {"get": {"tags": ["admin"], "summary": "List moderation rows", "security": [{"bearerAuth": []}], "parameters": [{"name": "status", "in": "query", "schema": {"type": "string"}}, {"name": "tenant", "in": "query", "schema": {"type": "string"}}, {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 20}}, {"name": "cursor", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "Page"}, "400": {"description": "Invalid input"}, "403": {"description": "Admin role required"}}}},
+      "admin-audit": {"get": {"tags": ["admin"], "summary": "Search audit events in a bounded range", "security": [{"bearerAuth": []}], "parameters": [{"name": "actor", "in": "query", "schema": {"type": "string"}}, {"name": "type", "in": "query", "schema": {"type": "string"}}, {"name": "since", "in": "query", "required": true, "schema": {"type": "string"}}, {"name": "until", "in": "query", "required": true, "schema": {"type": "string"}}, {"name": "tenant", "in": "query", "schema": {"type": "string"}}, {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 20}}, {"name": "cursor", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "Page plus truncated/since/until"}, "400": {"description": "Missing or invalid range"}, "403": {"description": "Admin role required"}}}}
+    },
     "securitySchemes": {
       "bearerAuth": {
         "type": "http",

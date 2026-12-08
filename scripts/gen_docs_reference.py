@@ -70,7 +70,13 @@ def render_api(document: Dict[str, Any]) -> str:
         "",
     ]
     paths = document.get("paths") or {}
+    referenced = []
     for path, item in paths.items():
+        if "$ref" in item and not any(
+            isinstance(item.get(method), dict) for method in METHOD_ORDER
+        ):
+            referenced.append(path)
+            continue
         for method in METHOD_ORDER:
             operation = item.get(method)
             if not isinstance(operation, dict):
@@ -103,6 +109,8 @@ def render_api(document: Dict[str, Any]) -> str:
                     f"`{code}`" for code in responses
                 ))
                 lines.append("")
+    if referenced:
+        lines.append("Referenced paths: " + ", ".join(f"`{path}`" for path in referenced))
     lines.append("")
     return "\n".join(lines)
 

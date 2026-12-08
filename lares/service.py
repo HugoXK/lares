@@ -23,6 +23,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from typing import (
     Any,
     Callable,
@@ -367,6 +368,13 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "auth", "me"),
     ("v1", "chat", "completions"),
     ("v1", "admin", "stats"),
+    ("v1", "admin", "tenants"),
+    ("v1", "admin", "tenants", "{tenant_id}"),
+    ("v1", "admin", "jobs"),
+    ("v1", "admin", "jobs", "{job_id}"),
+    ("v1", "admin", "jobs", "{job_id}", "replay"),
+    ("v1", "admin", "moderation"),
+    ("v1", "admin", "audit"),
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
@@ -780,6 +788,7 @@ class App:
         self._embed_lock = threading.Lock()
         self._embed_failures = 0
         self._embed_open_until = 0.0
+        self._admin_replay_lock = threading.Lock()
         # Versions stamped on every ``decision.recorded`` event. They come from
         # configuration (``Config.policy_version`` / ``Config.model_name``) via
         # the factory; a directly constructed App falls back to the same
@@ -834,6 +843,151 @@ class App:
         if raw in {"1", "true", "yes"}:
             return True
         raise ApiError(400, "bad_request", f"{key} must be a boolean")
+
+    # ------------------------------------------------------------ admin views
+    @staticmethod
+    def _admin_tenant(query: Dict[str, List[str]]) -> str:
+        raw = query.get("tenant", [None])[0]
+        tenant = current_tenant() if raw is None else str(raw).strip()
+        if not tenant or len(tenant) > 64 or any(ord(ch) < 32 for ch in tenant):
+            raise ApiError(400, "bad_request", "invalid tenant")
+        return tenant
+
+    @staticmethod
+    def _admin_snapshot(job: Mapping[str, Any]) -> Dict[str, Any]:
+        keys = ("id", "tenant_id", "type", "status", "attempts", "max_attempts",
+                "available_at", "created_at", "updated_at", "dead_at", "error")
+        return {key: job.get(key) for key in keys}
+
+    def _admin_summary(self, tenant: str) -> Dict[str, Any]:
+        return {
+            "id": tenant, "tenant_id": tenant,
+            "characters": len(self.repo.list_characters(tenant_id=tenant)),
+            "conversations": len(self.repo.list_conversations(tenant_id=tenant)),
+            "jobs": self.repo.job_stats(tenant),
+            "moderation": len(self.repo.list_moderation(1000, tenant_id=tenant)),
+        }
+
+    def _admin_job(self, job_id: str, tenant: str) -> Dict[str, Any]:
+        for job in self.repo.list_jobs(limit=5000, tenant_id=tenant):
+            if str(job.get("id")) == job_id:
+                return job
+        raise ApiError(404, "not_found", "job not found")
+
+    @staticmethod
+    def _admin_time(raw: str, name: str) -> float:
+        text = str(raw).strip()
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            parsed = datetime.fromisoformat(candidate)
+        except ValueError:
+            raise ApiError(400, "bad_request", f"{name} must be ISO-8601 or epoch")
+        return (parsed.replace(tzinfo=parsed.tzinfo or timezone.utc)).timestamp()
+
+    @staticmethod
+    def _admin_event_actor(event: Mapping[str, Any]) -> Optional[str]:
+        payload = event.get("payload") or {}
+        return next((str(payload[key]) for key in ("actor", "sub", "user_id")
+                     if payload.get(key)), None)
+
+    def _admin_event_tenant(
+        self, event: Mapping[str, Any], cache: Dict[str, Optional[str]]
+    ) -> Optional[str]:
+        payload = event.get("payload") or {}
+        if payload.get("tenant_id"):
+            return str(payload["tenant_id"])
+        session_id = event.get("session_id")
+        if not session_id:
+            return None
+        key = str(session_id)
+        if key not in cache:
+            row = self.repo.get_conversation(key, tenant_id=None)
+            cache[key] = str(row.get("tenant_id") or "default") if row else None
+        return cache[key]
+
+    def _admin_audit(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        since_raw, until_raw = query.get("since", [None])[0], query.get("until", [None])[0]
+        if since_raw is None or until_raw is None:
+            raise ApiError(400, "bad_request", "since and until are required")
+        since, until = self._admin_time(since_raw, "since"), self._admin_time(until_raw, "until")
+        if since > until:
+            raise ApiError(400, "bad_request", "since must not be after until")
+        truncated = until - since > 30 * 86400
+        if truncated:
+            since = until - 30 * 86400
+        tenant, event_type = self._admin_tenant(query), query.get("type", [None])[0]
+        actor, cache, selected = query.get("actor", [None])[0], {}, []
+        for event in self.repo.list_events(limit=5000):
+            created = float(event.get("created_at") or 0.0)
+            if not since <= created <= until:
+                continue
+            if event_type and event.get("type") != event_type:
+                continue
+            if actor and self._admin_event_actor(event) != actor:
+                continue
+            if self._admin_event_tenant(event, cache) != tenant:
+                continue
+            selected.append(event)
+        items, next_cursor = paginate(
+            selected, limit=self._query_int(query, "limit", 20),
+            cursor=query.get("cursor", [None])[0],
+            sort_key="admin_audit", reverse=True,
+        )
+        return {"items": items, "next_cursor": next_cursor,
+                "truncated": truncated, "since": since, "until": until}
+
+    def _admin_replay(self, job_id: str, tenant: str, body: Mapping[str, Any],
+                      query: Dict[str, List[str]]) -> Dict[str, Any]:
+        confirm = self._query_flag(query, "confirm")
+        transaction = getattr(self.repo, "transaction", None)
+        scope = transaction() if callable(transaction) else contextlib.nullcontext()
+        with self._admin_replay_lock, scope:
+            job = self._admin_job(job_id, tenant)
+            if not confirm:
+                payload = job.get("payload") or {}
+                return {"job": job, "target": job_id,
+                        "effect": "replay: dead -> pending, attempts reset",
+                        "payload_summary": {"type": job.get("type"),
+                                            "keys": sorted(payload)},
+                        "confirm_required": True}
+            reason = body.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise ApiError(400, "bad_request", "reason is required")
+            reason = reason.strip()
+            if len(reason) > 500:
+                raise ApiError(400, "bad_request", "reason is too long")
+            if job.get("status") != "dead":
+                raise ApiError(409, "job_not_dead", "job is not dead")
+            before, now = self._admin_snapshot(job), self.now()
+            updated = dict(job, status="pending", attempts=0, dead_at=None,
+                           locked_at=None, available_at=now, updated_at=now)
+            try:
+                stored = self.repo.enqueue_job(updated)
+                after = self._admin_snapshot(stored)
+                record = DecisionRecord.build(
+                    tenant_id=tenant, action="job.replay", subject=job_id,
+                    actor=str(current_principal().get("sub") or "unknown"),
+                    inputs={"before": before, "after": after, "reason": reason},
+                    policy_version=self.policy_version,
+                    model_version=self.model_version, outcome="replayed",
+                    trace_id="admin_job_" + job_id, created_at=now)
+                document = record.to_document()
+                document.update(before=before, after=after, reason=reason)
+                self.repo.append_event({"type": DECISION_EVENT_TYPE,
+                                        "payload": document, "session_id": None,
+                                        "created_at": now})
+            except Exception:
+                try:
+                    self.repo.enqueue_job(job)
+                except Exception:
+                    LOGGER.exception("could not restore job %s", job_id)
+                raise
+            return {"job": stored, "before": before, "after": after,
+                    "decision_id": record.decision_id}
 
     # ------------------------------------------------------------ chat helpers
     def _history(
@@ -7095,11 +7249,60 @@ class App:
 
             if method == "GET" and parts == ["v1", "admin", "stats"]:
                 require_role("admin")
-                return 200, {
-                    "tenant_id": current_tenant(),
-                    "principal": dict(current_principal()),
-                    "stats": self.repo.stats(),
-                }
+                return 200, {"tenant_id": current_tenant(),
+                             "principal": dict(current_principal()),
+                             "stats": self.repo.stats()}
+
+            if method == "GET" and parts == ["v1", "admin", "tenants"]:
+                require_role("admin")
+                items, cursor = paginate(
+                    [self._admin_summary(self._admin_tenant(query))],
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0], sort_key="admin_tenants")
+                return 200, {"items": items, "next_cursor": cursor}
+
+            if method == "GET" and len(parts) == 4 and parts[:3] == ["v1", "admin", "tenants"]:
+                require_role("admin")
+                tenant = self._admin_tenant(query)
+                if parts[3] != tenant:
+                    raise ApiError(404, "not_found", "tenant not found")
+                return 200, self._admin_summary(tenant)
+
+            if method == "GET" and parts == ["v1", "admin", "jobs"]:
+                require_role("admin")
+                items, cursor = paginate(
+                    self.repo.list_jobs(limit=5000, status=query.get("status", [None])[0],
+                                        tenant_id=self._admin_tenant(query)),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="admin_jobs", reverse=True)
+                return 200, {"items": items, "next_cursor": cursor}
+
+            if method == "GET" and len(parts) == 4 and parts[:3] == ["v1", "admin", "jobs"]:
+                require_role("admin")
+                return 200, self._admin_job(parts[3], self._admin_tenant(query))
+
+            if (method == "POST" and len(parts) == 5
+                    and parts[:3] == ["v1", "admin", "jobs"] and parts[4] == "replay"):
+                require_role("admin")
+                return 200, self._admin_replay(parts[3], self._admin_tenant(query), body, query)
+
+            if method == "GET" and parts == ["v1", "admin", "moderation"]:
+                require_role("admin")
+                rows = self.repo.list_moderation(5000, tenant_id=self._admin_tenant(query))
+                status = query.get("status", [None])[0]
+                if status:
+                    rows = [row for row in rows
+                            if str(row.get("action") or row.get("status") or "") == status]
+                items, cursor = paginate(
+                    rows, limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="admin_moderation", reverse=True)
+                return 200, {"items": items, "next_cursor": cursor}
+
+            if method == "GET" and parts == ["v1", "admin", "audit"]:
+                require_role("admin")
+                return 200, self._admin_audit(query)
 
             if method == "POST" and parts == ["v1", "retrieve"]:
                 return 200, self.retrieve(body)

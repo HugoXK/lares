@@ -478,3 +478,4 @@ A facade over the native chat turn: persona, history, memory retrieval, safety s
 
 **Responses**: `200`, `400`, `401`, `404`
 
+Referenced paths: `/v1/admin/tenants`, `/v1/admin/tenants/{id}`, `/v1/admin/jobs`, `/v1/admin/jobs/{id}`, `/v1/admin/jobs/{id}/replay`, `/v1/admin/moderation`, `/v1/admin/audit`
