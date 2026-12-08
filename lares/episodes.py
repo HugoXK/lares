@@ -274,6 +274,9 @@ def summarize_episode(
 
     if max_tokens < 1:
         raise ValueError("max_tokens must be >= 1")
+    # Materialise once: ``episode_summary_hash`` walks the same relics again,
+    # and a generator argument would otherwise hash an empty set.
+    relics = list(relics)
     ordered = sorted(
         (relic for relic in relics if _relic_fields(relic)[2].strip()),
         key=lambda item: (_relic_fields(item)[3], _relic_fields(item)[0]),

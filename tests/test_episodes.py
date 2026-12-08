@@ -408,6 +408,18 @@ class EpisodeSummaryTests(unittest.TestCase):
         for line in summary["summary"].splitlines():
             self.assertTrue(line.endswith("The keeper likes tea."), line)
 
+    def test_a_generator_argument_hashes_the_same_as_a_list(self):
+        from lares.memory import new_memory
+
+        relics = [
+            new_memory("preference", "The keeper likes tea.", source_turn=1, source_id="m1"),
+            new_memory("event", "The kettle broke.", source_turn=3, source_id="m3"),
+        ]
+        listed = summarize_episode(self.episode(), relics)
+        generated = summarize_episode(self.episode(), (relic for relic in relics))
+        self.assertEqual(generated["summary_hash"], listed["summary_hash"])
+        self.assertEqual(generated["summary"], listed["summary"])
+
     def test_the_hash_changes_when_a_linked_relic_is_superseded(self):
         from lares.memory import new_memory
 
