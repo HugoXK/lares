@@ -282,6 +282,11 @@ class InProcessContractTests(unittest.TestCase):
                 lambda: c.get_admin_jobs_by_job_id(job_id=replay_job_id)
             ),
             "get_admin_moderation": lambda: c.get_admin_moderation(),
+            "post_admin_moderation_by_content_id_resolve": (
+                lambda: c.post_admin_moderation_by_content_id_resolve(
+                    content_id="msg_1", body={"action": "block"}
+                )
+            ),
             "get_admin_audit": lambda: c.get_admin_audit(since=0, until=2e9),
             "post_admin_jobs_by_job_id_replay": (
                 lambda: c.post_admin_jobs_by_job_id_replay(

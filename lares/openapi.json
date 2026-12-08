@@ -2250,6 +2250,69 @@
         }
       }
     },
+    "/v1/admin/moderation/{contentId}/resolve": {
+      "post": {
+        "summary": "Close one moderation item with a terminal decision",
+        "description": "Records `allow` or `block` for the content id and emits one audit event. The moderation log is append-only and has no status column, so the decision is a new row and the route refuses a second resolve with `409 conflict` rather than overwriting the first: an operator reading the log afterwards can still say who decided what. `tenant=` is the only widening, and a foreign id answers `404`.",
+        "parameters": [
+          {
+            "name": "contentId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The moderated content's id, read inside the caller's tenant or with `tenant=`."
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "action"
+                ],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "allow",
+                      "block"
+                    ],
+                    "description": "The terminal decision."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The decision was recorded; returns resolved, target, action and decision_id"
+          },
+          "400": {
+            "description": "action is missing or not allow/block"
+          },
+          "404": {
+            "description": "No such item in this tenant"
+          },
+          "409": {
+            "description": "The item already has a terminal decision"
+          }
+        }
+      }
+    },
     "/v1/admin/audit": {
       "get": {
         "tags": [

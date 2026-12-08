@@ -375,6 +375,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "admin", "jobs", "{job_id}"),
     ("v1", "admin", "jobs", "{job_id}", "replay"),
     ("v1", "admin", "moderation"),
+    ("v1", "admin", "moderation", "{content_id}", "resolve"),
     ("v1", "admin", "audit"),
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
@@ -7405,6 +7406,57 @@ class App:
             "scan_exhausted": scan_exhausted,
         }
 
+    def resolve_admin_moderation(
+        self,
+        content_id: str,
+        body: Dict[str, Any],
+        query: Dict[str, List[str]],
+    ) -> Dict[str, Any]:
+        """Close one moderation item: ``allow`` or ``block``, once (#67).
+
+        The store's moderation log is append-only and has no status column, so a
+        resolution is a new terminal row and ``repo.resolve_moderation`` decides
+        inside one transaction. A second resolve is a `409`, never a silent
+        overwrite: an operator reading the log afterwards must be able to say who
+        decided what. Unlike the admin reads, this is a write, so it emits one
+        audit event with the actor, the id and the decision.
+        """
+
+        scope = self._admin_scope_tenant(query)
+        action = str(body.get("action") or "").strip().lower()
+        if action not in ("allow", "block"):
+            raise BadRequest("action must be allow or block")
+        actor = str(current_principal().get("sub") or "local")
+        outcome = self.repo.resolve_moderation(
+            str(content_id), action, actor=actor, tenant_id=scope
+        )
+        if outcome == "not_found":
+            raise ApiError(404, "not_found", "moderation item not found")
+        if outcome == "already_resolved":
+            raise ApiError(
+                409, "conflict", "moderation item is already resolved"
+            )
+        decision_id = "dec_" + uuid.uuid4().hex[:16]
+        self.repo.append_event(
+            {
+                "type": "admin.moderation.resolved",
+                "created_at": self.now(),
+                "payload": {
+                    "actor": actor,
+                    "tenant_id": scope,
+                    "target": str(content_id),
+                    "action": action,
+                    "decision_id": decision_id,
+                },
+            }
+        )
+        return {
+            "resolved": True,
+            "target": str(content_id),
+            "action": action,
+            "decision_id": decision_id,
+        }
+
     def replay_admin_job(
         self,
         job_id: str,
@@ -7618,6 +7670,15 @@ class App:
             if method == "GET" and parts == ["v1", "admin", "moderation"]:
                 require_role("admin")
                 return 200, self.list_admin_moderation(query)
+
+            if (
+                method == "POST"
+                and len(parts) == 5
+                and parts[:3] == ["v1", "admin", "moderation"]
+                and parts[4] == "resolve"
+            ):
+                require_role("admin")
+                return 200, self.resolve_admin_moderation(parts[3], body, query)
 
             if method == "GET" and parts == ["v1", "admin", "audit"]:
                 require_role("admin")
