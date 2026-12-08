@@ -1386,6 +1386,9 @@ class Repository(Protocol):
         self, character_id: Optional[str] = None, tenant_id: Optional[str] = None
     ) -> List[Dict[str, Any]]: ...
     def append_message(self, message: Dict[str, Any]) -> None: ...
+    def append_message_if_conversation_exists(
+        self, message: Dict[str, Any]
+    ) -> bool: ...
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]: ...
     def replace_messages(self, conversation_id: str, messages: Sequence[Dict[str, Any]]) -> None: ...
 
@@ -1583,6 +1586,15 @@ class Repository(Protocol):
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        ``None`` means the store refused because the erase got there first,
+        which is the answer that keeps ``prompt_preview`` out of
+        ``dsar_export``.
+        """
     def get_turn_trace(
         self, turn_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]: ...
@@ -1964,6 +1976,28 @@ class InMemoryRepository:
         self.messages.setdefault(message["conversation_id"], []).append(
             copy.deepcopy(message)
         )
+
+    def append_message_if_conversation_exists(
+        self, message: Dict[str, Any]
+    ) -> bool:
+        """Append only while the conversation row is still there (#582).
+
+        The check and the append are one critical section, so an erase that
+        runs between them cannot land the message afterwards: whichever takes
+        ``_list_lock`` first, the erase either sees the message and pops it
+        with its conversation, or removes the conversation first and the
+        append refuses. ``hard_delete_user_data`` pops both under this same
+        lock, which is what makes the pair an operation rather than a window.
+        """
+
+        conversation_id = message["conversation_id"]
+        with self._list_lock:
+            if conversation_id not in self.conversations:
+                return False
+            self.messages.setdefault(conversation_id, []).append(
+                copy.deepcopy(message)
+            )
+            return True
 
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         return [copy.deepcopy(message) for message in self.messages.get(conversation_id, [])]
@@ -2539,6 +2573,35 @@ class InMemoryRepository:
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
         with self._trace_lock:
+            existing = self.turn_traces.get(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            self.turn_traces[value["turn_id"]] = value
+        return copy.deepcopy(value)
+
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        ``None`` means refused. The check and the write are one critical
+        section, in the same sense as ``append_message_if_conversation_exists``:
+        ``hard_delete_user_data`` drops the conversation under ``_list_lock``
+        and then sweeps ``turn_traces`` under this same lock, so an erase that
+        gets there first makes the check false, and one that runs afterwards
+        sweeps the row this call just wrote -- the sweep selects by
+        ``user_id``/``conversation_id``, not by a snapshot taken before it.
+        """
+
+        value = _normalize_turn_trace(trace)
+        conversation_id = value.get("conversation_id")
+        if conversation_id is None:
+            return self.merge_turn_trace(value)
+        with self._trace_lock:
+            if conversation_id not in self.conversations:
+                return None
             existing = self.turn_traces.get(value["turn_id"])
             if existing is not None:
                 value = _normalize_turn_trace(
@@ -3521,12 +3584,18 @@ class InMemoryRepository:
             for message in self.messages.get(conversation_id, [])
             if message.get("id")
         ]
-        erased["messages"] = sum(
-            len(self.messages.pop(conversation_id, []) or [])
-            for conversation_id in conversation_ids
-        )
-        for conversation_id in conversation_ids:
-            self.conversations.pop(conversation_id, None)
+        # #582: the conversation row and its messages leave under the lock the
+        # append takes, so ``append_message_if_conversation_exists`` cannot
+        # insert between this pop and the next. Ordering here is messages then
+        # conversation (the count below is the messages row count), and either
+        # order is safe once both are inside the same critical section.
+        with self._list_lock:
+            erased["messages"] = sum(
+                len(self.messages.pop(conversation_id, []) or [])
+                for conversation_id in conversation_ids
+            )
+            for conversation_id in conversation_ids:
+                self.conversations.pop(conversation_id, None)
         erased["conversations"] = len(conversation_ids)
 
         # P12a rows: an episode is derived from a conversation and its links
@@ -4520,6 +4589,42 @@ class SqliteRepository:
                 float(message["created_at"]),
                 json.dumps(message.get("meta", {}), ensure_ascii=False),
             ),
+        )
+
+    def append_message_if_conversation_exists(
+        self, message: Dict[str, Any]
+    ) -> bool:
+        """Append only while the conversation row is still there (#582).
+
+        One statement, not a check followed by an insert: the predicate is part
+        of the insert, so there is no point at which a caller can observe the
+        conversation and then write into it after an erase has taken it. SQLite
+        runs one writer at a time, so this statement either lands before the
+        erase's transaction (and the erase's own ``DELETE`` sweeps the row) or
+        after it commits (and the ``WHERE EXISTS`` is false).
+
+        ``rowcount`` is the store's answer, not a guess from a second read.
+        """
+
+        return (
+            self._execute_count(
+                "INSERT OR REPLACE INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?)",
+                (
+                    message["id"],
+                    message["conversation_id"],
+                    message["role"],
+                    message["text"],
+                    int(message.get("turn", 0)),
+                    message.get("engine"),
+                    float(message["created_at"]),
+                    json.dumps(message.get("meta", {}), ensure_ascii=False),
+                    message["conversation_id"],
+                ),
+            )
+            > 0
         )
 
     @staticmethod
@@ -5699,6 +5804,54 @@ class SqliteRepository:
                     merge_trace_records(existing, value)
                 )
             self.save_turn_trace(value)
+        return value
+
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        The predicate travels with the insert (``WHERE EXISTS``) inside the
+        same transaction that reads the row being merged, so there is no point
+        at which this call can see the conversation and then write into it
+        after an erase has taken it. ``None`` means the insert matched nothing.
+        """
+
+        value = _normalize_turn_trace(trace)
+        conversation_id = value.get("conversation_id")
+        if conversation_id is None:
+            return self.merge_turn_trace(value)
+        with self.transaction():
+            existing = self.get_turn_trace(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            written = self._execute_count(
+                "INSERT OR REPLACE INTO turn_traces "
+                "(turn_id, tenant_id, user_id, conversation_id, turn, trace_id, "
+                "spans_json, prompt_hash, prompt_preview, status, created_at, "
+                "updated_at) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?)",
+                (
+                    value["turn_id"],
+                    value["tenant_id"],
+                    value["user_id"],
+                    value["conversation_id"],
+                    value["turn"],
+                    value["trace_id"],
+                    json.dumps(value["spans"], ensure_ascii=False),
+                    value["prompt_hash"],
+                    value["prompt_preview"],
+                    value["status"],
+                    value["created_at"],
+                    value["updated_at"],
+                    conversation_id,
+                ),
+            )
+        if written <= 0:
+            return None
         return value
 
     def list_turn_traces(

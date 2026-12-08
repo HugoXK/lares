@@ -593,7 +593,22 @@ class TraceCollector:
                 del self._spans[index]
             self._drop("size_cap")
 
-    def finish(self, *, status: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def finish(
+        self,
+        *,
+        status: Optional[str] = None,
+        require_existing_conversation: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Close the span and persist the trace, merging any earlier write.
+
+        ``require_existing_conversation`` (#582) makes the existence predicate
+        part of the store write instead of a read taken here: an erase that
+        lands between this call and the store then refuses the row rather than
+        leaving ``prompt_preview`` -- which quotes the erased prompt -- behind
+        for ``dsar_export`` to return. A refused trace is counted and neither
+        stored nor exported.
+        """
+
         if not self.enabled:
             return None
         if self._finished:
@@ -621,14 +636,25 @@ class TraceCollector:
         try:
             result: Optional[Dict[str, Any]] = None
             if self.persist:
-                merge = getattr(self.repository, "merge_turn_trace", None)
-                if merge is not None:
-                    result = merge(record)
+                guarded = getattr(
+                    self.repository,
+                    "merge_turn_trace_if_conversation_exists",
+                    None,
+                )
+                if require_existing_conversation and guarded is not None:
+                    if self.conversation_id is None:
+                        result = self._write_merged(record)
+                    else:
+                        result = guarded(record)
+                        if result is None:
+                            # The conversation this turn belongs to is gone, so
+                            # the trace is the erased turn's last copy: drop it
+                            # before the store and the exporter see it, exactly
+                            # as ``_append_message`` refuses the settlement.
+                            self._drop("conversation_erased")
+                            return None
                 else:
-                    existing = self.repository.get_turn_trace(self.turn_id)
-                    if existing is not None:
-                        record = merge_trace_records(existing, record)
-                    result = self.repository.save_turn_trace(record)
+                    result = self._write_merged(record)
             else:
                 result = record
         except Exception:  # tracing never breaks the turn it observes
@@ -643,11 +669,16 @@ class TraceCollector:
                 self._drop("export_failed")
         return result
 
-    @staticmethod
-    def _merge(
-        existing: Mapping[str, Any], incoming: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        return merge_trace_records(existing, incoming)
+    def _write_merged(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Write one trace row through the store's unguarded merge."""
+
+        merge = getattr(self.repository, "merge_turn_trace", None)
+        if merge is not None:
+            return merge(record)
+        existing = self.repository.get_turn_trace(self.turn_id)
+        if existing is not None:
+            record = merge_trace_records(existing, record)
+        return self.repository.save_turn_trace(record)
 
 
 def turn_key(conversation_id: str, turn: int) -> str:
