@@ -370,6 +370,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "admin", "tenants"),
     ("v1", "admin", "tenants", "{tenant_id}"),
     ("v1", "admin", "jobs"),
+    ("v1", "admin", "jobs", "{job_id}"),
     ("v1", "admin", "jobs", "{job_id}", "replay"),
     ("v1", "admin", "moderation"),
     ("v1", "admin", "audit"),
@@ -7216,6 +7217,20 @@ class App:
         page, next_cursor = self._admin_page(items, query, "admin_jobs")
         return {"items": page, "next_cursor": next_cursor, "tenant_id": scope}
 
+    def get_admin_job(self, job_id: str, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        """One job by id, inside the caller's tenant.
+
+        A job that exists in another tenant answers ``404 not_found``, the same
+        answer as a job that does not exist: the path id is not an authorisation,
+        and a ``403`` here would confirm the id exists elsewhere.
+        """
+
+        scope = self._admin_scope_tenant(query)
+        job = self.repo.get_job(str(job_id), tenant_id=scope)
+        if job is None:
+            raise ApiError(404, "not_found", "job not found")
+        return self._admin_job_summary(job)
+
     def list_admin_moderation(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         scope = self._admin_scope_tenant(query)
         status = str((query.get("status") or [""])[0] or "").strip()
@@ -7532,6 +7547,14 @@ class App:
             if method == "GET" and parts == ["v1", "admin", "jobs"]:
                 require_role("admin")
                 return 200, self.list_admin_jobs(query)
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "admin", "jobs"]
+            ):
+                require_role("admin")
+                return 200, self.get_admin_job(parts[3], query)
 
             if method == "GET" and parts == ["v1", "admin", "moderation"]:
                 require_role("admin")
