@@ -995,11 +995,19 @@ class PostgresRepository(SqliteRepository):
 
     @contextmanager
     def transaction(self) -> Iterator["PostgresRepository"]:
-        """One real transaction; the SQLite override sends BEGIN IMMEDIATE."""
+        """One real transaction; the SQLite override sends BEGIN IMMEDIATE.
 
-        if self._transaction_depth:
-            raise RuntimeError("nested repository transactions are not supported")
+        The depth check is inside the lock: ``_transaction_depth`` is shared by
+        the repository, so a second thread must wait for the first transaction
+        to finish rather than read another thread's depth as a nested call.
+        ``_lock`` is reentrant, so a real nested call still raises.
+        """
+
         with self._lock:
+            if self._transaction_depth:
+                raise RuntimeError(
+                    "nested repository transactions are not supported"
+                )
             with self._transaction_scope():
                 self._transaction_depth = 1
                 try:
