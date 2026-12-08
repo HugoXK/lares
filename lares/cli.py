@@ -62,6 +62,32 @@ def _redact_dsn(url: str) -> str:
     return f"{head}?{'&'.join(pairs)}"
 
 
+def _escape_terminal_text(value: object) -> str:
+    """Render untrusted text on one printable line (#547).
+
+    Human output prints model- and user-derived text on a terminal, where a
+    control character is not content but a command: ``\x1b[2J`` repaints the
+    screen and a newline forges whatever fields follow it. Every human-output
+    path routes such text through this helper, which spells each non-printable
+    character as its escape instead of emitting it. Printable text, including
+    non-ASCII, is left alone so ``味增`` and ``café`` still read as written.
+    ``--json`` output is not touched: JSON already escapes control characters
+    and is the machine contract.
+    """
+
+    escaped = []
+    for char in str(value):
+        if char.isprintable():
+            escaped.append(char)
+        elif ord(char) <= 0xFF:
+            escaped.append(f"\\x{ord(char):02x}")
+        elif ord(char) <= 0xFFFF:
+            escaped.append(f"\\u{ord(char):04x}")
+        else:
+            escaped.append(f"\\U{ord(char):08x}")
+    return "".join(escaped)
+
+
 DEMO_CARD: Dict[str, object] = {
     "name": "Aurelia",
     "description": (
@@ -152,12 +178,12 @@ def demo() -> int:
     print(f"Query: {query}")
     print("Retrieved memories:")
     for memory in chosen:
-        print(f"  - [{memory.kind}] {memory.text}")
+        print(f"  - [{memory.kind}] {_escape_terminal_text(memory.text)}")
     print()
 
     draft = _compose_reply(spec, chosen)
     print("Memory-grounded draft (deterministic, no LLM):")
-    print(f"  {draft}")
+    print(f"  {_escape_terminal_text(draft)}")
     print()
 
     review = score_reply(spec, draft, canon_keywords=["ledger", "promises"])
@@ -195,7 +221,7 @@ def _compose_reply(spec: PersonaSpec, memories: Sequence[Memory]) -> str:
 
     lines = ["You're back. I kept the fire low for you."]
     for memory in memories[:2]:
-        lines.append(f"I remember: {memory.text}")
+        lines.append(f"I remember: {_escape_terminal_text(memory.text)}")
     lines.append("We can take it slowly tonight.")
     return " ".join(lines)
 
@@ -208,7 +234,7 @@ def ask(query: str) -> int:
     memories = _seed_memories(now)
     chosen = retrieve(memories, query, now, k=3, max_chars=600)
 
-    print(f"Query: {query}")
+    print(f"Query: {_escape_terminal_text(query)}")
     if not chosen:
         print("No relevant memories. The character would answer from persona only.")
         print(f"Draft: {spec.greeting}")
@@ -216,9 +242,9 @@ def ask(query: str) -> int:
 
     print("Relevant memories:")
     for memory in chosen:
-        print(f"  - [{memory.kind}] {memory.text}")
+        print(f"  - [{memory.kind}] {_escape_terminal_text(memory.text)}")
     print()
-    print(f"Draft: {_compose_reply(spec, chosen)}")
+    print(f"Draft: {_escape_terminal_text(_compose_reply(spec, chosen))}")
     return 0
 
 
@@ -1692,7 +1718,7 @@ def _audit_writes(args: argparse.Namespace) -> int:
                 row["reason_code"],
                 int(row.get("source_turn") or 0),
                 str(row.get("memory_id") or "-"),
-                str(row.get("text") or "")[:70],
+                _escape_terminal_text(row.get("text") or "")[:70],
             )
         )
     return 0
@@ -2342,7 +2368,7 @@ def _memory_why(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(provenance, ensure_ascii=False, sort_keys=True))
         return 0
-    text = str(provenance.get("text") or "")
+    text = _escape_terminal_text(provenance.get("text") or "")
     print(f"memory       {provenance['memory_id']}")
     print(f"kind         {provenance['kind']}")
     print(f"text         {text[:72]}{'…' if len(text) > 72 else ''}")
