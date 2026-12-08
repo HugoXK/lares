@@ -10,6 +10,7 @@ from unittest.mock import patch
 from lares import cli
 from lares.config import Config
 from lares.factory import build_repository
+from lares.memory import new_memory
 from lares.repository import SCHEMA_VERSION, SqliteRepository
 from lares.service import App
 from lares.tracing import turn_key
@@ -669,6 +670,116 @@ class RedactDsnTests(unittest.TestCase):
             json.loads(output)["database"],
             "postgresql://alice:***@db.internal:5432/lares",
         )
+
+
+class MemoryWhyCliTests(unittest.TestCase):
+    """``lares memory why`` prints the same provenance document as the route (#512)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        self.env = {
+            "LARES_DATABASE_URL": "sqlite:///" + self.path,
+            "LARES_AUTH_SECRET": "cli-secret",
+        }
+        repository = SqliteRepository(self.path)
+        self.addCleanup(repository.close)
+        app = App(repository=repository)
+        character = app.create_character({"name": "Ada"})
+        self.conversation_id = "conv_cli_why"
+        repository.save_conversation(
+            {
+                "id": self.conversation_id,
+                "character_id": character["id"],
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "default",
+            }
+        )
+        self.message_id = "msg_cli_why"
+        repository.append_message(
+            {
+                "id": self.message_id,
+                "conversation_id": self.conversation_id,
+                "role": "user",
+                "text": "I take my coffee black",
+                "turn": 1,
+                "sequence": 2,
+                "engine": None,
+                "created_at": 1.0,
+                "meta": {},
+            }
+        )
+        meta = {"character_id": character["id"], "user_id": "u1"}
+        self.relic = new_memory(
+            id="mem_cli_why_turn",
+            kind="preference",
+            text="the user takes coffee black",
+            created_at=2.0,
+            branch_id="main",
+            source_turn=1,
+            source_id=self.message_id,
+            meta=dict(meta, conversation_id=self.conversation_id),
+        )
+        repository.save_memory(self.relic)
+        self.manual = new_memory(
+            id="mem_cli_why_manual",
+            kind="fact",
+            text="a card the operator wrote by hand",
+            created_at=3.0,
+            branch_id="main",
+            source_turn=0,
+            source_id=None,
+            meta=meta,
+        )
+        repository.save_memory(self.manual)
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env, clear=False), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _document(self, memory_id):
+        repository = SqliteRepository(self.path)
+        self.addCleanup(repository.close)
+        return App(repository=repository).memory_provenance(memory_id)
+
+    def test_a_turn_relic_names_its_turn_and_conversation(self):
+        code, output, _ = self._run(["memory", "why", self.relic.id])
+        self.assertEqual(code, 0)
+        self.assertIn("provenance   turn", output)
+        self.assertIn("turn         1", output)
+        self.assertIn(self.conversation_id, output)
+        self.assertIn("preference", output)
+
+    def test_a_manual_relic_reports_manual_instead_of_a_turn(self):
+        code, output, _ = self._run(["memory", "why", self.manual.id])
+        self.assertEqual(code, 0)
+        self.assertIn("provenance   manual", output)
+        self.assertIn("conversation -", output)
+        self.assertIn("model        -", output)
+
+    def test_json_is_the_document_the_route_returns(self):
+        # The card's reason for `--json`: the CLI and the endpoint must not
+        # drift, so the comparison is against the service method itself, not
+        # against a literal this test would have to keep in sync by hand.
+        code, output, _ = self._run(
+            ["memory", "why", self.relic.id, "--json"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output), self._document(self.relic.id))
+
+    def test_a_missing_id_exits_2_with_nothing_on_stdout(self):
+        code, output, err = self._run(["memory", "why", "mem_absent"])
+        self.assertEqual(code, 2)
+        self.assertEqual(output, "")
+        self.assertIn("not_found", err)
 
 
 class MemoryBulkCliTests(unittest.TestCase):
