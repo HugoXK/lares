@@ -2777,6 +2777,22 @@ class App:
 
         if trace is None:
             return
+        if (
+            trace.conversation_id is not None
+            and self.repo.get_conversation(trace.conversation_id) is None
+        ):
+            # #567: an erase can land while the turn is still running. The trace
+            # is then the last surviving copy of the turn: ``prompt_preview``
+            # holds the prompt verbatim, so a row written here would hand the
+            # erased text back through ``dsar_export``, which selects traces by
+            # ``user_id``. A turn whose conversation is gone therefore records
+            # nothing -- the same absence ``_append_message`` refuses to settle
+            # into -- and no row reaches the store or the exporter.
+            self.metrics.inc(
+                "lares_trace_dropped_total",
+                labels={"reason": "conversation_erased"},
+            )
+            return
         try:
             rows = self.repo.list_usage_records(
                 conversation_id=trace.conversation_id,
