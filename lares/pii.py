@@ -24,7 +24,7 @@ import re
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ZERO_WIDTH = frozenset("\u200b\u200c\u200d\u2060\ufeff")
 
@@ -139,6 +139,47 @@ def _valid_iban(value: str) -> bool:
     return int(numeric) % 97 == 1
 
 
+def _grouped_iban_spans(text: str) -> List[Tuple[int, int]]:
+    """Return the span of every valid grouped IBAN in ``text``.
+
+    A grouped IBAN may be printed with a short final group (``NL91 ABNA 0417
+    1643 00``), so the pattern allows a 1-3 character tail. When the line
+    continues with a word (``BE68 5390 0754 7034 EUR``), that word matches the
+    tail instead, mod-97 then fails on the longer span, and ``finditer`` has
+    already walked past the value, so the shorter span is never tried (#48
+    N1). Validate the longest candidate, then give the tail back one group at
+    a time; an IBAN whose real last group is short still validates in full.
+    """
+
+    spans: List[Tuple[int, int]] = []
+    position = 0
+    while True:
+        match = _IBAN_GROUPED.search(text, position)
+        if match is None:
+            break
+        start = match.start()
+        candidate = match.group()
+        found: Optional[Tuple[int, int]] = None
+        while candidate:
+            if _valid_iban(candidate):
+                found = (start, start + len(candidate))
+                break
+            cut = candidate.rfind(" ")
+            if cut <= 0:
+                break
+            candidate = candidate[:cut]
+        if found is None:
+            # Nothing valid starts here: move one character on rather than past
+            # the whole greedy match, so a later IBAN inside it is still seen.
+            position = start + 1
+            continue
+        spans.append(found)
+        # Resume where the value ended, not where the greedy match ended: a
+        # second IBAN printed right after the first sits inside that match.
+        position = found[1]
+    return spans
+
+
 def _overlaps(left: Tuple[int, int], right: Tuple[int, int]) -> bool:
     return left[0] < right[1] and right[0] < left[1]
 
@@ -174,10 +215,11 @@ def detect(text: str, min_confidence: float = 0.0) -> List[Dict[str, Any]]:
     for match in _CN_ID.finditer(normalized):
         if _valid_cn_id(match.group()):
             add("gov_id", match.start(), match.end(), 0.99)
-    for pattern in (_IBAN, _IBAN_GROUPED):
-        for match in pattern.finditer(normalized):
-            if _valid_iban(match.group()):
-                add("iban", match.start(), match.end(), 0.98)
+    for match in _IBAN.finditer(normalized):
+        if _valid_iban(match.group()):
+            add("iban", match.start(), match.end(), 0.98)
+    for start, end in _grouped_iban_spans(normalized):
+        add("iban", start, end, 0.98)
     for match in _CARD.finditer(normalized):
         digits = re.sub(r"\D", "", match.group())
         # An all-zero run is a placeholder (``0000 0000 0000 0000``), not a
@@ -223,8 +265,16 @@ def policy_version() -> int:
     return int(_policy().get("version") or 1)
 
 
-def redact(text: str, surface: str) -> Tuple[str, List[str]]:
-    """Apply the policy for ``surface``; return the text and the classes found."""
+def redact(
+    text: str, surface: str, exclude: Sequence[str] = ()
+) -> Tuple[str, List[str]]:
+    """Apply the policy for ``surface``; return the text and the classes found.
+
+    ``exclude`` drops whole classes from the surface: the trace surface keeps a
+    tail for card/gov/IBAN while identifier-valued attributes skip the phone
+    rule, because ``user_13800138000`` is an opaque handle and not a number you
+    could call (#246, and the CR at 9701b989 for the new classes).
+    """
 
     policy = _policy()["surfaces"].get(surface)
     if policy is None:
@@ -232,7 +282,12 @@ def redact(text: str, surface: str) -> Tuple[str, List[str]]:
     mode = policy.get("mode")
     keep = int(policy.get("keep", 4))
     minimum = float(_policy().get("min_confidence") or 0.0)
-    detections = detect(text, minimum)
+    skipped = frozenset(str(name) for name in exclude)
+    detections = [
+        item
+        for item in detect(text, minimum)
+        if item["pii_class"] not in skipped
+    ]
     classes = sorted({item["pii_class"] for item in detections})
     redacted = str(text)
     for item in sorted(detections, key=lambda value: value["span"][0], reverse=True):
