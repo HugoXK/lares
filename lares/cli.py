@@ -722,6 +722,107 @@ def _key_scopes(values: Optional[Sequence[str]]) -> List[str]:
     return scopes
 
 
+def _audit_ledger(args: argparse.Namespace) -> int:
+    """Verify or export the tamper-evident ledger (#47).
+
+    ``verify`` reads a range and names the exact first divergence; ``export``
+    writes JSONL rows plus a manifest, then re-reads the file it wrote and
+    verifies that copy before reporting success. An export that cannot prove
+    itself is removed rather than left behind.
+    """
+
+    import json
+    import os
+
+    from . import audit
+    from .config import Config
+    from .factory import build_repository
+
+    if not getattr(args, "action", None):
+        print("usage: lares audit {verify,export}", file=sys.stderr)
+        return 2
+    from_seq = int(args.from_seq)
+    to_seq = None if args.to_seq is None else int(args.to_seq)
+    if from_seq < 1:
+        print("error: --from must be at least 1", file=sys.stderr)
+        return 2
+    if to_seq is not None and to_seq < from_seq:
+        print("error: --to must not be before --from", file=sys.stderr)
+        return 2
+
+    repository = build_repository(Config.from_env())
+    try:
+        rows = repository.iter_audit(from_seq, to_seq)
+        if args.action == "verify":
+            report = audit.verify_chain(rows, allow_truncated_head=from_seq != 1)
+            if args.json:
+                print(
+                    json.dumps(report, ensure_ascii=False, sort_keys=True)
+                )
+            elif report["ok"]:
+                print(
+                    "audit chain OK: %d rows, seq %s..%s, last_hash %s"
+                    % (
+                        report["count"],
+                        report["first_seq"],
+                        report["last_seq"],
+                        report["last_hash"],
+                    )
+                )
+            else:
+                divergence = report["first_divergence"]
+                print(
+                    "audit chain BROKEN at seq %s: %s (%s)"
+                    % (
+                        divergence["seq"],
+                        divergence["reason"],
+                        divergence["detail"],
+                    ),
+                    file=sys.stderr,
+                )
+            return 0 if report["ok"] else 1
+
+        if not rows:
+            print(
+                "error: no audit rows in the requested range", file=sys.stderr
+            )
+            return 1
+        try:
+            header, manifest_path = audit.write_bundle(rows, args.out)
+        except audit.BundleVerificationError as error:
+            print("error: %s" % error, file=sys.stderr)
+            return 1
+        except (OSError, ValueError) as error:
+            print("error: cannot write the bundle: %s" % error, file=sys.stderr)
+            return 2
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "bundle": os.path.abspath(args.out),
+                        "manifest": manifest_path,
+                        **header,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print("wrote %d rows to %s" % (header["count"], args.out))
+            print(
+                "manifest %s (first_seq %s, last_seq %s, last_hash %s)"
+                % (
+                    manifest_path,
+                    header["first_seq"],
+                    header["last_seq"],
+                    header["last_hash"],
+                )
+            )
+        return 0
+    finally:
+        repository.close()
+
+
 def _keys(args: argparse.Namespace) -> int:
     """Mint, list, rotate and revoke scoped API keys (#283, #7).
 
@@ -3223,6 +3324,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 
+    audit_verify_parser = audit_sub.add_parser(
+        "verify", help="verify the tamper-evident chain over a sequence range"
+    )
+    audit_verify_parser.add_argument("--from", dest="from_seq", type=int, default=1)
+    audit_verify_parser.add_argument("--to", dest="to_seq", type=int, default=None)
+    audit_verify_parser.add_argument("--json", action="store_true")
+
+    audit_export_parser = audit_sub.add_parser(
+        "export", help="write the chain as JSONL plus a verifiable manifest"
+    )
+    audit_export_parser.add_argument("--from", dest="from_seq", type=int, default=1)
+    audit_export_parser.add_argument("--to", dest="to_seq", type=int, default=None)
+    audit_export_parser.add_argument("--out", required=True, metavar="PATH")
+    audit_export_parser.add_argument("--json", action="store_true")
+
     audit_decisions_parser = audit_sub.add_parser(
         "decisions",
         help="the decision journal: one line per decision.recorded event",
@@ -3778,6 +3894,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "audit":
         if args.action == "usage":
             return _audit(args)
+        if args.action in ("verify", "export"):
+            return _audit_ledger(args)
         if args.action == "traces":
             return _audit_traces(args)
         if args.action == "retrieval":
