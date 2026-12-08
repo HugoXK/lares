@@ -17,9 +17,10 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Sequence, Tuple
 
 ZERO_WIDTH = frozenset("\u200b\u200c\u200d\u2060\ufeff")
 
@@ -226,4 +227,71 @@ def redact(text: str, surface: str) -> Tuple[str, List[str]]:
             raise ValueError("unknown PII mode %r" % mode)
         redacted = redacted[:start] + replacement + redacted[end:]
     return redacted, classes
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every string leaf in a decoded log record or trace, keys included."""
+
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from _strings(key)
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _strings(item)
+
+
+def scan_records(
+    records: Iterable[Any],
+    *,
+    min_confidence: float = 0.0,
+    since: Any = None,
+) -> Dict[str, Any]:
+    """Count residual detections in already-emitted records.
+
+    A record is a decoded JSON value when possible; a bare line is scanned as
+    text. Only counts are returned, never the match or the surrounding field:
+    a scanner run by an operator must not become another place PII is printed.
+    """
+
+    counts: Dict[str, int] = defaultdict(int)
+    records_seen = 0
+    for record in records:
+        if isinstance(record, str) and record.strip():
+            try:
+                record = json.loads(record)
+            except (TypeError, ValueError):
+                pass
+        if since is not None and isinstance(record, Mapping):
+            timestamp = record.get("ts", record.get("created_at"))
+            if timestamp is not None:
+                try:
+                    if float(timestamp) < float(since):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+        records_seen += 1
+        for text in _strings(record):
+            for item in detect(text, min_confidence):
+                counts[item["pii_class"]] += 1
+    return {
+        "records": records_seen,
+        "total": sum(counts.values()),
+        "residual": dict(sorted(counts.items())),
+    }
+
+
+def scan_lines(
+    lines: Iterable[str],
+    *,
+    min_confidence: float = 0.0,
+    since: Any = None,
+) -> Dict[str, Any]:
+    return scan_records(
+        (line for line in lines if line.strip()),
+        min_confidence=min_confidence,
+        since=since,
+    )
+
 
