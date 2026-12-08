@@ -1,0 +1,154 @@
+"""#49 (P46): per-tenant key custody under ``LARES_KEY_DIR``.
+
+A key file is ``<tenant>.key`` and contains
+``{"key_id": "...", "key": "<base64 32 bytes>", "created_at": <float>}``. It
+must be a regular, non-symlink file owned by the process and mode ``0600``;
+anything else is refused rather than repaired, because silently loosening
+custody is how a key ends up world-readable.
+
+The key id travels with the key so a later rotation can decrypt with the id
+recorded on a row, not with whichever key happens to be current.
+
+Key bytes stay out of logs: ``repr(Keyring)`` shows only the directory, and
+``repr(KeyMaterial)`` shows the tenant, key id and path with the bytes replaced
+by a redacted marker. Neither string contains the key, so either object can be
+logged or pasted into an incident report without leaking the material.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import stat
+from dataclasses import dataclass, field
+from typing import Mapping, Optional
+
+from .crypto import CryptoError, tenant_name
+
+KEY_DIR_ENV = "LARES_KEY_DIR"
+KEY_SUFFIX = ".key"
+KEY_BYTES = 32
+
+
+class KeyringError(CryptoError):
+    """A key file is missing, mispermissioned, or malformed."""
+
+
+@dataclass(frozen=True)
+class KeyMaterial:
+    """One tenant's key file, validated and parsed.
+
+    ``key`` is excluded from the generated ``repr``; the explicit ``__repr__``
+    below names the tenant, key id and path and puts a redacted marker where
+    the bytes would be, so the material can be logged without leaking it.
+    """
+
+    tenant_id: str
+    key_id: str
+    key: bytes = field(repr=False)
+    path: str
+
+    def __repr__(self) -> str:
+        return "KeyMaterial(tenant_id=%r, key_id=%r, secret=<redacted %d bytes>, path=%r)" % (
+            self.tenant_id,
+            self.key_id,
+            len(self.key),
+            self.path,
+        )
+
+
+class Keyring:
+    """Per-tenant key files under ``LARES_KEY_DIR``."""
+
+    def __init__(
+        self,
+        key_dir: Optional[str] = None,
+        *,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        source = os.environ if env is None else env
+        selected = key_dir if key_dir is not None else source.get(KEY_DIR_ENV)
+        self.key_dir = os.path.abspath(selected) if selected else None
+
+    def __repr__(self) -> str:  # pragma: no cover - keeps key bytes out of logs
+        return "Keyring(%r)" % (self.key_dir,)
+
+    def _directory(self) -> str:
+        if not self.key_dir:
+            raise KeyringError("%s is not set" % KEY_DIR_ENV)
+        if not os.path.isdir(self.key_dir):
+            raise KeyringError("key directory does not exist: %s" % self.key_dir)
+        return self.key_dir
+
+    def path_for(self, tenant_id: str) -> str:
+        try:
+            name = tenant_name(tenant_id)
+        except CryptoError as error:
+            raise KeyringError(str(error)) from error
+        return os.path.join(self._directory(), name + KEY_SUFFIX)
+
+    def load(self, tenant_id: str) -> KeyMaterial:
+        path = self.path_for(tenant_id)
+        try:
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            raise KeyringError("no key for tenant %r" % tenant_id)
+        except OSError as error:
+            raise KeyringError("cannot open key for tenant %r: %s" % (tenant_id, error))
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise KeyringError("key for tenant %r is not a regular file" % tenant_id)
+            if info.st_uid != os.geteuid():
+                raise KeyringError(
+                    "key for tenant %r is owned by uid %d, not %d"
+                    % (tenant_id, info.st_uid, os.geteuid())
+                )
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                raise KeyringError(
+                    "key for tenant %r must have mode 0600, got %04o"
+                    % (tenant_id, stat.S_IMODE(info.st_mode))
+                )
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                raw = handle.read()
+        finally:
+            os.close(descriptor)
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            raise KeyringError("key for tenant %r is not JSON: %s" % (tenant_id, error))
+        if not isinstance(document, dict):
+            raise KeyringError("key for tenant %r is not an object" % tenant_id)
+        key_id = document.get("key_id")
+        if not isinstance(key_id, str) or not key_id.strip():
+            raise KeyringError("key for tenant %r needs a non-empty key_id" % tenant_id)
+        encoded = document.get("key")
+        if not isinstance(encoded, str):
+            raise KeyringError("key for tenant %r needs a base64 key" % tenant_id)
+        try:
+            key = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            raise KeyringError("key for tenant %r is not valid base64" % tenant_id)
+        if len(key) != KEY_BYTES:
+            raise KeyringError(
+                "key for tenant %r must be %d bytes, got %d"
+                % (tenant_id, KEY_BYTES, len(key))
+            )
+        return KeyMaterial(tenant_id=tenant_id, key_id=key_id, key=key, path=path)
+
+    def list_tenants(self) -> list[str]:
+        """Tenant ids that have a key-shaped filename; ``load`` validates one."""
+
+        directory = self._directory()
+        names = []
+        for entry in os.listdir(directory):
+            if not entry.endswith(KEY_SUFFIX):
+                continue
+            tenant = entry[: -len(KEY_SUFFIX)]
+            try:
+                tenant_name(tenant)
+            except CryptoError:
+                continue
+            names.append(tenant)
+        return sorted(names)
