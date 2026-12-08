@@ -1000,24 +1000,20 @@ class TrustRootTests(unittest.TestCase):
                 self.assertFalse(status(result)["R2 security"])
                 self.assertIn("trust root", self.r2(result)[2])
 
-    def test_each_trust_path_passes_with_a_head_bound_clearance(self):
-        # #550/#561: no workflow is on this route any more - neither the one that
-        # names the required context nor the fence that refuses a rewritten one.
-        # A clearance is a comment, and any account with write access can post
-        # one, including the pull request's own author; the definition of the
-        # gate is therefore not self-authorisable and R0 refuses the whole
-        # workflow set outright (GateWorkflowFenceTests pins that). The other two
-        # paths stay on the #532 route: they are read from the base checkout, so
-        # a clearance is a second pair of eyes rather than the only lock.
+    def test_the_owner_side_paths_refuse_a_head_bound_clearance(self):
+        # #550/#561 closed the workflow half (their refusal keys on the workflow
+        # bodies, so GateWorkflowFenceTests pins it); #568 closed the other two.
+        # A clearance is a comment any write-capable account can post - the
+        # head's own author included - so on a path that decides how later heads
+        # are judged, it is the rewrite certifying itself. The R2 line still
+        # prints its clearance; the Owner-side row is what refuses the head.
         clearance = comment(f"Security: no blocker at {HEAD}", login="sec", assoc="MEMBER")
-        for path in sorted(set(TRUST_PATHS) - {GATE_WORKFLOW, FENCE_WORKFLOW}):
+        for path in ("scripts/merge_gate.py", ".github/agent/review-policy.json"):
             with self.subTest(path=path):
                 rc, out = run_main(labels=TRUST_LABELS, files=touched(path),
                                    reviews=[review("alice", "APPROVED")],
                                    comments=[clearance])
-                self.assertEqual(rc, 0, out)
-                self.assertIn("PASS R2 security: explicit Security: clearance at the head "
-                              "(the trust root (#532))", out)
+                self.assertEqual(rc, 1, out)
 
     def test_the_gate_prints_the_missing_clearance_for_a_trust_path(self):
         rc, out = run_main(labels=TRUST_LABELS,
@@ -1059,6 +1055,48 @@ class TrustRootTests(unittest.TestCase):
         files = [{"filename": f"f{index}.py"} for index in range(3000)]
         with self.assertRaisesRegex(ValueError, "3000-file API cap"):
             self.gate(TRUST_LABELS, files=files)
+
+
+class OwnerSideGateTests(unittest.TestCase):
+    """#568: the judge script and the policy it reads are Owner-side acts.
+
+    The card's PoC is one changed file, one `APPROVED` seat, and a
+    `Security: CLEAR at <head>` comment posted by the pull request's own author:
+    on the base script that payload reaches `MERGE-GATE PASS`, because the only
+    thing standing between a rewrite of the gate and a green check was a
+    clearance the rewrite's author could post. Both tests below fail on the base
+    script and pass on the fixed one, one per path.
+    """
+
+    LABELS = ("risk:T2", "state:merge-ready", "area:core")
+
+    def refusal(self, path):
+        clearance = comment(f"Security: CLEAR at {HEAD}", login="alice", assoc="OWNER")
+        return run_main(labels=self.LABELS, files=touched(path),
+                        reviews=[review("alice", "APPROVED", assoc="OWNER")],
+                        comments=[clearance])
+
+    def test_a_head_that_rewrites_the_gate_script_is_refused(self):
+        rc, out = self.refusal("scripts/merge_gate.py")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL R0 gate script: scripts/merge_gate.py: the gate script is "
+                      "an Owner-side act", out)
+        self.assertIn(f"MERGE-GATE FAIL at {HEAD}", out)
+
+    def test_a_head_that_rewrites_the_review_policy_is_refused(self):
+        rc, out = self.refusal(".github/agent/review-policy.json")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL R2 policy: .github/agent/review-policy.json: the tier policy "
+                      "is an Owner-side act", out)
+        self.assertIn(f"MERGE-GATE FAIL at {HEAD}", out)
+
+    def test_an_untouched_trust_root_prints_no_owner_side_row(self):
+        # Criterion 4: nothing changes for a PR that does not touch these paths.
+        rc, out = run_main(labels=self.LABELS,
+                           files=touched("lares/context_budget.py"),
+                           reviews=[review("alice", "APPROVED")])
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Owner-side act", out)
 
 
 class T3SeatsReviewerTests(unittest.TestCase):
