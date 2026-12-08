@@ -68,7 +68,7 @@ class ShredHandle:
     event, then calls ``finish_shred``; if the event write fails it calls
     ``restore_shred`` and the live key is back. A crash between the two steps
     leaves a ``.shredding`` file that is no longer loadable by tenant and is
-    visible to ``lares keys check``.
+    reported by ``Keyring.list_staged``.
     """
 
     tenant_id: str
@@ -197,8 +197,18 @@ class Keyring:
             )
 
     def restore_shred(self, handle: ShredHandle) -> None:
-        """Put a staged key back after the shred event could not be written."""
+        """Put a staged key back after the shred event could not be written.
 
+        A live key that reappeared at ``handle.path`` after the stage is a new
+        key, not this one: replacing it would destroy material nobody decided
+        to shred. Refusing leaves both files on disk for reconciliation.
+        """
+
+        if os.path.lexists(handle.path):
+            raise KeyringError(
+                "cannot restore staged key for tenant %r: a live key reappeared "
+                "at %s" % (handle.tenant_id, handle.path)
+            )
         try:
             os.replace(handle.staged_path, handle.path)
         except OSError as error:

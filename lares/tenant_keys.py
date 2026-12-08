@@ -5,7 +5,7 @@ an order that never claims success it cannot back: the key is renamed out of the
 loadable path, the ``tenant.key_shredded`` event is written, and only then is
 the renamed file deleted. If the event write fails the key is restored; if the
 final delete fails the event is already durable and the caller gets a
-``ShredError`` naming the staged file, which ``lares keys check`` reports.
+``ShredError`` naming the staged file, which ``Keyring.list_staged`` reports.
 
 The event carries the tenant id and the key id. It never carries key bytes, and
 no other event is appended.

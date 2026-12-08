@@ -104,6 +104,18 @@ class ShredTests(unittest.TestCase):
         with self.assertRaises(KeyringError):
             self.keyring.load("t1")
 
+    def test_a_reappeared_live_key_survives_the_restore(self):
+        path, _ = write_key(self.dir, "t1", key_id="kid-old")
+        handle = self.keyring.stage_shred("t1")
+        write_key(self.dir, "t1", key_id="kid-new")
+        with self.assertRaises(KeyringError) as caught:
+            self.keyring.restore_shred(handle)
+        self.assertIn("reappeared", str(caught.exception))
+        self.assertEqual(self.keyring.load("t1").key_id, "kid-new")
+        self.assertTrue(os.path.exists(handle.staged_path))
+        with open(handle.staged_path, "r", encoding="utf-8") as staged:
+            self.assertEqual(json.load(staged)["key_id"], "kid-old")
+
     def test_the_plain_keyring_shred_returns_the_key_id(self):
         path, _ = write_key(self.dir, "t1", key_id="kid-9")
         self.assertEqual(self.keyring.shred("t1"), "kid-9")
