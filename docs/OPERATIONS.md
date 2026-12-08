@@ -1137,6 +1137,68 @@ visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
 
+## Tamper-evident audit ledger
+
+`audit_ledger` (schema v24) is an append-only hash chain over security-relevant
+events. It is not a second event log: the events and moderation rows remain the
+records operators query, and the ledger is the evidence that a record was not
+deleted or edited afterwards.
+
+A row is `(seq, tenant_id, event_type, actor, payload_json, prev_hash, hash,
+created_at)`. `seq` is global and adapter-native, while each tenant has its own
+chain: `prev_hash` is that tenant's previous `hash`, or `GENESIS` for its first
+row. The hash binds `prev_hash` and the canonical JSON of the other fields, so
+changing a payload, actor, or timestamp changes the hash and every later hash
+that follows it.
+
+Three existing security paths are chained:
+
+| event_type | Source | Actor | Payload |
+| --- | --- | --- | --- |
+| `auth.failure` | a `401` from `_authenticate` | `anonymous` | `code` only |
+| `moderation.decision` | every `append_moderation` caller: report, block, output screening, self-harm support | the report's `reporter_id` | `moderation_id`, `action`, `content_type`, `content_id`, `labels` |
+| `billing.webhook` | the stored `billing.webhook` event | the provider, e.g. `stripe` | `record_id`, provider `event_id`, type, `duplicate` |
+
+The projections are allowlists. Message text, request bodies, headers, tokens,
+and the free-text moderation `reason` never enter the ledger. An authentication
+failure has no verified tenant, so it is chained under the explicit
+`unauthenticated` sentinel rather than guessed from the rejected token.
+
+A moderation or billing write fails if its ledger append fails: the action does
+not report success without evidence. The `401` path is the exception by design:
+the request is already refused, so a broken ledger is logged at error level and
+the denial is still returned.
+
+```bash
+# Verify the whole chain, or a range. Exit 0 is clean, 1 is broken, 2 is usage.
+lares audit verify
+lares audit verify --from 1200 --to 1300 --json
+
+# Write JSONL rows plus `<path>.manifest.json`; both are 0600.
+lares audit export --out /secure/audit-2026-12-08.jsonl
+lares audit export --from 1200 --to 1300 --out /secure/audit-range.jsonl --json
+```
+
+`verify` reports the first divergence as `seq`, `reason`, and detail. The
+reasons are ordered and precise: `gap` (a sequence number is missing), `orphan`
+(the row's `prev_hash` does not name the previous row in its tenant chain), and
+`hash_mismatch` (the stored row no longer hashes to its `hash`). A range that
+starts at `--from > 1` is anchored by its first row; a whole-chain check starts
+at `GENESIS`.
+
+`export` re-reads the file it wrote and verifies that copy before printing
+success. A bundle that does not verify is removed, including its manifest. The
+manifest (`first_seq`, `last_seq`, `last_hash`, `count`, `generated_at`) lets an
+auditor re-verify a mid-chain range from the files alone, without the service or
+its database.
+
+Retention never prunes the ledger: `prune_events` is pinned by a test to leave
+it untouched. The DSAR inventory records `audit_ledger` as a reasoned erase and
+export exemption (append-only evidence carrying ids and hashes, not subject
+text). Signed daily anchors, external object-store copies, monthly
+partitioning, and the nightly verification job are follow-ups on #47, not part
+of this slice.
+
 ## Evidence bundles
 
 A claim about a finished feature is only checkable if it pins what was measured
