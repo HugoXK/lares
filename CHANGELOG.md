@@ -6,6 +6,16 @@ The first public release will be `0.1.0`. Until then this section is the working
 record.
 
 
+- **The gate's Owner-side route is named, not a push branch protection refuses
+  (#576)**: `docs/OPERATIONS.md` said trust-root files change by a "direct
+  commit on `main`". Branch protection (`enforce_admins: {enabled: true}`,
+  `allow_force_pushes: false`) and ruleset `28843015` (`bypass_actors: []`,
+  `non_fast_forward`) refuse that for the Owner too. The doc now names the real
+  route - amend the setting out of band, commit, restore it, confirm with
+  `GET` - and states that the act is unreviewed by design, for
+  `.github/workflows/*` as well, where the #561 fence refuses any head whose
+  workflow set differs from base.
+
 - **A turn is assembled from one token budget instead of a character cap
   (#23)**: `LARES_CONTEXT_BUDGET_TOKENS` sets one budget for the whole
   prompt. `assemble_messages` now spends it through `context_budget.plan`
