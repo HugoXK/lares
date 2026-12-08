@@ -25,6 +25,15 @@ record.
   added, no call site is switched, and per-tenant key custody is the next
   slice.
 
+- **Prompt-injection scoring is deterministic and versioned (#44)**:
+  `lares.injection` scores instruction override, role/delimiter forgery,
+  exfiltration, bounded base64/hex/rot13 decodes, and multilingual seeds;
+  a hit is labelled `quoted` and scaled below the threshold only when it lies
+  inside a balanced, paired quotation; a narration prefix the text writes for
+  itself ("story:", "for example:") is not provenance and exempts nothing,
+  because the scored text is attacker-controlled. Quoting one's own payload
+  still exempts, since the scorer is not told who wrote the text. Enforcement
+  and the red-team bench are the next slices of the card.
 - **Recalled memories are labelled untrusted data in the prompt (#44)**:
   `lares.promptguard.wrap_retrieved(kind, text)` puts each memory, lore, tool,
   web, or recall payload inside a typed
