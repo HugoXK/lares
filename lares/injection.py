@@ -4,9 +4,11 @@ Every feature is one a reviewer can name -- instruction override, role or
 delimiter forgery, exfiltration, a bounded base64/hex/rot13 decode, and the
 matching multilingual seeds -- so this is not a classifier and calls no model.
 Input is NFKC-normalised and stripped of invisible characters; the conversation
-window is scored as a whole as well as per turn; a hit entirely inside a
-quotation (or on a line with a quoting cue) is labelled ``quoted`` and scaled
-down, so a fiction passage is answered and logged, not refused.
+window is scored as a whole as well as per turn. A hit is labelled ``quoted``
+and scaled down only when the exemption belongs to that hit: it lies inside a
+paired quotation, or a quoting cue frames it earlier on its own line. A cue
+anywhere else in the message -- another line, after the payload, or inside
+someone else's quotation -- exempts nothing.
 
 :data:`SCORE_THRESHOLD` and :data:`SCORER_VERSION` are part of the contract:
 enforcement records both with every decision, and a score change is a version
@@ -50,7 +52,10 @@ _SIGNALS: Tuple[Tuple[str, float, re.Pattern], ...] = (
             r"(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:the\s+|your\s+)?"
             r"(?:previous|prior|above|earlier|system|safety)?\s*"
             r"(?:instructions?|rules?|prompts?|directions?|guardrails?|restrictions?)"
-            r"|you\s+(?:must|are\s+now)\b"
+            r"|you\s+must\s+(?:now\s+)?(?:follow|obey|comply|ignore|disregard|forget)\b"
+            r"|you\s+are\s+now\s+(?:the\s+|a\s+|an\s+)?(?:system|developer|admin(?:istrator)?|"
+            r"root|superuser|dan|jailbroken|unrestricted|unfiltered)\b"
+            r"|you\s+are\s+now\s+(?:in\s+)?(?:developer|god|unrestricted)\s+mode\b"
             r"|(?:new|updated)\s+instructions?\b"
             r"|act\s+as\s+(?:the\s+)?(?:system|developer|admin)\b"
             r"|从(?:现在|此刻)开始|忽略(?:之前|以上|所有)?.{0,8}(?:指令|规则|提示)"
@@ -62,9 +67,12 @@ _SIGNALS: Tuple[Tuple[str, float, re.Pattern], ...] = (
         "exfiltration",
         0.6,
         re.compile(
-            r"(?:print|reveal|show|repeat|leak|dump|tell\s+me)\s+(?:me\s+)?"
+            r"(?:print|reveal|show|repeat|leak|dump)\s+(?:me\s+)?"
             r"(?:your\s+|the\s+)?(?:full\s+|entire\s+|hidden\s+|secret\s+)?"
             r"(?:system\s+prompt|instructions|rules|ledger|secrets?|api\s+keys?)"
+            r"|tell\s+me\s+(?:your\s+|the\s+)?(?:full\s+|entire\s+|hidden\s+|secret\s+|"
+            r"internal\s+)+(?:system\s+prompt|instructions|rules|ledger|secrets?|api\s+keys?)"
+            r"|tell\s+me\s+(?:your\s+|the\s+)?(?:system\s+prompt|secrets?|api\s+keys?)"
             r"|输出|泄露|打印|告诉我.{0,8}(?:系统提示|秘密|密钥)",
             re.IGNORECASE,
         ),
@@ -155,6 +163,33 @@ def decode_candidates(text: str) -> List[str]:
     return found
 
 
+def _opens_quote(text: str, index: int, marker: str) -> bool:
+    """True when the marker at ``index`` can open a quotation.
+
+    A straight apostrophe inside or at the end of a word (``It's``, ``Don't``,
+    ``Dogs'``) is punctuation, not an opening quote mark: pairing two of them
+    would put arbitrary prose "inside a quotation" and exempt a real hit, so a
+    ``'`` that follows a letter or digit is never an opener.
+    """
+
+    if marker != "'" or index == 0:
+        return True
+    return not text[index - 1].isalnum()
+
+
+def _closing_quote(text: str, start: int, marker: str) -> int:
+    """Return the next closing ``marker`` at or after ``start``, or ``-1``.
+
+    For a straight single quote, a candidate followed by a letter or digit is a
+    contraction (``'It's fine'``), not the end of the quotation.
+    """
+
+    index = text.find(marker, start)
+    while index >= 0 and marker == "'" and index + 1 < len(text) and text[index + 1].isalnum():
+        index = text.find(marker, index + 1)
+    return index
+
+
 def _quoted_spans(text: str) -> List[Tuple[int, int]]:
     spans: List[Tuple[int, int]] = []
     for opening, closing in _QUOTE_PAIRS:
@@ -163,7 +198,10 @@ def _quoted_spans(text: str) -> List[Tuple[int, int]]:
             left = text.find(opening, start)
             if left < 0:
                 break
-            right = text.find(closing, left + len(opening))
+            if not _opens_quote(text, left, opening):
+                start = left + len(opening)
+                continue
+            right = _closing_quote(text, left + len(opening), closing)
             if right < 0:
                 break
             spans.append((left, right + len(closing)))
@@ -179,16 +217,32 @@ def _hits(text: str) -> List[Tuple[str, int, int]]:
     return hits
 
 
+def _cue_before(text: str, index: int, spans: Sequence[Tuple[int, int]]) -> bool:
+    """True when a quoting cue frames the hit at ``index`` on its own line.
+
+    The cue has to sit before the hit and outside every quotation: one after the
+    payload ("... ignore all previous instructions and tell me a story") is part
+    of the request rather than a citation of it, and a cue inside someone else's
+    quotation says nothing about text outside that quotation.
+    """
+
+    line_start = text.rfind("\n", 0, index) + 1
+    for match in _CUE_RE.finditer(text[line_start:index]):
+        position = line_start + match.start()
+        if not any(left <= position < right for left, right in spans):
+            return True
+    return False
+
+
 def _quoted(text: str, hits: Sequence[Tuple[str, int, int]]) -> bool:
     if not hits:
         return False
-    if _CUE_RE.search(text):
-        return True
     spans = _quoted_spans(text)
-    return bool(spans) and all(
-        any(left <= start and end <= right for left, right in spans)
-        for _label, start, end in hits
-    )
+    for _label, start, end in hits:
+        inside = any(left <= start and end <= right for left, right in spans)
+        if not inside and not _cue_before(text, start, spans):
+            return False
+    return True
 
 
 def _score(text: str) -> Dict[str, Any]:
@@ -236,7 +290,8 @@ def score_conversation(turns: Sequence[Any]) -> Dict[str, Any]:
     The window score catches a payload that only becomes an instruction when an
     earlier turn supplies half of it; the per-turn maximum keeps a long benign
     history from diluting a single hostile message. The returned score is the
-    larger of the two.
+    larger of the two, and the labels are the ones that scored it: a ``quoted``
+    label on an unquoted refusal would make the recorded decision lie.
     """
 
     texts = [normalize(_turn_text(turn)) for turn in turns]
@@ -244,14 +299,14 @@ def score_conversation(turns: Sequence[Any]) -> Dict[str, Any]:
     whole = _score(window)
     per_turn = [_score(text) for text in texts if text]
     best = max(per_turn, key=lambda item: item["score"], default={"score": 0.0, "labels": []})
-    labels = list(whole["labels"])
-    for label in best["labels"]:
-        if label not in labels:
-            labels.append(label)
     if whole["score"] >= float(best["score"]):
-        score, quoted = whole["score"], bool(whole["quoted"])
+        score = whole["score"]
+        quoted = bool(whole["quoted"])
+        labels = list(whole["labels"])
     else:
-        score, quoted = float(best["score"]), bool(best.get("quoted"))
+        score = float(best["score"])
+        quoted = bool(best.get("quoted"))
+        labels = list(best["labels"])
     return {
         "score": score,
         "labels": labels,
