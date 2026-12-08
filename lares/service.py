@@ -3255,7 +3255,9 @@ class App:
                             "engine": "safety",
                             "critic": None,
                         },
-                        events=self._support_stream(context),
+                        events=self._erase_aware_frames(
+                            self._support_stream(context)
+                        ),
                     )
             trace.finish()
             return handle
@@ -3300,17 +3302,44 @@ class App:
         }
         handle = StreamHandle(
             meta=meta,
-            events=self._stream_events(
-                context,
-                used,
-                streamer,
-                engine,
-                extraction=extraction,
-                trace=trace,
-                candidates=candidates,
+            events=self._erase_aware_frames(
+                self._stream_events(
+                    context,
+                    used,
+                    streamer,
+                    engine,
+                    extraction=extraction,
+                    trace=trace,
+                    candidates=candidates,
+                )
             ),
         )
         return handle
+
+    def _erase_aware_frames(
+        self, events: Iterator[Dict[str, Any]]
+    ) -> Iterator[Dict[str, Any]]:
+        """Name a mid-stream erase in the stream instead of cutting it (#567).
+
+        The settlement writes into the conversation the turn started from, and
+        an erase can land while the reply is still being streamed. That refusal
+        is raised from inside the frame generator, after the SSE transport has
+        already sent its headers, so nothing else would tell the client why the
+        stream stopped: the native transport only special-cases ``LaresError``
+        it can see, and a bare exception there closes the connection. The turn
+        is reported as failed, not sold as a ``done`` for a reply no route can
+        read back.
+        """
+
+        try:
+            yield from events
+        except LaresError as error:
+            if error.status != 404:
+                raise
+            yield {
+                "event": "error",
+                "payload": {"code": error.code, "message": error.message},
+            }
 
     def _support_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
         turn = context["turn"]
@@ -4123,6 +4152,34 @@ class App:
         engine: Optional[str] = None,
         meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        """Append one message, but only into a conversation that still exists.
+
+        The append is the write that settles a turn, and a turn can be running
+        when the subject erases their data (``dsar_erase``). The erase deletes
+        the conversation row and its messages; a message written afterwards has
+        no conversation to belong to, yet it is a row: ``list_messages`` would
+        hand it back and the erased text would have returned (#567). Absence is
+        therefore a refusal, checked here rather than at the read, because the
+        write is the side that must not happen.
+
+        The lookup is by id and not by tenant on purpose: the turn's prelude
+        already resolved this conversation under the caller's tenant, and a
+        settlement that runs in a demoted context (a worker finishing a stream)
+        must not lose a legitimate message to a default tenant. A scoped erase
+        (#466) keeps the conversation and passes, which is right: it removes
+        relics, not turns.
+
+        This check and the insert are not one store operation. The erase is
+        atomic for the rows it selects, so the surviving interleaving is an
+        append whose check passes just before the erase commits its delete and
+        whose insert lands just after; closing that needs a constraint or an
+        erase marker the store enforces, i.e. a schema change this card
+        excludes.
+        """
+
+        if self.repo.get_conversation(conversation_id) is None:
+            raise ApiError(404, "not_found", "conversation not found")
+
         message = {
             "id": "msg_" + uuid.uuid4().hex[:12],
             "conversation_id": conversation_id,
