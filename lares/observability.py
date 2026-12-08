@@ -12,6 +12,8 @@ from collections import defaultdict
 from contextvars import ContextVar
 from typing import Any, Dict, Iterable, Mapping, Optional
 
+from .promptguard import redact_canaries
+
 request_id_var: ContextVar[str] = ContextVar("lares_request_id", default="-")
 
 
@@ -48,8 +50,30 @@ def configure_logging(level: str = "INFO", json_format: bool = True) -> None:
     root.setLevel(level.upper())
 
 
+def _redact_canary_fields(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_canaries(value)
+    if isinstance(value, dict):
+        return {key: _redact_canary_fields(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_redact_canary_fields(item) for item in value)
+    return value
+
+
 def log_event(logger: logging.Logger, message: str, **fields: Any) -> None:
-    logger.info(message, extra={"fields": fields})
+    logger.info(
+        redact_canaries(message),
+        extra={"fields": _redact_canary_fields(fields)},
+    )
+
+
+def critical_event(logger: logging.Logger, message: str, **fields: Any) -> None:
+    """A security-relevant event, always at CRITICAL, never carrying a canary."""
+
+    logger.critical(
+        redact_canaries(message),
+        extra={"fields": _redact_canary_fields(fields)},
+    )
 
 
 def series(name: str, labels: Optional[Mapping[str, Any]] = None) -> str:

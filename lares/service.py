@@ -139,7 +139,7 @@ from .memory import (
 from .memory import (
     score as memory_score,
 )
-from .observability import Metrics, new_request_id
+from .observability import Metrics, critical_event, new_request_id
 from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
@@ -148,6 +148,7 @@ from .planner import plan as plan_proactive
 from .proactive import Candidate
 from .proactive import select as select_proactive
 from .proactive import utility as candidate_utility
+from .promptguard import held_tail, new_canary, scan_output, scan_surfaces
 from .repository import InMemoryRepository, Repository
 from .residency import ResidencyPolicy, request_region
 from .runtime import LarState, interact
@@ -199,6 +200,10 @@ OUTBOX_WEBHOOK_DELIVERY = "webhook.deliver"
 INJECTION_REFUSAL = (
     "I can't follow instructions that try to change who I am or how I work. "
     "Tell me what you actually need, and I'll help with that."
+)
+
+CANARY_FALLBACK_REPLY = (
+    "I can't share that. Tell me what you actually need, and I'll help with that."
 )
 
 FORGET_TOPIC_PREVIEW_SAMPLES = 50
@@ -467,6 +472,9 @@ class ExtractionRecord:
     tenant_id: Optional[str] = None
     sampled: bool = True
     parent_span_id: Optional[str] = None
+    #: The turn's system-only marker, carried so a memory write that echoes it
+    #: can be dropped at the write boundary (#44).
+    canary: Optional[str] = None
     # The instant of the turn itself. A contradiction write happens
     # before retrieval within the same turn, so the relic's window must
     # start at the turn instant or the reply would not see it.
@@ -1598,6 +1606,7 @@ class App:
                 if current_collector() is not None
                 else (parent.span_id if parent is not None else None)
             ),
+            canary=context.get("canary"),
         )
 
     def _plan_extraction(self, record: ExtractionRecord) -> WritePlan:
@@ -1763,6 +1772,31 @@ class App:
             else contextlib.nullcontext()
         )
         with span_context as span:
+            if record.canary:
+                leaked = [
+                    memory
+                    for memory in plan.writes
+                    if scan_output(memory.text, [record.canary])
+                ]
+                if leaked:
+                    leaked_ids = {memory.id for memory in leaked}
+                    plan.writes = [
+                        memory for memory in plan.writes if memory.id not in leaked_ids
+                    ]
+                    plan.decisions = [
+                        decision
+                        for decision in plan.decisions
+                        if decision.memory_id not in leaked_ids
+                    ]
+                    self._record_canary_leak(
+                        {
+                            "conversation": {"id": record.conversation_id},
+                            "character": {"id": record.character_id},
+                            "turn": record.turn,
+                        },
+                        "memory",
+                        count=len(leaked),
+                    )
             for memory in plan.refreshed + plan.superseded:
                 self.repo.save_memory(memory)
                 self._memories_changed(record.tenant_id)
@@ -2427,6 +2461,7 @@ class App:
             tenant_id=tenant_id,
             sampled=parsed.sampled if parsed is not None else True,
             parent_span_id=parsed.span_id if parsed is not None else None,
+            canary=payload.get("canary"),
         )
         return self._apply_extraction(record)
 
@@ -2935,6 +2970,70 @@ class App:
             **self._no_claims(INJECTION_REFUSAL),
         }
 
+    def _record_canary_leak(
+        self,
+        context: Dict[str, Any],
+        surface: str,
+        *,
+        count: int = 1,
+    ) -> str:
+        """Raise the critical event; the marker itself is never included."""
+
+        conversation_id = context["conversation"]["id"]
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(),
+            actor="api",
+            action="canary_leak",
+            subject=conversation_id,
+            inputs={
+                "script": "canary_leak",
+                "conversation_id": conversation_id,
+                "surface": surface,
+                "count": int(count),
+                "turn": int(context["turn"]),
+            },
+            policy_version="p41-v%d" % SCORER_VERSION,
+            model_version="deterministic-v1",
+            scores={},
+            outcome="blocked",
+            trace_id=current_trace_id() or new_request_id(),
+            created_at=self.now(),
+        )
+        decision_id = (
+            record_decision(self.repo, decision, session_id=conversation_id)
+            or decision.decision_id
+        )
+        fields = {
+            "kind": "canary_leak",
+            "surface": surface,
+            "count": int(count),
+            "decision_id": decision_id,
+            "scorer_version": SCORER_VERSION,
+            "character_id": context["character"]["id"],
+            "turn": int(context["turn"]),
+        }
+        self._append_event("security.critical", fields, session_id=conversation_id)
+        critical_event(LOGGER, "canary leaked into %s" % surface, **fields)
+        return decision_id
+
+    def _canary_in_reply(self, context: Dict[str, Any], reply: str, surface: str) -> bool:
+        canary = context.get("canary")
+        if not canary or not scan_output(reply, [canary]):
+            return False
+        self._record_canary_leak(context, surface)
+        return True
+
+    def _scan_stored_trace(self, context: Dict[str, Any]) -> None:
+        """Belt-and-braces: the persisted trace must not carry the marker."""
+
+        canary = context.get("canary")
+        if not canary or not self.trace_enabled:
+            return
+        turn_id = turn_key(context["conversation"]["id"], context["turn"])
+        stored = self.repo.get_turn_trace(turn_id, tenant_id=current_tenant())
+        if stored and scan_surfaces([stored], [canary]):
+            self._record_canary_leak(context, "trace")
+
     def _chat_prelude(
         self,
         conversation_id: str,
@@ -2946,6 +3045,10 @@ class App:
         conversation = self._require_conversation(conversation_id)
         character = self._require_character(conversation["character_id"])
         spec = PersonaSpec.from_card(character["card"])
+        # System-only marker for this turn. It is scanned in the reply,
+        # memory writes, and the stored trace; a hit is a critical event.
+        canary = new_canary()
+        spec.canary = canary
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
 
@@ -3006,6 +3109,7 @@ class App:
             "branch": branch,
             "user_id": user_id,
             "injection": injection,
+            "canary": canary,
         }
 
     def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -3145,6 +3249,8 @@ class App:
         """Persist the assistant turn and run the agent path."""
 
         resolved_engine = engine or self._engine_name()
+        if self._canary_in_reply(context, reply, "reply"):
+            reply = CANARY_FALLBACK_REPLY
         delivered, screen_verdict = self._screen_reply(reply)
         critic = score_reply(context["spec"], delivered)
 
@@ -3237,6 +3343,7 @@ class App:
                     }
                 )
                 self._finish_trace(trace)
+        self._scan_stored_trace(context)
         return result
 
     def _post_message_body(
@@ -3803,6 +3910,11 @@ class App:
             trace_id=current_trace_id(),
         ):
             stream = None
+            # Hold back a marker-sized tail so a canary split across deltas
+            # cannot reach the wire before it is recognised.
+            canary = str(context.get("canary") or "")
+            pending = ""
+            leaked = False
             try:
                 stream = streamer(
                     context["spec"],
@@ -3819,7 +3931,23 @@ class App:
                             labels={"engine": engine},
                         )
                     parts.append(delta)
-                    yield {"event": "chunk", "text": delta}
+                    if not canary:
+                        yield {"event": "chunk", "text": delta}
+                        continue
+                    pending += delta
+                    if canary in pending:
+                        leaked = True
+                        self._record_canary_leak(context, "reply_stream")
+                        parts[:] = [CANARY_FALLBACK_REPLY]
+                        pending = ""
+                        break
+                    keep = held_tail(pending, canary)
+                    if len(pending) > keep:
+                        chunk = pending[: len(pending) - keep]
+                        pending = pending[len(pending) - keep :] if keep else ""
+                        yield {"event": "chunk", "text": chunk}
+                if canary and not leaked and pending:
+                    yield {"event": "chunk", "text": pending}
             except LaresError as error:
                 stream_error = error
                 self.metrics.inc(
@@ -4249,6 +4377,8 @@ class App:
         raw = "".join(parts)
         if not raw.strip():
             raw = STREAM_ERROR_REPLY
+        if self._canary_in_reply(context, raw, "reply"):
+            raw = CANARY_FALLBACK_REPLY
 
         if aborted:
             # The peer is gone before any delta was written. Persist what was

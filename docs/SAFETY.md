@@ -151,9 +151,19 @@ threshold, labels, scorer version, and `decision_id`; the reply and the
 assistant message carry that id, and a moderation entry records the refusal. A
 quoted hit is answered normally and recorded as `quoted_exempt` instead.
 
-The canary critical event is the remaining slice of the card. This slice ships
-the boundary, the scorer, the measured corpus, and the refusal path; it does
-not claim that a model outside the reference gateway obeys the hierarchy.
+Each turn plants a fresh `new_canary()` marker in the rendered system prompt.
+The service scans the reply, every streamed delta (holding back a marker-sized
+tail so a marker split across deltas cannot slip out first), memory writes, and
+the stored trace. A hit replaces the reply with `CANARY_FALLBACK_REPLY`, drops
+the offending memory candidates, and raises a `security.critical` event plus a
+`canary_leak` decision with the surface, `decision_id`, and scorer version. The
+marker itself is never written to the event, the log, or the trace: `log_event`
+and the trace redaction boundary replace `CANARY-<hex>` with `[canary]`. A
+clean reply raises no event.
+
+This slice ships the boundary, the scorer, the measured corpus, the refusal
+path, and canary detection; it does not claim that a model outside the
+reference gateway obeys the hierarchy.
 
 ## 4. Self-harm and crisis
 

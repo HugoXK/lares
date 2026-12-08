@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .otlp import should_export, should_sample
+from .promptguard import redact_canaries
 
 TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SPAN_ID_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -248,7 +249,7 @@ def _safe_redact(value: str) -> str:
     """
 
     try:
-        return redact_text(value)
+        return redact_canaries(redact_text(value))
     except Exception:
         return "[redaction-failed]"
 
