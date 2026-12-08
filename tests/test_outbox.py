@@ -30,6 +30,12 @@ def cli_handlers():
     return {event()["type"]: lambda _stored: None}
 
 
+def empty_handlers():
+    """An explicitly empty map: dispatch must refuse before claiming a row."""
+
+    return {}
+
+
 def recording_handlers():
     """A CLI handler map that records the tenant of every row it receives."""
 
@@ -492,7 +498,10 @@ class EventsCliTests(unittest.TestCase):
         self.assertEqual((code, json.loads(out)["replayed"]), (0, [stored["id"]]))
         code, out, _ = self._run(["events", "replay", "missing", "--json"])
         self.assertEqual((code, json.loads(out)["unknown"]), (1, ["missing"]))
-        code, out, errors = self._run(["events", "dispatch", "--json", "--tenant", "default"])
+        code, out, errors = self._run([
+            "events", "dispatch", "--json", "--tenant", "default",
+            "--handlers", __name__ + ":empty_handlers",
+        ])
         self.assertEqual(code, 1)
         self.assertEqual(out.strip(), "")
         self.assertIn("no handlers registered", errors)
@@ -528,8 +537,10 @@ class EventsCliTests(unittest.TestCase):
             repository.close()
         before = json.dumps(self._raw_row(stored["id"]), sort_keys=True)
 
-        code, out, errors = self._run(
-            ["events", "dispatch", "--json", "--tenant", "default"])
+        code, out, errors = self._run([
+            "events", "dispatch", "--json", "--tenant", "default",
+            "--handlers", __name__ + ":empty_handlers",
+        ])
 
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
@@ -1065,8 +1076,11 @@ def effect(event):
     repo.append_event({"type": "effect.applied",
                        "payload": {"event_id": event["id"], "worker": tag}})
 
+# A long lease keeps a sliver of load-induced scheduling delay from expiring
+# the claim and redelivering a row this test wants to see exactly once; the
+# property under test is claim exclusivity, not lease reclamation.
 dispatcher = Dispatcher(repo, {"webhook.deliver": effect}, consumer="sink",
-                        tenant_id="shared", lease_seconds=1.0, batch=5)
+                        tenant_id="shared", lease_seconds=30.0, batch=5)
 deadline = time.time() + 60
 while time.time() < deadline:
     dispatcher.run_once()

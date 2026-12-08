@@ -522,10 +522,12 @@ class OutboxDispatchCliTests(unittest.TestCase):
 
     def test_refuses_without_handlers_with_a_named_message(self):
         # Row-state proof lives in tests/test_outbox.py; this module asserts the
-        # CLI contract only.
+        # CLI contract only. The app registers a handler by default (P01b-2b),
+        # so the empty map is forced here instead of assumed.
         self._seed()
 
-        code, out, err = self._dispatch()
+        with patch.object(App, "outbox_handlers", return_value={}):
+            code, out, err = self._dispatch()
 
         self.assertEqual(code, 1, out + err)
         self.assertEqual(out, "")

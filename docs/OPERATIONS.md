@@ -1663,13 +1663,25 @@ the upgrade. On Postgres the same tables still come from idempotent
 own migration list and reports version 7. Both paths are forward-only; there is
 no downgrade path.
 
-The outbox is an API surface in this release: nothing in the running service
-appends events to it yet, and outbound webhook delivery uses the durable job
-queue (`webhook_delivery`), not this table (#53). Rows appear only from code
-that calls `append_outbox_event`.
-If you do produce events, a `Dispatcher` with registered handlers must be
-running to deliver them — nothing consumes the table otherwise, so undelivered
-rows accumulate (and DSAR erase still removes the subject's rows and offsets).
+The outbox has a live producer since P01b-2b. Every audit event written inside
+a turn trace also writes one pointer-only row (`webhook.deliver`) in the same
+repository transaction: the row names the event id and the subject (`user_id`),
+never the event payload, so no message text reaches the outbox. An event
+emitted outside a trace — or while tracing is disabled, because then no
+`turn_traces` row can make it traceable — keeps the direct webhook fan-out
+instead, so exactly one active path delivers each event. The turn's
+`message.user` event is written after its user message and inside the traced
+block, so a refused turn (policy 403 or budget 402) writes neither a message
+nor an event.
+
+A `Dispatcher` with registered handlers must run to turn those rows into
+deliveries: `Worker.tick()` delivers one batch per tenant with pending rows,
+and `lares events dispatch --tenant <id>` does one batch on demand. The
+registered handler re-reads the event and enqueues its deliveries through the
+durable job queue (`webhook_delivery`), so retries stay on that queue and a
+pointer whose event was erased is consumed without delivery. If nothing runs,
+undelivered rows accumulate (and DSAR erase still removes the subject's rows
+and offsets).
 `lares events list|dlq|replay` inspect and requeue. `list` and `dlq` accept
 `--tenant`, `--type` and `--since`; without `--tenant` they inspect every
 tenant, and with it they read that tenant only. `replay` accepts the same
@@ -1682,13 +1694,12 @@ DSAR export uses. `--tenant` keeps one tenant's consumer from claiming or
 replaying another tenant's payload. `lares events dispatch --tenant <id>`
 delivers one batch with the handler map the server registers
 (`App.outbox_handlers()`); the tenant is required, and an unscoped dispatch is
-refused with exit 2 and `tenant_required` before anything is claimed. Pass
-`--handlers module:attribute` to supply a different map. When no handlers are
-registered it refuses before claiming anything — exit 1, `no handlers
-registered; refusing to claim outbox events`, no row touched and no
-dead-letter movement — so it can never burn the queue into failures. The
-default registry is empty in this release for the reason above; outbound
-webhook delivery is registered on the job worker instead.
+refused with exit 2 and `tenant_required` before anything is claimed. The
+default map contains the `webhook.deliver` fan-out handler, so dispatch works
+with no flags; pass `--handlers module:attribute` to supply a different map.
+When the resolved map is empty it refuses before claiming anything — exit 1,
+`no handlers registered; refusing to claim outbox events`, no row touched and
+no dead-letter movement — so it can never burn the queue into failures.
 
 ## Outbound webhooks
 
