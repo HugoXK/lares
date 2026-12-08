@@ -1118,12 +1118,40 @@ class PostgresRepository(SqliteRepository):
 
     def replace_messages(
         self, conversation_id: str, messages: Sequence[Dict[str, Any]]
-    ) -> None:
-        self._execute(
-            "DELETE FROM messages WHERE conversation_id = ?", (conversation_id,)
-        )
-        for message in messages:
-            self.append_message(message)
+    ) -> bool:
+        """Replace the list only while the conversation row is still there.
+
+        ``#583``: the route reads the messages, calls the model, then writes
+        the list back. The existence check is taken under the same transaction
+        that writes, and the row lock (``FOR UPDATE``) makes a concurrent
+        ``hard_delete_user_data`` either commit first -- no row, nothing
+        written, ``False`` -- or wait for this transaction and then sweep the
+        replaced list with the conversation.
+
+        The residual this does not cover on this adapter is ordering, not the
+        predicate: an erase whose ``messages`` sweep has already run inside its
+        transaction can commit after this one and leave the rows orphaned.
+        Closing that needs the FK/``ON DELETE CASCADE`` schema change plus its
+        ADR, so it is filed rather than smuggled in here, exactly as
+        ``append_message_if_conversation_exists`` documents.
+        """
+
+        with self._lock:
+            with self._transaction_scope() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT 1 FROM conversations WHERE id = %s FOR UPDATE",
+                        (conversation_id,),
+                    )
+                    if cursor.fetchone() is None:
+                        return False
+                self._execute(
+                    "DELETE FROM messages WHERE conversation_id = ?",
+                    (conversation_id,),
+                )
+                for message in messages:
+                    self.append_message(message)
+        return True
 
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         rows = self._fetchall(
