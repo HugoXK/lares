@@ -122,6 +122,10 @@ class InProcessContractTests(unittest.TestCase):
         memory_id = self.memory_ids[0]
         corrected_id = self.memory_ids[1]
         deleted_id = self.memory_ids[2]
+        replay_job = self.app.repo.enqueue_job(
+            {"type": "noop", "payload": {}, "tenant_id": "default"}
+        )
+        replay_job_id = str(replay_job["id"])
         return {
             "get_health": lambda: c.get_health(),
             "get_ready": lambda: c.get_ready(),
@@ -266,6 +270,21 @@ class InProcessContractTests(unittest.TestCase):
             "post_memories_forget_topic_preview": self._forget_preview_call,
             "post_memories_forget_topic": self._forget_apply_call,
             "post_memories_undo": self._undo_call,
+            # #67: the admin console's six operations. The replay call is
+            # a dry-run on a queued job, so the contract exercises the
+            # route without mutating what the earlier calls built.
+            "get_admin_tenants": lambda: c.get_admin_tenants(),
+            "get_admin_tenants_by_tenant_id": (
+                lambda: c.get_admin_tenants_by_tenant_id(tenant_id="default")
+            ),
+            "get_admin_jobs": lambda: c.get_admin_jobs(),
+            "get_admin_moderation": lambda: c.get_admin_moderation(),
+            "get_admin_audit": lambda: c.get_admin_audit(since=0, until=2e9),
+            "post_admin_jobs_by_job_id_replay": (
+                lambda: c.post_admin_jobs_by_job_id_replay(
+                    job_id=replay_job_id
+                )
+            ),
         }
 
     def _fresh_memory(self, text: str) -> str:
