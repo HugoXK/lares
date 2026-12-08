@@ -121,3 +121,18 @@ which the replay-safe behaviour above makes harmless.
 Step 15's SQL is frozen like every other step: its digest is pinned in
 `tests/test_migration_registry.py` (SQLite and Postgres maps), so a reworded
 statement is a schema change, not a comment fix.
+
+## Amendment (P12b, #14) — a summary lives under `episodes.meta`
+
+An episode summary is extractive: each line is `[turn N]` plus the body of a
+linked relic, so every line is traceable to a source turn and no model or judge
+is called. It spends at most `SUMMARY_MAX_TOKENS` (60) tokens, adds whole lines
+only, and records in `summary_source["dropped"]` how many relics it left out.
+
+It is four `meta` keys — `summary`, `summary_source`, `summary_hash`,
+`summary_tokens` — not new columns: no schema step for a value written with the
+row it describes, and the digest of `(id, status, text)` across the linked
+relics **is** the staleness signal. A correction supersedes a relic in place,
+the digest stops matching and `lares episodes list` hides the text, and a
+rebuild re-links by `memory.source_id` and writes it again. Rollback is
+deleting the keys; a missing summary reads as absent, not stale.
