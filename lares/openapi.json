@@ -2398,6 +2398,40 @@
           }
         }
       }
+    },
+    "/v1/admin/jobs/{jobId}": {
+      "get": {
+        "summary": "One job by id, tenant-scoped",
+        "description": "The same summary `GET /v1/admin/jobs` returns for this row, addressed by id. A job in another tenant answers `404`, the same as one that does not exist: the path id is not an authorisation. `tenant=` is the only widening.",
+        "parameters": [
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The job's id, read inside the caller's tenant or with `tenant=`."
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job summary, identical to its row in the list"
+          },
+          "404": {
+            "description": "No such job in this tenant"
+          }
+        }
+      }
     }
   },
   "components": {

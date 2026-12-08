@@ -195,6 +195,44 @@ class AdminRoutesTest(unittest.TestCase):
             {item["tenant_id"] for item in listing["items"]}, {TENANT_B}
         )
 
+    def test_job_detail_returns_the_list_summary_for_one_job(self):
+        status, payload = self.app.dispatch(
+            "GET", "/v1/admin/jobs/job_a", headers=self.admin_a
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["id"], "job_a")
+        self.assertEqual(payload["tenant_id"], TENANT_A)
+        self.assertEqual(payload["status"], "dead")
+        self.assertEqual(payload["error"], "provider timeout")
+        # No widening: the detail is the same summary the list returns.
+        status, listing = self.app.dispatch(
+            "GET", "/v1/admin/jobs", headers=self.admin_a
+        )
+        self.assertEqual(status, 200, listing)
+        listed = next(item for item in listing["items"] if item["id"] == "job_a")
+        self.assertEqual(payload, listed)
+
+    def test_job_detail_is_not_a_guess(self):
+        """An id in another tenant is 404, not 403 and not a redacted row."""
+
+        status, payload = self.app.dispatch(
+            "GET", "/v1/admin/jobs/job_b", headers=self.admin_a
+        )
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(payload["error"]["code"], "not_found")
+        status, payload = self.app.dispatch(
+            "GET", "/v1/admin/jobs/job_b?tenant=%s" % TENANT_B,
+            headers=self.admin_a,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["id"], "job_b")
+
+    def test_job_detail_is_admin_gated(self):
+        status, payload = self.app.dispatch(
+            "GET", "/v1/admin/jobs/job_a", headers=self.member_a
+        )
+        self.assertEqual(status, 403, payload)
+
     # ---------------------------------------------------------------- replay
     def test_replay_needs_confirm_and_reason(self):
         before_jobs = len(self.repo.list_jobs(limit=1000))

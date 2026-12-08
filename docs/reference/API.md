@@ -566,3 +566,16 @@ The console's only mutating route. Without `confirm: true` it returns a dry-run 
 
 **Responses**: `200`, `400`, `403`, `404`
 
+## GET /v1/admin/jobs/{jobId}
+
+One job by id, tenant-scoped
+
+The same summary `GET /v1/admin/jobs` returns for this row, addressed by id. A job in another tenant answers `404`, the same as one that does not exist: the path id is not an authorisation. `tenant=` is the only widening.
+
+**Parameters**
+
+- `jobId` in `path` (required): The job's id, read inside the caller's tenant or with `tenant=`.
+- `tenant` in `query`: The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it.
+
+**Responses**: `200`, `404`
+
