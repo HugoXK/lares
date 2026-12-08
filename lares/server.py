@@ -45,7 +45,7 @@ from .observability import (
 )
 from .openai_compat import DONE_FRAME
 from .otlp import should_sample
-from .ratelimit import build_rate_limiter
+from .ratelimit import bucket_key, build_rate_limiter, route_cost
 from .service import route_template
 from .tracing import (
     TraceCollector,
@@ -626,11 +626,23 @@ class _Handler(BaseHTTPRequestHandler):
             return 413
 
         key = bearer_token(dict(self.headers)) or (self.client_address[0] if self.client_address else "-")
-        allowed, retry_after = self.server.limiter.allow(key)
+        cost = route_cost(self.command, self.path)
+        allowed, retry_after = self.server.limiter.allow(key, cost=cost)
         if not allowed:
             self._send_json(
                 429,
-                {"error": {"code": "rate_limited", "message": "too many requests"}},
+                {
+                    "error": {
+                        "code": "rate_limited",
+                        "message": "too many requests",
+                        # The raw bearer token never goes into a body or a log;
+                        # the bucket is the same digest the store holds.
+                        "bucket": bucket_key(key),
+                        "limit": self.server.limiter.rate_per_minute,
+                        "cost": cost,
+                        "retry_after": retry_after,
+                    }
+                },
                 request_id=request_id,
                 origin=origin,
                 extra_headers={"Retry-After": str(max(1, math.ceil(retry_after)))},

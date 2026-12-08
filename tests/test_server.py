@@ -628,11 +628,16 @@ class HardenedServerTests(unittest.TestCase):
         self.assertEqual(status, 413)
 
     def test_rate_limit(self):
-        first, _, _ = self._request("GET", "/health")
-        second, _, headers = self._request("GET", "/health")
+        first, _, _ = self._request("GET", "/openapi.json")
+        second, _, headers = self._request("GET", "/openapi.json")
         self.assertEqual(first, 200)
         self.assertEqual(second, 429)
         self.assertTrue(headers.get("Retry-After"))
+
+    def test_probes_are_never_rate_limited(self):
+        for _ in range(3):
+            status, _, _ = self._request("GET", "/health")
+            self.assertEqual(status, 200)
 
     def test_cors(self):
         status, _, headers = self._request(
