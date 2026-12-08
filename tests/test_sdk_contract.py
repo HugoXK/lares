@@ -287,6 +287,12 @@ class InProcessContractTests(unittest.TestCase):
                     content_id="msg_1", body={"action": "block"}
                 )
             ),
+            "get_admin_flags": lambda: c.get_admin_flags(),
+            "post_admin_flags_by_name": (
+                lambda: c.post_admin_flags_by_name(
+                    name="webhooks.delivery", body={"enabled": True}
+                )
+            ),
             "get_admin_audit": lambda: c.get_admin_audit(since=0, until=2e9),
             "post_admin_jobs_by_job_id_replay": (
                 lambda: c.post_admin_jobs_by_job_id_replay(

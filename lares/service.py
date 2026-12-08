@@ -38,7 +38,7 @@ from typing import (
 )
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, apikeys, dsar, openai_compat
+from . import __version__, apikeys, dsar, flags, openai_compat
 from .auth import (
     ROLES,
     ControlTokenExpired,
@@ -182,6 +182,11 @@ from .validation import (
     validate_card,
 )
 from .webhooks import enqueue_event_deliveries
+
+# #67: how long a resolved flag value is trusted. One second is short enough that
+# a flip is visible to the next request and long enough that a hot path does not
+# query per event; tests stand on both sides of it.
+FLAG_CACHE_SECONDS = 1.0
 
 SUPPORT_REPLY = (
     "I'm really sorry you're feeling this way. I'm not able to help with this "
@@ -382,6 +387,8 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "admin", "jobs", "{job_id}", "replay"),
     ("v1", "admin", "moderation"),
     ("v1", "admin", "moderation", "{content_id}", "resolve"),
+    ("v1", "admin", "flags"),
+    ("v1", "admin", "flags", "{name}"),
     ("v1", "admin", "audit"),
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
@@ -770,6 +777,12 @@ class App:
         self._api_key_warned = False
         self.policy = policy or Policy()
         self.repo: Repository = repository or InMemoryRepository()
+        # #67: a flag read happens on a hot path (every stored event asks whether
+        # webhooks are on), so the resolved value is memoised for one second.
+        # The window is the point rather than an accident: an operator flipping a
+        # flag expects the next request to see it, and a test can stand on both
+        # sides of the second to prove the cache is not a permanent latch.
+        self._flag_cache: Dict[str, Any] = {}
         # #545: a transport that keeps process-local state derived from a
         # conversation (the SSE replay window) subscribes here instead of the
         # erase path importing that transport -- ``service`` must not import
@@ -7151,12 +7164,16 @@ class App:
         }
         if collector is None or not collector.enabled or not user_id:
             stored = self.repo.append_event(record)
-            enqueue_event_deliveries(
-                self.repo,
-                stored,
-                tenant_id=current_tenant(),
-                now=created_at,
-            )
+            # #67: the flag stops deliveries, never the audit row. A subscriber
+            # that is down must not be able to make the system forget what
+            # happened, and turning the flag back on must not replay the gap.
+            if self.feature_flag("webhooks.delivery"):
+                enqueue_event_deliveries(
+                    self.repo,
+                    stored,
+                    tenant_id=current_tenant(),
+                    now=created_at,
+                )
             return stored
         tenant_id = current_tenant()
         with self.repo.transaction():
@@ -7616,6 +7633,106 @@ class App:
             "decision_id": decision_id,
         }
 
+    # ------------------------------------------------------------------- flags
+    def feature_flag(self, name: str) -> bool:
+        """The value in force, memoised for one second (#67).
+
+        Read on hot paths, so a database round trip per stored event is not
+        acceptable, and read *while a request is in flight*, so an operator who
+        flips a flag must not have to restart anything. The cache is per process
+        and one second wide: long enough to keep the hot path cheap, short enough
+        that no test and no operator can mistake it for a deploy.
+        """
+
+        cached = self._flag_cache.get(name)
+        now = self.now()
+        if cached is not None and cached[1] > now:
+            return bool(cached[0])
+        try:
+            value = flags.resolve(name, self.repo.get_feature_flag(name))
+        except KeyError:  # pragma: no cover - the registry is code, so this is a typo
+            value = False
+        self._flag_cache[name] = (value, now + FLAG_CACHE_SECONDS)
+        return value
+
+    def list_admin_flags(self) -> Dict[str, Any]:
+        """The registry joined with the stored overrides, for an operator's page.
+
+        Every known flag appears even when it was never flipped, because "off by
+        default" and "not listed" must not look the same to whoever is asking
+        what the fleet is doing.
+        """
+
+        stored = {row["name"]: row for row in self.repo.list_feature_flags()}
+        items = []
+        for name, spec in flags.describe().items():
+            row = stored.get(name)
+            items.append(
+                {
+                    "name": name,
+                    "enabled": (
+                        spec["default"] if row is None else bool(row["enabled"])
+                    ),
+                    "default": spec["default"],
+                    "overridden": row is not None,
+                    "description": spec["description"],
+                    "updated_at": None if row is None else row["updated_at"],
+                    "updated_by": None if row is None else row["updated_by"],
+                }
+            )
+        return {"items": items}
+
+    def set_admin_flag(
+        self, name: str, body: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Flip one known flag and audit it (#67).
+
+        An unknown name is a `404` rather than an insert: the registry is code, so
+        a flag that no reader mentions is not a configuration decision, it is a
+        typo that would sit in the table looking authoritative forever. Flipping a
+        flag to the value it already has is still recorded as an event -- the
+        operator did the thing, and the audit line is the record of intent, not
+        just of change.
+        """
+
+        if not flags.known(name):
+            raise ApiError(404, "not_found", "unknown feature flag")
+        if "enabled" not in body:
+            raise BadRequest("enabled is required")
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise BadRequest("enabled must be true or false")
+        actor = str(current_principal().get("sub") or "local")
+        row = self.repo.set_feature_flag(
+            name, enabled, actor=actor, now=self.now()
+        )
+        # The flip must be visible to this process on the next request, not one
+        # cache window later: an operator reading the response would otherwise
+        # see `enabled: false` and a service still delivering webhooks.
+        self._flag_cache.pop(name, None)
+        decision_id = "flg_" + uuid.uuid4().hex[:16]
+        self.repo.append_event(
+            {
+                "type": "admin.flag.changed",
+                "created_at": self.now(),
+                "payload": {
+                    "actor": actor,
+                    "tenant_id": None,
+                    "flag": name,
+                    "before": row.get("before"),
+                    "after": enabled,
+                    "decision_id": decision_id,
+                },
+            }
+        )
+        return {
+            "name": name,
+            "enabled": enabled,
+            "before": row.get("before"),
+            "updated_by": actor,
+            "decision_id": decision_id,
+        }
+
     def replay_admin_job(
         self,
         job_id: str,
@@ -7838,6 +7955,18 @@ class App:
             ):
                 require_role("admin")
                 return 200, self.resolve_admin_moderation(parts[3], body, query)
+
+            if method == "GET" and parts == ["v1", "admin", "flags"]:
+                require_role("admin")
+                return 200, self.list_admin_flags()
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "admin", "flags"]
+            ):
+                require_role("admin")
+                return 200, self.set_admin_flag(parts[3], body)
 
             if method == "GET" and parts == ["v1", "admin", "audit"]:
                 require_role("admin")

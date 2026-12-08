@@ -63,6 +63,14 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "refilling token counters over caller-chosen bucket keys; the row holds "
         "counts with no subject content, and erase has no per-subject row (#234)"
     ),
+    # #67: a global operator switch. No subject owns a flag, so there is no row
+    # an erase could name; deleting it would silently reset a fleet-wide setting
+    # that the operator deliberately made.
+    "feature_flags": (
+        "global operator switches keyed by flag name; the row belongs to no "
+        "subject, and its last editor is an admin, so erase has nothing to "
+        "redact (#67)"
+    ),
     "concurrency_leases": (
         "slot bookkeeping for concurrent requests (tenant, slot, holder, "
         "expiry); the row expires on its own and carries no subject content (#234)"
@@ -146,6 +154,14 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "concurrency_leases": (
         "in-flight slot bookkeeping (tenant, slot, holder, expiry); it carries "
         "no subject content to return (#234)"
+    ),
+    # #67: an operator's switch, not a subject record. A flag names no person:
+    # ``updated_by`` is an admin's id, and returning it in someone's export would
+    # disclose an operator's action to a subject who is not the operator.
+    "feature_flags": (
+        "global operator switches (name, enabled, updated_at, updated_by); a "
+        "flag belongs to no subject, and its last editor is an admin rather "
+        "than the person asking for their data (#67)"
     ),
     # #508: which process holds a named loop, not what a subject said.
     "leases": (

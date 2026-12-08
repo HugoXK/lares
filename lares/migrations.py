@@ -649,6 +649,18 @@ POSTGRES_V23_LEASES = (
     " name TEXT PRIMARY KEY, owner TEXT NOT NULL,"
     " expires_at DOUBLE PRECISION NOT NULL)",
 )
+# #67: an operator changes behaviour without a deploy. The registry of known
+# flags lives in code (``lares/flags.py``), so a typo cannot become a flag; this
+# table only holds the overrides. ``enabled`` is INTEGER on both engines rather
+# than BOOLEAN so one row shape reads back the same on SQLite and Postgres.
+MIGRATION_V24_FEATURE_FLAGS = (
+    "CREATE TABLE IF NOT EXISTS feature_flags ("
+    "name TEXT PRIMARY KEY, "
+    "enabled INTEGER NOT NULL, "
+    "updated_at DOUBLE PRECISION NOT NULL, "
+    "updated_by TEXT NOT NULL)",
+)
+POSTGRES_V24_FEATURE_FLAGS = MIGRATION_V24_FEATURE_FLAGS
 
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
@@ -1462,7 +1474,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1601,6 +1613,12 @@ STEPS: Tuple[Migration, ...] = (
         "named leases",
         MIGRATION_V23_LEASES,
         POSTGRES_V23_LEASES,
+    ),
+    Migration(
+        24,
+        "feature flag overrides",
+        MIGRATION_V24_FEATURE_FLAGS,
+        POSTGRES_V24_FEATURE_FLAGS,
     ),
 )
 

@@ -206,7 +206,7 @@ class SchemaVersionTests(unittest.TestCase):
             # #397 to v17, #31 to v18, #3 to v21, #7 P05a-4 to v22 and #508 to
             # v23; keep the pin exact so a later step must extend it
             # deliberately, and keep checked.
-            self.assertEqual(SCHEMA_VERSION, 23)
+            self.assertEqual(SCHEMA_VERSION, 24)
             self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             names = {
                 row["name"]
