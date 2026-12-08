@@ -225,6 +225,75 @@ class StreamIdTests(unittest.TestCase):
         self.assertEqual(json.loads(replay)["error"]["code"], "unknown_turn")
         self.assertNotIn("event:", replay)
 
+    def test_an_erased_conversation_leaves_no_frames_in_the_window(self):
+        status, body, _ = self._stream("I prefer tea.")
+        self.assertEqual(status, 200)
+        frames = parse_frames(body)
+        turn_id = turn_key(self.conversation["id"], 1)
+        replay = self.server.stream_replay
+        # Until the erase the window still holds the ended turn.
+        self.assertEqual(replay.resume("default", turn_id, 0)["status"], "frames")
+
+        status, _, _ = self._request(
+            "POST", f"/v1/dsar/{self.conversation['user_id']}/erase", {}
+        )
+        self.assertEqual(status, 200)
+
+        # The bytes are gone, not merely unreachable: "unknown" means nothing is
+        # held. "evicted" would be a tombstone still naming the erased turn.
+        self.assertEqual(replay.resume("default", turn_id, 0)["status"], "unknown")
+        # And the route still refuses, for the load reason (asserted apart).
+        status, replay_body, _ = self._stream(
+            "ignored", headers={"Last-Event-ID": frames[1]["id"]}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(replay_body)["error"]["code"], "unknown_turn")
+
+    def test_a_dropped_window_answers_404_before_the_conversation_is_gone(self):
+        status, body, _ = self._stream("I prefer tea.")
+        self.assertEqual(status, 200)
+        frames = parse_frames(body)
+
+        dropped = self.server.stream_replay.drop(
+            "default", self.conversation["id"]
+        )
+        self.assertEqual(dropped, 1)
+        # The conversation still loads, so a 404 here can only come from the
+        # window: "nothing held" is pinned apart from "cannot load".
+        self.assertIsNotNone(
+            self.server.app.repo.get_conversation(self.conversation["id"])
+        )
+        status, replay_body, _ = self._stream(
+            "ignored", headers={"Last-Event-ID": frames[1]["id"]}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(replay_body)["error"]["code"], "unknown_turn")
+
+    def test_a_drop_clears_one_tenant_and_conversation_only(self):
+        from lares.server import StreamReplay
+
+        replay = StreamReplay(max_turns=2)
+        replay.open("default", "conv_a:1")
+        replay.append("default", "conv_a:1", "meta", {})
+        replay.open("default", "conv_b:1")
+        replay.append("default", "conv_b:1", "meta", {})
+        # Evicts ``conv_a:1`` into the tombstones, so the drop has to clear
+        # ``_gone`` as well as ``_turns``.
+        replay.open("t2", "conv_a:1")
+        self.assertEqual(
+            replay.resume("default", "conv_a:1", 0)["status"], "evicted"
+        )
+
+        self.assertEqual(replay.drop("default", "conv_a"), 1)
+        self.assertEqual(
+            replay.resume("default", "conv_a:1", 0)["status"], "unknown"
+        )
+        self.assertEqual(
+            replay.resume("default", "conv_b:1", 0)["status"], "frames"
+        )
+        # The same turn id under another tenant is a different turn.
+        self.assertEqual(replay.resume("t2", "conv_a:1", 0)["status"], "frames")
+
     def test_an_unknown_turn_id_is_404(self):
         ghost = f"{self.conversation['id']}:7"
         status, body, _ = self._stream(
