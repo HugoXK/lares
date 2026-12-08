@@ -1333,6 +1333,21 @@ read the set, cannot start, or crashes, it posts the failing `merge-gate` status
 and exits non-zero instead of reporting silence, so a broken fence and a
 satisfied fence never look the same on the rollup.
 
+Two of the trust-root paths are **Owner-side acts**, not clearance questions
+(#568): `scripts/merge_gate.py` and `.github/agent/review-policy.json`. A head
+that touches either is refused by `R0 gate script` / `R2 policy` whatever any
+comment says, because the clearance that was supposed to authorise the rewrite
+is itself a comment, and a comment can be posted by any account with write
+access. The account classes that may clear `R2` at all are `OWNER`, `MEMBER`
+and `COLLABORATOR` (`MERGE_GATE_ALLOWLIST` and the policy's `seatLogins` may
+name further logins) - and here the author is also the only write identity,
+`HugoXK` both opening the pull request and posting Security's `Security: CLEAR`
+rows, so "cleared by a distinct login" is not a rule this repo can enforce.
+These two paths therefore change by a direct commit on `main` (or the ruleset
+pin to `refs/heads/main` below), never by a pull request certifying itself. The
+clearance route still governs a sensitive area and a one-seat T3; it no longer
+governs the judge or the policy that sets its seats.
+
 The rule for which run decides is stated here once, because two live runs at one
 head is how a verdict goes wrong in both directions. A verdict belongs to one
 head and one definition of the gate: a red row at a *superseded* head is not

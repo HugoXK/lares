@@ -38,12 +38,18 @@ The tier's seat count comes from ``review-policy.json`` at the base commit
 (``MERGE_GATE_POLICY`` overrides the path); the label defaults apply when the
 file is absent.
 
-The gate's own trust root (#532) is a fixed list of three literal paths in this
-file: the review policy, this script, and the workflow that runs it. A pull
+The gate's own trust root (#532) is a fixed list of four literal paths in this
+file: the review policy, this script, and the two workflows that run it. A pull
 request that writes any of them is R2-sensitive at every ``area:*``, so it needs
 the same explicit, un-voided ``Security:`` clearance at the head as a sensitive
-area does. A ``t3Seats`` value above one is refused by ``load_policy`` unless the
-same file names that many reviewer logins in ``reviewers``.
+area does. Two of those paths - this script and the policy it reads - are not on
+the clearance route at all any more (#568): a head that writes either is refused
+outright by ``R0 gate script`` / ``R2 policy``. A clearance is a comment any
+write-capable account can post, this pull request's own author included, so on
+those two paths the clearance would be the rewrite certifying itself; they change
+by a direct commit on ``main``. A ``t3Seats`` value above one is refused by
+``load_policy`` unless the same file names that many reviewer logins in
+``reviewers``.
 """
 
 from __future__ import annotations
@@ -116,6 +122,17 @@ TRUST_ROOT = frozenset({
 # can carry a required context is the directory, not the two files that happen
 # to be in it today, and a head cannot rename its way out of R2 (#561).
 TRUST_ROOT_DIRS = (GATE_WORKFLOW_DIR + "/",)
+# #568: the two trust-root files a pull request cannot certify for itself. #535
+# put both on the clearance route and left the clearance postable by any
+# write-capable account - the head's own author included - so one PR with one
+# seat could rewrite the judge for every later head, or make its policy ask for
+# nothing. Owner-side means the clearance route does not apply at all: a direct
+# commit on ``main`` is the only way either file changes. One named reason per
+# path, printed whatever comment claims a clearance.
+OWNER_SIDE = (
+    ("scripts/merge_gate.py", "R0 gate script", "the gate script"),
+    (".github/agent/review-policy.json", "R2 policy", "the tier policy"),
+)
 # #535: the files endpoint truncates at 3000 entries, so a payload at the cap
 # is a prefix; the gate must fail closed rather than certify what it cannot see.
 MAX_FILES = 3000
@@ -524,6 +541,34 @@ def trust_root_touched(files):
                for path in changed_paths(files))
 
 
+def owner_side_rows(files):
+    """#568: refuse a head that rewrites the judge, or the policy it reads.
+
+    ``R2`` asks these paths for a ``Security:`` clearance, but the clearance is
+    a comment posted through the API: any account with write access can post
+    one, including the pull request's own author. On the two paths that decide
+    what every later head is judged by, that is the rewrite certifying itself,
+    so no clearance is accepted here and the reason says so by name. The change
+    belongs to the Owner-side route instead - a direct commit on ``main``, or
+    the ruleset pin that makes the workflow come from ``refs/heads/main``.
+
+    Renames count on both sides (#535), so a move through either path cannot
+    hide a rewrite behind an unrelated filename.
+    """
+    paths = changed_paths(files)
+    rows = []
+    for path, rule, what in OWNER_SIDE:
+        if path in paths:
+            rows.append((
+                False,
+                rule,
+                f"{path}: {what} is an Owner-side act - the base copy is what runs, "
+                f"and a Security: clearance is postable by this head's own author, "
+                f"so no pull request can certify this change (#568)",
+            ))
+    return rows
+
+
 def tier_of(labels):
     """The single documented risk tier, or ``None`` when it is undecidable."""
     risk = sorted(name for name in labels if name.startswith("risk:"))
@@ -667,10 +712,12 @@ def evaluate(pr, commit, reviews, comments, files, policy=None):
     labels = labels_of(pr)
     tier, risk = tier_of(labels)
     t3 = tier == "risk:T3"
-    out = []
+    # #568: the Owner-side refusal is not a clearance question, so it is a row
+    # of its own rather than a stronger R2 - a cleared trust-root PR still shows
+    # its R2 line and is still refused.
+    out = owner_side_rows(files)
 
     need = seats_required(tier, policy) if tier is not None else None
-    out = []
 
     if tier is None:
         detail = ", ".join(risk) if risk else "no risk:* label"
