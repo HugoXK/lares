@@ -1308,9 +1308,13 @@ The **workflow body itself is closed by a fence, not by the base checkout**:
 matters because the platform hands the `pull_request` job the pull request's own
 copy: a PR that keeps the `merge-gate` job and the file name and replaces the
 steps with `run: exit 0` still reports the required context green, and the base
-checkout never runs to disagree (#550, PoC #548). The fence compares
-`.github/workflows/merge-gate.yml` at the head with the copy at the base and,
-when they differ or the head copy is gone, writes a **failing** `merge-gate`
+checkout never runs to disagree (#550, PoC #548). The fence compares the whole
+set of `.github/workflows/*.yml` bodies at the head with the set at the base -
+the directory, not one enumerated path, because the fence is itself a workflow
+and comparing a single file let a T2 head edit the fence out of existence while
+that file stayed byte-identical (#561) - and when they differ, when a workflow
+is added or removed, or when the fence cannot read the set at all, it writes a
+**failing** `merge-gate`
 status at the head: the rollup then carries a red row on the required context and
 `gh pr checks` reports it, so the merge path refuses instead of certifying a gate
 that never executed. A head that does not touch the gate gets one `FENCE OK`
@@ -1318,21 +1322,37 @@ line and no status at all, which is exactly how the gate behaved before.
 `R0 workflow` applies the same rule inside the gate, so an evaluation that does
 run cannot pass such a head either, and a `Security:` clearance does not
 authorise a workflow rewrite: a clearance is a comment any account with write
-access can post, including the pull request's own author. Changing the workflow
-body is therefore an Owner-side act (a direct commit on `main`, or the ruleset
-pin to `refs/heads/main` below), never something a PR certifies about itself.
+access can post, including the pull request's own author. Every path under
+`.github/workflows/` is trust root for `R2` as well, so a workflow that does not
+exist yet cannot be added in a lane PR either. Changing any workflow body is
+therefore an Owner-side act (a direct commit on `main`, or the ruleset pin to
+`refs/heads/main` below), never something a PR certifies about itself; that
+includes ordinary CI edits, which is the price of closing the class rather than
+one path. The fence is fail-closed on its own failures too (#561): if it cannot
+read the set, cannot start, or crashes, it posts the failing `merge-gate` status
+and exits non-zero instead of reporting silence, so a broken fence and a
+satisfied fence never look the same on the rollup.
 
 The rule for which run decides is stated here once, because two live runs at one
 head is how a verdict goes wrong in both directions. A verdict belongs to one
 head and one definition of the gate: a red row at a *superseded* head is not
 consulted, so a stale red cannot block a correct head, and when a maintainer
 reruns a head the latest run per context at that head is the one that counts.
-There is one exception and it is not negotiable, because it is the shape #550
-measured: a green `merge-gate` row produced by a workflow body that differs from
-base is not a run of this gate at all, so the fence's red row at the same head
-stands whatever the ordering — a stale green cannot permit a wrong head. Until
-the ruleset pin names the workflow on `refs/heads/main` (Owner-side, tracked in
-#550), that red row is what makes a forged green refusable rather than trusted.
+The fence's red row is not a guarantee, and the honest mechanism matters here
+(#561). A commit status is **latest-wins per context**: the red row the fence
+posts at a head is the current `merge-gate` row only while nothing newer posts
+on that context, and a head that declares `permissions: statuses: write` can
+post `merge-gate: success` **after** the fence's red, because workflow-level
+write grants are honoured under the repo's `read` default (CodeQL does exactly
+that with `security-events: write`). So on an ordering race the fence's refusal
+can be overwritten rather than standing forever, and a green row produced by a
+workflow body that differs from base is still not a run of this gate.
+
+The durable closure is the ruleset pin that makes the required workflow come
+from `refs/heads/main` (Owner-side, tracked in #550). Until that pin exists, the
+fence turns a forged green into a contested one — the rollup carries both rows
+and any reader that refuses on a red row refuses the head — but it does not make
+the context unpickable, and this file must not claim more than that.
 
 The base checkout also supplies the tier policy
 (`.github/agent/review-policy.json`; `MERGE_GATE_POLICY` overrides the path):

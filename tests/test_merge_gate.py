@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -20,8 +21,13 @@ HEAD = "a" * 40
 OTHER = "b" * 40
 # The pull request's base commit: the side of the comparison a head cannot move.
 BASE_SHA = "c" * 40
-GATE_WORKFLOW = ".github/workflows/merge-gate.yml"
+GATE_WORKFLOW_DIR = ".github/workflows"
+GATE_WORKFLOW = GATE_WORKFLOW_DIR + "/merge-gate.yml"
+FENCE_WORKFLOW = GATE_WORKFLOW_DIR + "/merge-gate-fence.yml"
 GATE_BODY = b"name: Merge gate\njobs:\n  merge-gate:\n    name: merge-gate\n"
+FENCE_BODY = b"name: Merge gate fence\non:\n  pull_request_target:\n    types: [opened]\n"
+CI_WORKFLOW = GATE_WORKFLOW_DIR + "/ci.yml"
+CI_BODY = b"name: CI\non:\n  push:\n"
 T3 = ("risk:T3", "state:merge-ready")
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -44,15 +50,34 @@ def contents(body):
             "content": base64.b64encode(body).decode()}
 
 
-def contents_path(ref, path=GATE_WORKFLOW):
-    return f"/repos/o/r/contents/{path}?ref={ref}"
+def blob_sha(body):
+    """The git blob id of a body, as the contents listing reports it."""
+    return hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+
+
+def workflow_listing(bodies):
+    """A ``contents`` payload for the workflow directory (#561)."""
+    return [
+        {"type": "file", "name": path.rsplit("/", 1)[-1], "path": path,
+         "sha": blob_sha(body), "size": len(body)}
+        for path, body in bodies.items()
+    ]
+
+
+def workflows_path(ref):
+    return f"/repos/o/r/contents/{GATE_WORKFLOW_DIR}?ref={ref}"
 
 
 def payloads(labels=(), reviews=(), comments=(), draft=False, merged=False,
              head_at="2026-01-01T00:00:00Z", files=(), changed_files=None,
-             base_body=GATE_BODY, head_body=GATE_BODY):
+             base_body=GATE_BODY, head_body=GATE_BODY,
+             base_workflows=None, head_workflows=None):
     if changed_files is None:
         changed_files = len(files)
+    base_bodies = {GATE_WORKFLOW: base_body, FENCE_WORKFLOW: FENCE_BODY}
+    head_bodies = {GATE_WORKFLOW: head_body, FENCE_WORKFLOW: FENCE_BODY}
+    base_bodies.update(base_workflows or {})
+    head_bodies.update(head_workflows or {})
     return {
         "/repos/o/r/pulls/7": {
             "head": {"sha": HEAD},
@@ -69,8 +94,8 @@ def payloads(labels=(), reviews=(), comments=(), draft=False, merged=False,
         "/repos/o/r/pulls/7/reviews": list(reviews),
         "/repos/o/r/issues/7/comments": list(comments),
         "/repos/o/r/pulls/7/files": list(files),
-        contents_path(BASE_SHA): contents(base_body),
-        contents_path(HEAD): contents(head_body),
+        workflows_path(BASE_SHA): workflow_listing(base_bodies),
+        workflows_path(HEAD): workflow_listing(head_bodies),
     }
 
 
@@ -939,6 +964,7 @@ TRUST_PATHS = (
     ".github/agent/review-policy.json",
     "scripts/merge_gate.py",
     ".github/workflows/merge-gate.yml",
+    ".github/workflows/merge-gate-fence.yml",
 )
 
 TRUST_LABELS = ("risk:T2", "state:merge-ready", "area:core")
@@ -963,8 +989,8 @@ class TrustRootTests(unittest.TestCase):
     def r2(result):
         return [row for row in result if row[1] == "R2 security"][0]
 
-    def test_the_trust_root_is_the_three_gate_paths(self):
-        # The list lives in the script, so the base copy decides it (#532).
+    def test_the_trust_root_is_the_four_gate_paths(self):
+        # The list lives in the script, so the base copy decides it (#532, #561).
         self.assertEqual(set(TRUST_ROOT), set(TRUST_PATHS))
 
     def test_each_trust_path_needs_a_clearance_at_t2(self):
@@ -975,15 +1001,16 @@ class TrustRootTests(unittest.TestCase):
                 self.assertIn("trust root", self.r2(result)[2])
 
     def test_each_trust_path_passes_with_a_head_bound_clearance(self):
-        # #550: the workflow that names the required context is no longer one of
-        # them. A clearance is a comment, and any account with write access can
-        # post one, including the pull request's own author; the definition of
-        # the gate is therefore not self-authorisable and R0 refuses it outright
-        # (GateWorkflowFenceTests pins that). The other two paths stay on the
-        # #532 route: they are read from the base checkout, so a clearance is a
-        # second pair of eyes rather than the only lock.
+        # #550/#561: no workflow is on this route any more - neither the one that
+        # names the required context nor the fence that refuses a rewritten one.
+        # A clearance is a comment, and any account with write access can post
+        # one, including the pull request's own author; the definition of the
+        # gate is therefore not self-authorisable and R0 refuses the whole
+        # workflow set outright (GateWorkflowFenceTests pins that). The other two
+        # paths stay on the #532 route: they are read from the base checkout, so
+        # a clearance is a second pair of eyes rather than the only lock.
         clearance = comment(f"Security: no blocker at {HEAD}", login="sec", assoc="MEMBER")
-        for path in sorted(set(TRUST_PATHS) - {GATE_WORKFLOW}):
+        for path in sorted(set(TRUST_PATHS) - {GATE_WORKFLOW, FENCE_WORKFLOW}):
             with self.subTest(path=path):
                 rc, out = run_main(labels=TRUST_LABELS, files=touched(path),
                                    reviews=[review("alice", "APPROVED")],
@@ -1100,7 +1127,7 @@ class GateWorkflowFenceTests(unittest.TestCase):
                            head_body=self.forged)
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL R0 workflow:", out)
-        self.assertIn("the head body differs from base", out)
+        self.assertIn("workflow body/bodies differ from base", out)
         self.assertIn("a head cannot certify its own gate", out)
         self.assertEqual(out.strip().splitlines()[-1], f"MERGE-GATE FAIL at {HEAD}")
 
@@ -1123,16 +1150,16 @@ class GateWorkflowFenceTests(unittest.TestCase):
         self.assertIn("PASS R2 security: explicit Security: clearance", out)
         self.assertIn("FAIL R0 workflow:", out)
 
-    def test_a_head_with_no_gate_workflow_fails_closed(self):
+    def test_a_head_with_no_workflow_set_fails_closed(self):
         def fetch(path):
-            if path == contents_path(HEAD):
+            if path == workflows_path(HEAD):
                 raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
             return payloads()[path]
 
         rc, out = self.run_fence(fetcher=fetch)
         self.assertEqual(rc, 1, out)
         self.assertIn("FENCE REFUSE:", out)
-        self.assertIn("is absent or unreadable", out)
+        self.assertIn("absent or unreadable", out)
 
     def test_the_fence_refuses_and_posts_a_failing_status_at_the_head(self):
         posted = []
@@ -1140,7 +1167,7 @@ class GateWorkflowFenceTests(unittest.TestCase):
                                  head_body=self.forged)
         self.assertEqual(rc, 1, out)
         self.assertIn("FENCE REFUSE:", out)
-        self.assertIn("differs from base", out)
+        self.assertIn("differ from base", out)
         self.assertEqual(len(posted), 1)
         path, body = posted[0]
         self.assertEqual(path, f"/repos/o/r/statuses/{HEAD}")
@@ -1157,21 +1184,102 @@ class GateWorkflowFenceTests(unittest.TestCase):
         self.assertIn("FENCE OK:", out)
         self.assertEqual(posted, [])
 
-    def test_an_unreadable_base_body_is_a_fence_error_not_a_refusal(self):
-        # main carries the base body: an unreadable one is this run's problem, so
-        # the fence reports it and writes no status instead of reddening a head
-        # for a reason the head did not cause.
+    def test_an_unreadable_base_is_a_fence_error_not_a_refusal(self):
+        # A base set the fence cannot read is not a verdict about the head: the
+        # fence says so and posts nothing, because the head did not cause it.
         def fetch(path):
-            if path == contents_path(BASE_SHA):
-                raise urllib.error.HTTPError(path, 500, "boom", None, None)
+            if path == workflows_path(BASE_SHA):
+                raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
             return payloads()[path]
 
         posted = []
         rc, out = self.run_fence(post=lambda path, body: posted.append((path, body)),
                                  fetcher=fetch)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("FENCE ERROR:", out)
-        self.assertEqual(posted, [])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FENCE REFUSE: cannot read the workflow set at base", out)
+        self.assertEqual(len(posted), 1)
+
+    def test_a_crashing_fence_fails_closed(self):
+        # #561: a fence that cannot complete its comparison used to exit 0 with a
+        # FENCE ERROR line, so a broken fence and a satisfied fence looked the
+        # same on the rollup. It now posts the failing status and exits non-zero.
+        def fetch(path):
+            if path == "/repos/o/r/pulls/7":
+                return payloads()["/repos/o/r/pulls/7"]
+            raise RuntimeError("socket boom")
+
+        posted = []
+        rc, out = self.run_fence(post=lambda path, body: posted.append((path, body)),
+                                 fetcher=fetch)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FENCE ERROR: RuntimeError: socket boom", out)
+        self.assertIn("FENCE REFUSE: the fence could not verify the workflow set", out)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0][0], f"/repos/o/r/statuses/{HEAD}")
+        self.assertEqual(posted[0][1]["state"], "failure")
+        self.assertEqual(posted[0][1]["context"], "merge-gate")
+
+    def test_a_head_that_changes_only_the_fence_workflow_is_refused(self):
+        # The regression for Security's block on 02a573aa (#561): the fence is a
+        # workflow too, so a head that edits only `merge-gate-fence.yml` - the
+        # file carrying this refusal - must be refused by both paths.
+        forged_fence = FENCE_BODY + b"# the refusal is off\n"
+        rc, out = run_main(labels=("risk:T2", "state:merge-ready"),
+                           reviews=[review("alice", "APPROVED")],
+                           files=touched(FENCE_WORKFLOW),
+                           head_workflows={FENCE_WORKFLOW: forged_fence})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL R0 workflow:", out)
+        self.assertIn(FENCE_WORKFLOW, out)
+        self.assertIn("a head cannot certify its own gate", out)
+        posted = []
+        rc, out = self.run_fence(post=lambda path, body: posted.append((path, body)),
+                                 files=touched(FENCE_WORKFLOW),
+                                 head_workflows={FENCE_WORKFLOW: forged_fence})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FENCE REFUSE:", out)
+        self.assertIn(FENCE_WORKFLOW, out)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0][1]["state"], "failure")
+
+    def test_every_workflow_body_is_in_the_compared_set(self):
+        # The set is the directory, not the two gate files: any workflow that can
+        # carry a required context is inside it (#561).
+        for path, body in ((CI_WORKFLOW, CI_BODY), (GATE_WORKFLOW, self.forged)):
+            with self.subTest(path=path):
+                rc, out = run_main(labels=("risk:T2", "state:merge-ready"),
+                                   reviews=[review("alice", "APPROVED")],
+                                   files=touched(path),
+                                   head_workflows={path: body})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("FAIL R0 workflow:", out)
+                self.assertIn(path, out)
+
+    def test_a_workflow_removed_at_the_head_is_refused(self):
+        data = payloads()
+        head = [entry for entry in data[workflows_path(HEAD)]
+                if entry["path"] != FENCE_WORKFLOW]
+        data[workflows_path(HEAD)] = head
+
+        def fetch(path):
+            return data[path]
+
+        posted = []
+        rc, out = self.run_fence(post=lambda path, body: posted.append((path, body)),
+                                 fetcher=fetch)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(FENCE_WORKFLOW, out)
+        self.assertEqual(len(posted), 1)
+
+    def test_any_workflow_path_is_trust_root_at_r2(self):
+        # #561: the whole directory is trust root, so a workflow that does not
+        # exist yet is R2-sensitive too and cannot be added in a T2 lane.
+        for path in (CI_WORKFLOW, GATE_WORKFLOW_DIR + "/new-gate.yml"):
+            with self.subTest(path=path):
+                rows = [row for row in run(labels=TRUST_LABELS, files=touched(path))
+                        if row[1] == "R2 security"]
+                self.assertFalse(rows[0][0])
+                self.assertIn("trust root", rows[0][2])
 
     def test_a_failed_status_post_still_prints_the_refusal(self):
         def post(path, body):

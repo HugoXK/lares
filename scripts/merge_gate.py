@@ -49,7 +49,6 @@ same file names that many reviewer logins in ``reviewers``.
 from __future__ import annotations
 
 import argparse
-import base64
 import datetime
 import hashlib
 import json
@@ -62,9 +61,14 @@ import urllib.request
 
 BASE = "https://api.github.com"
 SHA = re.compile(r"^[0-9a-f]{40}$")
-# The workflow body that names and runs the required `merge-gate` context. The
-# fence compares this one file across base and head (#550).
-GATE_WORKFLOW = ".github/workflows/merge-gate.yml"
+# Every workflow body that can name or run a required context, compared base
+# against head as a set (#550, #561). The set is the whole directory on purpose:
+# enumerating one path is how the fence itself escaped the set the fence
+# protects - a T2 head could edit `merge-gate-fence.yml`, keep `merge-gate.yml`
+# byte-identical, and take `PASS R0` with the refusal switched off.
+GATE_WORKFLOW_DIR = ".github/workflows"
+GATE_WORKFLOW = GATE_WORKFLOW_DIR + "/merge-gate.yml"
+FENCE_WORKFLOW = GATE_WORKFLOW_DIR + "/merge-gate-fence.yml"
 # The context the fence posts at a head that redefines that body: the same name
 # the required check carries, so a failing row lands on the context whose green
 # is being questioned, not on a parallel name nobody reads.
@@ -105,8 +109,13 @@ POLICY_DEFAULT = ".github/agent/review-policy.json"
 TRUST_ROOT = frozenset({
     ".github/agent/review-policy.json",
     "scripts/merge_gate.py",
-    ".github/workflows/merge-gate.yml",
+    GATE_WORKFLOW,
+    FENCE_WORKFLOW,
 })
+# A path under one of these is trust root too, whatever its name: the set that
+# can carry a required context is the directory, not the two files that happen
+# to be in it today, and a head cannot rename its way out of R2 (#561).
+TRUST_ROOT_DIRS = (GATE_WORKFLOW_DIR + "/",)
 # #535: the files endpoint truncates at 3000 entries, so a payload at the cap
 # is a prefix; the gate must fail closed rather than certify what it cannot see.
 MAX_FILES = 3000
@@ -241,123 +250,113 @@ def short(sha):
     return sha[:12] if isinstance(sha, str) and SHA.fullmatch(sha) else "unknown"
 
 
-def workflow_digest(fetch, repo, ref):
-    """The sha256 of the gate workflow body at ``ref``, or ``None`` when unreadable.
+def workflow_bodies(fetch, repo, ref):
+    """``{path: git blob sha}`` for every workflow at ``ref``, or ``None``.
 
-    ``None`` is "cannot read it", never "same as the other side": a deleted
-    file, a directory, a symlink, an unreadable blob and an all-empty body all
-    land here, and every caller refuses on it, because that is the state a
-    rewrite leaves behind (#550).
+    The directory listing is one call, and its ``sha`` is the git blob id, which
+    identifies the bytes: two sides that report the same blob id carry the same
+    body, so the comparison needs no content read and cannot be truncated by the
+    3000-entry files endpoint (#535). ``None`` is "cannot read the set", never
+    "same as the other side": a missing directory, a 404, an entry with no id
+    and a directory that lists nothing all land there, and every caller refuses
+    on it, because that is the state a rewrite leaves behind.
     """
     if not isinstance(ref, str) or not SHA.fullmatch(ref):
         return None
     try:
-        payload = fetch(f"/repos/{repo}/contents/{GATE_WORKFLOW}?ref={ref}")
+        payload = fetch(f"/repos/{repo}/contents/{GATE_WORKFLOW_DIR}?ref={ref}")
     except urllib.error.HTTPError as exc:
-        # 404 is the honest "the file is not there"; anything else is a read
+        # 404 is the honest "the set is not there"; anything else is a read
         # failure and belongs to the caller, not to this comparison.
         if exc.code == 404:
             return None
         raise
-    if not isinstance(payload, dict) or payload.get("type") != "file":
+    if not isinstance(payload, list):
         return None
-    content = payload.get("content")
-    if not isinstance(content, str) or not content.strip():
+    bodies = {}
+    for item in payload:
+        if not isinstance(item, dict) or item.get("type") != "file":
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name.endswith((".yml", ".yaml")):
+            continue
+        sha = item.get("sha")
+        if not isinstance(sha, str) or not sha:
+            return None
+        bodies[f"{GATE_WORKFLOW_DIR}/{name}"] = sha
+    return bodies or None
+
+
+def workflow_digest(bodies):
+    """One stable digest of a whole workflow set, for the printed lines."""
+    if bodies is None:
         return None
-    try:
-        raw = base64.b64decode(content, validate=False)
-    except (TypeError, ValueError):
-        return None
-    return hashlib.sha256(raw).hexdigest()
+    joined = "\n".join(f"{path}:{bodies[path]}" for path in sorted(bodies))
+    return hashlib.sha256(joined.encode()).hexdigest()
 
 
 def gate_workflow_bodies(fetch, repo, pr):
-    """``(base_digest, head_digest, base_sha, head_sha)`` for the gate workflow."""
+    """``(base_bodies, head_bodies, base_sha, head_sha)`` for the workflow set."""
     pr = pr if isinstance(pr, dict) else {}
     head = (pr.get("head") or {}).get("sha") if isinstance(pr.get("head"), dict) else None
     base = (pr.get("base") or {}).get("sha") if isinstance(pr.get("base"), dict) else None
-    return workflow_digest(fetch, repo, base), workflow_digest(fetch, repo, head), base, head
+    return workflow_bodies(fetch, repo, base), workflow_bodies(fetch, repo, head), base, head
+
+
+def workflow_diff(base_bodies, head_bodies):
+    """Paths whose body differs, was added or was removed, sorted."""
+    base_bodies = base_bodies or {}
+    head_bodies = head_bodies or {}
+    return sorted(path for path in set(base_bodies) | set(head_bodies)
+                  if base_bodies.get(path) != head_bodies.get(path))
+
+
+def _first_changed(changed, limit=5):
+    shown = ", ".join(changed[:limit])
+    if len(changed) > limit:
+        shown += f" (+{len(changed) - limit} more)"
+    return shown
 
 
 def workflow_trust_row(fetch, repo, pr):
-    """R0: a head that redefines the gate workflow is not certifiable, ever.
+    """R0: a head that redefines any workflow body is not certifiable, ever.
 
-    The required ``merge-gate`` context is named by the workflow body that runs
+    A required ``merge-gate`` context is named by the workflow body that runs
     it, so a pull request that rewrites that body can report the context green
     while this file never runs (#550, PoC #548). A ``Security:`` clearance is
     not enough to authorise that: the reply is a comment any account with write
     access can post, including the pull request's own author, so the definition
     of the gate would still be self-authorised. The gate therefore refuses a
-    head whose body differs from its base, and the workflow file is changed by
-    the Owner-side path instead (a direct commit on ``main``, or the ruleset pin
-    that makes the job definition come from ``refs/heads/main``).
+    head whose workflow set differs from its base, and workflow files are
+    changed by the Owner-side path instead (a direct commit on ``main``, or the
+    ruleset pin that makes the job definition come from ``refs/heads/main``).
+
+    The set is every ``.github/workflows/*.yml`` on purpose (#561): the fence
+    that carries this refusal is itself a workflow, and comparing one path let a
+    head edit the refusal out of existence while the compared path stayed
+    identical.
     """
-    base_digest, head_digest, base, head = gate_workflow_bodies(fetch, repo, pr)
-    where = f"{GATE_WORKFLOW} (base {short(base)}, head {short(head)})"
+    base_bodies, head_bodies, base, head = gate_workflow_bodies(fetch, repo, pr)
+    where = f"{GATE_WORKFLOW_DIR}/*.yml (base {short(base)}, head {short(head)})"
+    base_digest = workflow_digest(base_bodies)
+    head_digest = workflow_digest(head_bodies)
     if base_digest is None:
-        return (False, "R0 workflow", f"{where}: cannot read the base body — refusing")
+        return (False, "R0 workflow", f"{where}: cannot read the base workflow set — refusing")
     if head_digest is None:
-        return (False, "R0 workflow", f"{where}: the head has no readable body — refusing")
-    if head_digest != base_digest:
+        return (False, "R0 workflow",
+                f"{where}: the head has no readable workflow set — refusing")
+    changed = workflow_diff(base_bodies, head_bodies)
+    if changed:
         return (
             False,
             "R0 workflow",
-            f"{where}: the head body differs from base (base sha256 {base_digest}, "
-            f"head sha256 {head_digest}) — a head cannot certify its own gate",
+            f"{where}: {len(changed)} workflow body/bodies differ from base "
+            f"({_first_changed(changed)}; base sha256 {base_digest}, head sha256 "
+            f"{head_digest}) — a head cannot certify its own gate",
         )
-    return (True, "R0 workflow", f"{where}: body identical to base (sha256 {head_digest})")
-
-
-def fence(fetch, repo, number, post=None, target_url=None):
-    """Refuse a head that redefines the gate workflow, from a body it cannot edit.
-
-    Runs from ``pull_request_target``, where the platform supplies the workflow
-    from the **base** branch: the pull request cannot edit the fence that
-    inspects it, which is the one thing the ``pull_request`` job cannot say about
-    itself. A head that keeps the ``merge-gate`` job name and replaces the body
-    with ``run: exit 0`` still produces that context green, so the fence writes a
-    **failing** ``merge-gate`` status at the head: the rollup then carries a red
-    row on that context, and a merge path that reads check runs refuses instead of
-    certifying a gate that never executed.
-
-    A head whose body is identical posts nothing at all and prints one ``FENCE
-    OK`` line: on a pull request that does not touch the gate the fence is
-    invisible, which is the behaviour this card requires to stay exactly as it
-    is. An unreadable *base* body is not a refusal either - main carries it, so
-    an unreadable one is this run's problem, and the fence must never red a head
-    it could not read for a reason the head did not cause.
-    """
-    pr = fetch(f"/repos/{repo}/pulls/{number}")
-    base_digest, head_digest, base, head = gate_workflow_bodies(fetch, repo, pr)
-    if base_digest is None:
-        return False, [f"FENCE ERROR: cannot read {GATE_WORKFLOW} at base {short(base)} "
-                       f"— no status written, nothing to compare against"]
-    if head_digest == base_digest:
-        return True, [f"FENCE OK: {GATE_WORKFLOW} at {short(head)} is identical to base "
-                      f"{short(base)} (sha256 {head_digest})"]
-    detail = (f"{GATE_WORKFLOW} at {short(head)} is absent or unreadable"
-              if head_digest is None else
-              f"{GATE_WORKFLOW} at {short(head)} differs from base {short(base)} "
-              f"(base sha256 {base_digest}, head sha256 {head_digest})")
-    lines = [f"FENCE REFUSE: {detail}",
-             f"FENCE REFUSE: the `{FENCE_CONTEXT}` context at this head cannot be certified"]
-    description = (f"gate workflow body at this head differs from base — the {FENCE_CONTEXT} "
-                   f"context is not trustworthy (#550)")[:140]
-    if isinstance(head, str) and SHA.fullmatch(head):
-        if post is None:
-            lines.append("FENCE STATUS: no writer configured — no status posted")
-        else:
-            try:
-                post(f"/repos/{repo}/statuses/{head}", {
-                    "state": "failure",
-                    "context": FENCE_CONTEXT,
-                    "description": description,
-                    "target_url": target_url,
-                })
-                lines.append(f"FENCE STATUS: failing {FENCE_CONTEXT} status posted at {short(head)}")
-            except Exception as exc:  # noqa: BLE001 - the refusal is already printed
-                lines.append(f"FENCE STATUS: post failed ({type(exc).__name__}: {exc})")
-    return False, lines
+    return (True, "R0 workflow",
+            f"{where}: every workflow body identical to base (sha256 {head_digest}, "
+            f"{len(head_bodies)} files)")
 
 
 def collect(fetch, repo, number):
@@ -520,8 +519,9 @@ def changed_paths(files):
 
 
 def trust_root_touched(files):
-    """True when the pull request writes the gate's own trust root (#532)."""
-    return bool(changed_paths(files) & TRUST_ROOT)
+    """True when the pull request writes the gate's own trust root (#532, #561)."""
+    return any(path in TRUST_ROOT or path.startswith(TRUST_ROOT_DIRS)
+               for path in changed_paths(files))
 
 
 def tier_of(labels):
@@ -744,6 +744,71 @@ def evaluate(pr, commit, reviews, comments, files, policy=None):
     return out
 
 
+def fence(fetch, repo, number, post=None, target_url=None):
+    """Refuse a head that redefines a workflow body, from a body it cannot edit.
+
+    Runs from ``pull_request_target``, where the platform supplies the workflow
+    from the **base** branch: the pull request cannot edit the fence that
+    inspects it, which is the one thing the ``pull_request`` job cannot say about
+    itself. A head that keeps the ``merge-gate`` job name and replaces the body
+    with ``run: exit 0`` still produces that context green, so the fence writes a
+    **failing** ``merge-gate`` status at the head: the rollup then carries a red
+    row on that context, and a merge path that reads check runs refuses instead of
+    certifying a gate that never executed.
+
+    The compared set is every ``.github/workflows/*.yml`` body, base against head
+    (#561): comparing one path let a head edit `merge-gate-fence.yml` - this very
+    file - and still be certified, which is the hole this function exists to
+    close.
+
+    A head whose set is identical posts nothing at all and prints one ``FENCE
+    OK`` line: on a pull request that does not touch a workflow the fence is
+    invisible, which is the behaviour this card requires to stay exactly as it
+    is. Everything else refuses, including a set it could not read: this is a
+    merge gate, so "cannot verify" is a refusal, not silence (#561).
+    """
+    pr = fetch(f"/repos/{repo}/pulls/{number}")
+    base_bodies, head_bodies, base, head = gate_workflow_bodies(fetch, repo, pr)
+    base_digest = workflow_digest(base_bodies)
+    head_digest = workflow_digest(head_bodies)
+    changed = workflow_diff(base_bodies, head_bodies)
+    if base_digest is not None and head_digest is not None and not changed:
+        return True, [f"FENCE OK: every {GATE_WORKFLOW_DIR}/*.yml body at {short(head)} is "
+                      f"identical to base {short(base)} (sha256 {head_digest}, "
+                      f"{len(head_bodies)} files)"]
+    if base_digest is None:
+        detail = f"cannot read the workflow set at base {short(base)}"
+        description = (f"the gate workflow set at base is unreadable - cannot certify the "
+                       f"{FENCE_CONTEXT} context (#550)")
+    elif head_digest is None:
+        detail = f"the workflow set at {short(head)} is absent or unreadable"
+        description = (f"gate workflow body at this head differs from base - the {FENCE_CONTEXT} "
+                       f"context is not trustworthy (#550)")
+    else:
+        detail = (f"{len(changed)} workflow body/bodies at {short(head)} differ from base "
+                  f"{short(base)} ({_first_changed(changed)}; base sha256 {base_digest}, "
+                  f"head sha256 {head_digest})")
+        description = (f"gate workflow body at this head differs from base - the {FENCE_CONTEXT} "
+                       f"context is not trustworthy (#550)")
+    lines = [f"FENCE REFUSE: {detail}",
+             f"FENCE REFUSE: the `{FENCE_CONTEXT}` context at this head cannot be certified"]
+    if isinstance(head, str) and SHA.fullmatch(head):
+        if post is None:
+            lines.append("FENCE STATUS: no writer configured - no status posted")
+        else:
+            try:
+                post(f"/repos/{repo}/statuses/{head}", {
+                    "state": "failure",
+                    "context": FENCE_CONTEXT,
+                    "description": description[:140],
+                    "target_url": target_url,
+                })
+                lines.append(f"FENCE STATUS: failing {FENCE_CONTEXT} status posted at {short(head)}")
+            except Exception as exc:  # noqa: BLE001 - the refusal is already printed
+                lines.append(f"FENCE STATUS: post failed ({type(exc).__name__}: {exc})")
+    return False, lines
+
+
 def main(argv=None, fetcher=None, poster=None):
     parser = argparse.ArgumentParser(description="Evaluate the five merge-gate rules.")
     parser.add_argument("--repo", required=True, help="owner/name")
@@ -789,28 +854,76 @@ def main(argv=None, fetcher=None, poster=None):
     return 0 if passed else 1
 
 
-def _fence(args, fetcher, poster):
-    """The ``--fence`` mode: one ref-level comparison, no five-rule evaluation."""
+def _fence_failure_lines(fetch, write, repo, number, target_url, reason):
+    """A fence run that could not finish reports as a refusal, not as silence.
+
+    #561: the fence used to exit 0 with a ``FENCE ERROR`` line when its own read
+    failed, so a broken fence and a satisfied fence produced the same rollup. On
+    a P0 merge gate that is the wrong default: a run that cannot verify the
+    workflow set posts the failing status it would have posted for a mismatch and
+    exits non-zero. The cost is a red row on an honest head during a transient
+    API failure, which one rerun clears; the alternative is certifying a head
+    nobody checked.
+    """
+    lines = [f"FENCE REFUSE: the fence could not verify the workflow set ({reason})",
+             f"FENCE REFUSE: the `{FENCE_CONTEXT}` context at this head cannot be certified"]
+    head = None
     try:
-        fetch = fetcher
+        pr = fetch(f"/repos/{repo}/pulls/{number}") if fetch is not None else {}
+        head = ((pr or {}).get("head") or {}).get("sha") if isinstance(pr, dict) else None
+    except Exception:  # noqa: BLE001 - the refusal does not depend on reading it
+        head = None
+    if not isinstance(head, str) or not SHA.fullmatch(head):
+        lines.append("FENCE STATUS: no resolvable head - no status posted, exit non-zero")
+        return lines
+    if write is None:
+        lines.append("FENCE STATUS: no writer configured - no status posted, exit non-zero")
+        return lines
+    description = (f"the fence could not verify the gate workflow set ({reason}) - the "
+                   f"{FENCE_CONTEXT} context is not trustworthy (#550)")
+    try:
+        write(f"/repos/{repo}/statuses/{head}", {
+            "state": "failure",
+            "context": FENCE_CONTEXT,
+            "description": description[:140],
+            "target_url": target_url,
+        })
+        lines.append(f"FENCE STATUS: failing {FENCE_CONTEXT} status posted at {short(head)}")
+    except Exception as exc:  # noqa: BLE001 - the refusal is already printed
+        lines.append(f"FENCE STATUS: post failed ({type(exc).__name__}: {exc})")
+    return lines
+
+
+def _fence(args, fetcher, poster):
+    """The ``--fence`` mode: one ref-level comparison, no five-rule evaluation.
+
+    Every failure path is closed (#561): a fence that cannot start, cannot read
+    or crashes writes the failing ``merge-gate`` status and exits 1.
+    ``ConfigError`` (no token) is included - a fence with no credential has no
+    way to certify anything, so it must not read as a pass.
+    """
+    fetch = fetcher
+    write = poster
+    target = None
+    lines = []
+    ok = False
+    try:
         token = os.environ.get("GITHUB_TOKEN")
         if fetch is None:
             if not token:
                 raise ConfigError("GITHUB_TOKEN is not set")
             fetch = rest_fetcher(token)
-        write = poster
         if write is None and token:
             write = rest_poster(token)
         run_id = os.environ.get("GITHUB_RUN_ID", "")
         target = (f"https://github.com/{args.repo}/actions/runs/{run_id}"
                   if run_id.isdigit() else None)
         ok, lines = fence(fetch, args.repo, args.pr, write, target)
-    except ConfigError as exc:
-        print(f"FENCE ERROR: {exc}")
-        return 0
-    except Exception as exc:  # noqa: BLE001 - the fence must never red a head it could not read
-        print(f"FENCE ERROR: {type(exc).__name__}: {exc}")
-        return 0
+    except Exception as exc:  # noqa: BLE001 - fail closed, never open
+        reason = f"{type(exc).__name__}: {exc}"
+        print(f"FENCE ERROR: {reason}")
+        lines = _fence_failure_lines(fetch, write, args.repo, args.pr, target, reason)
+        ok = False
     for line in lines:
         print(line)
     return 0 if ok else 1
