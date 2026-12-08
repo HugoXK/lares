@@ -355,6 +355,21 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--limit`
 - `--json`
 
+## lares audit verify
+
+- `-h, --help`: show this help message and exit
+- `--from`
+- `--to`
+- `--json`
+
+## lares audit export
+
+- `-h, --help`: show this help message and exit
+- `--from`
+- `--to`
+- `--out`
+- `--json`
+
 ## lares audit decisions
 
 - `-h, --help`: show this help message and exit
