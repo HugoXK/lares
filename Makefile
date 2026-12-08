@@ -50,6 +50,9 @@ bench:
 bench-adversarial:
 	python3 -m lares bench --suite adversarial
 
+bench-security:
+	python3 -m lares bench security --redteam
+
 bench-multilingual:
 	python3 -m lares bench --suite multilingual
 
@@ -118,7 +121,7 @@ docker:
 docker-run:
 	docker compose up --build
 
-ci: lint sdk-check test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
+ci: lint sdk-check test test-warnings bench bench-adversarial bench-security bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
 
 # #271: both release artifacts from the tree, with no network and no `build`
 # package — setuptools' PEP 517 hooks are called directly. `DIST_DIR` is
