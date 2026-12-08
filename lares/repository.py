@@ -1576,6 +1576,15 @@ class Repository(Protocol):
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        ``None`` means the store refused because the erase got there first,
+        which is the answer that keeps ``prompt_preview`` out of
+        ``dsar_export``.
+        """
     def get_turn_trace(
         self, turn_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]: ...
@@ -2510,6 +2519,35 @@ class InMemoryRepository:
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
         with self._trace_lock:
+            existing = self.turn_traces.get(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            self.turn_traces[value["turn_id"]] = value
+        return copy.deepcopy(value)
+
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        ``None`` means refused. The check and the write are one critical
+        section, in the same sense as ``append_message_if_conversation_exists``:
+        ``hard_delete_user_data`` drops the conversation under ``_list_lock``
+        and then sweeps ``turn_traces`` under this same lock, so an erase that
+        gets there first makes the check false, and one that runs afterwards
+        sweeps the row this call just wrote -- the sweep selects by
+        ``user_id``/``conversation_id``, not by a snapshot taken before it.
+        """
+
+        value = _normalize_turn_trace(trace)
+        conversation_id = value.get("conversation_id")
+        if conversation_id is None:
+            return self.merge_turn_trace(value)
+        with self._trace_lock:
+            if conversation_id not in self.conversations:
+                return None
             existing = self.turn_traces.get(value["turn_id"])
             if existing is not None:
                 value = _normalize_turn_trace(
@@ -5658,6 +5696,54 @@ class SqliteRepository:
                     merge_trace_records(existing, value)
                 )
             self.save_turn_trace(value)
+        return value
+
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        The predicate travels with the insert (``WHERE EXISTS``) inside the
+        same transaction that reads the row being merged, so there is no point
+        at which this call can see the conversation and then write into it
+        after an erase has taken it. ``None`` means the insert matched nothing.
+        """
+
+        value = _normalize_turn_trace(trace)
+        conversation_id = value.get("conversation_id")
+        if conversation_id is None:
+            return self.merge_turn_trace(value)
+        with self.transaction():
+            existing = self.get_turn_trace(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            written = self._execute_count(
+                "INSERT OR REPLACE INTO turn_traces "
+                "(turn_id, tenant_id, user_id, conversation_id, turn, trace_id, "
+                "spans_json, prompt_hash, prompt_preview, status, created_at, "
+                "updated_at) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?)",
+                (
+                    value["turn_id"],
+                    value["tenant_id"],
+                    value["user_id"],
+                    value["conversation_id"],
+                    value["turn"],
+                    value["trace_id"],
+                    json.dumps(value["spans"], ensure_ascii=False),
+                    value["prompt_hash"],
+                    value["prompt_preview"],
+                    value["status"],
+                    value["created_at"],
+                    value["updated_at"],
+                    conversation_id,
+                ),
+            )
+        if written <= 0:
+            return None
         return value
 
     def list_turn_traces(

@@ -1160,10 +1160,113 @@ class DsarEraseAppendWindowTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertEqual(errors[0]["payload"]["code"], "not_found")
 
+        # The message row is not the only channel: the trace carries the
+        # prompt in ``prompt_preview`` and ``dsar_export`` selects traces by
+        # ``user_id``, so the subject must own none and the export must hold
+        # none of the text either.
+        self.assertEqual(repo.list_turn_traces(user_id="u1"), [])
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
         self.assertNotIn(
             self.TEXT,
             json.dumps(repo.list_messages(conversation_id))
-            + json.dumps(repo.list_events(limit=1000)),
+            + json.dumps(repo.list_events(limit=1000))
+            + json.dumps(export),
         )
 
 
+
+
+class _EraseInTheTraceWindow:
+    """A store that runs the erase inside ``_finish_trace``, not around it.
+
+    The trace channel is the message row's blind spot: ``_finish_trace`` read
+    the conversation once and then wrote the trace later, and the row carries
+    ``prompt_preview`` built from the turn's messages while ``dsar_export``
+    selects traces by ``user_id``. This wrapper runs the real erase on the call
+    ``_finish_trace`` makes between those two moments
+    (``list_usage_records``), so the interleave is exact rather than timed.
+    """
+
+    def __init__(self, repo, erase, conversation_id):
+        self._repo = repo
+        self._erase = erase
+        self._conversation_id = conversation_id
+        self._armed = False
+        self.fired = False
+
+    def arm(self):
+        self._armed = True
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    def list_usage_records(self, *args, **kwargs):
+        conversation_id = kwargs.get("conversation_id")
+        if conversation_id is None and args:
+            conversation_id = args[0]
+        if (
+            not self.fired
+            and self._armed
+            and conversation_id == self._conversation_id
+        ):
+            self.fired = True
+            self._erase()
+        return self._repo.list_usage_records(*args, **kwargs)
+
+
+class DsarEraseTraceWindowTests(unittest.TestCase):
+    """#582: the trace existence check and the trace write are one operation."""
+
+    TEXT = "Write the ledger down."
+
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u1"}
+        )
+
+    def _erase(self):
+        status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["erased"]["conversations"], 1)
+        return payload
+
+    def test_erase_between_the_trace_check_and_the_trace_write_lands_no_row(self):
+        conversation_id = self.conversation["id"]
+        repo = self.app.repo
+        probe = _EraseInTheTraceWindow(repo, self._erase, conversation_id)
+        self.app.repo = probe
+        try:
+            handle = self.app.stream_message(conversation_id, {"text": self.TEXT})
+            frames = handle.events
+            self.assertEqual(next(frames)["event"], "chunk")
+            probe.arm()
+            rest = list(frames)
+        finally:
+            self.app.repo = repo
+
+        # The interleave has to have happened, or this test proves nothing.
+        self.assertTrue(probe.fired)
+        # The erase lands after the settlement's append (the window is the
+        # trace write that follows it), so the stream itself still finishes;
+        # what must not survive is the trace row it writes afterwards.
+        self.assertTrue(rest)
+
+        # The trace row is the defect: it outlived the erase and carried the
+        # prompt, and the export hands traces back by ``user_id``.
+        self.assertEqual(
+            [
+                row
+                for row in repo.list_turn_traces(limit=1000)
+                if row.get("conversation_id") == conversation_id
+            ],
+            [],
+        )
+        self.assertEqual(repo.list_turn_traces(user_id="u1"), [])
+
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))

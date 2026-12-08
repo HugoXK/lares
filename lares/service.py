@@ -2777,22 +2777,6 @@ class App:
 
         if trace is None:
             return
-        if (
-            trace.conversation_id is not None
-            and self.repo.get_conversation(trace.conversation_id) is None
-        ):
-            # #567: an erase can land while the turn is still running. The trace
-            # is then the last surviving copy of the turn: ``prompt_preview``
-            # holds the prompt verbatim, so a row written here would hand the
-            # erased text back through ``dsar_export``, which selects traces by
-            # ``user_id``. A turn whose conversation is gone therefore records
-            # nothing -- the same absence ``_append_message`` refuses to settle
-            # into -- and no row reaches the store or the exporter.
-            self.metrics.inc(
-                "lares_trace_dropped_total",
-                labels={"reason": "conversation_erased"},
-            )
-            return
         try:
             rows = self.repo.list_usage_records(
                 conversation_id=trace.conversation_id,
@@ -2835,7 +2819,17 @@ class App:
                 "lares_trace_dropped_total", labels={"reason": "usage_summary"}
             )
         finally:
-            trace.finish()
+            # #567/#582: the conversation's existence travels with the trace
+            # write, not as a read taken here. An erase that lands between this
+            # call and the store then refuses the row instead of leaving the
+            # erased prompt in ``turn_traces`` for ``dsar_export`` to return;
+            # the tracer counts the refusal as
+            # ``lares_trace_dropped_total{reason="conversation_erased"}``.
+            trace.finish(
+                require_existing_conversation=(
+                    trace.conversation_id is not None
+                )
+            )
 
     def _extract_and_write(
         self, context: Dict[str, Any], turn: int
@@ -4178,12 +4172,12 @@ class App:
         therefore a refusal, checked here rather than at the read, because the
         write is the side that must not happen.
 
-        The lookup is by id and not by tenant on purpose: the turn's prelude
-        already resolved this conversation under the caller's tenant, and a
-        settlement that runs in a demoted context (a worker finishing a stream)
-        must not lose a legitimate message to a default tenant. A scoped erase
-        (#466) keeps the conversation and passes, which is right: it removes
-        relics, not turns.
+        The store's existence predicate is by conversation id and not by
+        tenant on purpose: the turn's prelude already resolved this
+        conversation under the caller's tenant, and a settlement that runs in a
+        demoted context (a worker finishing a stream) must not lose a
+        legitimate message to a default tenant. A scoped erase (#466) keeps the
+        conversation and passes, which is right: it removes relics, not turns.
 
         #582: the refusal is the store's answer, not a read this method takes
         first. ``append_message_if_conversation_exists`` carries the existence

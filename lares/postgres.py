@@ -1975,6 +1975,76 @@ class PostgresRepository(SqliteRepository):
                 self.save_turn_trace(value)
         return value
 
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        Same shape as the SQLite adapter: the predicate is part of the insert,
+        so the store evaluates the existence and the write in one statement
+        rather than trusting a read the caller took earlier. ``None`` means the
+        conversation was already gone when the statement ran, which is what
+        keeps ``prompt_preview`` out of the subject's export after an erase.
+
+        The residual this does not cover is ordering with an erase that has
+        already swept ``turn_traces`` inside its own transaction and commits
+        after this statement; closing that needs a foreign key with
+        ``ON DELETE CASCADE``, which is the schema change filed separately.
+        """
+
+        value = _normalize_turn_trace(trace)
+        conversation_id = value.get("conversation_id")
+        if conversation_id is None:
+            return self.merge_turn_trace(value)
+        with self._lock:
+            with self._transaction_scope():
+                row = self._fetchone(
+                    "SELECT * FROM turn_traces WHERE turn_id = ? FOR UPDATE",
+                    (value["turn_id"],),
+                )
+                if row is not None:
+                    value = _normalize_turn_trace(
+                        merge_trace_records(self._turn_trace_row(row), value)
+                    )
+                written = self._execute_count(
+                    "INSERT INTO turn_traces "
+                    "(turn_id, tenant_id, user_id, conversation_id, turn, "
+                    "trace_id, spans_json, prompt_hash, prompt_preview, status, "
+                    "created_at, updated_at) "
+                    "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                    "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?) "
+                    "ON CONFLICT (turn_id) DO UPDATE SET "
+                    "tenant_id = EXCLUDED.tenant_id, "
+                    "user_id = EXCLUDED.user_id, "
+                    "conversation_id = EXCLUDED.conversation_id, "
+                    "turn = EXCLUDED.turn, "
+                    "trace_id = EXCLUDED.trace_id, "
+                    "spans_json = EXCLUDED.spans_json, "
+                    "prompt_hash = EXCLUDED.prompt_hash, "
+                    "prompt_preview = EXCLUDED.prompt_preview, "
+                    "status = EXCLUDED.status, "
+                    "created_at = EXCLUDED.created_at, "
+                    "updated_at = EXCLUDED.updated_at",
+                    (
+                        value["turn_id"],
+                        value["tenant_id"],
+                        value["user_id"],
+                        value["conversation_id"],
+                        value["turn"],
+                        value["trace_id"],
+                        json.dumps(value["spans"], ensure_ascii=False),
+                        value["prompt_hash"],
+                        value["prompt_preview"],
+                        value["status"],
+                        value["created_at"],
+                        value["updated_at"],
+                        conversation_id,
+                    ),
+                )
+        if written <= 0:
+            return None
+        return value
+
     def list_turn_traces(
         self,
         tenant_id: Optional[str] = None,
