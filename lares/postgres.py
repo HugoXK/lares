@@ -1073,6 +1073,49 @@ class PostgresRepository(SqliteRepository):
             ),
         )
 
+    def append_message_if_conversation_exists(
+        self, message: Dict[str, Any]
+    ) -> bool:
+        """Append only while the conversation row is still there (#582).
+
+        Same shape as the SQLite adapter: the predicate travels with the
+        insert, so the store evaluates both rather than trusting a read the
+        caller took earlier. An erase that already committed makes the
+        ``WHERE EXISTS`` false and nothing is written.
+
+        The residual this statement does not cover on this adapter is ordering,
+        not the predicate: a concurrent erase whose ``messages`` sweep has
+        already run inside its transaction can commit after this insert and
+        leave the row orphaned. Closing that needs a foreign key on
+        ``messages.conversation_id`` with ``ON DELETE CASCADE``, which is a
+        schema change plus an ADR, so it is filed rather than smuggled in here.
+        """
+
+        return (
+            self._execute_count(
+                "INSERT INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?) "
+                "ON CONFLICT (id) DO UPDATE SET conversation_id = EXCLUDED.conversation_id, "
+                "role = EXCLUDED.role, text = EXCLUDED.text, turn = EXCLUDED.turn, "
+                "engine = EXCLUDED.engine, created_at = EXCLUDED.created_at, "
+                "meta = EXCLUDED.meta",
+                (
+                    message["id"],
+                    message["conversation_id"],
+                    message["role"],
+                    message["text"],
+                    int(message.get("turn", 0)),
+                    message.get("engine"),
+                    float(message["created_at"]),
+                    json.dumps(message.get("meta", {}), ensure_ascii=False),
+                    message["conversation_id"],
+                ),
+            )
+            > 0
+        )
+
     def replace_messages(
         self, conversation_id: str, messages: Sequence[Dict[str, Any]]
     ) -> None:
@@ -1239,44 +1282,36 @@ class PostgresRepository(SqliteRepository):
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
+        window, window_params = self._event_window(since, until)
+        clauses: List[str] = list(window)
+        params: List[Any] = list(window_params)
         if owner_id is not None:
-            predicate = event_owner_predicate(
-                "?", "(payload::jsonb ->> 'user_id')"
+            clauses.append(
+                event_owner_predicate("?", "(payload::jsonb ->> 'user_id')")
             )
-            sql = f"SELECT * FROM events WHERE {predicate}"
-            params: List[Any] = [owner_id, owner_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
-                (*params, int(limit)),
-            )
-        elif session_id is None:
-            if event_type is None:
-                rows = self._fetchall(
-                    "SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (int(limit),),
-                )
-            else:
-                rows = self._fetchall(
-                    "SELECT * FROM events WHERE type = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (event_type, int(limit)),
-                )
-        else:
-            sql = "SELECT * FROM events WHERE session_id = ?"
-            params = [session_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
-                (*params, int(limit)),
-            )
+            params.extend([owner_id, owner_id])
+        elif session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if event_type is not None:
+            clauses.append("type = ?")
+            params.append(event_type)
+        if subject is not None:
+            clauses.append("(payload::jsonb ->> 'subject') = ?")
+            params.append(subject)
+        sql = "SELECT * FROM events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        rows = self._fetchall(
+            f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*params, int(limit)),
+        )
         return [
             {
                 "id": row["id"],
@@ -1941,6 +1976,76 @@ class PostgresRepository(SqliteRepository):
                         merge_trace_records(self._turn_trace_row(row), value)
                     )
                 self.save_turn_trace(value)
+        return value
+
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        Same shape as the SQLite adapter: the predicate is part of the insert,
+        so the store evaluates the existence and the write in one statement
+        rather than trusting a read the caller took earlier. ``None`` means the
+        conversation was already gone when the statement ran, which is what
+        keeps ``prompt_preview`` out of the subject's export after an erase.
+
+        The residual this does not cover is ordering with an erase that has
+        already swept ``turn_traces`` inside its own transaction and commits
+        after this statement; closing that needs a foreign key with
+        ``ON DELETE CASCADE``, which is the schema change filed separately.
+        """
+
+        value = _normalize_turn_trace(trace)
+        conversation_id = value.get("conversation_id")
+        if conversation_id is None:
+            return self.merge_turn_trace(value)
+        with self._lock:
+            with self._transaction_scope():
+                row = self._fetchone(
+                    "SELECT * FROM turn_traces WHERE turn_id = ? FOR UPDATE",
+                    (value["turn_id"],),
+                )
+                if row is not None:
+                    value = _normalize_turn_trace(
+                        merge_trace_records(self._turn_trace_row(row), value)
+                    )
+                written = self._execute_count(
+                    "INSERT INTO turn_traces "
+                    "(turn_id, tenant_id, user_id, conversation_id, turn, "
+                    "trace_id, spans_json, prompt_hash, prompt_preview, status, "
+                    "created_at, updated_at) "
+                    "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                    "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?) "
+                    "ON CONFLICT (turn_id) DO UPDATE SET "
+                    "tenant_id = EXCLUDED.tenant_id, "
+                    "user_id = EXCLUDED.user_id, "
+                    "conversation_id = EXCLUDED.conversation_id, "
+                    "turn = EXCLUDED.turn, "
+                    "trace_id = EXCLUDED.trace_id, "
+                    "spans_json = EXCLUDED.spans_json, "
+                    "prompt_hash = EXCLUDED.prompt_hash, "
+                    "prompt_preview = EXCLUDED.prompt_preview, "
+                    "status = EXCLUDED.status, "
+                    "created_at = EXCLUDED.created_at, "
+                    "updated_at = EXCLUDED.updated_at",
+                    (
+                        value["turn_id"],
+                        value["tenant_id"],
+                        value["user_id"],
+                        value["conversation_id"],
+                        value["turn"],
+                        value["trace_id"],
+                        json.dumps(value["spans"], ensure_ascii=False),
+                        value["prompt_hash"],
+                        value["prompt_preview"],
+                        value["status"],
+                        value["created_at"],
+                        value["updated_at"],
+                        conversation_id,
+                    ),
+                )
+        if written <= 0:
+            return None
         return value
 
     def list_turn_traces(

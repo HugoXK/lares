@@ -1386,6 +1386,9 @@ class Repository(Protocol):
         self, character_id: Optional[str] = None, tenant_id: Optional[str] = None
     ) -> List[Dict[str, Any]]: ...
     def append_message(self, message: Dict[str, Any]) -> None: ...
+    def append_message_if_conversation_exists(
+        self, message: Dict[str, Any]
+    ) -> bool: ...
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]: ...
     def replace_messages(self, conversation_id: str, messages: Sequence[Dict[str, Any]]) -> None: ...
 
@@ -1514,7 +1517,18 @@ class Repository(Protocol):
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
-    ) -> List[Dict[str, Any]]: ...
+        subject: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """Newest-first events, optionally bounded to ``since <= created_at <= until``.
+
+        The window is applied *before* the limit, in the query: an audit page
+        that read the newest N rows and filtered afterwards would silently drop
+        everything older than N, which is the exact failure the admin audit
+        route is supposed to survive.
+        """
+        ...
 
     def append_proactive(self, event: Dict[str, Any]) -> None: ...
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]: ...
@@ -1572,6 +1586,15 @@ class Repository(Protocol):
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        ``None`` means the store refused because the erase got there first,
+        which is the answer that keeps ``prompt_preview`` out of
+        ``dsar_export``.
+        """
     def get_turn_trace(
         self, turn_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]: ...
@@ -1673,6 +1696,33 @@ class Repository(Protocol):
         status: Optional[str] = None,
         tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]: ...
+
+    def get_job(
+        self, job_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """One job by id, scoped by tenant the way every admin read is.
+
+        ``None`` covers both "no such job" and "not in this tenant": the admin
+        route turns both into one 404 so the console cannot be used to test
+        whether an id exists in someone else's scope.
+        """
+        ...
+
+    def retire_dead_job(
+        self,
+        job_id: str,
+        replacement: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Retire a dead job and enqueue its successor in one transition.
+
+        Returns the successor, or ``None`` when the job was not dead in that
+        scope by the time the transition ran. ``None`` is the whole point: two
+        confirmed replays racing on the same dead job must produce one
+        successor and one audit row, not two, and a check-then-write split
+        across three calls cannot promise that.
+        """
+        ...
 
     # --------------------------------------------------------------- leases
     def acquire_lease(
@@ -1927,6 +1977,28 @@ class InMemoryRepository:
             copy.deepcopy(message)
         )
 
+    def append_message_if_conversation_exists(
+        self, message: Dict[str, Any]
+    ) -> bool:
+        """Append only while the conversation row is still there (#582).
+
+        The check and the append are one critical section, so an erase that
+        runs between them cannot land the message afterwards: whichever takes
+        ``_list_lock`` first, the erase either sees the message and pops it
+        with its conversation, or removes the conversation first and the
+        append refuses. ``hard_delete_user_data`` pops both under this same
+        lock, which is what makes the pair an operation rather than a window.
+        """
+
+        conversation_id = message["conversation_id"]
+        with self._list_lock:
+            if conversation_id not in self.conversations:
+                return False
+            self.messages.setdefault(conversation_id, []).append(
+                copy.deepcopy(message)
+            )
+            return True
+
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         return [copy.deepcopy(message) for message in self.messages.get(conversation_id, [])]
 
@@ -2160,6 +2232,9 @@ class InMemoryRepository:
     # ------------------------------------------------------------- episodes
     def save_episode(self, episode: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_episode(episode)
+        # ``_normalize_episode`` serialises ``meta`` for the SQL adapters; the
+        # in-memory one hands rows back decoded, like SQLite and Postgres do.
+        value["meta"] = json.loads(value["meta"])
         with self._episode_lock:
             self.episodes[value["id"]] = copy.deepcopy(value)
         return copy.deepcopy(value)
@@ -2241,12 +2316,33 @@ class InMemoryRepository:
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
         values = self.events
+        if since is not None:
+            values = [
+                event
+                for event in values
+                if float(event.get("created_at") or 0.0) >= float(since)
+            ]
+        if until is not None:
+            values = [
+                event
+                for event in values
+                if float(event.get("created_at") or 0.0) <= float(until)
+            ]
         if event_type is not None:
             values = [event for event in values if event.get("type") == event_type]
+        if subject is not None:
+            values = [
+                event
+                for event in values
+                if (event.get("payload") or {}).get("subject") == subject
+            ]
         if owner_id is not None:
             conversation_ids = {
                 conversation_id
@@ -2477,6 +2573,35 @@ class InMemoryRepository:
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
         with self._trace_lock:
+            existing = self.turn_traces.get(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            self.turn_traces[value["turn_id"]] = value
+        return copy.deepcopy(value)
+
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        ``None`` means refused. The check and the write are one critical
+        section, in the same sense as ``append_message_if_conversation_exists``:
+        ``hard_delete_user_data`` drops the conversation under ``_list_lock``
+        and then sweeps ``turn_traces`` under this same lock, so an erase that
+        gets there first makes the check false, and one that runs afterwards
+        sweeps the row this call just wrote -- the sweep selects by
+        ``user_id``/``conversation_id``, not by a snapshot taken before it.
+        """
+
+        value = _normalize_turn_trace(trace)
+        conversation_id = value.get("conversation_id")
+        if conversation_id is None:
+            return self.merge_turn_trace(value)
+        with self._trace_lock:
+            if conversation_id not in self.conversations:
+                return None
             existing = self.turn_traces.get(value["turn_id"])
             if existing is not None:
                 value = _normalize_turn_trace(
@@ -3034,6 +3159,37 @@ class InMemoryRepository:
         values.sort(key=lambda job: float(job["created_at"]), reverse=True)
         return [copy.deepcopy(job) for job in values[:limit]]
 
+    def get_job(
+        self, job_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            job = self.jobs.get(str(job_id))
+            if job is None:
+                return None
+            if tenant_id is not None and job.get("tenant_id") != tenant_id:
+                return None
+            return copy.deepcopy(job)
+
+    def retire_dead_job(
+        self,
+        job_id: str,
+        replacement: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        # One lock covers the read and both writes: a second replay thread sees
+        # ``done``, not ``dead``, and returns None instead of a second successor.
+        with self._list_lock:
+            job = self.jobs.get(str(job_id))
+            if job is None or job.get("status") != "dead":
+                return None
+            if tenant_id is not None and job.get("tenant_id") != tenant_id:
+                return None
+            value = self.enqueue_job(replacement)
+            job["status"] = "done"
+            job["locked_at"] = None
+            job["updated_at"] = time.time()
+            return value
+
     # --------------------------------------------------------------- leases
     def acquire_lease(
         self,
@@ -3428,12 +3584,18 @@ class InMemoryRepository:
             for message in self.messages.get(conversation_id, [])
             if message.get("id")
         ]
-        erased["messages"] = sum(
-            len(self.messages.pop(conversation_id, []) or [])
-            for conversation_id in conversation_ids
-        )
-        for conversation_id in conversation_ids:
-            self.conversations.pop(conversation_id, None)
+        # #582: the conversation row and its messages leave under the lock the
+        # append takes, so ``append_message_if_conversation_exists`` cannot
+        # insert between this pop and the next. Ordering here is messages then
+        # conversation (the count below is the messages row count), and either
+        # order is safe once both are inside the same critical section.
+        with self._list_lock:
+            erased["messages"] = sum(
+                len(self.messages.pop(conversation_id, []) or [])
+                for conversation_id in conversation_ids
+            )
+            for conversation_id in conversation_ids:
+                self.conversations.pop(conversation_id, None)
         erased["conversations"] = len(conversation_ids)
 
         # P12a rows: an episode is derived from a conversation and its links
@@ -4429,6 +4591,42 @@ class SqliteRepository:
             ),
         )
 
+    def append_message_if_conversation_exists(
+        self, message: Dict[str, Any]
+    ) -> bool:
+        """Append only while the conversation row is still there (#582).
+
+        One statement, not a check followed by an insert: the predicate is part
+        of the insert, so there is no point at which a caller can observe the
+        conversation and then write into it after an erase has taken it. SQLite
+        runs one writer at a time, so this statement either lands before the
+        erase's transaction (and the erase's own ``DELETE`` sweeps the row) or
+        after it commits (and the ``WHERE EXISTS`` is false).
+
+        ``rowcount`` is the store's answer, not a guess from a second read.
+        """
+
+        return (
+            self._execute_count(
+                "INSERT OR REPLACE INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?)",
+                (
+                    message["id"],
+                    message["conversation_id"],
+                    message["role"],
+                    message["text"],
+                    int(message.get("turn", 0)),
+                    message.get("engine"),
+                    float(message["created_at"]),
+                    json.dumps(message.get("meta", {}), ensure_ascii=False),
+                    message["conversation_id"],
+                ),
+            )
+            > 0
+        )
+
     @staticmethod
     def _message_from_row(row: sqlite3.Row) -> Dict[str, Any]:
         return {
@@ -4971,46 +5169,61 @@ class SqliteRepository:
             self._fetchone("SELECT * FROM events WHERE id = ?", (event_id,))
         )
 
+    @staticmethod
+    def _event_window(
+        since: Optional[float], until: Optional[float]
+    ) -> Tuple[List[str], List[Any]]:
+        """The ``created_at`` bounds as query clauses plus their parameters.
+
+        Shared by both adapters so the audit window is one predicate, written
+        once, rather than a filter applied after a page of rows was chosen.
+        """
+
+        clauses: List[str] = []
+        params: List[Any] = []
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(until))
+        return clauses, params
+
     def list_events(
         self,
         session_id: Optional[str] = None,
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
+        window, window_params = self._event_window(since, until)
+        clauses: List[str] = list(window)
+        params: List[Any] = list(window_params)
         if owner_id is not None:
-            predicate = event_owner_predicate(
-                "?", "json_extract(payload, '$.user_id')"
+            clauses.append(
+                event_owner_predicate("?", "json_extract(payload, '$.user_id')")
             )
-            sql = f"SELECT * FROM events WHERE {predicate}"
-            params: List[Any] = [owner_id, owner_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
-            )
-        elif session_id is None:
-            if event_type is None:
-                rows = self._fetchall(
-                    "SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (int(limit),)
-                )
-            else:
-                rows = self._fetchall(
-                    "SELECT * FROM events WHERE type = ? ORDER BY rowid DESC LIMIT ?",
-                    (event_type, int(limit)),
-                )
-        else:
-            sql = "SELECT * FROM events WHERE session_id = ?"
-            params = [session_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
-            )
+            params.extend([owner_id, owner_id])
+        elif session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if event_type is not None:
+            clauses.append("type = ?")
+            params.append(event_type)
+        if subject is not None:
+            clauses.append("json_extract(payload, '$.subject') = ?")
+            params.append(subject)
+        sql = "SELECT * FROM events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        rows = self._fetchall(
+            f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
+        )
         return [
             {
                 "id": row["id"],
@@ -5591,6 +5804,54 @@ class SqliteRepository:
                     merge_trace_records(existing, value)
                 )
             self.save_turn_trace(value)
+        return value
+
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge the trace only while its conversation row exists (#582).
+
+        The predicate travels with the insert (``WHERE EXISTS``) inside the
+        same transaction that reads the row being merged, so there is no point
+        at which this call can see the conversation and then write into it
+        after an erase has taken it. ``None`` means the insert matched nothing.
+        """
+
+        value = _normalize_turn_trace(trace)
+        conversation_id = value.get("conversation_id")
+        if conversation_id is None:
+            return self.merge_turn_trace(value)
+        with self.transaction():
+            existing = self.get_turn_trace(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            written = self._execute_count(
+                "INSERT OR REPLACE INTO turn_traces "
+                "(turn_id, tenant_id, user_id, conversation_id, turn, trace_id, "
+                "spans_json, prompt_hash, prompt_preview, status, created_at, "
+                "updated_at) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?)",
+                (
+                    value["turn_id"],
+                    value["tenant_id"],
+                    value["user_id"],
+                    value["conversation_id"],
+                    value["turn"],
+                    value["trace_id"],
+                    json.dumps(value["spans"], ensure_ascii=False),
+                    value["prompt_hash"],
+                    value["prompt_preview"],
+                    value["status"],
+                    value["created_at"],
+                    value["updated_at"],
+                    conversation_id,
+                ),
+            )
+        if written <= 0:
+            return None
         return value
 
     def list_turn_traces(
@@ -6393,6 +6654,42 @@ class SqliteRepository:
             (*parameters, int(limit)),
         )
         return [self._job_from_row(row) for row in rows]
+
+    def get_job(
+        self, job_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM jobs WHERE id = ?", (str(job_id),)
+        )
+        if row is None:
+            return None
+        job = self._job_from_row(row)
+        if tenant_id is not None and job.get("tenant_id") != tenant_id:
+            return None
+        return job
+
+    def retire_dead_job(
+        self,
+        job_id: str,
+        replacement: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        # The status test is the write, not a read before it: the UPDATE only
+        # matches a row that is still ``dead`` in this tenant, so whichever
+        # transaction commits second sees rowcount 0 and writes no successor.
+        with self._lock:
+            retired = self._execute_count(
+                "UPDATE jobs SET status = 'done', locked_at = NULL, updated_at = ? "
+                "WHERE id = ? AND status = 'dead' "
+                "AND (CAST(? AS TEXT) IS NULL OR tenant_id = CAST(? AS TEXT))",
+                (time.time(), str(job_id), tenant_id, tenant_id),
+            )
+            if retired == 0:
+                return None
+            # ``enqueue_job`` rather than an inline INSERT: the Postgres adapter
+            # overrides it with its own dialect, and only the winner of the
+            # UPDATE above reaches this line.
+            return self.enqueue_job(replacement)
 
     # --------------------------------------------------------------- leases
     def acquire_lease(

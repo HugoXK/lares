@@ -2032,6 +2032,406 @@
           }
         }
       }
+    },
+    "/v1/admin/tenants": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Tenants visible to an admin",
+        "description": "Tenant summaries for the scoped tenant only. The scope is the caller's tenant unless `tenant=` names another one explicitly; the tenants are the ids that already have a usage record or a queued job, because tenants have no table of their own yet.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of tenants with job counts and usage totals"
+          },
+          "400": {
+            "description": "Bad pagination parameter"
+          },
+          "403": {
+            "description": "The caller does not hold the admin role"
+          }
+        }
+      }
+    },
+    "/v1/admin/tenants/{tenantId}": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "One tenant's operational summary",
+        "description": "Job counts by status and usage totals for the scoped tenant. A `tenantId` outside the scope is a 404, so a guessed id confirms nothing; the explicit `tenant=` parameter is the only way to read another tenant.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant summary"
+          },
+          "403": {
+            "description": "The caller does not hold the admin role"
+          },
+          "404": {
+            "description": "The tenant is outside the caller's scope"
+          }
+        }
+      }
+    },
+    "/v1/admin/jobs": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Queued and dead jobs",
+        "description": "Newest first, tenant-scoped and cursor-paginated. `status` filters the queue (pending, running, done, dead); a job is only ever shown for the scoped tenant.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it."
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "running",
+                "done",
+                "dead"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of jobs"
+          },
+          "400": {
+            "description": "Bad status or pagination parameter"
+          },
+          "403": {
+            "description": "The caller does not hold the admin role"
+          }
+        }
+      }
+    },
+    "/v1/admin/moderation": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Moderation log",
+        "description": "Tenant-scoped moderation rows, newest first and cursor-paginated. `status` matches the row's action (queued, allowed, blocked, reported).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it."
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Matches the moderation row's action (queued, allowed, blocked, reported). The store has no separate moderation status field, so a value that is not one of those four returns an empty page."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of moderation rows"
+          },
+          "400": {
+            "description": "Bad pagination parameter"
+          },
+          "403": {
+            "description": "The caller does not hold the admin role"
+          }
+        }
+      }
+    },
+    "/v1/admin/audit": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Audit search",
+        "description": "Events inside a required time window, newest first and cursor-paginated. A window wider than 30 days is clamped to 30 days and the response says `truncated: true`. The window is applied to the query, not after the page: a response that filled the internal scan limit says `scan_exhausted: true`, because rows older than that limit may exist in the window and a page that silently dropped them would look complete. `actor` matches the event's actor, `type` its event type. Events carry no tenant column: a row is attributed by its declared tenant or by the conversation its session names, and an event with neither is not shown.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it."
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "number"
+            },
+            "description": "Window start, epoch seconds."
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "number"
+            },
+            "description": "Window end, epoch seconds."
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of audit events, plus since, until, truncated and scan_exhausted"
+          },
+          "400": {
+            "description": "A missing or invalid window"
+          },
+          "403": {
+            "description": "The caller does not hold the admin role"
+          }
+        }
+      }
+    },
+    "/v1/admin/jobs/{jobId}/replay": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Replay one dead job",
+        "description": "The console's only mutating route. Without `confirm: true` it returns a dry-run preview and writes nothing; with it, the dead job is replaced by exactly one successor and one audit event records actor, before/after, reason and decision_id. A missing `reason` is a 400 before anything is written.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it."
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "confirm": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "reason": {
+                    "type": "string",
+                    "maxLength": 500
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A dry-run preview, or the replacement job and its decision id"
+          },
+          "400": {
+            "description": "A missing reason, or a job that is not dead"
+          },
+          "403": {
+            "description": "The caller does not hold the admin role"
+          },
+          "404": {
+            "description": "No such job in the caller's scope"
+          }
+        }
+      }
+    },
+    "/v1/admin/jobs/{jobId}": {
+      "get": {
+        "summary": "One job by id, tenant-scoped",
+        "description": "The same summary `GET /v1/admin/jobs` returns for this row, addressed by id. A job in another tenant answers `404`, the same as one that does not exist: the path id is not an authorisation. `tenant=` is the only widening.",
+        "parameters": [
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The job's id, read inside the caller's tenant or with `tenant=`."
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The job summary, identical to its row in the list"
+          },
+          "404": {
+            "description": "No such job in this tenant"
+          }
+        }
+      }
     }
   },
   "components": {

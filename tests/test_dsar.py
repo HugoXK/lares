@@ -939,3 +939,334 @@ class DsarEraseShareTests(unittest.TestCase):
             [(row["memory_id"], row["granted_by"]) for row in rows],
             [("mem-other", "u-2")],
         )
+
+
+class DsarInflightTurnEraseTests(unittest.TestCase):
+    """#567: an erase that lands mid-turn must survive the turn's settlement.
+
+    The live frames are the client's; the store is the record that has to stay
+    erased. The turn is driven by hand -- one frame, then the erase, then the
+    rest -- so the ordering is exact and never a matter of timing.
+    """
+
+    TEXT = "Write the ledger down."
+
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u1"}
+        )
+
+    def _erase(self):
+        status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["erased"]["conversations"], 1)
+        return payload
+
+    def test_erase_during_a_streamed_turn_does_not_resurrect_the_reply(self):
+        handle = self.app.stream_message(
+            self.conversation["id"], {"text": self.TEXT}
+        )
+        frames = handle.events
+        self.assertEqual(next(frames)["event"], "chunk")
+
+        self._erase()
+        self.assertEqual(
+            self.app.repo.list_messages(self.conversation["id"]), []
+        )
+        self.assertIsNone(self.app.repo.get_conversation(self.conversation["id"]))
+
+        rest = list(frames)
+
+        # The turn has nowhere to write, so it reports the loss instead of
+        # selling a ``done`` for a reply no route can read back.
+        self.assertNotIn("done", [frame["event"] for frame in rest])
+        errors = [frame for frame in rest if frame["event"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["payload"]["code"], "not_found")
+
+        # Nothing of the turn survived the erase: no message row, no
+        # conversation row, no ``message.assistant`` event holding the turn.
+        self.assertEqual(
+            self.app.repo.list_messages(self.conversation["id"]), []
+        )
+        self.assertIsNone(self.app.repo.get_conversation(self.conversation["id"]))
+        self.assertEqual(
+            [
+                event
+                for event in self.app.repo.list_events(limit=1000)
+                if event["type"] == "message.assistant"
+            ],
+            [],
+        )
+        for method, path in (
+            ("GET", "/v1/conversations/" + self.conversation["id"]),
+            ("GET", "/v1/conversations/" + self.conversation["id"] + "/messages"),
+        ):
+            status, _payload = self.app.dispatch(method, path, {})
+            self.assertEqual(status, 404)
+
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["conversations"], [])
+        self.assertEqual(export["memories"], [])
+        self.assertEqual(export["traces"], [])
+
+        # The export is the DSAR face of the contract, so the text must not
+        # reach it through any field the erase did not name: the turn's trace
+        # carries the prompt verbatim in ``prompt_preview`` and ``user_id``
+        # makes it the subject's.
+        self.assertNotIn(self.TEXT, json.dumps(export))
+
+    def test_erased_in_flight_turn_writes_no_trace_row(self):
+        """#567: the trace is a channel, not just the message row.
+
+        ``_finish_trace`` runs in the settlement's ``finally``, so it persists
+        even when the settlement is refused. The row carries ``prompt_preview``
+        built from the turn's messages and ``dsar_export`` selects traces by
+        ``user_id``, so writing it would return the erased text.
+        """
+
+        handle = self.app.stream_message(
+            self.conversation["id"], {"text": self.TEXT}
+        )
+        frames = handle.events
+        self.assertEqual(next(frames)["event"], "chunk")
+
+        self._erase()
+        rest = list(frames)
+        # The generator keeps streaming what it had; the last frame is the
+        # refusal, whatever number of chunks preceded it.
+        self.assertEqual(rest[-1]["event"], "error")
+        self.assertEqual(rest[-1]["payload"]["code"], "not_found")
+
+        rows = self.app.repo.list_turn_traces(limit=1000)
+        self.assertEqual(
+            [row for row in rows if row.get("conversation_id") == self.conversation["id"]],
+            [],
+        )
+        # The invariant `dsar_erase` is held to (tests/test_dsar_coverage.py):
+        # a whole-subject erase leaves no trace rows owned by the subject.
+        self.assertEqual(self.app.repo.list_turn_traces(user_id="u1"), [])
+        self.assertNotIn(self.TEXT, json.dumps(rows))
+
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))
+
+
+class _EraseInTheWriteWindow:
+    """A store that runs the erase at the last moment before the write.
+
+    ``#582`` is a race between two store calls, so a test that merely erases
+    "during" the turn proves nothing: it has to land the erase in the gap the
+    code leaves open. This wrapper answers whichever call the settlement makes
+    to reach the store and runs the real erase just before it:
+
+    * at the parent commit the settlement reads the conversation and then
+      appends, so the erase fires when the read returns and the append lands
+      after it -- the row the card is about;
+    * at the fix there is no read to fire on, so it fires on the conditional
+      append itself and the store then refuses the write.
+
+    Either way the ordering is exact and never a matter of timing.
+    """
+
+    def __init__(self, repo, erase, conversation_id):
+        self._repo = repo
+        self._erase = erase
+        self._conversation_id = conversation_id
+        self._armed = False
+        self.fired = False
+
+    def arm(self):
+        self._armed = True
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    def _fire(self, conversation_id):
+        if self.fired or not self._armed:
+            return
+        if conversation_id != self._conversation_id:
+            return
+        self.fired = True
+        self._erase()
+
+    def get_conversation(self, conversation_id, tenant_id=None):
+        row = self._repo.get_conversation(conversation_id, tenant_id)
+        self._fire(conversation_id)
+        return row
+
+    def append_message_if_conversation_exists(self, message):
+        self._fire(message["conversation_id"])
+        return self._repo.append_message_if_conversation_exists(message)
+
+
+class DsarEraseAppendWindowTests(unittest.TestCase):
+    """#582: the existence check and the append are one store operation."""
+
+    TEXT = "Write the ledger down."
+
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u1"}
+        )
+
+    def _erase(self):
+        status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["erased"]["conversations"], 1)
+        return payload
+
+    def test_erase_between_the_check_and_the_insert_lands_no_row(self):
+        conversation_id = self.conversation["id"]
+        repo = self.app.repo
+        probe = _EraseInTheWriteWindow(repo, self._erase, conversation_id)
+        self.app.repo = probe
+        try:
+            handle = self.app.stream_message(conversation_id, {"text": self.TEXT})
+            frames = handle.events
+            # One frame first: by now the user's message is written and the
+            # only store work left is the settlement.
+            self.assertEqual(next(frames)["event"], "chunk")
+            probe.arm()
+            rest = list(frames)
+        finally:
+            self.app.repo = repo
+
+        # The interleave has to have happened, or this test proves nothing.
+        self.assertTrue(probe.fired)
+
+        # The row is the defect: the append landed after the erase, so the
+        # erased text is readable again through ``list_messages``.
+        self.assertEqual(repo.list_messages(conversation_id), [])
+        self.assertIsNone(repo.get_conversation(conversation_id))
+        self.assertEqual(
+            [
+                event
+                for event in repo.list_events(limit=1000)
+                if event["type"] == "message.assistant"
+            ],
+            [],
+        )
+
+        # And the client was told the turn settled into a conversation that no
+        # longer existed: no ``done``, one typed error.
+        self.assertNotIn("done", [frame["event"] for frame in rest])
+        errors = [frame for frame in rest if frame["event"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["payload"]["code"], "not_found")
+
+        # The message row is not the only channel: the trace carries the
+        # prompt in ``prompt_preview`` and ``dsar_export`` selects traces by
+        # ``user_id``, so the subject must own none and the export must hold
+        # none of the text either.
+        self.assertEqual(repo.list_turn_traces(user_id="u1"), [])
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(
+            self.TEXT,
+            json.dumps(repo.list_messages(conversation_id))
+            + json.dumps(repo.list_events(limit=1000))
+            + json.dumps(export),
+        )
+
+
+
+
+class _EraseInTheTraceWindow:
+    """A store that runs the erase inside ``_finish_trace``, not around it.
+
+    The trace channel is the message row's blind spot: ``_finish_trace`` read
+    the conversation once and then wrote the trace later, and the row carries
+    ``prompt_preview`` built from the turn's messages while ``dsar_export``
+    selects traces by ``user_id``. This wrapper runs the real erase on the call
+    ``_finish_trace`` makes between those two moments
+    (``list_usage_records``), so the interleave is exact rather than timed.
+    """
+
+    def __init__(self, repo, erase, conversation_id):
+        self._repo = repo
+        self._erase = erase
+        self._conversation_id = conversation_id
+        self._armed = False
+        self.fired = False
+
+    def arm(self):
+        self._armed = True
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    def list_usage_records(self, *args, **kwargs):
+        conversation_id = kwargs.get("conversation_id")
+        if conversation_id is None and args:
+            conversation_id = args[0]
+        if (
+            not self.fired
+            and self._armed
+            and conversation_id == self._conversation_id
+        ):
+            self.fired = True
+            self._erase()
+        return self._repo.list_usage_records(*args, **kwargs)
+
+
+class DsarEraseTraceWindowTests(unittest.TestCase):
+    """#582: the trace existence check and the trace write are one operation."""
+
+    TEXT = "Write the ledger down."
+
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u1"}
+        )
+
+    def _erase(self):
+        status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["erased"]["conversations"], 1)
+        return payload
+
+    def test_erase_between_the_trace_check_and_the_trace_write_lands_no_row(self):
+        conversation_id = self.conversation["id"]
+        repo = self.app.repo
+        probe = _EraseInTheTraceWindow(repo, self._erase, conversation_id)
+        self.app.repo = probe
+        try:
+            handle = self.app.stream_message(conversation_id, {"text": self.TEXT})
+            frames = handle.events
+            self.assertEqual(next(frames)["event"], "chunk")
+            probe.arm()
+            rest = list(frames)
+        finally:
+            self.app.repo = repo
+
+        # The interleave has to have happened, or this test proves nothing.
+        self.assertTrue(probe.fired)
+        # The erase lands after the settlement's append (the window is the
+        # trace write that follows it), so the stream itself still finishes;
+        # what must not survive is the trace row it writes afterwards.
+        self.assertTrue(rest)
+
+        # The trace row is the defect: it outlived the erase and carried the
+        # prompt, and the export hands traces back by ``user_id``.
+        self.assertEqual(
+            [
+                row
+                for row in repo.list_turn_traces(limit=1000)
+                if row.get("conversation_id") == conversation_id
+            ],
+            [],
+        )
+        self.assertEqual(repo.list_turn_traces(user_id="u1"), [])
+
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))

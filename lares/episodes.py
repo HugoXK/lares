@@ -11,15 +11,17 @@ idempotent:
    tokenizer and plain Jaccard overlap -- no embeddings, no model;
 4. a maximum number of turns per episode.
 
-Nothing in this module produces summary text: an episode is a range, a reason,
-and links to the relics written inside it.
+An episode is a range, a reason, and links to the relics written inside it.
+``summarize_episode`` quotes those relics verbatim as ``[turn N]`` lines, so
+no summary sentence can claim something no source turn says.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from collections.abc import Mapping
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .memory import tokens
 
@@ -214,3 +216,108 @@ def episode_for_turn(
         if int(episode["turn_start"]) <= turn <= int(episode["turn_end"]):
             return episode
     return None
+
+
+SUMMARY_MAX_TOKENS = 60
+
+
+def _relic_fields(relic: Any) -> Tuple[str, str, str, int]:
+    """``(id, status, text, source_turn)`` for a Memory or a plain mapping."""
+
+    if isinstance(relic, Mapping):
+        return (
+            str(relic.get("id") or ""),
+            str(relic.get("status") or "active"),
+            str(relic.get("text") or ""),
+            int(relic.get("source_turn") or 0),
+        )
+    return (
+        str(getattr(relic, "id", "") or ""),
+        str(getattr(relic, "status", "active") or "active"),
+        str(getattr(relic, "text", "") or ""),
+        int(getattr(relic, "source_turn", 0) or 0),
+    )
+
+
+def episode_summary_hash(relics: Iterable[Any]) -> str:
+    """Digest of the linked relics a summary was built from.
+
+    The status and the text are in the digest on purpose: correcting a relic
+    supersedes the old row in place, so the recorded hash stops matching the
+    live set and the summary can be recognised as stale without a second table
+    or a reverse index.
+    """
+
+    lines = []
+    for relic in sorted(relics, key=lambda item: _relic_fields(item)[0]):
+        relic_id, status, text, _ = _relic_fields(relic)
+        lines.append(f"{relic_id}|{status}|{text}")
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def _cited_line(turn: int, text: str) -> str:
+    return f"[turn {int(turn)}] {text}".rstrip()
+
+
+def summarize_episode(
+    episode: Dict[str, Any],
+    relics: Iterable[Any],
+    *,
+    max_tokens: int = SUMMARY_MAX_TOKENS,
+) -> Dict[str, Any]:
+    """Extractive summary of one episode: every line quotes a linked relic.
+
+    A line is ``[turn N]`` plus the relic body the extractor copied from that
+    turn, so nothing is paraphrased. Lines are added whole, in turn order, while
+    they fit; ``summary_source["dropped"]`` counts what the budget left out.
+    """
+
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be >= 1")
+    # Materialise once: ``episode_summary_hash`` walks the same relics again,
+    # and a generator argument would otherwise hash an empty set.
+    relics = list(relics)
+    ordered = sorted(
+        (relic for relic in relics if _relic_fields(relic)[2].strip()),
+        key=lambda item: (_relic_fields(item)[3], _relic_fields(item)[0]),
+    )
+    lines: List[str] = []
+    turns: List[int] = []
+    relic_ids: List[str] = []
+    budget_left = int(max_tokens)
+    for relic in ordered:
+        relic_id, _, text, turn = _relic_fields(relic)
+        line = _cited_line(turn, " ".join(str(text).split()))
+        cost = len(tokens(line))
+        if cost > budget_left:
+            break
+        lines.append(line)
+        turns.append(int(turn))
+        relic_ids.append(relic_id)
+        budget_left -= cost
+    return {
+        "summary": "\n".join(lines),
+        "summary_source": {
+            "turns": turns,
+            "relic_ids": relic_ids,
+            "dropped": len(ordered) - len(lines),
+        },
+        "summary_hash": episode_summary_hash(relics),
+        "summary_tokens": int(max_tokens) - budget_left,
+    }
+
+
+def episode_summary_stale(
+    episode: Dict[str, Any], relics: Iterable[Any]
+) -> bool:
+    """True when the stored summary no longer matches its source relics.
+
+    A missing summary is not stale -- it has not been written yet. A summary
+    whose digest differs from the live linked relics is: the caller should
+    rebuild before serving it.
+    """
+
+    meta = episode.get("meta") if isinstance(episode, Mapping) else None
+    if not isinstance(meta, Mapping) or not meta.get("summary_hash"):
+        return False
+    return str(meta["summary_hash"]) != episode_summary_hash(relics)

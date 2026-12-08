@@ -88,14 +88,16 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
-from .decision import DecisionRecord, record_decision
+from .decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
 from .episodes import (
     DEFAULT_GAP_SECONDS,
     DEFAULT_MAX_TURNS,
     build_episode_rows,
     episode_for_turn,
+    episode_summary_stale,
     episodes_enabled,
+    summarize_episode,
 )
 from .errors import ApiError, BadRequest, Forbidden, LaresError, Unauthorized
 from .extractor import Extractor, HeuristicExtractor, evidence_error
@@ -367,6 +369,13 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "auth", "me"),
     ("v1", "chat", "completions"),
     ("v1", "admin", "stats"),
+    ("v1", "admin", "tenants"),
+    ("v1", "admin", "tenants", "{tenant_id}"),
+    ("v1", "admin", "jobs"),
+    ("v1", "admin", "jobs", "{job_id}"),
+    ("v1", "admin", "jobs", "{job_id}", "replay"),
+    ("v1", "admin", "moderation"),
+    ("v1", "admin", "audit"),
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
@@ -2087,19 +2096,90 @@ class App:
             self.repo.delete_episodes(conversation_id, tenant_id)
             for row in rows:
                 self.repo.save_episode(row)
-            # ``delete_episodes`` cascades into ``episode_memories``. The live
-            # path rebuilds on every appended turn (the last ``turn_end`` grows),
-            # so re-link every relic whose source message falls in the rebuilt
-            # ranges here instead of leaving only the current turn's links.
-            self._relink_episode_memories(
-                rows,
-                messages,
-                character_id=character_id,
-                branch_id=branch_id,
-            )
         else:
             rows = existing
-        return {"episodes": rows, "messages": messages}
+        # ``delete_episodes`` cascades into ``episode_memories``. The live path
+        # rebuilds on every appended turn (the last ``turn_end`` grows), so
+        # re-link every relic whose source message falls in the ranges here
+        # instead of leaving only the current turn's links. It runs on the
+        # unchanged path too: a corrected relic keeps its ``source_id``, and the
+        # summary below has to see the replacement.
+        linked = self._relink_episode_memories(
+            rows,
+            messages,
+            character_id=character_id,
+            branch_id=branch_id,
+        )
+        self._summarize_episodes(rows)
+        return {"episodes": rows, "messages": messages, "linked": linked}
+
+    def _episode_relics(
+        self, episode: Dict[str, Any], pools: Optional[Dict[tuple, Any]] = None
+    ) -> List[Any]:
+        """The relics linked to one episode, resolved from the live store."""
+
+        pools = {} if pools is None else pools
+        key = (episode.get("character_id"), str(episode.get("branch_id") or "main"))
+        if key not in pools:
+            pools[key] = {
+                memory.id: memory
+                for memory in self.repo.list_memories(*key, include_all=True)
+            }
+        by_id = pools[key]
+        return [
+            by_id[memory_id]
+            for memory_id in self.repo.list_episode_memories(episode["id"])
+            if memory_id in by_id
+        ]
+
+    def _summarize_episodes(
+        self, episodes: Sequence[Dict[str, Any]]
+    ) -> int:
+        """Write (or refresh) each episode's extractive summary into ``meta``."""
+
+        if not episodes or not episodes_enabled():
+            return 0
+        pools: Dict[tuple, Dict[str, Any]] = {}
+        updated = 0
+        for row in episodes:
+            fresh = summarize_episode(row, self._episode_relics(row, pools))
+            meta = dict(row.get("meta") or {})
+            if {key: meta.get(key) for key in fresh} != fresh:
+                meta.update(fresh)
+                row["meta"] = meta
+                self.repo.save_episode(row)
+                updated += 1
+            else:
+                row["meta"] = meta
+        return updated
+
+    def episode_summaries(
+        self, conversation_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Episodes with their stored summary and whether it is still current.
+
+        ``stale`` is computed from the digest, not from a timer: a relic that
+        was corrected, deleted or added after the summary was written changes
+        the digest, and a rebuild refreshes it.
+        """
+
+        rows = self.repo.list_episodes(conversation_id, tenant_id)
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            meta = dict(row.get("meta") or {})
+            stale = episode_summary_stale(row, self._episode_relics(row))
+            source = meta.get("summary_source") or {}
+            summary = None
+            if not stale and meta.get("summary"):
+                summary = {
+                    "text": meta["summary"],
+                    "turns": list(source.get("turns") or []),
+                    "relic_ids": list(source.get("relic_ids") or []),
+                    "dropped": int(source.get("dropped") or 0),
+                    "tokens": int(meta.get("summary_tokens") or 0),
+                }
+            result.append({**row, "summary": summary, "stale": stale})
+        return result
 
     def _relink_episode_memories(
         self,
@@ -2169,13 +2249,7 @@ class App:
             gap_seconds=gap_seconds,
             max_turns=max_turns,
         )
-        linked = self._relink_episode_memories(
-            built["episodes"],
-            built["messages"],
-            character_id=character_id,
-            branch_id=branch_id,
-        )
-        return {"episodes": built["episodes"], "linked": linked}
+        return {"episodes": built["episodes"], "linked": built["linked"]}
 
     # ---------------------------------------------------------- as-of reads
     def retrieve_as_of(
@@ -2819,7 +2893,17 @@ class App:
                 "lares_trace_dropped_total", labels={"reason": "usage_summary"}
             )
         finally:
-            trace.finish()
+            # #567/#582: the conversation's existence travels with the trace
+            # write, not as a read taken here. An erase that lands between this
+            # call and the store then refuses the row instead of leaving the
+            # erased prompt in ``turn_traces`` for ``dsar_export`` to return;
+            # the tracer counts the refusal as
+            # ``lares_trace_dropped_total{reason="conversation_erased"}``.
+            trace.finish(
+                require_existing_conversation=(
+                    trace.conversation_id is not None
+                )
+            )
 
     def _extract_and_write(
         self, context: Dict[str, Any], turn: int
@@ -3255,7 +3339,9 @@ class App:
                             "engine": "safety",
                             "critic": None,
                         },
-                        events=self._support_stream(context),
+                        events=self._erase_aware_frames(
+                            self._support_stream(context)
+                        ),
                     )
             trace.finish()
             return handle
@@ -3300,17 +3386,44 @@ class App:
         }
         handle = StreamHandle(
             meta=meta,
-            events=self._stream_events(
-                context,
-                used,
-                streamer,
-                engine,
-                extraction=extraction,
-                trace=trace,
-                candidates=candidates,
+            events=self._erase_aware_frames(
+                self._stream_events(
+                    context,
+                    used,
+                    streamer,
+                    engine,
+                    extraction=extraction,
+                    trace=trace,
+                    candidates=candidates,
+                )
             ),
         )
         return handle
+
+    def _erase_aware_frames(
+        self, events: Iterator[Dict[str, Any]]
+    ) -> Iterator[Dict[str, Any]]:
+        """Name a mid-stream erase in the stream instead of cutting it (#567).
+
+        The settlement writes into the conversation the turn started from, and
+        an erase can land while the reply is still being streamed. That refusal
+        is raised from inside the frame generator, after the SSE transport has
+        already sent its headers, so nothing else would tell the client why the
+        stream stopped: the native transport only special-cases ``LaresError``
+        it can see, and a bare exception there closes the connection. The turn
+        is reported as failed, not sold as a ``done`` for a reply no route can
+        read back.
+        """
+
+        try:
+            yield from events
+        except LaresError as error:
+            if error.status != 404:
+                raise
+            yield {
+                "event": "error",
+                "payload": {"code": error.code, "message": error.message},
+            }
 
     def _support_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
         turn = context["turn"]
@@ -4123,6 +4236,31 @@ class App:
         engine: Optional[str] = None,
         meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        """Append one message, but only into a conversation that still exists.
+
+        The append is the write that settles a turn, and a turn can be running
+        when the subject erases their data (``dsar_erase``). The erase deletes
+        the conversation row and its messages; a message written afterwards has
+        no conversation to belong to, yet it is a row: ``list_messages`` would
+        hand it back and the erased text would have returned (#567). Absence is
+        therefore a refusal, checked here rather than at the read, because the
+        write is the side that must not happen.
+
+        The store's existence predicate is by conversation id and not by
+        tenant on purpose: the turn's prelude already resolved this
+        conversation under the caller's tenant, and a settlement that runs in a
+        demoted context (a worker finishing a stream) must not lose a
+        legitimate message to a default tenant. A scoped erase (#466) keeps the
+        conversation and passes, which is right: it removes relics, not turns.
+
+        #582: the refusal is the store's answer, not a read this method takes
+        first. ``append_message_if_conversation_exists`` carries the existence
+        predicate inside the write, so an erase that commits between a check
+        and an insert has nothing left to slip between -- there is only one
+        operation to interleave with. Reading ``get_conversation`` here and
+        then appending would have moved the window, not closed it.
+        """
+
         message = {
             "id": "msg_" + uuid.uuid4().hex[:12],
             "conversation_id": conversation_id,
@@ -4134,7 +4272,8 @@ class App:
             "created_at": self.now(),
             "meta": dict(meta or {}),
         }
-        self.repo.append_message(message)
+        if not self.repo.append_message_if_conversation_exists(message):
+            raise ApiError(404, "not_found", "conversation not found")
         return message
 
     # ---------------------------------------------------------------- memories
@@ -4169,6 +4308,12 @@ class App:
         another tenant's relic is a 404 instead of a leak. A stored turn that
         is not a turn number is refused as not found rather than crashing the
         read or being passed off as ``manual`` (#536).
+
+        The write path also appends a ``decision.recorded`` event whose
+        ``subject`` is the memory id (#513). This read names that event's
+        ``decision_id`` and its ``created_at``; a relic with no such event --
+        one written before the audit trail, or a manual row -- reports both as
+        null instead of borrowing the newest decision in the tenant.
         """
 
         memory = self.repo.get_memory(str(memory_id), tenant_id=current_tenant())
@@ -4187,7 +4332,13 @@ class App:
             "conversation_id": None,
             "model_version": None,
             "fixture_digest": None,
+            "decision_id": None,
+            "decision_created_at": None,
         }
+        decision = self._write_decision(memory.id)
+        if decision is not None:
+            provenance["decision_id"] = decision["decision_id"]
+            provenance["decision_created_at"] = decision["created_at"]
         turn = self._stored_source_turn(memory)
         if turn == 0:
             return provenance
@@ -4211,6 +4362,40 @@ class App:
                 str(digest) if isinstance(digest, str) and digest else None
             )
         return provenance
+
+    def _write_decision(self, memory_id: str) -> Optional[Dict[str, Any]]:
+        """The ``memory_write`` decision that admitted one relic, if any.
+
+        ``list_events`` filters by ``subject`` now, so this read asks for the
+        events whose subject is the memory id instead of loading the tenant's
+        whole decision log. Two further checks keep the answer honest: only a
+        ``memory_write`` action names a write (a later event for the same
+        subject must not be passed off as the admission), and the record's
+        tenant must be the caller's, so a crafted or colliding id cannot lend
+        another tenant's audit id to this relic. No matching event returns
+        ``None`` -- the caller reports null rather than guessing.
+        """
+
+        tenant = str(current_tenant())
+        events = self.repo.list_events(
+            subject=memory_id,
+            limit=100,
+            event_type=DECISION_EVENT_TYPE,
+        )
+        for event in events:
+            payload = event.get("payload") or {}
+            if payload.get("action") != "memory_write":
+                continue
+            if str(payload.get("tenant_id", "")) != tenant:
+                continue
+            decision_id = payload.get("decision_id")
+            created_at = event.get("created_at")
+            if not isinstance(decision_id, str) or not decision_id:
+                continue
+            if not isinstance(created_at, (int, float)):
+                continue
+            return {"decision_id": decision_id, "created_at": float(created_at)}
+        return None
 
     @staticmethod
     def _stored_source_turn(memory: Any) -> int:
@@ -6958,6 +7143,357 @@ class App:
             files("lares").joinpath("openapi.json").read_text(encoding="utf-8")
         )
 
+
+    # ------------------------------------------------------------ admin (#67)
+    #: How many rows one admin read looks at before it filters and paginates.
+    #: The admin views read lists the repository already serves; there is no
+    #: admin table and no new persistence for them.
+    ADMIN_SCAN_LIMIT = 1000
+
+    #: An audit search must name a window, and a wider one is clamped to thirty
+    #: days instead of scanning the whole life log.
+    ADMIN_AUDIT_MAX_WINDOW = 30 * 86400.0
+
+    #: Event payload keys an admin audit row may show. Free text is dropped: the
+    #: console exists for operations, not for reading private conversations.
+    ADMIN_AUDIT_VISIBLE_KEYS = (
+        "actor",
+        "user_id",
+        "tenant_id",
+        "decision_id",
+        "reason",
+        "target",
+        "before",
+        "after",
+        "job_id",
+        "status",
+    )
+
+    def _admin_scope_tenant(self, query: Dict[str, List[str]]) -> str:
+        """The one tenant an admin read may see (#67).
+
+        The scope is the caller's own tenant unless the query string names
+        another one explicitly with ``tenant=``. A header or a body field that
+        claims a tenant is a forgery vector, never a scope: this function reads
+        the query string alone, so neither can widen a read.
+        """
+
+        explicit = str((query.get("tenant") or [""])[0] or "").strip()
+        return explicit or current_tenant()
+
+    def _admin_tenant_visible(self, tenant_id: str, query: Dict[str, List[str]]) -> str:
+        """Return the scope when ``tenant_id`` is inside it, else 404 (#67).
+
+        A guessed id in a path is not an authorisation: the explicit ``tenant=``
+        parameter is the only widening, so an id outside the scope does not
+        even confirm that the tenant exists.
+        """
+
+        scope = self._admin_scope_tenant(query)
+        if str(tenant_id) != scope:
+            raise ApiError(404, "not_found", "tenant not found")
+        return scope
+
+    @staticmethod
+    def _admin_job_summary(job: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": str(job.get("id") or ""),
+            "tenant_id": str(job.get("tenant_id") or "default"),
+            "type": str(job.get("type") or ""),
+            "status": str(job.get("status") or ""),
+            "attempts": int(job.get("attempts") or 0),
+            "max_attempts": int(job.get("max_attempts") or 0),
+            "error": job.get("last_error") or job.get("error"),
+            "created_at": float(job.get("created_at") or 0.0),
+            "updated_at": float(job.get("updated_at") or 0.0),
+        }
+
+    def _admin_page(
+        self, items: List[Dict[str, Any]], query: Dict[str, List[str]], sort_key: str
+    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        return paginate(
+            items,
+            limit=self._query_int(query, "limit", 20),
+            cursor=query.get("cursor", [None])[0],
+            sort_key=sort_key,
+            reverse=True,
+        )
+
+    def _admin_known_tenants(self) -> List[str]:
+        """Tenant ids the repository can see: usage rows plus queued jobs (#67).
+
+        Tenants are implicit today (no ``tenants`` table), so a tenant that has
+        neither a usage record nor a job is not listed. Listing it would mean a
+        new repository method and a schema, which this slice deliberately does
+        not add.
+        """
+
+        known = {
+            str(tenant or "default") for tenant in self.repo.list_usage_tenants()
+        }
+        for job in self.repo.list_jobs(limit=self.ADMIN_SCAN_LIMIT):
+            known.add(str(job.get("tenant_id") or "default"))
+        return sorted(known)
+
+    def list_admin_tenants(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        scope = self._admin_scope_tenant(query)
+        known = set(self._admin_known_tenants())
+        known.add(scope)
+        items = [
+            {
+                "id": tenant,
+                "created_at": 0.0,
+                "jobs": self.repo.job_stats(tenant),
+                "usage": self.repo.usage_totals(tenant),
+            }
+            for tenant in sorted(known)
+            if tenant == scope
+        ]
+        page, next_cursor = self._admin_page(items, query, "admin_tenants")
+        return {"items": page, "next_cursor": next_cursor, "tenant_id": scope}
+
+    def get_admin_tenant(
+        self, tenant_id: str, query: Dict[str, List[str]]
+    ) -> Dict[str, Any]:
+        scope = self._admin_tenant_visible(tenant_id, query)
+        return {
+            "id": scope,
+            "jobs": self.repo.job_stats(scope),
+            "usage": self.repo.usage_totals(scope),
+            "recent_jobs": [
+                self._admin_job_summary(job)
+                for job in self.repo.list_jobs(limit=20, tenant_id=scope)
+            ],
+        }
+
+    def list_admin_jobs(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        scope = self._admin_scope_tenant(query)
+        status = str((query.get("status") or [""])[0] or "").strip() or None
+        jobs = self.repo.list_jobs(
+            limit=self.ADMIN_SCAN_LIMIT, status=status, tenant_id=scope
+        )
+        items = [self._admin_job_summary(job) for job in jobs]
+        page, next_cursor = self._admin_page(items, query, "admin_jobs")
+        return {"items": page, "next_cursor": next_cursor, "tenant_id": scope}
+
+    def get_admin_job(self, job_id: str, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        """One job by id, inside the caller's tenant.
+
+        A job that exists in another tenant answers ``404 not_found``, the same
+        answer as a job that does not exist: the path id is not an authorisation,
+        and a ``403`` here would confirm the id exists elsewhere.
+        """
+
+        scope = self._admin_scope_tenant(query)
+        job = self.repo.get_job(str(job_id), tenant_id=scope)
+        if job is None:
+            raise ApiError(404, "not_found", "job not found")
+        return self._admin_job_summary(job)
+
+    def list_admin_moderation(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        scope = self._admin_scope_tenant(query)
+        status = str((query.get("status") or [""])[0] or "").strip()
+        rows = self.repo.list_moderation(limit=self.ADMIN_SCAN_LIMIT, tenant_id=scope)
+        items = []
+        for row in rows:
+            if status and str(row.get("action") or "") != status:
+                continue
+            items.append(
+                {
+                    "id": str(row.get("id") or ""),
+                    "tenant_id": str(row.get("tenant_id") or "default"),
+                    "content_type": row.get("content_type"),
+                    "content_id": row.get("content_id"),
+                    "action": row.get("action"),
+                    "reason": row.get("reason"),
+                    "reporter_id": row.get("reporter_id"),
+                    "created_at": float(row.get("created_at") or 0.0),
+                }
+            )
+        page, next_cursor = self._admin_page(items, query, "admin_moderation")
+        return {"items": page, "next_cursor": next_cursor, "tenant_id": scope}
+
+    def _admin_audit_window(
+        self, query: Dict[str, List[str]]
+    ) -> Tuple[float, float, bool]:
+        raw_since = str((query.get("since") or [""])[0] or "").strip()
+        raw_until = str((query.get("until") or [""])[0] or "").strip()
+        if not raw_since or not raw_until:
+            raise BadRequest("since and until are required")
+        try:
+            since = float(raw_since)
+            until = float(raw_until)
+        except (TypeError, ValueError):
+            raise BadRequest("since and until must be epoch seconds")
+        if until <= since:
+            raise BadRequest("until must be later than since")
+        truncated = False
+        if until - since > self.ADMIN_AUDIT_MAX_WINDOW:
+            since = until - self.ADMIN_AUDIT_MAX_WINDOW
+            truncated = True
+        return since, until, truncated
+
+    def _admin_event_tenant(self, event: Dict[str, Any]) -> Optional[str]:
+        """The tenant an event belongs to, or ``None`` when it has no marker.
+
+        An event is attributed by the tenant it declares, otherwise by the
+        conversation its ``session_id`` names. An event with neither marker is
+        not shown in an admin audit page: the route fails closed rather than
+        showing every tenant's rows.
+        """
+
+        payload = event.get("payload") or {}
+        declared = payload.get("tenant_id")
+        if declared:
+            return str(declared)
+        session_id = event.get("session_id")
+        if session_id:
+            conversation = self.repo.get_conversation(str(session_id))
+            if conversation is not None:
+                return str(conversation.get("tenant_id") or "default")
+        return None
+
+    def list_admin_audit(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        scope = self._admin_scope_tenant(query)
+        since, until, truncated = self._admin_audit_window(query)
+        event_type = str((query.get("type") or [""])[0] or "").strip() or None
+        actor = str((query.get("actor") or [""])[0] or "").strip()
+        # The window is a query predicate, not a filter over a page: asking for
+        # the newest ADMIN_SCAN_LIMIT rows and discarding the ones outside the
+        # window returns a short page that looks complete. One extra row is
+        # requested so "the scan filled up" is observable instead of inferred.
+        events = self.repo.list_events(
+            limit=self.ADMIN_SCAN_LIMIT + 1,
+            event_type=event_type,
+            since=since,
+            until=until,
+        )
+        scan_exhausted = len(events) > self.ADMIN_SCAN_LIMIT
+        events = events[: self.ADMIN_SCAN_LIMIT]
+        items = []
+        for event in events:
+            created = float(event.get("created_at") or 0.0)
+            payload = event.get("payload") or {}
+            event_actor = str(payload.get("actor") or payload.get("user_id") or "")
+            if actor and event_actor != actor:
+                continue
+            if self._admin_event_tenant(event) != scope:
+                continue
+            items.append(
+                {
+                    "id": str(event.get("id") or ""),
+                    "type": str(event.get("type") or ""),
+                    "created_at": created,
+                    "actor": event_actor,
+                    "session_id": event.get("session_id"),
+                    "tenant_id": str(payload.get("tenant_id") or scope),
+                    "payload": {
+                        key: payload[key]
+                        for key in sorted(payload)
+                        if key in self.ADMIN_AUDIT_VISIBLE_KEYS
+                    },
+                }
+            )
+        page, next_cursor = self._admin_page(items, query, "admin_audit")
+        return {
+            "items": page,
+            "next_cursor": next_cursor,
+            "tenant_id": scope,
+            "since": since,
+            "until": until,
+            "truncated": truncated,
+            "scan_exhausted": scan_exhausted,
+        }
+
+    def replay_admin_job(
+        self,
+        job_id: str,
+        body: Dict[str, Any],
+        query: Dict[str, List[str]],
+    ) -> Dict[str, Any]:
+        """The console's one mutating route (#67).
+
+        Without ``confirm: true`` it returns a dry-run preview and writes
+        nothing. With it, the dead job is replaced by exactly one successor in
+        one repository transition (``retire_dead_job``), so a second confirmed
+        call in a race gets a 409 instead of a second successor, and one audit
+        event records actor, before/after, reason and a decision id. The audit
+        row keeps the job's own terminal status in ``before``. A missing reason
+        is a 400 before anything is written.
+        """
+
+        scope = self._admin_scope_tenant(query)
+        job = self.repo.get_job(str(job_id), tenant_id=scope)
+        if job is None:
+            raise ApiError(404, "not_found", "job not found")
+        target = self._admin_job_summary(job)
+        confirm = body.get("confirm") is True
+        reason = str(body.get("reason") or "").strip()
+        if not confirm:
+            return {
+                "dry_run": True,
+                "target": target,
+                "effect": {
+                    "action": "enqueue one replacement job and retire the dead one",
+                    "jobs_added": 1,
+                    "writes": 0,
+                },
+                "confirmation": {"confirm": True, "reason": "required"},
+            }
+        if not reason:
+            raise BadRequest("reason is required")
+        if len(reason) > 500:
+            raise BadRequest("reason must be at most 500 characters")
+        if str(job.get("status") or "") != "dead":
+            raise BadRequest("only a dead job can be replayed")
+        # One repository call decides and writes. The pre-read above only picks
+        # the error message; the transition itself re-tests ``dead`` inside the
+        # lock/transaction, so two confirmed calls cannot both succeed.
+        replacement = self.repo.retire_dead_job(
+            str(job.get("id")),
+            {
+                "type": str(job.get("type") or ""),
+                "payload": job.get("payload") or {},
+                "tenant_id": scope,
+                "priority": int(job.get("priority") or 0),
+                "max_attempts": int(job.get("max_attempts") or 3),
+            },
+            tenant_id=scope,
+        )
+        if replacement is None:
+            current = self.repo.get_job(str(job.get("id")), tenant_id=scope)
+            if current is None:
+                raise ApiError(404, "not_found", "job not found")
+            raise ApiError(
+                409, "conflict", "job is no longer dead; it was replayed already"
+            )
+        decision_id = "dec_" + uuid.uuid4().hex[:16]
+        # ``repo.append_event`` rather than ``_append_event``: the latter fans
+        # the event out to webhook subscribers, and an operator replay is an
+        # audit row, not a product event. The row is still the one ``lares
+        # audit`` reads.
+        self.repo.append_event(
+            {
+                "type": "admin.job.replayed",
+                "created_at": self.now(),
+                "payload": {
+                    "actor": str(current_principal().get("sub") or "local"),
+                    "tenant_id": scope,
+                    "target": str(job.get("id")),
+                    "before": target,
+                    "after": self._admin_job_summary(replacement),
+                    "reason": reason,
+                    "decision_id": decision_id,
+                },
+            }
+        )
+        return {
+            "dry_run": False,
+            "target": target,
+            "replacement": self._admin_job_summary(replacement),
+            "decision_id": decision_id,
+        }
+
     # ----------------------------------------------------------------- routing
     def dispatch(
         self,
@@ -7054,6 +7590,47 @@ class App:
                     "principal": dict(current_principal()),
                     "stats": self.repo.stats(),
                 }
+
+            if method == "GET" and parts == ["v1", "admin", "tenants"]:
+                require_role("admin")
+                return 200, self.list_admin_tenants(query)
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "admin", "tenants"]
+            ):
+                require_role("admin")
+                return 200, self.get_admin_tenant(parts[3], query)
+
+            if method == "GET" and parts == ["v1", "admin", "jobs"]:
+                require_role("admin")
+                return 200, self.list_admin_jobs(query)
+
+            if (
+                method == "GET"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "admin", "jobs"]
+            ):
+                require_role("admin")
+                return 200, self.get_admin_job(parts[3], query)
+
+            if method == "GET" and parts == ["v1", "admin", "moderation"]:
+                require_role("admin")
+                return 200, self.list_admin_moderation(query)
+
+            if method == "GET" and parts == ["v1", "admin", "audit"]:
+                require_role("admin")
+                return 200, self.list_admin_audit(query)
+
+            if (
+                method == "POST"
+                and len(parts) == 5
+                and parts[:3] == ["v1", "admin", "jobs"]
+                and parts[4] == "replay"
+            ):
+                require_role("admin")
+                return 200, self.replay_admin_job(parts[3], body, query)
 
             if method == "POST" and parts == ["v1", "retrieve"]:
                 return 200, self.retrieve(body)

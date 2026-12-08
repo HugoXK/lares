@@ -713,6 +713,7 @@ before parsing JSON.
 
 | Event | Meaning |
 | --- | --- |
+| `admin.job.replayed` | An operator replayed a dead job. An audit row, never delivered. |
 | `age_verification` | Age verification completed or failed. |
 | `auth.session.issued` | An authenticated session token was issued. |
 | `billing.coins` | A coin purchase was recorded. |

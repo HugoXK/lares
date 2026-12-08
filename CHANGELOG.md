@@ -19,6 +19,28 @@ record.
   clarify/refuse enforcement, the red-team bench, and the critical-event
   wiring are the next slice of the card. Stdlib-only: no schema, dependency,
   model call, or network.
+
+- **An episode carries an extractive, cited summary (#14)**: one `[turn N]`
+  line per linked relic quoting the relic body, so every line is traceable to
+  a source turn and no model is called. It spends at most `SUMMARY_MAX_TOKENS`
+  (60) tokens, whole lines only, and records how many relics it dropped. The
+  text is stored under `episodes.meta.summary` with a digest of the linked
+  relics: correcting a relic supersedes it in place, the digest stops
+  matching, and `lares episodes list` hides the stale text and reports
+  `stale` until `lares episodes rebuild` refreshes it. No schema change, no
+  dependency; with `LARES_EPISODES=0` nothing is written and retrieval output
+  stays byte-identical.
+
+- **The gate's Owner-side route is named, not a push branch protection refuses
+  (#576)**: `docs/OPERATIONS.md` said trust-root files change by a "direct
+  commit on `main`". Branch protection (`enforce_admins: {enabled: true}`,
+  `allow_force_pushes: false`) and ruleset `28843015` (`bypass_actors: []`,
+  `non_fast_forward`) refuse that for the Owner too. The doc now names the real
+  route - amend the setting out of band, commit, restore it, confirm with
+  `GET` - and states that the act is unreviewed by design, for
+  `.github/workflows/*` as well, where the #561 fence refuses any head whose
+  workflow set differs from base.
+
 - **A turn is assembled from one token budget instead of a character cap
   (#23)**: `LARES_CONTEXT_BUDGET_TOKENS` sets one budget for the whole
   prompt. `assemble_messages` now spends it through `context_budget.plan`

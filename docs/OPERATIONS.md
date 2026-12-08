@@ -1301,16 +1301,96 @@ copies it contains. If the commit cannot be resolved, or the gate is absent
 there, the run fails closed with `FAIL R0 input:` and the check stays red; it
 never falls back to the merge ref.
 
-The **workflow file itself is not closed by this change**, and the difference
-matters: the platform supplies the workflow from the pull request's merge ref,
-so a PR that keeps the `merge-gate` job and the file name and replaces the step
-body with `run: exit 0` still reports the required context green, and the base
-checkout never runs to disagree. This PR's own first run is exactly that case:
-the base tree carries no `id: base` step, yet the run executed one. Deleting the
-job leaves the required check unreported (blocked, never green) rather than
-green. Closing the step-body variant needs a workflow the pull request cannot
-author (`pull_request_target`), tracked separately; until then a workflow body
-arriving in a PR is review-visible code, not a gate.
+The **workflow body itself is closed by a fence, not by the base checkout**:
+`.github/workflows/merge-gate-fence.yml` runs the same comparison from
+`pull_request_target`, where the platform supplies the workflow body from the
+**base** branch, so a pull request cannot edit the check that inspects it. That
+matters because the platform hands the `pull_request` job the pull request's own
+copy: a PR that keeps the `merge-gate` job and the file name and replaces the
+steps with `run: exit 0` still reports the required context green, and the base
+checkout never runs to disagree (#550, PoC #548). The fence compares the whole
+set of `.github/workflows/*.yml` bodies at the head with the set at the base -
+the directory, not one enumerated path, because the fence is itself a workflow
+and comparing a single file let a T2 head edit the fence out of existence while
+that file stayed byte-identical (#561) - and when they differ, when a workflow
+is added or removed, or when the fence cannot read the set at all, it writes a
+**failing** `merge-gate`
+status at the head: the rollup then carries a red row on the required context and
+`gh pr checks` reports it, so the merge path refuses instead of certifying a gate
+that never executed. A head that does not touch the gate gets one `FENCE OK`
+line and no status at all, which is exactly how the gate behaved before.
+`R0 workflow` applies the same rule inside the gate, so an evaluation that does
+run cannot pass such a head either, and a `Security:` clearance does not
+authorise a workflow rewrite: a clearance is a comment any account with write
+access can post, including the pull request's own author. Every path under
+`.github/workflows/` is trust root for `R2` as well, so a workflow that does not
+exist yet cannot be added in a lane PR either. Changing any workflow body is
+therefore an Owner-side act, never something a PR certifies about itself; that
+includes ordinary CI edits, which is the price of closing the class rather than
+one path.
+
+There is no direct-commit route to `main` for the Owner to take. At the commit
+this was measured, `GET /branches/main/protection` reported
+`enforce_admins: {enabled: true}`, `required_approving_review_count: 1`,
+`allow_force_pushes: false`, and `allow_deletions: false`, and ruleset
+`28843015` reported `bypass_actors: []`, `non_fast_forward`, `deletion`, and
+`required_status_checks: [chief-merge-authorization]` on `refs/heads/main`.
+Every account, the Owner included, is refused a push, a force-push, and a
+web-UI edit. The real route is to amend one of those settings out of band: add
+the Owner's login to `bypass_actors` on ruleset `28843015`, or set
+`enforce_admins: false` and allow the force push in the branch protection, make
+the commit, then restore the setting and confirm it with `GET`. That act is
+unreviewed by design - it leaves no pull request, no approval, and no required
+check - and it is the same act for `.github/workflows/*`: after #561 the fence
+refuses a head whose workflow set differs from base, so the workflow body has to
+arrive by that route too.
+
+The same out-of-band act is the only route for `scripts/merge_gate.py` and
+`.github/agent/review-policy.json` that does not rest on a comment. Both are
+`R2` trust root, so a pull request that changes either needs a `Security:`
+clearance, and a clearance is a comment any account with write access can post,
+including the pull request's own author. When the change must be independent of
+that comment, the Owner lifts the configuration as above, commits, and restores
+it. The fence is fail-closed on its own failures too (#561): if it cannot
+read the set, cannot start, or crashes, it posts the failing `merge-gate` status
+and exits non-zero instead of reporting silence, so a broken fence and a
+satisfied fence never look the same on the rollup.
+
+Two of the trust-root paths are **Owner-side acts**, not clearance questions
+(#568): `scripts/merge_gate.py` and `.github/agent/review-policy.json`. A head
+that touches either is refused by `R0 gate script` / `R2 policy` whatever any
+comment says, because the clearance that was supposed to authorise the rewrite
+is itself a comment, and a comment can be posted by any account with write
+access. The account classes that may clear `R2` at all are `OWNER`, `MEMBER`
+and `COLLABORATOR` (`MERGE_GATE_ALLOWLIST` and the policy's `seatLogins` may
+name further logins) - and here the author is also the only write identity,
+`HugoXK` both opening the pull request and posting Security's `Security: CLEAR`
+rows, so "cleared by a distinct login" is not a rule this repo can enforce.
+These two paths therefore change by a direct commit on `main` (or the ruleset
+pin to `refs/heads/main` below), never by a pull request certifying itself. The
+clearance route still governs a sensitive area and a one-seat T3; it no longer
+governs the judge or the policy that sets its seats.
+
+The rule for which run decides is stated here once, because two live runs at one
+head is how a verdict goes wrong in both directions. A verdict belongs to one
+head and one definition of the gate: a red row at a *superseded* head is not
+consulted, so a stale red cannot block a correct head, and when a maintainer
+reruns a head the latest run per context at that head is the one that counts.
+The fence's red row is not a guarantee, and the honest mechanism matters here
+(#561). A commit status is **latest-wins per context**: the red row the fence
+posts at a head is the current `merge-gate` row only while nothing newer posts
+on that context, and a head that declares `permissions: statuses: write` can
+post `merge-gate: success` **after** the fence's red, because workflow-level
+write grants are honoured under the repo's `read` default (CodeQL does exactly
+that with `security-events: write`). So on an ordering race the fence's refusal
+can be overwritten rather than standing forever, and a green row produced by a
+workflow body that differs from base is still not a run of this gate.
+
+The durable closure is the ruleset pin that makes the required workflow come
+from `refs/heads/main` (Owner-side, tracked in #550). Until that pin exists, the
+fence turns a forged green into a contested one — the rollup carries both rows
+and any reader that refuses on a red row refuses the head — but it does not make
+the context unpickable, and this file must not claim more than that.
 
 The base checkout also supplies the tier policy
 (`.github/agent/review-policy.json`; `MERGE_GATE_POLICY` overrides the path):
