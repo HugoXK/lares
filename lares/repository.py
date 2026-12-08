@@ -1628,6 +1628,13 @@ class Repository(Protocol):
     def list_moderation(
         self, limit: int = 100, tenant_id: Optional[str] = None
     ) -> List[Dict[str, Any]]: ...
+    def resolve_moderation(
+        self,
+        content_id: str,
+        action: str,
+        actor: str = "",
+        tenant_id: Optional[str] = None,
+    ) -> str: ...
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> None: ...
@@ -2730,6 +2737,55 @@ class InMemoryRepository:
             if tenant_id is None or item.get("tenant_id", "default") == tenant_id
         ]
         return [copy.deepcopy(item) for item in values[-limit:]][::-1]
+
+    MODERATION_TERMINAL = ("allow", "block")
+
+    def resolve_moderation(
+        self,
+        content_id: str,
+        action: str,
+        actor: str = "",
+        tenant_id: Optional[str] = None,
+    ) -> str:
+        """Append one terminal decision for ``content_id``, once.
+
+        The log is append-only, so a resolution is a new row rather than an
+        update: the latest row for the content *is* its state. Resolving reads
+        that row inside the same lock that appends, so two operators racing
+        cannot both win, and the second sees ``already_resolved`` instead of
+        silently overwriting what the first decided.
+        """
+
+        scope = tenant_id or "default"
+        with self._list_lock:
+            rows = [
+                row
+                for row in self.moderation
+                if str(row.get("content_id") or "") == str(content_id)
+                and str(row.get("tenant_id") or "default") == scope
+            ]
+            if not rows:
+                return "not_found"
+            if any(
+                str(row.get("action") or "") in self.MODERATION_TERMINAL
+                for row in rows
+            ):
+                return "already_resolved"
+            self.moderation.append(
+                _identified(
+                    {
+                        "tenant_id": scope,
+                        "content_type": str(rows[-1].get("content_type") or ""),
+                        "content_id": str(content_id),
+                        "action": action,
+                        "labels": [],
+                        "reporter_id": actor,
+                        "reason": "resolved",
+                    },
+                    "mod_",
+                )
+            )
+            return "resolved"
 
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
@@ -6068,6 +6124,56 @@ class SqliteRepository:
             }
             for row in rows
         ]
+
+    def resolve_moderation(
+        self,
+        content_id: str,
+        action: str,
+        actor: str = "",
+        tenant_id: Optional[str] = None,
+    ) -> str:
+        """Conditional append: one terminal decision per content row.
+
+        Runs inside ``BEGIN IMMEDIATE`` so the read of the latest action and the
+        append commit together; a second resolver blocks, then reads the winner's
+        row and gets ``already_resolved``. Without the transaction both would
+        read ``queued`` and both would append, which is the overwrite this
+        method exists to prevent.
+        """
+
+        scope = tenant_id or "default"
+        with self.transaction():
+            row = self._fetchone(
+                "SELECT content_type FROM moderation_logs "
+                "WHERE content_id = ? AND tenant_id = ? LIMIT 1",
+                (str(content_id), scope),
+            )
+            if row is None:
+                return "not_found"
+            # Set semantics, not "latest": a terminal decision is terminal, so
+            # any allow/block row for this content closes it. That also keeps
+            # the query portable — `rowid` is a SQLite-only ordering, and the
+            # moderation table has no sequence column on Postgres.
+            settled = self._fetchone(
+                "SELECT 1 AS hit FROM moderation_logs "
+                "WHERE content_id = ? AND tenant_id = ? "
+                "AND action IN ('allow', 'block') LIMIT 1",
+                (str(content_id), scope),
+            )
+            if settled is not None:
+                return "already_resolved"
+            self.append_moderation(
+                {
+                    "tenant_id": scope,
+                    "content_type": str(row["content_type"] or ""),
+                    "content_id": str(content_id),
+                    "action": action,
+                    "labels": [],
+                    "reporter_id": actor,
+                    "reason": "resolved",
+                }
+            )
+            return "resolved"
 
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None

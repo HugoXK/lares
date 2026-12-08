@@ -137,6 +137,87 @@ class AdminRoutesTest(unittest.TestCase):
         )
         self.assertEqual(status, 403, payload)
 
+    # ------------------------------------------------------------- resolve
+    def test_resolve_closes_an_item_once_and_audits_it(self):
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/admin/moderation/msg-mod_a/resolve",
+            {"action": "block"},
+            self.admin_a,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["resolved"])
+        self.assertEqual(payload["action"], "block")
+        self.assertTrue(payload["decision_id"].startswith("dec_"))
+
+        # The decision is a new terminal row in the append-only log.
+        rows = self.repo.list_moderation(limit=10, tenant_id=TENANT_A)
+        self.assertEqual(rows[0]["action"], "block")
+        self.assertEqual(rows[0]["content_id"], "msg-mod_a")
+
+        # A second resolve is a conflict, not a silent overwrite.
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/admin/moderation/msg-mod_a/resolve",
+            {"action": "allow"},
+            self.admin_a,
+        )
+        self.assertEqual(status, 409, payload)
+        self.assertEqual(payload["error"]["code"], "conflict")
+
+        # One audit row, and it names the actor and the decision.
+        events = self.repo.list_events(limit=20, event_type="admin.moderation.resolved")
+        self.assertEqual(len(events), 1)
+        audit = events[0]["payload"]
+        self.assertEqual(audit["target"], "msg-mod_a")
+        self.assertEqual(audit["action"], "block")
+        self.assertEqual(audit["actor"], "admin-a")
+
+    def test_resolve_rejects_an_unknown_decision_and_an_unknown_item(self):
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/admin/moderation/msg-mod_a/resolve",
+            {"action": "maybe"},
+            self.admin_a,
+        )
+        self.assertEqual(status, 400, payload)
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/admin/moderation/msg-nope/resolve",
+            {"action": "allow"},
+            self.admin_a,
+        )
+        self.assertEqual(status, 404, payload)
+        # Nothing was written by either refusal.
+        self.assertEqual(
+            len(self.repo.list_events(limit=20, event_type="admin.moderation.resolved")), 0
+        )
+
+    def test_resolve_cannot_cross_a_tenant_boundary(self):
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/admin/moderation/msg-mod_b/resolve",
+            {"action": "block"},
+            self.admin_a,
+        )
+        self.assertEqual(status, 404, payload)
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/admin/moderation/msg-mod_b/resolve?tenant=%s" % TENANT_B,
+            {"action": "block"},
+            self.admin_a,
+        )
+        self.assertEqual(status, 200, payload)
+
+    def test_resolve_is_admin_gated(self):
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/admin/moderation/msg-mod_a/resolve",
+            {"action": "block"},
+            self.member_a,
+        )
+        self.assertEqual(status, 403, payload)
+
     # ------------------------------------------------------------- isolation
     def test_tenant_isolation_by_omission_guess_and_forgery(self):
         # Omitted tenant=: the caller's own tenant only.

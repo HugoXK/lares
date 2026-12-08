@@ -917,6 +917,40 @@ class RepositoryContract:
         self.assertEqual(len(self.repo.list_transactions("u", "a")), 1)
         self.assertEqual(len(self.repo.list_transactions("u", "b")), 1)
 
+    def test_resolve_moderation_is_one_terminal_decision(self):
+        """Contract: both adapters answer the same three outcomes."""
+
+        self.repo.append_moderation(
+            {
+                "tenant_id": "a",
+                "content_type": "message",
+                "content_id": "c_1",
+                "action": "queued",
+                "labels": [],
+                "reporter_id": "u",
+                "reason": "report",
+            }
+        )
+        self.assertEqual(
+            self.repo.resolve_moderation("c_1", "block", actor="op", tenant_id="a"),
+            "resolved",
+        )
+        self.assertEqual(
+            self.repo.resolve_moderation("c_1", "allow", actor="op", tenant_id="a"),
+            "already_resolved",
+        )
+        self.assertEqual(
+            self.repo.resolve_moderation("missing", "block", tenant_id="a"),
+            "not_found",
+        )
+        # Another tenant cannot resolve it, and cannot see it either.
+        self.assertEqual(
+            self.repo.resolve_moderation("c_1", "block", tenant_id="b"),
+            "not_found",
+        )
+        rows = self.repo.list_moderation(tenant_id="a")
+        self.assertEqual([row["action"] for row in rows], ["block", "queued"])
+
     def test_moderation_and_block_tenant_scope(self):
         self.repo.append_moderation(
             {

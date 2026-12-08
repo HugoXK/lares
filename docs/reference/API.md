@@ -535,6 +535,19 @@ Tenant-scoped moderation rows, newest first and cursor-paginated. `status` match
 
 **Responses**: `200`, `400`, `403`
 
+## POST /v1/admin/moderation/{contentId}/resolve
+
+Close one moderation item with a terminal decision
+
+Records `allow` or `block` for the content id and emits one audit event. The moderation log is append-only and has no status column, so the decision is a new row and the route refuses a second resolve with `409 conflict` rather than overwriting the first: an operator reading the log afterwards can still say who decided what. `tenant=` is the only widening, and a foreign id answers `404`.
+
+**Parameters**
+
+- `contentId` in `path` (required): The moderated content's id, read inside the caller's tenant or with `tenant=`.
+- `tenant` in `query`: The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it.
+
+**Responses**: `200`, `400`, `404`, `409`
+
 ## GET /v1/admin/audit
 
 Audit search
