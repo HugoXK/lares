@@ -7142,14 +7142,21 @@ class App:
         since, until, truncated = self._admin_audit_window(query)
         event_type = str((query.get("type") or [""])[0] or "").strip() or None
         actor = str((query.get("actor") or [""])[0] or "").strip()
+        # The window is a query predicate, not a filter over a page: asking for
+        # the newest ADMIN_SCAN_LIMIT rows and discarding the ones outside the
+        # window returns a short page that looks complete. One extra row is
+        # requested so "the scan filled up" is observable instead of inferred.
         events = self.repo.list_events(
-            limit=self.ADMIN_SCAN_LIMIT, event_type=event_type
+            limit=self.ADMIN_SCAN_LIMIT + 1,
+            event_type=event_type,
+            since=since,
+            until=until,
         )
+        scan_exhausted = len(events) > self.ADMIN_SCAN_LIMIT
+        events = events[: self.ADMIN_SCAN_LIMIT]
         items = []
         for event in events:
             created = float(event.get("created_at") or 0.0)
-            if created < since or created > until:
-                continue
             payload = event.get("payload") or {}
             event_actor = str(payload.get("actor") or payload.get("user_id") or "")
             if actor and event_actor != actor:
@@ -7179,6 +7186,7 @@ class App:
             "since": since,
             "until": until,
             "truncated": truncated,
+            "scan_exhausted": scan_exhausted,
         }
 
     def replay_admin_job(
@@ -7190,22 +7198,16 @@ class App:
         """The console's one mutating route (#67).
 
         Without ``confirm: true`` it returns a dry-run preview and writes
-        nothing. With it, the dead job is replaced by exactly one successor —
-        enqueue then retire, so a second confirmed call finds no dead job to
-        replay — and one audit event records actor, before/after, reason and a
-        decision id. A missing reason is a 400 before anything is written.
+        nothing. With it, the dead job is replaced by exactly one successor in
+        one repository transition (``retire_dead_job``), so a second confirmed
+        call in a race gets a 409 instead of a second successor, and one audit
+        event records actor, before/after, reason and a decision id. The audit
+        row keeps the job's own terminal status in ``before``. A missing reason
+        is a 400 before anything is written.
         """
 
         scope = self._admin_scope_tenant(query)
-        jobs = self.repo.list_jobs(limit=self.ADMIN_SCAN_LIMIT, tenant_id=scope)
-        job = next(
-            (
-                candidate
-                for candidate in jobs
-                if str(candidate.get("id")) == str(job_id)
-            ),
-            None,
-        )
+        job = self.repo.get_job(str(job_id), tenant_id=scope)
         if job is None:
             raise ApiError(404, "not_found", "job not found")
         target = self._admin_job_summary(job)
@@ -7228,16 +7230,27 @@ class App:
             raise BadRequest("reason must be at most 500 characters")
         if str(job.get("status") or "") != "dead":
             raise BadRequest("only a dead job can be replayed")
-        replacement = self.repo.enqueue_job(
+        # One repository call decides and writes. The pre-read above only picks
+        # the error message; the transition itself re-tests ``dead`` inside the
+        # lock/transaction, so two confirmed calls cannot both succeed.
+        replacement = self.repo.retire_dead_job(
+            str(job.get("id")),
             {
                 "type": str(job.get("type") or ""),
                 "payload": job.get("payload") or {},
                 "tenant_id": scope,
                 "priority": int(job.get("priority") or 0),
                 "max_attempts": int(job.get("max_attempts") or 3),
-            }
+            },
+            tenant_id=scope,
         )
-        self.repo.complete_job(str(job.get("id")))
+        if replacement is None:
+            current = self.repo.get_job(str(job.get("id")), tenant_id=scope)
+            if current is None:
+                raise ApiError(404, "not_found", "job not found")
+            raise ApiError(
+                409, "conflict", "job is no longer dead; it was replayed already"
+            )
         decision_id = "dec_" + uuid.uuid4().hex[:16]
         # ``repo.append_event`` rather than ``_append_event``: the latter fans
         # the event out to webhook subscribers, and an operator replay is an

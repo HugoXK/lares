@@ -1239,9 +1239,12 @@ class PostgresRepository(SqliteRepository):
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
+        window, window_params = self._event_window(since, until)
         if owner_id is not None:
             predicate = event_owner_predicate(
                 "?", "(payload::jsonb ->> 'user_id')"
@@ -1252,20 +1255,21 @@ class PostgresRepository(SqliteRepository):
                 sql += " AND type = ?"
                 params.append(event_type)
             rows = self._fetchall(
-                f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
-                (*params, int(limit)),
+                f"{sql}{window} ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*params, *window_params, int(limit)),
             )
         elif session_id is None:
             if event_type is None:
                 rows = self._fetchall(
-                    "SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (int(limit),),
+                    "SELECT * FROM events WHERE 1 = 1"
+                    f"{window} ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (*window_params, int(limit)),
                 )
             else:
                 rows = self._fetchall(
-                    "SELECT * FROM events WHERE type = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (event_type, int(limit)),
+                    "SELECT * FROM events WHERE type = ?"
+                    f"{window} ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (event_type, *window_params, int(limit)),
                 )
         else:
             sql = "SELECT * FROM events WHERE session_id = ?"
@@ -1274,8 +1278,8 @@ class PostgresRepository(SqliteRepository):
                 sql += " AND type = ?"
                 params.append(event_type)
             rows = self._fetchall(
-                f"{sql} ORDER BY created_at DESC, id DESC LIMIT ?",
-                (*params, int(limit)),
+                f"{sql}{window} ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*params, *window_params, int(limit)),
             )
         return [
             {

@@ -14,6 +14,7 @@ forging a tenant header or body field — inside one case.
 from __future__ import annotations
 
 import json
+import threading
 import unittest
 from importlib.resources import files
 
@@ -103,21 +104,31 @@ class AdminRoutesTest(unittest.TestCase):
             )
 
     # ---------------------------------------------------------------- gating
-    def test_all_reads_are_admin_gated(self):
-        since = T0 - 7 * DAY
-        until = T0
-        for path in (
-            "/v1/admin/tenants",
-            "/v1/admin/tenants/%s" % TENANT_A,
-            "/v1/admin/jobs",
-            "/v1/admin/moderation",
-            "/v1/admin/audit?since=%s&until=%s" % (since, until),
-        ):
-            with self.subTest(path=path):
-                status, payload = self.app.dispatch(
-                    "GET", path, headers=self.member_a
-                )
-                self.assertEqual(status, 403, payload)
+    # One test per route rather than one loop over five: the card's acceptance
+    # names them one by one, and a loop reports a single failure for five
+    # different authorisation surfaces.
+    def _assert_member_forbidden(self, path):
+        status, payload = self.app.dispatch("GET", path, headers=self.member_a)
+        self.assertEqual(status, 403, payload)
+
+    def test_tenants_index_is_admin_gated(self):
+        self._assert_member_forbidden("/v1/admin/tenants")
+
+    def test_tenant_detail_is_admin_gated(self):
+        self._assert_member_forbidden("/v1/admin/tenants/%s" % TENANT_A)
+
+    def test_jobs_index_is_admin_gated(self):
+        self._assert_member_forbidden("/v1/admin/jobs")
+
+    def test_moderation_index_is_admin_gated(self):
+        self._assert_member_forbidden("/v1/admin/moderation")
+
+    def test_audit_is_admin_gated(self):
+        self._assert_member_forbidden(
+            "/v1/admin/audit?since=%s&until=%s" % (T0 - 7 * DAY, T0)
+        )
+
+    def test_replay_is_admin_gated(self):
         status, payload = self.app.dispatch(
             "POST",
             "/v1/admin/jobs/job_a/replay",
@@ -172,7 +183,8 @@ class AdminRoutesTest(unittest.TestCase):
         self.assertTrue(payload["dry_run"])
         self.assertEqual(payload["target"]["tenant_id"], TENANT_A)
 
-        # The one widening is an explicit query parameter, and it is audited.
+        # The one widening is an explicit query parameter on a read; it is not
+        # audited, because no admin read writes an event.
         status, listing = self.app.dispatch(
             "GET",
             "/v1/admin/jobs?tenant=%s" % TENANT_B,
@@ -278,6 +290,152 @@ class AdminRoutesTest(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual(self.repo.list_webhook_deliveries(tenant_id=TENANT_A), [])
         self.assertEqual(self.repo.list_webhook_deliveries(), [])
+
+    def test_two_concurrent_replays_produce_one_successor(self):
+        """The transition is atomic, not a read followed by two writes.
+
+        Two threads dispatch the same confirmed replay through a barrier, so both
+        reach the repository with ``job_a`` still dead. Exactly one may win; the
+        loser must not enqueue a successor of its own, and the audit row must stay
+        a single row.
+        """
+
+        barrier = threading.Barrier(2)
+        real_retire = self.repo.retire_dead_job
+        results = []
+
+        def racing_retire(job_id, replacement, tenant_id=None):
+            barrier.wait(timeout=10)
+            outcome = real_retire(job_id, replacement, tenant_id=tenant_id)
+            results.append(outcome)
+            return outcome
+
+        self.repo.retire_dead_job = racing_retire
+        responses = []
+
+        def replay():
+            responses.append(
+                self.app.dispatch(
+                    "POST",
+                    "/v1/admin/jobs/job_a/replay",
+                    {"confirm": True, "reason": "provider recovered"},
+                    self.admin_a,
+                )
+            )
+
+        threads = [threading.Thread(target=replay) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+
+        statuses = sorted(status for status, _ in responses)
+        self.assertEqual(statuses, [200, 409], responses)
+        self.assertEqual(len([job for job in results if job is not None]), 1)
+        successors = [
+            job
+            for job in self.repo.list_jobs(limit=1000, tenant_id=TENANT_A)
+            if job["id"] != "job_a"
+        ]
+        self.assertEqual(len(successors), 1)
+        events = [
+            event
+            for event in self.repo.list_events(limit=1000)
+            if event["type"] == "admin.job.replayed"
+        ]
+        self.assertEqual(len(events), 1)
+        # Ruling on F6: the audit row keeps the job's own terminal status.
+        self.assertEqual(events[0]["payload"]["before"]["status"], "dead")
+
+    def test_a_dead_job_older_than_one_scan_page_can_be_replayed(self):
+        """The lookup is by id, not by "is it in the newest 1000 rows"."""
+
+        base = T0 - 5000
+        self.repo.enqueue_job(
+            {
+                "id": "job_old",
+                "tenant_id": TENANT_A,
+                "type": "extract",
+                "payload": {"conversation_id": "conv-old"},
+                "status": "dead",
+                "attempts": 3,
+                "max_attempts": 3,
+                "dead_at": base + 1.0,
+                "created_at": base,
+                "last_error": "provider timeout",
+            }
+        )
+        for index in range(1000):
+            self.repo.enqueue_job(
+                {
+                    "id": "job_filler_%04d" % index,
+                    "tenant_id": TENANT_A,
+                    "type": "extract",
+                    "payload": {},
+                    "status": "dead",
+                    "attempts": 3,
+                    "max_attempts": 3,
+                    "created_at": T0 + index,
+                }
+            )
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/admin/jobs/job_old/replay",
+            {"confirm": True, "reason": "old DLQ entry"},
+            self.admin_a,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["target"]["status"], "dead")
+        self.assertEqual(
+            self.repo.get_job("job_old", tenant_id=TENANT_A)["status"], "done"
+        )
+
+    def test_audit_window_is_queried_not_filtered_after_the_page(self):
+        """1005 rows inside one window: the window is a predicate, and a full
+        scan is reported instead of hidden.
+
+        Filtering after a 1000-row page would return a clean page with
+        ``next_cursor: None`` and five rows missing while claiming completeness.
+        The cap still applies to the page, so the response says
+        ``scan_exhausted``; narrowing the window reaches the rows it dropped.
+        """
+
+        since = T0
+        until = T0 + 5000.0
+        for index in range(1005):
+            self.repo.append_event(
+                {
+                    "id": "evt_%04d" % index,
+                    "type": "admin.probe",
+                    "session_id": None,
+                    "payload": {"tenant_id": TENANT_A},
+                    "created_at": since + index,
+                }
+            )
+        status, page = self.app.dispatch(
+            "GET",
+            "/v1/admin/audit?since=%s&until=%s&limit=1000&type=admin.probe"
+            % (since, until),
+            headers=self.admin_a,
+        )
+        self.assertEqual(status, 200, page)
+        self.assertTrue(page["scan_exhausted"], page)
+        self.assertIn("evt_1004", [item["id"] for item in page["items"]])
+
+        # The five the capped page dropped are reachable, because the window is
+        # the query domain: ask for just their seconds and they are the page.
+        status, page = self.app.dispatch(
+            "GET",
+            "/v1/admin/audit?since=%s&until=%s&type=admin.probe"
+            % (since, since + 4.0),
+            headers=self.admin_a,
+        )
+        self.assertEqual(status, 200, page)
+        self.assertFalse(page["scan_exhausted"], page)
+        self.assertEqual(
+            sorted(item["id"] for item in page["items"]),
+            ["evt_0000", "evt_0001", "evt_0002", "evt_0003", "evt_0004"],
+        )
 
     # ----------------------------------------------------------------- audit
     def test_audit_range_capped_and_flagged(self):

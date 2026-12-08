@@ -1514,7 +1514,17 @@ class Repository(Protocol):
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
-    ) -> List[Dict[str, Any]]: ...
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """Newest-first events, optionally bounded to ``since <= created_at <= until``.
+
+        The window is applied *before* the limit, in the query: an audit page
+        that read the newest N rows and filtered afterwards would silently drop
+        everything older than N, which is the exact failure the admin audit
+        route is supposed to survive.
+        """
+        ...
 
     def append_proactive(self, event: Dict[str, Any]) -> None: ...
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]: ...
@@ -1673,6 +1683,33 @@ class Repository(Protocol):
         status: Optional[str] = None,
         tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]: ...
+
+    def get_job(
+        self, job_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """One job by id, scoped by tenant the way every admin read is.
+
+        ``None`` covers both "no such job" and "not in this tenant": the admin
+        route turns both into one 404 so the console cannot be used to test
+        whether an id exists in someone else's scope.
+        """
+        ...
+
+    def retire_dead_job(
+        self,
+        job_id: str,
+        replacement: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Retire a dead job and enqueue its successor in one transition.
+
+        Returns the successor, or ``None`` when the job was not dead in that
+        scope by the time the transition ran. ``None`` is the whole point: two
+        confirmed replays racing on the same dead job must produce one
+        successor and one audit row, not two, and a check-then-write split
+        across three calls cannot promise that.
+        """
+        ...
 
     # --------------------------------------------------------------- leases
     def acquire_lease(
@@ -2241,10 +2278,24 @@ class InMemoryRepository:
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
         values = self.events
+        if since is not None:
+            values = [
+                event
+                for event in values
+                if float(event.get("created_at") or 0.0) >= float(since)
+            ]
+        if until is not None:
+            values = [
+                event
+                for event in values
+                if float(event.get("created_at") or 0.0) <= float(until)
+            ]
         if event_type is not None:
             values = [event for event in values if event.get("type") == event_type]
         if owner_id is not None:
@@ -3033,6 +3084,37 @@ class InMemoryRepository:
         ]
         values.sort(key=lambda job: float(job["created_at"]), reverse=True)
         return [copy.deepcopy(job) for job in values[:limit]]
+
+    def get_job(
+        self, job_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            job = self.jobs.get(str(job_id))
+            if job is None:
+                return None
+            if tenant_id is not None and job.get("tenant_id") != tenant_id:
+                return None
+            return copy.deepcopy(job)
+
+    def retire_dead_job(
+        self,
+        job_id: str,
+        replacement: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        # One lock covers the read and both writes: a second replay thread sees
+        # ``done``, not ``dead``, and returns None instead of a second successor.
+        with self._list_lock:
+            job = self.jobs.get(str(job_id))
+            if job is None or job.get("status") != "dead":
+                return None
+            if tenant_id is not None and job.get("tenant_id") != tenant_id:
+                return None
+            value = self.enqueue_job(replacement)
+            job["status"] = "done"
+            job["locked_at"] = None
+            job["updated_at"] = time.time()
+            return value
 
     # --------------------------------------------------------------- leases
     def acquire_lease(
@@ -4971,15 +5053,36 @@ class SqliteRepository:
             self._fetchone("SELECT * FROM events WHERE id = ?", (event_id,))
         )
 
+    @staticmethod
+    def _event_window(since: Optional[float], until: Optional[float]) -> Tuple[str, List[Any]]:
+        """The ``created_at`` bounds as SQL plus its parameters.
+
+        Shared by both adapters so the audit window is one predicate, written
+        once, rather than a filter applied after a page of rows was chosen.
+        """
+
+        clause = ""
+        params: List[Any] = []
+        if since is not None:
+            clause += " AND created_at >= ?"
+            params.append(float(since))
+        if until is not None:
+            clause += " AND created_at <= ?"
+            params.append(float(until))
+        return clause, params
+
     def list_events(
         self,
         session_id: Optional[str] = None,
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
+        window, window_params = self._event_window(since, until)
         if owner_id is not None:
             predicate = event_owner_predicate(
                 "?", "json_extract(payload, '$.user_id')"
@@ -4990,17 +5093,21 @@ class SqliteRepository:
                 sql += " AND type = ?"
                 params.append(event_type)
             rows = self._fetchall(
-                f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
+                f"{sql}{window} ORDER BY rowid DESC LIMIT ?",
+                (*params, *window_params, int(limit)),
             )
         elif session_id is None:
             if event_type is None:
                 rows = self._fetchall(
-                    "SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (int(limit),)
+                    f"SELECT * FROM events WHERE 1 = 1{window} "
+                    "ORDER BY rowid DESC LIMIT ?",
+                    (*window_params, int(limit)),
                 )
             else:
                 rows = self._fetchall(
-                    "SELECT * FROM events WHERE type = ? ORDER BY rowid DESC LIMIT ?",
-                    (event_type, int(limit)),
+                    "SELECT * FROM events WHERE type = ?"
+                    f"{window} ORDER BY rowid DESC LIMIT ?",
+                    (event_type, *window_params, int(limit)),
                 )
         else:
             sql = "SELECT * FROM events WHERE session_id = ?"
@@ -5009,7 +5116,8 @@ class SqliteRepository:
                 sql += " AND type = ?"
                 params.append(event_type)
             rows = self._fetchall(
-                f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
+                f"{sql}{window} ORDER BY rowid DESC LIMIT ?",
+                (*params, *window_params, int(limit)),
             )
         return [
             {
@@ -6393,6 +6501,42 @@ class SqliteRepository:
             (*parameters, int(limit)),
         )
         return [self._job_from_row(row) for row in rows]
+
+    def get_job(
+        self, job_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM jobs WHERE id = ?", (str(job_id),)
+        )
+        if row is None:
+            return None
+        job = self._job_from_row(row)
+        if tenant_id is not None and job.get("tenant_id") != tenant_id:
+            return None
+        return job
+
+    def retire_dead_job(
+        self,
+        job_id: str,
+        replacement: Dict[str, Any],
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        # The status test is the write, not a read before it: the UPDATE only
+        # matches a row that is still ``dead`` in this tenant, so whichever
+        # transaction commits second sees rowcount 0 and writes no successor.
+        with self._lock:
+            retired = self._execute_count(
+                "UPDATE jobs SET status = 'done', locked_at = NULL, updated_at = ? "
+                "WHERE id = ? AND status = 'dead' "
+                "AND (CAST(? AS TEXT) IS NULL OR tenant_id = CAST(? AS TEXT))",
+                (time.time(), str(job_id), tenant_id, tenant_id),
+            )
+            if retired == 0:
+                return None
+            # ``enqueue_job`` rather than an inline INSERT: the Postgres adapter
+            # overrides it with its own dialect, and only the winner of the
+            # UPDATE above reaches this line.
+            return self.enqueue_job(replacement)
 
     # --------------------------------------------------------------- leases
     def acquire_lease(
