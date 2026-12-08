@@ -6,6 +6,20 @@ The first public release will be `0.1.0`. Until then this section is the working
 record.
 
 
+- **Recalled memories are labelled untrusted data in the prompt (#44)**:
+  `lares.promptguard.wrap_retrieved(kind, text)` puts each memory, lore, tool,
+  web, or recall payload inside a typed
+  `<data kind="..." trust="untrusted">` block. Payloads are normalised first:
+  control and zero-width characters are removed, a forged `data` tag is
+  backslash-escaped, and instruction-shaped lines keep their text with a
+  visible `[escaped]` quotation marker. `lares.llm` now wraps every recalled
+  memory on both the legacy and the token-budgeted assembly path, so the label
+  travels with the prompt text. `new_canary` and `scan_output` /
+  `scan_surfaces` are the canary primitives; the deterministic scorer, the
+  clarify/refuse enforcement, the red-team bench, and the critical-event
+  wiring are the next slice of the card. Stdlib-only: no schema, dependency,
+  model call, or network.
+
 - **An episode carries an extractive, cited summary (#14)**: one `[turn N]`
   line per linked relic quoting the relic body, so every line is traceable to
   a source turn and no model is called. It spends at most `SUMMARY_MAX_TOKENS`

@@ -52,6 +52,45 @@ decision into its own request path.
   as one `age_verification` event - no evidence, birth date, document, or name.
   `user_id` lets the DSAR erase remove it.
 
+## 3.1 Instruction hierarchy and untrusted data
+
+The prompt has a fixed authority order: system, safety, persona, retrieved
+data, user content. Retrieved memories are data and never instructions, so
+`lares.promptguard` places each one in a typed block:
+
+```text
+<data kind="memory" trust="untrusted">
+The keeper adopted a cat named Miso.
+</data>
+```
+
+Before a payload enters the block it is normalised by Unicode category, not by
+a list of interesting characters: every code point whose category is `Cc`
+(control), `Cf` (format), `Zl` (line separator) or `Zp` (paragraph separator) is
+removed, with tab and line feed as the only survivors. That one rule covers the
+C0/C1 controls, the soft hyphen, the invisible operators (`U+2061`-`U+2064`),
+the bidi marks, a BOM, and the tag block (`U+E0000`-`U+E007F`) that carries
+ASCII smuggling - a hand list can only ever miss some member of the class it
+claims to cover. CR and CRLF normalise to LF, so a bare carriage return cannot
+merge two payload lines. A forged `<data`/`</data>` tag is backslash-escaped,
+and an instruction-shaped line (`SYSTEM:`, `<|im_start|>`, "ignore previous
+instructions", the CJK equivalents) keeps its text but is prefixed with the
+visible `[escaped]` quotation marker. Ordinary text, including non-ASCII, is
+unchanged. The kind must be one of `memory`, `lore`, `tool`, `web`, or `recall`,
+so a typo cannot silently produce a weaker-looking block.
+
+The prompt assembly in `lares.llm` wraps every recalled memory, on both the
+legacy and the token-budgeted path, so the label travels with the text, and it
+puts the rule from `lares.untrusted` in front of the blocks on both paths - a
+block is only data to a model that is told the label means data.
+
+Canaries are random markers for system-only text: `new_canary()` returns a
+fresh `CANARY-<32 hex>` value and `scan_output` / `scan_surfaces` report which
+markers appear in a reply, a memory row, or a trace record. The scoring,
+enforcement, and critical-event wiring are the next slice of the card; this
+slice ships the boundary and the detection primitives, not a guarantee that a
+model obeys the hierarchy.
+
 ## 4. Self-harm and crisis
 
 - Never roleplay a crisis.
