@@ -12,11 +12,40 @@ from collections import defaultdict
 from contextvars import ContextVar
 from typing import Any, Dict, Iterable, Mapping, Optional
 
+from .pii import redact as redact_pii
+
 request_id_var: ContextVar[str] = ContextVar("lares_request_id", default="-")
 
 
 def new_request_id() -> str:
     return "req_" + uuid.uuid4().hex[:16]
+
+
+def _safe_log_redact(value: str) -> str:
+    """Apply the log PII policy; never fall back to the raw value.
+
+    A redactor failure must not turn every log line that contains an unusual
+    string into a request failure, and it must not become the one path that
+    prints the unredacted value.
+    """
+
+    try:
+        return redact_pii(str(value), "logs")[0]
+    except Exception:
+        return "[redaction-failed]"
+
+
+def _redact_log_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _safe_log_redact(value)
+    if isinstance(value, Mapping):
+        return {
+            _safe_log_redact(str(key)): _redact_log_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_log_value(item) for item in value]
+    return value
 
 
 class JsonFormatter(logging.Formatter):
@@ -25,14 +54,16 @@ class JsonFormatter(logging.Formatter):
             "ts": round(time.time(), 6),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _safe_log_redact(record.getMessage()),
             "request_id": request_id_var.get("-"),
         }
         fields = getattr(record, "fields", None)
         if isinstance(fields, dict):
-            payload.update(fields)
+            payload.update(_redact_log_value(fields))
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = _safe_log_redact(
+                self.formatException(record.exc_info)
+            )
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 

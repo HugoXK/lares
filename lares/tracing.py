@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .otlp import should_export, should_sample
+from .pii import redact as redact_pii
 
 TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SPAN_ID_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -195,6 +196,11 @@ def redact_text(value: str) -> str:
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
     text = _EMAIL_RE.sub("[email]", text)
     text = _PHONE_RE.sub("[number]", text)
+    # The ad-hoc rules above predate the policy. Keep their tokens for
+    # compatibility, then run the versioned detector for the classes they do
+    # not cover (card, government id, IBAN) and let the trace surface keep the
+    # last four characters.
+    text = redact_pii(text, "traces")[0]
     for pattern in _EXTRA_REDACTIONS:
         text = pattern.sub("[redacted]", text)
     return text

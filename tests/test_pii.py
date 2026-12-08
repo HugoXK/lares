@@ -1,8 +1,14 @@
 """P45: deterministic PII detection and per-surface redaction (#48)."""
 
+import io
+import json
+import logging
 import unittest
 
+from lares.observability import JsonFormatter, log_event
 from lares.pii import _valid_cn_id, detect, redact
+from lares.repository import InMemoryRepository
+from lares.tracing import TraceCollector
 
 CANARIES = {
     "email": "canary@example.com",
@@ -89,6 +95,64 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(exports, text)
         with self.assertRaises(ValueError):
             redact(text, "no-such-surface")
+
+
+class LogRedactionTests(unittest.TestCase):
+    def _logger(self, stream):
+        logger = logging.getLogger("lares.test.pii")
+        logger.handlers[:] = []
+        logger.propagate = False
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(JsonFormatter())
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        return logger
+
+    def test_formatter_redacts_the_message_fields_and_exception(self):
+        stream = io.StringIO()
+        logger = self._logger(stream)
+        log_event(
+            logger,
+            "mail " + CANARIES["email"] + " card " + CANARIES["card"],
+            nested={"phone": CANARIES["phone"], "rows": [CANARIES["gov_id"]]},
+        )
+        try:
+            raise RuntimeError("leaked " + CANARIES["iban"])
+        except RuntimeError:
+            logger.exception("failed for %s", CANARIES["email"])
+        raw = stream.getvalue()
+        for value in CANARIES.values():
+            self.assertNotIn(value, raw)
+        self.assertIn("[redacted:email]", raw)
+        self.assertIn("[redacted:card]", raw)
+
+    def test_every_log_event_is_covered_without_touching_the_call_site(self):
+        stream = io.StringIO()
+        logger = self._logger(stream)
+        for value in CANARIES.values():
+            log_event(logger, "value %s", contact=value)
+        raw = stream.getvalue()
+        for value in CANARIES.values():
+            self.assertNotIn(value, raw)
+
+
+class TraceRedactionTests(unittest.TestCase):
+    def test_span_attributes_never_store_the_canaries(self):
+        collector = TraceCollector(
+            InMemoryRepository(),
+            turn_id="conv_1:0",
+            trace_id="a" * 32,
+            tenant_id="default",
+            user_id="u1",
+            conversation_id="conv_1",
+        )
+        with collector.span("chat.turn", {"note": " ".join(CANARIES.values())}):
+            collector.set({"contact": CANARIES["email"]})
+        record = collector.finish()
+        raw = json.dumps(record)
+        for value in CANARIES.values():
+            self.assertNotIn(value, raw)
+        self.assertIn("[redacted:iban:5432]", raw)
 
 
 if __name__ == "__main__":

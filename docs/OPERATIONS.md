@@ -684,6 +684,36 @@ docker compose --profile postgres --profile worker up
   `lares_usage_ledger_failures_total`, and any `lares_budget_rejections_total`
   that is not explained by a known tenant cap.
 
+## PII redaction (P45)
+
+`lares.pii` is a stdlib-only, deterministic detector for five classes: `email`,
+`phone` (E.164 and CJK), `card` (Luhn-validated), `gov_id` (US SSN and CN
+resident id with checksum), and `iban`. Input is NFKC-normalised and zero-width
+characters are stripped before matching, so full-width and obfuscated variants
+are caught; every span is mapped back to the original string.
+
+The versioned policy is `lares/policies/pii.json`:
+
+| Surface | Mode | Result |
+|---|---|---|
+| `logs` | drop | `[redacted:email]` |
+| `traces` | tail | `[redacted:card:1111]` (last four characters) |
+| `exports` | keep | original value plus the detected classes for consent handling |
+
+`lares.observability.JsonFormatter` applies the `logs` policy to the message,
+every nested log field, and the formatted exception before the JSON line is
+serialised. Call sites do not change: every existing `log_event(...)` is
+covered. `lares.tracing` applies the `traces` policy to span names and
+attributes, on top of the older secret/e-mail/phone rules, so a span attribute
+keeps at most the last four characters of a card, government id, or IBAN.
+
+Detection is regular-expression and checksum work only: no model call, no
+network, and no new dependency. It is layered detection, not a guarantee.
+Memory `pii_classes` tagging, proactive exclusion, per-tenant HMAC tokenisation
+with break-glass access, outbound prompt redaction, and DSAR coverage of PII
+classes are the follow-ups on the same card; this slice does not change the
+schema.
+
 ## Model provider
 
 The deterministic gateway is used unless `LARES_MODEL_BASE_URL` and
