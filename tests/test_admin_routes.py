@@ -249,6 +249,36 @@ class AdminRoutesTest(unittest.TestCase):
         self.assertEqual(payload["before"]["status"], "dead")
         self.assertEqual(payload["after"]["status"], "pending")
 
+    def test_a_replayed_job_is_an_audit_row_and_never_a_webhook(self):
+        """The replay event carries the job's error text, so it must not fan out.
+
+        `admin.job.replayed` is in `EVENT_CATALOG` because every emitted type has
+        to be catalogued, but the catalog only gates delivery: nothing is sent
+        unless the emitter calls `enqueue_event_deliveries`. Pinned here because
+        adding that call later would ship a job's error text to a tenant's own
+        third-party URL with every existing test still green.
+        """
+
+        self.repo.save_webhook_endpoint(
+            {
+                "id": "whe_all",
+                "tenant_id": TENANT_A,
+                "url": "https://hooks.example.com/all",
+                "secret": "whsec_all",
+                "events": ["*"],
+                "active": True,
+            }
+        )
+        status, result = self.app.dispatch(
+            "POST",
+            "/v1/admin/jobs/job_a/replay",
+            {"confirm": True, "reason": "provider recovered"},
+            self.admin_a,
+        )
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.repo.list_webhook_deliveries(tenant_id=TENANT_A), [])
+        self.assertEqual(self.repo.list_webhook_deliveries(), [])
+
     # ----------------------------------------------------------------- audit
     def test_audit_range_capped_and_flagged(self):
         status, payload = self.app.dispatch(
