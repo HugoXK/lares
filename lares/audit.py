@@ -105,14 +105,22 @@ def _divergence(seq: Any, reason: str, tenant_id: Any, detail: str) -> Dict[str,
 
 
 def _seq_or_none(row: Mapping[str, Any]) -> Optional[int]:
-    """The row's ``seq``, or ``None`` when the key is absent or null.
+    """The row's ``seq``, or ``None`` when it is not a usable integer.
 
-    A damaged export reaches verification as data, so a missing ``seq`` is
-    reported as a ``gap`` here rather than raised as ``KeyError``/``TypeError``.
+    A damaged export reaches verification as data, so an absent, null, or
+    non-integer ``seq`` is reported as a ``gap`` here rather than raised as
+    ``KeyError``/``TypeError``/``ValueError``. ``True``/``False`` are rejected
+    too: a JSON boolean is not a sequence number, and ``int(True)`` would
+    silently turn it into ``1``.
     """
 
     value = row.get("seq")
-    return None if value is None else int(value)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def verify_chain(
@@ -129,8 +137,8 @@ def verify_chain(
     of a tenant in the range: trust its ``prev_hash`` as the anchor instead.
     Without either, a tenant's first row must point at :data:`GENESIS`.
 
-    Divergences are checked in this order at each row: a missing or null
-    ``seq`` is a ``gap``; a ``prev_hash`` that does not name the previous row is
+    Divergences are checked in this order at each row: a missing, null, or
+    non-integer ``seq`` is a ``gap``; a ``prev_hash`` that does not name the previous row is
     an ``orphan``; a recomputed hash that differs is ``hash_mismatch``. The
     range is returned intact, so the caller can report the row rather than
     raise.

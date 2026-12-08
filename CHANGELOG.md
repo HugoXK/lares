@@ -18,7 +18,8 @@ record.
 - **The audit ledger's hash chain is a pure module with named divergences
   (#47)**: `lares/audit.py` builds a row from `(seq, tenant_id, event_type,
   actor, payload_json, created_at)`, hashes `prev_hash || canonical_json(...)`
-  with sha256, and verifies a range. A missing `seq` is `gap`, a predecessor
+  with sha256, and verifies a range. A missing, null, or non-integer `seq`
+  is `gap`, a predecessor
   that does not name the prior row is `orphan`, and a recomputed hash that
   differs is `hash_mismatch`; the first divergence carries its exact `seq`.
   Per-tenant chains interleave in one global sequence, and a mid-chain range is

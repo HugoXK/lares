@@ -109,6 +109,17 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(report["first_divergence"]["reason"], "gap")
         self.assertEqual(report["first_divergence"]["seq"], 3)
 
+    def test_a_non_integer_seq_is_a_gap_not_an_exception(self):
+        for value in ("two", "", [], {}, True):
+            with self.subTest(seq=value):
+                rows = build(count=3)
+                rows[1]["seq"] = value
+                report = verify_chain(rows)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["first_divergence"]["reason"], "gap")
+                self.assertIsNone(report["first_divergence"]["seq"])
+                self.assertEqual(report["count"], 3)
+
     def test_an_edited_payload_is_a_hash_mismatch_at_that_seq(self):
         rows = build(count=3)
         rows[1]["payload_json"] = '{"n":"forged"}'
