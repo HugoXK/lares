@@ -5,6 +5,16 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Per-tenant key custody is checked before any key is used (#49)**:
+  `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when
+  they are regular, non-symlink, mode `0600`, owned by the process, and contain
+  a non-empty `key_id` plus exactly 32 base64 bytes. A missing or looser file is
+  refused, not repaired; `repr(Keyring)` shows only the key directory and
+  `repr(KeyMaterial)` shows only the tenant, key id and path, so neither string
+  can leak key bytes. This is
+  custody only: data encryption still needs the AEAD adapter proposed in ADR
+  0012, and `DevCipher` remains framing-only.
+
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and
   a `DevCipher` that refuses construction without `LARES_INSECURE_KEYS=1`.

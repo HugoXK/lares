@@ -1588,6 +1588,37 @@ static operator token (`LARES_TOKEN`, an admin principal) may still name another
 subject, so operator scripts are unaffected, and turning authentication off
 restores the old body-named behaviour.
 
+## Tenant key custody
+
+`lares/keyring.py` is the custody half of the #49 cipher work. Keys live in one
+file per tenant under `LARES_KEY_DIR`:
+
+```bash
+install -d -m 0700 /var/lib/lares/keys
+# Provision the file out of band; do not paste key bytes into a shell history.
+#   <tenant>.key  mode 0600, owned by the lares process
+# LARES_KEY_DIR=/var/lib/lares/keys
+```
+
+A key file is JSON with a non-empty `key_id`, a base64 32-byte `key`, and
+`created_at`. `Keyring.load` refuses a key that is missing, a symlink, not a
+regular file, owned by another uid, or not exactly `0600`; it does not repair
+the mode, because a silently loosened key is how one becomes world-readable.
+The `key_id` travels with the bytes so a later rotation can decrypt with the id
+recorded on a row instead of whichever key is current. `Keyring.list_tenants`
+ignores files that are not `<tenant>.key`. Key bytes stay out of logs:
+`repr(Keyring)` shows only the key directory, and `repr(KeyMaterial)` shows the
+tenant, key id and path with the bytes replaced by a redacted marker, so either
+string is safe to log.
+
+This build still does not encrypt tenant data. `DevCipher` remains
+framing-only and refuses to start unless `LARES_INSECURE_KEYS=1`; it logs
+`security.insecure_cipher` and increments
+`lares_insecure_cipher_total{operation=...}` on every call. The real AEAD
+adapter, rotation/backfill, and crypto-shredding are follow-up slices tracked by
+ADR 0012. Until that adapter lands, treat the key directory as custody
+groundwork, not as a claim that stored rows are encrypted.
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the
