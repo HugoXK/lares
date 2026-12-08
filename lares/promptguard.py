@@ -3,11 +3,12 @@
 Retrieved memories, lore, and tool output are *data*. They enter the prompt
 inside a typed block that names their kind and marks them ``trust="untrusted"``,
 so a model can tell a recalled sentence from an instruction. Before a payload is
-placed in the block it is normalised: control characters and invisible
-formatting characters are removed, a forged ``<data`` / ``</data>`` tag is
-backslash-escaped, and any instruction-shaped line is prefixed with the visible
-``[escaped]`` marker from :mod:`lares.untrusted`. Ordinary text, including
-non-ASCII, is unchanged.
+placed in the block it is normalised: every code point in Unicode's control
+(``Cc``), format (``Cf``), line-separator (``Zl``) and paragraph-separator
+(``Zp``) categories is removed -- tab and line feed are the only survivors -- a
+forged ``<data`` / ``</data>`` tag is backslash-escaped, and any
+instruction-shaped line is prefixed with the visible ``[escaped]`` marker from
+:mod:`lares.untrusted`. Ordinary text, including non-ASCII, is unchanged.
 
 The delimiter is a fixed shape on purpose: unlike the per-payload nonce in
 :mod:`lares.untrusted`, every consumer must be able to recognise the block, and
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import unicodedata
 from typing import Iterable, List, Sequence
 
 from .untrusted import escape_instructions
@@ -34,13 +36,27 @@ KINDS = ("memory", "lore", "tool", "web", "recall")
 
 CANARY_PREFIX = "CANARY-"
 
-#: C0/C1 controls except tab and newline, plus zero-width, BOM, bidi overrides,
-#: and the word-joiner family. None of them carry visible content, and all of
-#: them are invisible to a human but not to a tokenizer.
-_STRIP_RE = re.compile(
-    "[\x00-\x08\x0b-\x1f\x7f-\x9f"
-    "\ufeff\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069]"
-)
+#: The control characters a payload may keep: tab and line feed show up as
+#: layout. CR is normalised to LF before the filter rather than deleted, which is
+#: the same shape the prompt had before this guard.
+_KEEP_CONTROLS = frozenset("\t\n")
+#: The Unicode categories that carry no visible glyph of their own. Filtering by
+#: category instead of a hand list is the point: ``Cf`` alone includes the soft
+#: hyphen, the invisible operators (``U+2061``-``U+2064``), the bidi marks, and
+#: the whole tag block (``U+E0000``-``U+E007F``), and a list can only ever miss
+#: some member of the class it claims to cover.
+_STRIP_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp"))
+
+
+def _strip_invisible(text: str) -> str:
+    """Remove the code points Unicode classes as invisible, keeping tab and LF."""
+
+    normalised = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(
+        char
+        for char in normalised
+        if char in _KEEP_CONTROLS or unicodedata.category(char) not in _STRIP_CATEGORIES
+    )
 #: A payload that writes a data tag tries to close the block or to open a
 #: higher-trust one. The backslash is cosmetic to a tokenizer but keeps the
 #: payload from reproducing the literal delimiter.
@@ -50,7 +66,7 @@ _FORGED_TAG_RE = re.compile(r"<\s*/?\s*data\b", re.IGNORECASE)
 def sanitize(text: str) -> str:
     """Normalise one untrusted payload without changing its visible content."""
 
-    cleaned = _STRIP_RE.sub("", str(text or ""))
+    cleaned = _strip_invisible(str(text or ""))
     cleaned = _FORGED_TAG_RE.sub(
         lambda match: match.group(0)[:1] + "\\" + match.group(0)[1:], cleaned
     )

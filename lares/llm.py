@@ -31,6 +31,7 @@ from .memory import Memory
 from .persona import PersonaSpec
 from .promptguard import wrap_retrieved
 from .tracing import current_collector, record_prompt
+from .untrusted import UNTRUSTED_RULE
 from .usage import ObservedGateway, attempt_context, estimate_tokens, publish_leaf_usage
 
 DEFAULT_MAX_HISTORY_CHARS = 2400
@@ -44,8 +45,22 @@ _CHUNK_RE = re.compile(r"\S+\s*|\s+")
 LOGGER = logging.getLogger("lares.llm")
 
 
+def _untrusted_section(blocks: Sequence[str]) -> str:
+    """The data rule followed by the blocks it governs.
+
+    A labelled block is only data to a model that was told the label means
+    data, so the sentence :mod:`lares.untrusted` already owns for its nonce
+    delimiter travels with every set of wrapped memories, on both assembly
+    paths.
+    """
+
+    return UNTRUSTED_RULE + "\n\n" + "\n".join(blocks)
+
+
 def _memory_block(memories: Sequence[Memory]) -> str:
-    return "\n".join(wrap_retrieved("memory", memory.text) for memory in memories)
+    return _untrusted_section(
+        [wrap_retrieved("memory", memory.text) for memory in memories]
+    )
 
 
 def fit_history(
@@ -160,7 +175,9 @@ def _budgeted_messages(
     system_text = next(row["text"] for row in kept if row["name"] == "system")
     relic_lines = [row["text"] for row in kept if row["name"].startswith("relics:")]
     if relic_lines:
-        system_text = f"{system_text}\n\n## Relevant memories\n" + "\n".join(relic_lines)
+        system_text = (
+            f"{system_text}\n\n## Relevant memories\n" + _untrusted_section(relic_lines)
+        )
     messages: List[Dict[str, str]] = [{"role": "system", "content": system_text}]
     kept_names = {row["name"] for row in kept}
     for index, (role, text) in enumerate(turns):
