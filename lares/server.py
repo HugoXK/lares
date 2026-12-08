@@ -27,7 +27,7 @@ import uuid
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .app import App
@@ -383,6 +383,32 @@ class StreamReplay:
             turn["touched"] = self._clock()
             self._turns.move_to_end(key)
             return {"status": "frames", "frames": frames, "last_seq": turn["last_seq"]}
+
+    def drop(self, tenant_id: str, conversation_id: str) -> int:
+        """Forget every turn of one conversation, live or tombstoned (#545).
+
+        Erasing a subject deletes the conversations their turns belong to, so
+        the frames those turns streamed must stop being resident too: a window
+        that outlived an erase would keep the reply text in process memory for
+        the rest of its TTL, exactly what the session cache refuses to do.
+
+        The tombstones go as well -- they name the erased turn, so leaving them
+        would let ``stream_gap`` mention a conversation that no longer exists.
+        Only keys under this ``(tenant, conversation)`` prefix are touched.
+        """
+
+        prefix = f"{conversation_id}:"
+        removed = 0
+        with self._lock:
+            for store in (self._turns, self._gone):
+                for key in [
+                    key
+                    for key in store
+                    if key[0] == tenant_id and key[1].startswith(prefix)
+                ]:
+                    del store[key]
+                    removed += 1
+        return removed
 
     def _expire(self) -> None:
         cutoff = self._clock() - self.ttl
@@ -1422,6 +1448,19 @@ class LaresServer(ThreadingHTTPServer):
             self._queue_reads = reads
         return reads
 
+    def _drop_replay_window(
+        self, tenant_id: str, conversation_ids: Sequence[str]
+    ) -> None:
+        """Forget the frames of conversations a DSAR erase removed (#545).
+
+        Subscribed to ``App`` at construction rather than called from the erase
+        path: the window lives here, and ``service`` must not import a
+        transport.
+        """
+
+        for conversation_id in conversation_ids:
+            self.stream_replay.drop(tenant_id, conversation_id)
+
     def __init__(
         self,
         app: App,
@@ -1437,6 +1476,11 @@ class LaresServer(ThreadingHTTPServer):
         # #519: the SSE replay window. Per-server, not module-global, so two
         # servers in one process (and two tests) never share frames.
         self.stream_replay = StreamReplay()
+        # #545: erasing a subject removes the conversations their turns belong
+        # to, so the window subscribes to that event. The seam sits on the
+        # ``App`` side (``conversation_erase_hooks``) because ``service`` must
+        # not import this module.
+        app.conversation_erase_hooks.append(self._drop_replay_window)
         self.metrics = getattr(app, "metrics", None) or Metrics()
         # #380: one queue snapshot per second, shared by every scrape this
         # server answers. Kept per-server rather than module-global so two

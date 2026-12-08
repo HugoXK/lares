@@ -749,6 +749,13 @@ class App:
         self._api_key_warned = False
         self.policy = policy or Policy()
         self.repo: Repository = repository or InMemoryRepository()
+        # #545: a transport that keeps process-local state derived from a
+        # conversation (the SSE replay window) subscribes here instead of the
+        # erase path importing that transport -- ``service`` must not import
+        # ``server``. Each hook takes ``(tenant_id, conversation_ids)``.
+        self.conversation_erase_hooks: List[
+            Callable[[str, Sequence[str]], None]
+        ] = []
         self.gateway: ModelGateway = gateway or DeterministicGateway()
         self.budget = budget
         self._clock = clock or time.time
@@ -6245,6 +6252,19 @@ class App:
         payload: Dict[str, Any] = {"user_id": user_id}
         if selected is not None:
             payload["scopes"] = selected
+        # A whole-subject erase deletes their conversations too; a scoped erase
+        # is relic-level and leaves them (#466). Collect the ids first, because
+        # the rows are gone by the time the erase returns, and keep the tenant
+        # each one lived under: the replay window is keyed by ``(tenant, turn)``.
+        erased_conversations: Dict[str, List[str]] = {}
+        if selected is None:
+            for conversation in self.repo.list_conversations():
+                if conversation.get("user_id") != user_id:
+                    continue
+                tenant_id = str(conversation.get("tenant_id") or "default")
+                erased_conversations.setdefault(tenant_id, []).append(
+                    conversation["id"]
+                )
         erased = self.repo.hard_delete_user_data(
             user_id,
             marker={
@@ -6255,6 +6275,9 @@ class App:
             },
             scopes=selected,
         )
+        for tenant_id, conversation_ids in erased_conversations.items():
+            for hook in self.conversation_erase_hooks:
+                hook(tenant_id, conversation_ids)
         return {"erased": erased}
 
     # ------------------------------------------------------------ relationships
