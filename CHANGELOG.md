@@ -5,6 +5,20 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Existing security events now feed the ledger, and operators can verify or
+  export it (#47)**: a `401` is chained as `auth.failure` under the explicit
+  `unauthenticated` tenant; every `append_moderation` caller goes through one
+  helper that chains `moderation.decision`; and the `billing.webhook` event is
+  projected by an allowlist. The projection carries ids, actions, labels and
+  hashes, never message text or the free-text moderation `reason`. An audit
+  failure fails a moderation or billing action rather than claiming success;
+  an authentication failure still returns `401` and logs the broken store.
+  `lares audit verify --from --to [--json]` names the exact first divergence,
+  and `lares audit export --from --to --out` writes a `0600` JSONL bundle plus
+  its manifest, re-reads the file from disk, and deletes it unless that copy
+  verifies. Signed anchors, partitioning, and the nightly verifier remain
+  follow-ups on the card.
+
 - **Per-tenant key custody is checked before any key is used (#49)**:
   `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when
   they are regular, non-symlink, mode `0600`, owned by the process, and contain
@@ -23,8 +37,6 @@ record.
   cannot fork a tenant's chain, including the first two rows of a tenant with
   no tail to lock. `iter_audit` filters by sequence range, tenant and limit.
   `prune_events` never touches the table, pinned by the shared contract test.
-  The events are not wired to it yet and no CLI exists; those are the next
-  slices.
 
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and
