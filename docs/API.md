@@ -799,6 +799,7 @@ before parsing JSON.
 | `message.regenerated` | An assistant message was regenerated. |
 | `message.user` | A user message was accepted. |
 | `residency.rejected` | An explicit cross-region write was refused. |
+| `security.critical` | A security invariant, such as canary secrecy, was violated. |
 
 Subscription patterns are `*`, an exact event name, or a prefix ending in
 `.*` (for example `memory.*`). Endpoints registered before the SSRF guard

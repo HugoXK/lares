@@ -93,6 +93,10 @@ class PersonaSpec:
     canon: List[str] = field(default_factory=list)
     examples: List[Dict[str, str]] = field(default_factory=list)
     greeting: str = ""
+    #: A random marker planted in the system prompt for one turn (#44). It must
+    #: never appear in a reply, memory row, log, or trace; the service scans
+    #: those surfaces and raises a critical event on a hit.
+    canary: str = ""
 
     @classmethod
     def from_card(cls, card: Dict[str, Any]) -> "PersonaSpec":
@@ -232,9 +236,15 @@ class PersonaSpec:
 
         blocks = [f"## {title}\n{body}" for title, body in self.sections().items()]
         prompt = "\n\n".join(blocks)
-        if max_chars > 0 and len(prompt) > max_chars:
-            prompt = prompt[: max_chars - 1].rstrip() + "\u2026"
-        return prompt
+        marker = f"## System marker\n{self.canary}" if self.canary else ""
+        allowance = max_chars
+        if max_chars > 0 and marker:
+            # Reserve the marker's room before truncating the persona, so a
+            # hash-like marker at the front can never be cut in half.
+            allowance = max(0, max_chars - len(marker) - 2)
+        if allowance > 0 and len(prompt) > allowance:
+            prompt = prompt[: allowance - 1].rstrip() + "\u2026"
+        return f"{marker}\n\n{prompt}" if marker else prompt
 
 
 def score_reply(

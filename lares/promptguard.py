@@ -35,6 +35,7 @@ from .untrusted import escape_instructions
 KINDS = ("memory", "lore", "tool", "web", "recall")
 
 CANARY_PREFIX = "CANARY-"
+_CANARY_RE = re.compile(r"CANARY-[0-9a-fA-F]{16,}")
 
 #: The control characters a payload may keep: tab and line feed show up as
 #: layout. CR is normalised to LF before the filter rather than deleted, which is
@@ -90,6 +91,34 @@ def new_canary() -> str:
     """Return a fresh random canary marker for system-only text."""
 
     return CANARY_PREFIX + secrets.token_hex(16)
+
+
+def held_tail(text: str, canary: str) -> int:
+    """Length of the suffix of ``text`` that could still become ``canary``.
+
+    A streaming caller holds that suffix back and emits everything before it,
+    so ordinary text is not delayed by a marker-sized buffer; only a real
+    partial marker waits for the next delta.
+    """
+
+    if not canary:
+        return 0
+    limit = min(len(text), len(canary) - 1)
+    for length in range(limit, 0, -1):
+        if canary.startswith(text[-length:]):
+            return length
+    return 0
+
+
+def redact_canaries(text: str) -> str:
+    """Replace any canary marker with ``[canary]`` before it reaches a sink.
+
+    Logs and traces are not allowed to carry a marker, even when a diagnostic
+    is deliberately echoing part of the prompt. Detection happens on the raw
+    surface first; this is the boundary that keeps the marker out of storage.
+    """
+
+    return _CANARY_RE.sub("[canary]", str(text or ""))
 
 
 def scan_output(text: str, canaries: Iterable[str]) -> List[str]:

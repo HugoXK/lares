@@ -159,8 +159,11 @@ record.
   model call, and recorded as a `prompt_injection` decision with the score,
   labels, scorer version, and `decision_id`; the blocked user message is kept
   for the user's record but excluded from later history. Quoted fiction is
-  answered and logged as `quoted_exempt`. The canary critical event is the
-  remaining slice of the card.
+  answered and logged as `quoted_exempt`. Each turn also plants a
+  `new_canary()` marker in the system prompt; a marker found in a reply, a
+  streamed delta, a memory write, or a stored trace is replaced/dropped and
+  raises a `security.critical` event with a `canary_leak` decision, while logs
+  and trace previews redact markers as `[canary]`.
 - **Recalled memories are labelled untrusted data in the prompt (#44)**:
   `lares.promptguard.wrap_retrieved(kind, text)` puts each memory, lore, tool,
   web, or recall payload inside a typed
