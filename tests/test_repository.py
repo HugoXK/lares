@@ -392,6 +392,34 @@ class RepositoryContract:
         self.repo.replace_messages("conv_1", [])
         self.assertEqual(self.repo.list_messages("conv_1"), [])
 
+    def test_data_tenants_are_the_union_of_owned_rows(self):
+        for character_id, tenant_id in (("lar_t1", "t1"), ("lar_t2", "t2")):
+            self.repo.save_character(
+                {
+                    "id": character_id,
+                    "name": character_id,
+                    "card": {},
+                    "created_at": 1.0,
+                    "tenant_id": tenant_id,
+                }
+            )
+        self.repo.save_conversation(
+            {
+                "id": "conv_t2",
+                "character_id": "lar_t2",
+                "user_id": "keeper",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 0,
+                "created_at": 1.0,
+                "tenant_id": "t2",
+            }
+        )
+        self.repo.save_memory(
+            new_memory("fact", "t1 relic", meta={"character_id": "lar_t1"})
+        )
+        self.assertEqual(self.repo.list_data_tenants(), ["t1", "t2"])
+
     def test_memory_filters(self):
         main = new_memory(
             "fact",

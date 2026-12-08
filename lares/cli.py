@@ -727,6 +727,43 @@ def _key_scopes(values: Optional[Sequence[str]]) -> List[str]:
     return scopes
 
 
+def _keys_check(args: argparse.Namespace) -> int:
+    """Validate tenant encryption keys and pair each data tenant with one."""
+
+    import json
+
+    from .config import Config
+    from .factory import build_repository
+    from .keyring import Keyring
+    from .tenant_keys import keys_report
+
+    keyring = Keyring()
+    repository = None
+    if not getattr(args, "no_database", False):
+        repository = build_repository(Config.from_env())
+    try:
+        report = keys_report(keyring, repository)
+    finally:
+        if repository is not None:
+            repository.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    else:
+        print("key dir: %s" % (report["key_dir"] or "(unset)"))
+        for row in report["tenants"]:
+            if row["ok"]:
+                print("ok tenant=%s key_id=%s" % (row["tenant_id"], row["key_id"]))
+            else:
+                print("bad tenant=%s: %s" % (row["tenant_id"], row["error"]))
+        for tenant in report["staged"]:
+            print("staged tenant=%s" % tenant)
+        for tenant in report["missing_keys"]:
+            print("missing tenant=%s" % tenant)
+        for problem in report["problems"]:
+            print("problem: %s" % problem, file=sys.stderr)
+    return 1 if report["problems"] else 0
+
+
 def _keys(args: argparse.Namespace) -> int:
     """Mint, list, rotate and revoke scoped API keys (#283, #7).
 
@@ -749,8 +786,11 @@ def _keys(args: argparse.Namespace) -> int:
         revoke_key,
     )
 
+    if getattr(args, "action", None) == "check":
+        return _keys_check(args)
+
     if not getattr(args, "action", None):
-        print("usage: lares keys {create,list,rotate,revoke}", file=sys.stderr)
+        print("usage: lares keys {create,list,rotate,revoke,check}", file=sys.stderr)
         return 2
     if args.action in ("rotate", "revoke") and not args.prefix:
         print("error: --prefix is required", file=sys.stderr)
@@ -3394,7 +3434,8 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser.add_argument("--json", action="store_true")
 
     keys_parser = subparsers.add_parser(
-        "keys", help="mint, list, rotate and revoke scoped API keys"
+        "keys",
+        help="mint scoped API keys, or check and shred tenant encryption keys",
     )
     keys_sub = keys_parser.add_subparsers(dest="action")
     keys_create_parser = keys_sub.add_parser(
@@ -3434,6 +3475,16 @@ def build_parser() -> argparse.ArgumentParser:
         "revoke", help="revoke a key; a second revoke is a no-op"
     )
     keys_revoke_parser.add_argument("--prefix", required=True)
+    keys_check_parser = keys_sub.add_parser(
+        "check",
+        help="check tenant encryption keys and pair data tenants with keys",
+    )
+    keys_check_parser.add_argument(
+        "--no-database",
+        action="store_true",
+        help="check key files only; do not list tenants that own data",
+    )
+    keys_check_parser.add_argument("--json", action="store_true")
     for verb_parser in (
         keys_create_parser,
         keys_list_parser,

@@ -5,6 +5,13 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Key custody is operable from the CLI and paired with data tenants (#49)**:
+  `lares keys check` validates every `<tenant>.key` file, reports staged
+  `.shredding` files, and exits 1 when a tenant that owns a character,
+  conversation, or memory has no loadable key; `--no-database` checks files
+  only and `--json` emits the report. The data-tenant set comes from a new
+  `Repository.list_data_tenants()` implemented in all adapters.
+
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
   `<tenant>.key.shredding`, appends `tenant.key_shredded` with the tenant id and

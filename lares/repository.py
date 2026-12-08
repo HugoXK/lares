@@ -1815,6 +1815,10 @@ class Repository(Protocol):
     ) -> Dict[str, Any]: ...
 
     def stats(self) -> Dict[str, int]: ...
+    def list_data_tenants(self) -> List[str]:
+        """Tenant ids that own at least one character, conversation, or memory."""
+
+        ...
     def hard_delete_user_data(
         self,
         user_id: str,
@@ -3546,6 +3550,25 @@ class InMemoryRepository:
             "memories": len(self.memories),
             "events": len(self.events),
         }
+
+    def list_data_tenants(self) -> List[str]:
+        def character_tenant(character_id: str) -> Optional[str]:
+            row = self.characters.get(character_id)
+            return str(row.get("tenant_id") or "default") if row else None
+
+        tenants = {
+            str(row.get("tenant_id") or "default")
+            for row in self.characters.values()
+        }
+        tenants.update(
+            str(row.get("tenant_id") or "default")
+            for row in self.conversations.values()
+        )
+        tenants.update(
+            memory_tenant(memory, character_tenant)
+            for memory in self.memories.values()
+        )
+        return sorted(tenants)
 
     def _hard_delete_scoped(
         self,
@@ -7244,6 +7267,18 @@ class SqliteRepository:
             "memories": count("memories"),
             "events": count("events"),
         }
+
+    def list_data_tenants(self) -> List[str]:
+        rows = self._fetchall(
+            "SELECT tenant_id FROM ("
+            " SELECT tenant_id FROM characters"
+            " UNION SELECT tenant_id FROM conversations"
+            " UNION SELECT c.tenant_id AS tenant_id FROM memories m"
+            " JOIN characters c ON c.id = m.character_id"
+            ") WHERE tenant_id IS NOT NULL AND tenant_id <> ''"
+            " ORDER BY tenant_id"
+        )
+        return [str(row["tenant_id"]) for row in rows]
 
     def _hard_delete_scoped(
         self,

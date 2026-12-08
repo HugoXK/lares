@@ -1628,6 +1628,21 @@ final delete fails, the event is already durable and the call raises
 loadable tenant key and is reported by `Keyring.list_staged`; it is never
 silently overwritten by a later shred. No key bytes appear in the event.
 
+The operator command is in the existing `lares keys` group (the same group that
+mints scoped API keys):
+
+```bash
+lares keys check --no-database   # key files only
+lares keys check                 # also list data tenants with no key
+lares keys check --json
+```
+
+`keys check` exits 1 for a key that is not regular, `0600`, process-owned and
+valid, for a staged `.shredding` file, and for a tenant that owns a character,
+conversation, or memory but has no loadable key. It exits 0 on a clean
+directory. `shred_tenant` is available to a caller that already has a
+repository; the destructive CLI verb is a later slice of this card.
+
 ## Data and backups
 
 SQLite with WAL is the local store. Back up by stopping writes or using the
