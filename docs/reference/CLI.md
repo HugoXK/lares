@@ -385,6 +385,15 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--limit`
 - `--json`
 
+## lares audit pii
+
+- `-h, --help`: show this help message and exit
+- `--surface`: scan emitted log records (JSONL) or stored turn traces
+- `--input`: JSONL log file for --surface logs; default: standard input
+- `--since`: inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)
+- `--limit`
+- `--json`
+
 ## lares audit retrieval
 
 - `-h, --help`: show this help message and exit
