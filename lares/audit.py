@@ -104,6 +104,17 @@ def _divergence(seq: Any, reason: str, tenant_id: Any, detail: str) -> Dict[str,
     }
 
 
+def _seq_or_none(row: Mapping[str, Any]) -> Optional[int]:
+    """The row's ``seq``, or ``None`` when the key is absent or null.
+
+    A damaged export reaches verification as data, so a missing ``seq`` is
+    reported as a ``gap`` here rather than raised as ``KeyError``/``TypeError``.
+    """
+
+    value = row.get("seq")
+    return None if value is None else int(value)
+
+
 def verify_chain(
     rows: Iterable[Mapping[str, Any]],
     *,
@@ -118,18 +129,25 @@ def verify_chain(
     of a tenant in the range: trust its ``prev_hash`` as the anchor instead.
     Without either, a tenant's first row must point at :data:`GENESIS`.
 
-    Divergences are checked in this order at each row: a missing ``seq`` is a
-    ``gap``; a ``prev_hash`` that does not name the previous row is an
-    ``orphan``; a recomputed hash that differs is ``hash_mismatch``. The range
-    is returned intact, so the caller can report the row rather than raise.
+    Divergences are checked in this order at each row: a missing or null
+    ``seq`` is a ``gap``; a ``prev_hash`` that does not name the previous row is
+    an ``orphan``; a recomputed hash that differs is ``hash_mismatch``. The
+    range is returned intact, so the caller can report the row rather than
+    raise.
     """
 
-    ordered = sorted(rows, key=lambda row: int(row.get("seq", 0)))
+    def sort_key(row: Mapping[str, Any]) -> int:
+        seq = _seq_or_none(row)
+        # A row that lost its seq cannot be ordered against its neighbours; put
+        # it first so the loop below reports it as a `gap` at the top of range.
+        return -1 if seq is None else seq
+
+    ordered = sorted(rows, key=sort_key)
     result: Dict[str, Any] = {
         "ok": True,
         "count": len(ordered),
-        "first_seq": int(ordered[0]["seq"]) if ordered else None,
-        "last_seq": int(ordered[-1]["seq"]) if ordered else None,
+        "first_seq": _seq_or_none(ordered[0]) if ordered else None,
+        "last_seq": _seq_or_none(ordered[-1]) if ordered else None,
         "last_hash": str(ordered[-1].get("hash", "")) if ordered else None,
         "first_divergence": None,
     }
@@ -142,8 +160,15 @@ def verify_chain(
 
     previous_seq: Optional[int] = None
     for row in ordered:
-        seq = int(row.get("seq", 0))
+        seq = _seq_or_none(row)
         tenant_id = row.get("tenant_id")
+
+        if seq is None:
+            result["ok"] = False
+            result["first_divergence"] = _divergence(
+                None, REASON_GAP, tenant_id, "row has no seq"
+            )
+            return result
 
         # A global sequence means a deleted row is a hole in every export that
         # spans it; check it before the per-tenant link so the reason is `gap`.

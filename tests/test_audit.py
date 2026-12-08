@@ -155,6 +155,24 @@ class VerifyTests(unittest.TestCase):
         report = verify_chain(rows + [append(rows, seq=2)])
         self.assertEqual(report["first_divergence"]["reason"], "gap")
 
+    def test_a_row_without_a_seq_is_a_gap_not_a_crash(self):
+        rows = build(count=3)
+        del rows[1]["seq"]
+        report = verify_chain(rows)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_divergence"]["reason"], "gap")
+        self.assertIsNone(report["first_divergence"]["seq"])
+        self.assertEqual(report["count"], 3)
+
+    def test_a_row_with_a_null_seq_is_a_gap_not_a_crash(self):
+        rows = build(count=3)
+        rows[1]["seq"] = None
+        report = verify_chain(rows)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_divergence"]["reason"], "gap")
+        self.assertIsNone(report["first_divergence"]["seq"])
+        self.assertEqual(report["count"], 3)
+
     def test_a_truncated_head_can_be_anchored_by_its_own_prev(self):
         rows = build(count=4)[2:]
         self.assertFalse(verify_chain(rows)["ok"])
