@@ -1755,7 +1755,7 @@ def _episodes(args: argparse.Namespace) -> int:
                     f"rebuilt {len(built['episodes'])} episode(s), "
                     f"linked {built['linked']} relic(s)"
                 )
-        rows = repository.list_episodes(args.conversation, args.tenant)
+        rows = app.episode_summaries(args.conversation, tenant_id=args.tenant)
     finally:
         repository.close()
     if args.json:
@@ -1775,6 +1775,11 @@ def _episodes(args: argparse.Namespace) -> int:
                 boundary_reason=row["boundary_reason"],
             )
         )
+        summary = row.get("summary") or {}
+        for line in str(summary.get("text") or "").splitlines():
+            print("     " + _escape_terminal_text(line))
+        if summary and row.get("stale"):
+            print("     stale: a linked relic changed; run `lares episodes rebuild`")
     return 0
 
 

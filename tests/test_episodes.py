@@ -1,4 +1,4 @@
-"""P12a: deterministic episode boundaries and storage (#14)."""
+"""P12a: deterministic boundaries; P12b: cited summaries with staleness (#14)."""
 
 import contextlib
 import io
@@ -14,8 +14,10 @@ from lares.episodes import (
     build_episode_rows,
     episode_for_turn,
     episode_id,
+    episode_summary_stale,
     episodes_enabled,
     segment_turns,
+    summarize_episode,
 )
 from lares.errors import BadRequest
 from lares.repository import InMemoryRepository, SqliteRepository
@@ -241,6 +243,21 @@ class EpisodeStoreTests(unittest.TestCase):
             seen, {memory_id: episode for memory_id, episode in linked}
         )
 
+    def test_episode_meta_round_trips_as_a_mapping(self):
+        """Both adapters hand back ``meta`` decoded, so a summary can live there."""
+
+        for name, repo in self.adapters():
+            with self.subTest(adapter=name):
+                row = build_episode_rows("conv_meta", fixture_200()[:2])[0]
+                row["meta"] = {"summary": {"text": "[turn 1] hi", "turns": [1]}}
+                repo.save_episode(row)
+                stored = repo.list_episodes("conv_meta", "default")[0]
+                self.assertEqual(stored["meta"]["summary"]["turns"], [1])
+                self.assertEqual(
+                    repo.get_episode(row["id"])["meta"]["summary"]["text"],
+                    "[turn 1] hi",
+                )
+
 
 def make_chat_app(clock=None, repo=None):
     """A character and conversation, without importing the test_app module."""
@@ -356,6 +373,81 @@ class EpisodeServiceTests(unittest.TestCase):
         self.assertEqual(default_reply, disabled_reply)
 
 
+class EpisodeSummaryTests(unittest.TestCase):
+    """P12b: extractive summaries, cited per line, stale when a relic changes."""
+
+    def episode(self, turns=None):
+        return build_episode_rows("conv_episodes", turns or fixture_200()[:3])[0]
+
+    def test_every_summary_line_is_extractive_and_cites_its_turn(self):
+        from lares.memory import new_memory
+
+        relics = [
+            new_memory(
+                "preference", "The keeper likes tea.", source_turn=1, source_id="m1"
+            ),
+            new_memory("event", "The kettle broke.", source_turn=3, source_id="m3"),
+        ]
+        summary = summarize_episode(self.episode(), relics)
+        self.assertEqual(
+            summary["text"].splitlines(),
+            ["[turn 1] The keeper likes tea.", "[turn 3] The kettle broke."],
+        )
+        self.assertEqual(summary["turns"], [1, 3])
+        self.assertEqual(len(summary["relic_ids"]), 2)
+
+    def test_a_summary_stays_within_its_token_budget(self):
+        from lares.memory import new_memory, tokens
+
+        relics = [
+            new_memory(
+                "event", "The keeper likes tea.", source_turn=number, source_id=f"m{number}"
+            )
+            for number in range(1, 21)
+        ]
+        summary = summarize_episode(self.episode(), relics, max_tokens=7)
+        self.assertLessEqual(len(tokens(summary["text"])), 7)
+        self.assertEqual(summary["turns"], [1])
+
+    def test_the_hash_changes_when_a_linked_relic_is_superseded(self):
+        from lares.memory import new_memory
+
+        relics = [
+            new_memory(
+                "preference", "The keeper likes tea.", source_turn=1, source_id="m1"
+            )
+        ]
+        summary = summarize_episode(self.episode(), relics)
+        stored = {"meta": {"summary": summary}}
+        self.assertFalse(episode_summary_stale(stored, relics))
+        relics[0].status = "superseded"
+        self.assertTrue(episode_summary_stale(stored, relics))
+
+    def test_correcting_a_relic_makes_the_summary_stale_until_rebuild(self):
+        app, character, conversation = make_chat_app()
+        app.post_message(conversation["id"], {"text": "I like tea."})
+        rows = app.episode_summaries(conversation["id"])
+        self.assertEqual(len(rows), 1)
+        self.assertIn("[turn 1] ", rows[0]["summary"]["text"])
+        self.assertFalse(rows[0]["stale"])
+
+        memory_id = app.repo.list_episode_memories(rows[0]["id"])[0]
+        app.correct_memory(memory_id, {"text": "I prefer coffee."})
+        self.assertTrue(app.episode_summaries(conversation["id"])[0]["stale"])
+
+        app.rebuild_episodes(conversation["id"], character_id=character["id"])
+        rebuilt = app.episode_summaries(conversation["id"])
+        self.assertFalse(rebuilt[0]["stale"])
+        self.assertIn("coffee", rebuilt[0]["summary"]["text"])
+
+    def test_disabled_storage_writes_no_summary(self):
+        app, character, conversation = make_chat_app()
+        with patch.dict(os.environ, {"LARES_EPISODES": "0"}, clear=False):
+            app.post_message(conversation["id"], {"text": "I like tea."})
+        self.assertEqual(app.repo.list_episodes(conversation["id"]), [])
+        self.assertEqual(app.episode_summaries(conversation["id"]), [])
+
+
 class EpisodeCliTests(unittest.TestCase):
     def test_rebuild_and_list_read_back_from_the_tables(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -395,6 +487,62 @@ class EpisodeCliTests(unittest.TestCase):
                 )
             self.assertEqual(code, 0)
             self.assertIn("turns 1-4", listed.getvalue())
+
+    def test_list_reports_the_summary_and_whether_it_is_stale(self):
+        from lares.memory import new_memory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            database = os.path.join(tmp, "lares.db")
+            url = "sqlite:///" + database
+            repo = SqliteRepository(database)
+            for number in range(1, 4):
+                repo.append_message(
+                    message(
+                        f"m{number}",
+                        number,
+                        "user" if number % 2 else "assistant",
+                        "I like tea.",
+                        BASE + number * 60,
+                    )
+                )
+            relic = new_memory(
+                "preference",
+                "The keeper likes tea.",
+                created_at=BASE + 60,
+                source_id="m1",
+                source_turn=1,
+                meta={"character_id": "lar_cli", "user_id": "keeper"},
+            )
+            repo.save_memory(relic)
+            repo.close()
+
+            rebuilt = io.StringIO()
+            with patch.dict(
+                os.environ, {"LARES_DATABASE_URL": url}, clear=False
+            ), contextlib.redirect_stdout(rebuilt):
+                code = cli.main(
+                    ["episodes", "rebuild", "--conversation", "conv_episodes",
+                     "--character", "lar_cli", "--json"]
+                )
+            self.assertEqual(code, 0)
+            rows = json.loads(rebuilt.getvalue())
+            self.assertIn(
+                "[turn 1] The keeper likes tea.",
+                rows[0]["meta"]["summary"]["text"],
+            )
+
+            listed = io.StringIO()
+            with patch.dict(
+                os.environ, {"LARES_DATABASE_URL": url}, clear=False
+            ), contextlib.redirect_stdout(listed):
+                code = cli.main(
+                    ["episodes", "list", "--conversation", "conv_episodes",
+                     "--json"]
+                )
+            self.assertEqual(code, 0)
+            listed_rows = json.loads(listed.getvalue())
+            self.assertEqual(listed_rows[0]["summary"]["turns"], [1])
+            self.assertFalse(listed_rows[0]["stale"])
 
 
 if __name__ == "__main__":

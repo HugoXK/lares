@@ -95,7 +95,9 @@ from .episodes import (
     DEFAULT_MAX_TURNS,
     build_episode_rows,
     episode_for_turn,
+    episode_summary_stale,
     episodes_enabled,
+    summarize_episode,
 )
 from .errors import ApiError, BadRequest, Forbidden, LaresError, Unauthorized
 from .extractor import Extractor, HeuristicExtractor, evidence_error
@@ -2087,19 +2089,101 @@ class App:
             self.repo.delete_episodes(conversation_id, tenant_id)
             for row in rows:
                 self.repo.save_episode(row)
-            # ``delete_episodes`` cascades into ``episode_memories``. The live
-            # path rebuilds on every appended turn (the last ``turn_end`` grows),
-            # so re-link every relic whose source message falls in the rebuilt
-            # ranges here instead of leaving only the current turn's links.
-            self._relink_episode_memories(
-                rows,
-                messages,
-                character_id=character_id,
-                branch_id=branch_id,
-            )
         else:
             rows = existing
-        return {"episodes": rows, "messages": messages}
+        # ``delete_episodes`` cascades into ``episode_memories``. The live path
+        # rebuilds on every appended turn (the last ``turn_end`` grows), so
+        # re-link every relic whose source message falls in the ranges here
+        # instead of leaving only the current turn's links. It runs on the
+        # unchanged path too: a corrected relic keeps its ``source_id``, and the
+        # summary below has to see the replacement.
+        linked = self._relink_episode_memories(
+            rows,
+            messages,
+            character_id=character_id,
+            branch_id=branch_id,
+        )
+        self._summarize_episodes(rows)
+        return {"episodes": rows, "messages": messages, "linked": linked}
+
+    def _episode_relics(
+        self, episode: Dict[str, Any]
+    ) -> List[Any]:
+        """The relics linked to one episode, resolved from the live store."""
+
+        character_id = episode.get("character_id")
+        branch_id = str(episode.get("branch_id") or "main")
+        pools = self.repo.list_memories(
+            character_id, branch_id, include_all=True
+        )
+        by_id = {memory.id: memory for memory in pools}
+        return [
+            by_id[memory_id]
+            for memory_id in self.repo.list_episode_memories(episode["id"])
+            if memory_id in by_id
+        ]
+
+    def _summarize_episodes(
+        self, episodes: Sequence[Dict[str, Any]]
+    ) -> int:
+        """Write (or refresh) each episode's extractive summary into ``meta``."""
+
+        if not episodes or not episodes_enabled():
+            return 0
+        pools: Dict[tuple, Dict[str, Any]] = {}
+        updated = 0
+        for row in episodes:
+            key = (
+                row.get("character_id"),
+                str(row.get("branch_id") or "main"),
+            )
+            if key not in pools:
+                pools[key] = {
+                    memory.id: memory
+                    for memory in self.repo.list_memories(
+                        key[0], key[1], include_all=True
+                    )
+                }
+            by_id = pools[key]
+            relics = [
+                by_id[memory_id]
+                for memory_id in self.repo.list_episode_memories(row["id"])
+                if memory_id in by_id
+            ]
+            summary = summarize_episode(row, relics)
+            meta = dict(row.get("meta") or {})
+            if meta.get("summary") != summary:
+                meta["summary"] = summary
+                row["meta"] = meta
+                self.repo.save_episode(row)
+                updated += 1
+            else:
+                row["meta"] = meta
+        return updated
+
+    def episode_summaries(
+        self, conversation_id: str, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Episodes with their stored summary and whether it is still current.
+
+        ``stale`` is computed from the digest, not from a timer: a relic that
+        was corrected, deleted or added after the summary was written changes
+        the digest, and a rebuild refreshes it.
+        """
+
+        rows = self.repo.list_episodes(conversation_id, tenant_id)
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            meta = dict(row.get("meta") or {})
+            summary = meta.get("summary")
+            result.append(
+                {
+                    **row,
+                    "summary": summary if isinstance(summary, dict) else None,
+                    "stale": episode_summary_stale(row, self._episode_relics(row)),
+                }
+            )
+        return result
 
     def _relink_episode_memories(
         self,
@@ -2169,13 +2253,7 @@ class App:
             gap_seconds=gap_seconds,
             max_turns=max_turns,
         )
-        linked = self._relink_episode_memories(
-            built["episodes"],
-            built["messages"],
-            character_id=character_id,
-            branch_id=branch_id,
-        )
-        return {"episodes": built["episodes"], "linked": linked}
+        return {"episodes": built["episodes"], "linked": built["linked"]}
 
     # ---------------------------------------------------------- as-of reads
     def retrieve_as_of(

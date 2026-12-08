@@ -2161,6 +2161,9 @@ class InMemoryRepository:
     # ------------------------------------------------------------- episodes
     def save_episode(self, episode: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_episode(episode)
+        # ``_normalize_episode`` serialises ``meta`` for the SQL adapters; the
+        # in-memory one hands rows back decoded, like SQLite and Postgres do.
+        value["meta"] = json.loads(value["meta"])
         with self._episode_lock:
             self.episodes[value["id"]] = copy.deepcopy(value)
         return copy.deepcopy(value)
