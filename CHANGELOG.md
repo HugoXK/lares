@@ -15,6 +15,16 @@ record.
   `GET` - and states that the act is unreviewed by design, for
   `.github/workflows/*` as well, where the #561 fence refuses any head whose
   workflow set differs from base.
+- **The audit ledger's hash chain is a pure module with named divergences
+  (#47)**: `lares/audit.py` builds a row from `(seq, tenant_id, event_type,
+  actor, payload_json, created_at)`, hashes `prev_hash || canonical_json(...)`
+  with sha256, and verifies a range. A missing `seq` is `gap`, a predecessor
+  that does not name the prior row is `orphan`, and a recomputed hash that
+  differs is `hash_mismatch`; the first divergence carries its exact `seq`.
+  Per-tenant chains interleave in one global sequence, and a mid-chain range is
+  anchored either explicitly or by `allow_truncated_head`. Storage, the
+  migration, the export bundle, and the CLI land in the stacked slices; nothing
+  appends yet.
 
 - **A turn is assembled from one token budget instead of a character cap
   (#23)**: `LARES_CONTEXT_BUDGET_TOKENS` sets one budget for the whole
