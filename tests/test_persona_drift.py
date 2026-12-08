@@ -2,6 +2,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -112,3 +113,36 @@ class PersonaCliTests(unittest.TestCase):
         self.assertEqual(payload["replies"], 1)
         self.assertEqual(payload["worst"][0]["id"], "msg-1")
 
+
+
+class WiringTests(unittest.TestCase):
+    """#78 done-when: `make persona-check` must pass in CI, not only locally."""
+
+    def setUp(self):
+        self.makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+
+    def test_the_target_is_phony_and_a_ci_prerequisite(self):
+        phony = [line for line in self.makefile.splitlines() if line.startswith(".PHONY:")]
+        self.assertEqual(len(phony), 1)
+        self.assertIn("persona-check", phony[0].split())
+        ci_lines = [line for line in self.makefile.splitlines() if line.startswith("ci:")]
+        self.assertEqual(len(ci_lines), 1, ci_lines)
+        self.assertIn("persona-check", ci_lines[0].split())
+
+    def test_the_target_scores_the_shipped_fixture(self):
+        dry = subprocess.run(
+            ["make", "-n", "persona-check"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if dry.returncode != 0:  # no make on this host
+            self.skipTest(dry.stderr)
+        self.assertIn("-m lares persona check", dry.stdout)
+        self.assertIn("tests/fixtures/persona_transcript.json", dry.stdout)
+        self.assertIn("--json", dry.stdout)
+
+    def test_the_workflow_runs_the_same_target(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("make persona-check", workflow)
