@@ -262,6 +262,21 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     if cases_path and suite != "adversarial":
         print("error: --cases <path> requires --suite adversarial", file=sys.stderr)
         return 2
+    if getattr(args, "mode", None) == "security":
+        from .redteam import DEFAULT_FIXTURE, format_redteam, run_redteam
+
+        try:
+            report = run_redteam(getattr(args, "fixture", None) or DEFAULT_FIXTURE)
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_redteam(report))
+        return 0 if report["passed"] else 1
     if suite == "adversarial":
         from .adversarial import format_suite, load_cases, run_adversarial_suite
 
@@ -2711,8 +2726,18 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument(
         "mode",
         nargs="?",
-        choices=["calibrate", "all", "verify", "leaderboard", "gate"],
+        choices=["calibrate", "all", "verify", "leaderboard", "gate", "security"],
         default=None,
+    )
+    bench_parser.add_argument(
+        "--redteam",
+        action="store_true",
+        help="bench security: run the committed prompt-injection corpus",
+    )
+    bench_parser.add_argument(
+        "--fixture",
+        default=None,
+        help="bench security: JSONL corpus path (default: tests/fixtures/redteam.jsonl)",
     )
     bench_parser.add_argument("report", nargs="?", default=None)
     bench_parser.add_argument("--baseline", default=None)

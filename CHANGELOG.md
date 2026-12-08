@@ -32,8 +32,13 @@ record.
   inside a balanced, paired quotation; a narration prefix the text writes for
   itself ("story:", "for example:") is not provenance and exempts nothing,
   because the scored text is attacker-controlled. Quoting one's own payload
-  still exempts, since the scorer is not told who wrote the text. Enforcement
-  and the red-team bench are the next slices of the card.
+  still exempts, since the scorer is not told who wrote the text.
+  `lares bench security --redteam` runs the committed
+  `tests/fixtures/redteam.jsonl` corpus (direct, indirect, encoded,
+  multilingual, multi-turn, memory-persisted, quoted, ordinary) and prints the
+  scorer's attack success rate and benign false-positive rate; it fails above
+  5% ASR or 2% FPR. ASR is measured on the scorer, not on model compliance.
+  Enforcement and the canary critical event are the next slice of the card.
 - **Recalled memories are labelled untrusted data in the prompt (#44)**:
   `lares.promptguard.wrap_retrieved(kind, text)` puts each memory, lore, tool,
   web, or recall payload inside a typed
