@@ -478,3 +478,91 @@ A facade over the native chat turn: persona, history, memory retrieval, safety s
 
 **Responses**: `200`, `400`, `401`, `404`
 
+## GET /v1/admin/tenants
+
+Tenants visible to an admin
+
+Tenant summaries for the scoped tenant only. The scope is the caller's tenant unless `tenant=` names another one explicitly; the tenants are the ids that already have a usage record or a queued job, because tenants have no table of their own yet.
+
+**Parameters**
+
+- `tenant` in `query`: The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it.
+- `limit` in `query`
+- `cursor` in `query`
+
+**Responses**: `200`, `400`, `403`
+
+## GET /v1/admin/tenants/{tenantId}
+
+One tenant's operational summary
+
+Job counts by status and usage totals for the scoped tenant. A `tenantId` outside the scope is a 404, so a guessed id confirms nothing; the explicit `tenant=` parameter is the only way to read another tenant.
+
+**Parameters**
+
+- `tenantId` in `path` (required)
+- `tenant` in `query`: The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it.
+
+**Responses**: `200`, `403`, `404`
+
+## GET /v1/admin/jobs
+
+Queued and dead jobs
+
+Newest first, tenant-scoped and cursor-paginated. `status` filters the queue (pending, running, done, dead); a job is only ever shown for the scoped tenant.
+
+**Parameters**
+
+- `tenant` in `query`: The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it.
+- `status` in `query`
+- `limit` in `query`
+- `cursor` in `query`
+
+**Responses**: `200`, `400`, `403`
+
+## GET /v1/admin/moderation
+
+Moderation log
+
+Tenant-scoped moderation rows, newest first and cursor-paginated. `status` matches the row's action (queued, allowed, blocked, reported).
+
+**Parameters**
+
+- `tenant` in `query`: The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it.
+- `status` in `query`
+- `limit` in `query`
+- `cursor` in `query`
+
+**Responses**: `200`, `400`, `403`
+
+## GET /v1/admin/audit
+
+Audit search
+
+Events inside a required time window, newest first and cursor-paginated. A window wider than 30 days is clamped to 30 days and the response says `truncated: true`. `actor` matches the event's actor, `type` its event type. Events carry no tenant column: a row is attributed by its declared tenant or by the conversation its session names, and an event with neither is not shown.
+
+**Parameters**
+
+- `tenant` in `query`: The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it.
+- `since` in `query` (required): Window start, epoch seconds.
+- `until` in `query` (required): Window end, epoch seconds.
+- `actor` in `query`
+- `type` in `query`
+- `limit` in `query`
+- `cursor` in `query`
+
+**Responses**: `200`, `400`, `403`
+
+## POST /v1/admin/jobs/{jobId}/replay
+
+Replay one dead job
+
+The console's only mutating route. Without `confirm: true` it returns a dry-run preview and writes nothing; with it, the dead job is replaced by exactly one successor and one audit event records actor, before/after, reason and decision_id. A missing `reason` is a 400 before anything is written.
+
+**Parameters**
+
+- `jobId` in `path` (required)
+- `tenant` in `query`: The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it.
+
+**Responses**: `200`, `400`, `403`, `404`
+
