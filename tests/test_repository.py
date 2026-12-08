@@ -59,6 +59,27 @@ class RepositoryContract:
         self.repo.delete_embeddings(["mem_1"])
         self.assertEqual(self.repo.get_embeddings(["mem_1"]), {})
 
+    def test_save_memory_if_present_updates_but_never_inserts(self):
+        """#606: a tombstone write must not resurrect a relic an erase removed."""
+
+        memory = new_memory("fact", "a ledger line", branch_id="main")
+        self.assertFalse(self.repo.save_memory_if_present(memory))
+        self.assertIsNone(self.repo.get_memory(memory.id, tenant_id=None))
+
+        self.repo.save_memory(memory)
+        memory.status = "tombstoned"
+        memory.meta["tombstone_reason"] = "branch rollback"
+        self.assertTrue(self.repo.save_memory_if_present(memory))
+        stored = self.repo.get_memory(memory.id, tenant_id=None)
+        self.assertEqual(stored.status, "tombstoned")
+        self.assertEqual(stored.meta["tombstone_reason"], "branch rollback")
+
+        self.repo.delete_memory(memory.id)
+        memory.status = "active"
+        memory.meta.pop("tombstone_reason", None)
+        self.assertFalse(self.repo.save_memory_if_present(memory))
+        self.assertIsNone(self.repo.get_memory(memory.id, tenant_id=None))
+
     def test_embedding_write_rejects_dim_mismatch(self):
         self.repo.save_memory(new_memory("fact", "dim", id="mem_dim_a"))
         self.repo.save_memory(new_memory("fact", "dim", id="mem_dim_b"))

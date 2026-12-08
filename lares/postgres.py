@@ -21,7 +21,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest
@@ -1162,76 +1162,108 @@ class PostgresRepository(SqliteRepository):
         return [self._message_from_row(row) for row in rows]
 
     # ---------------------------------------------------------------- memories
+    # One column order for both the upsert and the conditional update below:
+    # they write the same row, so they must not drift apart (#606).
+    MEMORY_COLUMNS: Tuple[str, ...] = (
+        "id",
+        "kind",
+        "text",
+        "importance",
+        "confidence",
+        "created_at",
+        "last_accessed_at",
+        "last_decayed_at",
+        "branch_id",
+        "source_turn",
+        "source_id",
+        "status",
+        "keywords",
+        "parent_id",
+        "meta",
+        "character_id",
+        "user_id",
+        "event_time",
+        "valid_from",
+        "valid_to",
+        "superseded_by",
+        "temporal_confidence",
+        "tombstoned_at",
+        "scope",
+        "scope_id",
+        "source_trust",
+        "provenance_ref",
+    )
+
+    def _memory_values(self, memory: Memory) -> Tuple[Any, ...]:
+        return (
+            memory.id,
+            memory.kind,
+            memory.text,
+            float(memory.importance),
+            float(memory.confidence),
+            float(memory.created_at),
+            float(memory.last_accessed_at),
+            float(memory.last_decayed_at),
+            memory.branch_id,
+            int(memory.source_turn),
+            memory.source_id,
+            memory.status,
+            json.dumps(memory.keywords, ensure_ascii=False),
+            memory.parent_id,
+            json.dumps(memory.meta, ensure_ascii=False),
+            memory.meta.get("character_id"),
+            memory.meta.get("user_id"),
+            None if memory.event_time is None else float(memory.event_time),
+            float(memory.valid_from),
+            None if memory.valid_to is None else float(memory.valid_to),
+            memory.superseded_by,
+            float(memory.temporal_confidence),
+            None if memory.tombstoned_at is None else float(memory.tombstoned_at),
+            memory_scope(memory),
+            str(memory_scope_id(memory) or ""),
+            memory_trust_tier(memory),
+            (
+                None
+                if memory.meta.get("provenance_ref") is None
+                else str(memory.meta.get("provenance_ref"))
+            ),
+        )
+
     def save_memory(
         self, memory: Memory, *, require_evidence: bool = False
     ) -> None:
         if require_evidence:
             _assert_evidence(memory)
         self._upsert(
-            "memories",
-            (
-                "id",
-                "kind",
-                "text",
-                "importance",
-                "confidence",
-                "created_at",
-                "last_accessed_at",
-                "last_decayed_at",
-                "branch_id",
-                "source_turn",
-                "source_id",
-                "status",
-                "keywords",
-                "parent_id",
-                "meta",
-                "character_id",
-                "user_id",
-                "event_time",
-                "valid_from",
-                "valid_to",
-                "superseded_by",
-                "temporal_confidence",
-                "tombstoned_at",
-                "scope",
-                "scope_id",
-                "source_trust",
-                "provenance_ref",
-            ),
-            "id",
-            (
-                memory.id,
-                memory.kind,
-                memory.text,
-                float(memory.importance),
-                float(memory.confidence),
-                float(memory.created_at),
-                float(memory.last_accessed_at),
-                float(memory.last_decayed_at),
-                memory.branch_id,
-                int(memory.source_turn),
-                memory.source_id,
-                memory.status,
-                json.dumps(memory.keywords, ensure_ascii=False),
-                memory.parent_id,
-                json.dumps(memory.meta, ensure_ascii=False),
-                memory.meta.get("character_id"),
-                memory.meta.get("user_id"),
-                None if memory.event_time is None else float(memory.event_time),
-                float(memory.valid_from),
-                None if memory.valid_to is None else float(memory.valid_to),
-                memory.superseded_by,
-                float(memory.temporal_confidence),
-                None if memory.tombstoned_at is None else float(memory.tombstoned_at),
-                memory_scope(memory),
-                str(memory_scope_id(memory) or ""),
-                memory_trust_tier(memory),
-                (
-                    None
-                    if memory.meta.get("provenance_ref") is None
-                    else str(memory.meta.get("provenance_ref"))
-                ),
-            ),
+            "memories", self.MEMORY_COLUMNS, "id", self._memory_values(memory)
+        )
+
+    def save_memory_if_present(self, memory: Memory) -> bool:
+        """Update one relic only while the row exists; never insert it (#606).
+
+        The SQLite adapter holds a connection and checks inside its ``_lock``.
+        This one has a pool, and one ``UPDATE ... WHERE id = ?`` is already the
+        atomic pair the contract asks for: there is no separate existence check
+        for a concurrent erase to slip past, and a row an erase removed is not
+        re-inserted (the upsert in ``save_memory`` would). ``_execute_count``
+        reports the touched rows, so ``False`` means this call wrote nothing it
+        needs to undo.
+        """
+
+        columns = self.MEMORY_COLUMNS
+        assignments = ", ".join(
+            f"{column} = ?" for column in columns if column != "id"
+        )
+        params = tuple(
+            value
+            for column, value in zip(columns, self._memory_values(memory))
+            if column != "id"
+        ) + (memory.id,)
+        return (
+            self._execute_count(
+                f"UPDATE memories SET {assignments} WHERE id = ?", params
+            )
+            > 0
         )
 
     def _replace_row(

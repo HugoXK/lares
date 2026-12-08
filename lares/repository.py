@@ -1397,6 +1397,7 @@ class Repository(Protocol):
     def save_memory(
         self, memory: Memory, *, require_evidence: bool = False
     ) -> None: ...
+    def save_memory_if_present(self, memory: Memory) -> bool: ...
     def grant_share(
         self,
         *,
@@ -2045,6 +2046,21 @@ class InMemoryRepository:
         if require_evidence:
             _assert_evidence(memory)
         self.memories[memory.id] = Memory.from_dict(memory.to_dict())
+
+    def save_memory_if_present(self, memory: Memory) -> bool:
+        """Update one relic only while the row exists; never insert it (#606).
+
+        ``save_memory`` is an upsert, so a write that races an erase would put
+        the row back. The rollback undo needs to tell "I changed this row" from
+        "my write landed after the erase removed it": the return value is that
+        answer, and a ``False`` means the caller wrote nothing to undo.
+        """
+
+        with self._list_lock:
+            if memory.id not in self.memories:
+                return False
+            self.memories[memory.id] = Memory.from_dict(memory.to_dict())
+            return True
 
     def grant_share(
         self,
@@ -4860,6 +4876,25 @@ class SqliteRepository:
                 ),
             ),
         )
+
+    def save_memory_if_present(self, memory: Memory) -> bool:
+        """Update one relic only while the row exists; never insert it (#606).
+
+        ``save_memory`` is ``INSERT OR REPLACE``, so a write that races an
+        erase would put the row back. The existence check and the write share
+        ``_lock`` (an ``RLock``), so a delete on another thread cannot land
+        between them and be undone by the upsert. ``False`` means the caller
+        wrote nothing it needs to undo.
+        """
+
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT 1 FROM memories WHERE id = ?", (memory.id,)
+            ).fetchone()
+            if row is None:
+                return False
+            self.save_memory(memory)
+            return True
 
     @staticmethod
     def _memory_from_row(row: sqlite3.Row) -> Memory:
