@@ -9,7 +9,9 @@ record.
   `lares keys check` validates every `<tenant>.key` file, reports staged
   `.shredding` files, and exits 1 when a tenant that owns a character,
   conversation, or memory has no loadable key; `--no-database` checks files
-  only and `--json` emits the report. The data-tenant set comes from a new
+  only and `--json` emits the report. `lares keys shred --tenant t1 --confirm
+  t1` deletes the key and writes `tenant.key_shredded`, refusing unless the
+  tenant id is typed twice. The data-tenant set comes from a new
   `Repository.list_data_tenants()` implemented in all adapters.
 
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:

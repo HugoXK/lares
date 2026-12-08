@@ -764,6 +764,42 @@ def _keys_check(args: argparse.Namespace) -> int:
     return 1 if report["problems"] else 0
 
 
+def _keys_shred(args: argparse.Namespace) -> int:
+    """Delete a tenant's encryption key after the tenant id is typed twice."""
+
+    import json
+
+    from .config import Config
+    from .factory import build_repository
+    from .keyring import Keyring, KeyringError
+    from .tenant_keys import ShredError, shred_tenant
+
+    tenant = args.tenant
+    if not tenant:
+        print("error: --tenant is required", file=sys.stderr)
+        return 2
+    if args.confirm != tenant:
+        print("error: --confirm must repeat the tenant id exactly", file=sys.stderr)
+        return 2
+    repository = build_repository(Config.from_env())
+    try:
+        try:
+            event = shred_tenant(repository, Keyring(), tenant)
+        except (KeyringError, ShredError) as error:
+            print("error: %s" % error, file=sys.stderr)
+            return 1
+    finally:
+        repository.close()
+    if args.json:
+        print(json.dumps(event, ensure_ascii=False, sort_keys=True))
+    else:
+        print(
+            "shredded tenant=%s key_id=%s event=%s"
+            % (tenant, event["payload"]["key_id"], event["id"])
+        )
+    return 0
+
+
 def _keys(args: argparse.Namespace) -> int:
     """Mint, list, rotate and revoke scoped API keys (#283, #7).
 
@@ -788,9 +824,14 @@ def _keys(args: argparse.Namespace) -> int:
 
     if getattr(args, "action", None) == "check":
         return _keys_check(args)
+    if getattr(args, "action", None) == "shred":
+        return _keys_shred(args)
 
     if not getattr(args, "action", None):
-        print("usage: lares keys {create,list,rotate,revoke,check}", file=sys.stderr)
+        print(
+            "usage: lares keys {create,list,rotate,revoke,check,shred}",
+            file=sys.stderr,
+        )
         return 2
     if args.action in ("rotate", "revoke") and not args.prefix:
         print("error: --prefix is required", file=sys.stderr)
@@ -3485,6 +3526,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="check key files only; do not list tenants that own data",
     )
     keys_check_parser.add_argument("--json", action="store_true")
+    keys_shred_parser = keys_sub.add_parser(
+        "shred",
+        help="delete one tenant encryption key and record tenant.key_shredded",
+    )
+    keys_shred_parser.add_argument("--tenant", required=True)
+    keys_shred_parser.add_argument(
+        "--confirm",
+        required=True,
+        metavar="TENANT",
+        help="repeat --tenant exactly; typing it twice is the confirmation",
+    )
+    keys_shred_parser.add_argument("--json", action="store_true")
     for verb_parser in (
         keys_create_parser,
         keys_list_parser,
