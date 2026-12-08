@@ -89,6 +89,15 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "global effective-dated rate card keyed by model and version; no "
         "tenant, user, or subject content"
     ),
+    # #47: the tamper-evident chain is retained as evidence. A row names a
+    # tenant and an event, not a subject, and deleting one link makes every
+    # later hash fail; the chain is designed to carry event ids and hashes,
+    # never message text, so an erase has no subject content to remove here.
+    "audit_ledger": (
+        "append-only security evidence keyed by tenant and event, carrying ids "
+        "and hashes rather than subject text; deleting one link breaks every "
+        "hash that follows it (#47)"
+    ),
     "api_keys": (
         "tenant-scoped credentials keyed by tenant_id, not by a subject: there "
         "is no user column to select on, and sweep must never silently disable "
@@ -164,6 +173,13 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "outbox_consumers": (
         "offset rows ride on the envelope ids they consume; the outbox section "
         "already carries the subject's events"
+    ),
+    # #47: the ledger is security evidence, not the subject's record. The
+    # events it chains are under ``events``/``moderation``; a ledger row carries
+    # event ids and hashes, so there is no text to hand back here.
+    "audit_ledger": (
+        "append-only hash chain over security events, carrying ids and hashes; "
+        "the subject's own records are the events it chains (#47)"
     ),
     "idempotency_keys": (
         "server-side idempotency cache; no repository list API (erase still "

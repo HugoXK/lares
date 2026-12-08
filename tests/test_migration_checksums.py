@@ -97,7 +97,7 @@ class ChecksumMigrationTests(unittest.TestCase):
             "66d714440f096f580e394f5fdbde77e6c486519303adc66593e194094ae50923",
         )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 23)
+        self.assertEqual(SCHEMA_VERSION, 24)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

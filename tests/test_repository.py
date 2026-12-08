@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from lares import migrations, repository
+from lares.audit import GENESIS, verify_chain
 from lares.errors import BadRequest, EmbeddingDimensionMismatch
 from lares.lore import entries_from_card
 from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_scope
@@ -1707,6 +1708,85 @@ class RepositoryContract:
         self.assertFalse(self.repo.acquire_lease("tick", "dev-2", 10.0, now=114.0))
         self.assertTrue(self.repo.acquire_lease("tick", "dev-2", 10.0, now=115.0))
 
+    # ---- #47: the audit ledger, shared by all three adapters
+    def _audit(self, tenant="t1", **payload):
+        return self.repo.append_audit(
+            {
+                "tenant_id": tenant,
+                "event_type": "auth.failure",
+                "actor": "api",
+                "payload": payload or {"n": 1},
+            }
+        )
+
+    def test_audit_chain_is_global_and_tenant_scoped(self):
+        self._audit("t1", n=1)
+        self._audit("t2", n=2)
+        self._audit("t1", n=3)
+        rows = self.repo.iter_audit()
+        self.assertEqual([row["tenant_id"] for row in rows], ["t1", "t2", "t1"])
+        first = rows[0]["seq"]
+        self.assertEqual([row["seq"] for row in rows], [first, first + 1, first + 2])
+        report = verify_chain(rows)
+        self.assertTrue(report["ok"], report)
+        # Each tenant starts at GENESIS; t1's second row follows t1's first,
+        # even though t2's row sits between them in the global sequence.
+        self.assertEqual(rows[1]["prev_hash"], GENESIS)
+        self.assertEqual(rows[2]["prev_hash"], rows[0]["hash"])
+
+    def test_audit_range_tenant_and_limit_filters(self):
+        for number in range(4):
+            self._audit("t1", n=number)
+        last = self._audit("t2", n=9)
+        first = self.repo.iter_audit()[0]["seq"]
+        self.assertEqual(
+            [row["seq"] for row in self.repo.iter_audit(first + 1, first + 3)],
+            [first + 1, first + 2, first + 3],
+        )
+        self.assertEqual(
+            [row["seq"] for row in self.repo.iter_audit(tenant_id="t2")],
+            [last["seq"]],
+        )
+        self.assertEqual(len(self.repo.iter_audit(limit=2)), 2)
+
+    def test_audit_rejects_an_entry_without_identity_or_object_payload(self):
+        for entry in (
+            {"tenant_id": "", "event_type": "e", "actor": "a", "payload": {}},
+            {"tenant_id": "t", "event_type": "", "actor": "a", "payload": {}},
+            {"tenant_id": "t", "event_type": "e", "actor": "", "payload": {}},
+            {"tenant_id": "t", "event_type": "e", "actor": "a", "payload": []},
+        ):
+            with self.assertRaises(BadRequest, msg=repr(entry)):
+                self.repo.append_audit(entry)
+        self.assertEqual(self.repo.iter_audit(), [])
+
+    def test_prune_events_leaves_the_audit_ledger(self):
+        self._audit("t1")
+        self.repo.append_event({"type": "x", "payload": {}, "created_at": 1.0})
+        self.repo.prune_events(1e12)
+        self.assertEqual(len(self.repo.iter_audit()), 1)
+
+    def test_concurrent_audit_appends_do_not_fork(self):
+        errors = []
+
+        def worker(index):
+            try:
+                for number in range(5):
+                    self._audit("t1", worker=index, n=number)
+            except BaseException as error:  # pragma: no cover - failure path
+                errors.append(error)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        rows = self.repo.iter_audit()
+        self.assertEqual(len(rows), 20)
+        self.assertEqual(len({row["seq"] for row in rows}), 20)
+        self.assertTrue(verify_chain(rows)["ok"], verify_chain(rows))
+
 
 class ShareContract:
     """The share API, asserted for every adapter that claims to store it.
@@ -3070,7 +3150,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "named leases"),
+            (migrations.SCHEMA_VERSION, "audit ledger"),
         )
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"

@@ -384,7 +384,7 @@ TRUNCATE_TABLES = (
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
-    "queue_tenants, lore_entries, memory_shares, leases"
+    "queue_tenants, lore_entries, memory_shares, leases, audit_ledger"
 )
 
 
@@ -842,6 +842,17 @@ class PostgresRepository(SqliteRepository):
         with self._lock:
             with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
+
+    def _audit_serialize(self, tenant_id: str) -> None:
+        """Serialise a tenant's ledger appends with an advisory transaction lock.
+
+        A ``SELECT ... FOR UPDATE`` on the tenant tail cannot lock a row that
+        does not exist, so a tenant's first two concurrent appends would both
+        read :data:`GENESIS` and fork. ``pg_advisory_xact_lock`` is held to the
+        end of the transaction and released even when the insert fails.
+        """
+
+        self._execute("SELECT pg_advisory_xact_lock(hashtext(?))", (tenant_id,))
 
     def _execute_count(self, sql: str, params: Sequence[Any] = ()) -> int:
         with self._lock:

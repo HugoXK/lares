@@ -650,6 +650,39 @@ POSTGRES_V23_LEASES = (
     " expires_at DOUBLE PRECISION NOT NULL)",
 )
 
+# #47 (P44): the tamper-evident audit chain. ``seq`` is the adapter's global
+# identity and the hash binds it, so the store allocates it under the same
+# serialised step that reads the tenant tail. The index serves the tail read
+# (``tenant_id`` newest first) and a tenant-scoped range export.
+MIGRATION_V24_AUDIT = ";".join(
+    (
+        "CREATE TABLE IF NOT EXISTS audit_ledger ("
+        "seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " tenant_id TEXT NOT NULL,"
+        " event_type TEXT NOT NULL,"
+        " actor TEXT NOT NULL,"
+        " payload_json TEXT NOT NULL,"
+        " prev_hash TEXT NOT NULL,"
+        " hash TEXT NOT NULL,"
+        " created_at REAL NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS audit_ledger_tenant_seq "
+        "ON audit_ledger (tenant_id, seq)",
+    )
+)
+POSTGRES_V24_AUDIT = (
+    "CREATE TABLE IF NOT EXISTS audit_ledger ("
+    " seq BIGSERIAL PRIMARY KEY,"
+    " tenant_id TEXT NOT NULL,"
+    " event_type TEXT NOT NULL,"
+    " actor TEXT NOT NULL,"
+    " payload_json TEXT NOT NULL,"
+    " prev_hash TEXT NOT NULL,"
+    " hash TEXT NOT NULL,"
+    " created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS audit_ledger_tenant_seq "
+    "ON audit_ledger (tenant_id, seq)",
+)
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1462,7 +1495,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1601,6 +1634,12 @@ STEPS: Tuple[Migration, ...] = (
         "named leases",
         MIGRATION_V23_LEASES,
         POSTGRES_V23_LEASES,
+    ),
+    Migration(
+        24,
+        "audit ledger",
+        (MIGRATION_V24_AUDIT,),
+        POSTGRES_V24_AUDIT,
     ),
 )
 
