@@ -80,6 +80,7 @@ Lares — agent-native companions that remember.
 - `--min-recall`: memory suite: minimum single-hop recall@5 (0..1)
 - `--threshold`
 - `--min-kappa`
+- `--allow-thin`: calibrate: accept a corpus below the 300-row / 60-per-dimension floor (for small-sample fixtures, not for certifying a judge)
 - `--holdout`: withhold this fraction of id-bearing benchmark cases (adversarial, multilingual, memory)
 - `--seed`: world/partition seed: the memory suite's world, or the holdout partition (required with --holdout)
 
