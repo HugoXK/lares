@@ -1,0 +1,53 @@
+name: Merge gate fence
+
+# #550: `.github/workflows/merge-gate.yml` runs on `pull_request`, where the
+# platform supplies the workflow body the pull request ships. A head that keeps
+# the `merge-gate` job name and replaces the steps with `run: exit 0` therefore
+# reports the required context green while `scripts/merge_gate.py` never runs.
+#
+# This workflow is the same comparison from the other side of the fence:
+# `pull_request_target` runs the workflow body that exists on the **base**
+# branch, so a pull request cannot edit the thing that inspects it. It compares
+# `.github/workflows/merge-gate.yml` at the head with the copy at the base and,
+# when they differ, writes a failing `merge-gate` status at the head - the
+# rollup then carries a red row on the context whose green is being questioned,
+# and `gh pr checks` reports it, so the merge path refuses.
+#
+# A head that does not touch the gate gets one `FENCE OK` line and no status:
+# on every ordinary pull request this workflow is invisible.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  # The refusal is a status at the head, and that is the only write here.
+  statuses: write
+
+concurrency:
+  group: merge-gate-fence-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  merge-gate-fence:
+    name: merge-gate-fence
+    # Same scope as the required job: a fork PR is not gated here either.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # pull_request_target checks out the base branch by default, so the script
+      # and the comparison it makes come from a tree no pull request can edit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse a head that redefines the gate workflow
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: >-
+          python3 scripts/merge_gate.py
+          --repo "$GITHUB_REPOSITORY"
+          --pr "${{ github.event.pull_request.number }}"
+          --fence
