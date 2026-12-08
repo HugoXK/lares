@@ -16,11 +16,24 @@ The workflow that runs this file checks it out from the pull request's
 **base commit** (``.github/workflows/merge-gate.yml``), never from the merge
 ref: that commit supplies both this file and ``.github/agent/review-policy.json``,
 so a pull request that edits the gate is still evaluated by a copy it cannot
-edit. What the base checkout does not close is the workflow body itself: a
-pull request can keep the job name and replace the job with a step that exits
-0, so the required context reports success without this file running at all.
-Closing that needs the job definition to come from a trusted ref (the ruleset
-side), which is recorded in ``docs/OPERATIONS.md`` rather than waived here.
+edit. What the base checkout cannot close is the workflow body itself: a pull
+request can keep the job name and replace the job with a step that exits 0, so
+the required context reports success without this file running at all. Two
+things here are about that (#550):
+
+* ``R0 workflow`` refuses a head whose ``merge-gate.yml`` blob differs from its
+  base, whatever clearance a comment claims — the definition of the required
+  context is never self-authorised. Changing that file is an Owner-side act.
+* ``--fence`` is the same comparison run from ``pull_request_target``
+  (``.github/workflows/merge-gate-fence.yml``), where the platform supplies the
+  workflow from the **base** branch: a pull request cannot edit the fence that
+  inspects it, and a refusal writes a failing ``merge-gate`` status at the head
+  so the merge path sees a red row instead of a green nobody earned.
+
+What no in-repo file closes is a rewrite that leaves the required context
+unreported or forges it with another name; that is the ruleset pin to
+``refs/heads/main``, which is recorded in ``docs/OPERATIONS.md`` as Owner-side
+rather than waived here.
 The tier's seat count comes from ``review-policy.json`` at the base commit
 (``MERGE_GATE_POLICY`` overrides the path); the label defaults apply when the
 file is absent.
@@ -36,16 +49,26 @@ same file names that many reviewer logins in ``reviewers``.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
+import hashlib
 import json
 import os
 import pathlib
 import re
 import sys
+import urllib.error
 import urllib.request
 
 BASE = "https://api.github.com"
 SHA = re.compile(r"^[0-9a-f]{40}$")
+# The workflow body that names and runs the required `merge-gate` context. The
+# fence compares this one file across base and head (#550).
+GATE_WORKFLOW = ".github/workflows/merge-gate.yml"
+# The context the fence posts at a head that redefines that body: the same name
+# the required check carries, so a failing row lands on the context whose green
+# is being questioned, not on a parallel name nobody reads.
+FENCE_CONTEXT = "merge-gate"
 # Two documented Owner-row forms: the delegated one and the canonical §11.16 one.
 OWNER_ROW = re.compile(r"^Owner approval — ([0-9a-f]{40})(?: — by | at )")
 # Only an explicit clearance clears a sensitive area. "Security: BLOCKED",
@@ -176,7 +199,8 @@ def rest_fetcher(token):
     """A function ``path -> payload`` that follows ``Link: rel="next"``."""
 
     def fetch(path):
-        url = f"{BASE}{path}?per_page=100"
+        separator = "&" if "?" in path else "?"
+        url = f"{BASE}{path}{separator}per_page=100"
         payload, link = http_json(url, token)
         if not isinstance(payload, list):
             return payload
@@ -188,6 +212,152 @@ def rest_fetcher(token):
         return items
 
     return fetch
+
+
+def rest_poster(token):
+    """A function ``(path, payload) -> response`` for the one write the fence makes."""
+
+    def post(path, payload):
+        request = urllib.request.Request(
+            f"{BASE}{path}",
+            data=json.dumps(payload).encode(),
+            method="POST",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "lares-merge-gate",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+
+    return post
+
+
+def short(sha):
+    """A sha prefix for a printed line; ``unknown`` never reads as a real value."""
+    return sha[:12] if isinstance(sha, str) and SHA.fullmatch(sha) else "unknown"
+
+
+def workflow_digest(fetch, repo, ref):
+    """The sha256 of the gate workflow body at ``ref``, or ``None`` when unreadable.
+
+    ``None`` is "cannot read it", never "same as the other side": a deleted
+    file, a directory, a symlink, an unreadable blob and an all-empty body all
+    land here, and every caller refuses on it, because that is the state a
+    rewrite leaves behind (#550).
+    """
+    if not isinstance(ref, str) or not SHA.fullmatch(ref):
+        return None
+    try:
+        payload = fetch(f"/repos/{repo}/contents/{GATE_WORKFLOW}?ref={ref}")
+    except urllib.error.HTTPError as exc:
+        # 404 is the honest "the file is not there"; anything else is a read
+        # failure and belongs to the caller, not to this comparison.
+        if exc.code == 404:
+            return None
+        raise
+    if not isinstance(payload, dict) or payload.get("type") != "file":
+        return None
+    content = payload.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return None
+    try:
+        raw = base64.b64decode(content, validate=False)
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def gate_workflow_bodies(fetch, repo, pr):
+    """``(base_digest, head_digest, base_sha, head_sha)`` for the gate workflow."""
+    pr = pr if isinstance(pr, dict) else {}
+    head = (pr.get("head") or {}).get("sha") if isinstance(pr.get("head"), dict) else None
+    base = (pr.get("base") or {}).get("sha") if isinstance(pr.get("base"), dict) else None
+    return workflow_digest(fetch, repo, base), workflow_digest(fetch, repo, head), base, head
+
+
+def workflow_trust_row(fetch, repo, pr):
+    """R0: a head that redefines the gate workflow is not certifiable, ever.
+
+    The required ``merge-gate`` context is named by the workflow body that runs
+    it, so a pull request that rewrites that body can report the context green
+    while this file never runs (#550, PoC #548). A ``Security:`` clearance is
+    not enough to authorise that: the reply is a comment any account with write
+    access can post, including the pull request's own author, so the definition
+    of the gate would still be self-authorised. The gate therefore refuses a
+    head whose body differs from its base, and the workflow file is changed by
+    the Owner-side path instead (a direct commit on ``main``, or the ruleset pin
+    that makes the job definition come from ``refs/heads/main``).
+    """
+    base_digest, head_digest, base, head = gate_workflow_bodies(fetch, repo, pr)
+    where = f"{GATE_WORKFLOW} (base {short(base)}, head {short(head)})"
+    if base_digest is None:
+        return (False, "R0 workflow", f"{where}: cannot read the base body — refusing")
+    if head_digest is None:
+        return (False, "R0 workflow", f"{where}: the head has no readable body — refusing")
+    if head_digest != base_digest:
+        return (
+            False,
+            "R0 workflow",
+            f"{where}: the head body differs from base (base sha256 {base_digest}, "
+            f"head sha256 {head_digest}) — a head cannot certify its own gate",
+        )
+    return (True, "R0 workflow", f"{where}: body identical to base (sha256 {head_digest})")
+
+
+def fence(fetch, repo, number, post=None, target_url=None):
+    """Refuse a head that redefines the gate workflow, from a body it cannot edit.
+
+    Runs from ``pull_request_target``, where the platform supplies the workflow
+    from the **base** branch: the pull request cannot edit the fence that
+    inspects it, which is the one thing the ``pull_request`` job cannot say about
+    itself. A head that keeps the ``merge-gate`` job name and replaces the body
+    with ``run: exit 0`` still produces that context green, so the fence writes a
+    **failing** ``merge-gate`` status at the head: the rollup then carries a red
+    row on that context, and a merge path that reads check runs refuses instead of
+    certifying a gate that never executed.
+
+    A head whose body is identical posts nothing at all and prints one ``FENCE
+    OK`` line: on a pull request that does not touch the gate the fence is
+    invisible, which is the behaviour this card requires to stay exactly as it
+    is. An unreadable *base* body is not a refusal either - main carries it, so
+    an unreadable one is this run's problem, and the fence must never red a head
+    it could not read for a reason the head did not cause.
+    """
+    pr = fetch(f"/repos/{repo}/pulls/{number}")
+    base_digest, head_digest, base, head = gate_workflow_bodies(fetch, repo, pr)
+    if base_digest is None:
+        return False, [f"FENCE ERROR: cannot read {GATE_WORKFLOW} at base {short(base)} "
+                       f"— no status written, nothing to compare against"]
+    if head_digest == base_digest:
+        return True, [f"FENCE OK: {GATE_WORKFLOW} at {short(head)} is identical to base "
+                      f"{short(base)} (sha256 {head_digest})"]
+    detail = (f"{GATE_WORKFLOW} at {short(head)} is absent or unreadable"
+              if head_digest is None else
+              f"{GATE_WORKFLOW} at {short(head)} differs from base {short(base)} "
+              f"(base sha256 {base_digest}, head sha256 {head_digest})")
+    lines = [f"FENCE REFUSE: {detail}",
+             f"FENCE REFUSE: the `{FENCE_CONTEXT}` context at this head cannot be certified"]
+    description = (f"gate workflow body at this head differs from base — the {FENCE_CONTEXT} "
+                   f"context is not trustworthy (#550)")[:140]
+    if isinstance(head, str) and SHA.fullmatch(head):
+        if post is None:
+            lines.append("FENCE STATUS: no writer configured — no status posted")
+        else:
+            try:
+                post(f"/repos/{repo}/statuses/{head}", {
+                    "state": "failure",
+                    "context": FENCE_CONTEXT,
+                    "description": description,
+                    "target_url": target_url,
+                })
+                lines.append(f"FENCE STATUS: failing {FENCE_CONTEXT} status posted at {short(head)}")
+            except Exception as exc:  # noqa: BLE001 - the refusal is already printed
+                lines.append(f"FENCE STATUS: post failed ({type(exc).__name__}: {exc})")
+    return False, lines
 
 
 def collect(fetch, repo, number):
@@ -574,12 +744,19 @@ def evaluate(pr, commit, reviews, comments, files, policy=None):
     return out
 
 
-def main(argv=None, fetcher=None):
+def main(argv=None, fetcher=None, poster=None):
     parser = argparse.ArgumentParser(description="Evaluate the five merge-gate rules.")
     parser.add_argument("--repo", required=True, help="owner/name")
     parser.add_argument("--pr", required=True, type=int)
     parser.add_argument("--policy", help=f"review-policy.json path (default {POLICY_DEFAULT})")
+    parser.add_argument(
+        "--fence",
+        action="store_true",
+        help="refuse a head whose gate workflow body differs from its base (#550)",
+    )
     args = parser.parse_args(argv)
+    if args.fence:
+        return _fence(args, fetcher, poster)
     try:
         fetch = fetcher
         if fetch is None:
@@ -592,6 +769,7 @@ def main(argv=None, fetcher=None):
         pr, commit, reviews, comments, files = collect(fetch, args.repo, args.pr)
         results = evaluate(pr, commit, reviews, comments, files, policy)
         head = pr["head"]["sha"]
+        trust = workflow_trust_row(fetch, args.repo, pr)
     except ConfigError as exc:
         print(f"FAIL R0 config: {exc}")
         print("MERGE-GATE FAIL at unknown (config)")
@@ -604,11 +782,38 @@ def main(argv=None, fetcher=None):
         print(f"FAIL R0 api: {type(exc).__name__}: {exc}")
         print(f"MERGE-GATE FAIL at unknown ({type(exc).__name__})")
         return 1
-    for ok, rule, reason in results:
+    for ok, rule, reason in [trust] + results:
         print(f"{'PASS' if ok else 'FAIL'} {rule}: {reason}")
-    passed = all(ok for ok, _, _ in results)
+    passed = all(ok for ok, _, _ in [trust] + results)
     print(f"MERGE-GATE {'PASS' if passed else 'FAIL'} at {head}")
     return 0 if passed else 1
+
+
+def _fence(args, fetcher, poster):
+    """The ``--fence`` mode: one ref-level comparison, no five-rule evaluation."""
+    try:
+        fetch = fetcher
+        token = os.environ.get("GITHUB_TOKEN")
+        if fetch is None:
+            if not token:
+                raise ConfigError("GITHUB_TOKEN is not set")
+            fetch = rest_fetcher(token)
+        write = poster
+        if write is None and token:
+            write = rest_poster(token)
+        run_id = os.environ.get("GITHUB_RUN_ID", "")
+        target = (f"https://github.com/{args.repo}/actions/runs/{run_id}"
+                  if run_id.isdigit() else None)
+        ok, lines = fence(fetch, args.repo, args.pr, write, target)
+    except ConfigError as exc:
+        print(f"FENCE ERROR: {exc}")
+        return 0
+    except Exception as exc:  # noqa: BLE001 - the fence must never red a head it could not read
+        print(f"FENCE ERROR: {type(exc).__name__}: {exc}")
+        return 0
+    for line in lines:
+        print(line)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

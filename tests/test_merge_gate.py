@@ -1,20 +1,27 @@
 """#351 merge-gate rules: five checks, no network (the fetcher is injected)."""
 
+import base64
 import contextlib
 import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 from scripts.merge_gate import TRUST_ROOT, collect, evaluate, load_policy, main, security_state
 
 HEAD = "a" * 40
 OTHER = "b" * 40
+# The pull request's base commit: the side of the comparison a head cannot move.
+BASE_SHA = "c" * 40
+GATE_WORKFLOW = ".github/workflows/merge-gate.yml"
+GATE_BODY = b"name: Merge gate\njobs:\n  merge-gate:\n    name: merge-gate\n"
 T3 = ("risk:T3", "state:merge-ready")
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -31,13 +38,25 @@ def comment(body, at="2026-01-01T00:00:00Z", login="owner", assoc="OWNER"):
             "user": {"login": login}, "author_association": assoc}
 
 
+def contents(body):
+    """A ``contents`` API payload for one file, base64 as the API returns it."""
+    return {"type": "file", "encoding": "base64",
+            "content": base64.b64encode(body).decode()}
+
+
+def contents_path(ref, path=GATE_WORKFLOW):
+    return f"/repos/o/r/contents/{path}?ref={ref}"
+
+
 def payloads(labels=(), reviews=(), comments=(), draft=False, merged=False,
-             head_at="2026-01-01T00:00:00Z", files=(), changed_files=None):
+             head_at="2026-01-01T00:00:00Z", files=(), changed_files=None,
+             base_body=GATE_BODY, head_body=GATE_BODY):
     if changed_files is None:
         changed_files = len(files)
     return {
         "/repos/o/r/pulls/7": {
             "head": {"sha": HEAD},
+            "base": {"sha": BASE_SHA},
             "labels": [{"name": n} for n in labels],
             "draft": draft,
             "merged": merged,
@@ -50,6 +69,8 @@ def payloads(labels=(), reviews=(), comments=(), draft=False, merged=False,
         "/repos/o/r/pulls/7/reviews": list(reviews),
         "/repos/o/r/issues/7/comments": list(comments),
         "/repos/o/r/pulls/7/files": list(files),
+        contents_path(BASE_SHA): contents(base_body),
+        contents_path(HEAD): contents(head_body),
     }
 
 
@@ -954,8 +975,15 @@ class TrustRootTests(unittest.TestCase):
                 self.assertIn("trust root", self.r2(result)[2])
 
     def test_each_trust_path_passes_with_a_head_bound_clearance(self):
+        # #550: the workflow that names the required context is no longer one of
+        # them. A clearance is a comment, and any account with write access can
+        # post one, including the pull request's own author; the definition of
+        # the gate is therefore not self-authorisable and R0 refuses it outright
+        # (GateWorkflowFenceTests pins that). The other two paths stay on the
+        # #532 route: they are read from the base checkout, so a clearance is a
+        # second pair of eyes rather than the only lock.
         clearance = comment(f"Security: no blocker at {HEAD}", login="sec", assoc="MEMBER")
-        for path in TRUST_PATHS:
+        for path in sorted(set(TRUST_PATHS) - {GATE_WORKFLOW}):
             with self.subTest(path=path):
                 rc, out = run_main(labels=TRUST_LABELS, files=touched(path),
                                    reviews=[review("alice", "APPROVED")],
@@ -1043,6 +1071,201 @@ class T3SeatsReviewerTests(unittest.TestCase):
     def test_the_shipped_policy_still_loads(self):
         policy = load_policy(str(ROOT / ".github/agent/review-policy.json"), required=True)
         self.assertEqual(policy["t3Seats"], 1)
+
+
+class GateWorkflowFenceTests(unittest.TestCase):
+    """#550: a head cannot certify a gate workflow body it rewrote.
+
+    PoC #548 kept the `merge-gate` job name and replaced the steps with a single
+    `echo`, and the required context still reported success while
+    `scripts/merge_gate.py` never ran. Two things close that: `R0 workflow`
+    refuses such a head whenever the gate runs, and `--fence` runs the same
+    comparison from `pull_request_target`, where the workflow body comes from the
+    base branch, and writes a failing `merge-gate` status at the head.
+    """
+
+    forged = GATE_BODY + b"      - run: echo merge-gate: green\n"
+
+    def run_fence(self, post=None, fetcher=None, **kwargs):
+        data = payloads(**kwargs)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--repo", "o/r", "--pr", "7", "--fence"],
+                      fetcher=fetcher or (lambda path: data[path]), poster=post)
+        return rc, out.getvalue()
+
+    def test_a_head_that_redefines_the_gate_workflow_is_refused(self):
+        rc, out = run_main(labels=("risk:T2", "state:merge-ready"),
+                           reviews=[review("alice", "APPROVED")],
+                           head_body=self.forged)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL R0 workflow:", out)
+        self.assertIn("the head body differs from base", out)
+        self.assertIn("a head cannot certify its own gate", out)
+        self.assertEqual(out.strip().splitlines()[-1], f"MERGE-GATE FAIL at {HEAD}")
+
+    def test_a_head_that_does_not_touch_the_gate_still_passes(self):
+        # The control the card asks for: an identical blob behaves as today.
+        rc, out = run_main(labels=("risk:T2", "state:merge-ready"),
+                           reviews=[review("alice", "APPROVED")])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS R0 workflow:", out)
+        self.assertIn("body identical to base", out)
+
+    def test_a_security_clearance_does_not_authorise_the_rewrite(self):
+        # #550 overrides the #532 route for this one path: a clearance is a
+        # comment the author's own account can post.
+        clearance = comment(f"Security: no blocker at {HEAD}", login="sec", assoc="MEMBER")
+        rc, out = run_main(labels=TRUST_LABELS, files=touched(GATE_WORKFLOW),
+                           reviews=[review("alice", "APPROVED")],
+                           comments=[clearance], head_body=self.forged)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("PASS R2 security: explicit Security: clearance", out)
+        self.assertIn("FAIL R0 workflow:", out)
+
+    def test_a_head_with_no_gate_workflow_fails_closed(self):
+        def fetch(path):
+            if path == contents_path(HEAD):
+                raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
+            return payloads()[path]
+
+        rc, out = self.run_fence(fetcher=fetch)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FENCE REFUSE:", out)
+        self.assertIn("is absent or unreadable", out)
+
+    def test_the_fence_refuses_and_posts_a_failing_status_at_the_head(self):
+        posted = []
+        rc, out = self.run_fence(post=lambda path, body: posted.append((path, body)),
+                                 head_body=self.forged)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FENCE REFUSE:", out)
+        self.assertIn("differs from base", out)
+        self.assertEqual(len(posted), 1)
+        path, body = posted[0]
+        self.assertEqual(path, f"/repos/o/r/statuses/{HEAD}")
+        self.assertEqual(body["state"], "failure")
+        self.assertEqual(body["context"], "merge-gate")
+        self.assertIn("gate workflow body", body["description"])
+        self.assertLessEqual(len(body["description"]), 140)
+        self.assertIn(f"failing merge-gate status posted at {HEAD[:12]}", out)
+
+    def test_the_fence_writes_nothing_for_a_head_that_does_not_touch_the_gate(self):
+        posted = []
+        rc, out = self.run_fence(post=lambda path, body: posted.append((path, body)))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("FENCE OK:", out)
+        self.assertEqual(posted, [])
+
+    def test_an_unreadable_base_body_is_a_fence_error_not_a_refusal(self):
+        # main carries the base body: an unreadable one is this run's problem, so
+        # the fence reports it and writes no status instead of reddening a head
+        # for a reason the head did not cause.
+        def fetch(path):
+            if path == contents_path(BASE_SHA):
+                raise urllib.error.HTTPError(path, 500, "boom", None, None)
+            return payloads()[path]
+
+        posted = []
+        rc, out = self.run_fence(post=lambda path, body: posted.append((path, body)),
+                                 fetcher=fetch)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("FENCE ERROR:", out)
+        self.assertEqual(posted, [])
+
+    def test_a_failed_status_post_still_prints_the_refusal(self):
+        def post(path, body):
+            raise RuntimeError("403 Resource not accessible by integration")
+
+        rc, out = self.run_fence(post=post, head_body=self.forged)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FENCE REFUSE:", out)
+        self.assertIn("FENCE STATUS: post failed (RuntimeError:", out)
+
+    def test_the_verdict_reads_the_head_definition_and_never_the_run_history(self):
+        # The run-selection rule, as code: a stale red row or a stale green row
+        # at a head cannot move this verdict either way, because nothing here
+        # reads runs - the head's own definition is the whole input. A consumer
+        # that reads check runs must apply the same rule per context per head.
+        def fetch(path):
+            lowered = path.lower()
+            self.assertNotIn("/check-runs", lowered)
+            self.assertNotIn("/actions/runs", lowered)
+            return payloads(head_body=self.forged)[path]
+
+        rc, out = self.run_fence(fetcher=fetch)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FENCE REFUSE:", out)
+
+
+class GateFenceWorkflowTests(unittest.TestCase):
+    """The fence is only worth anything if it runs the body the PR cannot edit."""
+
+    PATH = ROOT / ".github/workflows/merge-gate-fence.yml"
+
+    def text(self):
+        return self.PATH.read_text(encoding="utf-8")
+
+    def live(self):
+        """The workflow without comments or blank lines.
+
+        A commented-out trigger or permission is not an input, so a structural
+        assertion has to read the live lines: PyYAML is not a dependency of the
+        project, and this file has to be pinned in both worlds.
+        """
+        return "\n".join(
+            line for line in self.text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+
+    def document(self):
+        try:
+            import yaml
+        except ImportError:
+            return None
+        return yaml.safe_load(self.text())
+
+    def test_it_runs_from_the_base_branch_and_not_from_the_pull_request(self):
+        # `pull_request_target` resolves the workflow body on the base branch:
+        # the one property that makes the fence un-editable by the hardest case.
+        doc = self.document()
+        if doc is not None:
+            self.assertIn("pull_request_target", doc[True])
+            self.assertNotIn("pull_request", doc[True])
+        else:
+            live = self.live()
+            self.assertIn("pull_request_target:", live)
+            self.assertIsNone(re.search(r"(?m)^\s+pull_request:", live))
+
+    def test_it_may_write_the_refusal_status_and_nothing_else(self):
+        doc = self.document()
+        if doc is not None:
+            self.assertEqual(doc["permissions"], {"contents": "read", "statuses": "write"})
+        else:
+            live = self.live()
+            self.assertIn("statuses: write", live)
+            self.assertIn("contents: read", live)
+            self.assertNotIn("write-all", live)
+
+    def test_it_invokes_the_fence_mode_on_the_pull_request(self):
+        doc = self.document()
+        if doc is not None:
+            steps = doc["jobs"]["merge-gate-fence"]["steps"]
+            run = [step.get("run", "") for step in steps if step.get("name")]
+            self.assertEqual(len(run), 1)
+            step = run[0]
+        else:
+            step = self.live()
+        self.assertIn("--fence", step)
+        self.assertIn("merge_gate.py", step)
+        self.assertIn("github.event.pull_request.number", step)
+
+    def test_it_never_checks_out_the_pull_request_head(self):
+        # A `pull_request_target` job that checks out the head is the classic
+        # privilege escalation: the code would run with the write token.
+        for forbidden in ("github.event.pull_request.head.sha", "github.head_ref",
+                          "refs/pull/", "merge_commit_sha"):
+            self.assertNotIn(forbidden, self.text())
 
 
 if __name__ == "__main__":
