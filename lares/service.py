@@ -4185,16 +4185,13 @@ class App:
         (#466) keeps the conversation and passes, which is right: it removes
         relics, not turns.
 
-        This check and the insert are not one store operation. The erase is
-        atomic for the rows it selects, so the surviving interleaving is an
-        append whose check passes just before the erase commits its delete and
-        whose insert lands just after; closing that needs a constraint or an
-        erase marker the store enforces, i.e. a schema change this card
-        excludes.
+        #582: the refusal is the store's answer, not a read this method takes
+        first. ``append_message_if_conversation_exists`` carries the existence
+        predicate inside the write, so an erase that commits between a check
+        and an insert has nothing left to slip between -- there is only one
+        operation to interleave with. Reading ``get_conversation`` here and
+        then appending would have moved the window, not closed it.
         """
-
-        if self.repo.get_conversation(conversation_id) is None:
-            raise ApiError(404, "not_found", "conversation not found")
 
         message = {
             "id": "msg_" + uuid.uuid4().hex[:12],
@@ -4207,7 +4204,8 @@ class App:
             "created_at": self.now(),
             "meta": dict(meta or {}),
         }
-        self.repo.append_message(message)
+        if not self.repo.append_message_if_conversation_exists(message):
+            raise ApiError(404, "not_found", "conversation not found")
         return message
 
     # ---------------------------------------------------------------- memories

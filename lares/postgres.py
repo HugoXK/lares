@@ -1073,6 +1073,49 @@ class PostgresRepository(SqliteRepository):
             ),
         )
 
+    def append_message_if_conversation_exists(
+        self, message: Dict[str, Any]
+    ) -> bool:
+        """Append only while the conversation row is still there (#582).
+
+        Same shape as the SQLite adapter: the predicate travels with the
+        insert, so the store evaluates both rather than trusting a read the
+        caller took earlier. An erase that already committed makes the
+        ``WHERE EXISTS`` false and nothing is written.
+
+        The residual this statement does not cover on this adapter is ordering,
+        not the predicate: a concurrent erase whose ``messages`` sweep has
+        already run inside its transaction can commit after this insert and
+        leave the row orphaned. Closing that needs a foreign key on
+        ``messages.conversation_id`` with ``ON DELETE CASCADE``, which is a
+        schema change plus an ADR, so it is filed rather than smuggled in here.
+        """
+
+        return (
+            self._execute_count(
+                "INSERT INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ? "
+                "WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?) "
+                "ON CONFLICT (id) DO UPDATE SET conversation_id = EXCLUDED.conversation_id, "
+                "role = EXCLUDED.role, text = EXCLUDED.text, turn = EXCLUDED.turn, "
+                "engine = EXCLUDED.engine, created_at = EXCLUDED.created_at, "
+                "meta = EXCLUDED.meta",
+                (
+                    message["id"],
+                    message["conversation_id"],
+                    message["role"],
+                    message["text"],
+                    int(message.get("turn", 0)),
+                    message.get("engine"),
+                    float(message["created_at"]),
+                    json.dumps(message.get("meta", {}), ensure_ascii=False),
+                    message["conversation_id"],
+                ),
+            )
+            > 0
+        )
+
     def replace_messages(
         self, conversation_id: str, messages: Sequence[Dict[str, Any]]
     ) -> None:
