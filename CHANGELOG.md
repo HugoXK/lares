@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The cipher seam and the loud dev adapter exist before tenant data is
+  encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and
+  a `DevCipher` that refuses construction without `LARES_INSECURE_KEYS=1`.
+  Every dev call logs `security.insecure_cipher` and increments
+  `lares_insecure_cipher_total{operation=...}`; it frames the tenant id and
+  refuses another tenant's blob, but does not encrypt. ADR 0012 proposes the
+  optional AES-256-GCM extra and the rotation story; no base dependency is
+  added, no call site is switched, and per-tenant key custody is the next
+  slice.
 
 - **A turn is assembled from one token budget instead of a character cap
   (#23)**: `LARES_CONTEXT_BUDGET_TOKENS` sets one budget for the whole
