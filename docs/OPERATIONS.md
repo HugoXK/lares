@@ -1325,10 +1325,33 @@ authorise a workflow rewrite: a clearance is a comment any account with write
 access can post, including the pull request's own author. Every path under
 `.github/workflows/` is trust root for `R2` as well, so a workflow that does not
 exist yet cannot be added in a lane PR either. Changing any workflow body is
-therefore an Owner-side act (a direct commit on `main`, or the ruleset pin to
-`refs/heads/main` below), never something a PR certifies about itself; that
+therefore an Owner-side act, never something a PR certifies about itself; that
 includes ordinary CI edits, which is the price of closing the class rather than
-one path. The fence is fail-closed on its own failures too (#561): if it cannot
+one path.
+
+There is no direct-commit route to `main` for the Owner to take. At the commit
+this was measured, `GET /branches/main/protection` reported
+`enforce_admins: {enabled: true}`, `required_approving_review_count: 1`,
+`allow_force_pushes: false`, and `allow_deletions: false`, and ruleset
+`28843015` reported `bypass_actors: []`, `non_fast_forward`, `deletion`, and
+`required_status_checks: [chief-merge-authorization]` on `refs/heads/main`.
+Every account, the Owner included, is refused a push, a force-push, and a
+web-UI edit. The real route is to amend one of those settings out of band: add
+the Owner's login to `bypass_actors` on ruleset `28843015`, or set
+`enforce_admins: false` and allow the force push in the branch protection, make
+the commit, then restore the setting and confirm it with `GET`. That act is
+unreviewed by design - it leaves no pull request, no approval, and no required
+check - and it is the same act for `.github/workflows/*`: after #561 the fence
+refuses a head whose workflow set differs from base, so the workflow body has to
+arrive by that route too.
+
+The same out-of-band act is the only route for `scripts/merge_gate.py` and
+`.github/agent/review-policy.json` that does not rest on a comment. Both are
+`R2` trust root, so a pull request that changes either needs a `Security:`
+clearance, and a clearance is a comment any account with write access can post,
+including the pull request's own author. When the change must be independent of
+that comment, the Owner lifts the configuration as above, commits, and restores
+it. The fence is fail-closed on its own failures too (#561): if it cannot
 read the set, cannot start, or crashes, it posts the failing `merge-gate` status
 and exits non-zero instead of reporting silence, so a broken fence and a
 satisfied fence never look the same on the rollup.
