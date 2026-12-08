@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Crypto-shredding deletes the key and records exactly one event (#49)**:
+  `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
+  `<tenant>.key.shredding`, appends `tenant.key_shredded` with the tenant id and
+  key id, then deletes the staged file. A failed event restores the key; a
+  failed final delete keeps the event and raises `ShredError` naming the staged
+  file. A leftover staged shred is never overwritten, and no key bytes reach the
+  event.
+
 - **Per-tenant key custody is checked before any key is used (#49)**:
   `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when
   they are regular, non-symlink, mode `0600`, owned by the process, and contain
