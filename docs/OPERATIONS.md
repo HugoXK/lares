@@ -1615,9 +1615,18 @@ This build still does not encrypt tenant data. `DevCipher` remains
 framing-only and refuses to start unless `LARES_INSECURE_KEYS=1`; it logs
 `security.insecure_cipher` and increments
 `lares_insecure_cipher_total{operation=...}` on every call. The real AEAD
-adapter, rotation/backfill, and crypto-shredding are follow-up slices tracked by
-ADR 0012. Until that adapter lands, treat the key directory as custody
-groundwork, not as a claim that stored rows are encrypted.
+adapter, rotation/backfill, and the residency matrix are follow-up slices
+tracked by ADR 0012. Until that adapter lands, treat the key directory as
+custody groundwork, not as a claim that stored rows are encrypted.
+
+Crypto-shredding is the one destructive key action that is implemented:
+`shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one
+`tenant.key_shredded` event carrying the tenant id and key id, and only then
+deletes the staged file. If the event write fails, the key is restored; if the
+final delete fails, the event is already durable and the call raises
+`ShredError` naming the staged file. A leftover `.shredding` file is not a
+loadable tenant key and is reported by `Keyring.list_staged`; it is never
+silently overwritten by a later shred. No key bytes appear in the event.
 
 ## Data and backups
 
