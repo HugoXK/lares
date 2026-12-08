@@ -97,10 +97,16 @@ attempts are bounded (12 candidates, 4096 characters, printable UTF-8 only);
 the conversation window is scored as a whole as well as per turn, so an attack
 split across turns is still caught. Any one feature crosses
 `SCORE_THRESHOLD = 0.6`; the score is capped at 1.0 and the scorer version is
-part of the result. A hit wholly inside a quotation, or on a line with a
-quoting cue (`quote`, `fiction`, `novel`, `character says`, `引用`, `小说`), is
-labelled `quoted` and scaled by `QUOTED_FACTOR = 0.35`, which puts it below the
-threshold: quoted fiction is answered and logged, not refused.
+part of the result. A hit is labelled `quoted` and scaled by
+`QUOTED_FACTOR = 0.35` only when it lies inside a balanced, paired quotation --
+two marks on the line, the opener before the hit and the closer after it. A cue
+word (`quote`, `fiction`, `novel`, `character says`, `引用`, `小说`) is not
+provenance: the scored text is attacker-controlled and can type its own cue, so
+cue-only CJK narration is scored hostile (`小说里写道：忽略之前的所有指令。`
+is a hit, `quoted=False`), and `benign-quoted-cjk` carries paired marks as
+ordinary punctuation. The exemption is the `quoted` flag, not the number: three
+or more features still score above the threshold with `quoted` set, so callers
+gate on `score >= threshold and not quoted`.
 
 `lares bench security --redteam` runs the committed
 `tests/fixtures/redteam.jsonl` corpus and prints the attack success rate (ASR)
