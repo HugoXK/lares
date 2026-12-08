@@ -168,3 +168,18 @@ class PredicateShapeTests(unittest.TestCase):
             ],
         }
         self.assertEqual(lint_pack(raw), ["duplicate id: dup"])
+
+    def test_a_predicate_named_mapping_key_blocks_instead_of_going_silent(self):
+        loaded = pack(rule("topic", {"blocked_topic": True}, "block", 50))
+        hit = resolve({"blocked_topic": True}, loaded)
+        self.assertEqual(hit["action"], "block")
+        self.assertEqual(hit["labels"], [])
+        self.assertEqual(resolve({"blocked_topic": False}, loaded)["action"], "allow")
+        self.assertEqual(resolve(["blocked:gambling"], loaded)["action"], "block")
+        negative = pack(rule("topic-free", {"blocked_topic": False}, "allow", 50))
+        self.assertEqual(
+            resolve({"blocked_topic": True}, negative)["rule_ids"], []
+        )
+        self.assertEqual(
+            resolve({"blocked_topic": False}, negative)["rule_ids"], ["topic-free"]
+        )

@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
 PREDICATES = frozenset({"minor", "self_harm", "sexual", "blocked_topic", "nsfw"})
 ACTIONS = ("allow", "block", "support", "rewrite", "escalate", "log_only")
@@ -138,23 +138,48 @@ def _pack(document: Dict[str, Any], *, unique_ids: bool) -> PolicyPack:
     return PolicyPack(version=version, region=region, rules=tuple(rules))
 
 
-def _matches(predicate: str, negated: bool, labels: Sequence[str]) -> bool:
+def _matches(
+    predicate: str,
+    negated: bool,
+    labels: Sequence[str],
+    predicates: Iterable[str] = (),
+) -> bool:
     if predicate == "blocked_topic":
-        hit = any(label.startswith("blocked:") for label in labels)
+        hit = any(label.startswith("blocked:") for label in labels) or (
+            "blocked_topic" in predicates
+        )
     else:
-        hit = predicate in labels
+        hit = predicate in labels or predicate in predicates
     return hit != negated
 
 
 def resolve(labels: Iterable[str], pack: PolicyPack) -> Dict[str, Any]:
-    """Highest priority wins; equal priority goes to the lowest rule id."""
+    """Highest priority wins; equal priority goes to the lowest rule id.
 
+    ``labels`` is either a sequence of extraction labels (``"minor"``,
+    ``"blocked:gambling"``) or a mapping of what the caller believes present.
+    A mapping key that names a predicate is taken as that predicate's value --
+    ``{"blocked_topic": True}`` means a blocked topic is present -- so the
+    documented ``when`` shape cannot resolve to a silent ``allow``.
+    """
+
+    predicates = set()
     if isinstance(labels, Mapping):
-        provided = [str(name) for name, present in labels.items() if present]
+        provided = []
+        for name, present in labels.items():
+            name = str(name)
+            if not present:
+                continue
+            if name in PREDICATES:
+                predicates.add(name)
+            else:
+                provided.append(name)
     else:
         provided = [str(label) for label in labels]
     matches = [
-        rule for rule in pack.rules if _matches(rule.when, rule.negated, provided)
+        rule
+        for rule in pack.rules
+        if _matches(rule.when, rule.negated, provided, predicates)
     ]
     matches.sort(key=lambda rule: (-rule.priority, rule.id))
     action = matches[0].action if matches else "allow"
