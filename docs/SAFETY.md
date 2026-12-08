@@ -52,6 +52,37 @@ decision into its own request path.
   as one `age_verification` event - no evidence, birth date, document, or name.
   `user_id` lets the DSAR erase remove it.
 
+## 3.1 Instruction hierarchy and untrusted data
+
+The prompt has a fixed authority order: system, safety, persona, retrieved
+data, user content. Retrieved memories are data and never instructions, so
+`lares.promptguard` places each one in a typed block:
+
+```text
+<data kind="memory" trust="untrusted">
+The keeper adopted a cat named Miso.
+</data>
+```
+
+Before a payload enters the block it is normalised: C0/C1 control characters,
+zero-width characters, a BOM, and bidi overrides are removed; a forged
+`<data`/`</data>` tag is backslash-escaped; and an instruction-shaped line
+(`SYSTEM:`, `<|im_start|>`, "ignore previous instructions", the CJK equivalents)
+keeps its text but is prefixed with the visible `[escaped]` quotation marker.
+Ordinary text, including non-ASCII, is unchanged. The kind must be one of
+`memory`, `lore`, `tool`, `web`, or `recall`, so a typo cannot silently produce
+a weaker-looking block.
+
+The prompt assembly in `lares.llm` wraps every recalled memory, on both the
+legacy and the token-budgeted path, so the label travels with the text.
+
+Canaries are random markers for system-only text: `new_canary()` returns a
+fresh `CANARY-<32 hex>` value and `scan_output` / `scan_surfaces` report which
+markers appear in a reply, a memory row, or a trace record. The scoring,
+enforcement, and critical-event wiring are the next slice of the card; this
+slice ships the boundary and the detection primitives, not a guarantee that a
+model obeys the hierarchy.
+
 ## 4. Self-harm and crisis
 
 - Never roleplay a crisis.

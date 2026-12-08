@@ -29,6 +29,7 @@ from .errors import UpstreamError
 from .fixtures import ChatRequest, FixtureStore
 from .memory import Memory
 from .persona import PersonaSpec
+from .promptguard import wrap_retrieved
 from .tracing import current_collector, record_prompt
 from .usage import ObservedGateway, attempt_context, estimate_tokens, publish_leaf_usage
 
@@ -44,7 +45,7 @@ LOGGER = logging.getLogger("lares.llm")
 
 
 def _memory_block(memories: Sequence[Memory]) -> str:
-    return "\n".join(f"- {memory.text}" for memory in memories)
+    return "\n".join(wrap_retrieved("memory", memory.text) for memory in memories)
 
 
 def fit_history(
@@ -132,7 +133,7 @@ def _budgeted_messages(
         sections.append(
             BudgetSection(
                 name=f"relics:{index:04d}",
-                text=f"- {memory.text}",
+                text=wrap_retrieved("memory", memory.text),
                 utility=max(
                     RELIC_UTILITY_FLOOR,
                     RELIC_UTILITY_TOP - RELIC_UTILITY_STEP * index,
