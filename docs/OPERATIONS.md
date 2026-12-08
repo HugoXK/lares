@@ -717,11 +717,18 @@ lares audit pii --surface logs --input /var/log/lares.jsonl --since 2026-12-01
 
 # Scan stored turn traces (span attributes and prompt previews).
 lares audit pii --surface traces --since 2026-12-01 --json
+
+# Re-measure the committed corpora: recall per class and false-positive rate.
+lares audit pii --corpus
 ```
 
 The scanner never prints the matched value or the field that contained it, only
 the class and a count, so an audit run does not become a new place PII is
-printed.
+printed. The committed corpora are
+`tests/fixtures/pii_positive.jsonl` (per-class recall) and
+`tests/fixtures/pii_benign.jsonl` (order numbers, fictional 555 numbers,
+timestamps, ISO dates, and near-miss checksums); `--corpus` fails below 95%
+recall for any class or at 2% false positives or above.
 
 Detection is regular-expression and checksum work only: no model call, no
 network, and no new dependency. It is layered detection, not a guarantee.

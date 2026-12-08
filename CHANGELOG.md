@@ -6,6 +6,18 @@ The first public release will be `0.1.0`. Until then this section is the working
 record.
 
 
+- **PII is detected and redacted on the log and trace surfaces (#48)**:
+  `lares.pii` deterministically finds e-mail, E.164/CJK phone, Luhn-valid card,
+  US SSN, CN resident id, and IBAN spans after NFKC/zero-width normalisation.
+  `JsonFormatter` applies the versioned `logs` policy to the message, nested
+  fields, and exceptions, so every existing `log_event` call is covered without
+  a call-site change; traces keep the last four characters of a span. The new
+  `lares audit pii --surface logs|traces` is an explicitly post-hoc residual
+  scanner, and `--corpus` prints per-class recall and false-positive rate
+  against the committed fixtures (currently 100% recall per class, 0% FPR over
+  50 positive and 60 benign records). Detection is stdlib-only: no model call,
+  network, migration, or dependency. Memory tagging, tokenisation, prompt
+  redaction, and DSAR PII coverage remain follow-ups on the card.
 - **A turn is assembled from one token budget instead of a character cap
   (#23)**: `LARES_CONTEXT_BUDGET_TOKENS` sets one budget for the whole
   prompt. `assemble_messages` now spends it through `context_budget.plan`
