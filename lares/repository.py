@@ -1514,6 +1514,7 @@ class Repository(Protocol):
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
     ) -> List[Dict[str, Any]]: ...
 
     def append_proactive(self, event: Dict[str, Any]) -> None: ...
@@ -2241,12 +2242,19 @@ class InMemoryRepository:
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
         values = self.events
         if event_type is not None:
             values = [event for event in values if event.get("type") == event_type]
+        if subject is not None:
+            values = [
+                event
+                for event in values
+                if (event.get("payload") or {}).get("subject") == subject
+            ]
         if owner_id is not None:
             conversation_ids = {
                 conversation_id
@@ -4977,40 +4985,32 @@ class SqliteRepository:
         limit: int = 100,
         owner_id: Optional[str] = None,
         event_type: Optional[str] = None,
+        subject: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []
+        clauses: List[str] = []
+        params: List[Any] = []
         if owner_id is not None:
-            predicate = event_owner_predicate(
-                "?", "json_extract(payload, '$.user_id')"
+            clauses.append(
+                event_owner_predicate("?", "json_extract(payload, '$.user_id')")
             )
-            sql = f"SELECT * FROM events WHERE {predicate}"
-            params: List[Any] = [owner_id, owner_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
-            )
-        elif session_id is None:
-            if event_type is None:
-                rows = self._fetchall(
-                    "SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (int(limit),)
-                )
-            else:
-                rows = self._fetchall(
-                    "SELECT * FROM events WHERE type = ? ORDER BY rowid DESC LIMIT ?",
-                    (event_type, int(limit)),
-                )
-        else:
-            sql = "SELECT * FROM events WHERE session_id = ?"
-            params = [session_id]
-            if event_type is not None:
-                sql += " AND type = ?"
-                params.append(event_type)
-            rows = self._fetchall(
-                f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
-            )
+            params.extend([owner_id, owner_id])
+        elif session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if event_type is not None:
+            clauses.append("type = ?")
+            params.append(event_type)
+        if subject is not None:
+            clauses.append("json_extract(payload, '$.subject') = ?")
+            params.append(subject)
+        sql = "SELECT * FROM events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        rows = self._fetchall(
+            f"{sql} ORDER BY rowid DESC LIMIT ?", (*params, int(limit))
+        )
         return [
             {
                 "id": row["id"],

@@ -88,7 +88,7 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
-from .decision import DecisionRecord, record_decision
+from .decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
 from .episodes import (
     DEFAULT_GAP_SECONDS,
@@ -4162,6 +4162,12 @@ class App:
         another tenant's relic is a 404 instead of a leak. A stored turn that
         is not a turn number is refused as not found rather than crashing the
         read or being passed off as ``manual`` (#536).
+
+        The write path also appends a ``decision.recorded`` event whose
+        ``subject`` is the memory id (#513). This read names that event's
+        ``decision_id`` and its ``created_at``; a relic with no such event --
+        one written before the audit trail, or a manual row -- reports both as
+        null instead of borrowing the newest decision in the tenant.
         """
 
         memory = self.repo.get_memory(str(memory_id), tenant_id=current_tenant())
@@ -4180,7 +4186,13 @@ class App:
             "conversation_id": None,
             "model_version": None,
             "fixture_digest": None,
+            "decision_id": None,
+            "decision_created_at": None,
         }
+        decision = self._write_decision(memory.id)
+        if decision is not None:
+            provenance["decision_id"] = decision["decision_id"]
+            provenance["decision_created_at"] = decision["created_at"]
         turn = self._stored_source_turn(memory)
         if turn == 0:
             return provenance
@@ -4204,6 +4216,40 @@ class App:
                 str(digest) if isinstance(digest, str) and digest else None
             )
         return provenance
+
+    def _write_decision(self, memory_id: str) -> Optional[Dict[str, Any]]:
+        """The ``memory_write`` decision that admitted one relic, if any.
+
+        ``list_events`` filters by ``subject`` now, so this read asks for the
+        events whose subject is the memory id instead of loading the tenant's
+        whole decision log. Two further checks keep the answer honest: only a
+        ``memory_write`` action names a write (a later event for the same
+        subject must not be passed off as the admission), and the record's
+        tenant must be the caller's, so a crafted or colliding id cannot lend
+        another tenant's audit id to this relic. No matching event returns
+        ``None`` -- the caller reports null rather than guessing.
+        """
+
+        tenant = str(current_tenant())
+        events = self.repo.list_events(
+            subject=memory_id,
+            limit=100,
+            event_type=DECISION_EVENT_TYPE,
+        )
+        for event in events:
+            payload = event.get("payload") or {}
+            if payload.get("action") != "memory_write":
+                continue
+            if str(payload.get("tenant_id", "")) != tenant:
+                continue
+            decision_id = payload.get("decision_id")
+            created_at = event.get("created_at")
+            if not isinstance(decision_id, str) or not decision_id:
+                continue
+            if not isinstance(created_at, (int, float)):
+                continue
+            return {"decision_id": decision_id, "created_at": float(created_at)}
+        return None
 
     @staticmethod
     def _stored_source_turn(memory: Any) -> int:

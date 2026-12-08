@@ -557,6 +557,33 @@ class RepositoryContract:
         )
         self.assertEqual(self.repo.list_events(owner_id="nobody"), [])
 
+    def test_list_events_subject_predicate(self):
+        # #513: provenance asks for the write's decision event by subject. The
+        # filter must exist on every store; a newer event for another subject
+        # must not answer for this one.
+        self.repo.append_event(
+            {
+                "type": "decision.recorded",
+                "payload": {"subject": "mem_subject_a"},
+                "created_at": 1.0,
+            }
+        )
+        self.repo.append_event(
+            {
+                "type": "decision.recorded",
+                "payload": {"subject": "mem_subject_b"},
+                "created_at": 2.0,
+            }
+        )
+        events = self.repo.list_events(
+            subject="mem_subject_a", event_type="decision.recorded"
+        )
+        self.assertEqual(
+            [event["payload"]["subject"] for event in events],
+            ["mem_subject_a"],
+        )
+        self.assertEqual(self.repo.list_events(subject="mem_nobody"), [])
+
     def test_usage_ledger_contract(self):
         self.repo.append_usage_record(
             {
