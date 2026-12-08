@@ -536,7 +536,12 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
             print("error: --min-kappa must be a number for calibrate", file=sys.stderr)
             return 2
         try:
-            report = calibrate_file(fixtures, threshold=threshold, min_kappa=min_kappa)
+            report = calibrate_file(
+                fixtures,
+                threshold=threshold,
+                min_kappa=min_kappa,
+                allow_thin=bool(getattr(args, "allow_thin", False)),
+            )
         except CalibrationError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -2725,6 +2730,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bench_parser.add_argument("--threshold", default=None)
     bench_parser.add_argument("--min-kappa", default=None)
+    bench_parser.add_argument(
+        "--allow-thin",
+        action="store_true",
+        help=(
+            "calibrate: accept a corpus below the 300-row / 60-per-dimension "
+            "floor (for small-sample fixtures, not for certifying a judge)"
+        ),
+    )
     bench_parser.add_argument(
         "--holdout",
         default=None,

@@ -127,10 +127,13 @@ the 95% CI on kappa is wider than the distance between `0.6` and chance, so a
 pass/fail there measures noise, not judge agreement. A block below 30 answered
 cases prints `insufficient-n (answered=N, kappa=X, CI [lo, hi])`, does not
 fail, and its row carries `"insufficient_n": true`. The floor stays `0.6` and
-the dimension stays in the report; the shipped 11-row fixture prints the marker
-for each dimension (and for every exempt language block), which is why
-`make bench-calibrate` is green on it without pretending four recall cases are
-a calibration.
+the dimension stays in the report. Separately, `bench calibrate` refuses a
+corpus below **300 cases / 60 per dimension** by default (`validate_corpus`,
+#523): the shipped `judge_labels.jsonl` has 320 rows (180 recall / 80 warmth /
+60 safety) and passes, while a deliberately small fixture must pass
+`--allow-thin`. The 143-row `judge_labels_lang.jsonl` is one such fixture: it is
+thin per dimension and exists to pin the per-language blocks, not to certify a
+judge.
 
 `--json` prints `{"threshold", "min_kappa", "dimensions": [{"dimension",
 "kappa", "ci_low", "ci_high", "passed", "insufficient_n", "total", "answered",

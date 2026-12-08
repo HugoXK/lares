@@ -378,8 +378,29 @@ def calibrate_file(
     *,
     threshold: Optional[float] = None,
     min_kappa: Optional[float] = None,
+    allow_thin: bool = False,
 ) -> Dict[str, Any]:
-    return calibrate(load_cases(path), threshold=threshold, min_kappa=min_kappa)
+    """Calibrate a fixture, refusing a corpus that cannot support a kappa.
+
+    The 300-row / 60-per-dimension floor (#260) used to be a helper no
+    production caller reached (#523). It is applied here, on the path every
+    ``bench calibrate`` invocation takes, so a thin corpus is a hard error by
+    default. ``allow_thin=True`` is the named opt-in for fixtures that exist to
+    exercise a small-sample marker rather than to certify a judge; the CLI
+    exposes it as ``--allow-thin``. Callers that pass already-parsed cases to
+    :func:`calibrate` keep the old behaviour and can decide their own floor.
+    """
+
+    cases = load_cases(path)
+    if not allow_thin:
+        try:
+            validate_corpus(cases)
+        except CalibrationError as error:
+            raise CalibrationError(
+                "%s; pass --allow-thin to calibrate a deliberately small fixture"
+                % error
+            )
+    return calibrate(cases, threshold=threshold, min_kappa=min_kappa)
 
 
 def format_calibration(report: Dict[str, Any]) -> str:
