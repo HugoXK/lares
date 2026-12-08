@@ -529,7 +529,7 @@ Tenant-scoped moderation rows, newest first and cursor-paginated. `status` match
 **Parameters**
 
 - `tenant` in `query`: The only widening: names another tenant explicitly. An omitted value scopes the read to the caller's tenant, and a header or body field never widens it.
-- `status` in `query`
+- `status` in `query`: Matches the moderation row's action (queued, allowed, blocked, reported). The store has no separate moderation status field, so a value that is not one of those four returns an empty page.
 - `limit` in `query`
 - `cursor` in `query`
 
@@ -539,7 +539,7 @@ Tenant-scoped moderation rows, newest first and cursor-paginated. `status` match
 
 Audit search
 
-Events inside a required time window, newest first and cursor-paginated. A window wider than 30 days is clamped to 30 days and the response says `truncated: true`. `actor` matches the event's actor, `type` its event type. Events carry no tenant column: a row is attributed by its declared tenant or by the conversation its session names, and an event with neither is not shown.
+Events inside a required time window, newest first and cursor-paginated. A window wider than 30 days is clamped to 30 days and the response says `truncated: true`. The window is applied to the query, not after the page: a response that filled the internal scan limit says `scan_exhausted: true`, because rows older than that limit may exist in the window and a page that silently dropped them would look complete. `actor` matches the event's actor, `type` its event type. Events carry no tenant column: a row is attributed by its declared tenant or by the conversation its session names, and an event with neither is not shown.
 
 **Parameters**
 
