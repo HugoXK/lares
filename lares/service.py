@@ -6438,18 +6438,13 @@ class App:
         ledger = [
             LedgerEntry("__prior__", now) for _ in range(max(0, sent_today))
         ]
-        prior_rows = []
-        if user_id:
-            for conversation in self.repo.list_conversations():
-                if conversation.get("user_id") == user_id:
-                    prior_rows.extend(
-                        self.repo.list_proactive(
-                            str(conversation.get("character_id")), 1000
-                        )
-                    )
         ledger.extend(
             restraint_entries(
-                [row for row in prior_rows if row.get("user_id") == user_id],
+                self.repo.list_proactive_for_user(
+                    str(user_id), since=day_start, until=day_end, limit=10000
+                )
+                if user_id
+                else [],
                 since=day_start,
                 until=day_end,
             )

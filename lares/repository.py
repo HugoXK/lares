@@ -1518,6 +1518,14 @@ class Repository(Protocol):
 
     def append_proactive(self, event: Dict[str, Any]) -> None: ...
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]: ...
+    def list_proactive_for_user(
+        self,
+        user_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]: ...
 
     def save_subscription(self, subscription: Dict[str, Any]) -> None: ...
     def get_subscription(
@@ -2273,6 +2281,26 @@ class InMemoryRepository:
         values = [
             event for event in self.proactive if event.get("character_id") == character_id
         ]
+        return [copy.deepcopy(event) for event in values[-limit:]][::-1]
+
+    def list_proactive_for_user(
+        self,
+        user_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._list_lock:
+            values = [
+                event
+                for event in self.proactive
+                if event.get("user_id") == user_id
+                and (since is None or float(event.get("created_at") or 0.0) >= since)
+                and (until is None or float(event.get("created_at") or 0.0) < until)
+            ]
         return [copy.deepcopy(event) for event in values[-limit:]][::-1]
 
     def save_subscription(self, subscription: Dict[str, Any]) -> None:
@@ -5045,18 +5073,46 @@ class SqliteRepository:
             "ORDER BY rowid DESC LIMIT ?",
             (character_id, int(limit)),
         )
-        return [
-            {
-                "id": row["id"],
-                "character_id": row["character_id"],
-                "user_id": row["user_id"],
-                "kind": row["kind"],
-                "payload": json.loads(row["payload"] or "{}"),
-                "decision": json.loads(row["decision"] or "{}"),
-                "created_at": row["created_at"],
-            }
-            for row in rows
-        ]
+        return [self._proactive_row(row) for row in rows]
+
+    def list_proactive_for_user(
+        self,
+        user_id: str,
+        *,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses = ["user_id = ?"]
+        params: List[Any] = [user_id]
+        if since is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(since))
+        if until is not None:
+            clauses.append("created_at < ?")
+            params.append(float(until))
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM proactive_events WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._proactive_row(row) for row in rows]
+
+    @staticmethod
+    def _proactive_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "character_id": row["character_id"],
+            "user_id": row["user_id"],
+            "kind": row["kind"],
+            "payload": json.loads(row["payload"] or "{}"),
+            "decision": json.loads(row["decision"] or "{}"),
+            "created_at": row["created_at"],
+        }
 
     # ---------------------------------------------------------------- billing
     def save_subscription(self, subscription: Dict[str, Any]) -> None:

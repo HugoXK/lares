@@ -1,11 +1,25 @@
 """P35a: restraint caps proactive sends and records every verdict (#79)."""
 
+import contextlib
+import io
+import json
+import os
+import tempfile
 import unittest
 from dataclasses import asdict
+from unittest import mock
 
+from lares.cli import main
 from lares.proactive import Candidate
-from lares.repository import InMemoryRepository
-from lares.restraint import LedgerEntry, Policy, allow, day_bounds, evaluate
+from lares.repository import InMemoryRepository, SqliteRepository
+from lares.restraint import (
+    LedgerEntry,
+    Policy,
+    allow,
+    audit,
+    day_bounds,
+    evaluate,
+)
 from lares.service import App
 
 
@@ -146,6 +160,91 @@ class ServiceRestraintTests(unittest.TestCase):
         )
         self.assertEqual(len(result["selected"]), 1)
         self.assertEqual(result["restraint"][1]["reason"], "type_cap")
+
+
+class AuditTests(unittest.TestCase):
+    def test_audit_counts_only_the_named_user(self):
+        rows = [
+            {
+                "user_id": "u1",
+                "created_at": 1000.0,
+                "payload": {
+                    "restraint_outcomes": [
+                        {"kind": "check_in", "outcome": "sent", "reason": None},
+                        {"kind": "check_in", "outcome": "suppressed",
+                         "reason": "daily_cap"},
+                    ]
+                },
+            },
+            {
+                "user_id": "u2",
+                "created_at": 1000.0,
+                "payload": {
+                    "restraint_outcomes": [
+                        {"kind": "check_in", "outcome": "sent", "reason": None}
+                    ]
+                },
+            },
+        ]
+        report = audit(rows, user_id="u1")
+        self.assertEqual(
+            (report["candidates"], report["sent"], report["suppressed"]),
+            (2, 1, 1),
+        )
+        self.assertEqual(report["reasons"], {"daily_cap": 1})
+
+
+class AuditCliTests(unittest.TestCase):
+    def test_cli_audit_prints_counts_and_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            app = App(repository=SqliteRepository(path), clock=lambda: 1000.0)
+            character = app.create_character(
+                {"name": "Aurelia", "description": "An archivist.", "greeting": "Hi."}
+            )
+            app.create_conversation(
+                {"character_id": character["id"], "user_id": "u1"}
+            )
+            try:
+                app.decide_proactive(
+                    {
+                        "candidates": [asdict(candidate()) for _ in range(5)],
+                        "state": {
+                            "quiet": [0, 0],
+                            "max_per_day": 3,
+                            "sent_today": 0,
+                            "tz_offset_hours": 0.0,
+                            "threshold": 0.0,
+                            "opt_in": True,
+                        },
+                        "character_id": character["id"],
+                        "user_id": "u1",
+                    },
+                    now=1000.0,
+                )
+            finally:
+                app.repo.close()
+
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(
+                stdout
+            ), contextlib.redirect_stderr(stderr):
+                code = main(["proactive", "audit", "--user", "u1", "--json"])
+            self.assertEqual(code, 0, stderr.getvalue())
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(report["candidates"], 5)
+            self.assertEqual(report["sent"], 3)
+            self.assertEqual(report["suppressed"], 2)
+            self.assertEqual(report["reasons"], {"daily_cap": 2})
+
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(
+                stdout
+            ), contextlib.redirect_stderr(io.StringIO()):
+                code = main(["proactive", "audit", "--user", "u1"])
+            self.assertEqual(code, 0)
+            self.assertIn("5 candidates, 3 sent, 2 suppressed", stdout.getvalue())
 
 
 if __name__ == "__main__":

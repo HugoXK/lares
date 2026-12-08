@@ -112,6 +112,17 @@ Lares — agent-native companions that remember.
 - `--tz-offset`
 - `--lease-ttl`: seconds one tick may hold its claim (default: twice --interval)
 
+## lares proactive
+
+- `-h, --help`: show this help message and exit
+
+## lares proactive audit
+
+- `-h, --help`: show this help message and exit
+- `--user`
+- `--since`: epoch seconds or an ISO date (YYYY-MM-DD); default: all recorded rows
+- `--json`
+
 ## lares db
 
 - `-h, --help`: show this help message and exit
