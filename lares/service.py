@@ -2736,7 +2736,19 @@ class App:
         # #606: a refused replace means the conversation is gone, so the row
         # is not re-inserted and no rollback event is appended. Same typed 404
         # the settlement and regenerate routes report (#567, #583).
+        #
+        # The guard has to stay behind the tombstone writes, and it has to undo
+        # them when it refuses. An erase that lands between the memory read and
+        # the write above selects the subject's rows and deletes them; the
+        # tombstone written afterwards is a new row carrying the same
+        # ``meta.user_id``, so the DSAR export hands the text back after the
+        # route answered 404 (review F1: erase 200, rollback 404, export still
+        # listed the tombstoned relic). A guard moved *before* the writes would
+        # be worse: the erase would land after a check that already passed and
+        # the rollback would report success over an erased conversation.
         if not self.repo.replace_messages(conversation_id, messages):
+            for memory in changed:
+                self.repo.delete_memory(memory.id)
             raise ApiError(404, "not_found", "conversation not found")
         conversation["turn"] = to_turn
         self.repo.save_conversation(conversation)

@@ -1440,10 +1440,40 @@ class _EraseAtAnyReplaceMessages:
         return self._repo.replace_messages(conversation_id, messages)
 
 
+class _EraseBeforeMemoryWrite:
+    """A store that runs the erase just before the first ``save_memory``.
+
+    ``#606`` review F1: ``rollback_conversation`` reads the branch, then writes
+    the tombstones. This is the erase that lands in that window. The write must
+    not leave a row the export can read.
+    """
+
+    def __init__(self, repo, erase):
+        self._repo = repo
+        self._erase = erase
+        self._armed = False
+        self.fired = False
+
+    def arm(self):
+        self._armed = True
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    def save_memory(self, memory, **kwargs):
+        if self._armed and not self.fired:
+            self.fired = True
+            self._erase()
+        return self._repo.save_memory(memory, **kwargs)
+
+
 class DsarRollbackForkEraseWindowTests(unittest.TestCase):
     """#606: rollback and branch may not outlive an erase at their write."""
 
     TEXT = "Write the ledger down."
+    #: The relic ``rollback`` tombstones, and the text the DSAR export must
+    #: never hand back once the subject has erased it.
+    MEMORY_TEXT = "secret diary line"
 
     def setUp(self):
         self.app, self.character = make_app()
@@ -1451,6 +1481,21 @@ class DsarRollbackForkEraseWindowTests(unittest.TestCase):
             {"character_id": self.character["id"], "user_id": "u1"}
         )
         self.app.post_message(self.conversation["id"], {"text": self.TEXT})
+        self.memory = Memory(
+            id="mem_rollback_diary",
+            kind="fact",
+            text=self.MEMORY_TEXT,
+            importance=0.5,
+            created_at=self.app.now(),
+            branch_id=self.conversation["branch_id"],
+            source_turn=1,
+            meta={
+                "user_id": "u1",
+                "character_id": self.character["id"],
+                "scope": "conversation",
+            },
+        )
+        self.app.repo.save_memory(self.memory)
 
     def _erase(self):
         status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
@@ -1492,6 +1537,56 @@ class DsarRollbackForkEraseWindowTests(unittest.TestCase):
         self.assertEqual(export["conversations"], [])
         self.assertEqual(export["memories"], [])
         self.assertNotIn(self.TEXT, json.dumps(export))
+        self.assertNotIn(self.MEMORY_TEXT, json.dumps(export))
+
+    def test_rollback_at_the_tombstone_write_does_not_resurrect_the_relic(self):
+        """An erase that lands just before the tombstone write undoes it.
+
+        ``rollback`` reads the branch, then writes the tombstones. An erase
+        between those two steps selects the subject's rows and deletes them;
+        the tombstone written afterwards is a new row with the same
+        ``meta.user_id``, so the export hands the subject's text back even
+        though the route answered 404 (measured: erase 200, rollback 404,
+        export still listed the tombstoned relic). The guard is the write, and
+        the rows this call wrote are removed when it refuses.
+        """
+
+        probe = _EraseBeforeMemoryWrite(self.app.repo, self._erase)
+        repo = self.app.repo
+        self.app.repo = probe
+        try:
+            probe.arm()
+            status, payload = self.app.dispatch(
+                "POST",
+                f"/v1/conversations/{self.conversation['id']}/rollback",
+                {"to_turn": 0},
+            )
+        finally:
+            self.app.repo = repo
+
+        # The interleave has to have happened, or this test proves nothing.
+        self.assertTrue(probe.fired)
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"]["code"], "not_found")
+
+        self.assertIsNone(repo.get_conversation(self.conversation["id"]))
+        self.assertEqual(
+            [row for row in repo.list_memories(include_all=True)
+             if row.meta.get("user_id") == "u1"],
+            [],
+        )
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["memories"], [])
+        self.assertNotIn(self.MEMORY_TEXT, json.dumps(export))
+        self.assertNotIn(
+            "conversation.rolled_back",
+            [
+                event["type"]
+                for event in repo.list_events(limit=1000)
+                if event.get("session_id") == self.conversation["id"]
+            ],
+        )
 
     def test_rollback_at_the_write_does_not_resurrect_the_conversation(self):
         """The refused replace is the answer: no row re-insert, no event."""
