@@ -1659,6 +1659,53 @@ def _audit_traces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_pii(args: argparse.Namespace) -> int:
+    """Post-hoc residual-PII scan over emitted logs or stored turn traces."""
+
+    from .errors import BadRequest
+    from .pii import scan_lines, scan_records
+    from .usage_report import parse_window
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+        if args.surface == "logs":
+            if args.input and args.input != "-":
+                with open(args.input, "r", encoding="utf-8") as handle:
+                    report = scan_lines(handle, since=since)
+            else:
+                report = scan_lines(sys.stdin, since=since)
+        elif args.surface == "traces":
+            from .config import Config
+            from .factory import build_repository
+
+            repository = build_repository(Config.from_env())
+            try:
+                rows = repository.list_turn_traces(
+                    since=since, limit=max(1, int(args.limit))
+                )
+            finally:
+                repository.close()
+            report = scan_records(rows)
+        else:
+            raise BadRequest("--surface must be logs or traces")
+    except (BadRequest, OSError, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    report["surface"] = args.surface
+    report["since"] = since
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0 if report["total"] == 0 else 1
+
+    print(
+        "pii audit %s: %d records, %d residual"
+        % (report["surface"], report["records"], report["total"])
+    )
+    for pii_class, count in report["residual"].items():
+        print("  %s %d" % (pii_class, count))
+    return 0 if report["total"] == 0 else 1
+
+
 def _audit_writes(args: argparse.Namespace) -> int:
     """Answer "why was this written / why was it dropped" from the table."""
 
@@ -3165,6 +3212,24 @@ def build_parser() -> argparse.ArgumentParser:
     audit_traces_parser.add_argument("--limit", type=int, default=1000)
     audit_traces_parser.add_argument("--json", action="store_true")
 
+    audit_pii_parser = audit_sub.add_parser(
+        "pii", help="post-hoc residual-PII scan over emitted logs or turn traces"
+    )
+    audit_pii_parser.add_argument(
+        "--surface", choices=("logs", "traces"), required=True,
+        help="scan emitted log records (JSONL) or stored turn traces",
+    )
+    audit_pii_parser.add_argument(
+        "--input", default=None,
+        help="JSONL log file for --surface logs; default: standard input",
+    )
+    audit_pii_parser.add_argument(
+        "--since", default=None,
+        help="inclusive UTC start (YYYY-MM-DD, ISO-8601, or epoch seconds)",
+    )
+    audit_pii_parser.add_argument("--limit", type=int, default=1000)
+    audit_pii_parser.add_argument("--json", action="store_true")
+
     audit_retrieval_parser = audit_sub.add_parser(
         "retrieval", help="score breakdown for one turn's retrieval candidates"
     )
@@ -3749,6 +3814,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit(args)
         if args.action == "traces":
             return _audit_traces(args)
+        if args.action == "pii":
+            return _audit_pii(args)
         if args.action == "retrieval":
             return _audit_retrieval(args)
         if args.action == "turn":

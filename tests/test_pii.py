@@ -3,11 +3,15 @@
 import io
 import json
 import logging
+import os
+import tempfile
 import unittest
+from unittest import mock
 
+from lares.cli import main
 from lares.observability import JsonFormatter, log_event
-from lares.pii import _valid_cn_id, detect, redact
-from lares.repository import InMemoryRepository
+from lares.pii import _valid_cn_id, detect, redact, scan_lines, scan_records
+from lares.repository import InMemoryRepository, SqliteRepository
 from lares.tracing import TraceCollector
 
 CANARIES = {
@@ -153,6 +157,88 @@ class TraceRedactionTests(unittest.TestCase):
         for value in CANARIES.values():
             self.assertNotIn(value, raw)
         self.assertIn("[redacted:iban:5432]", raw)
+
+
+class AuditCliTests(unittest.TestCase):
+    def _run(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            code = main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_scanner_returns_counts_never_the_match(self):
+        report = scan_lines([json.dumps({"message": CANARIES["email"]})])
+        self.assertEqual(report["total"], 1)
+        self.assertEqual(report["residual"], {"email": 1})
+        self.assertNotIn(CANARIES["email"], json.dumps(report))
+        self.assertEqual(scan_records([{"clean": "nothing here"}])["total"], 0)
+
+    def test_logs_scan_reports_zero_for_redacted_canaries(self):
+        stream = io.StringIO()
+        logger = logging.getLogger("lares.test.pii.cli")
+        logger.handlers[:] = []
+        logger.propagate = False
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(JsonFormatter())
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        for value in CANARIES.values():
+            log_event(logger, "value %s", contact=value)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.log")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(stream.getvalue())
+            code, out, err = self._run(
+                ["audit", "pii", "--surface", "logs", "--input", path, "--json"]
+            )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["surface"], "logs")
+        self.assertEqual(report["total"], 0)
+        self.assertEqual(report["residual"], {})
+        self.assertGreater(report["records"], 0)
+
+    def test_logs_scan_is_nonzero_when_a_raw_value_remains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.log")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps({"message": "raw " + CANARIES["email"]}) + "\n"
+                )
+            code, out, err = self._run(
+                ["audit", "pii", "--surface", "logs", "--input", path]
+            )
+        self.assertEqual(code, 1, err)
+        self.assertIn("1 residual", out)
+        self.assertIn("email 1", out)
+
+    def test_traces_scan_reads_stored_turn_traces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            repository = SqliteRepository(path)
+            collector = TraceCollector(
+                repository,
+                turn_id="conv_1:0",
+                trace_id="b" * 32,
+                tenant_id="default",
+                user_id="u1",
+                conversation_id="conv_1",
+            )
+            with collector.span("chat.turn", {"note": CANARIES["email"]}):
+                pass
+            collector.finish()
+            repository.close()
+
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            with mock.patch.dict(os.environ, env):
+                code, out, err = self._run(
+                    ["audit", "pii", "--surface", "traces", "--json"]
+                )
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["surface"], "traces")
+        self.assertEqual(report["total"], 0)
+        self.assertEqual(report["residual"], {})
 
 
 if __name__ == "__main__":
