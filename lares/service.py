@@ -148,6 +148,7 @@ from .proactive import Candidate
 from .proactive import select as select_proactive
 from .proactive import utility as candidate_utility
 from .repository import InMemoryRepository, Repository
+from .residency import ResidencyPolicy, request_region
 from .runtime import LarState, interact
 from .safety import Policy, effective_quiet, screen
 from .store import API_KEY_COLUMNS, touch_last_used
@@ -735,6 +736,7 @@ class App:
         openai_models: Optional[Mapping[str, str]] = None,
         extractor: Optional[Extractor] = None,
         require_api_keys: Optional[bool] = None,
+        residency: Optional[ResidencyPolicy] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -748,6 +750,10 @@ class App:
         self.require_api_keys = (
             api_keys_required() if require_api_keys is None else bool(require_api_keys)
         )
+        # #49: one policy object for the life of the process. A tenant's pin is
+        # read from configuration today; swapping in a stored tenant row is a
+        # constructor change, not a route change.
+        self.residency = residency or ResidencyPolicy.from_env()
         # Bulk/undo confirmations are signed even when the deployment runs
         # without auth (local dev): an unauthenticated operator must not be able
         # to forge a "confirmed" bulk delete by editing the request body.
@@ -3284,6 +3290,32 @@ class App:
             "(`lares keys create`) or unset the switch to restore local-admin "
             "mode."
         )
+
+    def _enforce_residency(self, headers: Mapping[str, str]) -> None:
+        """Refuse an explicit cross-region write before the route stores text.
+
+        The rejection is recorded, but a ledger/event write failure must not
+        turn the 403 into a 500: the request is already refused, so the failure
+        is logged and the denial still wins.
+        """
+
+        region = request_region(headers)
+        try:
+            self.residency.assert_region(current_tenant(), region)
+        except ApiError as error:
+            if getattr(error, "code", None) == "residency_mismatch":
+                try:
+                    self._append_event(
+                        "residency.rejected",
+                        {
+                            "route": "message",
+                            "tenant_id": current_tenant(),
+                            "requested_region": str(region or ""),
+                        },
+                    )
+                except Exception:  # pragma: no cover - audit is best effort
+                    LOGGER.exception("could not record residency rejection")
+            raise error
 
     def _authenticate(
         self, headers: Mapping[str, str]
@@ -7920,6 +7952,7 @@ class App:
                 and parts[:2] == ["v1", "conversations"]
                 and parts[3] == "messages"
             ):
+                self._enforce_residency(headers)
                 return self._shedded_turn(lambda: self.post_message(parts[2], body))
 
             if (

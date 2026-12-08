@@ -751,7 +751,7 @@
             }
           },
           "403": {
-            "description": "Policy blocked"
+            "description": "Policy blocked, including residency_mismatch for an explicit cross-region write"
           },
           "402": {
             "description": "Budget exhausted (quota_exceeded)"

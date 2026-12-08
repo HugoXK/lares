@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A pinned tenant refuses an explicit cross-region message write (#49)**:
+  `LARES_TENANT_REGIONS` maps a tenant to a region. On
+  `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before
+  any row is written: a mismatch is `403 residency_mismatch`, records one
+  `residency.rejected` event (tenant and declared region, never message text),
+  and leaves the conversation untouched; an omitted header is allowed, and an
+  invalid value is `400 invalid_region`. The pin source is configuration
+  because the schema has no `tenants` table yet.
+
 - **Key custody is operable from the CLI and paired with data tenants (#49)**:
   `lares keys check` validates every `<tenant>.key` file, reports staged
   `.shredding` files, and exits 1 when a tenant that owns a character,
