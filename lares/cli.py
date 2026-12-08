@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pathlib
 import random
 import sqlite3
 import sys
@@ -2198,6 +2199,70 @@ def _character(args: argparse.Namespace) -> int:
     return 3 if args.action == "import" else exit_code(findings)
 
 
+def _persona(args: argparse.Namespace) -> int:
+    """``lares persona check``: an honest, per-axis drift report (#78)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .persona_report import AXES, drift_report
+
+    try:
+        if args.fixture:
+            document = json.loads(pathlib.Path(args.fixture).read_text())
+            spec = PersonaSpec.from_card(document["card"])
+            replies = document.get("replies") or []
+        else:
+            repository = build_repository(Config.from_env())
+            try:
+                row = repository.get_character(args.character, tenant_id=args.tenant)
+                if row is None:
+                    print(f"error: character not found: {args.character}", file=sys.stderr)
+                    return 1
+                spec = PersonaSpec.from_card(row["card"])
+                collected = []
+                for conversation in repository.list_conversations(
+                    args.character, tenant_id=args.tenant
+                ):
+                    for message in repository.list_messages(conversation["id"]):
+                        if message.get("role") != "assistant":
+                            continue
+                        collected.append(
+                            (
+                                float(message.get("created_at") or 0.0),
+                                {
+                                    "id": str(message.get("id") or ""),
+                                    "text": str(message.get("text") or ""),
+                                },
+                            )
+                        )
+            finally:
+                repository.close()
+            collected.sort(key=lambda pair: (pair[0], pair[1]["id"]))
+            limit = max(0, args.limit)
+            replies = [item for _, item in collected[-limit:]] if limit else []
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+
+    report = drift_report(spec, replies)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    print(f"{report['character']}: {report['replies']} replies")
+    for axis in AXES:
+        stats = report["axes"][axis]
+        rate = "-" if stats["rate"] is None else f"{stats['rate']:.2f}"
+        print(f"  {axis:<10} {stats['passed']:>3}/{stats['evaluated']:<3} {rate}")
+    if report["worst"]:
+        print("worst replies:")
+        for item in report["worst"]:
+            print(f"  {item['id']}  {', '.join(item['failed'])}")
+    for note in report["notes"]:
+        print(f"note: {note}")
+    return 0
+
+
 def _memory_undo(args: argparse.Namespace) -> int:
     """Undo the most recent memory write inside the 24h window (#300)."""
 
@@ -3477,6 +3542,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_registry_parser.add_argument("--json", action="store_true")
 
+    persona_parser = subparsers.add_parser(
+        "persona", help="measure persona drift over a character's replies"
+    )
+    persona_sub = persona_parser.add_subparsers(dest="action")
+    persona_check = persona_sub.add_parser(
+        "check", help="report canon, voice, length and forbidden-topic drift"
+    )
+    persona_source = persona_check.add_mutually_exclusive_group(required=True)
+    persona_source.add_argument(
+        "--character", help="read the last --limit replies of this character"
+    )
+    persona_source.add_argument(
+        "--fixture", help="JSON {card, replies} for an offline transcript"
+    )
+    persona_check.add_argument("--limit", type=int, default=50)
+    persona_check.add_argument("--tenant", default=None)
+    persona_check.add_argument("--json", action="store_true")
+
     character_parser = subparsers.add_parser(
         "character", help="lint, diff, or import a character card offline"
     )
@@ -3903,6 +3986,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _subparser(parser, "usage", "price").print_help()
             return 2
         _subparser(parser, "usage").print_help()
+        return 2
+
+    if args.command == "persona":
+        if args.action == "check":
+            return _persona(args)
+        _subparser(parser, "persona").print_help()
         return 2
 
     if args.command == "character":

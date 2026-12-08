@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings web-test demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
+.PHONY: help test test-warnings persona-check web-test demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -51,6 +51,9 @@ web-test:
 
 demo:
 	python3 -m lares demo
+
+persona-check:
+	python3 -m lares persona check --fixture tests/fixtures/persona_transcript.json --json
 
 ask:
 	python3 -m lares ask "Do you remember Miso?"

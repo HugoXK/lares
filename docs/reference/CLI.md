@@ -451,6 +451,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `-h, --help`: show this help message and exit
 - `--json`
 
+## lares persona
+
+- `-h, --help`: show this help message and exit
+
+## lares persona check
+
+- `-h, --help`: show this help message and exit
+- `--character`: read the last --limit replies of this character
+- `--fixture`: JSON {card, replies} for an offline transcript
+- `--limit`
+- `--tenant`
+- `--json`
+
 ## lares character
 
 - `-h, --help`: show this help message and exit
