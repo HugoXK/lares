@@ -1460,11 +1460,61 @@ class _EraseBeforeMemoryWrite:
     def __getattr__(self, name):
         return getattr(self._repo, name)
 
-    def save_memory(self, memory, **kwargs):
+    def _fire(self):
         if self._armed and not self.fired:
             self.fired = True
             self._erase()
+
+    def save_memory(self, memory, **kwargs):
+        self._fire()
         return self._repo.save_memory(memory, **kwargs)
+
+    def save_memory_if_present(self, memory):
+        # The conditional write is the one a rollback uses now (#606 F1/F2):
+        # it must still fire the erase, so the interleave is the same.
+        self._fire()
+        return self._repo.save_memory_if_present(memory)
+
+
+class _ScopedEraseAtWriteAndRefuseReplace:
+    """A real scoped erase, then the guard refuses the replace.
+
+    A scoped erase is relic-level: it leaves the conversation and the rows in
+    other scopes in place (#466), so by itself it cannot make
+    ``replace_messages`` return ``False``. The refusal is forced after the
+    erase to exercise the undo path a refused rollback runs over a row the
+    erase deliberately preserved (#606 review F2).
+    """
+
+    def __init__(self, repo, erase):
+        self._repo = repo
+        self._erase = erase
+        self._armed = False
+        self.fired = False
+
+    def arm(self):
+        self._armed = True
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    def _fire(self):
+        if self._armed and not self.fired:
+            self.fired = True
+            self._erase()
+
+    def save_memory(self, memory, **kwargs):
+        self._fire()
+        return self._repo.save_memory(memory, **kwargs)
+
+    def save_memory_if_present(self, memory):
+        self._fire()
+        return self._repo.save_memory_if_present(memory)
+
+    def replace_messages(self, conversation_id, messages):
+        if self.fired:
+            return False
+        return self._repo.replace_messages(conversation_id, messages)
 
 
 class DsarRollbackForkEraseWindowTests(unittest.TestCase):
@@ -1587,6 +1637,120 @@ class DsarRollbackForkEraseWindowTests(unittest.TestCase):
                 if event.get("session_id") == self.conversation["id"]
             ],
         )
+
+    def test_a_refused_rollback_keeps_another_users_relic(self):
+        """#606 review F1: the undo may not touch a row this call did not own.
+
+        Every conversation shares branch ``"main"`` (``create_conversation``),
+        so ``rollback_conversation`` reads another user's live relic too. An
+        erase of u1 makes the guard refuse; undoing u1's tombstone write must
+        not hard-delete the row u2 owns.
+        """
+
+        other = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u2"}
+        )
+        private = Memory(
+            id="mem_u2_private",
+            kind="fact",
+            text="u2 private line",
+            importance=0.5,
+            created_at=self.app.now(),
+            branch_id=other["branch_id"],
+            source_turn=1,
+            meta={
+                "user_id": "u2",
+                "character_id": self.character["id"],
+                "scope": "conversation",
+            },
+        )
+        self.app.repo.save_memory(private)
+
+        probe = _EraseBeforeMemoryWrite(self.app.repo, self._erase)
+        repo = self.app.repo
+        self.app.repo = probe
+        try:
+            probe.arm()
+            status, payload = self.app.dispatch(
+                "POST",
+                f"/v1/conversations/{self.conversation['id']}/rollback",
+                {"to_turn": 0},
+            )
+        finally:
+            self.app.repo = repo
+
+        # The interleave has to have happened, or this test proves nothing.
+        self.assertTrue(probe.fired)
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"]["code"], "not_found")
+
+        survivor = repo.get_memory("mem_u2_private", tenant_id=None)
+        self.assertIsNotNone(survivor)
+        self.assertEqual(survivor.status, "active")
+        self.assertEqual(survivor.text, "u2 private line")
+        status, export = self.app.dispatch("GET", "/v1/dsar/u2/export", {})
+        self.assertEqual(status, 200)
+        self.assertIn("u2 private line", json.dumps(export))
+
+    def test_a_refused_rollback_keeps_a_relic_a_scoped_erase_preserved(self):
+        """#606 review F2: a scoped erase's preserved row survives the undo.
+
+        The scoped erase removes ``mem_scoped_world`` and deliberately keeps
+        ``mem_rollback_diary`` (scope ``conversation``). The refused rollback
+        has to put back the values it wrote over that preserved row, not delete
+        the row.
+        """
+
+        world_relic = Memory(
+            id="mem_scoped_world",
+            kind="fact",
+            text="scoped world line",
+            importance=0.5,
+            created_at=self.app.now(),
+            branch_id=self.conversation["branch_id"],
+            source_turn=1,
+            meta={
+                "user_id": "u1",
+                "character_id": self.character["id"],
+                "scope": "world",
+            },
+        )
+        self.app.repo.save_memory(world_relic)
+
+        def scoped_erase():
+            payload = self.app.dsar_erase("u1", scopes=["world"])
+            self.assertGreaterEqual(payload["erased"]["memories"], 1)
+            return payload
+
+        probe = _ScopedEraseAtWriteAndRefuseReplace(self.app.repo, scoped_erase)
+        repo = self.app.repo
+        self.app.repo = probe
+        try:
+            probe.arm()
+            status, payload = self.app.dispatch(
+                "POST",
+                f"/v1/conversations/{self.conversation['id']}/rollback",
+                {"to_turn": 0},
+            )
+        finally:
+            self.app.repo = repo
+
+        self.assertTrue(probe.fired)
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"]["code"], "not_found")
+
+        # The erase removed the world-scope relic and preserved the diary;
+        # the refused rollback restores the diary instead of deleting it.
+        self.assertIsNone(repo.get_memory("mem_scoped_world", tenant_id=None))
+        survivor = repo.get_memory("mem_rollback_diary", tenant_id=None)
+        self.assertIsNotNone(survivor)
+        self.assertEqual(survivor.status, "active")
+        self.assertNotIn("tombstone_reason", survivor.meta)
+        self.assertEqual(survivor.text, self.MEMORY_TEXT)
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertIn(self.MEMORY_TEXT, json.dumps(export))
+        self.assertNotIn("scoped world line", json.dumps(export))
 
     def test_rollback_at_the_write_does_not_resurrect_the_conversation(self):
         """The refused replace is the answer: no row re-insert, no event."""

@@ -2723,10 +2723,25 @@ class App:
         source = self.repo.list_memories(
             conversation["character_id"], conversation["branch_id"]
         )
+        # #606 review F1/F2: ``rollback`` mutates the rows it is handed and
+        # returns pre-existing branch memories, not rows this call created --
+        # branch ``"main"`` is shared by every conversation on the character,
+        # and a scoped erase deliberately keeps the rows outside its scopes.
+        # The undo therefore restores the ``(status, meta)`` this call wrote
+        # and must never delete a row it did not create.
+        before = {
+            memory.id: (memory.status, copy.deepcopy(memory.meta))
+            for memory in source
+        }
         changed = rollback(source, conversation["branch_id"], to_turn)
+        written = []
         for memory in changed:
-            self.repo.save_memory(memory)
-            self._memories_changed()
+            # #606 F1: the tombstone write must not resurrect a row an erase
+            # just removed. The conditional save also tells the undo below
+            # which writes landed and are therefore ours to take back.
+            if self.repo.save_memory_if_present(memory):
+                written.append(memory)
+                self._memories_changed()
 
         messages = [
             message
@@ -2738,24 +2753,25 @@ class App:
         # the settlement and regenerate routes report (#567, #583).
         #
         # The guard has to stay behind the tombstone writes, and it has to undo
-        # them when it refuses. An erase that lands between the memory read and
-        # the write above selects the subject's rows and deletes them; the
-        # tombstone written afterwards is a new row carrying the same
-        # ``meta.user_id``, so the DSAR export hands the text back after the
-        # route answered 404 (review F1: erase 200, rollback 404, export still
-        # listed the tombstoned relic). A guard moved *before* the writes would
-        # be worse: the erase would land after a check that already passed and
+        # them when it refuses. A guard moved *before* the writes would be
+        # worse: the erase would land after a check that already passed and
         # the rollback would report success over an erased conversation.
         if not self.repo.replace_messages(conversation_id, messages):
-            for memory in changed:
-                self.repo.delete_memory(memory.id)
+            for memory in written:
+                status, meta = before[memory.id]
+                memory.status = status
+                memory.meta = dict(meta)
+                # Restore only a row that still exists: an erase that removed
+                # it after this call wrote must not get its relic re-inserted.
+                if self.repo.save_memory_if_present(memory):
+                    self._memories_changed()
             raise ApiError(404, "not_found", "conversation not found")
         conversation["turn"] = to_turn
         self.repo.save_conversation(conversation)
 
         self._append_event(
             "conversation.rolled_back",
-            {"to_turn": to_turn, "tombstoned": len(changed)},
+            {"to_turn": to_turn, "tombstoned": len(written)},
             session_id=conversation_id,
         )
         return {
