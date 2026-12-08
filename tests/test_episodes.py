@@ -249,13 +249,13 @@ class EpisodeStoreTests(unittest.TestCase):
         for name, repo in self.adapters():
             with self.subTest(adapter=name):
                 row = build_episode_rows("conv_meta", fixture_200()[:2])[0]
-                row["meta"] = {"summary": {"text": "[turn 1] hi", "turns": [1]}}
+                row["meta"] = {"summary": "[turn 1] hi", "summary_source": {
+                    "turns": [1], "relic_ids": ["m1"], "dropped": 0}}
                 repo.save_episode(row)
                 stored = repo.list_episodes("conv_meta", "default")[0]
-                self.assertEqual(stored["meta"]["summary"]["turns"], [1])
+                self.assertEqual(stored["meta"]["summary_source"]["turns"], [1])
                 self.assertEqual(
-                    repo.get_episode(row["id"])["meta"]["summary"]["text"],
-                    "[turn 1] hi",
+                    repo.get_episode(row["id"])["meta"]["summary"], "[turn 1] hi"
                 )
 
 
@@ -379,35 +379,34 @@ class EpisodeSummaryTests(unittest.TestCase):
     def episode(self, turns=None):
         return build_episode_rows("conv_episodes", turns or fixture_200()[:3])[0]
 
-    def test_every_summary_line_is_extractive_and_cites_its_turn(self):
-        from lares.memory import new_memory
+    def test_every_summary_line_quotes_its_turn_verbatim(self):
+        app, character, conversation = make_chat_app()
+        for text in ("I like tea.", "My sister is called Ada."):
+            app.post_message(conversation["id"], {"text": text})
+        rows = app.episode_summaries(conversation["id"])
+        summary = rows[0]["summary"]
+        messages = app.repo.list_messages(conversation["id"])
+        by_turn = {row["turn"]: [m["text"] for m in messages if m["turn"] == row["turn"]]
+                   for row in messages}
+        self.assertEqual(len(summary["text"].splitlines()), len(summary["turns"]))
+        for line, turn in zip(summary["text"].splitlines(), summary["turns"]):
+            prefix = f"[turn {turn}] "
+            self.assertTrue(line.startswith(prefix), line)
+            self.assertTrue(
+                any(line[len(prefix):] in text for text in by_turn[turn]), line
+            )
 
-        relics = [
-            new_memory(
-                "preference", "The keeper likes tea.", source_turn=1, source_id="m1"
-            ),
-            new_memory("event", "The kettle broke.", source_turn=3, source_id="m3"),
-        ]
-        summary = summarize_episode(self.episode(), relics)
-        self.assertEqual(
-            summary["text"].splitlines(),
-            ["[turn 1] The keeper likes tea.", "[turn 3] The kettle broke."],
-        )
-        self.assertEqual(summary["turns"], [1, 3])
-        self.assertEqual(len(summary["relic_ids"]), 2)
-
-    def test_a_summary_stays_within_its_token_budget(self):
+    def test_a_summary_spends_whole_lines_only_and_records_what_it_dropped(self):
         from lares.memory import new_memory, tokens
 
-        relics = [
-            new_memory(
-                "event", "The keeper likes tea.", source_turn=number, source_id=f"m{number}"
-            )
-            for number in range(1, 21)
-        ]
-        summary = summarize_episode(self.episode(), relics, max_tokens=7)
-        self.assertLessEqual(len(tokens(summary["text"])), 7)
-        self.assertEqual(summary["turns"], [1])
+        relics = [new_memory("event", "The keeper likes tea.", source_turn=n,
+                             source_id=f"m{n}") for n in range(1, 21)]
+        summary = summarize_episode(self.episode(), relics, max_tokens=11)
+        self.assertLessEqual(len(tokens(summary["summary"])), 11)
+        self.assertEqual(summary["summary_tokens"], len(tokens(summary["summary"])))
+        self.assertGreaterEqual(summary["summary_source"]["dropped"], 18)
+        for line in summary["summary"].splitlines():
+            self.assertTrue(line.endswith("The keeper likes tea."), line)
 
     def test_the_hash_changes_when_a_linked_relic_is_superseded(self):
         from lares.memory import new_memory
@@ -417,13 +416,12 @@ class EpisodeSummaryTests(unittest.TestCase):
                 "preference", "The keeper likes tea.", source_turn=1, source_id="m1"
             )
         ]
-        summary = summarize_episode(self.episode(), relics)
-        stored = {"meta": {"summary": summary}}
+        stored = {"meta": summarize_episode(self.episode(), relics)}
         self.assertFalse(episode_summary_stale(stored, relics))
         relics[0].status = "superseded"
         self.assertTrue(episode_summary_stale(stored, relics))
 
-    def test_correcting_a_relic_makes_the_summary_stale_until_rebuild(self):
+    def test_correcting_a_relic_hides_the_summary_until_rebuild(self):
         app, character, conversation = make_chat_app()
         app.post_message(conversation["id"], {"text": "I like tea."})
         rows = app.episode_summaries(conversation["id"])
@@ -433,12 +431,23 @@ class EpisodeSummaryTests(unittest.TestCase):
 
         memory_id = app.repo.list_episode_memories(rows[0]["id"])[0]
         app.correct_memory(memory_id, {"text": "I prefer coffee."})
-        self.assertTrue(app.episode_summaries(conversation["id"])[0]["stale"])
+        stale = app.episode_summaries(conversation["id"])[0]
+        self.assertTrue(stale["stale"])
+        self.assertIsNone(stale["summary"])
 
         app.rebuild_episodes(conversation["id"], character_id=character["id"])
-        rebuilt = app.episode_summaries(conversation["id"])
-        self.assertFalse(rebuilt[0]["stale"])
-        self.assertIn("coffee", rebuilt[0]["summary"]["text"])
+        rebuilt = app.episode_summaries(conversation["id"])[0]
+        self.assertFalse(rebuilt["stale"])
+        self.assertIn("coffee", rebuilt["summary"]["text"])
+
+    def test_rebuilding_an_unchanged_episode_does_not_rewrite_the_summary(self):
+        app, character, conversation = make_chat_app()
+        app.post_message(conversation["id"], {"text": "I like tea."})
+        with patch.object(
+            app.repo, "save_episode", wraps=app.repo.save_episode
+        ) as save:
+            app.rebuild_episodes(conversation["id"], character_id=character["id"])
+        self.assertEqual(save.call_count, 0)
 
     def test_disabled_storage_writes_no_summary(self):
         app, character, conversation = make_chat_app()
@@ -526,10 +535,7 @@ class EpisodeCliTests(unittest.TestCase):
                 )
             self.assertEqual(code, 0)
             rows = json.loads(rebuilt.getvalue())
-            self.assertIn(
-                "[turn 1] The keeper likes tea.",
-                rows[0]["meta"]["summary"]["text"],
-            )
+            self.assertIn("[turn 1] The keeper likes tea.", rows[0]["meta"]["summary"])
 
             listed = io.StringIO()
             with patch.dict(
@@ -543,6 +549,23 @@ class EpisodeCliTests(unittest.TestCase):
             listed_rows = json.loads(listed.getvalue())
             self.assertEqual(listed_rows[0]["summary"]["turns"], [1])
             self.assertFalse(listed_rows[0]["stale"])
+            self.assertIn("[turn 1] ", listed_rows[0]["summary"]["text"])
+
+            repo = SqliteRepository(database)
+            relic = repo.list_memories("lar_cli", "main", include_all=True)[0]
+            relic.status = "superseded"
+            repo.save_memory(relic)
+            repo.close()
+            stale = io.StringIO()
+            with patch.dict(
+                os.environ, {"LARES_DATABASE_URL": url}, clear=False
+            ), contextlib.redirect_stdout(stale):
+                code = cli.main(
+                    ["episodes", "list", "--conversation", "conv_episodes"]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("stale:", stale.getvalue())
+            self.assertNotIn("The keeper likes tea.", stale.getvalue())
 
 
 if __name__ == "__main__":

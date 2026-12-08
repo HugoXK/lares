@@ -2107,16 +2107,18 @@ class App:
         return {"episodes": rows, "messages": messages, "linked": linked}
 
     def _episode_relics(
-        self, episode: Dict[str, Any]
+        self, episode: Dict[str, Any], pools: Optional[Dict[tuple, Any]] = None
     ) -> List[Any]:
         """The relics linked to one episode, resolved from the live store."""
 
-        character_id = episode.get("character_id")
-        branch_id = str(episode.get("branch_id") or "main")
-        pools = self.repo.list_memories(
-            character_id, branch_id, include_all=True
-        )
-        by_id = {memory.id: memory for memory in pools}
+        pools = {} if pools is None else pools
+        key = (episode.get("character_id"), str(episode.get("branch_id") or "main"))
+        if key not in pools:
+            pools[key] = {
+                memory.id: memory
+                for memory in self.repo.list_memories(*key, include_all=True)
+            }
+        by_id = pools[key]
         return [
             by_id[memory_id]
             for memory_id in self.repo.list_episode_memories(episode["id"])
@@ -2133,27 +2135,10 @@ class App:
         pools: Dict[tuple, Dict[str, Any]] = {}
         updated = 0
         for row in episodes:
-            key = (
-                row.get("character_id"),
-                str(row.get("branch_id") or "main"),
-            )
-            if key not in pools:
-                pools[key] = {
-                    memory.id: memory
-                    for memory in self.repo.list_memories(
-                        key[0], key[1], include_all=True
-                    )
-                }
-            by_id = pools[key]
-            relics = [
-                by_id[memory_id]
-                for memory_id in self.repo.list_episode_memories(row["id"])
-                if memory_id in by_id
-            ]
-            summary = summarize_episode(row, relics)
+            fresh = summarize_episode(row, self._episode_relics(row, pools))
             meta = dict(row.get("meta") or {})
-            if meta.get("summary") != summary:
-                meta["summary"] = summary
+            if {key: meta.get(key) for key in fresh} != fresh:
+                meta.update(fresh)
                 row["meta"] = meta
                 self.repo.save_episode(row)
                 updated += 1
@@ -2175,14 +2160,18 @@ class App:
         result: List[Dict[str, Any]] = []
         for row in rows:
             meta = dict(row.get("meta") or {})
-            summary = meta.get("summary")
-            result.append(
-                {
-                    **row,
-                    "summary": summary if isinstance(summary, dict) else None,
-                    "stale": episode_summary_stale(row, self._episode_relics(row)),
+            stale = episode_summary_stale(row, self._episode_relics(row))
+            source = meta.get("summary_source") or {}
+            summary = None
+            if not stale and meta.get("summary"):
+                summary = {
+                    "text": meta["summary"],
+                    "turns": list(source.get("turns") or []),
+                    "relic_ids": list(source.get("relic_ids") or []),
+                    "dropped": int(source.get("dropped") or 0),
+                    "tokens": int(meta.get("summary_tokens") or 0),
                 }
-            )
+            result.append({**row, "summary": summary, "stale": stale})
         return result
 
     def _relink_episode_memories(

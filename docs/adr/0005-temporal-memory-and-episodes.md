@@ -124,26 +124,15 @@ statement is a schema change, not a comment fix.
 
 ## Amendment (P12b, #14) — a summary lives under `episodes.meta`
 
-An episode summary is extractive: each line is `[turn N]` followed by the body
-of a relic linked to that episode, so nothing is generated and every sentence
-is traceable to a source turn by construction (no model call, no judge). It
-spends at most `SUMMARY_MAX_TOKENS` (60) tokens; only the first line is
-shortened when that line alone does not fit, and later lines are never cut.
+An episode summary is extractive: each line is `[turn N]` plus the body of a
+linked relic, so every line is traceable to a source turn and no model or judge
+is called. It spends at most `SUMMARY_MAX_TOKENS` (60) tokens, adds whole lines
+only, and records in `summary_source["dropped"]` how many relics it left out.
 
-It is stored as `meta["summary"]` — `text`, `turns`, `relic_ids`,
-`content_hash`, `token_count` — deliberately not as new columns:
-
-- no schema step for a value that is written and read together with the row it
-  describes, so the table keeps one row per episode;
-- the digest of `(id, status, text)` across the linked relics **is** the
-  staleness signal. A correction supersedes the old relic in place, the digest
-  stops matching, and `lares episodes list` reports `stale` without a reverse
-  index from memory to episode;
-- a rebuild re-links relics by `memory.source_id` and rewrites the summary, so
-  the stored text cannot drift from the episode it describes.
-
-The in-memory adapter now decodes `meta` on `save_episode` the way SQLite and
-Postgres already did; before this slice it handed back the serialised string,
-which a summary could not be stored in. Rollback is deleting the one JSON key:
-readers treat a missing summary as absent, never as stale, and no data
-migration is involved.
+It is four `meta` keys — `summary`, `summary_source`, `summary_hash`,
+`summary_tokens` — not new columns: no schema step for a value written with the
+row it describes, and the digest of `(id, status, text)` across the linked
+relics **is** the staleness signal. A correction supersedes a relic in place,
+the digest stops matching and `lares episodes list` hides the text, and a
+rebuild re-links by `memory.source_id` and writes it again. Rollback is
+deleting the keys; a missing summary reads as absent, not stale.

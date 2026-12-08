@@ -6,16 +6,16 @@ The first public release will be `0.1.0`. Until then this section is the working
 record.
 
 
-- **An episode carries an extractive, cited summary (#14)**: a summary is one
-  `[turn N]` line per linked relic quoting the relic body, so every line is
-  traceable to a source turn by construction and no model is called. It spends
-  at most `SUMMARY_MAX_TOKENS` (60) tokens, shortening only the first line when
-  that line alone does not fit, and is stored under `episodes.meta.summary`
-  with a digest of its linked relics. Correcting a relic supersedes it in
-  place, so the digest stops matching and `lares episodes list` reports
-  `stale` until `lares episodes rebuild` re-links and refreshes the text. No
-  schema change, no new dependency; with `LARES_EPISODES=0` nothing is written
-  and retrieval output stays byte-identical.
+- **An episode carries an extractive, cited summary (#14)**: one `[turn N]`
+  line per linked relic quoting the relic body, so every line is traceable to
+  a source turn and no model is called. It spends at most `SUMMARY_MAX_TOKENS`
+  (60) tokens, whole lines only, and records how many relics it dropped. The
+  text is stored under `episodes.meta.summary` with a digest of the linked
+  relics: correcting a relic supersedes it in place, the digest stops
+  matching, and `lares episodes list` hides the stale text and reports
+  `stale` until `lares episodes rebuild` refreshes it. No schema change, no
+  dependency; with `LARES_EPISODES=0` nothing is written and retrieval output
+  stays byte-identical.
 
 
 - **A turn is assembled from one token budget instead of a character cap

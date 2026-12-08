@@ -1778,7 +1778,7 @@ def _episodes(args: argparse.Namespace) -> int:
         summary = row.get("summary") or {}
         for line in str(summary.get("text") or "").splitlines():
             print("     " + _escape_terminal_text(line))
-        if summary and row.get("stale"):
+        if row.get("stale"):
             print("     stale: a linked relic changed; run `lares episodes rebuild`")
     return 0
 

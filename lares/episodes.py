@@ -11,8 +11,9 @@ idempotent:
    tokenizer and plain Jaccard overlap -- no embeddings, no model;
 4. a maximum number of turns per episode.
 
-Nothing in this module produces summary text: an episode is a range, a reason,
-and links to the relics written inside it.
+An episode is a range, a reason, and links to the relics written inside it.
+``summarize_episode`` quotes those relics verbatim as ``[turn N]`` lines, so
+no summary sentence can claim something no source turn says.
 """
 
 from __future__ import annotations
@@ -266,10 +267,9 @@ def summarize_episode(
 ) -> Dict[str, Any]:
     """Extractive summary of one episode: every line quotes a linked relic.
 
-    Nothing here is generated or paraphrased, so no summary sentence can claim
-    something no source turn says: a line is ``[turn N]`` plus the relic body.
-    Lines are added in turn order until the token budget is spent; when the
-    first line alone does not fit it is shortened, and no later line is cut.
+    A line is ``[turn N]`` plus the relic body the extractor copied from that
+    turn, so nothing is paraphrased. Lines are added whole, in turn order, while
+    they fit; ``summary_source["dropped"]`` counts what the budget left out.
     """
 
     if max_tokens < 1:
@@ -284,29 +284,23 @@ def summarize_episode(
     budget_left = int(max_tokens)
     for relic in ordered:
         relic_id, _, text, turn = _relic_fields(relic)
-        body = " ".join(str(text).split())
-        line = _cited_line(turn, body)
-        if len(tokens(line)) > budget_left:
-            if lines:
-                break
-            words = body.split()
-            while words and len(tokens(_cited_line(turn, " ".join(words)))) > budget_left:
-                words.pop()
-            if not words:
-                continue
-            line = _cited_line(turn, " ".join(words))
+        line = _cited_line(turn, " ".join(str(text).split()))
+        cost = len(tokens(line))
+        if cost > budget_left:
+            break
         lines.append(line)
         turns.append(int(turn))
         relic_ids.append(relic_id)
-        budget_left -= len(tokens(line))
-        if budget_left <= 0:
-            break
+        budget_left -= cost
     return {
-        "text": "\n".join(lines),
-        "turns": turns,
-        "relic_ids": relic_ids,
-        "content_hash": episode_summary_hash(relics),
-        "token_count": int(max_tokens) - budget_left,
+        "summary": "\n".join(lines),
+        "summary_source": {
+            "turns": turns,
+            "relic_ids": relic_ids,
+            "dropped": len(ordered) - len(lines),
+        },
+        "summary_hash": episode_summary_hash(relics),
+        "summary_tokens": int(max_tokens) - budget_left,
     }
 
 
@@ -321,7 +315,6 @@ def episode_summary_stale(
     """
 
     meta = episode.get("meta") if isinstance(episode, Mapping) else None
-    summary = meta.get("summary") if isinstance(meta, Mapping) else None
-    if not isinstance(summary, Mapping):
+    if not isinstance(meta, Mapping) or not meta.get("summary_hash"):
         return False
-    return str(summary.get("content_hash") or "") != episode_summary_hash(relics)
+    return str(meta["summary_hash"]) != episode_summary_hash(relics)
