@@ -2687,7 +2687,12 @@ class App:
                     "meta": dict(message.get("meta") or {}, copied_from=message["id"]),
                 }
             )
-        self.repo.replace_messages(child["id"], copied)
+        # #606: the write is the guard, as it is in ``regenerate`` (#583). A
+        # child erased between the row insert and this copy must not continue
+        # as a fork: no memory clones, no event, and the route reports the
+        # conversation as missing rather than handing back a dead summary.
+        if not self.repo.replace_messages(child["id"], copied):
+            raise ApiError(404, "not_found", "conversation not found")
 
         source = self.repo.list_memories(parent["character_id"], parent["branch_id"])
         clones = fork(source, parent["branch_id"], child["branch_id"])
@@ -2728,7 +2733,11 @@ class App:
             for message in self.repo.list_messages(conversation_id)
             if int(message.get("turn", 0)) <= to_turn
         ]
-        self.repo.replace_messages(conversation_id, messages)
+        # #606: a refused replace means the conversation is gone, so the row
+        # is not re-inserted and no rollback event is appended. Same typed 404
+        # the settlement and regenerate routes report (#567, #583).
+        if not self.repo.replace_messages(conversation_id, messages):
+            raise ApiError(404, "not_found", "conversation not found")
         conversation["turn"] = to_turn
         self.repo.save_conversation(conversation)
 

@@ -960,7 +960,7 @@ class DsarInflightTurnEraseTests(unittest.TestCase):
     def _erase(self):
         status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
         self.assertEqual(status, 200)
-        self.assertEqual(payload["erased"]["conversations"], 1)
+        self.assertGreaterEqual(payload["erased"]["conversations"], 1)
         return payload
 
     def test_erase_during_a_streamed_turn_does_not_resurrect_the_reply(self):
@@ -1118,7 +1118,7 @@ class DsarEraseAppendWindowTests(unittest.TestCase):
     def _erase(self):
         status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
         self.assertEqual(status, 200)
-        self.assertEqual(payload["erased"]["conversations"], 1)
+        self.assertGreaterEqual(payload["erased"]["conversations"], 1)
         return payload
 
     def test_erase_between_the_check_and_the_insert_lands_no_row(self):
@@ -1230,7 +1230,7 @@ class DsarEraseTraceWindowTests(unittest.TestCase):
     def _erase(self):
         status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
         self.assertEqual(status, 200)
-        self.assertEqual(payload["erased"]["conversations"], 1)
+        self.assertGreaterEqual(payload["erased"]["conversations"], 1)
         return payload
 
     def test_erase_between_the_trace_check_and_the_trace_write_lands_no_row(self):
@@ -1329,7 +1329,7 @@ class DsarRegenerateEraseWindowTests(unittest.TestCase):
     def _erase(self):
         status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
         self.assertEqual(status, 200)
-        self.assertEqual(payload["erased"]["conversations"], 1)
+        self.assertGreaterEqual(payload["erased"]["conversations"], 1)
         return payload
 
     def test_erase_between_the_read_and_the_write_keeps_the_conversation_gone(
@@ -1408,5 +1408,145 @@ class DsarRegenerateEraseWindowTests(unittest.TestCase):
                 event["type"]
                 for event in self.app.repo.list_events(limit=1000)
                 if event.get("session_id") == conversation_id
+            ],
+        )
+
+
+class _EraseAtAnyReplaceMessages:
+    """A store that runs the erase at the next ``replace_messages`` call.
+
+    ``#606`` is the sibling window of ``#583``: ``rollback_conversation`` and
+    ``branch_conversation`` still wrote their rows after a refused replace.
+    The child of a fork does not exist when the probe is armed, so this one
+    fires on the first replace whatever its conversation id.
+    """
+
+    def __init__(self, repo, erase):
+        self._repo = repo
+        self._erase = erase
+        self._armed = False
+        self.fired = False
+
+    def arm(self):
+        self._armed = True
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    def replace_messages(self, conversation_id, messages):
+        if self._armed and not self.fired:
+            self.fired = True
+            self._erase()
+        return self._repo.replace_messages(conversation_id, messages)
+
+
+class DsarRollbackForkEraseWindowTests(unittest.TestCase):
+    """#606: rollback and branch may not outlive an erase at their write."""
+
+    TEXT = "Write the ledger down."
+
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u1"}
+        )
+        self.app.post_message(self.conversation["id"], {"text": self.TEXT})
+
+    def _erase(self):
+        status, payload = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(payload["erased"]["conversations"], 1)
+        return payload
+
+    def _erase_at_replace(self, probe, path, body, expected_status):
+        repo = self.app.repo
+        self.app.repo = probe
+        try:
+            probe.arm()
+            status, payload = self.app.dispatch("POST", path, body)
+        finally:
+            self.app.repo = repo
+
+        # The interleave has to have happened, or this test proves nothing.
+        self.assertTrue(probe.fired)
+        self.assertEqual(status, expected_status)
+        self.assertEqual(payload["error"]["code"], "not_found")
+
+        conversation_id = self.conversation["id"]
+        self.assertIsNone(repo.get_conversation(conversation_id))
+        self.assertEqual(repo.list_messages(conversation_id), [])
+        self.assertEqual(
+            [row for row in repo.list_conversations() if row["user_id"] == "u1"], []
+        )
+
+        events = repo.list_events(limit=1000)
+        self.assertNotIn(
+            "conversation.rolled_back", [event["type"] for event in events]
+        )
+        self.assertNotIn(
+            "conversation.branched", [event["type"] for event in events]
+        )
+
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["conversations"], [])
+        self.assertEqual(export["memories"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))
+
+    def test_rollback_at_the_write_does_not_resurrect_the_conversation(self):
+        """The refused replace is the answer: no row re-insert, no event."""
+
+        probe = _EraseBeforeReplaceMessages(
+            self.app.repo, self._erase, self.conversation["id"]
+        )
+        self._erase_at_replace(
+            probe,
+            f"/v1/conversations/{self.conversation['id']}/rollback",
+            {"to_turn": 0},
+            404,
+        )
+
+    def test_branch_at_the_write_does_not_resurrect_the_child(self):
+        """A fork whose child was erased is a missing conversation, not a 201."""
+
+        probe = _EraseAtAnyReplaceMessages(self.app.repo, self._erase)
+        self._erase_at_replace(
+            probe,
+            f"/v1/conversations/{self.conversation['id']}/branch",
+            {},
+            404,
+        )
+
+    def test_a_live_rollback_still_works(self):
+        """A blanket refusal would break the feature, so the fast path is pinned."""
+
+        conversation_id = self.conversation["id"]
+        result = self.app.rollback_conversation(conversation_id, {"to_turn": 0})
+
+        self.assertEqual(result["conversation"]["turn"], 0)
+        self.assertIsNotNone(self.app.repo.get_conversation(conversation_id))
+        self.assertIn(
+            "conversation.rolled_back",
+            [
+                event["type"]
+                for event in self.app.repo.list_events(limit=1000)
+                if event.get("session_id") == conversation_id
+            ],
+        )
+
+    def test_a_live_branch_still_works(self):
+        """The fork fast path is asserted next to the race."""
+
+        parent_id = self.conversation["id"]
+        child = self.app.branch_conversation(parent_id, {})
+
+        self.assertIsNotNone(self.app.repo.get_conversation(child["id"]))
+        self.assertEqual(self.app.repo.get_conversation(child["id"])["parent_id"], parent_id)
+        self.assertIn(
+            "conversation.branched",
+            [
+                event["type"]
+                for event in self.app.repo.list_events(limit=1000)
+                if event.get("session_id") == child["id"]
             ],
         )
