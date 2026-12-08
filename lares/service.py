@@ -189,6 +189,11 @@ SUPPORT_REPLY = (
     "services."
 )
 
+#: The outbox event type a traced turn writes for one audit event. The
+#: dispatcher resolves it through ``App.outbox_handlers``; the payload is a
+#: pointer ({event_id, user_id}), never the audit payload itself.
+OUTBOX_WEBHOOK_DELIVERY = "webhook.deliver"
+
 FORGET_TOPIC_PREVIEW_SAMPLES = 50
 FORGET_TOPIC_CONFIRM_TTL = 300
 MAX_FORGET_TOPIC_LENGTH = 200
@@ -2809,11 +2814,6 @@ class App:
         branch = conversation["branch_id"]
         user_id = conversation["user_id"]
 
-        user_message = self._append_message(conversation_id, "user", text, turn)
-        self._append_event(
-            "message.user", {"turn": turn, "text": text}, session_id=conversation_id
-        )
-
         return {
             "conversation": conversation,
             "character": character,
@@ -2824,8 +2824,28 @@ class App:
             "turn": turn,
             "branch": branch,
             "user_id": user_id,
-            "user_message": user_message,
         }
+
+    def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist the user message and emit ``message.user`` inside the trace.
+
+        Every chat path calls this exactly once, while ``capture_trace`` binds
+        the turn's collector (P01b-2b). The event's outbox pointer therefore
+        carries the same ``trace_id`` the turn's ``turn_traces`` row does, and
+        a refused turn never reaches here: ``_chat_prelude`` raises before the
+        body runs, so no message or event is written.
+        """
+
+        conversation_id = context["conversation"]["id"]
+        context["user_message"] = self._append_message(
+            conversation_id, "user", context["text"], context["turn"]
+        )
+        self._append_event(
+            "message.user",
+            {"turn": context["turn"], "text": context["text"]},
+            session_id=conversation_id,
+        )
+        return context["user_message"]
 
     # --------------------------------------------------------------- provenance
     def _start_trace(self, context: Dict[str, Any]) -> Any:
@@ -3028,6 +3048,7 @@ class App:
     def _post_message_body(
         self, context: Dict[str, Any], now: float
     ) -> Dict[str, Any]:
+        self._begin_user_turn(context)
         conversation_id = context["conversation"]["id"]
         if context["verdict"]["action"] == "support":
             assistant = self._append_message(
@@ -3318,6 +3339,10 @@ class App:
         now = self.now() if now is None else now
         context = self._chat_prelude(conversation_id, payload, now)
         trace = self._start_trace(context)
+        # Both verdicts emit the user turn once, under this turn's trace; the
+        # support branch below must not repeat it.
+        with capture_trace(trace):
+            self._begin_user_turn(context)
 
         if context["verdict"]["action"] == "support":
             trace.set(
@@ -3904,7 +3929,10 @@ class App:
 
             return StreamHandle(meta=meta, events=support_events())
 
+        # The support branch above persisted its user turn through
+        # ``_post_message_body``; only this non-support branch still needs it.
         with capture_trace(trace):
+            self._begin_user_turn(context)
             extraction = self._contradiction_extraction(context, turn)
             candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
@@ -6219,13 +6247,36 @@ class App:
         """Handlers the outbox dispatcher runs, keyed by event ``type``.
 
         The CLI resolves this same method, so ``lares events dispatch`` can
-        never drift from what the server registers. It is empty until a
-        producer exists: P01b-2b registers webhook delivery here. An empty map
-        means dispatch refuses to claim anything rather than failing events
-        into the dead-letter queue (#133).
+        never drift from what the server registers. P01b-2b registers the
+        webhook fan-out here: a traced turn writes one pointer row per audit
+        event, and this handler re-reads the event and enqueues its deliveries.
+        The map is never empty, so dispatch no longer refuses a run (#133).
         """
 
-        return {}
+        return {OUTBOX_WEBHOOK_DELIVERY: self._deliver_webhook_event}
+
+    def _deliver_webhook_event(self, envelope: Dict[str, Any]) -> None:
+        """Fan one pointed-at audit event out to its subscribed endpoints.
+
+        The dispatcher binds the envelope's ``trace_id`` around this call, so
+        the delivery job it creates joins the turn that produced the event.
+        An erased event has no row left; the pointer is consumed and nothing
+        is delivered, which is the correct DSAR outcome rather than an error.
+        """
+
+        event_id = str((envelope.get("payload") or {}).get("event_id") or "")
+        if not event_id:
+            return
+        event = self.repo.get_event(event_id)
+        if event is None:
+            return
+        enqueue_event_deliveries(
+            self.repo,
+            event,
+            tenant_id=str(envelope.get("tenant_id") or "default"),
+            now=self.now(),
+            only_new=True,
+        )
 
     def dsar_export(self, user_id: str) -> Dict[str, Any]:
         """Export the stored data one user owns (GDPR art. 15).
@@ -6996,21 +7047,53 @@ class App:
         *,
         session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Append the audit event and route its webhook fan-out exactly once.
+
+        Inside a turn trace (P01b-2b) the audit row and a pointer-only outbox
+        row commit in one repository transaction: the pointer names the event
+        id and the turn's subject, never the event payload, so no message text
+        reaches the outbox. The dispatcher later re-reads the event and reuses
+        ``enqueue_event_deliveries``. An event emitted outside a turn -- or
+        when tracing is disabled, because then no ``turn_traces`` row can make
+        it traceable -- keeps the direct fan-out it always had, so every event
+        has exactly one active delivery path.
+        """
+
         created_at = self.now()
-        stored = self.repo.append_event(
-            {
-                "type": event_type,
-                "payload": payload,
-                "session_id": session_id,
-                "created_at": created_at,
-            }
+        collector = current_collector()
+        user_id = (
+            str(getattr(collector, "user_id", "") or "")
+            if collector is not None
+            else ""
         )
-        enqueue_event_deliveries(
-            self.repo,
-            stored,
-            tenant_id=current_tenant(),
-            now=created_at,
-        )
+        record = {
+            "type": event_type,
+            "payload": payload,
+            "session_id": session_id,
+            "created_at": created_at,
+        }
+        if collector is None or not collector.enabled or not user_id:
+            stored = self.repo.append_event(record)
+            enqueue_event_deliveries(
+                self.repo,
+                stored,
+                tenant_id=current_tenant(),
+                now=created_at,
+            )
+            return stored
+        tenant_id = current_tenant()
+        with self.repo.transaction():
+            stored = self.repo.append_event(record)
+            self.repo.append_outbox_event(
+                {
+                    "type": OUTBOX_WEBHOOK_DELIVERY,
+                    "tenant_id": tenant_id,
+                    "trace_id": collector.trace_id,
+                    "causation_id": stored["id"],
+                    "occurred_at": created_at,
+                    "payload": {"event_id": stored["id"], "user_id": user_id},
+                }
+            )
         return stored
 
     # -------------------------------------------------------------------- meta

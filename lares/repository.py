@@ -3948,21 +3948,26 @@ class InMemoryRepository:
     # ------------------------------------------------------------------ outbox
     @contextmanager
     def transaction(self) -> Iterator["InMemoryRepository"]:
-        """Roll back the outbox journal only.
+        """Roll back the event and outbox journal.
 
-        ``outbox`` rows and ``outbox_consumers`` offsets written through this
-        adapter's outbox methods are snapshotted (deep copy) and restored when
-        the block raises. Other InMemoryRepository writes (characters, conversations,
-        memories, ...) are not part of this journal.
+        ``events``, ``outbox`` rows and ``outbox_consumers`` offsets written
+        through this adapter are snapshotted (deep copy) and restored when the
+        block raises. The event list joined the journal with P01b-2b: a traced
+        turn writes its audit row and outbox pointer in one transaction, and an
+        adapter cannot claim that pair is atomic while only half of it rolls
+        back. Other InMemoryRepository writes (characters, conversations,
+        memories, ...) are still outside this journal.
         """
 
         with self._outbox_lock:
-            events = copy.deepcopy(self.outbox)
+            events = copy.deepcopy(self.events)
+            outbox = copy.deepcopy(self.outbox)
             offsets = copy.deepcopy(self.outbox_consumers)
             try:
                 yield self
             except BaseException:
-                self.outbox, self.outbox_consumers = events, offsets
+                self.events = events
+                self.outbox, self.outbox_consumers = outbox, offsets
                 raise
 
     def append_outbox_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -4113,6 +4118,23 @@ class InMemoryRepository:
                     and row.get("last_error")]
         rows.sort(key=lambda row: (float(row["available_at"]), str(row["id"])))
         return rows[: max(0, int(limit))]
+
+    def list_outbox_tenants(self) -> List[str]:
+        """Tenants holding at least one undispatched row, sorted.
+
+        The worker's dispatcher is tenant-bound, so it needs exactly the tenant
+        set that can do work. This is a read-only discovery query: it names no
+        payload, and an empty result means no tenant needs a claim.
+        """
+
+        with self._outbox_lock:
+            return sorted(
+                {
+                    str(row.get("tenant_id") or OUTBOX_DEFAULT_TENANT)
+                    for row in self.outbox
+                    if row["published_at"] is None
+                }
+            )
 
 class SqliteRepository:
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
@@ -7775,6 +7797,21 @@ class SqliteRepository:
             value["attempts"] = int(value["attempts"])
             values.append(value)
         return values
+
+    def list_outbox_tenants(self) -> List[str]:
+        """Tenants holding at least one undispatched row, sorted.
+
+        PostgresRepository inherits this implementation; both adapters share
+        the outbox contract, so the worker's tenant discovery cannot drift.
+        """
+
+        rows = self._fetchall(
+            "SELECT DISTINCT tenant_id FROM outbox "
+            "WHERE published_at IS NULL ORDER BY tenant_id",
+            (),
+        )
+        return [str(row["tenant_id"]) for row in rows]
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()

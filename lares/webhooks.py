@@ -422,8 +422,15 @@ def enqueue_event_deliveries(
     *,
     tenant_id: str = "default",
     now: Optional[float] = None,
+    only_new: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Create one delivery and one job per active, subscribed endpoint."""
+    """Create one delivery and one job per active, subscribed endpoint.
+
+    ``only_new`` suppresses the job for a delivery row that already exists.
+    The outbox consumer is at-least-once, so it can run twice for one pointer;
+    without this the retry would enqueue a second ``webhook_delivery`` job for
+    the same delivery id and the endpoint would receive the event twice.
+    """
 
     event_type = event.get("type")
     if event_type not in EVENT_CATALOG:
@@ -436,6 +443,15 @@ def enqueue_event_deliveries(
         tenant_id=tenant_id, active=True, limit=1000
     ):
         if not endpoint_accepts(endpoint.get("events") or (), event_type):
+            continue
+        delivery_id = (
+            "whd_" + delivery_key(endpoint["id"], event["id"])[:24]
+        )
+        existing = (
+            repo.get_webhook_delivery(delivery_id) if only_new else None
+        )
+        if existing is not None:
+            created.append(existing)
             continue
         delivery = repo.create_webhook_delivery(
             {

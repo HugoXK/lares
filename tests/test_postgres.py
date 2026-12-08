@@ -1,9 +1,11 @@
 import hashlib
+import json
 import os
 import threading
 import time
 import unittest
 from contextlib import contextmanager
+from unittest import mock
 
 import test_outbox
 from test_outbox import AdapterFailureContract, event
@@ -19,8 +21,13 @@ from lares.postgres import (
     pool_settings,
     upsert_sql,
 )
-from lares.repository import SCHEMA_VERSION, InMemoryRepository
+from lares.repository import (
+    SCHEMA_VERSION,
+    InMemoryRepository,
+    _json_references_user,
+)
 from lares.store import create_key_record, revoke_key
+from lares.tracing import current_collector
 
 DSN = os.getenv("LARES_TEST_POSTGRES_DSN")
 
@@ -296,8 +303,31 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
             )
         )
 
+    @staticmethod
+    def _decoded(payload):
+        return json.loads(payload) if isinstance(payload, str) else payload
+
     def test_hard_delete_erases_subject_outbox_rows(self):
-        conversation = self._seed_dsar_user("u1")
+        # The expected count is derived, never hard-coded: a traced turn now
+        # writes one pointer-only `webhook.deliver` row per `_append_event`
+        # call, and erase must sweep those pointers with the fixtures. A new
+        # pointer or a new fixture would otherwise silently break the count.
+        traced = []
+        original = App._append_event
+
+        def record(service, event_type, payload, **kwargs):
+            collector = current_collector()
+            if (
+                collector is not None
+                and getattr(collector, "enabled", False)
+                and getattr(collector, "user_id", None)
+            ):
+                traced.append(event_type)
+            return original(service, event_type, payload, **kwargs)
+
+        with mock.patch.object(App, "_append_event", record):
+            conversation = self._seed_dsar_user("u1")
+
         message_id = self.repo._fetchone(
             "SELECT id FROM messages WHERE conversation_id = %s LIMIT 1",
             (conversation["id"],),
@@ -319,17 +349,51 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
             )
             self.repo.record_outbox_offset("probe", event_id)
 
+        outbox = self.repo._fetchall(
+            "SELECT id, type, payload, trace_id FROM outbox ORDER BY id"
+        )
+        pointers = [row for row in outbox if row["type"] == "webhook.deliver"]
+        self.assertEqual(len(pointers), len(traced))
+        self.assertTrue(pointers)
+        trace = self.repo.get_turn_trace(conversation["id"] + ":1")
+        self.assertIsNotNone(trace)
+        for row in pointers:
+            payload = self._decoded(row["payload"])
+            self.assertEqual(set(payload), {"event_id", "user_id"})
+            self.assertEqual(payload["user_id"], "u1")
+            self.assertIsNotNone(self.repo.get_event(payload["event_id"]))
+            self.assertEqual(row["trace_id"], trace["trace_id"])
+
+        conversation_ids = [conversation["id"]]
+        message_ids = [
+            row["id"]
+            for row in self.repo._fetchall(
+                "SELECT id FROM messages WHERE conversation_id = %s",
+                (conversation["id"],),
+            )
+        ]
+        owned_ids = conversation_ids + message_ids
+        expected = {
+            row["id"]
+            for row in outbox
+            if _json_references_user(self._decoded(row["payload"]), "u1", owned_ids)
+        }
+        # The two fixtures plus every pointer the traced turn wrote.
+        self.assertEqual(
+            expected, {"obx-u1", "obx-u1-conv"} | {row["id"] for row in pointers}
+        )
+
         erased = self.repo.hard_delete_user_data("u1", marker=self._marker("u1"))
 
-        self.assertEqual(erased["outbox"], 2)
-        remaining = {row["id"] for row in self.repo.list_outbox_events(limit=10)}
+        self.assertEqual(erased["outbox"], len(expected))
+        remaining = {row["id"] for row in self.repo.list_outbox_events(limit=50)}
         self.assertEqual(remaining, {"obx-u2", "obx-u2-mention"})
-        for event_id in ("obx-u1", "obx-u1-conv"):
+        for event_id in expected:
             self.assertFalse(self.repo.outbox_offset_recorded("probe", event_id))
         for event_id in ("obx-u2", "obx-u2-mention"):
             self.assertTrue(self.repo.outbox_offset_recorded("probe", event_id))
         marker = self.repo.list_events(limit=10)[0]
-        self.assertEqual(marker["payload"]["erased"]["outbox"], 2)
+        self.assertEqual(marker["payload"]["erased"]["outbox"], erased["outbox"])
 
 
 def _postgres_repo():

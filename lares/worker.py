@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .jobs import JobQueue
+from .outbox import Dispatcher
 from .repository import QUEUE_BATCH
 from .scheduler import ProactiveScheduler
 from .service import App
@@ -154,12 +155,43 @@ class Worker:
                 self.queue.complete(job)
                 processed += 1
 
+        outbox = self._dispatch_outbox(current)
         return {
             "recovered": recovered,
             "processed": processed,
             "failed": failed,
+            "outbox": outbox,
             "stats": self.queue.stats(),
         }
+
+    def _dispatch_outbox(self, now: float) -> int:
+        """Deliver one outbox batch per tenant that has pending rows.
+
+        The dispatcher is tenant-bound, so the worker discovers the tenants
+        with undispatched rows and runs a dispatcher for each; one tenant's
+        handler can never claim another tenant's event. Every turn-traced
+        event has a pointer row, and this tick is what turns those pointers
+        into webhook deliveries, so a restart cannot strand them either.
+        """
+
+        factory = getattr(self.app, "outbox_handlers", None)
+        if not callable(factory):
+            # A minimal app used only for the job queue has no producer and no
+            # handlers; the tick must keep working there instead of crashing.
+            return 0
+        handlers = dict(factory())
+        if not handlers:
+            return 0
+        delivered = 0
+        for tenant in self.app.repo.list_outbox_tenants():
+            delivered += Dispatcher(
+                self.app.repo,
+                handlers,
+                consumer="worker",
+                tenant_id=tenant,
+                now=self.app.now,
+            ).run_once()
+        return delivered
 
     def run_forever(self, interval: float = 5.0) -> None:
         while True:
