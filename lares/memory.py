@@ -8,7 +8,9 @@ scoring deterministic and dependency-free so it can be replayed.
 from __future__ import annotations
 
 import copy
+import json
 import math
+import os
 import re
 import time
 import uuid
@@ -43,10 +45,56 @@ SCOPES = ("user_profile", "character", "conversation", "world")
 SCOPE_ORDER = ("conversation", "character", "user_profile", "world")
 SCOPE_WEIGHTS = {
     "conversation": 1.0,
-    "character": 0.9,
+    "character": 1.0,
     "user_profile": 0.8,
     "world": 0.6,
 }
+
+# The operator knob for the order (#618), read once at construction: a weight
+# that could change mid-request would make the reported ranking unreproducible.
+SCOPE_WEIGHTS_ENV = "LARES_SCOPE_WEIGHTS"
+
+
+def resolve_scope_weights(
+    override: Optional[Mapping[str, float]] = None,
+) -> Dict[str, float]:
+    """``SCOPE_WEIGHTS`` overlaid by an operator mapping, validated here rather
+    than at ranking time so a typo refuses to start instead of quietly ranking
+    with the defaults.
+    """
+
+    weights = dict(SCOPE_WEIGHTS)
+    if override is None:
+        text = os.environ.get(SCOPE_WEIGHTS_ENV)
+        if not text or not text.strip():
+            return weights
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "%s is not valid JSON: %s" % (SCOPE_WEIGHTS_ENV, exc.msg)
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                "%s must be a JSON object of scope -> weight" % SCOPE_WEIGHTS_ENV
+            )
+        override = parsed
+    if not isinstance(override, Mapping):
+        raise ValueError("scope weights must be a mapping of scope -> weight")
+    for name, weight in override.items():
+        if name not in SCOPES:
+            raise ValueError(
+                "unknown scope %r in %s (known: %s)"
+                % (name, SCOPE_WEIGHTS_ENV, ", ".join(SCOPES))
+            )
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise ValueError("weight for scope %r must be a number" % name)
+        if not 0 < float(weight) <= 1:
+            raise ValueError(
+                "weight for scope %r must satisfy 0 < w <= 1, got %r" % (name, weight)
+            )
+        weights[name] = float(weight)
+    return weights
 
 # The undo journal lives in the record's existing ``meta`` field (#300), so a
 # write can be reversed inside a bounded window without a new column: it keeps
@@ -744,12 +792,24 @@ def _fuse_rankings(
             row["memory"].id: index + 1 for index, row in enumerate(eligible)
         }
 
+    # The operator's scope weight multiplies every table, not only ``quality``:
+    # lexical and dense are otherwise scale-free with respect to scopes, so a
+    # tuned weight would move the composite score and leave the fused order
+    # untouched -- the exact "silently ignored" failure #618 is about. A pool of
+    # one scope multiplies every value by the same constant and ranks as before.
+    scales = {row["memory"].id: float(row.get("scope_weight") or 1.0) for row in rows}
+
+    def scaled(row, value):
+        return None if value is None else float(value) * scales[row["memory"].id]
+
     tables = {
-        "quality": positions(lambda row: row["quality_score"]),
+        "quality": positions(lambda row: scaled(row, row["quality_score"])),
         "lexical": positions(
-            lambda row: row["bm25"] if row["bm25"] > 0.0 else None
+            lambda row: scaled(row, row["bm25"]) if row["bm25"] > 0.0 else None
         ),
-        "dense": positions(lambda row: row["components"].get("dense")),
+        "dense": positions(
+            lambda row: scaled(row, row["components"].get("dense"))
+        ),
     }
     for row in rows:
         memory_id = row["memory"].id
@@ -793,6 +853,13 @@ def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> s
     parts.append("importance {:.3f}".format(float(components["importance"])))
     parts.append("recency {:.3f}".format(float(components["recency"])))
     return "; ".join(parts)
+
+
+def _scope_order_index(scope: Any) -> int:
+    """Where a scope sits in ``SCOPE_ORDER``, last for anything unknown."""
+
+    name = str(scope or "")
+    return SCOPE_ORDER.index(name) if name in SCOPE_ORDER else len(SCOPE_ORDER)
 
 
 def rank_candidates(
@@ -931,8 +998,17 @@ def rank_candidates(
             weights=FUSION_WEIGHTS if fusion_weights is None else fusion_weights,
         )
     else:
+        # ``conversation`` and ``character`` carry the same default weight (#22),
+        # so a tie is expected rather than exceptional: the declared order breaks
+        # it, which is what makes "what was said here outranks what the character
+        # knows" true even when both score the same text.
         rows.sort(
-            key=lambda row: (row["rank_score"], row["created_at"]), reverse=True
+            key=lambda row: (
+                row["rank_score"],
+                row["created_at"],
+                -_scope_order_index(row["memory"].meta.get("scope")),
+            ),
+            reverse=True,
         )
 
     window = rows[: max(0, int(k) * 4)]
@@ -1052,6 +1128,7 @@ def retrieve_with_candidates(
     fusion: bool = False,
     rrf_k: int = RRF_K,
     fusion_weights: Optional[Mapping[str, float]] = None,
+    scope_weights: Optional[Mapping[str, float]] = None,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them.
 
@@ -1097,6 +1174,7 @@ def retrieve_with_candidates(
         fusion=fusion,
         rrf_k=rrf_k,
         fusion_weights=fusion_weights,
+        scope_weights=scope_weights,
     )
     by_id = {memory.id: memory for memory in pool}
     selected = [

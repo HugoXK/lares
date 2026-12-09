@@ -21,6 +21,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_REQUIRE_API_KEYS` | unset | `1` refuses every authenticated route while `api_keys` is empty (401); any unrecognised value is treated as `1` so a typo fails closed |
 | `LARES_TENANT_ID` | unset | required tenant binding for `lares mcp serve`; never a tool argument |
 | `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens |
+| `LARES_SCOPE_WEIGHTS` | unset | JSON object of retrieval scope -> weight, merged over `conversation 1.0, character 1.0, user_profile 0.8, world 0.6`. Every key must be a scope and every weight must satisfy `0 < w <= 1`; anything else raises at startup, so a typo cannot silently rank with the defaults. `App(scope_weights=...)` wins over the variable. Ties at equal score fall back to the fixed order conversation > character > user_profile > world. |
 | `LARES_LOG_LEVEL` | `INFO` | log level |
 | `LARES_LOG_JSON` | `true` | JSON logs |
 | `LARES_RATE_LIMIT_PER_MINUTE` | `120` | per-key rate; `0` disables |

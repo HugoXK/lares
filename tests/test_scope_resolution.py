@@ -13,12 +13,16 @@ The properties pinned here:
   knowledge is shared. An unnamed id means "unknown", never "all".
 """
 
+import os
 import unittest
+from unittest import mock
 
 from lares.memory import (
     SCOPE_ORDER,
     SCOPE_WEIGHTS,
+    SCOPE_WEIGHTS_ENV,
     SCOPES,
+    Memory,
     admit_write,
     filter_visible,
     memory_scope,
@@ -28,6 +32,7 @@ from lares.memory import (
     retrieve_with_candidates,
     visible_in_scope,
 )
+from lares.service import App
 
 NOW = 1_700_000_000.0
 KEEPER = "keeper-1"
@@ -254,3 +259,56 @@ class ReaderIsolationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OperatorScopeWeightsTests(unittest.TestCase):
+    """#618: the card's own probe, run through ``App`` rather than a bare ranker."""
+
+    def _seeded(self, **kwargs):
+        app = App(token="dev", auth_secret="secret", **kwargs)
+        character = app.create_character({"name": "Aurelia"})
+        for memory_id, scope in (("m_char", "character"), ("m_world", "world")):
+            app.repo.save_memory(
+                Memory(
+                    id=memory_id,
+                    kind="fact",
+                    text="Lives in Paris",
+                    created_at=1000.0,
+                    meta={
+                        "character_id": character["id"],
+                        "user_id": "u1",
+                        "scope": scope,
+                        "scope_id": scope if scope == "world" else character["id"],
+                        "world": scope == "world",
+                        "tenant_id": "default",
+                    },
+                )
+            )
+        return app, character
+
+    def _order(self, app, character):
+        out = app.retrieve(
+            {"character_id": character["id"], "query": "Lives in Paris", "top_k": 5}
+        )
+        return [row["id"] for row in out["items"]]
+
+    def test_the_probe_from_the_card_inverts_the_order(self):
+        with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: ""}):
+            app, character = self._seeded()
+            self.assertEqual(self._order(app, character), ["m_char", "m_world"])
+        with mock.patch.dict(
+            os.environ, {SCOPE_WEIGHTS_ENV: '{"character": 0.1, "world": 1.0}'}
+        ):
+            tuned, tuned_character = self._seeded()
+            self.assertEqual(
+                self._order(tuned, tuned_character), ["m_world", "m_char"]
+            )
+
+    def test_the_constructor_wins_and_a_bad_variable_breaks_construction(self):
+        with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: '{"world": 1.0}'}):
+            app = App(token="dev", auth_secret="secret", scope_weights={"world": 0.1})
+            self.assertEqual(app.scope_weights["world"], 0.1)
+        with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: '{"typo": 0.5}'}):
+            with self.assertRaises(ValueError) as caught:
+                App(token="dev", auth_secret="secret")
+        self.assertIn("unknown scope", str(caught.exception))

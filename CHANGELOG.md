@@ -5,6 +5,16 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The retrieval order is tunable without a code change (#618)**:
+  `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
+  `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
+  world 0.6`) and validated at construction: an unknown scope, a non-number, or
+  a weight outside `0 < w <= 1` raises `ValueError` naming the offender.
+  `App(scope_weights=...)` overrides the variable. The weight multiplies every
+  fusion table, not only the quality signal: a weight that moves the composite
+  score while leaving the fused order untouched is the "silently ignored"
+  failure the card names. `character` moves `0.9 -> 1.0`, and equal scores fall
+  back to the fixed order.
 - **Retrieval fuses BM25 and dense rankings (#624)**: `rank_candidates(...,
   fusion=True)` adds Okapi BM25 over the turn's visible pool and fuses it with
   the dense cosine ranking and a non-lexical quality signal by reciprocal-rank

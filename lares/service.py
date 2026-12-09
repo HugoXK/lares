@@ -135,6 +135,7 @@ from .memory import (
     new_memory,
     plan_writes,
     resolve_candidate_text,
+    resolve_scope_weights,
     retrieve_with_candidates,
     rollback,
     shared_scope_ids,
@@ -792,6 +793,7 @@ class App:
         require_api_keys: Optional[bool] = None,
         residency: Optional[ResidencyPolicy] = None,
         age_gate: Optional[Any] = None,
+        scope_weights: Optional[Mapping[str, float]] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -809,6 +811,10 @@ class App:
         # read from configuration today; swapping in a stored tenant row is a
         # constructor change, not a route change.
         self.residency = residency or ResidencyPolicy.from_env()
+        # #618: the retrieval order is a product default an operator may tune,
+        # within the fixed order; resolved once per process so two reads of the
+        # same request cannot rank differently.
+        self.scope_weights = resolve_scope_weights(scope_weights)
         # Bulk/undo confirmations are signed even when the deployment runs
         # without auth (local dev): an unauthenticated operator must not be able
         # to forge a "confirmed" bulk delete by editing the request body.
@@ -1338,6 +1344,7 @@ class App:
                 user_id=user_id,
                 shared_ids=shared_ids,
                 pool_out=pool_out,
+                scope_weights=self.scope_weights,
                 # P15a-1: the prompt path fuses BM25, dense and quality by
                 # RRF. The pure `retrieve*` defaults stay on the legacy
                 # arithmetic so parity replays keep their exact order.
@@ -2396,6 +2403,7 @@ class App:
             user_id=user_id,
             shared_ids=shared_ids,
             fusion=True,
+            scope_weights=self.scope_weights,
         )
         return {
             "as_of": instant,
