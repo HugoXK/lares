@@ -206,6 +206,27 @@ class AesGcmCipher:
             )
         return key_id, bytes(key)
 
+    def _key_for(self, tenant_id: str, key_id: str) -> Any:
+        """The key with this id, so a rotated predecessor still opens a blob."""
+
+        loader = getattr(self._keyring, "load_key", None)
+        material = (
+            loader(tenant_id, key_id)
+            if loader is not None
+            else self._keyring.load(tenant_id)
+        )
+        found = str(getattr(material, "key_id", "") or "")
+        key = getattr(material, "key", None)
+        if found != key_id or not isinstance(key, (bytes, bytearray)):
+            raise CryptoError(
+                "key id %r is not available for tenant %r" % (key_id, tenant_id)
+            )
+        if len(key) != 32:
+            raise CryptoError(
+                "key material for %r must be 32 bytes" % tenant_id
+            )
+        return bytes(key)
+
     def seal(self, tenant_id: str, plaintext: bytes) -> bytes:
         name = tenant_name(tenant_id)
         key_id, key = self._key(name)
@@ -249,11 +270,7 @@ class AesGcmCipher:
         start += id_length
         nonce = raw[start : start + NONCE_BYTES]
         sealed = raw[start + NONCE_BYTES :]
-        current_id, key = self._key(name)
-        if current_id != key_id:
-            raise CryptoError(
-                "key id %r is not available for tenant %r" % (key_id, name)
-            )
+        key = self._key_for(name, key_id)
         try:
             return self._aesgcm(key).decrypt(
                 nonce, sealed, self._aad(name, key_id)
