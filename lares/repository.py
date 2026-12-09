@@ -1896,6 +1896,14 @@ class Repository(Protocol):
     def exact_embedding_scan(
         self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]: ...
+    def ensure_embedding_index(
+        self,
+        dimension: int,
+        *,
+        kind: str = "hnsw",
+        lists: int = 100,
+        concurrent: bool = True,
+    ) -> Dict[str, Any]: ...
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None: ...
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int: ...
     def save_lore_entries(
@@ -4263,6 +4271,26 @@ class InMemoryRepository:
             if stored is not None and stored["tenant"] == str(tenant_id)
         ]
         return rank_embedding_rows(rows, vector, k)
+
+    def ensure_embedding_index(
+        self,
+        dimension: int,
+        *,
+        kind: str = "hnsw",
+        lists: int = 100,
+        concurrent: bool = True,
+    ) -> Dict[str, Any]:
+        """The in-memory store scans exactly; there is no ANN index to build."""
+
+        return {
+            "mode": "memory",
+            "kind": str(kind).lower(),
+            "dimension": int(dimension),
+            "index": None,
+            "created": False,
+            "rebuilt": False,
+            "reason": "exact scan; no ANN index",
+        }
 
     # ------------------------------------------------------------------- lore
     def save_lore_entries(
@@ -8300,6 +8328,26 @@ class SqliteRepository:
                 continue
             parsed.append((row["memory_id"], values))
         return rank_embedding_rows(parsed, vector, k)
+
+    def ensure_embedding_index(
+        self,
+        dimension: int,
+        *,
+        kind: str = "hnsw",
+        lists: int = 100,
+        concurrent: bool = True,
+    ) -> Dict[str, Any]:
+        """SQLite keeps the exact scan; only Postgres with pgvector has an ANN."""
+
+        return {
+            "mode": "json",
+            "kind": str(kind).lower(),
+            "dimension": int(dimension),
+            "index": None,
+            "created": False,
+            "rebuilt": False,
+            "reason": "exact scan; no ANN index",
+        }
 
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
         ids = list(dict.fromkeys(memory_ids))

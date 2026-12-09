@@ -18,6 +18,7 @@ from lares.postgres import (
     PoolTimeout,
     PostgresRepository,
     _ConnectionPool,
+    embedding_index_ddl,
     pool_settings,
     upsert_sql,
 )
@@ -57,6 +58,37 @@ class UpsertSqlTests(unittest.TestCase):
     def test_conflict_only_columns_do_nothing(self):
         sql = upsert_sql("pairs", ("a", "b"), ("a", "b"))
         self.assertTrue(sql.endswith("DO NOTHING"))
+
+
+class EmbeddingIndexPlanTests(unittest.TestCase):
+    def test_hnsw_plan_matches_the_read_cast(self):
+        name, ddl = embedding_index_ddl(3)
+        self.assertEqual(name, "idx_memory_embeddings_hnsw_3")
+        self.assertIn("CREATE INDEX CONCURRENTLY IF NOT EXISTS", ddl)
+        self.assertIn('("vector"::vector(3)) vector_cosine_ops', ddl)
+        self.assertIn("WHERE embedding_dim = 3", ddl)
+        self.assertIn("USING hnsw", ddl)
+
+    def test_ivfflat_takes_a_lists_hint(self):
+        name, ddl = embedding_index_ddl(768, kind="ivfflat", lists=64)
+        self.assertEqual(name, "idx_memory_embeddings_ivfflat_768")
+        self.assertIn("USING ivfflat", ddl)
+        self.assertIn("WITH (lists = 64)", ddl)
+
+    def test_a_non_concurrent_plan_omits_the_keyword(self):
+        _, ddl = embedding_index_ddl(3, concurrent=False)
+        self.assertNotIn("CONCURRENTLY", ddl)
+
+    def test_bad_knobs_are_refused(self):
+        for call in (
+            lambda: embedding_index_ddl(0),
+            lambda: embedding_index_ddl(2001),
+            lambda: embedding_index_ddl(3, kind="flat"),
+            lambda: embedding_index_ddl(3, kind="ivfflat", lists=0),
+            lambda: embedding_index_ddl(3, kind="ivfflat", lists=40000),
+        ):
+            with self.assertRaises(ValueError):
+                call()
 
 
 ERASED_TABLES = (
@@ -127,6 +159,23 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         # either being a silent skip.
         mode = self.repo.embedding_index_mode()
         self.assertIn(mode, ("json", "pgvector"))
+
+    def test_ensure_embedding_index_reports_the_mode(self):
+        # The plan is exercised on both servers: a plain Postgres must say it
+        # has no ANN, and a pgvector server must create (or find) the same
+        # partial index the reader casts to.
+        result = self.repo.ensure_embedding_index(3)
+        if self.repo.embedding_index_mode() == "pgvector":
+            self.assertEqual(result["mode"], "pgvector")
+            self.assertEqual(result["index"], "idx_memory_embeddings_hnsw_3")
+            self.assertEqual(result["dimension"], 3)
+            again = self.repo.ensure_embedding_index(3)
+            self.assertFalse(again["created"])
+            self.assertEqual(again["reason"], "index already present")
+        else:
+            self.assertEqual(result["mode"], "json")
+            self.assertFalse(result["created"])
+            self.assertIn("not installed", result["reason"])
 
     def test_pgvector_orders_by_cosine_distance(self):
         # The ordering must equal the exact scan built from the same fixture,

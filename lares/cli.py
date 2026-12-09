@@ -2947,6 +2947,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="with reindex: report the work that would run, write nothing",
     )
     db_parser.add_argument(
+        "--index",
+        action="store_true",
+        help="with reindex: also create the ANN index for the embedding dimension",
+    )
+    db_parser.add_argument(
+        "--index-kind",
+        choices=["hnsw", "ivfflat"],
+        default="hnsw",
+        help="with --index: pgvector index kind (default: hnsw)",
+    )
+    db_parser.add_argument(
+        "--index-lists",
+        type=int,
+        default=100,
+        help="with --index-kind ivfflat: the lists hint (default: 100)",
+    )
+    db_parser.add_argument(
         "--json",
         action="store_true",
         help="print a single JSON document on stdout (check, plan, reindex)",
@@ -3685,7 +3702,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config = Config.from_env()
         if args.action == "reindex":
             from .factory import build_app
-            from .maintenance import EMBEDDING_BATCH, reindex_embeddings
+            from .maintenance import (
+                EMBEDDING_BATCH,
+                ensure_embedding_index,
+                reindex_embeddings,
+            )
 
             app = build_app(config)
             try:
@@ -3695,6 +3716,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     batch=args.batch or EMBEDDING_BATCH,
                     dry_run=args.dry_run,
                 )
+                if args.index and not args.dry_run:
+                    report["index"] = ensure_embedding_index(
+                        app,
+                        config.embedding_dim,
+                        kind=args.index_kind,
+                        lists=args.index_lists,
+                    )
             finally:
                 app.repo.close()
             if args.json:
@@ -3709,6 +3737,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"model {report['model']}: reindexed {report['reindexed']} "
                     f"of {report['total']} ({report['already']} already current)"
                 )
+                index = report.get("index")
+                if index:
+                    print(
+                        f"index {index['index'] or '-'} ({index['mode']}, "
+                        f"dim {index['dimension']}): {index['reason']}"
+                    )
             return 0
         if args.action == "repair":
             from .migrations import (
