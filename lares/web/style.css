@@ -168,6 +168,60 @@ a { color: var(--terracotta-deep); }
 }
 .quiet:hover { color: var(--ink); border-bottom-color: var(--ink); }
 
+/* -------------------------------------------------------- transparency */
+
+.ai-badge {
+  display: inline-flex;
+  align-items: center;
+  margin: 10px 0 0;
+  padding: 2px 9px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 999px;
+  background: var(--plaster-high);
+  color: var(--bronze);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+}
+
+.ai-notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--terracotta);
+  border-radius: 8px;
+  background: var(--wash-top);
+}
+
+.ai-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 50%;
+  color: var(--bronze);
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .04em;
+}
+
+.ai-notice p {
+  flex: 1 1 32ch;
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.ai-notice .quiet { flex: none; }
+
 /* ---------------------------------------------------------------- access */
 
 .access, .new-lar {

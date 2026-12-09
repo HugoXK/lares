@@ -43,7 +43,9 @@ record.
   never opens another tenant's gate and the refusal is on that tenant's
   operator page. The versioned matrix now carries a per-region `teen_quiet`
   night window that `policy_for` hands to `Policy`, so a stricter market cannot
-  be narrowed by a request.
+  be narrowed by a request. The console renders an explicit AI-character notice
+  with a remembered acknowledgement and an `AI companion` badge; the server
+  gate never trusts that local acknowledgement.
 
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
