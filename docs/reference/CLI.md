@@ -118,9 +118,12 @@ Lares — agent-native companions that remember.
 ## lares db
 
 - `-h, --help`: show this help message and exit
-- `{check,migrate,plan,repair}`: check: report schema facts; migrate: apply pending steps; plan: list the pending steps and write nothing (exit 3 when any); repair: report fixable drift and write nothing (exit 3 when any), with --apply apply only the safe repairs
+- `{check,migrate,plan,repair,reindex}`: check: report schema facts; migrate: apply pending steps; plan: list the pending steps and write nothing (exit 3 when any); repair: report fixable drift and write nothing (exit 3 when any), with --apply apply only the safe repairs; reindex: re-embed relics for the active embedding model
 - `--apply`: with repair: apply the safe fixes instead of only reporting them
-- `--json`: print a single JSON document on stdout (check, plan)
+- `--tenant`: with reindex: only re-embed relics in this tenant
+- `--batch`: with reindex: relics per embedding call (default: 32)
+- `--dry-run`: with reindex: report the work that would run, write nothing
+- `--json`: print a single JSON document on stdout (check, plan, reindex)
 
 ## lares doctor
 

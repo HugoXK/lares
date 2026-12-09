@@ -74,6 +74,12 @@ reports the mode through `embedding_index_mode()` (`json` or `pgvector`), and
 orders by `<=>` when it is installed. Without the extension it keeps the JSON
 path and never raises.
 
+A model swap never silently mixes spaces. Retrieval, topic matching and fork
+copy read `get_embeddings(..., model=<active provider>)`, and the maintenance
+backfill treats a relic as missing when it has no row for the active model.
+`lares db reindex` runs that rebuild explicitly in bounded batches and keeps
+the previous model's rows, so a rollback is immediate (see OPERATIONS).
+
 `retrieve` also enforces `max_chars` and touches selected relics, so recency
 reflects use.
 

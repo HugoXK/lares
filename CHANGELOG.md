@@ -47,6 +47,14 @@ record.
   `lares outbox --max-attempts`; an unparseable threshold degrades the row
   instead of returning a 500. Adds payload-free `outbox_backlog(now,
   max_attempts)` to the in-memory and SQL adapters.
+- **A model swap invalidates reads and re-embeds on reindex (#16/#623)**:
+  retrieval, topic matching, and fork copy now read
+  `get_embeddings(..., model=<active provider>)`, and the maintenance backfill
+  treats a relic as missing until it has a row for the active model. The new
+  `lares db reindex [--tenant] [--batch] [--dry-run]` rebuilds exactly those
+  rows in bounded batches, keeps the previous model's rows for rollback, and
+  fails on a provider error rather than reporting a partial success.
+
 - **Embedding vectors are keyed by tenant and model (#16/#623)**: migration
   v25 rebuilds `memory_embeddings` under `(tenant_id, memory_id, model)`,
   deriving the tenant from the relic's character path. Every production reader passes the active model

@@ -1033,6 +1033,25 @@ class App:
         vectors = self._embed_texts([text])
         return vectors[0] if vectors else None
 
+    def _stored_embeddings(
+        self, memory_ids: Sequence[str]
+    ) -> Dict[str, List[float]]:
+        """Stored vectors for the active model only (P14b-2, #623).
+
+        ``memory_embeddings`` keeps one row per ``(tenant, memory, model)``, so
+        a swap can read both spaces. Retrieval, topic matching, and fork copy
+        must never compare or replicate a vector from another model: the
+        query is embedded with the active provider, and only that model's rows
+        answer. Old rows stay for rollback and are re-embedded by ``reindex``.
+        """
+
+        ids = list(memory_ids)
+        if not ids:
+            return {}
+        return self.repo.get_embeddings(
+            ids, model=self.embedding_provider.name
+        )
+
     def _embed_and_store(self, memories: List[Any]) -> None:
         if not memories:
             return
@@ -1061,9 +1080,7 @@ class App:
         parents = [clone.parent_id for clone in clones if clone.parent_id]
         if not parents:
             return
-        source_vectors = self.repo.get_embeddings(
-            parents, model=self.embedding_provider.name
-        )
+        source_vectors = self._stored_embeddings(parents)
         for clone in clones:
             vector = source_vectors.get(clone.parent_id or "")
             if vector:
@@ -1362,9 +1379,8 @@ class App:
             query_embedding = self._embed_query(text)
             embeddings: Dict[str, List[float]] = {}
             if query_embedding:
-                embeddings = self.repo.get_embeddings(
-                    [memory.id for memory in pool],
-                    model=self.embedding_provider.name,
+                embeddings = self._stored_embeddings(
+                    [memory.id for memory in pool]
                 )
             used, candidates = retrieve_with_candidates(
                 pool,
@@ -6301,12 +6317,10 @@ class App:
 
         selected, missing = self._select_bulk_memories(selector)
         embeddings = None
-        get_embeddings = getattr(self.repo, "get_embeddings", None)
-        if get_embeddings is not None and selected:
+        if selected:
             try:
-                embeddings = get_embeddings(
-                    [memory.id for memory in selected],
-                    model=self.embedding_provider.name,
+                embeddings = self._stored_embeddings(
+                    [memory.id for memory in selected]
                 )
             except Exception:  # pragma: no cover - defensive adapter failure
                 embeddings = None
