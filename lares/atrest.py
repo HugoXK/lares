@@ -1,0 +1,157 @@
+"""P46b-2a: seal message text at the storage boundary (#622).
+
+The AEAD adapter (P46b-1) is only a port until something writes through it.
+This module is that seam for message text: ``SealedMessages`` wraps any
+repository, seals ``messages.text`` on the way in, and opens it on the way out.
+Keeping it at the repository boundary -- rather than in each route -- means a
+branch copy, a rollback, a regenerate, and a DSAR export all see plaintext and
+all store ciphertext, including routes added later.
+
+Sealed values are prefixed and base64-wrapped, and the field name is bound
+inside the authenticated plaintext. A value without the prefix is a row written
+before the switch and is returned unchanged (forward-only migration); a value
+with the prefix that fails to open raises ``CryptoError`` instead of returning
+the ciphertext. Sealing is opt-in: ``LARES_AT_REST=off`` (the default) makes
+every method a passthrough, and ``seal`` refuses the framing-only adapter, so a
+deployment cannot believe it is encrypted while ``DevCipher`` is writing the
+tenant id next to the text.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+from .auth import current_tenant
+from .crypto import CryptoError
+
+PREFIX = "LAR1:"
+MESSAGE_KIND = "message"
+AT_REST_ENV = "LARES_AT_REST"
+OFF = "off"
+SEAL = "seal"
+
+
+class AtRest:
+    """Seal and open one field kind under the tenant's key.
+
+    The field name is part of the authenticated plaintext, so a sealed message
+    moved into a memory column fails to open even though the tenant and key are
+    unchanged.
+    """
+
+    def __init__(self, cipher: Optional[Any] = None, *, metrics: Optional[Any] = None) -> None:
+        self._cipher = cipher
+        self._metrics = metrics
+
+    @property
+    def enabled(self) -> bool:
+        return self._cipher is not None
+
+    def seal(self, tenant_id: str, kind: str, text: str) -> str:
+        if self._cipher is None:
+            return text
+        plaintext = (kind + "\x00").encode("utf-8") + (text or "").encode("utf-8")
+        blob = self._cipher.seal(tenant_id, plaintext)
+        if self._metrics is not None:
+            self._metrics.inc("lares_at_rest_writes_total", labels={"kind": kind})
+        return PREFIX + base64.urlsafe_b64encode(blob).decode("ascii")
+
+    def open(self, tenant_id: str, kind: str, value: str) -> str:
+        if self._cipher is None:
+            return value
+        if not isinstance(value, str) or not value.startswith(PREFIX):
+            if self._metrics is not None:
+                self._metrics.inc(
+                    "lares_at_rest_opens_total", labels={"kind": kind, "state": "legacy"}
+                )
+            return value
+        try:
+            blob = base64.urlsafe_b64decode(value[len(PREFIX) :].encode("ascii"))
+            frame = self._cipher.open(tenant_id, blob)
+        except (CryptoError, ValueError, binascii.Error) as error:
+            raise CryptoError(f"cannot open a sealed {kind}") from error
+        prefix = (kind + "\x00").encode("utf-8")
+        if not frame.startswith(prefix):
+            raise CryptoError(f"the sealed value belongs to another field, not {kind}")
+        if self._metrics is not None:
+            self._metrics.inc(
+                "lares_at_rest_opens_total", labels={"kind": kind, "state": "sealed"}
+            )
+        try:
+            return frame[len(prefix) :].decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise CryptoError(f"the sealed {kind} is not text") from error
+
+
+class SealedMessages:
+    """A repository that seals ``messages.text`` and opens it on read.
+
+    Every other method is delegated unchanged, so the wrapper is adapter
+    independent: SQLite, Postgres, and the in-memory store get the same
+    behaviour, and a future adapter does too.
+    """
+
+    def __init__(self, inner: Any, at_rest: AtRest) -> None:
+        self._inner = inner
+        self._at_rest = at_rest
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _tenant(self, conversation_id: str) -> str:
+        conversation = self._inner.get_conversation(conversation_id) or {}
+        # A conversation erased between a write and its tenant lookup still
+        # refuses the write inside the store, so the fallback never lands a row
+        # under the wrong tenant; it only avoids a crash while closing.
+        return str(conversation.get("tenant_id") or current_tenant())
+
+    def _seal(self, message: Mapping[str, Any], conversation_id: str) -> Dict[str, Any]:
+        row = dict(message)
+        row["conversation_id"] = conversation_id
+        row["text"] = self._at_rest.seal(
+            self._tenant(conversation_id), MESSAGE_KIND, row.get("text") or ""
+        )
+        return row
+
+    def append_message(self, message: Dict[str, Any]) -> None:
+        self._inner.append_message(self._seal(message, message["conversation_id"]))
+
+    def append_message_if_conversation_exists(self, message: Dict[str, Any]) -> bool:
+        return self._inner.append_message_if_conversation_exists(
+            self._seal(message, message["conversation_id"])
+        )
+
+    def replace_messages(
+        self, conversation_id: str, messages: Sequence[Dict[str, Any]]
+    ) -> bool:
+        sealed = [self._seal(message, conversation_id) for message in messages]
+        return self._inner.replace_messages(conversation_id, sealed)
+
+    def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
+        tenant = self._tenant(conversation_id)
+        rows = self._inner.list_messages(conversation_id)
+        for row in rows:
+            row["text"] = self._at_rest.open(tenant, MESSAGE_KIND, row["text"])
+        return rows
+
+
+def build_at_rest(config: Any, *, metrics: Optional[Any] = None) -> AtRest:
+    """The configured seam; ``seal`` requires the real adapter, not a frame."""
+
+    mode = str(getattr(config, "at_rest_mode", OFF) or OFF).strip().lower()
+    if mode == OFF:
+        return AtRest(None, metrics=metrics)
+    if mode != SEAL:
+        raise CryptoError(f"{AT_REST_ENV} must be {OFF} or {SEAL}, not {mode!r}")
+    from .crypto import AesGcmCipher, build_cipher
+    from .keyring import Keyring
+
+    cipher = build_cipher(keyring=Keyring(), metrics=metrics)
+    if not isinstance(cipher, AesGcmCipher):
+        raise CryptoError(
+            f"{AT_REST_ENV}={SEAL} requires LARES_CIPHER=aead; "
+            f"refusing to seal with {type(cipher).__name__}"
+        )
+    return AtRest(cipher, metrics=metrics)
