@@ -96,6 +96,10 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[20]["checksum"],
             "66d714440f096f580e394f5fdbde77e6c486519303adc66593e194094ae50923",
         )
+        self.assertEqual(
+            rows[23]["checksum"],
+            "7a1cd8b1f50faffa9d5a29866b4e84329ac8fabcd9a41b2cd81817aaa3764d91",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
         self.assertEqual(SCHEMA_VERSION, 24)
 

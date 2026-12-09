@@ -1861,10 +1861,10 @@ class Repository(Protocol):
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None: ...
     def get_embeddings(
-        self, memory_ids: Sequence[str]
+        self, memory_ids: Sequence[str], model: Optional[str] = None
     ) -> Dict[str, List[float]]: ...
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]: ...
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None: ...
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int: ...
@@ -4075,35 +4075,51 @@ class InMemoryRepository:
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
         values = [float(value) for value in vector]
-        tenant = self._embedding_tenant(memory_id)
-        if tenant is not None:  # a mixed model/dim makes cosine scores meaningless
-            for other_id, stored in dict(self.embeddings).items():
+        tenant = self._embedding_tenant(memory_id) or ""
+        if tenant:
+            for other_id, models in dict(self.embeddings).items():
                 if self._embedding_tenant(other_id) != tenant:
                     continue
-                if stored["model"] != model or len(stored["vector"]) != len(values):
-                    raise EmbeddingDimensionMismatch(
-                        stored["model"], len(stored["vector"]), model, len(values)
-                    )
-        self.embeddings[memory_id] = {"model": model, "vector": values}
-
-    def get_embeddings(self, memory_ids: Sequence[str]) -> Dict[str, List[float]]:
-        return {
-            memory_id: list(self.embeddings[memory_id]["vector"])
-            for memory_id in memory_ids
-            if memory_id in self.embeddings
+                stored = models.get(model)
+                if stored is None or len(stored["vector"]) == len(values):
+                    continue
+                raise EmbeddingDimensionMismatch(
+                    model, len(stored["vector"]), model, len(values)
+                )
+        self.embeddings.setdefault(memory_id, {})[model] = {
+            "tenant": tenant,
+            "vector": values,
+            "updated_at": time.time(),
         }
+
+    def get_embeddings(
+        self, memory_ids: Sequence[str], model: Optional[str] = None
+    ) -> Dict[str, List[float]]:
+        result: Dict[str, List[float]] = {}
+        for memory_id in memory_ids:
+            models = self.embeddings.get(memory_id)
+            if not models:
+                continue
+            if model is not None:
+                stored = models.get(model)
+            else:
+                stored = max(models.values(), key=lambda row: row["updated_at"])
+            if stored is not None:
+                result[memory_id] = list(stored["vector"])
+        return result
 
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
         for memory_id in memory_ids:
             self.embeddings.pop(memory_id, None)
 
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]:
         rows = [
-            (memory_id, record.get("vector") or [])
-            for memory_id, record in list(self.embeddings.items())
-            if self._embedding_tenant(memory_id) == str(tenant_id)
+            (memory_id, stored["vector"])
+            for memory_id, models in list(self.embeddings.items())
+            for stored in [models.get(model)]
+            if stored is not None and stored["tenant"] == str(tenant_id)
         ]
         return rank_embedding_rows(rows, vector, k)
 
@@ -7911,27 +7927,23 @@ class SqliteRepository:
     def _reject_embedding_identity(
         self, memory_id: str, model: str, dim: int
     ) -> None:
-        """Refuse a write whose ``(model, dim)`` disagrees with this tenant's rows."""
+        """Refuse a dimension that disagrees with this ``(tenant, model)`` row."""
 
         tenant = self._embedding_tenant(memory_id)
         if tenant is None:
             return
         rows = self._fetchall(
-            "SELECT e.model, e.embedding_dim, m.meta "
-            "FROM memory_embeddings e "
-            "LEFT JOIN memories m ON m.id = e.memory_id"
+            "SELECT embedding_dim FROM memory_embeddings "
+            "WHERE tenant_id = ? AND model = ?",
+            (tenant, model),
         )
         for row in rows:
-            if row["meta"] is None:  # the owning memory is gone: no tenant
-                continue
-            if _meta_tenant(_meta_object(row["meta"]), self._character_tenant) != tenant:
-                continue
             stored_dim = row["embedding_dim"]
             if stored_dim is None:  # only a manual INSERT can leave it NULL
                 continue
-            if row["model"] != model or int(stored_dim) != dim:
+            if int(stored_dim) != dim:
                 raise EmbeddingDimensionMismatch(
-                    row["model"], int(stored_dim), model, dim
+                    model, int(stored_dim), model, dim
                 )
 
     def save_embedding(
@@ -7939,11 +7951,14 @@ class SqliteRepository:
     ) -> None:
         values = [float(value) for value in vector]
         self._reject_embedding_identity(memory_id, model, len(values))
+        tenant = self._embedding_tenant(memory_id) or ""
         self._execute(
             "INSERT OR REPLACE INTO memory_embeddings "
-            "(memory_id, model, vector, updated_at, embedding_dim, index_version) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "(tenant_id, memory_id, model, vector, updated_at, "
+            "embedding_dim, index_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
+                tenant,
                 memory_id,
                 model,
                 json.dumps(values),
@@ -7953,18 +7968,28 @@ class SqliteRepository:
             ),
         )
 
-    def get_embeddings(self, memory_ids: Sequence[str]) -> Dict[str, List[float]]:
+    def get_embeddings(
+        self, memory_ids: Sequence[str], model: Optional[str] = None
+    ) -> Dict[str, List[float]]:
         result: Dict[str, List[float]] = {}
         ids = list(dict.fromkeys(memory_ids))
         for start in range(0, len(ids), 100):
             chunk = ids[start : start + 100]
             placeholders = ", ".join("?" for _ in chunk)
+            clause = f" WHERE memory_id IN ({placeholders})"
+            params: List[Any] = list(chunk)
+            if model is not None:
+                clause += " AND model = ?"
+                params.append(model)
             rows = self._fetchall(
-                f"SELECT memory_id, vector FROM memory_embeddings "
-                f"WHERE memory_id IN ({placeholders})",
-                tuple(chunk),
+                "SELECT memory_id, vector FROM memory_embeddings"
+                + clause
+                + " ORDER BY updated_at DESC, model",
+                tuple(params),
             )
             for row in rows:
+                if row["memory_id"] in result:
+                    continue  # a newer row for this relic already answered
                 try:
                     result[row["memory_id"]] = [
                         float(value) for value in json.loads(row["vector"])
@@ -7974,15 +7999,14 @@ class SqliteRepository:
         return result
 
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]:
         rows = self._fetchall(
             "SELECT e.memory_id AS memory_id, e.vector AS vector "
             "FROM memory_embeddings e "
             "JOIN memories m ON m.id = e.memory_id "
-            "LEFT JOIN characters c ON c.id = m.character_id "
-            "WHERE COALESCE(c.tenant_id, 'default') = ?",
-            (str(tenant_id),),
+            "WHERE e.tenant_id = ? AND e.model = ?",
+            (str(tenant_id), model),
         )
         parsed = []
         for row in rows:

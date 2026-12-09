@@ -49,26 +49,26 @@ becomes a hybrid:
 relevance = 0.5 * jaccard + 0.5 * cosine(query_embedding, relic_embedding)
 ```
 
-Vectors live in the `memory_embeddings` table (schema v8 on SQLite; the Postgres
-adapter keeps its own migration list at v7) and never appear in
-API payloads. The default provider is a deterministic signed-hash projection of
+Vectors live in the `memory_embeddings` table (SQLite schema v25; the Postgres
+adapter keeps its own migration list) and never appear in API payloads. The default provider is a deterministic signed-hash projection of
 the token stream (offline, zero dependencies); setting
 `LARES_EMBEDDING_BASE_URL/_API_KEY/_MODEL` switches to any OpenAI-compatible
 `POST /embeddings` endpoint. Missing vectors, provider errors, and dimension
 mismatches fall back to the keyword score, so retrieval degrades instead of
 failing.
 
-A stored vector carries its identity, and a tenant's table may hold only one:
-`memory_embeddings` writes `model` and `embedding_dim` (v19), `save_embedding`
-compares the offered `(model, dim)` with the same tenant's stored rows and
-refuses a disagreement with `EmbeddingDimensionMismatch` naming both identities.
-Mixing them silently is how a table ends up holding vectors cosine cannot
-compare. Re-embedding under a new model is deliberate: `delete_embeddings` the
-old vectors, then write.
+A stored vector carries its identity, keyed since v25 by
+`(tenant_id, memory_id, model)`: one relic holds one vector per model.
+`save_embedding` compares the offered dimension with the same tenant and model's
+rows and refuses a disagreement with `EmbeddingDimensionMismatch`; a vector
+whose relic is gone keeps the `''` tenant sentinel so a scan never attributes
+it. `get_embeddings(..., model=...)` and `exact_embedding_scan` read one model, and
+the service readers pass the active provider's model, so two spaces are never
+compared.
 
-`exact_embedding_scan(tenant_id, vector, k)` is the reference reader: the
-tenant's stored JSON vectors ranked by cosine, descending, tie-broken by memory
-id. The production upgrade path is a pgvector column behind the same repository
+`exact_embedding_scan(tenant_id, vector, k, model=...)` is the reference
+reader for one tenant and model's JSON vectors ranked by cosine, descending,
+tie-broken by memory id. The production upgrade path is a pgvector column behind the same repository
 port; the Postgres adapter probes for the `vector` extension once at startup,
 reports the mode through `embedding_index_mode()` (`json` or `pgvector`), and
 orders by `<=>` when it is installed. Without the extension it keeps the JSON
