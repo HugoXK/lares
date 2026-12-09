@@ -44,7 +44,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/conversations` | list conversations; `character_id=` |
 | POST | `/v1/conversations` | start a conversation |
 | GET | `/v1/conversations/:id` | conversation summary |
-| GET | `/v1/conversations/:id/messages` | message history |
+| GET | `/v1/conversations/:id/messages` | message history; `receipts=1` attaches the retrieval receipt behind each assistant turn |
 | POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat completion (streaming optional) |
 | POST | `/v1/conversations/:id/regenerate` | regenerate the last assistant reply |
@@ -126,6 +126,28 @@ curl -s -X POST http://127.0.0.1:8787/v1/retrieve \
 read-only: it records no moderation log. `action` is `allow`, `support`
 (self-harm: answer with resources instead of roleplay) or `block`, and
 `allowed` is `action == "allow"`.
+
+### Message receipts
+
+`GET /v1/conversations/:id/messages?receipts=1` attaches a compact `receipt`
+to each assistant message whose turn recorded a retrieval snapshot; it is
+opt-in and omitted when no snapshot exists (for example, the greeting).
+
+```json
+{"turn_id":"conv_...:2","trace_id":"...","prompt_hash":"...","erased":false,
+ "candidates":[{"memory_id":"mem_...","kind":"preference","branch_id":"main",
+   "source_turn":1,"score":0.71,"components":{"jaccard":0.5,"dense":0.0},
+   "matched_terms":["tea"],"reason":"...","text":"I prefer jasmine tea.",
+   "text_truncated":false,"erased":false}]}
+```
+
+Only the selected candidates are included, capped at 32. The snapshot and trace
+are read in one bounded, tenant-scoped batch per page (no N+1). The body is
+resolved from the live relic and is **not** copied into the message row: once a
+relic is deleted, tombstoned or no longer active its candidate reports `erased:
+true` and `text: null`, and the receipt flag says a cited relic is gone. This is
+the evidence `GET /v1/turns/:id/retrieval` returns, joined into the transcript
+so a reload keeps the citations the live reply carried.
 
 Every response may carry `X-Lares-Trace-Id`; a valid inbound 32-hex value
 becomes the request trace id (with a fresh span) and is echoed, and the turn

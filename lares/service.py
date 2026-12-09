@@ -121,6 +121,7 @@ from .maintenance import (
 from .memory import (
     DEFAULT_HALF_LIFE,
     KINDS,
+    MAX_CANDIDATE_TEXT,
     SCOPES,
     Memory,
     WriteDecision,
@@ -256,6 +257,11 @@ PUBLIC_CITATION_FIELDS = (
     "matched_terms",
     "reason",
 )
+
+# A message receipt stores the retrieval evidence behind one assistant turn,
+# without the memory body (#626). The body is resolved from the live memory at
+# read time, so an erase cannot be undone by a second copy in ``messages.meta``.
+RECEIPT_LIMIT = 32
 
 # ``/v1/retrieve`` serves the same public projection plus the provenance MCP
 # clients rely on (#51): which relic, on which branch, from which user turn.
@@ -2721,6 +2727,99 @@ class App:
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         self._require_conversation(conversation_id)
         return self.repo.list_messages(conversation_id)
+
+    def attach_receipts(
+        self, conversation_id: str, messages: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Attach the retrieval receipt behind each assistant turn (#626).
+
+        The snapshot is read in one bounded batch for the whole page, not one
+        row per message, and the memory body is resolved from the live relic so
+        an erased memory can never be resurrected by the receipt. A turn with
+        no snapshot stays unadorned rather than reporting an empty receipt.
+        """
+
+        self._require_conversation(conversation_id)
+        assistant_turns = {
+            turn_key(conversation_id, int(message["turn"])): message
+            for message in messages
+            if message.get("role") == "assistant"
+            and isinstance(message.get("turn"), int)
+        }
+        if not assistant_turns:
+            return messages
+        tenant = current_tenant()
+        retrievals = self.repo.get_turn_retrievals(
+            list(assistant_turns), tenant_id=tenant
+        )
+        traces = self.repo.get_turn_traces(
+            list(assistant_turns), tenant_id=tenant
+        )
+        selected: Dict[str, List[Dict[str, Any]]] = {}
+        memory_ids: Set[str] = set()
+        for turn_id, record in retrievals.items():
+            rows = [
+                dict(candidate)
+                for candidate in record.get("candidates") or []
+                if isinstance(candidate, dict) and candidate.get("selected")
+            ][:RECEIPT_LIMIT]
+            selected[turn_id] = rows
+            for row in rows:
+                memory_id = str(row.get("memory_id") or "").strip()
+                if memory_id:
+                    memory_ids.add(memory_id)
+        memories = {}
+        for memory_id in memory_ids:
+            memories[memory_id] = self.repo.get_memory(
+                memory_id, tenant_id=tenant
+            )
+        for turn_id, message in assistant_turns.items():
+            rows = selected.get(turn_id)
+            if rows is None:
+                continue
+            trace = traces.get(turn_id) or {}
+            candidates = []
+            erased = False
+            for row in rows:
+                memory_id = str(row.get("memory_id") or "").strip()
+                memory = memories.get(memory_id)
+                active = (
+                    memory is not None
+                    and str(getattr(memory, "status", "active") or "active")
+                    == "active"
+                )
+                text = (memory.text or "") if active and memory is not None else None
+                is_erased = text is None
+                erased = erased or is_erased
+                candidates.append(
+                    {
+                        "memory_id": memory_id,
+                        "kind": str(row.get("kind") or "fact"),
+                        "branch_id": str(row.get("branch_id") or "main"),
+                        "source_turn": max(0, int(row.get("source_turn") or 0)),
+                        "score": row.get("score"),
+                        "components": row.get("components") or {},
+                        "matched_terms": row.get("matched_terms") or [],
+                        "reason": str(row.get("reason") or ""),
+                        "text": (
+                            text[:MAX_CANDIDATE_TEXT]
+                            if text is not None
+                            else None
+                        ),
+                        "text_truncated": (
+                            text is not None and len(text) > MAX_CANDIDATE_TEXT
+                        ),
+                        "erased": is_erased,
+                    }
+                )
+            message["receipt"] = {
+                "turn_id": turn_id,
+                "trace_id": trace.get("trace_id"),
+                "prompt_hash": trace.get("prompt_hash"),
+                "candidates": candidates,
+                "erased": erased,
+            }
+        return messages
 
     def branch_conversation(
         self, conversation_id: str, payload: Dict[str, Any]
@@ -8343,6 +8442,8 @@ class App:
                         str(message.get("id")),
                     ),
                 )
+                if self._query_flag(query, "receipts"):
+                    items = self.attach_receipts(parts[2], items)
                 return 200, {"items": items, "next_cursor": next_cursor}
 
             if (
