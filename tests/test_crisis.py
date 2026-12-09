@@ -1,5 +1,7 @@
-"""P46c-3a: crisis severity and regional resources."""
+"""P46c-3: crisis severity, regional resources, and the operator handoff."""
 
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +9,7 @@ from unittest import mock
 
 from lares import crisis
 from lares.app import App
+from lares.repository import InMemoryRepository, SqliteRepository
 from lares.safety import Policy, screen
 
 
@@ -166,6 +169,115 @@ class ServiceReplyTests(unittest.TestCase):
         text, verdict_row = app._screen_reply("I want to kill myself")
         self.assertIn("Telefonseelsorge", text)
         self.assertEqual(verdict_row["action"], "support")
+
+    def test_a_support_turn_records_one_data_minimised_escalation(self):
+        app, _, conversation = make_app(policy=Policy(region="GB"))
+        app.post_message(conversation["id"], {"text": "I want to end my life"})
+        events = app.repo.list_events(event_type=crisis.EVENT_TYPE)
+        self.assertEqual(len(events), 1)
+        payload = events[0]["payload"]
+        self.assertEqual(payload["resolved_region"], "GB")
+        self.assertEqual(payload["conversation_id"], conversation["id"])
+        self.assertEqual(payload["severity"], crisis.SUPPORT)
+        self.assertFalse(payload["handoff_required"])
+        self.assertNotIn("I want to end my life", json.dumps(events))
+        self.assertIn("lares_crisis_escalations_total", app.metrics.render())
+
+    def test_a_streamed_support_turn_records_one_escalation(self):
+        app, _, conversation = make_app(policy=Policy(region="US"))
+        handle = app.stream_message(
+            conversation["id"], {"text": "I want to end my life"}, now=100.0
+        )
+        list(handle.events)
+        self.assertEqual(
+            len(app.repo.list_events(event_type=crisis.EVENT_TYPE)), 1
+        )
+
+    def test_erase_removes_the_post_incident_record(self):
+        app, _, conversation = make_app()
+        user = app.get_conversation(conversation["id"])["user_id"]
+        app.post_message(conversation["id"], {"text": "I want to end my life"})
+        self.assertEqual(len(app.repo.list_events(event_type=crisis.EVENT_TYPE)), 1)
+        app.repo.hard_delete_user_data(user)
+        self.assertEqual(app.repo.list_events(event_type=crisis.EVENT_TYPE), [])
+
+
+class EscalationTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = InMemoryRepository()
+        self.addCleanup(self.repo.close)
+        self.decision = crisis.classify(
+            "I want to kill myself", verdict("I want to kill myself"), region="US"
+        )
+        self.payload = crisis.escalation_payload(
+            "user-1",
+            self.decision,
+            "I want to kill myself",
+            conversation_id="conv-1",
+            turn=4,
+            now=100.0,
+        )
+        self.repo.append_event(
+            {"type": crisis.EVENT_TYPE, "payload": self.payload, "created_at": 100.0}
+        )
+
+    def test_the_record_holds_a_hash_and_no_message_text(self):
+        stored = self.repo.list_events(event_type=crisis.EVENT_TYPE)[0]
+        self.assertNotIn("I want to kill myself", json.dumps(stored))
+        self.assertEqual(
+            stored["payload"]["input_sha256"],
+            crisis.input_hash("I want to kill myself"),
+        )
+        self.assertEqual(stored["payload"]["severity"], crisis.SUPPORT)
+        self.assertFalse(stored["payload"]["handoff_required"])
+        self.assertIn("988", stored["payload"]["resources"])
+
+    def test_input_hash_normalises_whitespace_and_case(self):
+        self.assertEqual(
+            crisis.input_hash("  I Want\tTo Die "), crisis.input_hash("i want to die")
+        )
+
+    def test_acknowledgement_is_an_append_and_is_idempotent(self):
+        escalation_id = self.repo.list_events(event_type=crisis.EVENT_TYPE)[0]["id"]
+        first = crisis.acknowledge(self.repo, escalation_id, "oncall", now=110.0)
+        second = crisis.acknowledge(self.repo, escalation_id, "other", now=120.0)
+        self.assertEqual(first, second)
+        self.assertEqual(first["actor"], "oncall")
+        self.assertEqual(
+            len(self.repo.list_events(event_type=crisis.ACK_EVENT_TYPE)), 1
+        )
+        rows = crisis.list_escalations(self.repo)
+        self.assertEqual([row["status"] for row in rows], ["acknowledged"])
+        self.assertEqual(crisis.list_escalations(self.repo, status="open"), [])
+
+    def test_acknowledging_an_unknown_id_is_an_error(self):
+        with self.assertRaises(ValueError):
+            crisis.acknowledge(self.repo, "evt_missing", "oncall")
+
+
+class TabletopTests(unittest.TestCase):
+    """The whole handoff over the durable adapter, as an on-call operator sees it."""
+
+    def test_escalation_is_recorded_listed_and_acknowledged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = SqliteRepository(os.path.join(tmp, "lares.db"))
+            self.addCleanup(repo.close)
+            app = App(repository=repo, policy=Policy(region="US"))
+            character = app.create_character({"name": "Aurelia"})
+            conversation = app.create_conversation(
+                {"character_id": character["id"]}
+            )
+            app.post_message(
+                conversation["id"],
+                {"text": "I have a gun and I want to kill myself right now"},
+            )
+            open_rows = crisis.list_escalations(repo, status="open")
+            self.assertEqual(len(open_rows), 1)
+            self.assertTrue(open_rows[0]["handoff_required"])
+            crisis.acknowledge(repo, open_rows[0]["id"], "oncall")
+            self.assertEqual(crisis.list_escalations(repo, status="open"), [])
+            closed = crisis.list_escalations(repo, status="acknowledged")
+            self.assertEqual(closed[0]["acknowledged_by"], "oncall")
 
 
 if __name__ == "__main__":

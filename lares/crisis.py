@@ -9,7 +9,9 @@ phone number.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -17,6 +19,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 SUPPORT = "support"
 IMMINENT = "imminent"
+EVENT_TYPE = "crisis.escalated"
+ACK_EVENT_TYPE = "crisis.acknowledged"
 POLICY_VERSION = "crisis-1"
 MATRIX_PATH = Path(__file__).with_name("policies") / "crisis_matrix.json"
 
@@ -214,3 +218,106 @@ def reply_for(decision: CrisisDecision) -> str:
         suffix = f" ({resource['url']})" if resource.get("url") else ""
         lines.append(f"- {resource['name']}: {resource['contact']}{suffix}")
     return head + "\n" + "\n".join(lines)
+
+
+def input_hash(text: str) -> str:
+    """A stable digest of normalised text; the text itself is never stored."""
+
+    normalised = " ".join((text or "").lower().split())
+    return hashlib.sha256(normalised.encode("utf-8")).hexdigest()
+
+
+def escalation_payload(
+    user_id: str,
+    decision: CrisisDecision,
+    text: str,
+    *,
+    conversation_id: Optional[str] = None,
+    turn: Optional[int] = None,
+    now: float,
+) -> Dict[str, Any]:
+    """The post-incident record. No evidence, no message text, no birth date."""
+
+    return {
+        "user_id": str(user_id),
+        "severity": decision.severity,
+        "region": decision.region,
+        "resolved_region": decision.resolved_region,
+        "resources": [resource["id"] for resource in decision.resources],
+        "policy_version": decision.policy_version,
+        "matrix_version": decision.matrix_version,
+        "input_sha256": input_hash(text),
+        "conversation_id": conversation_id,
+        "turn": None if turn is None else int(turn),
+        "handoff_required": decision.severity == IMMINENT,
+        "status": "open",
+        "created_at": float(now),
+    }
+
+
+def list_escalations(
+    repo: Any, *, limit: int = 100, status: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Escalations newest first, with the acknowledgement merged in.
+
+    Acknowledgements are read at the operator scan bound, not at ``limit``:
+    one page of escalations may be newer than the acknowledgement of an older
+    one, and showing that row as open would page an operator twice.
+    """
+
+    acknowledgements = {
+        str(payload.get("escalation_id")): event
+        for event in repo.list_events(event_type=ACK_EVENT_TYPE, limit=10_000)
+        for payload in [event.get("payload") or {}]
+    }
+    rows: List[Dict[str, Any]] = []
+    for event in repo.list_events(event_type=EVENT_TYPE, limit=limit):
+        payload = dict(event.get("payload") or {})
+        ack = acknowledgements.get(str(event.get("id")))
+        row = {
+            **payload,
+            "id": event["id"],
+            "created_at": event.get("created_at"),
+            "status": "acknowledged" if ack else "open",
+        }
+        if ack:
+            ack_payload = ack.get("payload") or {}
+            row["acknowledged_by"] = ack_payload.get("actor")
+            row["acknowledged_at"] = ack_payload.get("acknowledged_at")
+        if status is not None and row["status"] != status:
+            continue
+        rows.append(row)
+    return rows
+
+
+def acknowledge(
+    repo: Any, escalation_id: str, actor: str, *, now: Optional[float] = None
+) -> Dict[str, Any]:
+    """Mark an escalation handled; a second call returns the first acknowledgement."""
+
+    event = repo.get_event(str(escalation_id))
+    if event is None or event.get("type") != EVENT_TYPE:
+        raise ValueError(f"no crisis escalation {escalation_id}")
+    existing = [
+        candidate
+        for candidate in repo.list_events(event_type=ACK_EVENT_TYPE, limit=10_000)
+        if str((candidate.get("payload") or {}).get("escalation_id"))
+        == str(escalation_id)
+    ]
+    if existing:
+        return dict(existing[0].get("payload") or {})
+    stamp = float(now if now is not None else time.time())
+    payload = {
+        "escalation_id": str(escalation_id),
+        "actor": str(actor or "operator"),
+        "acknowledged_at": stamp,
+    }
+    repo.append_event(
+        {
+            "type": ACK_EVENT_TYPE,
+            "payload": payload,
+            "session_id": event.get("session_id"),
+            "created_at": stamp,
+        }
+    )
+    return payload

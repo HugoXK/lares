@@ -656,6 +656,12 @@ docker compose --profile postgres --profile worker up
   - `lares_request_errors_total{route,status_class="4xx|5xx"}` — failed
     requests by route class. The `method` label is also bounded to the known
     HTTP verbs (`other` otherwise), so neither label is caller-mintable.
+- Crisis series (`#628`):
+  - `lares_crisis_escalations_total{severity="support|imminent"}` — self-harm
+    turns routed to the fixed crisis reply. A sustained rise is a product and
+    staffing signal, not an error. Page on `handoff_required` via the
+    `crisis.escalated` webhook, not on this counter: the counter has no
+    per-incident identity and is not durable across restarts.
 - Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
   - `lares_tokens_total` — prompt/completion tokens, labelled `kind` and
     `model`; `model` is bounded to the price book's keys and any unpriced

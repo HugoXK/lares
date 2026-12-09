@@ -93,6 +93,13 @@ record.
   international directory rather than another market's number. The matrix is
   versioned, so a reply can be tied to the data that produced it.
 
+- **Crisis escalations are recorded and handed to an operator (#628)**: one
+  `crisis.escalated` event holds severity, region, policy and matrix versions,
+  resource ids and a SHA-256 of the normalised text -- never the text itself.
+  `imminent` sets `handoff_required`; `lares crisis list` shows open rows and
+  `lares crisis acknowledge` appends the closure without editing the record.
+  Erase removes both events.
+
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
   `<tenant>.key.shredding`, appends `tenant.key_shredded` with the tenant id and
