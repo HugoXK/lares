@@ -11,6 +11,7 @@ from lares import cli, dsar
 from lares.app import App
 from lares.memory import SCOPES, Memory
 from lares.repository import InMemoryRepository, SqliteRepository
+from lares.tracing import start_turn_trace
 
 # Every table ``hard_delete_user_data`` touches, for atomicity assertions.
 ERASED_TABLES = (
@@ -1311,6 +1312,90 @@ class DsarEraseTraceWindowTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(export["traces"], [])
         self.assertNotIn(self.TEXT, json.dumps(export))
+
+
+class _FailingTraceGuard:
+    """A store whose erase guard raises instead of refusing."""
+
+    def __init__(self, repo, error):
+        self._repo = repo
+        self._error = error
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    def merge_turn_trace_if_conversation_exists(self, trace):
+        raise self._error
+
+
+class _RecordingMetrics:
+    def __init__(self):
+        self.counters = []
+
+    def inc(self, name, value=1.0, labels=None):
+        self.counters.append((name, dict(labels or {})))
+
+
+class _ExplodingMetrics:
+    def inc(self, *args, **kwargs):
+        raise RuntimeError("metrics down")
+
+
+class TraceGuardFailureTests(unittest.TestCase):
+    """#593: a failing guard is logged, fails closed, and never masks settle."""
+
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u1"}
+        )
+
+    def _erase(self):
+        status, _ = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+
+    def _trace(self, repository, metrics):
+        return start_turn_trace(
+            repository,
+            conversation_id=self.conversation["id"],
+            turn=1,
+            tenant_id="default",
+            user_id="u1",
+            metrics=metrics,
+        )
+
+    def test_a_store_failure_is_counted_and_keeps_the_settle_error(self):
+        repo = self.app.repo
+        self._erase()
+        metrics = _RecordingMetrics()
+        trace = self._trace(
+            _FailingTraceGuard(repo, RuntimeError("store down")), metrics
+        )
+        with self.assertRaisesRegex(RuntimeError, "settle failed"):
+            try:
+                raise RuntimeError("settle failed")
+            finally:
+                self.app._finish_trace(trace)
+        self.assertIn(
+            ("lares_trace_dropped_total", {"reason": "write_failed"}),
+            metrics.counters,
+        )
+        self.assertEqual(repo.list_turn_traces(user_id="u1"), [])
+
+    def test_a_failing_metric_is_logged_and_the_row_stays_absent(self):
+        repo = self.app.repo
+        self._erase()
+        trace = self._trace(repo, _ExplodingMetrics())
+        with self.assertLogs("lares.service", level="WARNING") as logs:
+            with self.assertRaisesRegex(RuntimeError, "settle failed"):
+                try:
+                    raise RuntimeError("settle failed")
+                finally:
+                    self.app._finish_trace(trace)
+        self.assertTrue(
+            any("trace guard failed" in line for line in logs.output)
+        )
+        self.assertEqual(repo.list_turn_traces(user_id="u1"), [])
 
 
 class _EraseBeforeReplaceMessages:

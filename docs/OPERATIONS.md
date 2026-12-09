@@ -710,10 +710,9 @@ docker compose --profile postgres --profile worker up
   - `lares_trace_dropped_total` — spans or rows dropped by `span_cap`,
     `size_cap`, `usage_summary`, `write_failed`, `conversation_erased` (the
     conversation was erased during the turn), `export_queue` (the exporter's
-    queue was full) or `export_failed` (the export raised); sustained drops
-    mean the trace is losing evidence.
-    `size_cap`, `usage_summary`, or `write_failed`; sustained drops mean the
-    trace is losing evidence.
+    queue was full), `export_failed` (the export raised), or `guard_failed`
+    (the erase guard itself failed); sustained drops mean the trace is
+    losing evidence.
 - The alert rules are checked in at `ops/prometheus/lares.rules.yml`.
   `tests/test_observability_assets.py` fails when an alert expression
   references a metric the code never emits, when an alert has no
@@ -1121,9 +1120,10 @@ Reads are tenant-scoped and return `404` for another tenant's turn. Retention
 uses the existing `LARES_RETENTION_DAYS` maintenance pass (`traces_pruned` in
 the maintenance report). Tracing adds `lares_trace_spans_total` (labelled by
 span name), `lares_trace_dropped_total` (labelled by `span_cap`, `size_cap`,
-`usage_summary`, `write_failed`, `conversation_erased`, `export_queue`, or
-`export_failed`), and `lares_trace_export_failures_total` (labelled by
-`reason`); alert on sustained drops or export failures. DSAR erase removes the subject's traces,
+`usage_summary`, `write_failed`, `conversation_erased`, `guard_failed`,
+`export_queue`, or `export_failed`), and `lares_trace_export_failures_total`
+(labelled by `reason`); alert on sustained drops or export failures. DSAR erase
+removes the subject's traces,
 and DSAR export includes a `traces` section with the same ownership rule as
 usage rows.
 

@@ -54,6 +54,11 @@ record.
   the fork copy refuses to relabel, so two models neither overwrite nor silently
   compare. The Postgres adapter adds the tenant
   column and moves the primary key in place.
+- **A failing trace guard cannot mask the settle error (#593)**: `_finish_trace`
+  now logs and counts a guard failure instead of letting it escape. The store
+  guard runs inside the collector's write, so an exception leaves no row; the
+  turn reports the error it actually produced, and a broken metric counter is
+  logged without replacing it.
 - **A pinned tenant refuses an explicit cross-region message write (#49)**:
   `LARES_TENANT_REGIONS` maps a tenant to a region. On
   `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before
