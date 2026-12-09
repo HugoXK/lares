@@ -93,6 +93,15 @@ record.
   the fork copy refuses to relabel, so two models neither overwrite nor silently
   compare. The Postgres adapter adds the tenant
   column and moves the primary key in place.
+- **An erase during `tools/call` leaves no exported trace (#592)**: a trace
+  with no `conversation_id` has no conversation row to hang the #582 guard on,
+  so the store sink now anchors it to `user_id`: it is refused when a
+  `dsar.erased` marker for that subject exists at or after the trace began.
+  The collector always routes a conversation-less trace through that sink, so
+  MCP tool calls — and any future conversation-less caller — are covered
+  without a per-route check. A refused trace is counted as
+  `lares_trace_dropped_total{reason="user_erased"}`; a live tool call still
+  records its root and `tool.call` spans.
 - **A failing trace collector cannot mask the settle error (#593)**: the trace
   used to be finished in a `finally:` block whose own exception replaced the
   error the turn was reporting; `_finish_trace` now catches it and the turn

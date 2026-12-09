@@ -2707,6 +2707,29 @@ class InMemoryRepository:
         self.turn_traces[value["turn_id"]] = value
         return copy.deepcopy(value)
 
+    def _user_erased_since(
+        self, user_id: Optional[str], created_at: float
+    ) -> bool:
+        """Whether a DSAR erase for ``user_id`` landed at/after a trace began.
+
+        The surviving ``dsar.erased`` marker is the only post-erase signal a
+        conversation-less trace can be checked against: a marker created at or
+        after the trace started means the tool call began under a subject who
+        was erased before the row reached the store (#592).
+        """
+
+        if not user_id:
+            return False
+        floor = float(created_at or 0.0)
+        with self._list_lock:
+            events = list(self.events)
+        return any(
+            event.get("type") == "dsar.erased"
+            and (event.get("payload") or {}).get("user_id") == user_id
+            and float(event.get("created_at") or 0.0) >= floor
+            for event in events
+        )
+
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
         with self._trace_lock:
@@ -2735,6 +2758,15 @@ class InMemoryRepository:
         value = _normalize_turn_trace(trace)
         conversation_id = value.get("conversation_id")
         if conversation_id is None:
+            # #592: a conversation-less trace has no conversation row to hang
+            # the erase guard on, so ``user_id`` is its only ownership anchor.
+            # Refuse it when a later ``dsar.erased`` marker proves the subject
+            # was gone before this row was written; otherwise the trace would
+            # land after the sweep and reappear in the subject's export.
+            if self._user_erased_since(
+                value.get("user_id"), value["created_at"]
+            ):
+                return None
             return self.merge_turn_trace(value)
         with self._trace_lock:
             if conversation_id not in self.conversations:
@@ -6364,6 +6396,27 @@ class SqliteRepository:
             self.save_turn_trace(value)
         return value
 
+    def _user_erased_since(
+        self, user_id: Optional[str], created_at: float
+    ) -> bool:
+        """Whether a DSAR erase for ``user_id`` landed at/after a trace began.
+
+        The ``dsar.erased`` marker persists through the erase and carries the
+        subject in ``payload.user_id``; a marker at or after the trace's start
+        means the row is the last copy of an erased tool call (#592).
+        """
+
+        if not user_id:
+            return False
+        row = self._fetchone(
+            "SELECT 1 AS present FROM events "
+            "WHERE type = 'dsar.erased' "
+            "AND json_extract(payload, '$.user_id') = ? "
+            "AND created_at >= ? LIMIT 1",
+            (str(user_id), float(created_at or 0.0)),
+        )
+        return row is not None
+
     def merge_turn_trace_if_conversation_exists(
         self, trace: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
@@ -6378,6 +6431,14 @@ class SqliteRepository:
         value = _normalize_turn_trace(trace)
         conversation_id = value.get("conversation_id")
         if conversation_id is None:
+            # #592: ``user_id`` is the only anchor for a conversation-less
+            # trace. A ``dsar.erased`` marker created at/after the trace began
+            # proves the subject was erased before this row was written, so
+            # the erase sweep has already run and the row must be refused.
+            if self._user_erased_since(
+                value.get("user_id"), value["created_at"]
+            ):
+                return None
             return self.merge_turn_trace(value)
         with self.transaction():
             existing = self.get_turn_trace(value["turn_id"])

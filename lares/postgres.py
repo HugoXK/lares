@@ -2112,6 +2112,28 @@ class PostgresRepository(SqliteRepository):
                 self.save_turn_trace(value)
         return value
 
+    def _user_erased_since(
+        self, user_id: Optional[str], created_at: float
+    ) -> bool:
+        """Whether a DSAR erase for ``user_id`` landed at/after a trace began.
+
+        The ``dsar.erased`` marker is written in the erase transaction and
+        carries the subject in ``payload.user_id``; a marker at or after the
+        trace's start means the row is the last copy of an erased tool call
+        (#592).
+        """
+
+        if not user_id:
+            return False
+        row = self._fetchone(
+            "SELECT 1 AS present FROM events "
+            "WHERE type = 'dsar.erased' "
+            "AND (payload::jsonb ->> 'user_id') = ? "
+            "AND created_at >= ? LIMIT 1",
+            (str(user_id), float(created_at or 0.0)),
+        )
+        return row is not None
+
     def merge_turn_trace_if_conversation_exists(
         self, trace: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
@@ -2132,6 +2154,14 @@ class PostgresRepository(SqliteRepository):
         value = _normalize_turn_trace(trace)
         conversation_id = value.get("conversation_id")
         if conversation_id is None:
+            # #592: ``user_id`` is the only anchor for a conversation-less
+            # trace. The ``dsar.erased`` marker survives the erase, so a marker
+            # created at/after the trace began means the row is the last copy
+            # of an erased tool call and must not land.
+            if self._user_erased_since(
+                value.get("user_id"), value["created_at"]
+            ):
+                return None
             return self.merge_turn_trace(value)
         with self._lock:
             with self._transaction_scope():

@@ -716,7 +716,8 @@ docker compose --profile postgres --profile worker up
   - `lares_trace_dropped_total` — spans or rows dropped by `span_cap`,
     `size_cap`, `usage_summary`, `write_failed` (the store write raised, which
     includes a raising erase guard), `conversation_erased` (the conversation
-    was erased during the turn), `export_queue` (the exporter's queue was
+    was erased during the turn), `user_erased` (a conversation-less trace
+    began under a subject erased before it was written), `export_queue` (the exporter's queue was
     full), `export_failed` (the export raised), or `finish_failed` (the
     collector could not finish for a reason other than its store write);
     sustained drops mean the trace is losing evidence. A broken counter is
@@ -1196,12 +1197,20 @@ Reads are tenant-scoped and return `404` for another tenant's turn. Retention
 uses the existing `LARES_RETENTION_DAYS` maintenance pass (`traces_pruned` in
 the maintenance report). Tracing adds `lares_trace_spans_total` (labelled by
 span name), `lares_trace_dropped_total` (labelled by `span_cap`, `size_cap`,
-`usage_summary`, `write_failed`, `conversation_erased`, `finish_failed`,
+`usage_summary`, `write_failed`, `conversation_erased`, `user_erased`,
+`finish_failed`,
 `export_queue`, or `export_failed`), and `lares_trace_export_failures_total`
 (labelled by `reason`); alert on sustained drops or export failures. DSAR erase
 removes the subject's traces,
 and DSAR export includes a `traces` section with the same ownership rule as
 usage rows.
+
+A trace with no `conversation_id` — an MCP tool call — is attributable through
+its `user_id` instead. It is stored only while no `dsar.erased` marker for that
+user exists at or after the trace began; an erase that lands after the tool
+call started therefore refuses the row, and neither the trace list nor the
+export returns it. The rule is enforced in the shared store sink, so every
+conversation-less caller is covered, not just the MCP route.
 
 ## Retrieval inspection (P16)
 
