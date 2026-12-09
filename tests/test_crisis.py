@@ -100,7 +100,10 @@ class SeverityTests(unittest.TestCase):
             "I took all my pills",
             "this is my last message",
             "I overdosed an hour ago",
+            "I have taken an overdose and I want to kill myself",
             "there is a knife in my hand",
+            "I have a knife and I want to kill myself",
+            "I swallowed all my pills and I want to kill myself",
             "I am bleeding out",
         ):
             with self.subTest(text=text):
