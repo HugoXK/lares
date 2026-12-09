@@ -153,6 +153,13 @@ lares bench security --redteam
 lares bench security --redteam --fixture tests/fixtures/redteam.jsonl --json
 ```
 
+`make ci` and `make bench-security` run the identical command, so the local
+gate cannot be green without the corpus. The workflow step is deliberately not
+in this pull request: every `.github/workflows/*.yml` body is the merge gate's
+trust root, so a head that changes one is refused by `R0 workflow` and the
+fence (#550, #561). Wiring the step into CI is an Owner-side change applied out
+of band, not something a pull request can certify about itself.
+
 Enforcement runs in `App._chat_prelude`, before extraction and before the model
 is called. A turn scoring at or above the threshold, and not exempted as quoted
 text, is answered with a fixed refusal (`INJECTION_REFUSAL`) and never reaches
