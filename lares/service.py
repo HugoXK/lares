@@ -16,6 +16,7 @@ import contextlib
 import copy
 import functools
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -90,6 +91,7 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
+from .crypto import INSECURE_KEYS_ENV
 from .decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
 from .episodes import (
@@ -111,6 +113,7 @@ from .grounding import (
     ground_reply,
 )
 from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
+from .keyring import KEY_DIR_ENV, Keyring
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
@@ -7787,13 +7790,147 @@ class App:
         try:
             stats = self.repo.stats()
         except Exception as error:  # pragma: no cover - defensive
-            raise ApiError(503, "not_ready", f"repository check failed: {error}")
+            # #627 review: /ready is unauthenticated, so the backend's own
+            # connection error (host, port, user) is not disclosed here; the
+            # operator reads it from the log instead.
+            # The message can carry a DSN with credentials, so only the error
+            # type reaches the log as well.
+            LOGGER.error(
+                "readiness: repository check failed (%s); details withheld",
+                type(error).__name__,
+            )
+            raise ApiError(503, "not_ready", "repository check failed")
+        checks = {
+            "repository": {"status": "ok"},
+            "keyring": self._readiness_keyring(stats),
+            "cipher": self._readiness_cipher(),
+            "extraction": self._readiness_extraction(),
+            "outbox": self._readiness_outbox(),
+            "mode": self._readiness_mode(),
+        }
+        states = {check["status"] for check in checks.values()}
+        if "not_ready" in states:
+            status = "not_ready"
+        elif "degraded" in states:
+            status = "degraded"
+        else:
+            status = "ready"
         return {
-            "status": "ready",
+            "status": status,
             "version": __version__,
-            "checks": {"repository": "ok"},
+            "mode": checks["mode"]["effective"],
+            "checks": checks,
             "stats": stats,
         }
+
+    @staticmethod
+    def _readiness_keyring(stats: Mapping[str, Any]) -> Dict[str, Any]:
+        """Key custody is visible; a missing directory never reads as ready.
+
+        ``LARES_KEY_DIR`` unset is an explicit dev configuration. Once it is
+        configured, a missing directory with stored data is ``degraded``.
+        """
+
+        configured = os.environ.get(KEY_DIR_ENV)
+        if not configured:
+            return {"status": "ok", "configured": False,
+                    "detail": "LARES_KEY_DIR is not set; no tenant keys in use"}
+        if not os.path.isdir(configured):
+            has_data = any(
+                int(stats.get(name) or 0)
+                for name in ("characters", "conversations", "messages", "memories")
+            )
+            return {"status": "degraded" if has_data else "ok",
+                    "configured": True, "detail": "key directory is missing"}
+        try:
+            keyring = Keyring(configured)
+            tenants = keyring.list_tenants()
+            staged = keyring.list_staged()
+        except Exception as error:
+            return {"status": "degraded", "configured": True, "detail": str(error)}
+        check: Dict[str, Any] = {"status": "ok", "configured": True,
+                                 "tenants": len(tenants)}
+        if staged:
+            check.update(status="degraded", staged_shreds=len(staged),
+                         detail="staged shreds need reconciliation")
+        return check
+
+    @staticmethod
+    def _readiness_cipher() -> Dict[str, Any]:
+        """Report the configured cipher without importing it by accident."""
+
+        # #627 review: report the cipher the build actually returns, not the
+        # switch that was asked for. Until P46b-2 wires an AEAD adapter,
+        # ``LARES_CIPHER=aead`` gets ``DevCipher`` from ``build_cipher``, and a
+        # readiness row that called that "encrypts: true" was a false green.
+        selected = str(os.environ.get("LARES_CIPHER") or "").strip().lower() or "dev"
+        if selected == "aead":
+            missing = importlib.util.find_spec("cryptography") is None
+            from .crypto import build_cipher
+
+            try:
+                adapter = type(build_cipher(dict(os.environ))).__name__
+            except Exception as error:  # pragma: no cover - defensive
+                LOGGER.error("readiness: cipher build failed: %s", error)
+                adapter = ""
+            wired = adapter.lower().startswith("aes")
+            check: Dict[str, Any] = {"status": "ok", "selected": "aead",
+                                     "encrypts": wired, "adapter": adapter or "none"}
+            if not wired:
+                check.update(
+                    status="degraded",
+                    detail="AEAD adapter is not wired in this build",
+                )
+            elif missing:
+                check.update(status="degraded",
+                             detail="the 'crypto' extra is not installed")
+            elif not os.environ.get(KEY_DIR_ENV):
+                check.update(status="degraded", detail="LARES_KEY_DIR is not set")
+            return check
+        if selected in ("dev", "insecure"):
+            return {"status": "ok", "selected": "dev", "encrypts": False,
+                    "insecure_switch": os.environ.get(INSECURE_KEYS_ENV) == "1"}
+        return {"status": "degraded", "selected": selected,
+                "detail": "unknown LARES_CIPHER value"}
+
+    def _readiness_extraction(self) -> Dict[str, Any]:
+        pending = int(self._extraction_pending)
+        thread = self._extraction_thread
+        alive = bool(thread is not None and thread.is_alive())
+        check: Dict[str, Any] = {"status": "ok", "async": self.async_extraction,
+                                 "pending": pending, "worker": alive}
+        if self.async_extraction and pending and not alive:
+            check.update(status="degraded", detail="queued extraction has no worker")
+        return check
+
+    def _readiness_outbox(self) -> Dict[str, Any]:
+        backlog = getattr(self.repo, "outbox_backlog", None)
+        if backlog is None:  # a custom adapter predating the probe
+            return {"status": "ok", "supported": False}
+        try:
+            values = backlog(self.now())
+        except Exception as error:
+            return {"status": "degraded", "detail": str(error)}
+        warn = float(os.environ.get("LARES_OUTBOX_LAG_WARN_SECONDS") or 300)
+        age = values.get("oldest_age")
+        check: Dict[str, Any] = {"status": "ok", **values, "warn_age_seconds": warn}
+        if int(values.get("dead_letter") or 0):
+            check.update(status="degraded", detail="dead-lettered outbox rows")
+        elif age is not None and float(age) > warn:
+            check.update(status="degraded",
+                         detail="outbox lag exceeds the warning threshold")
+        return check
+
+    @staticmethod
+    def _readiness_mode() -> Dict[str, Any]:
+        effective = str(os.environ.get("LARES_MODE") or "").strip() or "single-writer"
+        if effective == "single-writer":
+            return {"status": "ok", "effective": effective}
+        if effective == "distributed":
+            return {"status": "degraded", "effective": effective,
+                    "detail": "cross-replica replay and leases are not implemented (#625)"}
+        return {"status": "degraded", "effective": effective,
+                "detail": "unknown LARES_MODE value"}
 
     @staticmethod
     def openapi() -> Dict[str, Any]:
@@ -8396,7 +8533,9 @@ class App:
                 return 200, self.health()
 
             if method == "GET" and parts == ["ready"]:
-                return 200, self.readiness()
+                payload = self.readiness()
+                code = 503 if payload["status"] == "not_ready" else 200
+                return code, payload
 
             if method == "GET" and parts == ["openapi.json"]:
                 return 200, self.openapi()

@@ -146,10 +146,10 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "Ready"
+            "description": "Ready or degraded; `status` distinguishes them and `checks` names each dependency."
           },
           "503": {
-            "description": "Not ready"
+            "description": "Not ready; the body carries the same `checks` with `status: not_ready`."
           }
         }
       }

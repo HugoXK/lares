@@ -602,7 +602,13 @@ docker compose --profile postgres --profile worker up
 
 ## Metrics and logs
 
-- `GET /health` is liveness; `GET /ready` checks the repository.
+- `GET /health` is liveness; `GET /ready` returns `ready`, `degraded`, or
+  `not_ready` with a per-check object: `repository`, `keyring`, `cipher`,
+  `extraction`, `outbox`, and `mode`. A configured-but-missing key directory, a
+  staged shred, dead-lettered outbox rows, outbox lag over
+  `LARES_OUTBOX_LAG_WARN_SECONDS` (default 300), an unwired `LARES_CIPHER`, or
+  `LARES_MODE=distributed` marks the process `degraded` rather than hiding the
+  gap; only a failing repository is `not_ready` (HTTP 503).
 - `GET /metrics` returns Prometheus text. It needs no credential (it is answered
   before routing), so the queue aggregates are read through a **one-second
   snapshot** (#380): two scrapes inside that window answer from the same read,
@@ -1813,7 +1819,7 @@ DSAR erase; endpoints are tenant configuration and are exempt.
 
 | Symptom | Check | Action |
 | --- | --- | --- |
-| readiness fails | `GET /ready` | inspect repository path, disk, migrations |
+| readiness fails | `GET /ready` | repository check is `not_ready`: inspect path, disk, migrations; `degraded`: read the failing check (keyring, cipher, outbox, mode) |
 | 500s | logs by `request_id` | inspect traceback; roll back the last deploy |
 | 502s | provider status, key, quota | rotate key or fall back to deterministic |
 | 429s | `lares_requests_total{status="429"}` | raise limits or fix a hot client |

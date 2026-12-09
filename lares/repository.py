@@ -964,6 +964,10 @@ def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
 #: rule must be the same value; ``all_tenants`` is the only read that escapes it.
 OUTBOX_DEFAULT_TENANT = "default"
 
+#: A row that has failed this many times with an error is dead-lettered for
+#: readiness reporting. It matches the webhook worker's default budget.
+OUTBOX_DEAD_LETTER_ATTEMPTS = 5
+
 
 def _outbox_tenant(tenant_id: Any) -> str:
     """The one tenant sentinel storage and every query agree on.
@@ -4315,6 +4319,37 @@ class InMemoryRepository:
                     and row.get("last_error")]
         rows.sort(key=lambda row: (float(row["available_at"]), str(row["id"])))
         return rows[: max(0, int(limit))]
+
+    def outbox_backlog(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """Undispatched depth, dead letters and the oldest row's age.
+
+        Read-only and payload-free: readiness needs a number, not a message.
+        ``oldest_age`` is ``None`` when nothing is pending, so a caller can
+        tell "empty" apart from "just written at epoch zero".
+        """
+
+        moment = time.time() if now is None else float(now)
+        with self._outbox_lock:
+            pending = [
+                row for row in self.outbox if row.get("published_at") is None
+            ]
+            dead = [
+                row
+                for row in pending
+                if int(row.get("attempts") or 0) >= OUTBOX_DEAD_LETTER_ATTEMPTS
+                and row.get("last_error")
+            ]
+            oldest = min(
+                (float(row.get("occurred_at") or 0.0) for row in pending),
+                default=None,
+            )
+        return {
+            "pending": len(pending),
+            "dead_letter": len(dead),
+            "oldest_age": (
+                None if oldest is None else max(0.0, moment - oldest)
+            ),
+        }
 
     def list_outbox_tenants(self) -> List[str]:
         """Tenants holding at least one undispatched row, sorted.
@@ -8209,6 +8244,34 @@ class SqliteRepository:
             value["attempts"] = int(value["attempts"])
             values.append(value)
         return values
+
+    def outbox_backlog(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """Undispatched depth, dead letters and the oldest row's age.
+
+        Shared by SQLite and Postgres through this class; the SQL is portable
+        and reads no payload. ``oldest_age`` is ``None`` when nothing is
+        pending.
+        """
+
+        moment = time.time() if now is None else float(now)
+        row = self._fetchone(
+            "SELECT COUNT(*) AS n, MIN(occurred_at) AS oldest FROM outbox "
+            "WHERE published_at IS NULL",
+            (),
+        )
+        dead = self._fetchone(
+            "SELECT COUNT(*) AS n FROM outbox WHERE published_at IS NULL "
+            "AND attempts >= ? AND last_error IS NOT NULL",
+            (OUTBOX_DEAD_LETTER_ATTEMPTS,),
+        )
+        oldest = row["oldest"] if row is not None else None
+        return {
+            "pending": int(row["n"]) if row is not None else 0,
+            "dead_letter": int(dead["n"]) if dead is not None else 0,
+            "oldest_age": (
+                None if oldest is None else max(0.0, moment - float(oldest))
+            ),
+        }
 
     def list_outbox_tenants(self) -> List[str]:
         """Tenants holding at least one undispatched row, sorted.

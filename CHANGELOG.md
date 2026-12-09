@@ -23,6 +23,14 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **Readiness names its dependencies (#61/#627)**: `/ready` now returns
+  `ready`, `degraded`, or `not_ready` with per-check detail for the repository,
+  tenant keyring, cipher mode, extraction queue, outbox backlog and deployment
+  mode. A configured-but-missing key directory, staged shred, dead-lettered
+  outbox rows, lag over `LARES_OUTBOX_LAG_WARN_SECONDS`, an unwired cipher, or
+  `LARES_MODE=distributed` is `degraded` (HTTP 200) instead of silently green;
+  only a failing repository is `not_ready` (503). Adds payload-free
+  `outbox_backlog()` to the in-memory and SQL adapters.
 - **A pinned tenant refuses an explicit cross-region message write (#49)**:
   `LARES_TENANT_REGIONS` maps a tenant to a region. On
   `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before
