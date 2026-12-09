@@ -1664,8 +1664,7 @@ result in the same transaction, so a late extraction keeps the turn's earlier
 spans and the stored column holds no readable attributes. A row moved to
 another tenant, or a blob edited in place, raises `CryptoError` on read.
 
-Backfill of rows written before the switch, rotation, and the residency matrix
-remain follow-ups tracked by ADR 0012.
+The residency matrix remains a follow-up tracked by ADR 0012.
 
 ### Proving coverage and a shred
 
@@ -1697,6 +1696,36 @@ methods, and stops when none remain. A rewritten row carries the prefix and no
 longer matches, so an interrupted run can be started again; the second run
 reports zero. Run it while writes are quiet or accept the normal last-writer
 race: the command rewrites whole rows and does not merge concurrent edits.
+
+### Rotating a tenant key
+
+`lares crypto rotate` makes a new key current and then re-seals the tenant's
+payload rows under it:
+
+```bash
+lares crypto rotate --tenant acme                 # rotate, then rekey
+lares crypto rotate --tenant acme --no-rekey      # rotate only
+lares crypto rotate --tenant acme --key-id kid-7  # choose the new id
+lares crypto rekey --tenant acme --dry-run        # count rows only
+```
+
+The rotation itself never rewrites stored bytes. It moves the predecessor into
+the file's `retired` list, so old frames still open while the new key is
+current. Rekeying reads each row through the normal open path (which resolves
+the frame's `key_id`, retired or current) and writes it back through the normal
+seal path (which uses the current key). Messages are re-sealed per conversation
+with `replace_messages`, memories with `save_memory_if_present`, and traces with
+`merge_turn_trace_if_conversation_exists`; all three refuse a row whose
+conversation or character was erased while the rekey ran. A rekey run is
+repeatable: it re-seals every row of the tenant and reports what it rewrote, so
+an interrupted run can simply be started again.
+
+Recycling the retired key is a separate, deliberate step: after a successful
+`crypto rekey`, `crypto check --tenant acme --require-sealed` should report no
+legacy plaintext, and only then should the retired entry be removed from the
+`0600` file. A shred deletes the whole file, including every retired
+generation.
+
 
 Crypto-shredding is the one destructive key action that is implemented:
 `shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one

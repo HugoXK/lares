@@ -495,6 +495,24 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--dry-run`
 - `--json`
 
+## lares crypto rekey
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--batch`
+- `--dry-run`
+- `--json`
+
+## lares crypto rotate
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--key-id`
+- `--batch`
+- `--rekey`: re-seal rows after rotating (default)
+- `--no-rekey`: rotate only; the retired key stays readable until a later rekey
+- `--json`
+
 ## lares keys
 
 - `-h, --help`: show this help message and exit
