@@ -114,6 +114,12 @@ class ReceiptBatchTests(unittest.TestCase):
             self.assertEqual(many([key], "default"), {key: one(key, "default")})
             self.assertEqual(many([key], "other"), {})
             self.assertEqual(many([]), {})
+        memory_id = repo.list_memories(tenant_id="default")[0].id
+        self.assertEqual(
+            repo.get_memories([memory_id], tenant_id="default"),
+            {memory_id: repo.get_memory(memory_id, tenant_id="default")},
+        )
+        self.assertEqual(repo.get_memories([memory_id], tenant_id="other"), {})
 
     def test_batch_reads_match_the_single_row_reads_and_scope_tenant(self):
         self.assert_batch_parity(InMemoryRepository())
@@ -126,26 +132,23 @@ class ReceiptBatchTests(unittest.TestCase):
         self.assert_batch_parity(repo)
 
     def test_a_page_reads_the_snapshot_and_traces_once_each(self):
-        # #626 review F2: the snapshot and the trace are one batch; the body of
-        # each cited relic is still one row read, and this test pins that
-        # documented cost instead of wrapping only the two batch calls and
-        # leaving the third lookup unmeasured.
+        # #626 review F2: the snapshot, the trace and the cited relic bodies are
+        # one batch each. This test pins all three costs, so a regression to a
+        # per-row lookup fails here instead of hiding behind two wrapped calls.
         class Counting(InMemoryRepository):
-            retrieval_calls = 0
-            trace_calls = 0
-            memory_calls = 0
+            calls = {"retrieval": 0, "trace": 0, "memory": 0}
 
             def get_turn_retrievals(self, turn_ids, tenant_id=None):
-                self.retrieval_calls += 1
+                self.calls["retrieval"] += 1
                 return super().get_turn_retrievals(turn_ids, tenant_id)
 
             def get_turn_traces(self, turn_ids, tenant_id=None):
-                self.trace_calls += 1
+                self.calls["trace"] += 1
                 return super().get_turn_traces(turn_ids, tenant_id)
 
-            def get_memory(self, memory_id, *, tenant_id=None):
-                self.memory_calls += 1
-                return super().get_memory(memory_id, tenant_id=tenant_id)
+            def get_memories(self, memory_ids, *, tenant_id=None):
+                self.calls["memory"] += 1
+                return super().get_memories(memory_ids, tenant_id=tenant_id)
 
         repo = Counting()
         app, conversation, _ = boot(repo)
@@ -157,17 +160,7 @@ class ReceiptBatchTests(unittest.TestCase):
         )
         self.assertEqual(status, 200, payload)
         self.assertGreaterEqual(len(payload["items"]), 3)
-        self.assertEqual(repo.retrieval_calls, 1)
-        self.assertEqual(repo.trace_calls, 1)
-        cited = {
-            candidate["memory_id"]
-            for item in payload["items"]
-            for candidate in (item.get("receipt") or {}).get("candidates") or []
-        }
-        # The fixture cites one relic; the bound is what matters: one row read
-        # per distinct cited id, never one per message row.
-        self.assertGreaterEqual(len(cited), 1)
-        self.assertEqual(repo.memory_calls, len(cited))
+        self.assertEqual(repo.calls, {"retrieval": 1, "trace": 1, "memory": 1})
 
 
 if __name__ == "__main__":

@@ -1440,6 +1440,10 @@ class Repository(Protocol):
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
     ) -> Optional[Memory]: ...
+    def get_memories(
+        self, memory_ids: Sequence[str], *, tenant_id: Optional[str]
+    ) -> Dict[str, Memory]:
+        """Read many bodies in one bounded query, keyed by memory id."""
     def delete_memory(self, memory_id: str) -> bool: ...
     def list_memories(
         self,
@@ -2190,6 +2194,16 @@ class InMemoryRepository:
             if owner != tenant_id:
                 return None
         return Memory.from_dict(memory.to_dict())
+
+    def get_memories(
+        self, memory_ids: Sequence[str], *, tenant_id: Optional[str]
+    ) -> Dict[str, Memory]:
+        result: Dict[str, Memory] = {}
+        for memory_id in dict.fromkeys(str(item) for item in memory_ids):
+            memory = self.get_memory(memory_id, tenant_id=tenant_id)
+            if memory is not None:
+                result[memory_id] = memory
+        return result
 
     def list_memories(
         self,
@@ -5119,6 +5133,26 @@ class SqliteRepository:
         if tenant_id is not None and memory_tenant(memory, self._character_tenant) != tenant_id:
             return None
         return memory
+
+    def get_memories(
+        self, memory_ids: Sequence[str], *, tenant_id: Optional[str]
+    ) -> Dict[str, Memory]:
+        ids = [str(item) for item in memory_ids if str(item)]
+        result: Dict[str, Memory] = {}
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self._fetchall(
+                f"SELECT * FROM memories WHERE id IN ({marks})", tuple(chunk)
+            )
+            for row in rows:
+                memory = self._memory_from_row(row)
+                if tenant_id is not None and (
+                    memory_tenant(memory, self._character_tenant) != tenant_id
+                ):
+                    continue
+                result[memory.id] = memory
+        return result
 
     def list_memories(
         self,

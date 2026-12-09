@@ -2768,11 +2768,11 @@ class App:
                 memory_id = str(row.get("memory_id") or "").strip()
                 if memory_id:
                     memory_ids.add(memory_id)
-        memories = {}
-        for memory_id in memory_ids:
-            memories[memory_id] = self.repo.get_memory(
-                memory_id, tenant_id=tenant
-            )
+        memories = (
+            self.repo.get_memories(list(memory_ids), tenant_id=tenant)
+            if memory_ids
+            else {}
+        )
         for turn_id, message in assistant_turns.items():
             rows = selected.get(turn_id)
             if rows is None:
