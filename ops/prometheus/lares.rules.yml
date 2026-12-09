@@ -1,0 +1,70 @@
+# P61a-3 (#627): alert on the SLIs the service exposes. Every metric here must
+# exist in lares/*.py; tests/test_observability_assets.py enforces that and the
+# runbook section. Keep the expressions label-compatible with the dashboard.
+groups:
+  - name: lares-slo
+    rules:
+      - alert: LaresHighRequestLatency
+        expr: histogram_quantile(0.95, sum by (le, route) (rate(lares_request_latency_seconds_bucket[10m]))) > 1.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 request latency is above 1.5s on a route"
+          runbook_url: "#lareshighrequestlatency"
+      - alert: LaresHighErrorRate
+        expr: sum(rate(lares_request_errors_total[5m])) / clamp_min(sum(rate(lares_requests_total[5m])), 1) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "more than 5% of requests are failing"
+          runbook_url: "#lareshigherrorrate"
+      - alert: LaresRetrievalSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(lares_retrieval_latency_seconds_bucket[10m]))) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 memory retrieval is above 500ms"
+          runbook_url: "#laresretrievalslow"
+      - alert: LaresAuditSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(lares_audit_query_latency_seconds_bucket[10m]))) > 0.25
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 audit query latency is above 250ms"
+          runbook_url: "#laresauditslow"
+      - alert: LaresQueueBacklog
+        expr: max(lares_oldest_job_age_seconds) > 300
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the oldest queued job is more than 5 minutes old"
+          runbook_url: "#laresqueuebacklog"
+      - alert: LaresDeadLetters
+        expr: sum(lares_dead_letter_depth) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "jobs have reached the dead-letter queue"
+          runbook_url: "#laresdeadletters"
+      - alert: LaresInsecureCipher
+        expr: sum(increase(lares_insecure_cipher_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "the framing-only cipher handled traffic"
+          runbook_url: "#laresinsecurecipher"
+      - alert: LaresEmbeddingFailures
+        expr: sum(increase(lares_embedding_failures_total[15m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "embedding calls are failing"
+          runbook_url: "#laresembeddingfailures"

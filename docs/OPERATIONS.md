@@ -712,10 +712,74 @@ docker compose --profile postgres --profile worker up
     conversation was erased during the turn), `export_queue` (the exporter's
     queue was full) or `export_failed` (the export raised); sustained drops
     mean the trace is losing evidence.
-- Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
-  `lares_model_fallback_total`, TTFT p95, disk usage, a rising
-  `lares_usage_ledger_failures_total`, and any `lares_budget_rejections_total`
-  that is not explained by a known tenant cap.
+    `size_cap`, `usage_summary`, or `write_failed`; sustained drops mean the
+    trace is losing evidence.
+- The alert rules are checked in at `ops/prometheus/lares.rules.yml`.
+  `tests/test_observability_assets.py` fails when an alert expression
+  references a metric the code never emits, when an alert has no
+  severity/`for`, or when an alert has no runbook section below.
+
+## Alert runbook
+
+Each alert names the operator action. A missing section fails the
+observability test, so an alert cannot be added without its step.
+
+### LaresHighRequestLatency
+
+Read the `route` label. A single slow route is a code or query problem; every
+route is capacity, a slow model, or a slow database. Compare with
+`lares_retrieval_latency_seconds` before shedding traffic; if the service is
+already shedding (`lares_shed_total`), add capacity or reduce the per-tenant
+rate limit instead of raising the timeout.
+
+### LaresHighErrorRate
+
+Read `status_class`. A 5xx spike points at the service, the model gateway, or
+the store; a 4xx spike points at clients or a bad deploy of the contract. Check
+the `X-Request-Id` in the access log, then the model failure and fallback
+series. This is an error-budget burn: page the on-call.
+
+### LaresRetrievalSlow
+
+Retrieval is over the SLO while requests may still be inside theirs. Check the
+embedding provider and its circuit (`lares_embedding_failures_total`), then
+the memory store. If the provider is open, retrieval falls back to keywords;
+the turn stays correct but slower, so fix the provider rather than the timeout.
+
+### LaresAuditSlow
+
+The audit page is a read on the ledger. Check for a missing index after a
+migration, a long-running transaction holding locks, or an export sharing the
+database. Do not widen the page size to make p95 look better; the admin UI
+already pages.
+
+### LaresQueueBacklog
+
+The oldest pending job is more than five minutes old. Check
+`lares_queue_depth{state="pending"}` by priority and whether the worker is
+alive. Scale workers for a deep, moving queue; for a shallow, stuck one inspect
+the claim path and the model provider instead.
+
+### LaresDeadLetters
+
+Any dead-letter row needs a human. Run `lares jobs dead` to read the failures,
+fix the cause, then `lares jobs replay --dead`. A dead-letter row is not retried
+automatically, so silence here means the queue is lying about progress.
+
+### LaresInsecureCipher
+
+`DevCipher` handled traffic. It frames values but does not encrypt them; treat
+the deployment as plaintext until it is fixed. Set `LARES_CIPHER=aead` with the
+`crypto` extra and a provisioned `LARES_KEY_DIR`, then restart. Do not silence
+the alert.
+
+### LaresEmbeddingFailures
+
+The embedding call failed at least once in the window. Check credentials,
+quota, and the upstream status. Three consecutive failures open the circuit and
+retrieval falls back to keywords, so a sustained alert means recall is running
+degraded even though requests succeed.
+
 
 ## Model provider
 
