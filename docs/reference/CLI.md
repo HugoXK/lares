@@ -509,6 +509,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--tenant`
 - `--json`
 
+## lares keys check
+
+- `-h, --help`: show this help message and exit
+- `--no-database`: check key files only; do not list tenants that own data
+- `--json`
+
+## lares keys shred
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--confirm`: repeat --tenant exactly; typing it twice is the confirmation
+- `--json`
+
 ## lares replay
 
 - `-h, --help`: show this help message and exit

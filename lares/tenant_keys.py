@@ -16,9 +16,70 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Optional
 
-from .keyring import Keyring
+from .keyring import Keyring, KeyringError
 
 SHRED_EVENT = "tenant.key_shredded"
+
+
+def keys_report(keyring: Keyring, repository: Any = None) -> Dict[str, Any]:
+    """Audit key custody: each file, each staged shred, and each data tenant.
+
+    ``repository`` is optional so the check works before a database is
+    configured. When supplied, every tenant that owns a character, conversation,
+    or memory must have a loadable key; a staged shred does not count.
+    """
+
+    report: Dict[str, Any] = {
+        "key_dir": keyring.key_dir,
+        "tenants": [],
+        "staged": [],
+        "data_tenants": [],
+        "missing_keys": [],
+        "problems": [],
+    }
+    try:
+        listed = keyring.list_tenants()
+    except KeyringError as error:
+        report["problems"].append(str(error))
+        listed = []
+    for tenant in listed:
+        try:
+            material = keyring.load(tenant)
+        except KeyringError as error:
+            report["tenants"].append(
+                {"tenant_id": tenant, "ok": False, "error": str(error)}
+            )
+            report["problems"].append(str(error))
+        else:
+            report["tenants"].append(
+                {
+                    "tenant_id": tenant,
+                    "key_id": material.key_id,
+                    "ok": True,
+                }
+            )
+    try:
+        report["staged"] = keyring.list_staged()
+    except KeyringError as error:
+        report["problems"].append(str(error))
+    for tenant in report["staged"]:
+        report["problems"].append(
+            "tenant %r has a staged shred; resolve it from the event store"
+            % tenant
+        )
+    if repository is not None:
+        report["data_tenants"] = list(repository.list_data_tenants())
+        present = set(listed)
+        report["missing_keys"] = [
+            tenant
+            for tenant in report["data_tenants"]
+            if tenant not in present
+        ]
+        for tenant in report["missing_keys"]:
+            report["problems"].append(
+                "tenant %r owns data but has no key file" % tenant
+            )
+    return report
 
 
 class ShredError(Exception):

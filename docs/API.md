@@ -328,6 +328,33 @@ session. The endpoint is not an anonymous login form.
 - `GET /v1/events` requires `session_id` (tenant-checked) or the `admin` role;
   the `auth.session.issued` class is operator-only.
 
+### Data residency
+
+`LARES_TENANT_REGIONS` pins tenants to a region with a JSON object, for example
+`{"t1": "eu", "t2": "us"}`. A tenant with no entry is unpinned. The pin is
+enforced on the one route that carries conversation text,
+`POST /v1/conversations/:id/messages`:
+
+```bash
+# t1 is pinned to us: this is refused with 403 residency_mismatch
+curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_1/messages \
+  -H 'Authorization: Bearer <token>' \
+  -H 'X-Lares-Region: eu' \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"hello"}'
+```
+
+- A request that omits `X-Lares-Region` is allowed, so existing clients are not
+  forced to add a header.
+- A declared region is lowercased and trimmed; an invalid token is
+  `400 invalid_region`.
+- A declared region that differs from the pin is `403 residency_mismatch`, and
+  no message row is written. The refusal appends one `residency.rejected` event
+  with the tenant and declared region; it does not copy the message text.
+- The pin source is configuration in this build. There is no `tenants` table
+  yet; a database-backed region source is a follow-up on #49 and must keep the
+  same `assert_region` seam.
+
 ## Pagination
 
 List endpoints accept `limit` (1–100, default varies) and an opaque `cursor`.
@@ -747,6 +774,7 @@ before parsing JSON.
 | `message.assistant` | An assistant message was generated. |
 | `message.regenerated` | An assistant message was regenerated. |
 | `message.user` | A user message was accepted. |
+| `residency.rejected` | An explicit cross-region write was refused. |
 
 Subscription patterns are `*`, an exact event name, or a prefix ending in
 `.*` (for example `memory.*`). Endpoints registered before the SSRF guard
