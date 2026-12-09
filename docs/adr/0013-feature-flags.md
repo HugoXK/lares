@@ -54,6 +54,22 @@ Flags are global. Per-tenant flags were considered and rejected for this slice:
 they turn one row into a matrix, they make "what is the fleet doing" a
 multi-dimensional question, and no card has asked for them.
 
+## Authority: the operator token, never a tenant admin
+
+Global *values* settle where the row lives; they do not settle who may write it.
+The table has no tenant column, so a session that is bound to one tenant must not
+reach it at all: a tenant-a admin flipping `webhooks.delivery` would stop
+tenant-b's deliveries, and reading the listing would show tenant-b the
+`updated_by` of an admin in some other tenant. Both routes therefore require the
+operator's static token (`mode == "static"`, the same privileged mode
+`_SESSION_PRIVILEGED_MODES` uses for cross-tenant session issuance) on top of
+`role=admin`. `admin` alone is not the authority for this table; it is the role
+the operator happens to hold.
+
+The refusal is tested as the harm, not only as the status code: one test asserts a
+tenant admin cannot stop another tenant's deliveries, and another asserts the same
+principal cannot read which admin flipped a flag.
+
 ## Consequences
 
 - The schema moved to v24 (`feature_flags`), so any deployment must migrate

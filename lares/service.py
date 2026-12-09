@@ -7649,6 +7649,26 @@ class App:
         }
 
     # ------------------------------------------------------------------- flags
+    def _require_operator(self, action: str) -> None:
+        """A fleet-wide switch belongs to the operator, not to a tenant admin (#67).
+
+        The override table has no tenant column, so a *tenant-scoped* admin
+        session could otherwise switch webhook delivery off for every tenant and
+        read which admin flipped it -- the one direction this service never lets
+        a tenant-bound principal take (compare ``_SESSION_PRIVILEGED_MODES`` on
+        session issuance). The admin role alone is not the authority here: the
+        operator's static token is.
+        """
+
+        principal = current_principal()
+        if str(principal.get("mode") or "") in self._SESSION_PRIVILEGED_MODES:
+            return
+        raise ApiError(
+            403,
+            "forbidden",
+            "%s is fleet-wide and requires the operator token" % action,
+        )
+
     def feature_flag(self, name: str) -> bool:
         """The value in force, memoised for one second (#67).
 
@@ -7676,7 +7696,13 @@ class App:
         Every known flag appears even when it was never flipped, because "off by
         default" and "not listed" must not look the same to whoever is asking
         what the fleet is doing.
+
+        Reading is gated with writing: ``updated_by`` names an admin of *some*
+        tenant, so a tenant-bound reader would learn another tenant's operator
+        activity even without flipping anything.
         """
+
+        self._require_operator("reading feature flags")
 
         stored = {row["name"]: row for row in self.repo.list_feature_flags()}
         items = []
@@ -7708,8 +7734,13 @@ class App:
         flag to the value it already has is still recorded as an event -- the
         operator did the thing, and the audit line is the record of intent, not
         just of change.
+
+        Only the operator may flip it: the table is fleet-wide and has no tenant
+        column, so accepting a tenant admin here would let one tenant switch off
+        every other tenant's deliveries.
         """
 
+        self._require_operator("flipping a feature flag")
         if not flags.known(name):
             raise ApiError(404, "not_found", "unknown feature flag")
         if "enabled" not in body:

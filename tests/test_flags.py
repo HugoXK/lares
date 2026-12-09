@@ -13,6 +13,8 @@ from pathlib import Path
 
 from lares import flags
 from lares.app import App
+from lares.auth import reset_principal, set_principal
+from lares.outbox import Dispatcher
 from lares.tracing import TraceCollector, capture_trace
 
 TENANT_A = "tenant-a"
@@ -50,6 +52,9 @@ class FlagRegistryTests(unittest.TestCase):
 class FlagRouteTests(unittest.TestCase):
     def setUp(self):
         self.app = App(token="dev", auth_secret="secret")
+        # The operator token is the authority for a fleet-wide switch; a session
+        # is tenant-bound, so it must not reach this table at all (#67, F1).
+        self.operator = {"Authorization": "Bearer dev"}
         self.admin = self._session("flag-admin", ("admin",))
         self.member = self._session("flag-member", ("member",))
 
@@ -63,8 +68,20 @@ class FlagRouteTests(unittest.TestCase):
         self.assertEqual(status, 201, payload)
         return {"Authorization": "Bearer %s" % payload["token"]}
 
+    def _session_in(self, user_id, tenant_id, roles):
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/auth/session",
+            {"user_id": user_id, "tenant_id": tenant_id, "roles": list(roles)},
+            {"Authorization": "Bearer dev"},
+        )
+        self.assertEqual(status, 201, payload)
+        return {"Authorization": "Bearer %s" % payload["token"]}
+
     def _row(self, name="webhooks.delivery"):
-        status, payload = self.app.dispatch("GET", "/v1/admin/flags", None, self.admin)
+        status, payload = self.app.dispatch(
+            "GET", "/v1/admin/flags", None, self.operator
+        )
         self.assertEqual(status, 200, payload)
         return [f for f in payload["items"] if f["name"] == name][0]
 
@@ -80,7 +97,7 @@ class FlagRouteTests(unittest.TestCase):
             "POST",
             "/v1/admin/flags/webhooks.delivery",
             {"enabled": False},
-            self.admin,
+            self.operator,
         )
         self.assertEqual(status, 200, payload)
         self.assertIs(payload["before"], None)
@@ -89,18 +106,18 @@ class FlagRouteTests(unittest.TestCase):
         row = self._row()
         self.assertIs(row["enabled"], False)
         self.assertIs(row["overridden"], True)
-        self.assertEqual(row["updated_by"], "flag-admin")
+        self.assertEqual(row["updated_by"], "service")
 
     def test_an_unknown_flag_is_a_404_and_writes_nothing(self):
         status, payload = self.app.dispatch(
             "POST",
             "/v1/admin/flags/webhooks.deliverry",
             {"enabled": True},
-            self.admin,
+            self.operator,
         )
         self.assertEqual(status, 404)
         self.assertEqual(payload["error"]["code"], "not_found")
-        status, listed = self.app.dispatch("GET", "/v1/admin/flags", None, self.admin)
+        status, listed = self.app.dispatch("GET", "/v1/admin/flags", None, self.operator)
         self.assertEqual([f["name"] for f in listed["items"]], ["webhooks.delivery"])
         self.assertEqual(self.app.repo.list_feature_flags(), [])
 
@@ -111,7 +128,7 @@ class FlagRouteTests(unittest.TestCase):
                     "POST",
                     "/v1/admin/flags/webhooks.delivery",
                     payload,
-                    self.admin,
+                    self.operator,
                 )
                 self.assertEqual(status, 400)
                 self.assertEqual(body["error"]["code"], "bad_request")
@@ -121,13 +138,13 @@ class FlagRouteTests(unittest.TestCase):
             "POST",
             "/v1/admin/flags/webhooks.delivery",
             {"enabled": False},
-            self.admin,
+            self.operator,
         )
         status, second = self.app.dispatch(
             "POST",
             "/v1/admin/flags/webhooks.delivery",
             {"enabled": True},
-            self.admin,
+            self.operator,
         )
         self.assertEqual(status, 200)
         self.assertIs(second["before"], False)
@@ -142,7 +159,7 @@ class FlagRouteTests(unittest.TestCase):
         self.assertEqual(payload["flag"], "webhooks.delivery")
         self.assertIs(payload["before"], False)
         self.assertIs(payload["after"], True)
-        self.assertEqual(payload["actor"], "flag-admin")
+        self.assertEqual(payload["actor"], "service")
         self.assertTrue(payload["decision_id"])
 
     def test_a_non_admin_cannot_read_or_flip(self):
@@ -157,18 +174,92 @@ class FlagRouteTests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(self.app.repo.list_feature_flags(), [])
 
+    def test_a_tenant_admin_cannot_read_or_flip_a_fleet_wide_switch(self):
+        """F1 from the review: `admin` is not the authority for this table.
+
+        The override row has no tenant column, so a tenant-scoped admin flipping
+        it would stop every other tenant's deliveries -- and reading it would
+        show them which admin of *some* tenant flipped it.
+        """
+
+        status, body = self.app.dispatch("GET", "/v1/admin/flags", None, self.admin)
+        self.assertEqual(status, 403)
+        self.assertIn("operator", body["error"]["message"])
+        self.assertEqual(
+            body["error"]["code"], "forbidden", "a tenant admin must be refused"
+        )
+        status, body = self.app.dispatch(
+            "POST",
+            "/v1/admin/flags/webhooks.delivery",
+            {"enabled": False},
+            self.admin,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.app.repo.list_feature_flags(), [])
+        self.assertIs(self.app.feature_flag("webhooks.delivery"), True)
+
+    def test_a_tenant_admin_cannot_silence_another_tenants_deliveries(self):
+        """The same refusal, stated as the harm rather than as the status code."""
+
+        other = self._session_in("admin-b", "tenant-b", ("admin",))
+        self.app.repo.save_webhook_endpoint(
+            {
+                "id": "wh_b",
+                "tenant_id": "tenant-b",
+                "url": "https://example.invalid/b",
+                "secret": "s" * 32,
+                "events": ["billing.coins"],
+                "enabled": True,
+                "created_at": 1_700_000_000.0,
+            }
+        )
+        token = set_principal(
+            {
+                "sub": "user-b",
+                "mode": "session",
+                "tenant_id": "tenant-b",
+                "roles": ["admin"],
+            }
+        )
+        try:
+            self.app._append_event("billing.coins", {"n": 1})
+        finally:
+            reset_principal(token)
+        before = len(self.app.repo.list_webhook_deliveries(limit=100))
+        self.assertEqual(before, 1)
+
+        status, _ = self.app.dispatch(
+            "POST",
+            "/v1/admin/flags/webhooks.delivery",
+            {"enabled": False},
+            self.admin,
+        )
+        self.assertEqual(status, 403)
+        token = set_principal(
+            {
+                "sub": "user-b",
+                "mode": "session",
+                "tenant_id": "tenant-b",
+                "roles": ["admin"],
+            }
+        )
+        try:
+            self.app._append_event("billing.coins", {"n": 2})
+        finally:
+            reset_principal(token)
+        self.assertEqual(
+            len(self.app.repo.list_webhook_deliveries(limit=100)),
+            before + 1,
+            "a tenant admin switched off another tenant's deliveries",
+        )
+        self.assertEqual(other["Authorization"][:7], "Bearer ")
+
 
 class FlagBehaviourTests(unittest.TestCase):
     def setUp(self):
         self.app = App(token="dev", auth_secret="secret")
-        status, payload = self.app.dispatch(
-            "POST",
-            "/v1/auth/session",
-            {"user_id": "flag-admin", "tenant_id": TENANT_A, "roles": ["admin"]},
-            {"Authorization": "Bearer dev"},
-        )
-        self.assertEqual(status, 201)
-        self.admin = {"Authorization": "Bearer %s" % payload["token"]}
+        # Flips come from the operator token; a tenant admin is refused (F1).
+        self.operator = {"Authorization": "Bearer dev"}
 
     def test_off_stops_deliveries_but_keeps_the_audit_row(self):
         """The flag must move behaviour, not merely report an intention."""
@@ -194,7 +285,7 @@ class FlagBehaviourTests(unittest.TestCase):
             "POST",
             "/v1/admin/flags/webhooks.delivery",
             {"enabled": False},
-            self.admin,
+            self.operator,
         )
         self.assertEqual(status, 200)
         events_before = len(self.app.repo.list_events(limit=100))
@@ -206,7 +297,7 @@ class FlagBehaviourTests(unittest.TestCase):
             "POST",
             "/v1/admin/flags/webhooks.delivery",
             {"enabled": True},
-            self.admin,
+            self.operator,
         )
         self.app._append_event("budget.rejected", {"n": 3})
         self.assertEqual(len(deliveries()), 2)
@@ -255,7 +346,7 @@ class FlagBehaviourTests(unittest.TestCase):
             "POST",
             "/v1/admin/flags/webhooks.delivery",
             {"enabled": False},
-            self.admin,
+            self.operator,
         )
         before = len(self.app.repo.list_events(limit=200))
         with self._traced(self._collector()):
@@ -273,40 +364,61 @@ class FlagBehaviourTests(unittest.TestCase):
             "the audit row must survive the switch",
         )
 
-    def test_a_pointer_written_while_on_is_dropped_once_the_flag_is_off(self):
-        """Second line of defence: a pointer that predates the flip must die."""
+    def _dispatcher(self):
+        return Dispatcher(
+            self.app.repo,
+            self.app.outbox_handlers(),
+            consumer="flag-consumer",
+            tenant_id="default",
+            now=self.app.now,
+        )
+
+    def _flip(self, enabled):
+        status, payload = self.app.dispatch(
+            "POST",
+            "/v1/admin/flags/webhooks.delivery",
+            {"enabled": enabled},
+            self.operator,
+        )
+        self.assertEqual(status, 200, payload)
+
+    def test_a_pointer_from_before_the_flip_is_consumed_and_never_replayed(self):
+        """F3 from the review: the guarantee belongs to the consumer's ack.
+
+        Calling the handler directly only proves its early return. What closes
+        the gap is `OutboxConsumer.run_once` completing the pointer, so the test
+        drives the consumer -- otherwise a change there could reopen the gap
+        with every test still green.
+        """
 
         self._endpoint()
         with self._traced(self._collector()):
             self.app._append_event("budget.rejected", {"n": 1})
-        pointers = self.app.repo.list_outbox_events(limit=50)
-        self.assertEqual(len(pointers), 1)
+        self.assertEqual(len(self.app.repo.list_outbox_events(limit=50)), 1)
 
-        self.app.dispatch(
-            "POST",
-            "/v1/admin/flags/webhooks.delivery",
-            {"enabled": False},
-            self.admin,
-        )
-        self.app._deliver_webhook_event(pointers[0])
+        self._flip(False)
+        dispatcher = self._dispatcher()
+        self.assertEqual(dispatcher.run_once(), 1, "the pointer was not consumed")
+        self.assertEqual(self.app.repo.list_webhook_deliveries(limit=100), [])
         self.assertEqual(
-            self.app.repo.list_webhook_deliveries(limit=100),
+            self.app.repo.list_outbox_events(limit=50),
             [],
-            "a pointer from before the flip was delivered while off",
+            "the pointer must be acked, not left for the next run",
         )
+        self.assertEqual(dispatcher.run_once(), 0)
 
-        self.app.dispatch(
-            "POST",
-            "/v1/admin/flags/webhooks.delivery",
-            {"enabled": True},
-            self.admin,
-        )
-        self.app._deliver_webhook_event(pointers[0])
-        self.assertEqual(
-            len(self.app.repo.list_webhook_deliveries(limit=100)),
-            1,
-            "the dropped pointer must not be replayable, but a live one must work",
-        )
+        self._flip(True)
+        self.assertEqual(dispatcher.run_once(), 0, "the gap was replayed")
+        self.assertEqual(self.app.repo.list_webhook_deliveries(limit=100), [])
+
+    def test_the_same_consumer_still_delivers_when_the_flag_is_on(self):
+        """Control: the previous test cannot pass by the consumer never working."""
+
+        self._endpoint()
+        with self._traced(self._collector()):
+            self.app._append_event("budget.rejected", {"n": 1})
+        self.assertEqual(self._dispatcher().run_once(), 1)
+        self.assertEqual(len(self.app.repo.list_webhook_deliveries(limit=100)), 1)
 
     def test_the_flip_is_visible_immediately_in_this_process(self):
         """An operator reading the response must not be told a stale value."""
@@ -316,7 +428,7 @@ class FlagBehaviourTests(unittest.TestCase):
             "POST",
             "/v1/admin/flags/webhooks.delivery",
             {"enabled": False},
-            self.admin,
+            self.operator,
         )
         self.assertIs(self.app.feature_flag("webhooks.delivery"), False)
 
