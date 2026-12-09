@@ -44,6 +44,13 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **At-rest coverage and shred proof (#622)**: `lares crypto check` scans the
+  raw `messages`, `memories`, `turn_traces.spans_json`, and
+  `turn_traces.prompt_preview` columns and reports sealed versus plaintext
+  counts per tenant. `--require-sealed` fails on any legacy row, and
+  `--require-shredded` fails while the tenant key is present or any plaintext
+  row remains. The scan never opens a value, so it still works after a key is
+  shredded.
 - **Trace prompt previews are sealed at rest (#622)**: `SealedTraces` seals
   `turn_traces.prompt_preview` under the trace row's tenant on save and merge,
   and opens it for `get`/`list` and the DSAR export. Merge stays inside the

@@ -730,6 +730,81 @@ def _jobs(args: argparse.Namespace) -> int:
         repository.close()
 
 
+def _print_coverage(report: Dict[str, Any]) -> None:
+    rows = report["tenants"] if "tenants" in report else [report]
+    print("tenant            table           sealed legacy total")
+    for owner in rows:
+        for name, table in owner["tables"].items():
+            print(
+                "%-17s %-15s %6d %6d %5d"
+                % (
+                    owner["tenant_id"],
+                    name,
+                    table["sealed"],
+                    table["legacy"],
+                    table["total"],
+                )
+            )
+        print(
+            "%-17s %-15s %6d %6d %5d"
+            % (owner["tenant_id"], "all", owner["sealed"], owner["legacy"], owner["total"])
+        )
+    if "tenants" in report:
+        print(
+            "%-17s %-15s %6d %6d %5d"
+            % ("*", "all", report["sealed"], report["legacy"], report["total"])
+        )
+
+
+def _crypto(args: argparse.Namespace) -> int:
+    """Inspect at-rest coverage without decrypting anything (#622 P46b-4a).
+
+    ``check`` counts sealed and plaintext payloads from the raw columns. A
+    sealed row is unreadable once its key is gone, so ``--require-shredded``
+    fails if the key is still present or if any plaintext row remains.
+    """
+
+    from .atrest_report import coverage, readable_after_shred
+    from .config import Config
+    from .factory import build_raw_repository
+    from .keyring import Keyring
+
+    if not getattr(args, "action", None):
+        print("usage: lares crypto {check}", file=sys.stderr)
+        return 2
+    config = Config.from_env()
+    if args.require_shredded and not args.tenant:
+        print("error: --require-shredded needs --tenant", file=sys.stderr)
+        return 2
+    repository = build_raw_repository(config)
+    try:
+        report = coverage(repository, tenant_id=args.tenant, keyring=Keyring())
+    finally:
+        repository.close()
+    code = 0
+    problems: List[str] = []
+    if args.require_shredded:
+        if report.get("key_present") is None:
+            problems.append("key presence could not be determined")
+        problems.extend(
+            readable_after_shred(
+                report, key_present=bool(report.get("key_present"))
+            )
+        )
+    elif args.require_sealed and int(report.get("legacy") or 0) > 0:
+        problems.append("%d plaintext row(s) remain" % int(report["legacy"]))
+    if problems:
+        code = 1
+        report["problems"] = problems
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        _print_coverage(report)
+        for problem in problems:
+            print("problem: " + problem, file=sys.stderr)
+    return code
+
+
 def _key_scopes(values: Optional[Sequence[str]]) -> List[str]:
     """Parse repeatable, comma-separated ``--scopes`` into one scope list."""
 
@@ -3533,6 +3608,27 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser.add_argument("--out", default="characters")
     import_parser.add_argument("--json", action="store_true")
 
+    crypto_parser = subparsers.add_parser(
+        "crypto", help="inspect tenant-payload sealing (no decryption)"
+    )
+    crypto_sub = crypto_parser.add_subparsers(dest="action")
+    crypto_check_parser = crypto_sub.add_parser(
+        "check",
+        help="count sealed and still-plaintext rows per tenant",
+    )
+    crypto_check_parser.add_argument("--tenant", default=None)
+    crypto_check_parser.add_argument("--json", action="store_true")
+    crypto_check_parser.add_argument(
+        "--require-sealed",
+        action="store_true",
+        help="exit 1 if any payload row is still plaintext",
+    )
+    crypto_check_parser.add_argument(
+        "--require-shredded",
+        action="store_true",
+        help="exit 1 unless the key is absent and no plaintext row remains",
+    )
+
     keys_parser = subparsers.add_parser(
         "keys",
         help="mint scoped API keys, or check and shred tenant encryption keys",
@@ -3618,6 +3714,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "crypto":
+        return _crypto(args)
+
     if args.command == "keys":
         return _keys(args)
 
