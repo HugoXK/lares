@@ -10,11 +10,12 @@ import os
 import unittest
 from unittest import mock
 
-from lares.atrest import PREFIX, AtRest, SealedMessages, build_at_rest
+from lares.app import App
+from lares.atrest import PREFIX, AtRest, SealedMemories, SealedMessages, build_at_rest
 from lares.config import Config
 from lares.crypto import CryptoError
 from lares.observability import Metrics
-from lares.repository import InMemoryRepository
+from lares.repository import InMemoryRepository, SqliteRepository
 
 
 class FakeCipher:
@@ -166,6 +167,88 @@ class WiringTests(unittest.TestCase):
     def test_off_builds_a_disabled_seam(self):
         self.assertFalse(build_at_rest(Config()).enabled)
 
+
+class SealedMemoryTests(unittest.TestCase):
+    def setUp(self):
+        from lares.memory import Memory
+
+        self.Memory = Memory
+        self.repo = InMemoryRepository()
+        self.addCleanup(self.repo.close)
+        self.repo.save_character(
+            {
+                "id": "char_1",
+                "name": "Aurelia",
+                "card": {},
+                "created_at": 1.0,
+                "tenant_id": "acme",
+            }
+        )
+        self.memories = SealedMemories(self.repo, AtRest(FakeCipher()))
+
+    def memory(self, text, memory_id="mem_1"):
+        return self.Memory(
+            id=memory_id, kind="fact", text=text, meta={"character_id": "char_1"}
+        )
+
+    def test_a_saved_memory_is_sealed_at_rest_and_opens_on_read(self):
+        self.memories.save_memory(self.memory("the user keeps a garden"))
+        raw = self.repo.get_memory("mem_1", tenant_id=None)
+        self.assertTrue(raw.text.startswith(PREFIX))
+        self.assertNotIn("garden", raw.text)
+        opened = self.memories.get_memory("mem_1", tenant_id="acme")
+        self.assertEqual(opened.text, "the user keeps a garden")
+        self.assertEqual(opened.meta["character_id"], "char_1")
+
+    def test_a_list_opens_every_row_and_caches_the_tenant_lookup(self):
+        self.memories.save_memory(self.memory("first", "mem_1"))
+        self.memories.save_memory(self.memory("second", "mem_2"))
+        with mock.patch.object(
+            self.repo, "get_character", wraps=self.repo.get_character
+        ) as lookup:
+            rows = self.memories.list_memories("char_1")
+        self.assertEqual([row.text for row in rows], ["first", "second"])
+        self.assertEqual(lookup.call_count, 1)
+
+    def test_save_memory_if_present_seals_before_the_existence_check(self):
+        self.memories.save_memory(self.memory("before"))
+        self.assertTrue(self.memories.save_memory_if_present(self.memory("kept")))
+        raw = self.repo.get_memory("mem_1", tenant_id=None)
+        self.assertTrue(raw.text.startswith(PREFIX))
+        self.assertFalse(
+            self.memories.save_memory_if_present(self.memory("gone", "mem_x"))
+        )
+
+    def test_a_memory_without_a_character_is_sealed_under_the_default_tenant(self):
+        bare = self.Memory(id="mem_2", kind="fact", text="orphan")
+        self.memories.save_memory(bare)
+        raw = self.repo.get_memory("mem_2", tenant_id=None)
+        self.assertTrue(raw.text.startswith(PREFIX))
+        # The same resolver reads it back: the fallback is symmetric.
+        rows = {row.id: row for row in self.memories.list_memories()}
+        self.assertEqual(rows["mem_2"].text, "orphan")
+
+
+
+class CompositionTests(unittest.TestCase):
+    """The real stack: messages and memories wrapped over a durable adapter."""
+
+    def test_a_turn_round_trips_through_both_wrappers(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        seam = AtRest(FakeCipher())
+        wrapped = SealedMemories(SealedMessages(repo, seam), seam)
+        app = App(repository=wrapped)
+        character = app.create_character({"name": "Aurelia"})
+        conversation = app.create_conversation({"character_id": character["id"]})
+        app.post_message(conversation["id"], {"text": "I had a strange dream"})
+        raw = repo.list_messages(conversation["id"])
+        self.assertTrue(raw[0]["text"].startswith(PREFIX))
+        self.assertNotIn("strange dream", raw[0]["text"])
+        self.assertEqual(
+            app.list_messages(conversation["id"])[0]["text"],
+            "I had a strange dream",
+        )
 
 if __name__ == "__main__":
     unittest.main()

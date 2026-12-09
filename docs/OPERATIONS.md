@@ -1634,19 +1634,20 @@ when `LARES_AT_REST=seal` and `LARES_CIPHER=aead` are both set:
 # LARES_CIPHER=aead LARES_KEY_DIR=/var/lib/lares/keys LARES_AT_REST=seal
 ```
 
-At that point `messages.text` is written as a prefixed, authenticated frame and
-opened at the repository boundary, so every route (a branch copy, a rollback, a
-DSAR export) sees plaintext and stores ciphertext. Rows written before the
-switch are still readable plaintext and are not rewritten; backfill is P46b-2b.
-A prefix that fails to authenticate raises `CryptoError` instead of returning
-the blob. `seal` refuses `DevCipher`, so the framing adapter cannot be mistaken
-for encryption. `lares_at_rest_writes_total{kind}` and
+At that point `messages.text` and `memories.text` are written as prefixed,
+authenticated frames and opened at the repository boundary, so every route (a
+branch copy, a rollback, a DSAR export) sees plaintext and stores ciphertext. A
+memory has no tenant column: it is sealed under the tenant of its character
+path, the same rule the adapters use to attribute the row. Rows written before
+the switch are still readable plaintext and are not rewritten; backfill is
+P46b-2b. A prefix that fails to authenticate raises `CryptoError` instead of
+returning the blob. `seal` refuses `DevCipher`, so the framing adapter cannot
+be mistaken for encryption. `lares_at_rest_writes_total{kind}` and
 `lares_at_rest_opens_total{kind,state="sealed|legacy"}` show coverage; a
 sustained `legacy` series means rows still predate the switch.
 
-Memory text and trace payload columns are the next slice (P46b-2b). Rotation,
-backfill, `keys check`, and the residency matrix remain follow-ups tracked by
-ADR 0012.
+Trace payload columns are the next slice (P46b-2c). Rotation, backfill,
+`keys check`, and the residency matrix remain follow-ups tracked by ADR 0012.
 
 Crypto-shredding is the one destructive key action that is implemented:
 `shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one

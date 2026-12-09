@@ -21,13 +21,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+from dataclasses import replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .auth import current_tenant
 from .crypto import CryptoError
+from .memory import Memory
 
 PREFIX = "LAR1:"
 MESSAGE_KIND = "message"
+MEMORY_KIND = "memory"
 AT_REST_ENV = "LARES_AT_REST"
 OFF = "off"
 SEAL = "seal"
@@ -135,6 +138,71 @@ class SealedMessages:
         for row in rows:
             row["text"] = self._at_rest.open(tenant, MESSAGE_KIND, row["text"])
         return rows
+
+
+class SealedMemories:
+    """A repository that seals ``Memory.text`` and opens it on read.
+
+    A memory row carries no tenant column: the tenant is the one on its
+    character path, exactly as :func:`lares.repository.memory_tenant` decides.
+    The resolver here uses the public ``get_character`` so it works for every
+    adapter, and a per-call cache keeps a list of memories from turning into a
+    character lookup per row.
+    """
+
+    def __init__(self, inner: Any, at_rest: AtRest) -> None:
+        self._inner = inner
+        self._at_rest = at_rest
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _resolver(self) -> Any:
+        cache: Dict[str, str] = {}
+
+        def tenant_for(memory: Memory) -> str:
+            character_id = str((memory.meta or {}).get("character_id") or "")
+            if not character_id:
+                return "default"
+            if character_id not in cache:
+                character = self._inner.get_character(character_id) or {}
+                cache[character_id] = str(character.get("tenant_id") or "default")
+            return cache[character_id]
+
+        return tenant_for
+
+    def _seal(self, memory: Memory, tenant_for: Any) -> Memory:
+        return replace(
+            memory,
+            text=self._at_rest.seal(tenant_for(memory), MEMORY_KIND, memory.text),
+        )
+
+    def _open(self, memory: Memory, tenant_for: Any) -> Memory:
+        return replace(
+            memory,
+            text=self._at_rest.open(tenant_for(memory), MEMORY_KIND, memory.text),
+        )
+
+    def save_memory(self, memory: Memory, *, require_evidence: bool = False) -> None:
+        self._inner.save_memory(
+            self._seal(memory, self._resolver()), require_evidence=require_evidence
+        )
+
+    def save_memory_if_present(self, memory: Memory) -> bool:
+        return self._inner.save_memory_if_present(
+            self._seal(memory, self._resolver())
+        )
+
+    def get_memory(self, memory_id: str, *, tenant_id: Optional[str] = None) -> Any:
+        memory = self._inner.get_memory(memory_id, tenant_id=tenant_id)
+        return self._open(memory, self._resolver()) if memory is not None else memory
+
+    def list_memories(self, *args: Any, **kwargs: Any) -> List[Memory]:
+        tenant_for = self._resolver()
+        return [
+            self._open(memory, tenant_for)
+            for memory in self._inner.list_memories(*args, **kwargs)
+        ]
 
 
 def build_at_rest(config: Any, *, metrics: Optional[Any] = None) -> AtRest:
