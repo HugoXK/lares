@@ -1,6 +1,7 @@
 # ADR 0012: envelope encryption, a cipher port, and local key custody
 
-Status: proposed for the AEAD dependency; accepted for the seam and custody
+Status: accepted for the seam, local custody, and the AES-256-GCM adapter
+(P46b-1); proposed for the at-rest wiring, rotation, and residency slices
 
 ## Context
 

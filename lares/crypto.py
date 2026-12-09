@@ -1,16 +1,21 @@
-"""#49 (P46): the envelope-encryption seam and the loud dev adapter.
+"""#49 (P46): the envelope-encryption seam, the real AEAD, and the dev adapter.
 
-No cipher dependency is added here. ``Cipher`` is the port a real AEAD plugs
-into; ``DevCipher`` is a framing-only adapter that cannot be enabled by
-accident. Key custody lives in :mod:`lares.keyring`, so this module stays a
-protocol plus a test adapter.
+``Cipher`` is the port a real AEAD plugs into. ``AesGcmCipher`` is the
+production adapter: AES-256-GCM from the optional ``crypto`` extra, with a
+self-describing frame and tenant/key-bound associated data. ``DevCipher`` is a
+framing-only adapter that cannot be enabled by accident. Key custody lives in
+:mod:`lares.keyring`, so this module stays a protocol plus the adapters.
 
 The dev adapter is deliberately not encryption: ``seal`` writes the tenant id
 and the plaintext back out. Its value is that every caller, test, and migration
-reads through the same two methods as a future AES-GCM adapter, and that
-enabling it requires the explicit ``LARES_INSECURE_KEYS=1`` switch, logs
+reads through the same two methods as the AEAD adapter, and that enabling it
+requires the explicit ``LARES_INSECURE_KEYS=1`` switch, logs
 ``security.insecure_cipher`` on every call, and increments a metric so a
 deployment that stays in dev mode is visible rather than assumed.
+
+Selecting the real adapter is explicit: ``LARES_CIPHER=aead`` plus a keyring.
+An unavailable ``cryptography`` install is a startup error, never a silent
+downgrade to the dev adapter.
 """
 
 from __future__ import annotations
@@ -23,8 +28,14 @@ from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 LOGGER = logging.getLogger("lares.crypto")
 
 INSECURE_KEYS_ENV = "LARES_INSECURE_KEYS"
+CIPHER_ENV = "LARES_CIPHER"
+AEAD = "aead"
 DEV_MAGIC = b"LRDEV1\x00"
+AEAD_MAGIC = b"LRAES1\x00"
+AEAD_VERSION = 1
+NONCE_BYTES = 12
 _TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
 
 
 class CryptoError(Exception):
@@ -122,17 +133,136 @@ class DevCipher:
         return raw[start + length :]
 
 
+class AesGcmCipher:
+    """AES-256-GCM ``Cipher`` backed by per-tenant keys.
+
+    Frame: ``magic || version || key_id_len || key_id || nonce || ciphertext``.
+    The tag is appended to the ciphertext by GCM. The associated data is
+    ``tenant_id \\x00 key_id``, so a blob copied to another tenant, opened with
+    another key, or edited in transit fails authentication instead of
+    returning bytes.
+
+    The adapter owns the envelope: callers never pass a key, nonce, or key id.
+    ``cryptography`` is imported at construction, so a deployment that selects
+    ``LARES_CIPHER=aead`` without the extra gets a typed startup error.
+    """
+
+    def __init__(
+        self,
+        keyring: Any,
+        *,
+        logger: Optional[logging.Logger] = None,
+        metrics: Optional[Any] = None,
+    ) -> None:
+        try:
+            from cryptography.exceptions import InvalidTag
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        except ImportError as error:  # pragma: no cover - environment specific
+            raise CryptoError(
+                "LARES_CIPHER=aead requires the optional 'crypto' extra: "
+                "pip install 'lares[crypto]'"
+            ) from error
+        self._keyring = keyring
+        self._aesgcm = AESGCM
+        self._invalid_tag = InvalidTag
+        self._logger = logger or LOGGER
+        self._metrics = metrics
+
+    def __repr__(self) -> str:  # pragma: no cover - never show key material
+        return "AesGcmCipher(keyring=%r)" % (self._keyring,)
+
+    @staticmethod
+    def _aad(tenant_id: str, key_id: str) -> bytes:
+        return tenant_id.encode("utf-8") + b"\x00" + key_id.encode("utf-8")
+
+    def _key(self, tenant_id: str) -> Any:
+        material = self._keyring.load(tenant_id)
+        key_id = str(getattr(material, "key_id", "") or "")
+        key = getattr(material, "key", None)
+        if not key_id or not isinstance(key, (bytes, bytearray)):
+            raise CryptoError("key material for %r is malformed" % tenant_id)
+        if len(key) != 32:
+            raise CryptoError(
+                "key material for %r must be 32 bytes" % tenant_id
+            )
+        return key_id, bytes(key)
+
+    def seal(self, tenant_id: str, plaintext: bytes) -> bytes:
+        name = tenant_name(tenant_id)
+        key_id, key = self._key(name)
+        encoded = key_id.encode("utf-8")
+        if not 0 < len(encoded) <= 255:
+            raise CryptoError("key id must be 1-255 bytes")
+        nonce = os.urandom(NONCE_BYTES)
+        sealed = self._aesgcm(key).encrypt(
+            nonce, bytes(plaintext), self._aad(name, key_id)
+        )
+        return (
+            AEAD_MAGIC
+            + bytes([AEAD_VERSION, len(encoded)])
+            + encoded
+            + nonce
+            + sealed
+        )
+
+    def open(self, tenant_id: str, blob: bytes) -> bytes:
+        name = tenant_name(tenant_id)
+        raw = bytes(blob)
+        head = len(AEAD_MAGIC)
+        if not raw.startswith(AEAD_MAGIC):
+            raise CryptoError("not an AES-GCM blob")
+        if len(raw) < head + 2:
+            raise CryptoError("truncated AES-GCM header")
+        version, id_length = raw[head], raw[head + 1]
+        if version != AEAD_VERSION:
+            raise CryptoError("unsupported AES-GCM blob version %d" % version)
+        start = head + 2
+        if not id_length or len(raw) < start + id_length + NONCE_BYTES:
+            raise CryptoError("truncated AES-GCM frame")
+        # #622 review: a tampered key id is a tamper like any other byte of the
+        # frame, so it must reach the documented ``CryptoError`` rather than
+        # escaping as ``UnicodeDecodeError`` and bypassing a caller's
+        # fail-closed ``except CryptoError``.
+        try:
+            key_id = raw[start : start + id_length].decode("utf-8", "strict")
+        except UnicodeDecodeError as error:
+            raise CryptoError("key id is not valid UTF-8") from error
+        start += id_length
+        nonce = raw[start : start + NONCE_BYTES]
+        sealed = raw[start + NONCE_BYTES :]
+        current_id, key = self._key(name)
+        if current_id != key_id:
+            raise CryptoError(
+                "key id %r is not available for tenant %r" % (key_id, name)
+            )
+        try:
+            return self._aesgcm(key).decrypt(
+                nonce, sealed, self._aad(name, key_id)
+            )
+        except self._invalid_tag as error:
+            raise CryptoError("ciphertext failed authentication") from error
+
+
 def build_cipher(
     env: Optional[Mapping[str, str]] = None,
     *,
     logger: Optional[logging.Logger] = None,
     metrics: Optional[Any] = None,
+    keyring: Optional[Any] = None,
 ) -> Cipher:
-    """The configured cipher; only the dev adapter exists today.
+    """The configured cipher, selected explicitly by ``LARES_CIPHER``.
 
-    A real adapter is selected by the same seam once ADR 0012's dependency is
-    accepted. Until then an unset switch is a startup error, not a silent
-    fallback to plaintext.
+    ``aead`` needs a keyring and the optional extra; ``dev``/unset keeps the
+    loud framing adapter, which itself refuses without ``LARES_INSECURE_KEYS``.
     """
 
-    return DevCipher(env=env, logger=logger, metrics=metrics)
+    source = os.environ if env is None else env
+    selected = str(source.get(CIPHER_ENV) or "").strip().lower()
+    if selected == AEAD:
+        if keyring is None:
+            raise CryptoError("LARES_CIPHER=aead requires a keyring")
+        return AesGcmCipher(keyring, logger=logger, metrics=metrics)
+    if selected in ("", "dev", "insecure"):
+        return DevCipher(env=source, logger=logger, metrics=metrics)
+    raise CryptoError("unknown LARES_CIPHER value %r" % selected)
+

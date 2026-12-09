@@ -29,7 +29,8 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["ruff>=0.17.6", "coverage>=7.18.0", "openai>=3.62.2"]
+dev = ["ruff>=0.17.6", "coverage>=7.18.0", "openai>=3.62.2", "cryptography>=42"]
+crypto = ["cryptography>=42"]
 postgres = ["psycopg[binary]>=3.3.9"]
 oidc = ["PyJWT[crypto]>=2.15.1"]
 

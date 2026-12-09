@@ -12,6 +12,15 @@ record.
   receipt with every signal's rank and contribution, and the legacy
   `score()`/`retrieve()` arithmetic remains the replay reference.
   `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+- **AES-256-GCM behind the cipher port (#49/#622)**: `AesGcmCipher` seals with
+  the per-tenant key from `LARES_KEY_DIR`, a 96-bit random nonce, and
+  `tenant_id\0key_id` as associated data; the blob is self-describing
+  (`magic|version|key_id|nonce|ciphertext`). A copied, re-keyed, or tampered
+  blob raises `CryptoError` rather than returning bytes. It is selected
+  explicitly with `LARES_CIPHER=aead` and the optional `crypto` extra; a
+  missing extra or keyring is a startup error, never a downgrade to
+  `DevCipher`. At-rest wiring, rotation and `keys check` remain follow-ups
+  (P46b-2..4).
 - **A pinned tenant refuses an explicit cross-region message write (#49)**:
   `LARES_TENANT_REGIONS` maps a tenant to a region. On
   `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before
