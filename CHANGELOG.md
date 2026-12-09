@@ -12,6 +12,17 @@ record.
   receipt with every signal's rank and contribution, and the legacy
   `score()`/`retrieve()` arithmetic remains the replay reference.
   `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+- **A reload keeps the memory receipt behind every reply (#18/#626)**: `GET
+  /v1/conversations/:id/messages?receipts=1` joins the retrieval snapshot behind
+  each assistant turn into the message list (selected ids, score/components,
+  matched terms, reason, `trace_id`, `prompt_hash`, per-candidate `erased`).
+  Bodies are resolved from the live relic, never copied into the message row, so
+  an erased memory reports `erased: true`/`text: null` instead of reappearing.
+  Both the snapshot and the trace reads are one bounded, tenant-scoped batch
+  per page; each cited relic's body is then resolved with one tenant-scoped
+  row read, so a page cites at most 32 relics per assistant turn. The console
+  does not request receipts yet, so a reload there shows no chips until the
+  read path is wired.
 - **A pinned tenant refuses an explicit cross-region message write (#49)**:
   `LARES_TENANT_REGIONS` maps a tenant to a region. On
   `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before

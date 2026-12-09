@@ -153,6 +153,7 @@ Message history
 - `conversationId` in `path` (required)
 - `limit` in `query`
 - `cursor` in `query`
+- `receipts` in `query`: Attach the retrieval receipt behind each assistant turn.
 
 **Responses**: `200`
 

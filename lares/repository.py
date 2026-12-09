@@ -1601,6 +1601,15 @@ class Repository(Protocol):
     def get_turn_trace(
         self, turn_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]: ...
+    def get_turn_traces(
+        self, turn_ids: Sequence[str], tenant_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        """Read many traces in one bounded query, keyed by ``turn_id``.
+
+        A message page joins receipts for its assistant turns; reading one
+        row per message would N+1 the store. The page already bounds the id
+        list, so the adapter can cap the result at the caller's size.
+        """
     def list_turn_traces(
         self,
         tenant_id: Optional[str] = None,
@@ -1616,6 +1625,10 @@ class Repository(Protocol):
     def get_turn_retrieval(
         self, turn_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]: ...
+    def get_turn_retrievals(
+        self, turn_ids: Sequence[str], tenant_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        """Read many retrieval snapshots in one bounded query, keyed by turn."""
     def list_turn_retrievals(
         self,
         tenant_id: Optional[str] = None,
@@ -2679,6 +2692,19 @@ class InMemoryRepository:
             return None
         return copy.deepcopy(trace)
 
+    def get_turn_traces(
+        self, turn_ids: Sequence[str], tenant_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        result: Dict[str, Dict[str, Any]] = {}
+        for turn_id in turn_ids:
+            trace = self.turn_traces.get(str(turn_id))
+            if trace is None:
+                continue
+            if tenant_id is not None and trace.get("tenant_id") != tenant_id:
+                continue
+            result[str(turn_id)] = copy.deepcopy(trace)
+        return result
+
     def list_turn_traces(
         self,
         tenant_id: Optional[str] = None,
@@ -2732,6 +2758,19 @@ class InMemoryRepository:
         if tenant_id is not None and record.get("tenant_id") != tenant_id:
             return None
         return copy.deepcopy(record)
+
+    def get_turn_retrievals(
+        self, turn_ids: Sequence[str], tenant_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        result: Dict[str, Dict[str, Any]] = {}
+        for turn_id in turn_ids:
+            record = self.turn_retrievals.get(str(turn_id))
+            if record is None:
+                continue
+            if tenant_id is not None and record.get("tenant_id") != tenant_id:
+                continue
+            result[str(turn_id)] = copy.deepcopy(record)
+        return result
 
     def list_turn_retrievals(
         self,
@@ -6023,6 +6062,31 @@ class SqliteRepository:
         )
         return self._turn_trace_row(row) if row is not None else None
 
+    def get_turn_traces(
+        self, turn_ids: Sequence[str], tenant_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        ids = [str(turn_id) for turn_id in turn_ids if str(turn_id)]
+        if not ids:
+            return {}
+        result: Dict[str, Dict[str, Any]] = {}
+        # The page bounds the id list, but chunk anyway so a large page can
+        # never cross SQLite's variable limit.
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            marks = ", ".join("?" for _ in chunk)
+            clause = f" WHERE turn_id IN ({marks})"
+            params: List[Any] = list(chunk)
+            if tenant_id is not None:
+                clause += " AND tenant_id = ?"
+                params.append(tenant_id)
+            rows = self._fetchall(
+                "SELECT * FROM turn_traces" + clause, tuple(params)
+            )
+            for row in rows:
+                trace = self._turn_trace_row(row)
+                result[str(trace["turn_id"])] = trace
+        return result
+
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
         with self.transaction():
@@ -6181,6 +6245,29 @@ class SqliteRepository:
             "SELECT * FROM turn_retrievals" + clause, tuple(params)
         )
         return self._turn_retrieval_row(row) if row is not None else None
+
+    def get_turn_retrievals(
+        self, turn_ids: Sequence[str], tenant_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        ids = [str(turn_id) for turn_id in turn_ids if str(turn_id)]
+        if not ids:
+            return {}
+        result: Dict[str, Dict[str, Any]] = {}
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            marks = ", ".join("?" for _ in chunk)
+            clause = f" WHERE turn_id IN ({marks})"
+            params: List[Any] = list(chunk)
+            if tenant_id is not None:
+                clause += " AND tenant_id = ?"
+                params.append(tenant_id)
+            rows = self._fetchall(
+                "SELECT * FROM turn_retrievals" + clause, tuple(params)
+            )
+            for row in rows:
+                record = self._turn_retrieval_row(row)
+                result[str(record["turn_id"])] = record
+        return result
 
     def list_turn_retrievals(
         self,
