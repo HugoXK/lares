@@ -250,6 +250,14 @@ class NavCompletenessTests(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
+class TraceDropDocTests(unittest.TestCase):
+    def test_both_drop_reason_lists_name_conversation_erased(self):
+        # #594: the most security-relevant reason must not silently drift out
+        # of either list an operator reads.
+        text = (ROOT / "docs" / "OPERATIONS.md").read_text(encoding="utf-8")
+        self.assertGreaterEqual(text.count("conversation_erased"), 2)
+
+
 class PackagingTests(unittest.TestCase):
     def test_no_runtime_dependency_was_added(self):
         # The docs toolchain must not leak into the shipped package.
