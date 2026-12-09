@@ -231,7 +231,9 @@ record.
   never opens another tenant's gate and the refusal is on that tenant's
   operator page. The versioned matrix now carries a per-region `teen_quiet`
   night window that `policy_for` hands to `Policy`, so a stricter market cannot
-  be narrowed by a request.
+  be narrowed by a request. The console renders an explicit AI-character notice
+  with a remembered acknowledgement and an `AI companion` badge; the server
+  gate never trusts that local acknowledgement.
 - **Crisis replies carry regional resources (#628)**: a self-harm turn is
   routed once to `support` or `imminent`; the fixed reply appends the region's
   helplines from `lares/policies/crisis_matrix.json` and falls back to the
