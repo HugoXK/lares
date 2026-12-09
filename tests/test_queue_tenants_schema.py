@@ -28,7 +28,7 @@ class QueueTenantSchemaTests(unittest.TestCase):
     def test_step_seventeen_ships_in_both_registries(self):
         step = {s.version: s for s in STEPS}[17]
         self.assertEqual(step.name, "queue tenant deficits")
-        self.assertEqual(SCHEMA_VERSION, 23)
+        self.assertEqual(SCHEMA_VERSION, 24)
         self.assertIn(17, POSTGRES_MIGRATION_STEPS)
         self.assertIn("DOUBLE PRECISION", POSTGRES_MIGRATION_STEPS[17][0])
         self.assertIn("queue_tenants", POSTGRES_MIGRATION_STEPS[17][0])

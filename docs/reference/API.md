@@ -592,3 +592,27 @@ The same summary `GET /v1/admin/jobs` returns for this row, addressed by id. A j
 
 **Responses**: `200`, `404`
 
+## GET /v1/admin/flags
+
+List every feature flag the service knows
+
+The registry from code joined with the stored overrides, so a flag that was never flipped still appears with its default. An operator who cannot see a flag cannot tell whether it is off or missing. Requires the operator token: flags are fleet-wide, and `updated_by` names an admin of some other tenant.
+
+**Parameters**
+
+- `tenant` in `query`: Ignored: flags are global. Present so a client that always sends it is not surprised by a 400.
+
+**Responses**: `200`, `403`
+
+## POST /v1/admin/flags/{name}
+
+Turn one feature flag on or off
+
+Writes one override and one `admin.flag.changed` audit event, then answers with the previous value. An unknown name is `404`: the registry is code, so a flag nothing reads is a typo, not configuration. The flip is visible to the next request in this process; other processes see it within a second. Requires the operator token: the table has no tenant column, so one tenant's admin must not be able to silence every other tenant.
+
+**Parameters**
+
+- `name` in `path` (required): A flag name from `GET /v1/admin/flags`.
+
+**Responses**: `200`, `400`, `403`, `404`
+

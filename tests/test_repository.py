@@ -966,6 +966,35 @@ class RepositoryContract:
         self.assertEqual(len(self.repo.list_transactions("u", "a")), 1)
         self.assertEqual(len(self.repo.list_transactions("u", "b")), 1)
 
+    def test_feature_flags_upsert_and_report_what_they_replaced(self):
+        """Contract: one row per flag, and the flip names its predecessor.
+
+        Both adapters must agree on the ``before`` value, because the audit row
+        is written from it: an adapter that answered ``None`` on the second flip
+        would make the log claim the flag went from unset to off twice.
+        """
+
+        self.assertIsNone(self.repo.get_feature_flag("webhooks.delivery"))
+        first = self.repo.set_feature_flag(
+            "webhooks.delivery", False, actor="op-a", now=100.0
+        )
+        self.assertIsNone(first["before"])
+        self.assertIs(first["enabled"], False)
+        self.assertEqual(first["updated_by"], "op-a")
+
+        second = self.repo.set_feature_flag(
+            "webhooks.delivery", True, actor="op-b", now=200.0
+        )
+        self.assertIs(second["before"], False)
+        self.assertIs(second["enabled"], True)
+        self.assertEqual(second["updated_at"], 200.0)
+        self.assertEqual(second["updated_by"], "op-b")
+
+        rows = self.repo.list_feature_flags()
+        self.assertEqual([row["name"] for row in rows], ["webhooks.delivery"])
+        self.assertIs(rows[0]["enabled"], True)
+        self.assertIs(self.repo.get_feature_flag("webhooks.delivery")["enabled"], True)
+
     def test_resolve_moderation_is_one_terminal_decision(self):
         """Contract: both adapters answer the same three outcomes."""
 
@@ -3119,7 +3148,12 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "named leases"),
+            (migrations.SCHEMA_VERSION, "feature flag overrides"),
+        )
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 1)
+        self.assertIn(
+            "feature_flags",
+            migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],
         )
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"

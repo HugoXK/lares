@@ -285,6 +285,9 @@ EVENT_CATALOG: Dict[str, str] = {
     "admin.job.replayed": (
         "An operator replayed a dead job. An audit row, never delivered."
     ),
+    "admin.flag.changed": (
+        "An operator changed a feature flag. An audit row, never delivered."
+    ),
     "admin.moderation.resolved": (
         "An operator resolved a moderation item. An audit row, never delivered."
     ),

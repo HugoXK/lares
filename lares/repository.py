@@ -1645,6 +1645,12 @@ class Repository(Protocol):
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> bool: ...
 
+    def get_feature_flag(self, name: str) -> Optional[Dict[str, Any]]: ...
+    def set_feature_flag(
+        self, name: str, enabled: bool, actor: str = "", now: Optional[float] = None
+    ) -> Dict[str, Any]: ...
+    def list_feature_flags(self) -> List[Dict[str, Any]]: ...
+
     def get_idempotency(self, key: str) -> Optional[Dict[str, Any]]: ...
     def save_idempotency(
         self,
@@ -1868,6 +1874,7 @@ class InMemoryRepository:
         self.subscriptions: Dict[str, Dict[str, Any]] = {}
         self.transactions: List[Dict[str, Any]] = []
         self.moderation: List[Dict[str, Any]] = []
+        self.feature_flags: Dict[str, Dict[str, Any]] = {}
         self.blocks: set = set()
         self.idempotency: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
@@ -2831,6 +2838,37 @@ class InMemoryRepository:
                 )
             )
             return "resolved"
+
+    def get_feature_flag(self, name: str) -> Optional[Dict[str, Any]]:
+        return copy.deepcopy(self.feature_flags.get(name))
+
+    def set_feature_flag(
+        self, name: str, enabled: bool, actor: str = "", now: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """One row per flag, carrying who flipped it and what it was before.
+
+        The previous value is returned rather than read by the caller first, so
+        a concurrent flip cannot make the audit row describe a state that never
+        existed.
+        """
+
+        with self._list_lock:
+            before = self.feature_flags.get(name)
+            row = {
+                "name": name,
+                "enabled": bool(enabled),
+                "updated_at": float(now if now is not None else time.time()),
+                "updated_by": actor,
+            }
+            self.feature_flags[name] = row
+            return {
+                **copy.deepcopy(row),
+                "before": None if before is None else bool(before.get("enabled")),
+            }
+
+    def list_feature_flags(self) -> List[Dict[str, Any]]:
+        with self._list_lock:
+            return [copy.deepcopy(self.feature_flags[name]) for name in sorted(self.feature_flags)]
 
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
@@ -6233,6 +6271,63 @@ class SqliteRepository:
                 "reporter_id": row["reporter_id"],
                 "reason": row["reason"],
                 "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def get_feature_flag(self, name: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT name, enabled, updated_at, updated_by FROM feature_flags "
+            "WHERE name = ?",
+            (str(name),),
+        )
+        if row is None:
+            return None
+        return {
+            "name": row["name"],
+            "enabled": bool(row["enabled"]),
+            "updated_at": row["updated_at"],
+            "updated_by": row["updated_by"],
+        }
+
+    def set_feature_flag(
+        self, name: str, enabled: bool, actor: str = "", now: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Upsert one override and report what it replaced.
+
+        ``ON CONFLICT`` rather than delete-then-insert: the read of ``before``
+        and the write commit in one statement pair inside a transaction, so two
+        operators flipping the same flag cannot both be told they changed it
+        from a value that was already gone.
+        """
+
+        stamp = float(now if now is not None else time.time())
+        with self.transaction():
+            before = self.get_feature_flag(name)
+            self._execute(
+                "INSERT INTO feature_flags (name, enabled, updated_at, updated_by) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled, "
+                "updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                (str(name), 1 if enabled else 0, stamp, str(actor)),
+            )
+            row = self.get_feature_flag(name) or {}
+        return {
+            **row,
+            "before": None if before is None else bool(before.get("enabled")),
+        }
+
+    def list_feature_flags(self) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT name, enabled, updated_at, updated_by FROM feature_flags "
+            "ORDER BY name"
+        )
+        return [
+            {
+                "name": row["name"],
+                "enabled": bool(row["enabled"]),
+                "updated_at": row["updated_at"],
+                "updated_by": row["updated_by"],
             }
             for row in rows
         ]
