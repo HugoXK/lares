@@ -2,9 +2,14 @@
 
 import base64
 import hashlib
+import io
+import json
 import os
+import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from lares.atrest import PREFIX, AtRest, SealedMemories, SealedMessages, SealedTraces
 from lares.crypto import CryptoError
@@ -75,6 +80,12 @@ class FakeCipher:
 def sealed_key_id(value):
     blob = base64.urlsafe_b64decode(value[len(PREFIX) :].encode("ascii"))
     return blob.split(b"|", 1)[0].decode("ascii")
+
+
+def aead_key_id(value):
+    raw = base64.urlsafe_b64decode(value[len(PREFIX) :].encode("ascii"))
+    length = raw[8]
+    return raw[9 : 9 + length].decode("ascii")
 
 
 def conversation(conversation_id, tenant, user_id="u1"):
@@ -313,6 +324,162 @@ class RekeyTests(unittest.TestCase):
         for batch in (0, -1):
             with self.assertRaises(ValueError):
                 self.run_rekey(batch=batch)
+
+    def test_the_cli_rotates_rekeys_and_refuses_without_seal(self):
+        from lares.cli import main
+        from lares.config import Config
+        from lares.factory import build_repository
+        from lares.keyring import KEY_SUFFIX, Keyring
+
+        directory = tempfile.mkdtemp(prefix="lares-rotate-cli-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        keys = os.path.join(directory, "keys")
+        os.makedirs(keys, mode=0o700)
+        path = os.path.join(directory, "cli.db")
+        key_path = os.path.join(keys, "acme" + KEY_SUFFIX)
+        with open(key_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "key_id": "kid-1",
+                    "key": base64.b64encode(os.urandom(32)).decode("ascii"),
+                    "created_at": 1.0,
+                },
+                handle,
+            )
+        os.chmod(key_path, 0o600)
+        env = {
+            "LARES_DATABASE_URL": "sqlite:///" + path,
+            "LARES_AT_REST": "seal",
+            "LARES_CIPHER": "aead",
+            "LARES_KEY_DIR": keys,
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            repository = build_repository(Config.from_env())
+            repository.save_character(
+                {"id": "char_1", "name": "Aurelia", "card": {}, "created_at": 1.0}
+            )
+            repository.save_conversation(conversation("conv_1", "acme"))
+            repository.append_message(message("msg_1", "conv_1", "tea"))
+            repository.close()
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(
+                    main(
+                        [
+                            "crypto", "rotate", "--tenant", "acme",
+                            "--no-rekey", "--key-id", "kid-2", "--json",
+                        ]
+                    ),
+                    0,
+                )
+            rotated = json.loads(out.getvalue())
+            self.assertEqual(rotated["key_id"], "kid-2")
+            self.assertNotIn("rekey", rotated)
+            raw = SqliteRepository(path)
+            self.addCleanup(raw.close)
+            row = raw._fetchone("SELECT text FROM messages WHERE id = ?", ("msg_1",))
+            self.assertEqual(aead_key_id(row["text"]), "kid-1")
+            repository = build_repository(Config.from_env())
+            self.assertEqual(
+                [item["text"] for item in repository.list_messages("conv_1")],
+                ["tea"],
+            )
+            repository.close()
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(
+                    main(
+                        [
+                            "crypto", "rekey", "--tenant", "acme", "--json",
+                        ]
+                    ),
+                    0,
+                )
+            self.assertEqual(json.loads(out.getvalue())["messages"], 1)
+            row = raw._fetchone("SELECT text FROM messages WHERE id = ?", ("msg_1",))
+            self.assertEqual(aead_key_id(row["text"]), "kid-2")
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(
+                    main(
+                        [
+                            "crypto", "rotate", "--tenant", "acme",
+                            "--key-id", "kid-3", "--json",
+                        ]
+                    ),
+                    0,
+                )
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["rekey"]["messages"], 1)
+            row = raw._fetchone("SELECT text FROM messages WHERE id = ?", ("msg_1",))
+            self.assertEqual(aead_key_id(row["text"]), "kid-3")
+
+            err = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {"LARES_AT_REST": "off"}, clear=False
+            ), redirect_stderr(err):
+                self.assertEqual(
+                    main(
+                        [
+                            "crypto", "rotate", "--tenant", "acme",
+                            "--key-id", "kid-4",
+                        ]
+                    ),
+                    2,
+                )
+            self.assertIn("needs LARES_AT_REST=seal", err.getvalue())
+            row = raw._fetchone("SELECT text FROM messages WHERE id = ?", ("msg_1",))
+            self.assertEqual(aead_key_id(row["text"]), "kid-3")
+
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(
+                    main(
+                        [
+                            "crypto", "rotate", "--tenant", "acme",
+                            "--batch", "0",
+                        ]
+                    ),
+                    2,
+                )
+            self.assertIn("--batch must be positive", err.getvalue())
+            self.assertEqual(Keyring(keys).load("acme").key_id, "kid-3")
+
+            err = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {"LARES_CIPHER": "dev"}, clear=False
+            ), redirect_stderr(err):
+                self.assertEqual(
+                    main(
+                        [
+                            "crypto", "rotate", "--tenant", "acme",
+                            "--key-id", "kid-4",
+                        ]
+                    ),
+                    2,
+                )
+            self.assertIn("LARES_INSECURE_KEYS", err.getvalue())
+            self.assertEqual(Keyring(keys).load("acme").key_id, "kid-3")
+
+            err = io.StringIO()
+            with mock.patch(
+                "lares.rekey.rekey", side_effect=RuntimeError("disk full")
+            ), redirect_stderr(err):
+                self.assertEqual(
+                    main(
+                        [
+                            "crypto", "rotate", "--tenant", "acme",
+                            "--key-id", "kid-4",
+                        ]
+                    ),
+                    1,
+                )
+            self.assertIn("rotated acme to key kid-4", err.getvalue())
+            self.assertIn("lares crypto rekey --tenant acme", err.getvalue())
+            self.assertEqual(Keyring(keys).load("acme").key_id, "kid-4")
 
     def test_an_erased_conversation_is_not_resurrected(self):
         self.seed()
