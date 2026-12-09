@@ -110,6 +110,56 @@ class CliReferenceTests(unittest.TestCase):
         self.assertIn("lares __drift__", gen_docs_reference.render_cli(parser))
 
 
+class HomePageTests(unittest.TestCase):
+    def test_the_committed_home_page_is_current(self):
+        completed = subprocess.run(
+            [sys.executable, "scripts/gen_docs_reference.py", "--home", "--check"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_the_home_page_rewrites_only_repository_root_links(self):
+        rendered = gen_docs_reference.render_home(
+            "# Home\n\n"
+            "[design](docs/DESIGN.md#principle)\n"
+            "[source](lares/memory.py)\n"
+            "[external](https://example.com/x)\n"
+            "[anchor](#home)\n"
+            '[missing](docs/__absent__.md)\n'
+            '<img src="docs/images/lares-wordmark.svg">\n'
+        )
+        self.assertIn("(DESIGN.md#principle)", rendered)
+        self.assertIn(
+            "(https://github.com/HugoXK/lares/blob/main/lares/memory.py)",
+            rendered,
+        )
+        self.assertIn("(https://example.com/x)", rendered)
+        self.assertIn("(#home)", rendered)
+        # A docs/ path that does not exist is not silently pointed at a 404.
+        self.assertIn(
+            "(https://github.com/HugoXK/lares/blob/main/docs/__absent__.md)",
+            rendered,
+        )
+        self.assertIn('src="images/lares-wordmark.svg"', rendered)
+        self.assertTrue(
+            rendered.startswith(gen_docs_reference.HEADER), rendered[:80]
+        )
+
+    def test_a_readme_edit_is_drift_against_the_committed_page(self):
+        # ``--check`` compares the rendered README with the committed page, so
+        # a README edit that was never regenerated is exactly this difference.
+        committed = gen_docs_reference.HOME_PAGE.read_text()
+        self.assertEqual(
+            gen_docs_reference.render_home(gen_docs_reference.README.read_text()),
+            committed,
+        )
+        self.assertNotEqual(
+            gen_docs_reference.render_home("# Different\n"), committed
+        )
+
+
 class LinkCheckTests(unittest.TestCase):
     def test_a_broken_relative_link_and_anchor_are_reported(self):
         with tempfile.TemporaryDirectory() as directory:

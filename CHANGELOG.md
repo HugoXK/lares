@@ -48,6 +48,16 @@ record.
   regional `policies/<region>.json` overrides it, and an unknown region falls
   back to `v1`. The lint/eval CLI is a follow-up.
 
+- **The documentation is a searchable, linked site (#70)**: `mkdocs.yml` builds
+  the existing `docs/*.md`, the ADRs and the generated reference pages with
+  Material's client-side search, and `docs/index.md` is the README rendered for
+  the site (root-relative links become site paths, source links become GitHub
+  blob URLs) by `scripts/gen_docs_reference.py --home`. A new `docs` CI job
+  installs the pinned `docs/requirements.txt`, runs all three generators with
+  `--check`, the link checker, and `mkdocs build --strict`; `make docs` and
+  `make docs-check` do the same locally. `pyproject.toml` still declares no
+  runtime dependency. Versioned deployment with `mike` remains a follow-up.
+
 - **Per-tenant key custody is checked before any key is used (#49)**:
   `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when
   they are regular, non-symlink, mode `0600`, owned by the process, and contain
