@@ -1,10 +1,11 @@
 """Age assurance: provider port, adult gate, and the versioned regional matrix.
 
 Evidence is handled in memory only. One ``age_verification`` event stores
-``{user_id, result, method, evidence_sha256, verified_at, expires_at, min_age,
-matrix_version}``; the ``user_id`` is the one identifier, matched by
-``list_events(owner_id=...)`` and the DSAR hard delete. No evidence, birth date,
-document, or name is stored.
+``{user_id, tenant_id, result, method, evidence_sha256, verified_at,
+expires_at, min_age, matrix_version}``. ``user_id`` is scoped by
+``tenant_id``: a verification recorded for ``acme`` must never admit the same
+user id in ``beta``. The ``user_id`` is also what the DSAR hard delete matches.
+No evidence, birth date, document, or name is stored.
 """
 
 from __future__ import annotations
@@ -17,9 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Protocol, Tuple
 
-from .safety import Policy
+from .auth import current_tenant
+from .safety import TEEN_QUIET, Policy
 
 EVENT_TYPE = "age_verification"
+GATE_EVENT_TYPE = "age_gate"
 RESULT_ADULT = "verified_adult"
 RESULT_MINOR = "verified_minor"
 RESULT_UNKNOWN = "unknown"
@@ -129,6 +132,16 @@ class AgeDecision:
     resolved_region: str
     matrix_version: int
     expires_at: Optional[float]
+    teen_quiet: Tuple[int, int] = TEEN_QUIET
+
+
+class AgeGateRefused(Exception):
+    """An unverified or minor subject asked for an adult companion feature."""
+
+    def __init__(self, decision: AgeDecision, feature: str) -> None:
+        super().__init__(f"age gate refused {feature}: {decision.reason}")
+        self.decision = decision
+        self.feature = feature
 
 
 def hash_evidence(evidence: Optional[bytes]) -> Optional[str]:
@@ -137,6 +150,21 @@ def hash_evidence(evidence: Optional[bytes]) -> Optional[str]:
     if not isinstance(evidence, (bytes, bytearray, memoryview)):
         raise TypeError("evidence must be bytes, bytearray, or memoryview")
     return hashlib.sha256(bytes(evidence)).hexdigest()
+
+
+def _clean_quiet(raw: Any, name: str) -> Tuple[int, int]:
+    """A night window only: a daytime floor cannot protect a child's night."""
+
+    if (
+        not isinstance(raw, (list, tuple))
+        or len(raw) != 2
+        or any(isinstance(hour, bool) or not isinstance(hour, int) for hour in raw)
+    ):
+        raise ValueError(f"age matrix {name} has an invalid teen_quiet")
+    start, end = int(raw[0]), int(raw[1])
+    if not (0 <= start <= 23 and 0 <= end <= 23) or start <= end:
+        raise ValueError(f"age matrix {name} teen_quiet must be a night window")
+    return (start, end)
 
 
 def _clean_matrix(raw: Any) -> Dict[str, Any]:
@@ -158,6 +186,8 @@ def _clean_matrix(raw: Any) -> Dict[str, Any]:
         if bad_age or level not in LEVELS:
             raise ValueError(f"age matrix {name} has an invalid min_age or level")
         row = {"min_age": min_age, "required_level": level}
+        if "teen_quiet" in entry:
+            row["teen_quiet"] = _clean_quiet(entry["teen_quiet"], name)
         if name in cleaned:
             # "us" and "US" are the same market: only an exact duplicate is fine.
             if cleaned[name] != row:
@@ -183,10 +213,22 @@ def _strictest(regions: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
     """
 
     level = max(regions.values(), key=lambda row: _LEVEL_INDEX[row["required_level"]])
-    return {
-        "min_age": max(row["min_age"] for row in regions.values()),
+    row = {
+        "min_age": max(value["min_age"] for value in regions.values()),
         "required_level": level["required_level"],
     }
+    windows = [
+        value["teen_quiet"]
+        for value in regions.values()
+        if "teen_quiet" in value
+    ]
+    if windows:
+        # The widest night window is the strictest: a child in an unknown
+        # market must not get a quieter default than any named market.
+        row["teen_quiet"] = max(
+            windows, key=lambda window: (24 - window[0] + window[1], -window[0])
+        )
+    return row
 
 
 def resolve_region(matrix: Any, region: Optional[str]) -> Tuple[str, Dict[str, Any]]:
@@ -239,11 +281,17 @@ def decide(
         resolved_region=key,
         matrix_version=cleaned["version"],
         expires_at=current.expires_at,
+        teen_quiet=tuple(entry.get("teen_quiet", TEEN_QUIET)),
     )
 
 
 def policy_for(decision: AgeDecision) -> Policy:
-    return Policy(min_age=decision.min_age, teen=decision.teen, region=decision.resolved_region)
+    return Policy(
+        min_age=decision.min_age,
+        teen=decision.teen,
+        region=decision.resolved_region,
+        teen_quiet=decision.teen_quiet,
+    )
 
 
 def record_verification(
@@ -255,15 +303,23 @@ def record_verification(
     now: Optional[float] = None,
     min_age: Optional[int] = None,
     matrix_version: Optional[int] = None,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Append the data-minimised record; the evidence never reaches storage."""
+    """Append the data-minimised record; the evidence never reaches storage.
+
+    The row is attributed to the tenant that recorded it. ``user_id`` is not
+    deployment-global: the read side filters on this field, so two tenants can
+    use the same user id without one opening the other gate.
+    """
 
     current = AgeVerification.from_mapping(verification)
     stamp = time.time() if now is None else float(now)
     threshold = current.min_age if min_age is None else _coerce_min_age(min_age)
     version = load_matrix()["version"] if matrix_version is None else int(matrix_version)
+    tenant = current_tenant() if tenant_id is None else str(tenant_id)
     payload = {
         "user_id": str(user_id),
+        "tenant_id": tenant,
         "result": current.result,
         "method": current.method,
         "evidence_sha256": hash_evidence(evidence),
@@ -278,11 +334,118 @@ def record_verification(
     return payload
 
 
-def latest_verification(repo: Any, user_id: str, *, limit: int = 100) -> Optional[AgeVerification]:
-    """Read the newest event for one user; every adapter lists newest first."""
+def latest_verification(
+    repo: Any,
+    user_id: str,
+    *,
+    tenant_id: Optional[str] = None,
+    limit: int = 100,
+) -> Optional[AgeVerification]:
+    """Read the newest event for one user in one tenant; adapters list newest first.
+
+    The tenant filter is part of the read, not a convenience: a verification
+    proves something about a subject in one tenant, so a row recorded for
+    ``acme``'s ``u1`` must not admit ``beta``'s ``u1``. Legacy rows written
+    before tenant attribution read as the ``default`` tenant -- the same tenant
+    an unattributed deployment runs as -- and are invisible to every other
+    tenant rather than shared with all of them.
+
+    The read is filtered by type in the query. Scanning the newest N events of
+    every type would let a busy audit trail (gate decisions are appended per
+    turn) push the one verification row out of the window and silently re-close
+    an adult's gate.
+    """
+
     uid = str(user_id)
-    for event in repo.list_events(owner_id=uid, limit=limit):
+    tenant = current_tenant() if tenant_id is None else str(tenant_id)
+    for event in repo.list_events(
+        owner_id=uid, event_type=EVENT_TYPE, limit=limit
+    ):
         payload = event.get("payload") or {}
-        if event.get("type") == EVENT_TYPE and str(payload.get("user_id")) == uid:
-            return AgeVerification.from_mapping(payload)
+        if event.get("type") != EVENT_TYPE or str(payload.get("user_id")) != uid:
+            continue
+        row_tenant = payload.get("tenant_id")
+        if row_tenant is None:
+            row_tenant = "default"
+        if str(row_tenant) != tenant:
+            continue
+        return AgeVerification.from_mapping(payload)
     return None
+
+
+class AgeGate:
+    """Enforce the newest stored verification before a companion feature runs.
+
+    The gate reads the repository and never trusts a request body. Every check
+    appends one ``age_gate`` event carrying the policy decision (matrix version,
+    threshold, method, outcome) and no evidence or birth date, so the decision
+    is auditable and the DSAR hard delete removes it through ``user_id``.
+    """
+
+    def __init__(
+        self,
+        repo: Any,
+        *,
+        matrix: Optional[Mapping[str, Any]] = None,
+        region: Optional[str] = None,
+        clock: Optional[Any] = None,
+    ) -> None:
+        self.repo = repo
+        self.matrix = _clean_matrix(matrix if matrix is not None else load_matrix())
+        self.region = region
+        self._clock = clock or time.time
+
+    def decision(self, user_id: str, *, now: Optional[float] = None) -> AgeDecision:
+        stamp = self._clock() if now is None else float(now)
+        return decide(
+            latest_verification(self.repo, str(user_id), tenant_id=current_tenant()),
+            now=stamp,
+            region=self.region,
+            matrix=self.matrix,
+        )
+
+    def require_adult(
+        self,
+        user_id: str,
+        *,
+        feature: str,
+        now: Optional[float] = None,
+        session_id: Optional[str] = None,
+    ) -> AgeDecision:
+        decision = self.decision(user_id, now=now)
+        self._record(user_id, feature, decision, now, session_id)
+        if not decision.adult:
+            raise AgeGateRefused(decision, feature)
+        return decision
+
+    def _record(
+        self,
+        user_id: str,
+        feature: str,
+        decision: AgeDecision,
+        now: Optional[float],
+        session_id: Optional[str] = None,
+    ) -> None:
+        stamp = self._clock() if now is None else float(now)
+        self.repo.append_event(
+            {
+                "type": GATE_EVENT_TYPE,
+                "payload": {
+                    "user_id": str(user_id),
+                    "tenant_id": current_tenant(),
+                    "feature": str(feature),
+                    "adult": decision.adult,
+                    "outcome": "allowed" if decision.adult else "refused",
+                    "reason": decision.reason,
+                    "result": decision.result,
+                    "method": decision.method,
+                    "min_age": decision.min_age,
+                    "required_level": decision.required_level,
+                    "region": decision.region,
+                    "resolved_region": decision.resolved_region,
+                    "matrix_version": decision.matrix_version,
+                },
+                "session_id": session_id,
+                "created_at": stamp,
+            }
+        )

@@ -31,6 +31,19 @@ record.
   `Repository.list_data_tenants()` implemented in all adapters.
 
 - **Request, retrieval, and audit latency expose real p95s (#627)**: `Metrics.histogram` keeps cumulative buckets and renders `_bucket`/`_sum`/`_count`, so Prometheus can compute a quantile. `/v1/admin/audit` and memory retrieval are timed, requests carry a bounded route template plus a 4xx/5xx error counter, and the HTTP verb label is bounded to known verbs. The exposition also places `_sum`/`_count` before the label block for labeled summaries, which is the form Prometheus parses.
+- **Companion features get an opt-in adult gate and a regional child-safe
+  floor (#628)**: `AgeGate` reads the newest stored `age_verification` and
+  guards native chat, regeneration, and the OpenAI-compatible path with
+  `403 age_gate_required`; self-harm support is never gated. `LARES_AGE_GATE=require`,
+  `LARES_AGE_REGION`, and `LARES_AGE_MATRIX` opt a deployment in, and an invalid
+  matrix fails startup. Every check appends an `age_gate` event with the
+  outcome, reason, method, threshold, region, and matrix version - no evidence
+  or birth date. A verification is scoped to the tenant that recorded it and
+  the audit row names its tenant and conversation, so one tenant's user id
+  never opens another tenant's gate and the refusal is on that tenant's
+  operator page. The versioned matrix now carries a per-region `teen_quiet`
+  night window that `policy_for` hands to `Policy`, so a stricter market cannot
+  be narrowed by a request.
 
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as

@@ -40,6 +40,7 @@ from typing import (
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, apikeys, dsar, flags, openai_compat
+from .age import AgeGateRefused
 from .auth import (
     ROLES,
     ControlTokenExpired,
@@ -779,6 +780,7 @@ class App:
         extractor: Optional[Extractor] = None,
         require_api_keys: Optional[bool] = None,
         residency: Optional[ResidencyPolicy] = None,
+        age_gate: Optional[Any] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -818,6 +820,11 @@ class App:
         # flag expects the next request to see it, and a test can stand on both
         # sides of the second to prove the cache is not a permanent latch.
         self._flag_cache: Dict[str, Any] = {}
+        #: #628: adult gate for companion features. ``None`` means the
+        #: deployment did not opt in (the default); a configured gate reads the
+        #: stored verification and fails closed, so a request body can never
+        #: assert adulthood.
+        self.age_gate = age_gate
         # #545: a transport that keeps process-local state derived from a
         # conversation (the SSE replay window) subscribes here instead of the
         # erase path importing that transport -- ``service`` must not import
@@ -2985,6 +2992,45 @@ class App:
             **self._no_claims(INJECTION_REFUSAL),
         }
 
+    def _require_adult(
+        self,
+        user_id: str,
+        feature: str,
+        now: Optional[float] = None,
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
+        """#628: refuse a companion feature unless the subject is verified adult.
+
+        The gate is optional per deployment. It reads stored verifications, so
+        the refusal cannot be evaded by a body field. Every check is appended
+        as an ``age_gate`` audit event by the gate itself; ``session_id`` is the
+        conversation the refused turn belonged to, so an operator audit page
+        for the tenant can attribute the row (F2).
+        """
+
+        if self.age_gate is None:
+            return
+        try:
+            self.age_gate.require_adult(
+                user_id, feature=feature, now=now, session_id=session_id
+            )
+        except AgeGateRefused as refusal:
+            decision = refusal.decision
+            raise ApiError(
+                403,
+                "age_gate_required",
+                "adult verification is required for this feature",
+                {
+                    "feature": feature,
+                    "reason": decision.reason,
+                    "min_age": decision.min_age,
+                    "required_level": decision.required_level,
+                    "region": decision.resolved_region,
+                    "matrix_version": decision.matrix_version,
+                },
+            ) from None
+
     def _chat_prelude(
         self,
         conversation_id: str,
@@ -3028,6 +3074,9 @@ class App:
             # conversation's subject is refused with no new turn, message or
             # event, and a self-harm turn still gets its reply above.
             self._admission_subject(conversation["user_id"])
+            self._require_adult(
+                conversation["user_id"], "chat", now, session_id=conversation["id"]
+            )
             self._check_budget(conversation, character, now)
 
         history = self._history(conversation_id)
@@ -4461,6 +4510,12 @@ class App:
         user_text = messages[user_index]["text"]
         history = self._history(conversation_id, before_index=user_index)
         turn = int(messages[assistant_index].get("turn") or 0)
+        self._require_adult(
+            conversation["user_id"],
+            "regenerate",
+            self.now(),
+            session_id=conversation_id,
+        )
         self._check_budget(
             conversation,
             character,

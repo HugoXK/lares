@@ -46,28 +46,41 @@ CLI and the moderation-row write are follow-ups on #41.
 
 `lares.age` is the reference gate; the offline `NullProvider` answers `unknown`,
 so adult features stay closed until a vendor implements `AgeAssurance.verify`.
-This slice is a reference implementation only: nothing in `lares/` builds
-`Policy(teen=True)` from configuration or a CLI yet, so a deployment wires the
-decision into its own request path.
+`App(age_gate=...)` enforces the decision at the companion paths when a
+deployment opts in with `LARES_AGE_GATE=require`; the default remains `off`.
 
 - **Gate.** Only an unexpired `verified_adult`, checked against a minimum age at
   least the region's, and at the region's `required_level` opens adult features.
   `unknown`, `verified_minor`, a missing or passed expiry, an unverified
   threshold, and a too-weak method fail closed into the teen pack; nothing
   deletes the account.
+- **Enforcement.** `AgeGate` reads the newest stored verification and guards
+  `POST /v1/conversations/:id/messages`, regeneration, and the
+  OpenAI-compatible chat path with `403 age_gate_required`. A self-harm turn is
+  never gated: crisis support stays reachable. Every check appends one
+  `age_gate` event carrying the tenant, session, outcome, reason, method,
+  region, threshold, and matrix version - never evidence or birth date - so the
+  decision is auditable on that tenant's operator page and the DSAR erase
+  removes it through `user_id`. The deploy switch is
+  `LARES_AGE_GATE=require` with `LARES_AGE_REGION` and an optional
+  `LARES_AGE_MATRIX`; an invalid matrix fails startup.
 - **Teen pack.** `Policy(teen=True)` keeps `nsfw` off even when a deployment
   enabled it, labels the verdict `teen`, and widens proactive quiet to at least
-  21:00-08:00; a window it cannot widen into one is replaced by the floor, so a
-  client cannot ask for a narrow daytime quiet. `teen=False` is unchanged.
+  the region's `teen_quiet` (default 21:00-08:00); a window it cannot widen into
+  one is replaced by that floor, so a client cannot ask for a narrow daytime
+  quiet. `teen=False` is unchanged, and `age.policy_for` fills the floor from
+  the same matrix row that decided the gate.
 - **Matrix.** `lares/policies/age_matrix.json` is
-  `{version, regions: {country: {min_age, required_level}}}`; an unknown region
-  takes the composed strictest pair (the highest `min_age` and the highest
-  `required_level` across rows), never one market's row; each decision reports
-  the matrix `version`. The rows are deployment defaults, not legal advice -
-  review them per market.
-- **Data.** Evidence is hashed in memory; only `{user_id, result, method,
-  evidence_sha256, verified_at, expires_at, min_age, matrix_version}` is stored
-  as one `age_verification` event - no evidence, birth date, document, or name.
+  `{version, regions: {country: {min_age, required_level, teen_quiet}}}`; an
+  unknown region takes the composed strictest row (the highest `min_age`, the
+  highest `required_level`, and the widest night window across rows), never one
+  market's row; each decision reports the matrix `version`. The rows are
+  deployment defaults, not legal advice - review them per market.
+- **Data.** Evidence is hashed in memory; only `{user_id, tenant_id, result,
+  method, evidence_sha256, verified_at, expires_at, min_age, matrix_version}` is
+  stored as one `age_verification` event - no evidence, birth date, document, or
+  name. `user_id` is scoped by `tenant_id`: a verification recorded in one
+  tenant never opens the gate for the same user id in another.
   `user_id` lets the DSAR erase remove it.
 
 ## 3.1 Instruction hierarchy and untrusted data
