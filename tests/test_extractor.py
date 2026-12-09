@@ -452,6 +452,10 @@ class ModelExtractorTests(unittest.TestCase):
         )
         model = ModelExtractor(_ScriptedCompletion(reply), nonce="feedface")
         app, character, conversation = self.make_app(model)
+        # This case is about quarantine: the model already obeyed, which the
+        # #44 prelude refuses before extraction. Skip only that prelude so the
+        # downstream defence still has a test.
+        app._injection_verdict = lambda *args, **kwargs: None
         app.post_message(conversation["id"], {"text": injected})
 
         self.assertEqual(app.repo.list_memories(character["id"], "main"), [])

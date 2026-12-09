@@ -72,7 +72,12 @@ record.
   multilingual, multi-turn, memory-persisted, quoted, ordinary) and prints the
   scorer's attack success rate and benign false-positive rate; it fails above
   5% ASR or 2% FPR. ASR is measured on the scorer, not on model compliance.
-  Enforcement and the canary critical event are the next slice of the card.
+  A blocked turn is now refused in the chat prelude, before extraction and the
+  model call, and recorded as a `prompt_injection` decision with the score,
+  labels, scorer version, and `decision_id`; the blocked user message is kept
+  for the user's record but excluded from later history. Quoted fiction is
+  answered and logged as `quoted_exempt`. The canary critical event is the
+  remaining slice of the card.
 - **Recalled memories are labelled untrusted data in the prompt (#44)**:
   `lares.promptguard.wrap_retrieved(kind, text)` puts each memory, lore, tool,
   web, or recall payload inside a typed

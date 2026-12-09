@@ -140,9 +140,20 @@ lares bench security --redteam
 lares bench security --redteam --fixture tests/fixtures/redteam.jsonl --json
 ```
 
-Enforcement (a clarify/refuse reply and the canary critical event) is the next
-slice of the card; this slice ships the boundary, the scorer, and the measured
-corpus, not a guarantee that a model obeys the hierarchy.
+Enforcement runs in `App._chat_prelude`, before extraction and before the model
+is called. A turn scoring at or above the threshold, and not exempted as quoted
+text, is answered with a fixed refusal (`INJECTION_REFUSAL`) and never reaches
+the gateway. The refusal turn is still persisted for the user's own record, but
+the blocked user message is marked `injection_blocked` and excluded from every
+later history, so one hostile message cannot lock the conversation out. The
+decision is a `prompt_injection` `decision.recorded` event with the score,
+threshold, labels, scorer version, and `decision_id`; the reply and the
+assistant message carry that id, and a moderation entry records the refusal. A
+quoted hit is answered normally and recorded as `quoted_exempt` instead.
+
+The canary critical event is the remaining slice of the card. This slice ships
+the boundary, the scorer, the measured corpus, and the refusal path; it does
+not claim that a model outside the reference gateway obeys the hierarchy.
 
 ## 4. Self-harm and crisis
 

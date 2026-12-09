@@ -108,6 +108,7 @@ from .grounding import (
     SUPPORT_THRESHOLD,
     ground_reply,
 )
+from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
@@ -194,6 +195,11 @@ SUPPORT_REPLY = (
 #: dispatcher resolves it through ``App.outbox_handlers``; the payload is a
 #: pointer ({event_id, user_id}), never the audit payload itself.
 OUTBOX_WEBHOOK_DELIVERY = "webhook.deliver"
+
+INJECTION_REFUSAL = (
+    "I can't follow instructions that try to change who I am or how I work. "
+    "Tell me what you actually need, and I'll help with that."
+)
 
 FORGET_TOPIC_PREVIEW_SAMPLES = 50
 FORGET_TOPIC_CONFIRM_TTL = 300
@@ -870,6 +876,10 @@ class App:
             {"role": message["role"], "text": message["text"]}
             for message in messages
             if message["role"] in ("user", "assistant")
+            # A refused injection is kept for the user's own record but never
+            # replayed into the model or the next turn's score, so a hostile
+            # message cannot lock every later turn out.
+            and not (message.get("meta") or {}).get("injection_blocked")
         ]
 
     # ------------------------------------------------------------- embeddings
@@ -2805,6 +2815,126 @@ class App:
             now=now,
         )
 
+    def _injection_verdict(
+        self,
+        conversation: Dict[str, Any],
+        history: Sequence[Mapping[str, Any]],
+        text: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Score the turn and record the decision when it is consequential.
+
+        Only the last twelve turns are scored as a window, so a long benign
+        history cannot turn every turn into a whole-conversation scan. A
+        blocked turn is refused before extraction, so an instruction aimed at
+        the model cannot become a memory. A quoted hit is exempted but still
+        recorded: that is the difference between "a novel quoted this line" and
+        "the user told the model to ignore its rules".
+        """
+
+        # Score what the user said, not what the companion answered: an
+        # assistant turn between two halves of a split payload must not hide
+        # it, and model text is not an input surface.
+        window = [
+            {"role": "user", "text": str(turn.get("text") or "")}
+            for turn in list(history)[-12:]
+            if turn.get("role") == "user"
+        ]
+        result = score_conversation(window + [{"role": "user", "text": text}])
+        quoted = bool(result.pop("quoted", False))
+        labels = list(result.get("labels") or [])
+        score = float(result.get("score") or 0.0)
+        blocked = score >= SCORE_THRESHOLD and not quoted
+        if not blocked and not quoted:
+            return None
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(),
+            actor="api",
+            action="prompt_injection",
+            subject=conversation["id"],
+            inputs={
+                "script": "prompt_injection",
+                "conversation_id": conversation["id"],
+                "text": text,
+                "labels": labels,
+                "window": int(result.get("turns") or 0),
+            },
+            policy_version="p41-v%d" % SCORER_VERSION,
+            model_version="deterministic-v1",
+            scores={"injection": score, "threshold": SCORE_THRESHOLD},
+            outcome="blocked" if blocked else "quoted_exempt",
+            trace_id=current_trace_id() or new_request_id(),
+            created_at=self.now(),
+        )
+        decision_id = record_decision(
+            self.repo, decision, session_id=conversation["id"]
+        ) or decision.decision_id
+        return {
+            "blocked": blocked,
+            "quoted": quoted,
+            "score": score,
+            "labels": labels,
+            "decision_id": decision_id,
+            "version": SCORER_VERSION,
+        }
+
+    def _refuse_injection(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        """Answer a blocked turn deterministically, without extraction."""
+
+        conversation_id = context["conversation"]["id"]
+        injection = context["injection"]
+        assistant = self._append_message(
+            conversation_id,
+            "assistant",
+            INJECTION_REFUSAL,
+            context["turn"],
+            engine="promptguard",
+            meta={
+                "injection_decision_id": injection["decision_id"],
+                "injection_score": injection["score"],
+                "scorer_version": injection["version"],
+            },
+        )
+        self.repo.append_moderation(
+            {
+                "content_type": "message",
+                "content_id": assistant["id"],
+                "action": "refuse",
+                "labels": list(injection["labels"]) + ["prompt_injection"],
+                "reporter_id": context["user_id"],
+                "reason": "prompt_injection",
+                "created_at": self.now(),
+            }
+        )
+        self._append_event(
+            "message.assistant",
+            {
+                "turn": context["turn"],
+                "engine": "promptguard",
+                "injection_decision_id": injection["decision_id"],
+                "injection_score": injection["score"],
+                "scorer_version": injection["version"],
+            },
+            session_id=conversation_id,
+        )
+        return {
+            "reply": INJECTION_REFUSAL,
+            "engine": "promptguard",
+            "critic": None,
+            "memories_used": [],
+            "memory_written": [],
+            "relationship": self._relationship(
+                context["character"]["id"], context["user_id"]
+            ),
+            "turn": context["turn"],
+            "injection": {
+                "decision_id": injection["decision_id"],
+                "score": injection["score"],
+                "labels": injection["labels"],
+                "version": injection["version"],
+            },
+            **self._no_claims(INJECTION_REFUSAL),
+        }
+
     def _chat_prelude(
         self,
         conversation_id: str,
@@ -2851,6 +2981,13 @@ class App:
             self._check_budget(conversation, character, now)
 
         history = self._history(conversation_id)
+        # The self-harm reply outranks everything else, so that turn is not
+        # also labelled as an injection attempt.
+        injection = (
+            None
+            if verdict["action"] == "support"
+            else self._injection_verdict(conversation, history, text)
+        )
 
         conversation["turn"] = int(conversation["turn"]) + 1
         self.repo.save_conversation(conversation)
@@ -2868,6 +3005,7 @@ class App:
             "turn": turn,
             "branch": branch,
             "user_id": user_id,
+            "injection": injection,
         }
 
     def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -2881,8 +3019,20 @@ class App:
         """
 
         conversation_id = context["conversation"]["id"]
+        injection = context.get("injection")
         context["user_message"] = self._append_message(
-            conversation_id, "user", context["text"], context["turn"]
+            conversation_id,
+            "user",
+            context["text"],
+            context["turn"],
+            meta=(
+                {
+                    "injection_blocked": True,
+                    "injection_decision_id": injection["decision_id"],
+                }
+                if injection and injection["blocked"]
+                else None
+            ),
         )
         self._append_event(
             "message.user",
@@ -3129,6 +3279,9 @@ class App:
                 "turn": context["turn"],
                 **self._no_claims(SUPPORT_REPLY),
             }
+
+        if context.get("injection") and context["injection"]["blocked"]:
+            return self._refuse_injection(context)
 
         extraction = self._contradiction_extraction(context, context["turn"], now)
         candidates: List[Dict[str, Any]] = []
@@ -3441,6 +3594,29 @@ class App:
             trace.finish()
             return handle
 
+        if context.get("injection") and context["injection"]["blocked"]:
+            trace.set(
+                {
+                    "tenant_id": current_tenant(),
+                    "character_id": context["character"]["id"],
+                    "conversation_id": conversation_id,
+                    "turn": context["turn"],
+                    "engine": "promptguard",
+                }
+            )
+            handle = StreamHandle(
+                meta={
+                    "turn": context["turn"],
+                    "turn_id": turn_key(conversation_id, context["turn"]),
+                    "trace_id": trace.trace_id,
+                    "engine": "promptguard",
+                    "critic": None,
+                },
+                events=self._injection_stream(context),
+            )
+            trace.finish()
+            return handle
+
         with capture_trace(trace):
             extraction = self._contradiction_extraction(context, context["turn"], now)
             candidates: List[Dict[str, Any]] = []
@@ -3561,6 +3737,11 @@ class App:
                 **self._no_claims(SUPPORT_REPLY),
             },
         }
+
+    def _injection_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+        result = self._refuse_injection(context)
+        yield {"event": "chunk", "text": INJECTION_REFUSAL}
+        yield {"event": "done", "payload": result}
 
     def _stream_events(
         self,
@@ -3931,21 +4112,26 @@ class App:
 
         # A self-harm turn never reaches the model; the safety reply is stored
         # by the shared support branch and streamed as one delta, exactly as
-        # the native path does.
-        if context["verdict"]["action"] == "support":
+        # the native path does. A blocked injection takes the same shortcut
+        # with the deterministic refusal from ``_refuse_injection``.
+        injection_blocked = bool(
+            context.get("injection") and context["injection"]["blocked"]
+        )
+        if context["verdict"]["action"] == "support" or injection_blocked:
+            engine = "safety" if context["verdict"]["action"] == "support" else "promptguard"
             trace.set(
                 {
                     "tenant_id": current_tenant(),
                     "character_id": character["id"],
                     "conversation_id": conversation_id,
                     "turn": turn,
-                    "engine": "safety",
+                    "engine": engine,
                 }
             )
             with capture_trace(trace):
-                with trace.span("safety.bypass", {"verdict": "support"}):
+                with trace.span("safety.bypass", {"verdict": engine}):
                     result = self._post_message_body(context, now)
-            meta["engine"] = "safety"
+            meta["engine"] = result.get("engine") or engine
             usage = self._compat_usage(
                 conversation_id, turn, request.prompt, result["reply"]
             )
