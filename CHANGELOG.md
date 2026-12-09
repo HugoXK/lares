@@ -47,9 +47,14 @@ record.
 - **Trace prompt previews are sealed at rest (#622)**: `SealedTraces` seals
   `turn_traces.prompt_preview` under the trace row's tenant on save and merge,
   and opens it for `get`/`list` and the DSAR export. Merge stays inside the
-  adapter, so the sealed preview is copied whole and spans still merge by id.
-  Span attributes remain redacted structural data; encrypting `spans_json`
-  needs a merge-aware adapter seam and is tracked as a follow-up.
+  adapter, so the sealed preview is copied whole.
+- **Trace span attributes are sealed in the adapter (#622)**: SQLite and
+  Postgres seal `turn_traces.spans_json` with the row's tenant key and open it
+  before parsing, so redacted span attributes are no longer readable in the
+  database. Because the adapter opens the existing row before merging by span
+  id and seals the result, the read-merge-write stays in one transaction and a
+  late extraction still keeps the turn's earlier spans. Rows written before the
+  switch stay readable; a tampered or cross-tenant blob raises `CryptoError`.
 
 - **Memory text is sealed at rest too (#622)**: `SealedMemories` seals
   `memories.text` on save and update, and opens it in `get_memory` and
