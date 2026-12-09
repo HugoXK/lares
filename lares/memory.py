@@ -657,6 +657,127 @@ def score_components(
     return components
 
 
+# P15a-1: Okapi BM25 and reciprocal-rank fusion. The constants are part of the
+# receipt: a stored citation names the fusion it was ranked under, so a later
+# tuning change is visible instead of silently rewriting history.
+BM25_K1 = 1.2
+BM25_B = 0.75
+RRF_K = 60
+# ``quality`` carries the non-lexical signals (importance, recency, trust and
+# scope); lexical and dense carry the two relevance views. Weighting quality
+# lower keeps RRF from counting the same overlap twice, because the legacy
+# composite already folds relevance in through Jaccard.
+FUSION_WEIGHTS = {"quality": 0.3, "lexical": 1.0, "dense": 1.0}
+FUSION_VERSION = "rrf-1"
+
+
+def bm25_scores(
+    documents: Mapping[str, Sequence[str]],
+    query_tokens: Iterable[str],
+    *,
+    k1: float = BM25_K1,
+    b: float = BM25_B,
+) -> Dict[str, float]:
+    """Okapi BM25 over the turn's own pool.
+
+    Document frequencies come from the pool this reader may see, so idf never
+    counts another tenant's relics. A token in no document scores zero; the
+    caller ranks only positive rows, so no spurious lexical rank is created.
+    """
+
+    terms = {token for token in query_tokens if token}
+    if not terms or not documents:
+        return {memory_id: 0.0 for memory_id in documents}
+    total = len(documents)
+    lengths = {memory_id: len(doc) for memory_id, doc in documents.items()}
+    average = (sum(lengths.values()) / total) if total else 0.0
+    if average <= 0:
+        return {memory_id: 0.0 for memory_id in documents}
+    frequency: Dict[str, int] = {term: 0 for term in terms}
+    for doc in documents.values():
+        seen = set(doc)
+        for term in terms:
+            if term in seen:
+                frequency[term] += 1
+    idf = {
+        term: math.log(1.0 + (total - frequency[term] + 0.5) / (frequency[term] + 0.5))
+        for term in terms
+    }
+    scores: Dict[str, float] = {}
+    for memory_id, doc in documents.items():
+        length = lengths[memory_id]
+        norm = k1 * (1.0 - b + b * (length / average))
+        score = 0.0
+        for term in terms:
+            tf = doc.count(term)
+            if not tf:
+                continue
+            score += idf[term] * (tf * (k1 + 1.0)) / (tf + norm)
+        scores[memory_id] = score
+    return scores
+
+
+def _fuse_rankings(
+    rows: List[Dict[str, Any]],
+    *,
+    rrf_k: int,
+    weights: Mapping[str, float],
+) -> None:
+    """Reciprocal-rank fusion with deterministic tie-breaks.
+
+    ``quality`` (importance/recency/trust/scope), ``lexical`` (BM25) and
+    ``dense`` (cosine) have different scales, so RRF combines positions rather
+    than raw scores. Every sort falls through to ``created_at`` and the memory
+    id, so replicas over the same pool agree byte for byte.
+    """
+
+    def positions(value) -> Dict[str, int]:
+        eligible = [row for row in rows if value(row) is not None]
+        eligible.sort(
+            key=lambda row: (
+                -float(value(row)),
+                -row["created_at"],
+                row["memory"].id,
+            )
+        )
+        return {
+            row["memory"].id: index + 1 for index, row in enumerate(eligible)
+        }
+
+    tables = {
+        "quality": positions(lambda row: row["quality_score"]),
+        "lexical": positions(
+            lambda row: row["bm25"] if row["bm25"] > 0.0 else None
+        ),
+        "dense": positions(lambda row: row["components"].get("dense")),
+    }
+    for row in rows:
+        memory_id = row["memory"].id
+        ranks: Dict[str, Optional[int]] = {}
+        contributions: Dict[str, float] = {}
+        total = 0.0
+        for name, table in tables.items():
+            position = table.get(memory_id)
+            ranks[name] = position
+            weight = float(weights.get(name, 0.0))
+            if position is None or weight <= 0.0:
+                continue
+            contribution = weight / (rrf_k + position)
+            contributions[name] = contribution
+            total += contribution
+        row["ranks"] = ranks
+        row["rrf"] = total
+        row["rrf_components"] = contributions
+    rows.sort(
+        key=lambda row: (
+            -row["rrf"],
+            -row["rank_score"],
+            -row["created_at"],
+            row["memory"].id,
+        )
+    )
+
+
 def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> str:
     parts: List[str] = []
     if matched:
@@ -689,6 +810,9 @@ def rank_candidates(
     candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
     as_of: Optional[float] = None,
     scope_weights: Optional[Mapping[str, float]] = None,
+    fusion: bool = False,
+    rrf_k: int = RRF_K,
+    fusion_weights: Optional[Mapping[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """Rank the pool and record why each candidate was selected or dropped.
 
@@ -697,6 +821,12 @@ def rank_candidates(
     that would overflow ``max_chars`` once something is selected, and stop at
     ``k``. The returned rows are the inspection payload; selected memories are
     touched exactly as before.
+
+    ``fusion`` opts into P15a-1: BM25 over the same pool is fused with the
+    dense ranking and the quality score by reciprocal-rank fusion. The default
+    keeps the reference arithmetic, so ``score()``, the parity tests and a
+    replay of an older snapshot keep their exact order. The service turns it
+    on for prompt retrieval, where hybrid evidence matters.
 
     With ``as_of`` the pool is read as the store saw it at that instant: a
     relic is eligible when its validity window covers ``as_of`` (so a relic
@@ -737,6 +867,17 @@ def rank_candidates(
     query_tokens = _token_set(query)
     query_bigrams = _query_bigrams(query)
     weights_for_scope = SCOPE_WEIGHTS if scope_weights is None else scope_weights
+    bm25 = (
+        bm25_scores(
+            {
+                memory.id: tuple(tokens(memory.text)) + tuple(memory.keywords)
+                for memory in pool
+            },
+            query_tokens,
+        )
+        if fusion
+        else {}
+    )
     rows: List[Dict[str, Any]] = []
     for memory in pool:
         scope = memory_scope(memory)
@@ -765,16 +906,34 @@ def rank_candidates(
                 # pool that is all one scope, so an existing store ranks
                 # exactly as it did; only a mixed pool re-orders.
                 "rank_score": raw_score * scope_weight,
+                # P15a-1: non-lexical half of the legacy composite, so fusion
+                # does not count term overlap twice.
+                "quality_score": (
+                    weights[1] * importance(memory)
+                    + weights[2] * recency(memory, now, half_life)
+                )
+                * trust_factor(memory)
+                * scope_weight,
                 "scope": scope,
                 "scope_weight": scope_weight,
                 "components": components,
                 "matched": _matched_terms_from_tokens(
                     query_tokens, memory_tokens
                 ),
+                "bm25": bm25.get(memory.id, 0.0),
                 "created_at": memory.created_at,
             }
         )
-    rows.sort(key=lambda row: (row["rank_score"], row["created_at"]), reverse=True)
+    if fusion:
+        _fuse_rankings(
+            rows,
+            rrf_k=max(1, int(rrf_k)),
+            weights=FUSION_WEIGHTS if fusion_weights is None else fusion_weights,
+        )
+    else:
+        rows.sort(
+            key=lambda row: (row["rank_score"], row["created_at"]), reverse=True
+        )
 
     window = rows[: max(0, int(k) * 4)]
     for row in rows[len(window):]:
@@ -810,6 +969,13 @@ def rank_candidates(
         ]
 
     candidates: List[Dict[str, Any]] = []
+    fusion_receipt = {
+        "version": FUSION_VERSION,
+        "k": max(1, int(rrf_k)),
+        "weights": dict(
+            FUSION_WEIGHTS if fusion_weights is None else fusion_weights
+        ),
+    }
     for row in payload_rows:
         memory = row["memory"]
         matched = row["matched"]
@@ -842,6 +1008,22 @@ def rank_candidates(
                 "components": dict(row["components"]),
                 "matched_terms": matched,
                 "reason": _citation_reason(row["components"], matched),
+                # P15a-1: per-signal receipt; ``None`` on the legacy path so an
+                # old snapshot keeps its shape.
+                "fusion": (
+                    None
+                    if not fusion
+                    else dict(
+                        fusion_receipt,
+                        bm25=round(row["bm25"], 6),
+                        rrf=round(row["rrf"], 6),
+                        ranks=row["ranks"],
+                        signals={
+                            name: round(value, 9)
+                            for name, value in row["rrf_components"].items()
+                        },
+                    )
+                ),
             }
         )
     return candidates
@@ -867,6 +1049,9 @@ def retrieve_with_candidates(
     user_id: Optional[str] = None,
     shared_ids: Optional[Iterable[str]] = None,
     pool_out: Optional[List[Memory]] = None,
+    fusion: bool = False,
+    rrf_k: int = RRF_K,
+    fusion_weights: Optional[Mapping[str, float]] = None,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them.
 
@@ -909,6 +1094,9 @@ def retrieve_with_candidates(
         embeddings=embeddings,
         candidate_limit=candidate_limit,
         as_of=as_of,
+        fusion=fusion,
+        rrf_k=rrf_k,
+        fusion_weights=fusion_weights,
     )
     by_id = {memory.id: memory for memory in pool}
     selected = [
