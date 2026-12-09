@@ -147,7 +147,14 @@ def _backfill_embeddings(app: Any, memories: List[Memory], report: MaintenanceRe
     if embed is None or provider is None or save is None or not memories:
         return
 
-    existing = set(app.repo.get_embeddings([memory.id for memory in memories]))
+    # #623 F1: ask for the missing ``(relic, model)`` pairs, not the missing
+    # relic ids. A relic embedded under another provider still needs a vector
+    # in the active model's space, so keying by id alone would skip it forever.
+    existing = set(
+        app.repo.get_embeddings(
+            [memory.id for memory in memories], model=provider.name
+        )
+    )
     missing = [memory for memory in memories if memory.id not in existing]
     for start in range(0, len(missing), EMBEDDING_BATCH):
         batch = missing[start : start + EMBEDDING_BATCH]

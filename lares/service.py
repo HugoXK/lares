@@ -1035,21 +1035,29 @@ class App:
             return
 
     def _copy_embeddings(self, clones: List[Any]) -> None:
-        """Replicate fork source vectors onto the cloned relic ids."""
+        """Replicate fork source vectors onto the cloned relic ids.
+
+        The read is scoped to the active provider's model, so a parent that
+        only holds another model's vector yields nothing and nothing is copied
+        - the old mismatch refusal, without a swallowed exception. A write
+        failure is not suppressed either: a vector must never be stored under
+        a model name that did not produce it.
+        """
 
         if not clones:
             return
-        try:
-            parents = [clone.parent_id for clone in clones if clone.parent_id]
-            source_vectors = self.repo.get_embeddings(parents) if parents else {}
-            for clone in clones:
-                vector = source_vectors.get(clone.parent_id or "")
-                if vector:
-                    self.repo.save_embedding(
-                        clone.id, self.embedding_provider.name, vector
-                    )
-        except Exception:
+        parents = [clone.parent_id for clone in clones if clone.parent_id]
+        if not parents:
             return
+        source_vectors = self.repo.get_embeddings(
+            parents, model=self.embedding_provider.name
+        )
+        for clone in clones:
+            vector = source_vectors.get(clone.parent_id or "")
+            if vector:
+                self.repo.save_embedding(
+                    clone.id, self.embedding_provider.name, vector
+                )
 
     def _memories_changed(self, tenant: Optional[str] = None) -> None:
         """Retire this tenant's retrieval entries after a memory write.
@@ -1327,7 +1335,8 @@ class App:
             embeddings: Dict[str, List[float]] = {}
             if query_embedding:
                 embeddings = self.repo.get_embeddings(
-                    [memory.id for memory in pool]
+                    [memory.id for memory in pool],
+                    model=self.embedding_provider.name,
                 )
             used, candidates = retrieve_with_candidates(
                 pool,
@@ -6189,7 +6198,10 @@ class App:
         get_embeddings = getattr(self.repo, "get_embeddings", None)
         if get_embeddings is not None and selected:
             try:
-                embeddings = get_embeddings([memory.id for memory in selected])
+                embeddings = get_embeddings(
+                    [memory.id for memory in selected],
+                    model=self.embedding_provider.name,
+                )
             except Exception:  # pragma: no cover - defensive adapter failure
                 embeddings = None
         vectors = self._embed_texts([topic])

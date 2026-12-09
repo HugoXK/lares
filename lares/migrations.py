@@ -665,6 +665,11 @@ POSTGRES_V24_FEATURE_FLAGS = MIGRATION_V24_FEATURE_FLAGS
 # produced the vector, so a relic holds one vector per model and the tenant is
 # a column the scan filters in SQL. SQLite cannot alter a primary key, so the
 # step rebuilds the table (replay-safe); an orphan keeps the ``''`` sentinel.
+# The tenant is derived from ``memories.character_id`` here while the runtime
+# path derives it from ``memories.meta.character_id``; ``save_memory`` writes
+# both from the same memory, so they agree for every row this app wrote. A row
+# that hand-sets them differently freezes the column value into the vector's
+# tenant, which is the value the migration can see.
 MIGRATION_V25_EMBEDDING_KEYS = """
 DROP TABLE IF EXISTS memory_embeddings_v25;
 CREATE TABLE memory_embeddings_v25 (

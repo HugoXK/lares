@@ -786,36 +786,6 @@ def memory_tenant(
     return _meta_tenant(memory.meta, character_tenant)
 
 
-def embedding_identity_conflict(
-    stored: Iterable[Tuple[str, Optional[int]]], model: str, dim: int
-) -> Optional[EmbeddingDimensionMismatch]:
-    """The first stored vector identity that disagrees with the offered one.
-
-    ``memory_embeddings`` carries ``model`` and ``embedding_dim`` since v19, so
-    the comparison is data, not a convention. A row whose dimension predates
-    the column (``None``) still disagrees on the model, and is not compared on
-    the dimension it never recorded. Keeping the rule here means the SQL and
-    in-memory adapters cannot drift apart.
-    """
-
-    for stored_model, stored_dim in stored:
-        if str(stored_model) != str(model):
-            return EmbeddingDimensionMismatch(
-                stored_model=stored_model,
-                stored_dim=stored_dim,
-                offered_model=model,
-                offered_dim=dim,
-            )
-        if stored_dim is not None and int(stored_dim) != int(dim):
-            return EmbeddingDimensionMismatch(
-                stored_model=stored_model,
-                stored_dim=stored_dim,
-                offered_model=model,
-                offered_dim=dim,
-            )
-    return None
-
-
 def rank_embedding_rows(
     rows: Iterable[Tuple[str, Sequence[float]]], vector: Sequence[float], k: int
 ) -> List[Dict[str, Any]]:

@@ -98,10 +98,15 @@ class ChecksumMigrationTests(unittest.TestCase):
         )
         self.assertEqual(
             rows[23]["checksum"],
-            "7a1cd8b1f50faffa9d5a29866b4e84329ac8fabcd9a41b2cd81817aaa3764d91",
+            "d158cf962646cf3ad1949327e8c6c80c0707f9319d2619cd4a4f1847b1dd4cc5",
+        )
+        # v25 (#623): the tenant/model keyed embeddings rebuild.
+        self.assertEqual(
+            rows[24]["checksum"],
+            "470b2c7387a167b437842b81558f411cf4b1a9d4b556b66e8b9c6a01b52d0570",
         )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 24)
+        self.assertEqual(SCHEMA_VERSION, 25)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):
