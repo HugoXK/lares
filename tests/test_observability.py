@@ -24,6 +24,48 @@ class ObservabilityTests(unittest.TestCase):
         self.assertIn("lares_latency_seconds_sum 0.25", text)
         self.assertIn("lares_latency_seconds_count 1", text)
 
+    def test_a_labeled_summary_keeps_the_label_block_before_the_suffix(self):
+        metrics = Metrics()
+        metrics.observe(
+            "lares_request_duration_seconds", 0.25, labels={"path": "/health"}
+        )
+        text = metrics.render()
+        self.assertIn(
+            'lares_request_duration_seconds_sum{path="/health"} 0.25', text
+        )
+        self.assertIn(
+            'lares_request_duration_seconds_count{path="/health"} 1', text
+        )
+
+    def test_a_histogram_renders_cumulative_buckets_and_infinity(self):
+        metrics = Metrics()
+        for value in (0.01, 0.2, 5.0):
+            metrics.histogram("work_seconds", value, (0.05, 0.5, 2.0))
+        text = metrics.render()
+        self.assertIn("# TYPE work_seconds histogram", text)
+        self.assertIn('work_seconds_bucket{le="0.05"} 1', text)
+        self.assertIn('work_seconds_bucket{le="0.5"} 2', text)
+        self.assertIn('work_seconds_bucket{le="2"} 2', text)
+        self.assertIn('work_seconds_bucket{le="+Inf"} 3', text)
+        self.assertIn("work_seconds_sum 5.21", text)
+        self.assertIn("work_seconds_count 3", text)
+
+    def test_a_histogram_merges_its_own_labels_with_the_bucket(self):
+        metrics = Metrics()
+        metrics.histogram(
+            "work_seconds", 0.1, (0.5,), labels={"route": "/health"}
+        )
+        self.assertIn(
+            'work_seconds_bucket{route="/health",le="0.5"} 1',
+            metrics.render(),
+        )
+
+    def test_changing_the_bucket_set_is_refused(self):
+        metrics = Metrics()
+        metrics.histogram("work_seconds", 0.1, (0.5,))
+        with self.assertRaises(ValueError):
+            metrics.histogram("work_seconds", 0.1, (1.0,))
+
     def test_timer_records(self):
         metrics = Metrics()
         with Timer(metrics, "work_seconds"):

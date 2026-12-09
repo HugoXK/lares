@@ -333,7 +333,7 @@ class StreamMessageTests(unittest.TestCase):
     def test_stream_records_time_to_first_token(self):
         self._frames(self.conversation["id"], "I prefer tea.")
         rendered = self.app.metrics.render()
-        self.assertIn('lares_stream_ttft_seconds{engine="spy"}_count 1', rendered)
+        self.assertIn('lares_stream_ttft_seconds_count{engine="spy"} 1', rendered)
 
     def test_stream_errors_are_counted(self):
         class FailingGateway(SpyGateway):

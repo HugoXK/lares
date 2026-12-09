@@ -625,6 +625,18 @@ docker compose --profile postgres --profile worker up
   - `lares_embedding_failures_total` — embedding provider errors; three
     consecutive failures open a 60s circuit and retrieval falls back to
     keywords.
+- Latency histograms (`#627`): every series below renders `_bucket`, `_sum`,
+  and `_count`, so `histogram_quantile(0.95, ...)` is a real quantile rather
+  than an average of a summary.
+  - `lares_request_latency_seconds{method,route}` — one request, labelled by
+    the bounded route template (`unmatched` for an unknown shape), so a client
+    cannot mint a series with an id;
+  - `lares_retrieval_latency_seconds` — one memory retrieval, including the
+    warm-cache path;
+  - `lares_audit_query_latency_seconds` — one `/v1/admin/audit` page;
+  - `lares_request_errors_total{route,status_class="4xx|5xx"}` — failed
+    requests by route class. The `method` label is also bounded to the known
+    HTTP verbs (`other` otherwise), so neither label is caller-mintable.
 - Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
   - `lares_tokens_total` — prompt/completion tokens, labelled `kind` and
     `model`; `model` is bounded to the price book's keys and any unpriced

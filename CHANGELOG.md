@@ -30,6 +30,8 @@ record.
   tenant id is typed twice. The data-tenant set comes from a new
   `Repository.list_data_tenants()` implemented in all adapters.
 
+- **Request, retrieval, and audit latency expose real p95s (#627)**: `Metrics.histogram` keeps cumulative buckets and renders `_bucket`/`_sum`/`_count`, so Prometheus can compute a quantile. `/v1/admin/audit` and memory retrieval are timed, requests carry a bounded route template plus a 4xx/5xx error counter, and the HTTP verb label is bounded to known verbs. The exposition also places `_sum`/`_count` before the label block for labeled summaries, which is the form Prometheus parses.
+
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
   `<tenant>.key.shredding`, appends `tenant.key_shredded` with the tenant id and

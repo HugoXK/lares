@@ -37,6 +37,7 @@ from .errors import LaresError
 from .factory import build_app
 from .jobs import emit_queue_metrics
 from .observability import (
+    REQUEST_LATENCY_BUCKETS,
     Metrics,
     Timer,
     configure_logging,
@@ -557,10 +558,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_text(204, "", origin=origin)
             return
 
+        route = route_template(parsed.path)
+        method = (
+            self.command
+            if self.command
+            in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+            else "other"
+        )
         timer = Timer(
             self.server.metrics,
             "lares_request_duration_seconds",
-            {"method": self.command, "path": route_template(parsed.path)},
+            {"method": method, "path": route},
         )
         status = 500
         started = time.perf_counter()
@@ -569,10 +577,25 @@ class _Handler(BaseHTTPRequestHandler):
                 status = self._dispatch(parsed, origin, wants_stream, request_id)
             finally:
                 self._http_status = status
+                elapsed = time.perf_counter() - started
+                self.server.metrics.histogram(
+                    "lares_request_latency_seconds",
+                    elapsed,
+                    REQUEST_LATENCY_BUCKETS,
+                    labels={"method": method, "route": route},
+                )
                 self.server.metrics.inc(
                     "lares_requests_total",
-                    labels={"method": self.command, "status": str(status)},
+                    labels={"method": method, "status": str(status)},
                 )
+                if status >= 400:
+                    self.server.metrics.inc(
+                        "lares_request_errors_total",
+                        labels={
+                            "route": route,
+                            "status_class": f"{status // 100}xx",
+                        },
+                    )
                 access_logger.info(
                     "request",
                     extra={
@@ -580,9 +603,7 @@ class _Handler(BaseHTTPRequestHandler):
                             "method": self.command,
                             "path": parsed.path,
                             "status": status,
-                            "duration_ms": round(
-                                (time.perf_counter() - started) * 1000, 3
-                            ),
+                            "duration_ms": round(elapsed * 1000, 3),
                             "remote": self.client_address[0]
                             if self.client_address
                             else "-",
