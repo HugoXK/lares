@@ -36,23 +36,28 @@ class Policy:
     teen: bool = False
     # The pack version this deployment expects; the resolved pack names its own.
     pack_version: str = "v1"
+    #: The regional child-safe floor. ``age.policy_for`` fills this from the
+    #: versioned matrix so a stricter market cannot be weakened by a request.
+    teen_quiet: Sequence[int] = TEEN_QUIET
 
 
 def effective_quiet(policy: Policy, quiet: Sequence[int]) -> tuple:
-    """Return the quiet window that applies: teen mode cannot undercut TEEN_QUIET.
+    """Return the quiet window that applies: teen mode cannot undercut its floor.
 
-    A night window (``start > end``) is widened to cover the floor. ``quiet``
-    comes from the request body, so teen mode fails closed on anything else: a
-    non-wrapping window cannot express 21:00-08:00, and the floor is used whole
-    rather than trusting a narrower one. Adult policies get the window as sent.
+    A night window (``start > end``) is widened to cover ``policy.teen_quiet``.
+    ``quiet`` comes from the request body, so teen mode fails closed on
+    anything else: a non-wrapping window cannot express a night window, and the
+    floor is used whole rather than trusting a narrower one. Adult policies get
+    the window as sent.
     """
 
     start, end = int(quiet[0]) % 24, int(quiet[1]) % 24
     if not policy.teen:
         return (start, end)
+    floor = (int(policy.teen_quiet[0]) % 24, int(policy.teen_quiet[1]) % 24)
     if start > end:
-        return (min(start, TEEN_QUIET[0]), max(end, TEEN_QUIET[1]))
-    return TEEN_QUIET
+        return (min(start, floor[0]), max(end, floor[1]))
+    return floor
 
 
 def age_ok(date_of_birth: float, now: float, policy: Policy) -> bool:

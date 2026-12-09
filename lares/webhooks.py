@@ -291,6 +291,9 @@ EVENT_CATALOG: Dict[str, str] = {
     "admin.moderation.resolved": (
         "An operator resolved a moderation item. An audit row, never delivered."
     ),
+    "age_gate": (
+        "An age gate decision. An audit row, never delivered."
+    ),
     "age_verification": "Age verification completed or failed.",
     "auth.session.issued": "A signed-in session was issued.",
     "billing.coins": "Coin balance changed.",
