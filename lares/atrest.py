@@ -32,6 +32,9 @@ PREFIX = "LAR1:"
 MESSAGE_KIND = "message"
 MEMORY_KIND = "memory"
 TRACE_KIND = "trace_preview"
+#: Must match ``lares.repository._TRACE_SPANS_KIND``; the adapter seals the
+#: ``spans_json`` blob itself so its merge can stay inside the transaction.
+TRACE_SPANS_KIND = "trace_spans"
 AT_REST_ENV = "LARES_AT_REST"
 OFF = "off"
 SEAL = "seal"

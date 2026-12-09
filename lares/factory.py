@@ -49,21 +49,24 @@ def build_repository(
     config: Optional[Config] = None, *, metrics: Optional[Metrics] = None
 ) -> Repository:
     config = config or Config.from_env()
+    # The seam is built before the adapter because trace spans are sealed
+    # inside the adapter (their merge has to stay atomic), while message,
+    # memory, and trace-preview text are sealed by wrappers above it.
+    at_rest = build_at_rest(config, metrics=metrics)
+    seam = at_rest if at_rest.enabled else None
     if config.is_postgres:
         from .postgres import PostgresRepository
 
-        repository: Repository = PostgresRepository(config.database_url)
+        repository: Repository = PostgresRepository(
+            config.database_url, at_rest=seam
+        )
     else:
-        repository = SqliteRepository(config.sqlite_path)
+        repository = SqliteRepository(config.sqlite_path, at_rest=seam)
+    if not at_rest.enabled:
+        return repository
     # Message text is sealed here, at the storage boundary, so every route --
     # including a branch copy or a DSAR export added later -- sees plaintext
     # and stores ciphertext (P46b-2a).
-    at_rest = build_at_rest(config, metrics=metrics)
-    if not at_rest.enabled:
-        return repository
-    # Compose instead of merging: each wrapper owns one table and delegates the
-    # rest, so a later slice for trace payloads is another wrapper, not a
-    # rewrite of this one.
     return SealedTraces(
         SealedMemories(SealedMessages(repository, at_rest), at_rest), at_rest
     )

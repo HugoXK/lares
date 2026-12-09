@@ -603,7 +603,13 @@ class _ConnectionPool:
 class PostgresRepository(SqliteRepository):
     """Durable Postgres adapter sharing the SQLite contract."""
 
-    def __init__(self, dsn: str, *, apply_migrations: bool = True) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        apply_migrations: bool = True,
+        at_rest: Optional[Any] = None,
+    ) -> None:
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -616,6 +622,7 @@ class PostgresRepository(SqliteRepository):
         self.dsn = dsn
         self.path = dsn
         self._lock = threading.RLock()
+        self._at_rest = at_rest
         self._transaction_depth = 0
         self._local = threading.local()
         self.pool = pool_settings()
@@ -1953,6 +1960,7 @@ class PostgresRepository(SqliteRepository):
 
     # -------------------------------------------------------------- provenance
     def _turn_trace_row(self, row: Mapping[str, Any]) -> Dict[str, Any]:
+        raw = self._open_trace_spans(row)
         return {
             "turn_id": row["turn_id"],
             "tenant_id": row["tenant_id"],
@@ -1960,11 +1968,7 @@ class PostgresRepository(SqliteRepository):
             "conversation_id": row["conversation_id"],
             "turn": int(row["turn"]),
             "trace_id": row["trace_id"],
-            "spans": (
-                json.loads(row["spans_json"])
-                if isinstance(row["spans_json"], str)
-                else row["spans_json"]
-            ),
+            "spans": json.loads(raw) if isinstance(raw, str) else raw,
             "prompt_hash": row["prompt_hash"],
             "prompt_preview": row["prompt_preview"],
             "status": row["status"],
@@ -1998,7 +2002,7 @@ class PostgresRepository(SqliteRepository):
                 value["conversation_id"],
                 value["turn"],
                 value["trace_id"],
-                json.dumps(value["spans"], ensure_ascii=False),
+                self._trace_spans_json(value),
                 value["prompt_hash"],
                 value["prompt_preview"],
                 value["status"],
@@ -2095,7 +2099,7 @@ class PostgresRepository(SqliteRepository):
                         value["conversation_id"],
                         value["turn"],
                         value["trace_id"],
-                        json.dumps(value["spans"], ensure_ascii=False),
+                        self._trace_spans_json(value),
                         value["prompt_hash"],
                         value["prompt_preview"],
                         value["status"],
