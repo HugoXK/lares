@@ -296,6 +296,13 @@ record.
   `Keyring.load_key`, so a blob sealed before rotation still opens; new writes
   use the new id. The rewrite is atomic, a malformed retired entry fails
   closed, and a shred still removes the whole history with the file.
+- **Re-seal a tenant after rotation (#622)**: `lares.rekey.rekey` reads each
+  payload row through the normal open path (which resolves the retired key id)
+  and writes it back through the normal seal path (which uses the current key).
+  Messages are re-sealed per conversation, memories one by one, and traces by
+  merge; all use the erase-safe variants, so a row erased during the run is
+  refused instead of resurrected. A dry run counts the rows, and a rekey run is
+  repeatable after an interruption.
 - **Forward-only payload backfill (#622)**: `lares crypto backfill` rewrites
   the raw rows that still lack the sealed prefix in `messages`, `memories`,
   `turn_traces.spans_json`, and `turn_traces.prompt_preview` through the
