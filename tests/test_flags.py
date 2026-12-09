@@ -13,6 +13,7 @@ from pathlib import Path
 
 from lares import flags
 from lares.app import App
+from lares.tracing import TraceCollector, capture_trace
 
 TENANT_A = "tenant-a"
 
@@ -209,6 +210,103 @@ class FlagBehaviourTests(unittest.TestCase):
         )
         self.app._append_event("budget.rejected", {"n": 3})
         self.assertEqual(len(deliveries()), 2)
+
+
+    def _traced(self, collector):
+        """Inside a turn, so ``_append_event`` takes the outbox path."""
+
+        return capture_trace(collector)
+
+    def _collector(self, user_id="flag-user"):
+        return TraceCollector(
+            self.app.repo,
+            turn_id="conv:flag",
+            trace_id="trace-flag",
+            tenant_id="default",
+            user_id=user_id,
+            conversation_id="conv",
+            turn=1,
+            clock=lambda: 1_700_000_000.0,
+        )
+
+    def _endpoint(self):
+        self.app.repo.save_webhook_endpoint(
+            {
+                "id": "wh_traced",
+                "tenant_id": "default",
+                "url": "https://example.invalid/hook",
+                "secret": "s" * 32,
+                "events": ["budget.rejected"],
+                "enabled": True,
+                "created_at": 1_700_000_000.0,
+            }
+        )
+
+    def test_off_writes_no_pointer_inside_a_traced_turn(self):
+        """The reviewed defect: the outbox pointer ignored the switch.
+
+        A traced event takes the pointer path, and the worker delivers whatever
+        the pointer names. If the pointer is written while the switch is off,
+        ``enabled: false`` is a lie and re-enabling replays the gap.
+        """
+
+        self._endpoint()
+        self.app.dispatch(
+            "POST",
+            "/v1/admin/flags/webhooks.delivery",
+            {"enabled": False},
+            self.admin,
+        )
+        before = len(self.app.repo.list_events(limit=200))
+        with self._traced(self._collector()):
+            stored = self.app._append_event("budget.rejected", {"n": 1})
+        self.assertTrue(stored["id"])
+        self.assertEqual(
+            self.app.repo.list_outbox_events(limit=50),
+            [],
+            "a delivery pointer was written while the flag was off",
+        )
+        self.assertEqual(self.app.repo.list_webhook_deliveries(limit=100), [])
+        self.assertEqual(
+            len(self.app.repo.list_events(limit=200)),
+            before + 1,
+            "the audit row must survive the switch",
+        )
+
+    def test_a_pointer_written_while_on_is_dropped_once_the_flag_is_off(self):
+        """Second line of defence: a pointer that predates the flip must die."""
+
+        self._endpoint()
+        with self._traced(self._collector()):
+            self.app._append_event("budget.rejected", {"n": 1})
+        pointers = self.app.repo.list_outbox_events(limit=50)
+        self.assertEqual(len(pointers), 1)
+
+        self.app.dispatch(
+            "POST",
+            "/v1/admin/flags/webhooks.delivery",
+            {"enabled": False},
+            self.admin,
+        )
+        self.app._deliver_webhook_event(pointers[0])
+        self.assertEqual(
+            self.app.repo.list_webhook_deliveries(limit=100),
+            [],
+            "a pointer from before the flip was delivered while off",
+        )
+
+        self.app.dispatch(
+            "POST",
+            "/v1/admin/flags/webhooks.delivery",
+            {"enabled": True},
+            self.admin,
+        )
+        self.app._deliver_webhook_event(pointers[0])
+        self.assertEqual(
+            len(self.app.repo.list_webhook_deliveries(limit=100)),
+            1,
+            "the dropped pointer must not be replayable, but a live one must work",
+        )
 
     def test_the_flip_is_visible_immediately_in_this_process(self):
         """An operator reading the response must not be told a stale value."""

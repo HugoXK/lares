@@ -6360,6 +6360,11 @@ class App:
         event = self.repo.get_event(event_id)
         if event is None:
             return
+        # #67 second line of defence: a pointer written before the switch was
+        # turned off is consumed and dropped, not delivered later. The gap stays
+        # closed, which is the promise the admin page makes.
+        if not self.feature_flag("webhooks.delivery"):
+            return
         enqueue_event_deliveries(
             self.repo,
             event,
@@ -7147,9 +7152,14 @@ class App:
         when tracing is disabled, because then no ``turn_traces`` row can make
         it traceable -- keeps the direct fan-out it always had, so every event
         has exactly one active delivery path.
+
+        #67: ``webhooks.delivery`` is resolved once, before either path commits,
+        so an operator who turns the switch off writes *no* delivery pointer and
+        turning it back on cannot replay the gap. The audit row is never gated.
         """
 
         created_at = self.now()
+        delivery_on = self.feature_flag("webhooks.delivery")
         collector = current_collector()
         user_id = (
             str(getattr(collector, "user_id", "") or "")
@@ -7167,7 +7177,7 @@ class App:
             # #67: the flag stops deliveries, never the audit row. A subscriber
             # that is down must not be able to make the system forget what
             # happened, and turning the flag back on must not replay the gap.
-            if self.feature_flag("webhooks.delivery"):
+            if delivery_on:
                 enqueue_event_deliveries(
                     self.repo,
                     stored,
@@ -7178,16 +7188,21 @@ class App:
         tenant_id = current_tenant()
         with self.repo.transaction():
             stored = self.repo.append_event(record)
-            self.repo.append_outbox_event(
-                {
-                    "type": OUTBOX_WEBHOOK_DELIVERY,
-                    "tenant_id": tenant_id,
-                    "trace_id": collector.trace_id,
-                    "causation_id": stored["id"],
-                    "occurred_at": created_at,
-                    "payload": {"event_id": stored["id"], "user_id": user_id},
-                }
-            )
+            # #67: a traced event takes the outbox path, so the switch has to be
+            # consulted here too -- resolving it before the transaction is what
+            # makes "off" mean "no pointer written", rather than "pointer
+            # written and delivered anyway" (which is what shipped first).
+            if delivery_on:
+                self.repo.append_outbox_event(
+                    {
+                        "type": OUTBOX_WEBHOOK_DELIVERY,
+                        "tenant_id": tenant_id,
+                        "trace_id": collector.trace_id,
+                        "causation_id": stored["id"],
+                        "occurred_at": created_at,
+                        "payload": {"event_id": stored["id"], "user_id": user_id},
+                    }
+                )
         return stored
 
     # -------------------------------------------------------------------- meta
