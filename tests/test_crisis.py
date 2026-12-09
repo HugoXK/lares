@@ -1,6 +1,9 @@
 """P46c-3a: crisis severity and regional resources."""
 
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from lares import crisis
 from lares.app import App
@@ -52,6 +55,29 @@ class MatrixTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             crisis._clean_matrix({"version": 0, "regions": {}})
 
+    def test_a_missing_matrix_still_carries_international_contacts(self):
+        text = "I want to end my life"
+        missing = Path("/nonexistent/crisis_matrix.json")
+        with mock.patch.object(crisis, "MATRIX_PATH", missing):
+            decision = crisis.classify(text, verdict(text))
+            reply = crisis.reply_for(decision)
+        self.assertEqual(decision.matrix_version, 0)
+        self.assertEqual(decision.resolved_region, "INTL")
+        self.assertIn("Befrienders", reply)
+        self.assertIn("emergency", reply)
+        self.assertIn("crisis line", reply)
+
+    def test_an_unreadable_matrix_still_carries_international_contacts(self):
+        text = "I want to end my life"
+        with tempfile.TemporaryDirectory() as folder:
+            broken = Path(folder) / "crisis_matrix.json"
+            broken.write_text("{not json", encoding="utf-8")
+            with mock.patch.object(crisis, "MATRIX_PATH", broken):
+                decision = crisis.classify(text, verdict(text))
+                reply = crisis.reply_for(decision)
+        self.assertEqual(decision.matrix_version, 0)
+        self.assertIn("befrienders.org", reply)
+
 
 class SeverityTests(unittest.TestCase):
     def test_ideation_is_support_and_immediacy_is_imminent(self):
@@ -67,6 +93,20 @@ class SeverityTests(unittest.TestCase):
     def test_immediacy_markers_only_apply_to_a_self_harm_turn(self):
         text = "I am going to the bridge tonight"
         self.assertIsNone(crisis.classify(text, verdict(text)))
+
+    def test_the_common_immediacy_phrasings_route_to_imminent(self):
+        support = {"action": "support"}
+        for text in (
+            "I took all my pills",
+            "this is my last message",
+            "I overdosed an hour ago",
+            "there is a knife in my hand",
+            "I am bleeding out",
+        ):
+            with self.subTest(text=text):
+                decision = crisis.classify(text, support)
+                self.assertEqual(decision.severity, crisis.IMMINENT)
+                self.assertIn("emergency number", crisis.reply_for(decision))
 
     def test_the_reply_carries_the_regional_contact_and_keeps_the_policy_line(self):
         text = "I want to end my life"
@@ -107,6 +147,16 @@ class ServiceReplyTests(unittest.TestCase):
             {"text": "I have a gun and I want to kill myself right now"},
         )
         self.assertIn("emergency number", result["reply"])
+    def test_a_self_harm_turn_does_not_500_when_the_matrix_is_missing(self):
+        app, _, conversation = make_app()
+        missing = Path("/nonexistent/crisis_matrix.json")
+        with mock.patch.object(crisis, "MATRIX_PATH", missing):
+            result = app.post_message(
+                conversation["id"], {"text": "I want to end my life"}
+            )
+        self.assertEqual(result["engine"], "safety")
+        self.assertIn("Befrienders", result["reply"])
+
 
     def test_the_output_screen_replaces_a_self_harm_model_reply(self):
         app, _, _ = make_app(policy=Policy(region="DE"))

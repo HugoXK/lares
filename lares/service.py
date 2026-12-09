@@ -91,11 +91,9 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
-from .crisis import (
-    SUPPORT_REPLY,
-    classify as classify_crisis,
-    reply_for as crisis_reply,
-)
+from .crisis import SUPPORT_REPLY
+from .crisis import classify as classify_crisis
+from .crisis import reply_for as crisis_reply
 from .crypto import INSECURE_KEYS_ENV
 from .decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider

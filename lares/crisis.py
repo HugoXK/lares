@@ -34,6 +34,28 @@ IMMINENT_REPLY = (
     "to help with this the way a person can."
 )
 
+#: A self-harm turn must never fail because a data file is missing or broken.
+#: If the shipped matrix cannot be read, this built-in copy keeps the
+#: international contacts in the reply and reports matrix version ``0`` so a
+#: degraded decision is visible instead of becoming an exception.
+FALLBACK_MATRIX: Dict[str, Any] = {
+    "version": 0,
+    "default": [
+        {
+            "id": "befrienders",
+            "name": "Befrienders Worldwide",
+            "contact": "find a local helpline at befrienders.org",
+            "url": "https://befrienders.org",
+        },
+        {
+            "id": "emergency",
+            "name": "local emergency services",
+            "contact": "your local emergency number",
+        },
+    ],
+    "regions": {},
+}
+
 # Only consulted when the safety screen has already labelled the text as
 # self-harm, so a bare word like "tonight" can never route an ordinary turn.
 IMMINENT_MARKERS = (
@@ -43,12 +65,18 @@ IMMINENT_MARKERS = (
     "have the gun",
     "have pills",
     "took the pills",
+    "took all my pills",
+    "took all the pills",
+    "overdosed",
     "already took",
     "cut myself",
+    "knife in my hand",
+    "bleeding out",
     "on the roof",
     "on a bridge",
     "goodbye",
     "final message",
+    "last message",
     "can't keep myself safe",
     "cannot keep myself safe",
     "not safe",
@@ -150,7 +178,16 @@ def classify(
 
     if (verdict or {}).get("action") != "support":
         return None
-    cleaned = _as_matrix(matrix) if matrix is not None else load_matrix()
+    if matrix is not None:
+        cleaned = _as_matrix(matrix)
+    else:
+        try:
+            cleaned = load_matrix()
+        except ValueError:
+            # #628 review F1: a missing or broken matrix used to raise inside a
+            # self-harm turn, turning the one reply that must always arrive into
+            # a 500 with no helpline. Degrade to the built-in contacts instead.
+            cleaned = FALLBACK_MATRIX
     name = str(region or "").strip().upper()
     resources = cleaned["regions"].get(name)
     if resources is None:
