@@ -155,6 +155,12 @@ class AesGcmCipherTests(unittest.TestCase):
             self.cipher.open("t1", blob)
         self.assertIn("not available", str(caught.exception))
 
+    def test_a_blob_sealed_before_rotation_still_opens_after_it(self):
+        blob = self.cipher.seal("t1", b"jasmine tea")
+        self.keyring.rotate("t1", key_id="kid-2", now=2.0)
+        self.assertEqual(self.cipher.open("t1", blob), b"jasmine tea")
+        self.assertIn(b"kid-2", self.cipher.seal("t1", b"jasmine tea"))
+
     def test_a_shredded_key_cannot_open_its_blob(self):
         blob = self.cipher.seal("t1", b"hello")
         self.keyring.shred("t1")
