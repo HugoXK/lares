@@ -69,7 +69,9 @@ Lares — agent-native companions that remember.
 ## lares bench
 
 - `-h, --help`: show this help message and exit
-- `{calibrate,all,verify,leaderboard,gate}`
+- `{calibrate,all,verify,leaderboard,gate,security}`
+- `--redteam`: bench security: run the committed prompt-injection corpus
+- `--fixture`: bench security: JSONL corpus path (default: tests/fixtures/redteam.jsonl)
 - `report`
 - `--baseline`
 - `--current`
