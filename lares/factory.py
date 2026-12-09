@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+from .atrest import SealedMessages, build_at_rest
 from .budget import BudgetGuard
 from .config import Config
 from .embeddings import build_provider
@@ -44,20 +45,28 @@ def build_oidc_verifier(config: Config):
     )
 
 
-def build_repository(config: Optional[Config] = None) -> Repository:
+def build_repository(
+    config: Optional[Config] = None, *, metrics: Optional[Metrics] = None
+) -> Repository:
     config = config or Config.from_env()
     if config.is_postgres:
         from .postgres import PostgresRepository
 
-        return PostgresRepository(config.database_url)
-    return SqliteRepository(config.sqlite_path)
+        repository: Repository = PostgresRepository(config.database_url)
+    else:
+        repository = SqliteRepository(config.sqlite_path)
+    # Message text is sealed here, at the storage boundary, so every route --
+    # including a branch copy or a DSAR export added later -- sees plaintext
+    # and stores ciphertext (P46b-2a).
+    at_rest = build_at_rest(config, metrics=metrics)
+    return SealedMessages(repository, at_rest) if at_rest.enabled else repository
 
 
 def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -> App:
     config = config or Config.from_env()
     configure_redaction(config.trace_redact_patterns)
-    repository = build_repository(config)
     metrics = Metrics()
+    repository = build_repository(config, metrics=metrics)
     exporter = None
     if config.otlp_endpoint:
         try:

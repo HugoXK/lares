@@ -1627,12 +1627,26 @@ not a fallback to `DevCipher`. `DevCipher` remains framing-only and refuses to
 start unless `LARES_INSECURE_KEYS=1`; it logs `security.insecure_cipher` and
 increments `lares_insecure_cipher_total{operation=...}` on every call.
 
-At-rest wiring is a separate slice (P46b-2): selecting `aead` today gives every
-caller the real port, but message/memory/trace columns are not sealed until the
-storage migration lands. Rotation, backfill, `keys check`, and the residency
-matrix remain follow-ups tracked by ADR 0012. Until those land, treat the key
-directory and this adapter as custody and crypto groundwork, not as a claim
-that stored rows are encrypted.
+Selecting the adapter alone does not seal anything. Message text is sealed
+when `LARES_AT_REST=seal` and `LARES_CIPHER=aead` are both set:
+
+```bash
+# LARES_CIPHER=aead LARES_KEY_DIR=/var/lib/lares/keys LARES_AT_REST=seal
+```
+
+At that point `messages.text` is written as a prefixed, authenticated frame and
+opened at the repository boundary, so every route (a branch copy, a rollback, a
+DSAR export) sees plaintext and stores ciphertext. Rows written before the
+switch are still readable plaintext and are not rewritten; backfill is P46b-2b.
+A prefix that fails to authenticate raises `CryptoError` instead of returning
+the blob. `seal` refuses `DevCipher`, so the framing adapter cannot be mistaken
+for encryption. `lares_at_rest_writes_total{kind}` and
+`lares_at_rest_opens_total{kind,state="sealed|legacy"}` show coverage; a
+sustained `legacy` series means rows still predate the switch.
+
+Memory text and trace payload columns are the next slice (P46b-2b). Rotation,
+backfill, `keys check`, and the residency matrix remain follow-ups tracked by
+ADR 0012.
 
 Crypto-shredding is the one destructive key action that is implemented:
 `shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one

@@ -12,6 +12,15 @@ record.
   receipt with every signal's rank and contribution, and the legacy
   `score()`/`retrieve()` arithmetic remains the replay reference.
   `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+- **Message text is sealed at rest (#622)**: with `LARES_AT_REST=seal` and
+  `LARES_CIPHER=aead`, `SealedMessages` wraps the repository, writes
+  `messages.text` through the AEAD adapter, and opens it on read for every
+  route including branch copies, rollback, and DSAR export. The field name is
+  bound inside the authenticated plaintext, pre-switch rows stay readable, a
+  tampered frame raises `CryptoError`, and `seal` refuses the framing adapter.
+  Coverage is visible in `lares_at_rest_writes_total` and
+  `lares_at_rest_opens_total{state="sealed|legacy"}`.
+
 - **AES-256-GCM behind the cipher port (#49/#622)**: `AesGcmCipher` seals with
   the per-tenant key from `LARES_KEY_DIR`, a 96-bit random nonce, and
   `tenant_id\0key_id` as associated data; the blob is self-describing
