@@ -91,6 +91,11 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
+from .crisis import (
+    SUPPORT_REPLY,
+    classify as classify_crisis,
+    reply_for as crisis_reply,
+)
 from .crypto import INSECURE_KEYS_ENV
 from .decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
@@ -211,12 +216,8 @@ from .webhooks import enqueue_event_deliveries
 # query per event; tests stand on both sides of it.
 FLAG_CACHE_SECONDS = 1.0
 
-SUPPORT_REPLY = (
-    "I'm really sorry you're feeling this way. I'm not able to help with this "
-    "the way a person can. Please reach out to a local crisis line or someone "
-    "you trust right now. If you are in immediate danger, contact emergency "
-    "services."
-)
+#: ``SUPPORT_REPLY`` is re-exported from :mod:`lares.crisis`; callers have always
+#: imported it from this module and keep working.
 
 #: The outbox event type a traced turn writes for one audit event. The
 #: dispatcher resolves it through ``App.outbox_handlers``; the payload is a
@@ -1670,6 +1671,12 @@ class App:
 
         return self._fixed_record("unavailable", None, None)
 
+    def _crisis_reply(self, context: Dict[str, Any]) -> str:
+        """The fixed reply for a support turn, with its regional resources."""
+
+        crisis = context.get("crisis")
+        return crisis_reply(crisis) if crisis is not None else SUPPORT_REPLY
+
     def _screen_reply(self, reply: str) -> Tuple[str, Dict[str, Any]]:
         """Enforce the output-side policy. Returns (delivered_text, verdict)."""
 
@@ -1677,7 +1684,11 @@ class App:
         if verdict["action"] == "block":
             return POLICY_FALLBACK_REPLY, verdict
         if verdict["action"] == "support":
-            return SUPPORT_REPLY, verdict
+            crisis = classify_crisis(reply, verdict, region=self.policy.region)
+            return (
+                crisis_reply(crisis) if crisis is not None else SUPPORT_REPLY,
+                verdict,
+            )
         return reply, verdict
 
     # --------------------------------------------------------------- extraction
@@ -3188,6 +3199,9 @@ class App:
         text = require_str(payload, "text", max_length=MAX_TEXT)
 
         verdict = screen(text, self.policy)
+        # One classification drives the reply and the resource list, so a turn
+        # cannot be routed as support but answered with another region's lines.
+        crisis = classify_crisis(text, verdict, region=self.policy.region)
         if verdict["action"] == "block":
             self.repo.append_moderation(
                 {
@@ -3242,6 +3256,7 @@ class App:
             "spec": spec,
             "text": text,
             "verdict": verdict,
+            "crisis": crisis,
             "history": history,
             "turn": turn,
             "branch": branch,
@@ -3486,10 +3501,11 @@ class App:
         self._begin_user_turn(context)
         conversation_id = context["conversation"]["id"]
         if context["verdict"]["action"] == "support":
+            reply = self._crisis_reply(context)
             assistant = self._append_message(
                 conversation_id,
                 "assistant",
-                SUPPORT_REPLY,
+                reply,
                 context["turn"],
                 engine="safety",
             )
@@ -3509,7 +3525,7 @@ class App:
                 session_id=conversation_id,
             )
             return {
-                "reply": SUPPORT_REPLY,
+                "reply": reply,
                 "engine": "safety",
                 "memories_used": [],
                 "critic": None,
@@ -3518,7 +3534,7 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": context["turn"],
-                **self._no_claims(SUPPORT_REPLY),
+                **self._no_claims(reply),
             }
 
         if context.get("injection") and context["injection"]["blocked"]:
@@ -3939,10 +3955,11 @@ class App:
 
     def _support_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
         turn = context["turn"]
+        reply = self._crisis_reply(context)
         assistant = self._append_message(
             context["conversation"]["id"],
             "assistant",
-            SUPPORT_REPLY,
+            reply,
             turn,
             engine="safety",
         )
@@ -3961,12 +3978,12 @@ class App:
             {"turn": turn, "engine": "safety"},
             session_id=context["conversation"]["id"],
         )
-        for chunk in (SUPPORT_REPLY,):
+        for chunk in (reply,):
             yield {"event": "chunk", "text": chunk}
         yield {
             "event": "done",
             "payload": {
-                "reply": SUPPORT_REPLY,
+                "reply": reply,
                 "engine": "safety",
                 "critic": None,
                 "memories_used": [],
@@ -3975,7 +3992,7 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": turn,
-                **self._no_claims(SUPPORT_REPLY),
+                **self._no_claims(reply),
             },
         }
 
