@@ -7,9 +7,14 @@ fixed answer for the same input. Each match carries the class, the span in the
 and exports keep the value while reporting the classes.
 
 The module is deliberately narrower than "find all PII": it covers email,
-E.164/CJK phone numbers, Luhn-valid payment cards, US SSNs, CN resident ids
-(with checksum), and IBANs. A detector that is not here cannot be relied on by
-the log/trace path, which is why the policy names the surfaces it supports.
+E.164/CJK phone numbers, issuer-prefixed Luhn-valid payment cards, US SSNs, CN
+resident ids (with checksum), and IBANs. One class is one value in any written
+form: a card needs an issuer prefix and Luhn (Luhn alone is one in ten
+permissive, so a millisecond timestamp would qualify), an SSN or a CJK phone
+number may be printed with spaces or dashes, and an IBAN is the same class
+whether compact, grouped in fours, or lowercase. A detector that is not here
+cannot be relied on by the log/trace path, which is why the policy names the
+surfaces it supports.
 """
 
 from __future__ import annotations
@@ -25,11 +30,28 @@ ZERO_WIDTH = frozenset("\u200b\u200c\u200d\u2060\ufeff")
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _PHONE_E164 = re.compile(r"(?<![\w+])\+[1-9](?:[ \-]?\d){7,14}(?!\w)")
-_PHONE_CN = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_PHONE_CN = re.compile(r"(?<!\d)1[3-9]\d(?:[ \-]?\d){8}(?!\d)")
+# Card-shaped runs are gated by an issuer prefix below, not by Luhn alone: a
+# 13-digit epoch-millisecond value is Luhn-valid one time in ten, and a log
+# line losing its timestamp is a fidelity loss in the audit trail (#48 F1).
 _CARD = re.compile(r"(?<!\d)(?:\d[ \-]?){12,18}\d(?!\d)")
-_SSN = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
+#: Issuer identification numbers (IIN) of the card networks the module claims:
+#: Visa 4, Mastercard 51-55 and 2221-2720, Amex 34/37, Discover 6011/65, JCB 35.
+_CARD_ISSUER = re.compile(r"^(?:4|5[1-5]|2[2-7]|3[47]|6(?:011|5)|35)")
+_SSN = re.compile(r"(?<!\d)\d{3}[ \-]\d{2}[ \-]\d{4}(?!\d)")
 _CN_ID = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
-_IBAN = re.compile(r"(?<![A-Z0-9])[A-Z]{2}\d{2}[A-Z0-9]{11,30}(?![A-Z0-9])")
+# The compact and the printed (four-character group) forms are one class;
+# ``_valid_iban`` already strips spaces and upcases, so the pattern in front
+# of it must not reject the grouped or lowercase spelling (#48 F2).
+_IBAN = re.compile(
+    r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}[A-Z0-9]{11,30}(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_IBAN_GROUPED = re.compile(
+    r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){2,6}(?: [A-Z0-9]{1,3})?"
+    r"(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
 _CN_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 _CN_CHECK = "10X98765432"
@@ -83,7 +105,9 @@ def _luhn(digits: str) -> bool:
 
 
 def _valid_ssn(value: str) -> bool:
-    area, group, serial = value.split("-")
+    # The printed form is written with either separator; the rule is about the
+    # three fields, not about the punctuation between them.
+    area, group, serial = re.split(r"[ \-]", value)
     return (
         area not in {"000", "666"}
         and not area.startswith("9")
@@ -150,16 +174,19 @@ def detect(text: str, min_confidence: float = 0.0) -> List[Dict[str, Any]]:
     for match in _CN_ID.finditer(normalized):
         if _valid_cn_id(match.group()):
             add("gov_id", match.start(), match.end(), 0.99)
-    for match in _IBAN.finditer(normalized):
-        if _valid_iban(match.group()):
-            add("iban", match.start(), match.end(), 0.98)
+    for pattern in (_IBAN, _IBAN_GROUPED):
+        for match in pattern.finditer(normalized):
+            if _valid_iban(match.group()):
+                add("iban", match.start(), match.end(), 0.98)
     for match in _CARD.finditer(normalized):
         digits = re.sub(r"\D", "", match.group())
         # An all-zero run is a placeholder (``0000 0000 0000 0000``), not a
-        # card, even though it satisfies Luhn.
+        # card, even though it satisfies Luhn; and Luhn alone is one-in-ten
+        # permissive, so the issuer prefix is what makes a digit run a card.
         if (
             13 <= len(digits) <= 19
             and set(digits) != {"0"}
+            and _CARD_ISSUER.match(digits)
             and _luhn(digits)
         ):
             add("card", match.start(), match.end(), 0.98)
