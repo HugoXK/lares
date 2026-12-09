@@ -13,6 +13,7 @@ from test_repository import RepositoryContract, ShareContract
 
 from lares import apikeys
 from lares.app import App
+from lares.audit import verify_chain
 from lares.errors import BadRequest
 from lares.migrations import (
     POSTGRES_MIGRATION_STEPS,
@@ -739,6 +740,66 @@ class LeaseTests(unittest.TestCase):
             with repository._transaction_scope():
                 pass
         self.assertEqual(repository._connections.stats()["in_use"], 0)
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresAuditReplicaTests(unittest.TestCase):
+    """``seq`` is global, so two replicas appending for two tenants must not collide.
+
+    This is the probe from the #47 review, kept as a test: with a per-tenant
+    advisory lock the two threads read the same ``MAX(seq)`` and the second
+    insert dies on ``audit_ledger_pkey``. One instance cannot show it, because
+    ``transaction()`` already serialises its own threads.
+    """
+
+    PER_TENANT = 20
+
+    def test_two_replicas_do_not_collide_on_the_global_seq(self):
+        from lares.postgres import PostgresRepository
+
+        replicas = [PostgresRepository(DSN), PostgresRepository(DSN)]
+        self.addCleanup(replicas[0].close)
+        self.addCleanup(replicas[1].close)
+        replicas[0].reset()
+        self.addCleanup(replicas[0].reset)
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def append(repository, tenant):
+            try:
+                barrier.wait(timeout=30)
+                for number in range(self.PER_TENANT):
+                    repository.append_audit(
+                        {
+                            "tenant_id": tenant,
+                            "event_type": "auth.failure",
+                            "actor": "api",
+                            "payload": {"n": number},
+                        }
+                    )
+            except BaseException as error:  # pragma: no cover - failure path
+                errors.append((tenant, type(error).__name__, str(error)))
+
+        threads = [
+            threading.Thread(target=append, args=(replicas[0], "alpha")),
+            threading.Thread(target=append, args=(replicas[1], "beta")),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=180)
+        self.assertEqual(errors, [])
+        rows = replicas[0].iter_audit()
+        self.assertEqual(len(rows), 2 * self.PER_TENANT)
+        self.assertEqual(len({row["seq"] for row in rows}), 2 * self.PER_TENANT)
+        self.assertTrue(verify_chain(rows)["ok"], verify_chain(rows))
+        for tenant in ("alpha", "beta"):
+            export = replicas[0].iter_audit(tenant_id=tenant)
+            self.assertEqual(len(export), self.PER_TENANT)
+            report = verify_chain(export, allow_gaps=True)
+            self.assertTrue(report["ok"], report)
 
 
 @unittest.skipUnless(

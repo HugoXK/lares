@@ -391,6 +391,13 @@ POSTGRES_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_stream_frames_created "
     "ON stream_frames(created_at)",
 ]
+#: The advisory key that serialises every ledger append (#47). ``seq`` is
+#: allocated globally (``MAX(seq) + 1`` over the whole table), so the lock must
+#: be global too: a per-tenant key lets two tenants appending through two
+#: replicas read the same maximum and collide on the primary key. Over-
+#: serialising every append is the cost of a sequence that is global by design.
+AUDIT_SEQ_LOCK_KEY = 0x4C4152455331  # "LARES1"
+
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
     "events, proactive_events, subscriptions, transactions, moderation_logs, "
@@ -400,7 +407,7 @@ TRUNCATE_TABLES = (
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
     "queue_tenants, lore_entries, memory_shares, leases, feature_flags, "
-    "stream_frames"
+    "stream_frames, audit_ledger"
 )
 
 
@@ -906,6 +913,22 @@ class PostgresRepository(SqliteRepository):
         with self._lock:
             with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
+
+    def _audit_serialize(self, tenant_id: str) -> None:
+        """Serialise the ledger's ``seq`` allocation with one global lock (#47).
+
+        Two things must be held together: the tenant tail read (``prev_hash``)
+        and the global ``MAX(seq) + 1``. ``SELECT ... FOR UPDATE`` cannot lock a
+        tail row that does not exist, so the first two appends of a tenant would
+        both read :data:`GENESIS`; and because ``seq`` is global, a per-tenant
+        lock would let two tenants on two replicas read the same maximum and
+        collide on the primary key. One constant advisory key covers both, is
+        held to the end of the transaction and released even when the insert
+        fails. ``tenant_id`` stays in the signature because SQLite's
+        ``BEGIN IMMEDIATE`` path has the same call shape.
+        """
+
+        self._execute("SELECT pg_advisory_xact_lock(?)", (AUDIT_SEQ_LOCK_KEY,))
 
     def _execute_count(self, sql: str, params: Sequence[Any] = ()) -> int:
         with self._lock:
