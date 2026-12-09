@@ -91,7 +91,8 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
-from .crisis import SUPPORT_REPLY
+from .crisis import EVENT_TYPE as CRISIS_EVENT_TYPE
+from .crisis import SUPPORT_REPLY, escalation_payload
 from .crisis import classify as classify_crisis
 from .crisis import reply_for as crisis_reply
 from .crypto import INSECURE_KEYS_ENV
@@ -1719,6 +1720,36 @@ class App:
         """Same-shaped record for a scorer that failed (#291 review B1)."""
 
         return self._fixed_record("unavailable", None, None)
+
+    def _record_crisis(
+        self, context: Dict[str, Any], crisis: Any
+    ) -> None:
+        """Append the post-incident record and count the escalation.
+
+        The record carries the input hash, severity, region and resource ids,
+        never the message text. It travels through ``_append_event`` so the
+        configured crisis webhook is the human handoff; the record itself is
+        erased with the subject because it names ``user_id``.
+        """
+
+        if crisis is None:
+            return
+        self.metrics.inc(
+            "lares_crisis_escalations_total",
+            labels={"severity": crisis.severity},
+        )
+        self._append_event(
+            CRISIS_EVENT_TYPE,
+            escalation_payload(
+                context["user_id"],
+                crisis,
+                context["text"],
+                conversation_id=context["conversation"]["id"],
+                turn=context["turn"],
+                now=self.now(),
+            ),
+            session_id=context["conversation"]["id"],
+        )
 
     def _crisis_reply(self, context: Dict[str, Any]) -> str:
         """The fixed reply for a support turn, with its regional resources."""
@@ -3698,6 +3729,7 @@ class App:
                 {"turn": context["turn"], "engine": "safety"},
                 session_id=conversation_id,
             )
+            self._record_crisis(context, context.get("crisis"))
             return {
                 "reply": reply,
                 "engine": "safety",
@@ -4152,6 +4184,7 @@ class App:
             {"turn": turn, "engine": "safety"},
             session_id=context["conversation"]["id"],
         )
+        self._record_crisis(context, context.get("crisis"))
         for chunk in (reply,):
             yield {"event": "chunk", "text": chunk}
         yield {

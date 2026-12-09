@@ -730,6 +730,60 @@ def _jobs(args: argparse.Namespace) -> int:
         repository.close()
 
 
+def _crisis(args: argparse.Namespace) -> int:
+    """Operator handoff: read open escalations, mark one handled.
+
+    The escalation rows are audit events, so this command needs the same
+    repository the server uses and no extra schema. Acknowledgement is an
+    append, never an edit: the original record keeps its timestamp and the
+    acknowledgement carries the actor.
+    """
+
+    import json
+
+    from .config import Config
+    from .crisis import acknowledge, list_escalations
+    from .factory import build_repository
+
+    if not getattr(args, "action", None):
+        print("usage: lares crisis {list,acknowledge}", file=sys.stderr)
+        return 2
+
+    repository = build_repository(Config.from_env())
+    try:
+        if args.action == "list":
+            rows = list_escalations(
+                repository,
+                limit=args.limit,
+                status=None if args.all else "open",
+            )
+            if args.json:
+                print(json.dumps(rows, ensure_ascii=False, default=str))
+            else:
+                for row in rows:
+                    print("%s severity=%s region=%s status=%s created=%.0f" % (
+                        row["id"], row.get("severity"), row.get("resolved_region"),
+                        row["status"], float(row.get("created_at") or 0.0)))
+                if not rows:
+                    print("no open crisis escalations")
+            return 0
+
+        try:
+            payload = acknowledge(repository, args.id, args.actor)
+        except ValueError as error:
+            print(str(error) if args.json else "error: " + str(error),
+                  file=sys.stdout if args.json else sys.stderr)
+            return 2
+        print(
+            json.dumps(payload, ensure_ascii=False)
+            if args.json
+            else "%s acknowledged by %s" % (args.id, payload["actor"])
+        )
+        return 0
+    finally:
+        repository.close()
+
+
 def _key_scopes(values: Optional[Sequence[str]]) -> List[str]:
     """Parse repeatable, comma-separated ``--scopes`` into one scope list."""
 
@@ -2994,6 +3048,25 @@ def build_parser() -> argparse.ArgumentParser:
     jobs_replay.add_argument("--limit", type=int, default=50)
     jobs_replay.add_argument("--json", action="store_true")
 
+    crisis_parser = subparsers.add_parser(
+        "crisis", help="list and acknowledge crisis escalations"
+    )
+    crisis_sub = crisis_parser.add_subparsers(dest="action")
+    crisis_list = crisis_sub.add_parser(
+        "list", help="list open escalations (newest first)"
+    )
+    crisis_list.add_argument("--limit", type=int, default=50)
+    crisis_list.add_argument(
+        "--all", action="store_true", help="include acknowledged escalations"
+    )
+    crisis_list.add_argument("--json", action="store_true")
+    crisis_ack = crisis_sub.add_parser(
+        "acknowledge", help="mark one escalation handled by a human"
+    )
+    crisis_ack.add_argument("id")
+    crisis_ack.add_argument("--actor", default="operator")
+    crisis_ack.add_argument("--json", action="store_true")
+
     events_parser = subparsers.add_parser(
         "events", help="list, dispatch, replay, or inspect outbox dead letters"
     )
@@ -4005,6 +4078,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "jobs":
         return _jobs(args)
+
+    if args.command == "crisis":
+        return _crisis(args)
 
     if args.command == "memory":
         if args.action == "undo":
