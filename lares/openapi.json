@@ -149,7 +149,7 @@
             "description": "Ready or degraded; `status` distinguishes them and `checks` names each dependency."
           },
           "503": {
-            "description": "Not ready; the body carries the same `checks` with `status: not_ready`."
+            "description": "Not ready; the body carries `checks` with `repository.status: not_ready` (other checks still appear; `outbox` is `not_ready` when it could not be evaluated)."
           }
         }
       }

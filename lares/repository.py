@@ -964,8 +964,12 @@ def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
 #: rule must be the same value; ``all_tenants`` is the only read that escapes it.
 OUTBOX_DEFAULT_TENANT = "default"
 
-#: A row that has failed this many times with an error is dead-lettered for
-#: readiness reporting. It matches the webhook worker's default budget.
+#: The default budget for dead-lettering an outbox row in readiness reporting.
+#: It is the outbox dispatcher's default (``lares/outbox.py:DEFAULT_MAX_ATTEMPTS``,
+#: 5), not the webhook worker's (3): the dispatcher is what claims outbox rows.
+#: A deployment that runs ``lares outbox --max-attempts N`` passes the same N as
+#: ``max_attempts`` (``/ready`` reads ``LARES_OUTBOX_MAX_ATTEMPTS``, default 5),
+#: so the two cannot disagree about which rows are stranded.
 OUTBOX_DEAD_LETTER_ATTEMPTS = 5
 
 
@@ -4320,14 +4324,21 @@ class InMemoryRepository:
         rows.sort(key=lambda row: (float(row["available_at"]), str(row["id"])))
         return rows[: max(0, int(limit))]
 
-    def outbox_backlog(self, now: Optional[float] = None) -> Dict[str, Any]:
+    def outbox_backlog(
+        self,
+        now: Optional[float] = None,
+        max_attempts: int = OUTBOX_DEAD_LETTER_ATTEMPTS,
+    ) -> Dict[str, Any]:
         """Undispatched depth, dead letters and the oldest row's age.
 
         Read-only and payload-free: readiness needs a number, not a message.
         ``oldest_age`` is ``None`` when nothing is pending, so a caller can
-        tell "empty" apart from "just written at epoch zero".
+        tell "empty" apart from "just written at epoch zero". ``max_attempts``
+        is the dispatcher's effective budget (#627 review F2); a row at or
+        above it is one the running dispatcher will never claim again.
         """
 
+        cap = max(1, int(max_attempts))
         moment = time.time() if now is None else float(now)
         with self._outbox_lock:
             pending = [
@@ -4336,7 +4347,7 @@ class InMemoryRepository:
             dead = [
                 row
                 for row in pending
-                if int(row.get("attempts") or 0) >= OUTBOX_DEAD_LETTER_ATTEMPTS
+                if int(row.get("attempts") or 0) >= cap
                 and row.get("last_error")
             ]
             oldest = min(
@@ -8245,14 +8256,20 @@ class SqliteRepository:
             values.append(value)
         return values
 
-    def outbox_backlog(self, now: Optional[float] = None) -> Dict[str, Any]:
+    def outbox_backlog(
+        self,
+        now: Optional[float] = None,
+        max_attempts: int = OUTBOX_DEAD_LETTER_ATTEMPTS,
+    ) -> Dict[str, Any]:
         """Undispatched depth, dead letters and the oldest row's age.
 
         Shared by SQLite and Postgres through this class; the SQL is portable
         and reads no payload. ``oldest_age`` is ``None`` when nothing is
-        pending.
+        pending. ``max_attempts`` is the dispatcher's effective budget (#627
+        review F2), so the count matches what the worker will stop claiming.
         """
 
+        cap = max(1, int(max_attempts))
         moment = time.time() if now is None else float(now)
         row = self._fetchone(
             "SELECT COUNT(*) AS n, MIN(occurred_at) AS oldest FROM outbox "
@@ -8262,7 +8279,7 @@ class SqliteRepository:
         dead = self._fetchone(
             "SELECT COUNT(*) AS n FROM outbox WHERE published_at IS NULL "
             "AND attempts >= ? AND last_error IS NOT NULL",
-            (OUTBOX_DEAD_LETTER_ATTEMPTS,),
+            (cap,),
         )
         oldest = row["oldest"] if row is not None else None
         return {

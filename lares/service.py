@@ -159,7 +159,11 @@ from .planner import plan as plan_proactive
 from .proactive import Candidate
 from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
-from .repository import InMemoryRepository, Repository
+from .repository import (
+    OUTBOX_DEAD_LETTER_ATTEMPTS,
+    InMemoryRepository,
+    Repository,
+)
 from .residency import ResidencyPolicy, request_region
 from .restraint import LedgerEntry
 from .restraint import Policy as RestraintPolicy
@@ -7787,8 +7791,13 @@ class App:
         }
 
     def readiness(self) -> Dict[str, Any]:
+        # #627 review F1: a failing repository is the one ``not_ready`` state,
+        # and the 503 body carries the same ``checks`` object the 200 body does
+        # (``repository.status`` is ``not_ready``), so a client written against
+        # the OpenAPI contract never has to parse an error envelope here.
         try:
             stats = self.repo.stats()
+            repository: Dict[str, Any] = {"status": "ok"}
         except Exception as error:  # pragma: no cover - defensive
             # #627 review: /ready is unauthenticated, so the backend's own
             # connection error (host, port, user) is not disclosed here; the
@@ -7799,13 +7808,25 @@ class App:
                 "readiness: repository check failed (%s); details withheld",
                 type(error).__name__,
             )
-            raise ApiError(503, "not_ready", "repository check failed")
+            stats = {}
+            repository = {
+                "status": "not_ready",
+                "detail": "repository check failed",
+            }
         checks = {
-            "repository": {"status": "ok"},
+            "repository": repository,
             "keyring": self._readiness_keyring(stats),
             "cipher": self._readiness_cipher(),
             "extraction": self._readiness_extraction(),
-            "outbox": self._readiness_outbox(),
+            "outbox": (
+                self._readiness_outbox()
+                if repository["status"] == "ok"
+                # #627 review F1: ``outbox_backlog`` reads the same repository,
+                # so on a failed repository the row is named rather than
+                # guessed from a connection that is already down.
+                else {"status": "not_ready",
+                      "detail": "not evaluated: repository check failed"}
+            ),
             "mode": self._readiness_mode(),
         }
         states = {check["status"] for check in checks.values()}
@@ -7847,7 +7868,15 @@ class App:
             tenants = keyring.list_tenants()
             staged = keyring.list_staged()
         except Exception as error:
-            return {"status": "degraded", "configured": True, "detail": str(error)}
+            # #627 review F3: the same withhold-and-log-type treatment as the
+            # repository check. ``/ready`` needs no credential, so a permission
+            # error naming the configured key directory cannot be the response.
+            LOGGER.error(
+                "readiness: keyring check failed (%s); details withheld",
+                type(error).__name__,
+            )
+            return {"status": "degraded", "configured": True,
+                    "detail": "keyring check failed"}
         check: Dict[str, Any] = {"status": "ok", "configured": True,
                                  "tenants": len(tenants)}
         if staged:
@@ -7907,14 +7936,71 @@ class App:
         backlog = getattr(self.repo, "outbox_backlog", None)
         if backlog is None:  # a custom adapter predating the probe
             return {"status": "ok", "supported": False}
+
+        # #627 review F4: one mistyped number must not turn the readiness
+        # endpoint into a 500. A value that does not parse keeps the documented
+        # default and says so in the row instead of raising.
+        warn_raw = os.environ.get("LARES_OUTBOX_LAG_WARN_SECONDS") or "300"
         try:
-            values = backlog(self.now())
+            warn = float(warn_raw)
+        except ValueError:
+            LOGGER.error(
+                "readiness: LARES_OUTBOX_LAG_WARN_SECONDS is not a number; "
+                "using 300"
+            )
+            warn = 300.0
+            bad_warn = True
+        else:
+            bad_warn = False
+
+        # #627 review F2: the dispatcher's budget, not a second opinion. The
+        # default is the outbox dispatcher's default (5); a deployment that
+        # runs ``lares outbox --max-attempts N`` sets the same N here, so the
+        # rows it will never claim are counted as dead letters.
+        budget_raw = (
+            os.environ.get("LARES_OUTBOX_MAX_ATTEMPTS")
+            or str(OUTBOX_DEAD_LETTER_ATTEMPTS)
+        )
+        try:
+            budget = max(1, int(budget_raw))
+        except ValueError:
+            LOGGER.error(
+                "readiness: LARES_OUTBOX_MAX_ATTEMPTS is not an integer; "
+                "using %s",
+                OUTBOX_DEAD_LETTER_ATTEMPTS,
+            )
+            budget = OUTBOX_DEAD_LETTER_ATTEMPTS
+            bad_budget = True
+        else:
+            bad_budget = False
+
+        try:
+            try:
+                values = backlog(self.now(), max_attempts=budget)
+            except TypeError:
+                # An adapter written against the first signature still works.
+                values = backlog(self.now())
         except Exception as error:
-            return {"status": "degraded", "detail": str(error)}
-        warn = float(os.environ.get("LARES_OUTBOX_LAG_WARN_SECONDS") or 300)
+            # #627 review F3: a SQL error can name the backend, so only the
+            # type reaches the log and the body says nothing about it.
+            LOGGER.error(
+                "readiness: outbox check failed (%s); details withheld",
+                type(error).__name__,
+            )
+            return {"status": "degraded", "detail": "outbox check failed"}
+
         age = values.get("oldest_age")
-        check: Dict[str, Any] = {"status": "ok", **values, "warn_age_seconds": warn}
-        if int(values.get("dead_letter") or 0):
+        check: Dict[str, Any] = {
+            "status": "ok", **values, "warn_age_seconds": warn,
+            "max_attempts": budget,
+        }
+        if bad_warn:
+            check.update(status="degraded",
+                         detail="LARES_OUTBOX_LAG_WARN_SECONDS is not a number")
+        elif bad_budget:
+            check.update(status="degraded",
+                         detail="LARES_OUTBOX_MAX_ATTEMPTS is not an integer")
+        elif int(values.get("dead_letter") or 0):
             check.update(status="degraded", detail="dead-lettered outbox rows")
         elif age is not None and float(age) > warn:
             check.update(status="degraded",

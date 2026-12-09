@@ -608,7 +608,16 @@ docker compose --profile postgres --profile worker up
   staged shred, dead-lettered outbox rows, outbox lag over
   `LARES_OUTBOX_LAG_WARN_SECONDS` (default 300), an unwired `LARES_CIPHER`, or
   `LARES_MODE=distributed` marks the process `degraded` rather than hiding the
-  gap; only a failing repository is `not_ready` (HTTP 503).
+  gap; only a failing repository is `not_ready`, and that 503 carries the same
+  `checks` object with `repository.status: not_ready` (the `outbox` row is
+  `not_ready` as well, because it cannot be evaluated without the repository).
+  `LARES_OUTBOX_MAX_ATTEMPTS` is the dispatcher budget `/ready` counts dead
+  letters against: set it to the same value as
+  `lares outbox --max-attempts` (default 5), or a row the worker will never
+  claim again reads as merely pending. A non-numeric
+  `LARES_OUTBOX_LAG_WARN_SECONDS` / `LARES_OUTBOX_MAX_ATTEMPTS` falls back to
+  the default and marks the `outbox` row `degraded`; it never turns `/ready`
+  into a 500.
 - `GET /metrics` returns Prometheus text. It needs no credential (it is answered
   before routing), so the queue aggregates are read through a **one-second
   snapshot** (#380): two scrapes inside that window answer from the same read,

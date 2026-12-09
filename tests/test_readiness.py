@@ -104,9 +104,47 @@ class ReadinessCheckTests(unittest.TestCase):
         with self.assertLogs("lares.service", level="ERROR") as logs:
             status, payload = ready(self.app)
         self.assertEqual(status, 503)
+        self.assertEqual(payload["status"], "not_ready")
+        # #627 review F1: the 503 body is the documented shape, not the generic
+        # error envelope, so a client parses `checks` from both 200 and 503.
+        self.assertEqual(
+            payload["checks"]["repository"],
+            {"status": "not_ready", "detail": "repository check failed"},
+        )
+        self.assertEqual(payload["checks"]["outbox"]["status"], "not_ready")
         self.assertNotIn("hunter2", json.dumps(payload))
         self.assertNotIn("10.0.0.7", json.dumps(payload))
         self.assertNotIn("hunter2", "\n".join(logs.output))
+
+    def test_an_unreadable_key_directory_is_logged_without_echoing_its_path(self):
+        # #627 review F3: /ready needs no credential, so the configured key
+        # directory cannot appear in the body of a degraded answer.
+        directory = tempfile.mkdtemp()
+        os.chmod(directory, 0o000)
+        self.addCleanup(os.chmod, directory, 0o700)
+        with mock.patch.dict(os.environ, {"LARES_KEY_DIR": directory}):
+            with self.assertLogs("lares.service", level="ERROR") as logs:
+                status, payload = ready(self.app)
+        self.assertEqual(status, 200)
+        keyring = payload["checks"]["keyring"]
+        self.assertEqual(keyring["status"], "degraded")
+        self.assertEqual(keyring["detail"], "keyring check failed")
+        self.assertNotIn(directory, json.dumps(payload))
+        self.assertIn("PermissionError", "\n".join(logs.output))
+
+    def test_a_mistyped_outbox_threshold_degrades_instead_of_a_500(self):
+        # #627 review F4: a typo in one env var must not take /ready out.
+        for variable in (
+            "LARES_OUTBOX_LAG_WARN_SECONDS",
+            "LARES_OUTBOX_MAX_ATTEMPTS",
+        ):
+            with self.subTest(variable=variable):
+                with mock.patch.dict(os.environ, {variable: "abc"}):
+                    status, payload = ready(self.app)
+                self.assertEqual(status, 200)
+                outbox = payload["checks"]["outbox"]
+                self.assertEqual(outbox["status"], "degraded")
+                self.assertIn(variable, outbox["detail"])
 
     def test_distributed_mode_is_reported_as_not_implemented(self):
         with mock.patch.dict(os.environ, {"LARES_MODE": "distributed"}):
@@ -136,6 +174,35 @@ class ReadinessCheckTests(unittest.TestCase):
         _, payload = ready(self.app)
         self.assertEqual(payload["checks"]["outbox"]["dead_letter"], 1)
 
+    def test_dead_letter_budget_follows_the_dispatchers_max_attempts(self):
+        # #627 review F2: `lares outbox --max-attempts 3` will never claim a row
+        # at 3 attempts, so /ready must count it as dead rather than pending.
+        event = self.app.repo.append_outbox_event(
+            {
+                "type": "memory.written",
+                "payload": {"user_id": "u1"},
+                "occurred_at": time.time(),
+            }
+        )
+        for row in self.app.repo.outbox:
+            if row["id"] == event["id"]:
+                row["attempts"] = 3
+                row["last_error"] = "boom"
+        with mock.patch.dict(
+            os.environ, {"LARES_OUTBOX_MAX_ATTEMPTS": "5"}
+        ):
+            _, payload = ready(self.app)
+        self.assertEqual(payload["checks"]["outbox"]["dead_letter"], 0)
+        with mock.patch.dict(
+            os.environ, {"LARES_OUTBOX_MAX_ATTEMPTS": "3"}
+        ):
+            status, payload = ready(self.app)
+        outbox = payload["checks"]["outbox"]
+        self.assertEqual(outbox["dead_letter"], 1)
+        self.assertEqual(outbox["max_attempts"], 3)
+        self.assertEqual(payload["status"], "degraded")
+        self.assertEqual(status, 200)
+
 
 class OutboxBacklogSqliteTests(unittest.TestCase):
     def test_sqlite_backlog_matches_lifecycle(self):
@@ -155,6 +222,12 @@ class OutboxBacklogSqliteTests(unittest.TestCase):
             (OUTBOX_DEAD_LETTER_ATTEMPTS, "boom", event["id"]),
         )
         self.assertEqual(repo.outbox_backlog()["dead_letter"], 1)
+        # #627 review F2: the same row is dead at a lower dispatcher budget.
+        repo._execute(
+            "UPDATE outbox SET attempts = ? WHERE id = ?", (3, event["id"])
+        )
+        self.assertEqual(repo.outbox_backlog()["dead_letter"], 0)
+        self.assertEqual(repo.outbox_backlog(max_attempts=3)["dead_letter"], 1)
         repo._execute(
             "UPDATE outbox SET published_at = ? WHERE id = ?",
             (time.time(), event["id"]),
