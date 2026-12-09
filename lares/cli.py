@@ -768,11 +768,15 @@ def _crypto(args: argparse.Namespace) -> int:
     from .config import Config
 
     if not getattr(args, "action", None):
-        print("usage: lares crypto {check,backfill}", file=sys.stderr)
+        print("usage: lares crypto {check,backfill,rekey,rotate}", file=sys.stderr)
         return 2
     config = Config.from_env()
     if args.action == "backfill":
         return _crypto_backfill(args, config)
+    if args.action == "rekey":
+        return _crypto_rekey(args, config)
+    if args.action == "rotate":
+        return _crypto_rotate(args, config)
 
     from .atrest_report import coverage, readable_after_shred
     from .factory import build_raw_repository
@@ -846,6 +850,86 @@ def _crypto_backfill(args: argparse.Namespace, config: Any) -> int:
             "rewrote %d message(s), %d memory(s), %d trace(s)"
             % (report["messages"], report["memories"], report["traces"])
         )
+    return 0
+
+
+def _crypto_rekey(args: argparse.Namespace, config: Any) -> int:
+    from .factory import build_raw_repository, build_repository
+    from .rekey import rekey
+
+    if getattr(config, "at_rest_mode", "off") != "seal":
+        print(
+            "error: rekey needs LARES_AT_REST=seal so rows are re-sealed",
+            file=sys.stderr,
+        )
+        return 2
+    raw = build_raw_repository(config)
+    sealed = build_repository(config)
+    try:
+        report = rekey(
+            raw,
+            sealed,
+            args.tenant,
+            batch=args.batch,
+            dry_run=args.dry_run,
+        )
+    finally:
+        sealed.close()
+        raw.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    elif report["dry_run"]:
+        print(
+            "would re-seal %d message(s), %d memory(s), %d trace(s)"
+            % (report["messages"], report["memories"], report["traces"])
+        )
+    else:
+        print(
+            "re-sealed %d message(s), %d memory(s), %d trace(s)"
+            % (report["messages"], report["memories"], report["traces"])
+        )
+    return 0
+
+
+def _crypto_rotate(args: argparse.Namespace, config: Any) -> int:
+    from .factory import build_raw_repository, build_repository
+    from .keyring import Keyring
+    from .rekey import rekey
+
+    if args.rekey and getattr(config, "at_rest_mode", "off") != "seal":
+        print(
+            "error: a rotation that rekeys needs LARES_AT_REST=seal; "
+            "rerun with --no-rekey and rekey later",
+            file=sys.stderr,
+        )
+        return 2
+    rotation = Keyring().rotate(args.tenant, key_id=args.key_id)
+    report: Dict[str, Any] = {
+        "tenant_id": args.tenant,
+        "old_key_id": rotation.old_key_id,
+        "key_id": rotation.material.key_id,
+    }
+    if args.rekey:
+        raw = build_raw_repository(config)
+        sealed = build_repository(config)
+        try:
+            report["rekey"] = rekey(raw, sealed, args.tenant, batch=args.batch)
+        finally:
+            sealed.close()
+            raw.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(
+            "rotated %s: %s -> %s"
+            % (args.tenant, report["old_key_id"], report["key_id"])
+        )
+        if "rekey" in report:
+            done = report["rekey"]
+            print(
+                "re-sealed %d message(s), %d memory(s), %d trace(s)"
+                % (done["messages"], done["memories"], done["traces"])
+            )
     return 0
 
 
@@ -3680,6 +3764,28 @@ def build_parser() -> argparse.ArgumentParser:
     crypto_backfill_parser.add_argument("--batch", type=int, default=200)
     crypto_backfill_parser.add_argument("--dry-run", action="store_true")
     crypto_backfill_parser.add_argument("--json", action="store_true")
+    crypto_rekey_parser = crypto_sub.add_parser(
+        "rekey", help="re-seal one tenant's rows under the current key"
+    )
+    crypto_rekey_parser.add_argument("--tenant", required=True)
+    crypto_rekey_parser.add_argument("--batch", type=int, default=200)
+    crypto_rekey_parser.add_argument("--dry-run", action="store_true")
+    crypto_rekey_parser.add_argument("--json", action="store_true")
+    crypto_rotate_parser = crypto_sub.add_parser(
+        "rotate", help="rotate one tenant's key, then re-seal its rows"
+    )
+    crypto_rotate_parser.add_argument("--tenant", required=True)
+    crypto_rotate_parser.add_argument("--key-id", default=None)
+    crypto_rotate_parser.add_argument("--batch", type=int, default=200)
+    crypto_rotate_parser.add_argument(
+        "--rekey", dest="rekey", action="store_true", default=True,
+        help="re-seal rows after rotating (default)",
+    )
+    crypto_rotate_parser.add_argument(
+        "--no-rekey", dest="rekey", action="store_false",
+        help="rotate only; the retired key stays readable until a later rekey",
+    )
+    crypto_rotate_parser.add_argument("--json", action="store_true")
 
     keys_parser = subparsers.add_parser(
         "keys",
