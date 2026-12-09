@@ -15,30 +15,41 @@ lares compliance verify /tmp/pack
 
 | Artifact | Fields |
 | --- | --- |
-| `age` | age-matrix version, regions, accepted proof levels, verification event type |
+| `age` | age-matrix version, regions, accepted proof levels, required level per region, verification event type |
 | `crisis` | crisis policy version, matrix version, regions, severities |
+| `tests` | deterministic controls suite result: cases, precision, recall, accuracy, pattern accuracy, undo rate |
+| `red_team` | adversarial suite result: cases per category, failed count, failing case ids |
+| `incidents` | tabletop escalation result: event types, severity, region, escalation and acknowledgement counts, handoff flag |
+| `dsar` | tabletop erasure result: before/after row counts, incidents erased, surviving `dsar.erased` markers |
+
+The policy artifacts are read from the modules the server runs. The four proof
+artifacts are produced by running the code: the controls and adversarial suites,
+and two in-memory tabletop runs that exercise escalation capture and a
+whole-subject erase. Every value is deterministic, so `verify` can re-run it and
+compare; a suite that stops passing or a proof that stops erasing fails the
+build.
 
 The pack has no user id, message text, verification evidence, or birth date.
-Every value is read from the module the server runs, not from a document that
-could drift away from it.
+The tabletop subject is synthetic, and its rows are counted, never recorded.
 
 ## Gate semantics
 
 - `build` collects every known artifact and fails with the artifact name when a
-  required one is absent; `--require age` narrows the scope for a release that
-  genuinely does not ship the rest, and the pack records that narrower list.
+  required one is absent **or a required proof reports `passed: false`**;
+  `--require age` narrows the scope for a release that genuinely does not ship
+  the rest, and the pack records that narrower list.
 - `verify` checks four things in order: the fields are exactly the signed set,
   the pack's commit is the tree's commit, the HMAC matches, and every artifact
-  that is still in the tree is byte-for-byte what the pack recorded. Re-running
-  a build after a matrix bump therefore invalidates an old pack.
+  that is still in the tree — policy and proof alike — is byte-for-byte what the
+  pack recorded. Re-running a build after a matrix bump, a suite regression, or
+  an erase regression therefore invalidates an old pack.
 - The signature uses the same canonical JSON and key as `lares evidence`
   (`LARES_EVIDENCE_KEY` or `LARES_EVIDENCE_KEY_FILE`), so an operator already
   equipped for release bundles needs no second secret.
 
 ## What it is not
 
-The pack proves which policy shipped; it is not legal advice, a certification,
-or a statement about a deployment's runtime behaviour. Test results, red-team
-reports, incident counts, and the DSAR erasure proof are not in this pack yet;
-when they are added they travel through the same signed envelope rather than a
-second format.
+The pack proves which policy and proof runs shipped; it is not legal advice, a
+certification, or a statement about a deployment's runtime behaviour. Incident
+counts are the tabletop's counts, not production traffic; production crisis
+escalations remain in the event log and are erased with the subject.

@@ -17,6 +17,14 @@ record.
   score while leaving the fused order untouched is the "silently ignored"
   failure the card names. `character` moves `0.9 -> 1.0`, and equal fused rank,
   score and creation time fall back to the fixed order before the memory id.
+- **The evidence pack now runs its proofs (#628)**: alongside `age` and
+  `crisis`, the signed pack carries deterministic `tests` (controls precision,
+  recall, and undo), `red_team` (adversarial cases by category and failing ids),
+  `incidents` (a tabletop self-harm escalation captured and acknowledged), and
+  `dsar` (a whole-subject erase that leaves only the `dsar.erased` marker).
+  `build` fails when a required proof reports `passed: false`, and `verify`
+  re-runs every proof, so a regression invalidates an old pack. Only counts,
+  versions, and synthetic results are stored; the tabletop subject never appears.
 - **The safety policy is a signed, verifiable pack (#628)**: `lares compliance
   build` exports the age and crisis matrices with the versions the code loaded,
   signs the canonical JSON with the existing evidence key, and `lares
