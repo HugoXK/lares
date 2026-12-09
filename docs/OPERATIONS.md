@@ -1887,6 +1887,20 @@ are still stored and cannot be opened. The same report is what makes a
 forward-only migration honest — a nonzero `legacy` count means rows written
 before the switch are still readable.
 
+`lares crypto backfill` rewrites those legacy rows through the sealing
+wrappers:
+
+```bash
+lares crypto backfill --tenant acme --dry-run   # count only
+lares crypto backfill --tenant acme --batch 200
+```
+
+It pages the raw legacy rows, writes each through the erase-safe repository
+methods, and stops when none remain. A rewritten row carries the prefix and no
+longer matches, so an interrupted run can be started again; the second run
+reports zero. Run it while writes are quiet or accept the normal last-writer
+race: the command rewrites whole rows and does not merge concurrent edits.
+
 Crypto-shredding is the one destructive key action that is implemented:
 `shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one
 `tenant.key_shredded` event carrying the tenant id and key id, and only then
