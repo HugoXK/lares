@@ -154,10 +154,15 @@ from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import PersonaSpec, score_reply
 from .planner import plan as plan_proactive
 from .proactive import Candidate
-from .proactive import select as select_proactive
+from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
 from .repository import InMemoryRepository, Repository
 from .residency import ResidencyPolicy, request_region
+from .restraint import LedgerEntry
+from .restraint import Policy as RestraintPolicy
+from .restraint import day_bounds as restraint_day_bounds
+from .restraint import entries_from_rows as restraint_entries
+from .restraint import evaluate as restraint_evaluate
 from .runtime import LarState, interact
 from .safety import Policy, effective_quiet, screen
 from .store import API_KEY_COLUMNS, touch_last_used
@@ -7119,11 +7124,21 @@ class App:
         except (TypeError, ValueError):
             raise ApiError(400, "bad_request", "state contains invalid numbers")
 
-        selected = select_proactive(
+        character_id = payload.get("character_id")
+        user_id = payload.get("user_id")
+
+        # The base policy already drops opt-outs, mute/snooze, quiet hours and
+        # an explicit sent_today. Restraint is the second gate: it reads the
+        # sends already stored for this user and records every verdict, so a
+        # daily/type cap is auditable rather than assumed.
+        # The base selector ranks and applies opt-out/mute/quiet/gap/floor; it
+        # is not the cap. Restraint owns the cap so a batch and the stored
+        # ledger are judged against one working count.
+        base = decide_candidates(
             candidates,
             now,
-            max_per_day=max_per_day,
-            sent_today=sent_today,
+            max_per_day=max(1, sent_today + len(candidates)),
+            sent_today=0,
             min_gap=min_gap,
             last_sent_at=last_sent_at,
             quiet=quiet_hours,
@@ -7131,6 +7146,77 @@ class App:
             opt_in=bool(state.get("opt_in", True)),
             threshold=threshold,
         )
+        base_selected = [
+            decision.candidate
+            for decision in base
+            if decision.reason == "selected" and decision.candidate is not None
+        ]
+        type_caps = state.get("type_caps") or {}
+        if not isinstance(type_caps, dict):
+            raise ApiError(400, "bad_request", "type_caps must be an object")
+        try:
+            type_caps = {str(kind): int(cap) for kind, cap in type_caps.items()}
+        except (TypeError, ValueError):
+            raise ApiError(400, "bad_request", "type_caps values must be integers")
+        policy = RestraintPolicy(
+            daily_cap=max_per_day,
+            type_caps=type_caps,
+            utility_floor=threshold,
+            quiet=quiet_hours,
+            tz_offset_hours=tz_offset,
+        )
+        day_start, day_end = restraint_day_bounds(now, tz_offset)
+        ledger = [
+            LedgerEntry("__prior__", now) for _ in range(max(0, sent_today))
+        ]
+        prior_rows = []
+        if user_id:
+            # One character's rows are the same rows through every conversation
+            # with that character, so ask once per character: counting them per
+            # conversation made the cap scale with the user's conversation count.
+            character_ids = []
+            seen_characters = set()
+            for conversation in self.repo.list_conversations():
+                if conversation.get("user_id") != user_id:
+                    continue
+                character_id = str(conversation.get("character_id"))
+                if character_id in seen_characters:
+                    continue
+                seen_characters.add(character_id)
+                character_ids.append(character_id)
+            for character_id in character_ids:
+                prior_rows.extend(self.repo.list_proactive(character_id, 1000))
+            deduped = {}
+            for row in prior_rows:
+                if row.get("user_id") != user_id:
+                    continue
+                deduped.setdefault(str(row.get("id") or id(row)), row)
+            prior_rows = list(deduped.values())
+        ledger.extend(
+            restraint_entries(prior_rows, since=day_start, until=day_end)
+        )
+        verdicts = restraint_evaluate(base_selected, ledger, policy, now)
+        selected = [
+            verdict.candidate for verdict in verdicts if verdict.outcome == "sent"
+        ]
+        outcomes = []
+        for decision in base:
+            if decision.reason == "selected":
+                continue
+            reason = decision.reason
+            if reason == "threshold":
+                reason = "utility_below_floor"
+            elif reason == "budget":
+                reason = "daily_cap"
+            outcomes.append(
+                {
+                    "kind": decision.candidate_kind,
+                    "utility": decision.utility,
+                    "outcome": "suppressed",
+                    "reason": reason,
+                }
+            )
+        outcomes.extend(verdict.as_record() for verdict in verdicts)
 
         result = {
             "selected": [asdict(candidate) for candidate in selected],
@@ -7138,6 +7224,7 @@ class App:
                 {"kind": candidate.kind, "utility": candidate_utility(candidate)}
                 for candidate in candidates
             ],
+            "restraint": outcomes,
         }
         collector = current_collector()
         if collector is not None:
@@ -7153,8 +7240,6 @@ class App:
                 }
             )
 
-        character_id = payload.get("character_id")
-        user_id = payload.get("user_id")
         if character_id and current_principal():
             self._require_character(str(character_id))
 
@@ -7204,7 +7289,13 @@ class App:
             result["planned"] = asdict(planned)
 
         if character_id and user_id:
-            recorded = {"candidates": len(candidates)}
+            recorded = {
+                "candidates": len(candidates),
+                "restraint_outcomes": outcomes,
+                # The daily and per-type caps read this back tomorrow; without
+                # it a row is only countable by day, not by kind.
+                "kind": selected[0].kind if len(selected) == 1 else "",
+            }
             if planned is not None:
                 recorded.update(
                     {
