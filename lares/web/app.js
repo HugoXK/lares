@@ -472,19 +472,50 @@ async function selectConversation(id, { silent = false } = {}) {
   if (!silent) say(roomNote, t("note.room.reading"));
   try {
     const [messages, memories, relationship] = await Promise.all([
-      apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages`),
+      apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages?receipts=1`),
       apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
       api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=keeper`),
     ]);
     state.messages = messages;
     state.memories = memories;
     state.relationship = relationship;
+    hydrateReceipts(id, messages);
     renderMessages({ stick: true });
     renderMemories();
     renderHearth();
     setHash();
   } catch (error) {
     if (!silent) say(roomNote, error.message, { error: true });
+  }
+}
+
+function hydrateReceipts(conversationId, messages) {
+  // A reload keeps the "why" behind every assistant turn: the receipt is the
+  // same retrieval evidence the live reply carried, with body text resolved
+  // from the live relic at read time.
+  for (const message of messages) {
+    const receipt = message.receipt;
+    if (!receipt || message.role !== "assistant") continue;
+    const candidates = receipt.candidates || [];
+    if (!candidates.length) continue;
+    const key = `${conversationId}:${message.turn}`;
+    // A live turn already carries stronger evidence (grounding, critic); the
+    // receipt is the fallback for turns this page did not witness.
+    if (state.turns.has(key)) continue;
+    state.turns.set(key, {
+      used: candidates.length,
+      written: 0,
+      critic: null,
+      citations: candidates.map((candidate) => ({
+        memory_id: candidate.memory_id,
+        text: candidate.text,
+        score: candidate.score,
+        reason: candidate.reason,
+        matched_terms: candidate.matched_terms,
+        erased: candidate.erased || !candidate.text,
+      })),
+      grounding: null,
+    });
   }
 }
 
@@ -630,22 +661,31 @@ function summarizeTurn(payload) {
 }
 
 function groundingBlock(record) {
-  const grounding = record.grounding || {};
-  const claims = Number(grounding.claims) || 0;
-  const supported = Number(grounding.supported) || 0;
-  const labels = {
-    grounded: t("grounding.grounded", { supported, claims }),
-    partial: t("grounding.partial", { supported, claims }),
-    unsupported: t("grounding.unsupported", { claims: plural(claims, "claim") }),
-    no_claims: t("grounding.none"),
-  };
-  const box = el("div", { class: "grounding" },
-    el("span", {
+  const grounding = record.grounding || null;
+  const box = el("div", { class: "grounding" });
+  if (grounding) {
+    const claims = Number(grounding.claims) || 0;
+    const supported = Number(grounding.supported) || 0;
+    const labels = {
+      grounded: t("grounding.grounded", { supported, claims }),
+      partial: t("grounding.partial", { supported, claims }),
+      unsupported: t("grounding.unsupported", { claims: plural(claims, "claim") }),
+      no_claims: t("grounding.none"),
+    };
+    box.append(el("span", {
       class: grounding.status === "unsupported" ? "grounding-status warn" : "grounding-status",
       text: labels[grounding.status] || t("grounding.unknown"),
-    }),
-  );
+    }));
+  }
   for (const citation of record.citations || []) {
+    if (citation.erased || !citation.text) {
+      box.append(el("span", {
+        class: "citation erased",
+        title: t("citation.erased"),
+        text: t("citation.erased"),
+      }));
+      continue;
+    }
     const terms = Array.isArray(citation.matched_terms)
       ? citation.matched_terms.filter((term) => typeof term === "string" && term)
       : [];
@@ -1115,12 +1155,6 @@ async function undoMemory(memory) {
     state.relicBusy = false;
   }
 }
-
-function cssEscape(value) {
-  if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(String(value));
-  return String(value).replace(/["\\]/g, "\\$&");
-}
-
 
 function openEdit(memory, item) {
   if (item.querySelector(".relic-edit")) return;
