@@ -34,9 +34,19 @@ class Policy:
     tz_offset_hours: float = 0.0
 
 
+#: A send from before restraint that never recorded its candidate kind.
+UNKNOWN_KIND = ""
+
+
 @dataclass(frozen=True)
 class LedgerEntry:
-    """One send that already counts against a cap."""
+    """One send that already counts against a cap.
+
+    ``kind`` is ``UNKNOWN_KIND`` for a pre-restraint row, which carried only
+    ``reason_code``: such a send still consumed the day's budget, and it counts
+    against a per-type cap too, because the type it consumed is not recoverable
+    and guessing "check_in" would silently let a type cap be exceeded.
+    """
 
     kind: str
     created_at: float
@@ -78,7 +88,10 @@ def entries_from_rows(
 
     New rows carry ``payload.restraint_outcomes``. A row from before restraint
     that composed a message (``reason_code == "sent"``) still counts as one
-    send; a suppressed outcome never consumed budget, so it is not an entry.
+    send; it has no candidate kind, so it is recorded as ``UNKNOWN_KIND`` and
+    counts against every per-type cap rather than being attributed to one that
+    may be wrong. A suppressed outcome never consumed budget, so it is not an
+    entry.
     """
 
     entries: List[LedgerEntry] = []
@@ -95,7 +108,9 @@ def entries_from_rows(
                         LedgerEntry(str(item.get("kind") or "check_in"), created)
                     )
         elif payload.get("reason_code") == SENT:
-            entries.append(LedgerEntry(str(row.get("kind") or "check_in"), created))
+            entries.append(
+                LedgerEntry(str(payload.get("kind") or UNKNOWN_KIND), created)
+            )
     return entries
 
 
@@ -123,7 +138,11 @@ def allow(
         return Verdict(candidate, SUPPRESSED, "daily_cap")
     kind_cap = policy.type_caps.get(candidate.kind)
     if kind_cap is not None and (
-        sum(1 for entry in sent if entry.kind == candidate.kind)
+        sum(
+            1
+            for entry in sent
+            if entry.kind == candidate.kind or entry.kind == UNKNOWN_KIND
+        )
         >= max(0, int(kind_cap))
     ):
         return Verdict(candidate, SUPPRESSED, "type_cap")

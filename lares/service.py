@@ -7017,19 +7017,29 @@ class App:
         ]
         prior_rows = []
         if user_id:
+            # One character's rows are the same rows through every conversation
+            # with that character, so ask once per character: counting them per
+            # conversation made the cap scale with the user's conversation count.
+            character_ids = []
+            seen_characters = set()
             for conversation in self.repo.list_conversations():
-                if conversation.get("user_id") == user_id:
-                    prior_rows.extend(
-                        self.repo.list_proactive(
-                            str(conversation.get("character_id")), 1000
-                        )
-                    )
+                if conversation.get("user_id") != user_id:
+                    continue
+                character_id = str(conversation.get("character_id"))
+                if character_id in seen_characters:
+                    continue
+                seen_characters.add(character_id)
+                character_ids.append(character_id)
+            for character_id in character_ids:
+                prior_rows.extend(self.repo.list_proactive(character_id, 1000))
+            deduped = {}
+            for row in prior_rows:
+                if row.get("user_id") != user_id:
+                    continue
+                deduped.setdefault(str(row.get("id") or id(row)), row)
+            prior_rows = list(deduped.values())
         ledger.extend(
-            restraint_entries(
-                [row for row in prior_rows if row.get("user_id") == user_id],
-                since=day_start,
-                until=day_end,
-            )
+            restraint_entries(prior_rows, since=day_start, until=day_end)
         )
         verdicts = restraint_evaluate(base_selected, ledger, policy, now)
         selected = [
@@ -7128,6 +7138,9 @@ class App:
             recorded = {
                 "candidates": len(candidates),
                 "restraint_outcomes": outcomes,
+                # The daily and per-type caps read this back tomorrow; without
+                # it a row is only countable by day, not by kind.
+                "kind": selected[0].kind if len(selected) == 1 else "",
             }
             if planned is not None:
                 recorded.update(

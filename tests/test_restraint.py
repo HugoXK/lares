@@ -5,7 +5,15 @@ from dataclasses import asdict
 
 from lares.proactive import Candidate
 from lares.repository import InMemoryRepository
-from lares.restraint import LedgerEntry, Policy, allow, day_bounds, evaluate
+from lares.restraint import (
+    UNKNOWN_KIND,
+    LedgerEntry,
+    Policy,
+    allow,
+    day_bounds,
+    entries_from_rows,
+    evaluate,
+)
 from lares.service import App
 
 
@@ -89,9 +97,45 @@ class RestraintPolicyTests(unittest.TestCase):
         self.assertEqual(verdict.reason, "daily_cap")
 
 
+    def test_a_pre_restraint_send_counts_against_a_type_cap(self):
+        entries = entries_from_rows(
+            [
+                {
+                    "id": "pro_legacy",
+                    "created_at": 999.0,
+                    "payload": {"reason_code": "sent"},  # no kind was recorded
+                }
+            ],
+            since=0.0,
+            until=2000.0,
+        )
+        self.assertEqual([entry.kind for entry in entries], [UNKNOWN_KIND])
+        verdict = allow(candidate("check_in"), entries, Policy(
+            daily_cap=10, type_caps={"check_in": 1}, quiet=(0, 0)
+        ), 1000.0)
+        self.assertEqual(verdict.reason, "type_cap")
+
+    def test_a_recorded_kind_still_only_counts_for_that_kind(self):
+        entries = entries_from_rows(
+            [
+                {
+                    "id": "pro_new",
+                    "created_at": 999.0,
+                    "payload": {"reason_code": "sent", "kind": "nudge"},
+                }
+            ],
+            since=0.0,
+            until=2000.0,
+        )
+        verdict = allow(candidate("check_in"), entries, Policy(
+            daily_cap=10, type_caps={"check_in": 1}, quiet=(0, 0)
+        ), 1000.0)
+        self.assertEqual(verdict.outcome, "sent")
+
 class ServiceRestraintTests(unittest.TestCase):
     def setUp(self):
-        self.app = App(repository=InMemoryRepository(), clock=lambda: 1000.0)
+        self.repo = InMemoryRepository()
+        self.app = App(repository=self.repo, clock=lambda: 1000.0)
         self.character = self.app.create_character(
             {"name": "Aurelia", "description": "An archivist.", "greeting": "Hi."}
         )
@@ -146,6 +190,39 @@ class ServiceRestraintTests(unittest.TestCase):
         )
         self.assertEqual(len(result["selected"]), 1)
         self.assertEqual(result["restraint"][1]["reason"], "type_cap")
+
+    def test_the_ledger_is_not_multiplied_by_conversation_count(self):
+        # Two conversations with the same character must not make one stored
+        # send count twice, or a cap of three sends once for the whole day.
+        self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u1"}
+        )
+        self.assertEqual(len(self._decide([candidate()], cap=3)["selected"]), 1)
+        second = self._decide([candidate() for _ in range(3)], cap=3)
+        self.assertEqual(len(second["selected"]), 2)
+        self.assertEqual(
+            [row["reason"] for row in second["restraint"]],
+            [None, None, "daily_cap"],
+        )
+
+    def test_a_pre_restraint_row_blocks_a_type_cap(self):
+        self.repo.append_proactive(
+            {
+                "id": "pro_legacy",
+                "character_id": self.character["id"],
+                "user_id": "u1",
+                "kind": "decision",
+                "payload": {"candidates": 1, "reason_code": "sent"},
+                "decision": {},
+                "created_at": 999.0,
+            }
+        )
+        result = self._decide(
+            [candidate("check_in")], cap=10, type_caps={"check_in": 1}
+        )
+        self.assertEqual(result["selected"], [])
+        self.assertEqual(result["restraint"][0]["reason"], "type_cap")
+
 
 
 if __name__ == "__main__":
