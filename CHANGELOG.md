@@ -12,6 +12,11 @@ record.
   receipt with every signal's rank and contribution, and the legacy
   `score()`/`retrieve()` arithmetic remains the replay reference.
   `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+- **`lares crypto backfill` (#622)**: the CLI wrapper for the forward-only
+  migration. `--dry-run` counts, `--tenant` narrows the scope, and `--batch`
+  bounds each page. It refuses to run unless `LARES_AT_REST=seal`, so it cannot
+  rewrite payloads as plaintext by accident.
+
 - **Forward-only payload backfill (#622)**: `lares.backfill.backfill` pages
   the raw rows that still lack the sealed prefix in `messages`, `memories`,
   `turn_traces.spans_json`, and `turn_traces.prompt_preview`, and rewrites each

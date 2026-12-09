@@ -757,22 +757,27 @@ def _print_coverage(report: Dict[str, Any]) -> None:
 
 
 def _crypto(args: argparse.Namespace) -> int:
-    """Inspect at-rest coverage without decrypting anything (#622 P46b-4a).
+    """Inspect or finish at-rest coverage (#622).
 
     ``check`` counts sealed and plaintext payloads from the raw columns. A
     sealed row is unreadable once its key is gone, so ``--require-shredded``
     fails if the key is still present or if any plaintext row remains.
+    ``backfill`` rewrites the plaintext rows through the sealing wrappers.
     """
 
-    from .atrest_report import coverage, readable_after_shred
     from .config import Config
+
+    if not getattr(args, "action", None):
+        print("usage: lares crypto {check,backfill}", file=sys.stderr)
+        return 2
+    config = Config.from_env()
+    if args.action == "backfill":
+        return _crypto_backfill(args, config)
+
+    from .atrest_report import coverage, readable_after_shred
     from .factory import build_raw_repository
     from .keyring import Keyring
 
-    if not getattr(args, "action", None):
-        print("usage: lares crypto {check}", file=sys.stderr)
-        return 2
-    config = Config.from_env()
     if args.require_shredded and not args.tenant:
         print("error: --require-shredded needs --tenant", file=sys.stderr)
         return 2
@@ -803,6 +808,45 @@ def _crypto(args: argparse.Namespace) -> int:
         for problem in problems:
             print("problem: " + problem, file=sys.stderr)
     return code
+
+
+def _crypto_backfill(args: argparse.Namespace, config: Any) -> int:
+    from .backfill import backfill
+    from .factory import build_raw_repository, build_repository
+
+    if getattr(config, "at_rest_mode", "off") != "seal":
+        print(
+            "error: backfill needs LARES_AT_REST=seal so rows are re-sealed, "
+            "not rewritten as plaintext",
+            file=sys.stderr,
+        )
+        return 2
+    raw = build_raw_repository(config)
+    sealed = build_repository(config)
+    try:
+        report = backfill(
+            raw,
+            sealed,
+            tenant_id=args.tenant,
+            batch=args.batch,
+            dry_run=args.dry_run,
+        )
+    finally:
+        sealed.close()
+        raw.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    elif report["dry_run"]:
+        print(
+            "would rewrite %d message(s), %d memory(s), %d trace(s)"
+            % (report["messages"], report["memories"], report["traces"])
+        )
+    else:
+        print(
+            "rewrote %d message(s), %d memory(s), %d trace(s)"
+            % (report["messages"], report["memories"], report["traces"])
+        )
+    return 0
 
 
 def _key_scopes(values: Optional[Sequence[str]]) -> List[str]:
@@ -3594,6 +3638,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exit 1 unless the key is absent and no plaintext row remains",
     )
+    crypto_backfill_parser = crypto_sub.add_parser(
+        "backfill",
+        help="rewrite plaintext payloads through the sealing wrappers",
+    )
+    crypto_backfill_parser.add_argument("--tenant", default=None)
+    crypto_backfill_parser.add_argument("--batch", type=int, default=200)
+    crypto_backfill_parser.add_argument("--dry-run", action="store_true")
+    crypto_backfill_parser.add_argument("--json", action="store_true")
 
     keys_parser = subparsers.add_parser(
         "keys",
