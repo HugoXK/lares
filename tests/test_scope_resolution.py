@@ -95,6 +95,32 @@ class ScopeOrderTests(unittest.TestCase):
         # unscaled one, so a citation cannot be read as two different numbers.
         self.assertEqual(rows[0]["score"], rows[0]["components"]["score"])
 
+    def test_the_order_holds_for_the_meta_the_service_writes(self):
+        # Production relics carry no ``meta["scope"]``: the scope is derived from
+        # ``conversation_id`` / ``world`` (memory_scope), so a tie-break that
+        # reads the meta key sees None for every row and is a no-op.
+        def written(conversation_id=None):
+            meta = {"character_id": "char-1", "user_id": "u1", "source": "chat"}
+            if conversation_id is not None:
+                meta["conversation_id"] = conversation_id
+            return Memory(
+                id="m_conv" if conversation_id else "m_char",
+                kind="fact",
+                text="the harbour festival is in June",
+                created_at=NOW,
+                meta=meta,
+            )
+
+        for order in (("conversation", "character"), ("character", "conversation")):
+            with self.subTest(order=order):
+                relics = [written(conversation_id="conv-1"), written()]
+                if order[0] == "character":
+                    relics.reverse()
+                rows = rank_candidates(relics, "harbour festival June", NOW, k=2)
+                self.assertEqual(
+                    [row["memory_id"] for row in rows], ["m_conv", "m_char"]
+                )
+
     def test_a_pool_of_one_scope_ranks_as_it_did(self):
         relics = [scoped("character", f"tea note {index}") for index in range(3)]
         plain = rank_candidates(relics, "tea", NOW, k=3, scope_weights={})

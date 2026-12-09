@@ -975,12 +975,15 @@ def rank_candidates(
                 "rank_score": raw_score * scope_weight,
                 # P15a-1: non-lexical half of the legacy composite, so fusion
                 # does not count term overlap twice.
+                # The scope weight is applied by whoever consumes this: the
+                # legacy path multiplies ``rank_score`` and fusion multiplies
+                # each table, so carrying it here too would square it on the
+                # quality table only.
                 "quality_score": (
                     weights[1] * importance(memory)
                     + weights[2] * recency(memory, now, half_life)
                 )
-                * trust_factor(memory)
-                * scope_weight,
+                * trust_factor(memory),
                 "scope": scope,
                 "scope_weight": scope_weight,
                 "components": components,
@@ -1006,7 +1009,7 @@ def rank_candidates(
             key=lambda row: (
                 row["rank_score"],
                 row["created_at"],
-                -_scope_order_index(row["memory"].meta.get("scope")),
+                -_scope_order_index(row["scope"]),
             ),
             reverse=True,
         )
