@@ -23,6 +23,7 @@ import argparse
 import difflib
 import json
 import pathlib
+import posixpath
 import re
 import sys
 import unicodedata
@@ -178,12 +179,20 @@ def _site_target(target: str) -> str:
         return target
     location, separator, fragment = target.partition("#")
     suffix = separator + fragment
-    if location.startswith("docs/"):
-        candidate = location[len("docs/") :]
+    if location.endswith("/"):
+        # A directory is not a page: send the reader to the repository view
+        # rather than to a site path that mkdocs would 404.
+        return GITHUB_BLOB + location + suffix
+    cleaned = posixpath.normpath(location)
+    if cleaned.startswith(".."):
+        # A path that leaves the repository has no site equivalent either.
+        return GITHUB_BLOB + location + suffix
+    if cleaned.startswith("docs/"):
+        candidate = cleaned[len("docs/") :]
         if (ROOT / "docs" / candidate).exists():
             return candidate + suffix
-    if (ROOT / "docs" / location).exists():
-        return location + suffix
+    if (ROOT / "docs" / cleaned).exists():
+        return cleaned + suffix
     return GITHUB_BLOB + location + suffix
 
 

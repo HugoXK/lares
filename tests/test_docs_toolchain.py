@@ -147,6 +147,27 @@ class HomePageTests(unittest.TestCase):
             rendered.startswith(gen_docs_reference.HEADER), rendered[:80]
         )
 
+    def test_a_dot_prefixed_link_is_normalised_to_the_site_path(self):
+        # ``./docs/DESIGN.md`` names the same page as ``docs/DESIGN.md``; without
+        # normalisation the leading ``./`` survives and the site link 404s (#70 F2).
+        rendered = gen_docs_reference.render_home(
+            "# Home\n\n[design](./docs/DESIGN.md#principle)\n"
+        )
+        self.assertIn("(DESIGN.md#principle)", rendered)
+
+    def test_a_directory_or_escaping_link_keeps_the_repository_view(self):
+        # A directory is not a page, and neither is a path above the repository
+        # root: both must stay at the GitHub blob URL instead of a site 404.
+        rendered = gen_docs_reference.render_home(
+            "# Home\n\n[adr](docs/adr/)\n[up](../README.md)\n"
+        )
+        self.assertIn(
+            "(https://github.com/HugoXK/lares/blob/main/docs/adr/)", rendered
+        )
+        self.assertIn(
+            "(https://github.com/HugoXK/lares/blob/main/../README.md)", rendered
+        )
+
     def test_a_readme_edit_is_drift_against_the_committed_page(self):
         # ``--check`` compares the rendered README with the committed page, so
         # a README edit that was never regenerated is exactly this difference.
@@ -180,6 +201,53 @@ class LinkCheckTests(unittest.TestCase):
 
     def test_the_committed_tree_has_no_broken_links(self):
         self.assertEqual(check_docs_links.check(ROOT), [])
+
+
+class NavCompletenessTests(unittest.TestCase):
+    """Every page under docs/ must be reachable from the site nav (#70 review F1).
+
+    ``mkdocs build --strict`` only logs this as INFO, so a page that exists but
+    is absent from the nav builds green while being unreachable from the site.
+    These assertions are what makes the next ADR unable to drift out unnoticed.
+    """
+
+    def _nav_targets(self):
+        lines = (ROOT / "mkdocs.yml").read_text(encoding="utf-8").splitlines()
+        targets = []
+        in_nav = False
+        for line in lines:
+            if line.strip() == "nav:":
+                in_nav = True
+                continue
+            if not in_nav:
+                continue
+            if not line.startswith((" ", "\t")):
+                break
+            entry = line.strip()
+            if not entry.startswith("- ") or ":" not in entry:
+                continue
+            target = entry.rsplit(":", 1)[1].strip()
+            if target.endswith(".md"):
+                targets.append(target)
+        return targets
+
+    def test_every_page_under_docs_is_in_the_nav(self):
+        targets = set(self._nav_targets())
+        pages = {
+            path.relative_to(ROOT / "docs").as_posix()
+            for path in (ROOT / "docs").rglob("*.md")
+        }
+        self.assertEqual(
+            sorted(pages - targets), [], "docs pages missing from mkdocs.yml nav"
+        )
+
+    def test_every_nav_target_exists_on_disk(self):
+        missing = [
+            target
+            for target in self._nav_targets()
+            if not (ROOT / "docs" / target).is_file()
+        ]
+        self.assertEqual(missing, [])
 
 
 class PackagingTests(unittest.TestCase):

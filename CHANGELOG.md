@@ -55,8 +55,11 @@ record.
   blob URLs) by `scripts/gen_docs_reference.py --home`. A new `docs` CI job
   installs the pinned `docs/requirements.txt`, runs all three generators with
   `--check`, the link checker, and `mkdocs build --strict`; `make docs` and
-  `make docs-check` do the same locally. `pyproject.toml` still declares no
-  runtime dependency. Versioned deployment with `mike` remains a follow-up.
+  `make docs-check` do the same locally. `tests/test_docs_toolchain.py`
+  also asserts every `docs/**/*.md` page appears in the nav, because
+  `--strict` only logs a missing page instead of failing. `pyproject.toml`
+  still declares no runtime dependency, and `docs/requirements.txt` pins
+  only the toolchain the build actually runs.
 
 - **Per-tenant key custody is checked before any key is used (#49)**:
   `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when

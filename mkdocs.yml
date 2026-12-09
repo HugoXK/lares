@@ -69,6 +69,8 @@ nav:
       - "0009 Frozen scope and trust columns": adr/0009-frozen-scope-and-trust-columns.md
       - "0010 Quarantine and trust weight": adr/0010-quarantine-and-trust-weight.md
       - "0011 Memory shares": adr/0011-memory-shares.md
+      - "0012 Envelope encryption": adr/0012-envelope-encryption.md
+      - "0013 Feature flags": adr/0013-feature-flags.md
 
 markdown_extensions:
   - admonition
