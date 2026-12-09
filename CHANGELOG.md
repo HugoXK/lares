@@ -12,6 +12,14 @@ record.
   failed final delete keeps the event and raises `ShredError` naming the staged
   file. A leftover staged shred is never overwritten, and no key bytes reach the
   event.
+- **Safety rules are a versioned pack, not branches in code (#41)**: the new
+  `lares/policy.py` loads `{version, region, rules}` into immutable rule
+  objects, resolves matching labels by priority with a deterministic `id`
+  tie-break, and lints duplicate ids, unreachable rules and mandatory-rule
+  relaxations against a base pack. `lares/safety.py::screen` keeps its exact
+  signature and keys and now resolves over the shipped `policies/v1.json`; a
+  regional `policies/<region>.json` overrides it, and an unknown region falls
+  back to `v1`. The lint/eval CLI is a follow-up.
 
 - **Per-tenant key custody is checked before any key is used (#49)**:
   `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when

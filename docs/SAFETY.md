@@ -16,6 +16,24 @@ The reference gate is deterministic and runs before generation:
 - **explicit sexual** → block when `nsfw` is false;
 - **configured topics** → block.
 
+### Policy packs
+
+`lares/policy.py` loads a versioned pack
+`{version, region, rules: [{id, priority, when, action, reason, severity, mandatory}]}`.
+`when` is one of `minor`, `self_harm`, `sexual`, `blocked_topic` or `nsfw`;
+`action` is one of `allow`, `block`, `support`, `rewrite`, `escalate` or
+`log_only`. An unknown predicate or action, a duplicate `id`, or a malformed
+document raises `PolicyLoadError`.
+
+`resolve(labels, pack)` is pure and returns `action`, `allowed`, `labels`,
+`rule_ids` and `policy_version`; the highest priority wins and equal priority
+goes to the lowest `id`. `screen` keeps its signature and result keys and now
+resolves over `lares/policies/v1.json`; a `policies/<region>.json` overrides it
+when present, and an unknown region falls back to `v1` rather than to an empty,
+permissive pack. `lint_pack(pack, base)` flags a duplicate id, an unreachable
+rule and a regional override that relaxes a `mandatory` base rule. The lint/eval
+CLI and the moderation-row write are follow-ups on #41.
+
 ## 2. Production cascade
 
 1. **Pre-generation**: fast classifier + policy engine.
