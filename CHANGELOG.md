@@ -17,6 +17,11 @@ record.
   score while leaving the fused order untouched is the "silently ignored"
   failure the card names. `character` moves `0.9 -> 1.0`, and equal fused rank,
   score and creation time fall back to the fixed order before the memory id.
+- **The safety policy is a signed, verifiable pack (#628)**: `lares compliance
+  build` exports the age and crisis matrices with the versions the code loaded,
+  signs the canonical JSON with the existing evidence key, and `verify`
+  re-collects the artifacts so a pack signed before a matrix change fails. The
+  pack carries no user id, message text, or verification evidence.
 - **Retrieval fuses BM25 and dense rankings (#624)**: `rank_candidates(...,
   fusion=True)` adds Okapi BM25 over the turn's visible pool and fuses it with
   the dense cosine ranking and a non-lexical quality signal by reciprocal-rank
