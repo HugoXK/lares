@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -138,7 +139,12 @@ from .memory import (
 from .memory import (
     score as memory_score,
 )
-from .observability import Metrics, new_request_id
+from .observability import (
+    AUDIT_LATENCY_BUCKETS,
+    RETRIEVAL_LATENCY_BUCKETS,
+    Metrics,
+    new_request_id,
+)
 from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
@@ -444,6 +450,29 @@ def route_template(path: str) -> str:
             return "/" + "/".join(template)
     return "unmatched"
 
+
+def _observe_latency(metric: str, buckets: tuple):
+    """Time one method into a histogram, including when it raises.
+
+    Retrieval and audit reads are the two user-visible paths whose p95 the
+    readiness card asks for. A decorator keeps the observation beside the
+    method instead of wrapping every call site (and missing one).
+    """
+
+    def decorate(method):
+        @functools.wraps(method)
+        def wrapper(self, *args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self.metrics.histogram(
+                    metric, time.perf_counter() - started, buckets
+                )
+
+        return wrapper
+
+    return decorate
 
 
 @dataclass
@@ -1125,6 +1154,9 @@ class App:
             )
         )
 
+    @_observe_latency(
+        "lares_retrieval_latency_seconds", RETRIEVAL_LATENCY_BUCKETS
+    )
     def _retrieve_memories(
         self,
         character_id: str,
@@ -7513,6 +7545,7 @@ class App:
                 return str(conversation.get("tenant_id") or "default")
         return None
 
+    @_observe_latency("lares_audit_query_latency_seconds", AUDIT_LATENCY_BUCKETS)
     def list_admin_audit(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         scope = self._admin_scope_tenant(query)
         since, until, truncated = self._admin_audit_window(query)

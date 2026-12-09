@@ -697,7 +697,7 @@ class MetricsLabelTests(unittest.TestCase):
     def _duration_path_labels(self, body):
         values = []
         for line in body.splitlines():
-            if not line.startswith("lares_request_duration_seconds{"):
+            if not line.startswith("lares_request_duration_seconds_sum{"):
                 continue
             match = re.search(r'path="([^"]*)"', line)
             self.assertIsNotNone(match, line)
@@ -736,8 +736,8 @@ class MetricsLabelTests(unittest.TestCase):
         self.assertIn("/v1/dsar/{user_id}/export", labels)
         self.assertRegex(
             body,
-            r'lares_request_duration_seconds\{[^}]*'
-            r'path="/v1/dsar/\{user_id\}/export"[^}]*\}_count 1\b',
+            r'lares_request_duration_seconds_count\{[^}]*'
+            r'path="/v1/dsar/\{user_id\}/export"[^}]*\} 1\b',
         )
         self.assertIn("/v1/relationships/{user_id}", labels)
         self.assertIn("/v1/characters/{character_id}", labels)
@@ -807,6 +807,47 @@ class MetricsLabelTests(unittest.TestCase):
                 self.assertIn("unmatched", self._duration_path_labels(body))
         finally:
             release.set()
+
+    def test_latency_slis_are_histograms_with_bounded_labels(self):
+        character = self._request(
+            "POST",
+            "/v1/characters",
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "personality": "Warm.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+            },
+        )[1]
+        conversation = self._request(
+            "POST", "/v1/conversations", {"character_id": character["id"]}
+        )[1]
+        self.assertEqual(
+            self._request(
+                "POST",
+                f"/v1/conversations/{conversation['id']}/messages",
+                {"text": "hello"},
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self._request(
+                "GET", "/v1/admin/audit?since=0&until=9999999999"
+            )[0],
+            200,
+        )
+
+        body = self._metrics()
+        self._request("GET", "/nope")
+        body = self._metrics()
+        self.assertIn("# TYPE lares_request_latency_seconds histogram", body)
+        self.assertIn("# TYPE lares_retrieval_latency_seconds histogram", body)
+        self.assertIn("# TYPE lares_audit_query_latency_seconds histogram", body)
+        self.assertIn('route="unmatched"', body)
+        self.assertIn(
+            'route="/v1/conversations/{conversation_id}/messages"', body
+        )
 
     def test_anonymous_probes_and_metrics_stay_available(self):
         for path in ("/health", "/ready"):
