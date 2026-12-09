@@ -12,6 +12,14 @@ record.
   receipt with every signal's rank and contribution, and the legacy
   `score()`/`retrieve()` arithmetic remains the replay reference.
   `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+- **Re-seal a tenant after rotation (#622)**: `lares.rekey.rekey` reads each
+  payload row through the normal open path (which resolves the retired key id)
+  and writes it back through the normal seal path (which uses the current key).
+  Messages are re-sealed per conversation, memories one by one, and traces by
+  merge; all use the erase-safe variants, so a row erased during the run is
+  refused instead of resurrected. A dry run counts the rows, and a rekey run is
+  repeatable after an interruption.
+
 - **Tenant keys can rotate with a dual-read window (#622)**: `Keyring.rotate`
   makes a fresh key current and keeps the predecessor under `retired` in the
   same `0600` file. `AesGcmCipher.open` resolves the frame's `key_id` through
