@@ -1,6 +1,7 @@
 # ADR 0012: envelope encryption, a cipher port, and local key custody
 
-Status: proposed for the AEAD dependency; accepted for the seam and custody
+Status: accepted for the seam, local custody, and the AES-256-GCM adapter
+(P46b-1); proposed for the at-rest wiring, rotation, and residency slices
 
 ## Context
 
@@ -42,16 +43,23 @@ The expensive mistakes are not the AEAD call. They are:
    on the row, not with whichever key is current.
 
 4. **The blob is self-describing and tenant-bound.** The AEAD format is
-   `magic || version || key_id || nonce || ciphertext || tag`, and the AAD is
-   `canonical_json({tenant_id, key_id, table, row_id})` supplied by the caller's
-   storage boundary. A blob moved to another tenant or row fails
-   authentication; the tenant check is cryptographic, not a later comparison.
+   `magic || version || key_id_len || key_id || nonce || ciphertext || tag`,
+   and the AAD is `tenant_id \x00 key_id`. A blob moved to another tenant fails
+   authentication even when both tenants hold the same key bytes under the same
+   key id; the tenant check is cryptographic, not a later comparison. Row-level
+   binding (`table`, `row_id`) is **not** implemented: the port is
+   `seal(tenant_id, plaintext)`, so row identity cannot reach the AAD and a
+   blob sealed for one row of a tenant opens as another row of that tenant.
+   Carrying row identity into the AAD belongs to the P46b-2 at-rest wiring,
+   which changes the port.
 
-5. **Rotation is new-key-first, old-key-readable.** A tenant gets a new key id;
-   new writes seal under it. Rows carry their key id, so reads keep working.
-   A background re-wrap re-encrypts old rows in batches and records progress;
-   no read is allowed to fall back to plaintext. Key deletion is the shred:
-   once the old key id is gone, every row that names it is unrecoverable.
+5. **Rotation is new-key-first, old-key-readable.** *Proposed, not implemented
+   in P46b-1.* The intent: a tenant gets a new key id, new writes seal under
+   it, rows carry their key id so reads keep working, and a background re-wrap
+   re-encrypts old rows in batches without falling back to plaintext. Key
+   deletion is the shred. Today `AesGcmCipher.open` refuses any key id other
+   than the one currently in the key file, so rotation is not old-key-readable
+   yet; key history and re-wrap are P46b-3/P46b-4 slices.
 
 6. **The dev adapter cannot be mistaken for encryption.** `DevCipher` is
    identity-plus-framing, refuses construction without
