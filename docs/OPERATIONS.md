@@ -2063,8 +2063,7 @@ authenticated frames and opened at the repository boundary, so every route (a
 branch copy, a rollback, a DSAR export) sees plaintext and stores ciphertext. A
 memory has no tenant column: it is sealed under the tenant of its character
 path, the same rule the adapters use to attribute the row. Rows written before
-the switch are still readable plaintext and are not rewritten; backfill is
-P46b-2b. A prefix that fails to authenticate raises `CryptoError` instead of
+the switch are still readable plaintext until you run the backfill below. A prefix that fails to authenticate raises `CryptoError` instead of
 returning the blob. `seal` refuses `DevCipher`, so the framing adapter cannot
 be mistaken for encryption. `lares_at_rest_writes_total{kind}` and
 `lares_at_rest_opens_total{kind,state="sealed|legacy"}` show coverage; a
@@ -2080,8 +2079,26 @@ result in the same transaction, so a late extraction keeps the turn's earlier
 spans and the stored column holds no readable attributes. A row moved to
 another tenant, or a blob edited in place, raises `CryptoError` on read.
 
-Backfill of rows written before the switch, rotation, and the residency matrix
-remain follow-ups tracked by ADR 0012.
+### Sealing rows written before the switch
+
+`lares crypto backfill` rewrites the legacy plaintext rows through the same
+wrappers the traffic path uses, so nothing is re-implemented for the migration:
+
+```bash
+# whole store, one page at a time; --dry-run counts without writing
+lares crypto backfill --dry-run --json
+lares crypto backfill --batch 500
+# one tenant only
+lares crypto backfill --tenant acme
+```
+
+Each table is paged by a keyset cursor (`id > last_seen`, `turn_id > last_seen`),
+so a run is safe to interrupt and start again, and a row the write refuses —
+its conversation was erased while the store held it — is counted in `skipped`
+instead of being re-fetched forever. A second run reports the refusals and zero
+rewritten rows; `lares crypto check` stays the authority on whether any
+plaintext remains. Rotation and the residency matrix remain follow-ups tracked
+by ADR 0012.
 
 ### Proving coverage and a shred
 
