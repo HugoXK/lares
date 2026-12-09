@@ -163,6 +163,24 @@ Lares — agent-native companions that remember.
 - `--limit`
 - `--json`
 
+## lares crisis
+
+- `-h, --help`: show this help message and exit
+
+## lares crisis list
+
+- `-h, --help`: show this help message and exit
+- `--limit`
+- `--all`: include acknowledged escalations
+- `--json`
+
+## lares crisis acknowledge
+
+- `-h, --help`: show this help message and exit
+- `id`
+- `--actor`
+- `--json`
+
 ## lares events
 
 - `-h, --help`: show this help message and exit
