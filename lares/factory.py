@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from .atrest import SealedMemories, SealedMessages, build_at_rest
+from .atrest import SealedMemories, SealedMessages, SealedTraces, build_at_rest
 from .budget import BudgetGuard
 from .config import Config
 from .embeddings import build_provider
@@ -64,7 +64,9 @@ def build_repository(
     # Compose instead of merging: each wrapper owns one table and delegates the
     # rest, so a later slice for trace payloads is another wrapper, not a
     # rewrite of this one.
-    return SealedMemories(SealedMessages(repository, at_rest), at_rest)
+    return SealedTraces(
+        SealedMemories(SealedMessages(repository, at_rest), at_rest), at_rest
+    )
 
 
 def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -> App:

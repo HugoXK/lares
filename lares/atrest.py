@@ -31,6 +31,7 @@ from .memory import Memory
 PREFIX = "LAR1:"
 MESSAGE_KIND = "message"
 MEMORY_KIND = "memory"
+TRACE_KIND = "trace_preview"
 AT_REST_ENV = "LARES_AT_REST"
 OFF = "off"
 SEAL = "seal"
@@ -203,6 +204,78 @@ class SealedMemories:
             self._open(memory, tenant_for)
             for memory in self._inner.list_memories(*args, **kwargs)
         ]
+
+
+class SealedTraces:
+    """A repository that seals the quoted prompt preview of a turn trace.
+
+    ``turn_traces.prompt_preview`` is a redacted summary, but it still quotes
+    the caller's words, so it is sealed under the row's own tenant. Every
+    method that reads or writes a trace goes through this wrapper, and merge
+    stays inside the adapter: the wrapper seals the incoming preview, the
+    adapter merges the (already sealed) rows under its transaction, and the
+    wrapper opens the result. Sealing the preview as an opaque string is safe
+    because the merge rule only copies it whole; it never inspects its body.
+
+    Span attributes stay redacted structural data. Encrypting the ``spans_json``
+    blob would have to stay merge-aware inside the adapter, so it is tracked
+    separately rather than half-done here.
+    """
+
+    def __init__(self, inner: Any, at_rest: AtRest) -> None:
+        self._inner = inner
+        self._at_rest = at_rest
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    @staticmethod
+    def _tenant(trace: Mapping[str, Any]) -> str:
+        # The adapter normalises a missing tenant to ``default``, so the key
+        # must be picked with the same fallback or the read cannot open it.
+        return str(trace.get("tenant_id") or "default")
+
+    def _seal(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        row = dict(trace)
+        preview = row.get("prompt_preview")
+        if preview:
+            row["prompt_preview"] = self._at_rest.seal(
+                self._tenant(row), TRACE_KIND, str(preview)
+            )
+        return row
+
+    def _open(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        preview = trace.get("prompt_preview")
+        if not preview:
+            return trace
+        row = dict(trace)
+        row["prompt_preview"] = self._at_rest.open(
+            self._tenant(trace), TRACE_KIND, preview
+        )
+        return row
+
+    def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        return self._open(self._inner.save_turn_trace(self._seal(trace)))
+
+    def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
+        return self._open(self._inner.merge_turn_trace(self._seal(trace)))
+
+    def merge_turn_trace_if_conversation_exists(
+        self, trace: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        merged = self._inner.merge_turn_trace_if_conversation_exists(
+            self._seal(trace)
+        )
+        return self._open(merged) if merged is not None else None
+
+    def get_turn_trace(
+        self, turn_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        trace = self._inner.get_turn_trace(turn_id, tenant_id=tenant_id)
+        return self._open(trace) if trace is not None else None
+
+    def list_turn_traces(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+        return [self._open(trace) for trace in self._inner.list_turn_traces(*args, **kwargs)]
 
 
 def build_at_rest(config: Any, *, metrics: Optional[Any] = None) -> AtRest:
