@@ -450,6 +450,15 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         marker = self.repo.list_events(limit=10)[0]
         self.assertEqual(marker["payload"]["erased"]["outbox"], erased["outbox"])
 
+    def test_prune_jobs_deletes_only_the_finished_rows(self):
+        # #47: the retention sweep calls prune_jobs on every adapter, and the
+        # inherited SQLite body reads ``_connection``, which this pool has not.
+        self.repo.enqueue_job({"type": "noop", "status": "done"})
+        self.repo.enqueue_job({"type": "noop", "status": "pending"})
+        self.assertEqual(self.repo.prune_jobs(1e12), 1)
+        # The second sweep finds the pending row still out of scope.
+        self.assertEqual(self.repo.prune_jobs(1e12), 0)
+
 
 def _postgres_repo():
     from lares.postgres import PostgresRepository

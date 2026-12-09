@@ -2249,6 +2249,30 @@ class PostgresRepository(SqliteRepository):
         )
         return [self._turn_trace_row(row) for row in rows]
 
+    # ---------------------------------------------------------------- pruning
+    def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int:
+        """#47: the inherited sweep runs on SQLite's ``_connection``, which this
+        pool does not have; the statement itself stays identical."""
+
+        keep = [str(item) for item in keep_types]
+        return self._execute_count(
+            "DELETE FROM events WHERE created_at < ? AND type NOT IN ("
+            + ", ".join("?" for _ in keep or ["__none__"])
+            + ")",
+            (float(before), *(keep or ["__none__"])),
+        )
+
+    def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int:
+        """#47: same inherited-adapter gap as :meth:`prune_events`."""
+
+        wanted = [str(item) for item in statuses] or ["done", "dead", "failed"]
+        return self._execute_count(
+            "DELETE FROM jobs WHERE updated_at < ? AND status IN ("
+            + ", ".join("?" for _ in wanted)
+            + ")",
+            (float(before), *wanted),
+        )
+
     def prune_turn_traces(self, before: float) -> int:
         with self._lock:
             with self._lease() as connection:

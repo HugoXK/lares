@@ -219,6 +219,14 @@ record.
   table, pinned by the shared contract test. The events are not wired to it yet
   and no CLI exists; those are the next slices.
 
+- **The retention sweep runs on the Postgres adapter too (#47)**:
+  `prune_events` and `prune_jobs` were inherited from the SQLite adapter, whose
+  body reads `self._connection`; on `PostgresRepository` the first
+  `run_maintenance` sweep therefore raised
+  `AttributeError: 'PostgresRepository' object has no attribute '_connection'`.
+  Both now execute the same statement on the pool, and a Postgres test pins
+  that the sweep deletes only expired events and finished jobs.
+
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and
   a `DevCipher` that refuses construction without `LARES_INSECURE_KEYS=1`.
