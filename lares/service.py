@@ -1265,6 +1265,10 @@ class App:
                 user_id=user_id,
                 shared_ids=shared_ids,
                 pool_out=pool_out,
+                # P15a-1: the prompt path fuses BM25, dense and quality by
+                # RRF. The pure `retrieve*` defaults stay on the legacy
+                # arithmetic so parity replays keep their exact order.
+                fusion=True,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -2318,6 +2322,7 @@ class App:
             conversation_id=conversation_id,
             user_id=user_id,
             shared_ids=shared_ids,
+            fusion=True,
         )
         return {
             "as_of": instant,

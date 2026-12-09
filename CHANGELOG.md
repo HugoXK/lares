@@ -5,6 +5,13 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Retrieval fuses BM25 and dense rankings (#624)**: `rank_candidates(...,
+  fusion=True)` adds Okapi BM25 over the turn's visible pool and fuses it with
+  the dense cosine ranking and a non-lexical quality signal by reciprocal-rank
+  fusion. Sorting is deterministic, each citation carries a versioned `fusion`
+  receipt with every signal's rank and contribution, and the legacy
+  `score()`/`retrieve()` arithmetic remains the replay reference.
+  `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
 - **A pinned tenant refuses an explicit cross-region message write (#49)**:
   `LARES_TENANT_REGIONS` maps a tenant to a region. On
   `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before

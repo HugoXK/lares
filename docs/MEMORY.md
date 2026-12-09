@@ -77,6 +77,31 @@ path and never raises.
 `retrieve` also enforces `max_chars` and touches selected relics, so recency
 reflects use.
 
+### 2.1 Fusion (P15a-1)
+
+The prompt path calls `rank_candidates(..., fusion=True)`, which fuses three
+rankings over the same filtered pool by reciprocal-rank fusion
+(`RRF_K = 60`, `FUSION_VERSION = "rrf-1"`):
+
+| Signal | Value | Weight |
+| --- | --- | --- |
+| `lexical` | Okapi BM25 (`k1 = 1.2`, `b = 0.75`) | 1.0 |
+| `dense` | cosine, when a query and relic vector exist | 1.0 |
+| `quality` | importance + recency, times trust and scope, no term overlap | 0.3 |
+
+BM25's document frequencies come from the pool the reader may see for this turn
+— tenant, branch, scope and share filters already ran — so idf cannot count
+another reader's relics. A term in no document scores zero, and a relic with no
+lexical overlap gets no lexical rank. `quality` is weighted lower because the
+legacy composite already folds relevance in through Jaccard.
+
+Sorting falls through to `created_at` and then the memory id, so replicas over
+the same pool agree byte for byte. Each citation carries a `fusion` object
+(version, `k`, weights, BM25, fused score, every rank and contribution), `null`
+on the legacy path. `score()` and `retrieve()` keep the legacy arithmetic: that
+is what a replay of an older snapshot must reproduce.
+`tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+
 ## 3. Write pipeline
 
 1. A turn settles.
