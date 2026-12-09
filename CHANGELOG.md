@@ -12,6 +12,13 @@ record.
   receipt with every signal's rank and contribution, and the legacy
   `score()`/`retrieve()` arithmetic remains the replay reference.
   `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+- **Tenant keys can rotate with a dual-read window (#622)**: `Keyring.rotate`
+  makes a fresh key current and keeps the predecessor under `retired` in the
+  same `0600` file. `AesGcmCipher.open` resolves the frame's `key_id` through
+  `Keyring.load_key`, so a blob sealed before rotation still opens; new writes
+  use the new id. The rewrite is atomic, a malformed retired entry fails
+  closed, and a shred still removes the whole history with the file.
+
 - **`lares crypto backfill` (#622)**: the CLI wrapper for the forward-only
   migration. `--dry-run` counts, `--tenant` narrows the scope, and `--batch`
   bounds each page. It refuses to run unless `LARES_AT_REST=seal`, so it cannot
