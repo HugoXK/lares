@@ -15,7 +15,8 @@ import unittest
 from unittest.mock import patch
 
 from lares import cli
-from lares.maintenance import reindex_embeddings
+from lares.maintenance import ensure_embedding_index, reindex_embeddings
+from lares.repository import InMemoryRepository, SqliteRepository
 from lares.service import App
 
 
@@ -118,6 +119,56 @@ class ReindexCliTests(unittest.TestCase):
             self.assertEqual(report["total"], 0)
             self.assertEqual(report["reindexed"], 0)
             self.assertTrue(report["model"])
+
+    def test_a_dry_run_does_not_build_an_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "lares.sqlite3")
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            buffer = io.StringIO()
+            with patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(
+                buffer
+            ):
+                code = cli.main(
+                    ["db", "reindex", "--index", "--dry-run", "--json"]
+                )
+            self.assertEqual(code, 0)
+            self.assertNotIn("index", json.loads(buffer.getvalue()))
+
+    def test_the_cli_reports_the_exact_scan_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "lares.sqlite3")
+            env = {"LARES_DATABASE_URL": "sqlite:///" + path}
+            buffer = io.StringIO()
+            with patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(
+                buffer
+            ):
+                code = cli.main(["db", "reindex", "--index", "--json"])
+            self.assertEqual(code, 0)
+            index = json.loads(buffer.getvalue())["index"]
+            self.assertEqual(index["mode"], "json")
+            self.assertFalse(index["created"])
+            self.assertIsNone(index["index"])
+            self.assertTrue(index["reason"])
+
+
+class IndexLifecycleTests(unittest.TestCase):
+    def test_both_exact_scan_adapters_report_no_ann(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sqlite = SqliteRepository(os.path.join(directory, "lares.sqlite3"))
+            self.addCleanup(sqlite.close)
+            for repo in (InMemoryRepository(), sqlite):
+                result = repo.ensure_embedding_index(3)
+                self.assertFalse(result["created"])
+                self.assertIsNone(result["index"])
+                self.assertEqual(result["dimension"], 3)
+                self.assertIn("exact scan", result["reason"])
+                self.assertIn(result["mode"], ("memory", "json"))
+
+    def test_the_helper_names_the_provider(self):
+        app = App(embedding_provider=FixedProvider("model-a", [1.0, 0.0]))
+        result = ensure_embedding_index(app, 2)
+        self.assertEqual(result["model"], "model-a")
+        self.assertFalse(result["created"])
 
 
 if __name__ == "__main__":

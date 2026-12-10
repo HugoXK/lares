@@ -60,6 +60,14 @@ record.
   `lares outbox --max-attempts`; an unparseable threshold degrades the row
   instead of returning a 500. Adds payload-free `outbox_backlog(now,
   max_attempts)` to the in-memory and SQL adapters.
+- **pgvector ANN indexes are built and rebuilt explicitly (#16/#623)**:
+  `lares db reindex --index` creates a per-dimension partial HNSW index
+  (`--index-kind ivfflat --index-lists N` selects IVFFlat) on Postgres when the
+  `vector` extension is installed. Creation is `CONCURRENTLY` and runs outside
+  the adapter lock; an invalid leftover index is dropped and rebuilt. The reader
+  casts to the same `vector(<dim>)`, so the planner can use it. SQLite and the
+  in-memory store keep the exact scan and report `mode: json`.
+
 - **A model swap invalidates reads and re-embeds on reindex (#16/#623)**:
   retrieval, topic matching, and fork copy now read
   `get_embeddings(..., model=<active provider>)`, and the maintenance backfill

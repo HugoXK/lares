@@ -827,6 +827,34 @@ The SQLite and in-memory stores scan exactly. Postgres probes for the
 `vector` extension once at startup and orders by `<=>` when it is present;
 without it the adapter keeps the JSON exact scan and never raises.
 
+Index lifecycle (pgvector only). The stored vector stays JSON text, so the
+index is a partial expression index per embedding dimension:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_memory_embeddings_hnsw_1536
+ON memory_embeddings USING hnsw (("vector"::vector(1536)) vector_cosine_ops)
+WITH (m = 16, ef_construction = 64) WHERE embedding_dim = 1536;
+```
+
+`lares db reindex --index` creates it after the rebuild; the read casts to the
+same `vector(<dim>)`, so the planner can use the index for that dimension and
+model. Knobs:
+
+```bash
+lares db reindex --index                      # HNSW, configured dimension
+lares db reindex --index --index-kind ivfflat --index-lists 200
+```
+
+Index creation runs outside the adapter lock, and `CONCURRENTLY` keeps reads
+available while Postgres builds. A failed or interrupted build leaves an
+invalid index; the next `--index` run drops and rebuilds it. A plain Postgres
+server (no `vector` extension), SQLite, and the in-memory store report
+`mode: json` with `created: false` — they never pretend an ANN index exists.
+
+Rollback is the index alone: `DROP INDEX CONCURRENTLY
+idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`) and stop passing `--index`.
+Vectors, reads, and the other model's rows are untouched.
+
 The chat path is synchronous in the reference. Production should stream tokens
 from the provider and keep memory extraction asynchronous.
 

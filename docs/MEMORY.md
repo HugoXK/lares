@@ -80,6 +80,11 @@ backfill treats a relic as missing when it has no row for the active model.
 `lares db reindex` runs that rebuild explicitly in bounded batches and keeps
 the previous model's rows, so a rollback is immediate (see OPERATIONS).
 
+On a pgvector server `lares db reindex --index` adds an HNSW (or IVFFlat)
+partial index per embedding dimension; the reader casts the stored JSON to the
+same `vector(<dim>)`, so the planner can use it. SQLite and the in-memory store
+stay exact and report `mode: json`.
+
 `retrieve` also enforces `max_chars` and touches selected relics, so recency
 reflects use.
 

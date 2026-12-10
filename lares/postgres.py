@@ -441,6 +441,54 @@ def upsert_sql(
     return statement + f"DO UPDATE SET {updates}"
 
 
+#: pgvector indexes a fixed-dimension vector, so each dimension gets its own
+#: partial index. Pure, so the plan is testable without a server.
+EMBEDDING_INDEX_KINDS = ("hnsw", "ivfflat")
+MAX_EMBEDDING_DIM = 2000
+MAX_IVFFLAT_LISTS = 32768
+
+
+def embedding_index_ddl(
+    dimension: int,
+    *,
+    kind: str = "hnsw",
+    lists: int = 100,
+    concurrent: bool = True,
+) -> Tuple[str, str]:
+    """Validate the knobs and render ``(index_name, ddl)`` for one dimension."""
+
+    name_kind = str(kind or "").strip().lower()
+    if name_kind not in EMBEDDING_INDEX_KINDS:
+        raise ValueError(
+            "embedding index kind must be one of " + ", ".join(EMBEDDING_INDEX_KINDS)
+        )
+    dim = int(dimension)
+    if dim < 1 or dim > MAX_EMBEDDING_DIM:
+        raise ValueError(
+            f"embedding index dimension must be 1..{MAX_EMBEDDING_DIM}, got {dim}"
+        )
+    count = int(lists)
+    if name_kind == "ivfflat" and (count < 1 or count > MAX_IVFFLAT_LISTS):
+        raise ValueError(
+            f"ivfflat lists must be 1..{MAX_IVFFLAT_LISTS}, got {count}"
+        )
+    name = f"idx_memory_embeddings_{name_kind}_{dim}"
+    modifier = "CONCURRENTLY " if concurrent else ""
+    with_clause = (
+        f"WITH (lists = {count}) "
+        if name_kind == "ivfflat"
+        else "WITH (m = 16, ef_construction = 64) "
+    )
+    ddl = (
+        f"CREATE INDEX {modifier}IF NOT EXISTS {name} "
+        f"ON memory_embeddings USING {name_kind} "
+        f"((\"vector\"::vector({dim})) vector_cosine_ops) "
+        f"{with_clause}"
+        f"WHERE embedding_dim = {dim}"
+    )
+    return name, ddl
+
+
 # --------------------------------------------------------------- connection pool
 # #57 P54: one long-lived connection is not safe behind a transaction-mode
 # pooler - it pins the backend to whatever database the pooler picked, and a
@@ -876,6 +924,16 @@ class PostgresRepository(SqliteRepository):
             with self._lease() as connection, connection.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
                 return list(cursor.fetchall())
+
+    def _run_ddl(self, sql: str) -> None:
+        """Run DDL without the adapter lock, so reads keep flowing.
+
+        ``CREATE INDEX CONCURRENTLY`` must not hold the per-process lock for
+        the length of a table build: reads use their own pooled connection.
+        """
+
+        with self._lease() as connection, connection.cursor() as cursor:
+            cursor.execute(sql)
 
     def _schema_table_exists(self) -> bool:
         rows = self._fetchall(
@@ -2405,6 +2463,71 @@ class PostgresRepository(SqliteRepository):
 
         return self._embedding_mode
 
+    def ensure_embedding_index(
+        self,
+        dimension: int,
+        *,
+        kind: str = "hnsw",
+        lists: int = 100,
+        concurrent: bool = True,
+    ) -> Dict[str, Any]:
+        """Create the ANN index for one embedding dimension, or report why not.
+
+        pgvector indexes a fixed-dimension vector, so the JSON text is cast to
+        ``vector(<dim>)`` in a partial index over ``embedding_dim = <dim>``;
+        the read uses the same cast so the planner can pick it. Without the
+        extension this is a no-op that reports ``mode: json``.
+        """
+
+        name, ddl = embedding_index_ddl(
+            dimension, kind=kind, lists=lists, concurrent=concurrent
+        )
+        dim = int(dimension)
+        if self._embedding_mode != "pgvector":
+            return {
+                "mode": "json",
+                "kind": str(kind).lower(),
+                "dimension": dim,
+                "index": None,
+                "created": False,
+                "rebuilt": False,
+                "reason": "pgvector extension is not installed",
+            }
+        existing = self._fetchone(
+            "SELECT i.indisvalid AS valid FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = ?",
+            (name,),
+        )
+        if existing is not None and existing.get("valid"):
+            return {
+                "mode": "pgvector",
+                "kind": str(kind).lower(),
+                "dimension": dim,
+                "index": name,
+                "created": False,
+                "rebuilt": False,
+                "reason": "index already present",
+            }
+        rebuilt = existing is not None
+        if rebuilt:
+            # An invalid index is left behind by a failed concurrent build;
+            # drop it before retrying, or every retry fails the same way.
+            self._run_ddl(
+                f"DROP INDEX {'CONCURRENTLY ' if concurrent else ''}"
+                f"IF EXISTS {name}"
+            )
+        self._run_ddl(ddl)
+        return {
+            "mode": "pgvector",
+            "kind": str(kind).lower(),
+            "dimension": dim,
+            "index": name,
+            "created": True,
+            "rebuilt": rebuilt,
+            "reason": "created",
+        }
+
     def exact_embedding_scan(
         self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]:
@@ -2416,20 +2539,22 @@ class PostgresRepository(SqliteRepository):
             # server without the extension never takes a different route.
             return super().exact_embedding_scan(tenant_id, vector, limit, model=model)
         values = [float(value) for value in vector]
-        # The stored column stays TEXT (a typed vector column needs a
-        # migration and an ADR); the cast makes the existing JSON literal a
-        # vector for the comparison without changing what is stored.
+        # The stored column stays TEXT (a typed column needs a fixed dimension
+        # and a migration); the per-dimension cast matches both the read and
+        # the partial HNSW/IVFFlat index, so the planner can use it without
+        # changing what is stored.
+        dimension = len(values)
         literal = json.dumps(values)
         rows = self._fetchall(
             "SELECT e.memory_id AS memory_id, "
-            "(e.vector::vector <=> ?::vector) AS distance "
+            f"(e.vector::vector({dimension}) <=> ?::vector({dimension})) AS distance "
             "FROM memory_embeddings e "
             "JOIN memories m ON m.id = e.memory_id "
             "WHERE e.tenant_id = ? AND e.model = ? "
             "AND e.embedding_dim = ? "
             "ORDER BY distance ASC, e.memory_id ASC "
             "LIMIT ?",
-            (literal, str(tenant_id), model, len(values), limit),
+            (literal, str(tenant_id), model, dimension, limit),
         )
         return [
             {"memory_id": row["memory_id"], "score": 1.0 - float(row["distance"])}

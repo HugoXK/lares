@@ -123,6 +123,9 @@ Lares — agent-native companions that remember.
 - `--tenant`: with reindex: only re-embed relics in this tenant
 - `--batch`: with reindex: relics per embedding call (default: 32)
 - `--dry-run`: with reindex: report the work that would run, write nothing
+- `--index`: with reindex: also create the ANN index for the embedding dimension
+- `--index-kind`: with --index: pgvector index kind (default: hnsw)
+- `--index-lists`: with --index-kind ivfflat: the lists hint (default: 100)
 - `--json`: print a single JSON document on stdout (check, plan, reindex)
 
 ## lares doctor

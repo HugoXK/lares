@@ -241,6 +241,41 @@ def reindex_embeddings(
     return report
 
 
+def ensure_embedding_index(
+    app: Any,
+    dimension: int,
+    *,
+    kind: str = "hnsw",
+    lists: int = 100,
+    concurrent: bool = True,
+) -> Dict[str, Any]:
+    """Create the ANN index for ``dimension`` through the adapter's port.
+
+    The adapter owns the plan: SQLite and the in-memory store scan exactly and
+    report that, while Postgres creates a pgvector HNSW/IVFFlat partial index
+    when the extension is installed. The report always names the mode and the
+    dimension, so an operator can tell "created" from "this server has no ANN".
+    """
+
+    repo = app.repo
+    ensure = getattr(repo, "ensure_embedding_index", None)
+    if ensure is None:
+        result: Dict[str, Any] = {
+            "mode": "unknown",
+            "kind": str(kind).lower(),
+            "dimension": int(dimension),
+            "index": None,
+            "created": False,
+            "rebuilt": False,
+            "reason": "adapter has no ANN index",
+        }
+    else:
+        result = ensure(dimension, kind=kind, lists=lists, concurrent=concurrent)
+    provider = getattr(app, "embedding_provider", None)
+    result["model"] = getattr(provider, "name", None)
+    return result
+
+
 def _prune(
     app: Any,
     now: float,
