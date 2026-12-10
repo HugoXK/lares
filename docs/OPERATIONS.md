@@ -708,8 +708,10 @@ docker compose --profile postgres --profile worker up
   - `lares_trace_spans_total` — spans recorded, labelled by the bounded span
     name;
   - `lares_trace_dropped_total` — spans or rows dropped by `span_cap`,
-    `size_cap`, `usage_summary`, or `write_failed`; sustained drops mean the
-    trace is losing evidence.
+    `size_cap`, `usage_summary`, `write_failed`, `conversation_erased` (the
+    conversation was erased during the turn), `export_queue` (the exporter's
+    queue was full) or `export_failed` (the export raised); sustained drops
+    mean the trace is losing evidence.
 - Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
   `lares_model_fallback_total`, TTFT p95, disk usage, a rising
   `lares_usage_ledger_failures_total`, and any `lares_budget_rejections_total`
@@ -1055,9 +1057,9 @@ Reads are tenant-scoped and return `404` for another tenant's turn. Retention
 uses the existing `LARES_RETENTION_DAYS` maintenance pass (`traces_pruned` in
 the maintenance report). Tracing adds `lares_trace_spans_total` (labelled by
 span name), `lares_trace_dropped_total` (labelled by `span_cap`, `size_cap`,
-`usage_summary`, `write_failed`, or `export_queue`), and
-`lares_trace_export_failures_total` (labelled by `reason`); alert on
-sustained drops or export failures. DSAR erase removes the subject's traces,
+`usage_summary`, `write_failed`, `conversation_erased`, `export_queue`, or
+`export_failed`), and `lares_trace_export_failures_total` (labelled by
+`reason`); alert on sustained drops or export failures. DSAR erase removes the subject's traces,
 and DSAR export includes a `traces` section with the same ownership rule as
 usage rows.
 

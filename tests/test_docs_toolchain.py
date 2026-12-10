@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -248,6 +249,43 @@ class NavCompletenessTests(unittest.TestCase):
             if not (ROOT / "docs" / target).is_file()
         ]
         self.assertEqual(missing, [])
+
+
+class TraceDropDocTests(unittest.TestCase):
+    def test_both_drop_reason_lists_name_every_reason_the_code_emits(self):
+        # #594: the two lists are what an operator greps, so a reason missing
+        # from either one reads as "this cannot happen". The set comes from the
+        # code (``_drop(...)`` in the tracing store, plus the two label sites
+        # outside it) so a new reason cannot land with its lists untouched.
+        pattern = re.compile(
+            r'(?:_drop\(\s*"([a-z_]+)"'
+            r'|"lares_trace_dropped_total"[\s\S]{0,200}?"reason":\s*"([a-z_]+)")'
+        )
+        source = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in sorted((ROOT / "lares").glob("*.py"))
+        )
+        emitted = {
+            left or right for left, right in pattern.findall(source)
+        }
+        self.assertIn("conversation_erased", emitted)
+        self.assertIn("export_failed", emitted)
+
+        text = (ROOT / "docs" / "OPERATIONS.md").read_text(encoding="utf-8")
+        lists = [
+            match.group(0)
+            for match in re.finditer(
+                r"`lares_trace_dropped_total`[^.]*\.", text, re.DOTALL
+            )
+        ]
+        self.assertEqual(len(lists), 2, "both operator lists must be found")
+        for index, block in enumerate(lists, start=1):
+            for reason in sorted(emitted):
+                self.assertIn(
+                    "`{}`".format(reason),
+                    block,
+                    "drop-reason list {} misses {}".format(index, reason),
+                )
 
 
 class PackagingTests(unittest.TestCase):
