@@ -909,6 +909,7 @@ Docker image, and runs the repository contract against `postgres:16`.
 | [`docs/MCP.md`](MCP.md) | MCP stdio transport, tools, resources, audit |
 | [`docs/SDK.md`](SDK.md) | Python SDK: install, auth, streaming, errors, drift check |
 | [`docs/OPERATIONS.md`](OPERATIONS.md) | configuration, Docker, Postgres, runbook |
+| [`docs/COMPLIANCE.md`](COMPLIANCE.md) | signed safety-policy pack: artifacts, gate, verification |
 | [`docs/COMPANIONBENCH.md`](COMPANIONBENCH.md) | checks, thresholds, judge port |
 | [`docs/ROADMAP.md`](ROADMAP.md) | phases, gates, budget, risks |
 

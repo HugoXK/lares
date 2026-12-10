@@ -2501,6 +2501,43 @@ def _evidence(args: argparse.Namespace) -> int:
         return 1
 
 
+def _compliance(args: argparse.Namespace) -> int:
+    """Build or verify the signed safety-policy pack (#628 P46c-4)."""
+
+    from .compliance import (
+        KNOWN_ARTIFACTS,
+        ArtifactError,
+        build_pack,
+        verify_pack,
+        write_pack,
+    )
+    from .evidence import load_key
+
+    if not getattr(args, "action", None):
+        print("usage: lares compliance {build,verify}", file=sys.stderr)
+        return 2
+    try:
+        if args.action == "build":
+            required = (
+                tuple(name.strip() for name in args.require.split(",") if name.strip())
+                if args.require
+                else tuple(KNOWN_ARTIFACTS)
+            )
+            pack = build_pack(required=required, commit=args.commit)
+            paths = write_pack(args.out, pack, load_key())
+            print(
+                f"wrote {paths['bundle']} and {paths['signature']}: "
+                f"{len(pack['required'])} required artifacts @ {pack['commit']}"
+            )
+            return 0
+        payload = verify_pack(args.directory, commit=args.commit)
+        print(f"verified {len(payload['required'])} artifacts @ {payload['commit']}")
+        return 0
+    except ArtifactError as error:
+        print(f"compliance: {error}", file=sys.stderr)
+        return 1
+
+
 def _memory_why(args: argparse.Namespace) -> int:
     """Print where one memory came from, through the same service method as HTTP.
 
@@ -3486,6 +3523,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     evidence_verify.add_argument("--json", action="store_true")
 
+    compliance_parser = subparsers.add_parser(
+        "compliance",
+        help="signed evidence pack for the shipped safety policy (#628)",
+    )
+    compliance_sub = compliance_parser.add_subparsers(dest="action")
+    compliance_build = compliance_sub.add_parser(
+        "build", help="collect the policy artifacts and sign them"
+    )
+    compliance_build.add_argument("--out", required=True)
+    compliance_build.add_argument(
+        "--require",
+        default=None,
+        help="comma-separated artifacts that must be present (default: all)",
+    )
+    compliance_build.add_argument(
+        "--commit", default=None, help="expected commit (defaults to git HEAD)"
+    )
+    compliance_verify = compliance_sub.add_parser(
+        "verify", help="re-collect the artifacts and check the signature"
+    )
+    compliance_verify.add_argument("directory")
+    compliance_verify.add_argument("--commit", default=None)
+
     audit_mcp_parser = audit_sub.add_parser(
         "mcp", help="tool, tenant, latency, and result count for MCP calls"
     )
@@ -3662,6 +3722,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "evidence":
         return _evidence(args)
+
+    if args.command == "compliance":
+        return _compliance(args)
 
     if args.command == "replay":
         from .replay import replay_fixtures
