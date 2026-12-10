@@ -120,5 +120,22 @@ class CliTests(unittest.TestCase):
         self.assertIn("error:", err)
 
 
+class WiringTests(unittest.TestCase):
+    """`make ci` must run the corpus; the workflow step is Owner-side."""
+
+    def test_make_and_docs_carry_the_security_gate(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "Makefile"), encoding="utf-8") as handle:
+            makefile = handle.read()
+        with open(os.path.join(root, "docs", "SAFETY.md"), encoding="utf-8") as handle:
+            safety = handle.read()
+        self.assertIn("python3 -m lares bench security --redteam", makefile)
+        self.assertIn("bench-security", makefile.split("\nci:", 1)[1].split("\n", 1)[0])
+        # The workflow set is the gate's trust root, so the reason the step is
+        # absent from a pull request has to be stated where the gate is
+        # documented; otherwise the gap reads as an oversight.
+        self.assertIn("Owner-side", safety)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

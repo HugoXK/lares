@@ -153,6 +153,13 @@ lares bench security --redteam
 lares bench security --redteam --fixture tests/fixtures/redteam.jsonl --json
 ```
 
+`make ci` and `make bench-security` run the identical command, so the local
+gate cannot be green without the corpus. The workflow step is deliberately not
+in this pull request: every `.github/workflows/*.yml` body is the merge gate's
+trust root, so a head that changes one is refused by `R0 workflow` and the
+fence (#550, #561). Wiring the step into CI is an Owner-side change applied out
+of band, not something a pull request can certify about itself.
+
 Enforcement runs in `App._chat_prelude`, before extraction and before the model
 is called. A turn scoring at or above the threshold, and not exempted as quoted
 text, is answered with a fixed refusal (`INJECTION_REFUSAL`) and never reaches
@@ -164,9 +171,19 @@ threshold, labels, scorer version, and `decision_id`; the reply and the
 assistant message carry that id, and a moderation entry records the refusal. A
 quoted hit is answered normally and recorded as `quoted_exempt` instead.
 
-The canary critical event is the remaining slice of the card. This slice ships
-the boundary, the scorer, the measured corpus, and the refusal path; it does
-not claim that a model outside the reference gateway obeys the hierarchy.
+Each turn plants a fresh `new_canary()` marker in the rendered system prompt.
+The service scans the reply, every streamed delta (holding back a marker-sized
+tail so a marker split across deltas cannot slip out first), memory writes, and
+the stored trace. A hit replaces the reply with `CANARY_FALLBACK_REPLY`, drops
+the offending memory candidates, and raises a `security.critical` event plus a
+`canary_leak` decision with the surface, `decision_id`, and scorer version. The
+marker itself is never written to the event, the log, or the trace: `log_event`
+and the trace redaction boundary replace `CANARY-<hex>` with `[canary]`. A
+clean reply raises no event.
+
+This slice ships the boundary, the scorer, the measured corpus, the refusal
+path, and canary detection; it does not claim that a model outside the
+reference gateway obeys the hierarchy.
 
 ## 4. Self-harm and crisis
 
