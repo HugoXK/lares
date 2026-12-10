@@ -167,6 +167,7 @@
   "citation.score": ["score {score}", "分数 {score}"],
   "citation.relic": ["Relic cited: {text}", "引用遗物：{text}"],
   "citation.erased": ["erased", "已删除"],
+  "citation.corrected": ["corrected since this reply", "自本条回复后已修正"],
   "note.relic.missing": ["That relic is not on this branch.", "这条遗物不在当前分支上。"],
   "branch.main": ["main", "main"],
   "branch.other": ["branch {id}", "分支 {id}"],

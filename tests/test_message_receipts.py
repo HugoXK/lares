@@ -83,6 +83,24 @@ class MessageReceiptTests(unittest.TestCase):
         self.assertTrue(receipt["erased"])
         self.assertTrue(receipt["candidates"][0]["erased"])
 
+    def test_corrected_memory_points_at_its_successor_instead_of_vanishing(self):
+        # ``correct_memory`` supersedes the cited row, so a reload used to show
+        # the chip as "erased" -- a deletion that never happened -- and gave the
+        # reader nowhere to look. The receipt now carries the successor id.
+        memory_id = self.receipt["candidates"][0]["memory_id"]
+        status, payload = self.app.dispatch(
+            "PATCH", f"/v1/memories/{memory_id}", {"text": "I prefer tea."}, {}
+        )
+        self.assertEqual(status, 200, payload)
+        successor = payload["memory"]["id"]
+        receipt = messages(self.app, self.conversation, True)[-1]["receipt"]
+        candidate = receipt["candidates"][0]
+        self.assertEqual(candidate["corrected_to"], successor)
+        self.assertFalse(candidate["erased"])
+        self.assertFalse(receipt["erased"])
+        self.assertIsNone(candidate["text"])
+        self.assertNotIn("tea over coffee", repr(receipt).lower())
+
     def test_other_tenant_cannot_read_the_conversation(self):
         token = set_principal(
             {"sub": "intruder", "tenant_id": "tenant-b", "roles": ("member",)}

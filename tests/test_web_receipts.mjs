@@ -211,3 +211,20 @@ test("a live candidate stays a button that opens its relic", () => {
   assert.equal(citationIsActionable({ memory_id: "mem_live", text: "Miso by the hearth" }), true);
   assert.equal(typeof button.handlers.get("click")?.[0], "function");
 });
+
+test("a corrected relic keeps a link to its successor instead of reading as erased", () => {
+  /* #626 P18b-3: ``correct_memory`` supersedes the cited row rather than
+     deleting it, so the chip has to say "corrected" and open the body that
+     replaced it. Mislabelling a correction as an erasure is the same lie as
+     resurrecting a forgotten body, only in the other direction. */
+  const record = receiptRecord({
+    candidates: [{ memory_id: "mem_old", text: null, corrected_to: "mem_new" }],
+  });
+  const [citation] = record.citations;
+  assert.equal(citation.corrected_to, "mem_new");
+  assert.equal(citation.erased, false);
+  // No body came back, so the chip is not a citation of its own text...
+  assert.equal(citationIsActionable(citation), false);
+  // ...but it still knows where the correction went.
+  assert.equal(record.citations[0].corrected_to, "mem_new");
+});
