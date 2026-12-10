@@ -2920,6 +2920,14 @@ class PostgresRepository(SqliteRepository):
                             (webhook_stub, webhook_id),
                         )
                     erased["webhook_events"] = len(webhook_ids)
+                    # #612: the one table a subject erase cannot reach is still
+                    # counted, so the marker carries one key per real table.
+                    # ``lar_state`` is keyed by character and has no user column
+                    # (``dsar.ERASE_EXEMPTIONS``), so this zero is structural,
+                    # not a missing count: a non-zero value only becomes possible
+                    # when a sweep names the characters the erase touched, which
+                    # is a different path (G3, #120).
+                    erased["lar_state"] = 0
                     if marker is not None:
                         payload = dict(marker.get("payload") or {})
                         payload["erased"] = erased

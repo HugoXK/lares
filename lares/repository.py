@@ -4042,6 +4042,13 @@ class InMemoryRepository:
             for index in reversed(removed):
                 del self.events[index]
             erased["events"] = len(removed)
+        # #612: the one table a subject erase cannot reach is still counted, so
+        # the marker carries one key per real table. ``lar_state`` is keyed by
+        # character and has no user column (``dsar.ERASE_EXEMPTIONS``), so this
+        # zero is structural, not a missing count: a non-zero value only becomes
+        # possible when a sweep names the characters the erase touched, which is
+        # a different path (G3, #120).
+        erased["lar_state"] = 0
         if marker is not None:
             payload = dict(marker.get("payload") or {})
             payload["erased"] = erased
@@ -7891,6 +7898,14 @@ class SqliteRepository:
                             )
                             webhook_erased += 1
                 erased["webhook_events"] = webhook_erased
+                # #612: the one table a subject erase cannot reach is still
+                # counted, so the marker carries one key per real table.
+                # ``lar_state`` is keyed by character and has no user column
+                # (``dsar.ERASE_EXEMPTIONS``), so this zero is structural, not a
+                # missing count: a non-zero value only becomes possible when a
+                # sweep names the characters the erase touched, which is a
+                # different path (G3, #120).
+                erased["lar_state"] = 0
                 if marker is not None:
                     self._insert_event(marker, erased)
                 self._connection.commit()
