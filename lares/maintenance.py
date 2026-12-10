@@ -120,6 +120,10 @@ def _purge_expired_tombstones(app: Any, now: float) -> int:
     delete = getattr(app.repo, "delete_memory", None)
     if delete is None:
         return 0
+    # The event is the only surviving record of a row that was just destroyed,
+    # so it is written with the delete, not after a batch of them: a crash that
+    # loses the loop must not leave the audit trail behind the data.
+    append = getattr(app.repo, "append_event", None)
     purged = 0
     for memory in app.repo.list_memories(include_all=True):
         if memory.status != "tombstoned":
@@ -133,8 +137,27 @@ def _purge_expired_tombstones(app: Any, now: float) -> int:
             continue
         if age < UNDO_WINDOW_SECONDS:
             continue
-        if delete(memory.id):
-            purged += 1
+        if not delete(memory.id):
+            continue
+        purged += 1
+        if append is None:
+            continue
+        append(
+            {
+                "type": "memory.tombstone_purged",
+                "payload": {
+                    "memory_id": memory.id,
+                    # The owner whose data this was: `list_events(owner_id=...)`,
+                    # the activity feed and DSAR erase all key on it.
+                    "user_id": memory.meta.get("user_id"),
+                    "character_id": memory.meta.get("character_id"),
+                    "deleted_at": deleted_at,
+                    "purged_at": now,
+                },
+                "session_id": None,
+                "created_at": now,
+            }
+        )
     return purged
 
 
