@@ -135,6 +135,13 @@ record.
   frame's payload is capped at 256 KiB of UTF-8 bytes rather than characters,
   and `seq` must be non-negative.
 
+- **SSE resume works across replicas (#625)**: `StreamReplay` writes every
+  frame to `stream_frames` and reads a local miss from it, so a client moved by
+  a load balancer gets the same frames or the same `stream_gap` from a replica
+  that never streamed the turn. A journal failure degrades to the local window
+  instead of failing a live stream. `lares_stream_resumes_total` and
+  `lares_stream_gaps_total` count both outcomes; erase drops the shared rows.
+
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
   `<tenant>.key.shredding`, appends `tenant.key_shredded` with the tenant id and

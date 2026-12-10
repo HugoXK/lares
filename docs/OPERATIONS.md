@@ -656,6 +656,12 @@ docker compose --profile postgres --profile worker up
   - `lares_request_errors_total{route,status_class="4xx|5xx"}` — failed
     requests by route class. The `method` label is also bounded to the known
     HTTP verbs (`other` otherwise), so neither label is caller-mintable.
+- Stream resume series (`#625`):
+  - `lares_stream_resumes_total` — resume requests answered by the local or
+    shared replay window;
+  - `lares_stream_gaps_total` — resumes answered with `stream_gap` because the
+    frames were evicted or trimmed; the reply itself is still fetchable from
+    the conversation messages route, so this is a UX counter, not data loss.
 - Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
   - `lares_tokens_total` — prompt/completion tokens, labelled `kind` and
     `model`; `model` is bounded to the price book's keys and any unpriced
@@ -851,6 +857,16 @@ different Context`. That is a `contextvars` limitation of the suspend/resume
 machinery, not usage accounting: the attempt is still recorded, as an
 `estimated` row with `status = error`, so its spend shows up as an estimate
 rather than being silently dropped or billed to another call.
+
+SSE resume (`Last-Event-ID`) works across replicas. The writer keeps a local
+window and also writes every frame to `stream_frames`; a replica that never saw
+the turn reads it from there and returns the same frames or the same
+`stream_gap`. The shared copy applies the same TTL and per-turn cap, pruning on
+write, so a gap is a gap on every replica rather than one process disagreeing
+with another. A journal write never fails a live stream: the local window still
+serves the frame, and the next cross-replica resume reports the truth (404 for
+an unknown turn, `stream_gap` for an evicted one). Erasing a subject removes
+their frames in the same operation because a frame carries the reply text.
 
 Ledger writes are best-effort: a database error increments
 `lares_usage_ledger_failures_total` and never fails the user's turn. Reports
