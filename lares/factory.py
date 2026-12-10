@@ -10,7 +10,7 @@ import logging
 from typing import Optional
 
 from .age import AgeGate, load_matrix
-from .atrest import SealedMessages, build_at_rest
+from .atrest import SealedMemories, SealedMessages, build_at_rest
 from .budget import BudgetGuard
 from .config import Config
 from .embeddings import build_provider
@@ -60,7 +60,12 @@ def build_repository(
     # including a branch copy or a DSAR export added later -- sees plaintext
     # and stores ciphertext (P46b-2a).
     at_rest = build_at_rest(config, metrics=metrics)
-    return SealedMessages(repository, at_rest) if at_rest.enabled else repository
+    if not at_rest.enabled:
+        return repository
+    # Compose instead of merging: each wrapper owns one table and delegates the
+    # rest, so a later slice for trace payloads is another wrapper, not a
+    # rewrite of this one.
+    return SealedMemories(SealedMessages(repository, at_rest), at_rest)
 
 
 def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -> App:

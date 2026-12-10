@@ -35,7 +35,11 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
-
+- **Memory text is sealed at rest too (#622)**: `SealedMemories` seals
+  `memories.text` on save and update, and opens it in `get_memory` and
+  `list_memories`, under the tenant of the memory's character path (the rule
+  the adapters already use to attribute a row). It composes with the message
+  wrapper, so a turn round-trips through both and the stored column is a frame.
 - **Message text is sealed at rest (#622)**: with `LARES_AT_REST=seal` and
   `LARES_CIPHER=aead`, `SealedMessages` wraps the repository, writes
   `messages.text` through the AEAD adapter, and opens it on read for every
