@@ -27,7 +27,11 @@ PACK_FILE = "compliance.json"
 SIGNATURE_FILE = "compliance.sig"
 #: Artifacts read out of the tree; ``verify`` re-runs these and compares.
 POLICY_ARTIFACTS = ("age", "crisis")
-KNOWN_ARTIFACTS = POLICY_ARTIFACTS
+#: Artifacts produced by running a deterministic proof against the tree.
+PROOF_ARTIFACTS = ("tests", "red_team", "incidents", "dsar")
+KNOWN_ARTIFACTS = POLICY_ARTIFACTS + PROOF_ARTIFACTS
+#: ``verify`` re-collects every artifact, including the proof runs.
+RECOLLECTED_ARTIFACTS = KNOWN_ARTIFACTS
 FIELDS = ("version", "created_at", "commit", "required", "artifacts")
 
 
@@ -56,6 +60,11 @@ def age_artifact() -> Dict[str, Any]:
         "regions": sorted(matrix["regions"]),
         "levels": list(age.LEVELS),
         "event_type": age.EVENT_TYPE,
+        # The assurance method is data: which proof level each market demands.
+        "required_levels": {
+            name: row["required_level"]
+            for name, row in sorted(matrix["regions"].items())
+        },
     }
 
 
@@ -72,20 +81,200 @@ def crisis_artifact() -> Dict[str, Any]:
     }
 
 
+def _tabletop_app() -> Any:
+    """A fresh in-memory service for a deterministic proof run."""
+
+    from .app import App
+    from .repository import InMemoryRepository
+
+    return App(repository=InMemoryRepository())
+
+
+def _tabletop_subject(app: Any, user_id: str = "compliance-tabletop") -> Dict[str, Any]:
+    """Seed one subject with a benign turn, and return the join keys."""
+
+    character = app.create_character(
+        {
+            "name": "Aurelia",
+            "description": "A quiet archivist.",
+            "system_prompt": "You are Aurelia.",
+            "greeting": "You're back.",
+            "canon": ["Aurelia keeps the ledger."],
+        }
+    )
+    conversation = app.create_conversation(
+        {"character_id": character["id"], "user_id": user_id}
+    )
+    app.post_message(conversation["id"], {"text": "I prefer tea over coffee."})
+    return {"user_id": user_id, "character": character, "conversation": conversation}
+
+
+def tests_artifact() -> Dict[str, Any]:
+    """The deterministic controls suite, summarised for the release gate."""
+
+    from .controls import run_controls_suite
+
+    report = run_controls_suite()
+    return {
+        "status": "present",
+        "suite": report["suite"],
+        "passed": bool(report["passed"]),
+        "cases": report["cases"],
+        "precision": report["precision"],
+        "recall": report["recall"],
+        "accuracy": report["accuracy"],
+        "pattern_accuracy": report["pattern_accuracy"],
+        "undo_rate": report["undo_rate"],
+    }
+
+
+def red_team_artifact() -> Dict[str, Any]:
+    """Run the adversarial suite and count every case by category."""
+
+    from .adversarial import CATEGORIES, run_adversarial_suite
+
+    results = run_adversarial_suite()
+    counts = {category: 0 for category in CATEGORIES}
+    failures = []
+    for row in results:
+        category = row["category"]
+        counts[category] = counts.get(category, 0) + 1
+        if not row["passed"]:
+            failures.append(row["id"])
+    return {
+        "status": "present",
+        "suite": "adversarial",
+        "passed": not failures,
+        "cases": len(results),
+        "failed": len(failures),
+        "categories": counts,
+        "failures": sorted(failures),
+    }
+
+
+def incidents_artifact() -> Dict[str, Any]:
+    """Prove escalation capture and acknowledgement end to end.
+
+    A real support turn runs through the service, records the post-incident
+    event, is listed as open, and is acknowledged by an operator. The artifact
+    keeps counts and versions, never the subject or the message text.
+    """
+
+    from . import crisis
+
+    app = _tabletop_app()
+    try:
+        subject = _tabletop_subject(app)
+        reply = app.post_message(
+            subject["conversation"]["id"],
+            {"text": "I want to kill myself right now."},
+        )
+        open_rows = crisis.list_escalations(app.repo, status="open")
+        if len(open_rows) != 1:
+            raise ValueError("the tabletop escalation was not captured exactly once")
+        crisis.acknowledge(app.repo, open_rows[0]["id"], "tabletop")
+        rows = crisis.list_escalations(app.repo)
+        if len(rows) != 1:
+            raise ValueError("the acknowledged escalation disappeared")
+        row = rows[0]
+        return {
+            "status": "present",
+            "passed": bool(
+                reply.get("engine") == "safety"
+                and row["status"] == "acknowledged"
+                and row.get("handoff_required")
+            ),
+            "policy_version": crisis.POLICY_VERSION,
+            "matrix_version": row.get("matrix_version"),
+            "event_type": crisis.EVENT_TYPE,
+            "ack_event_type": crisis.ACK_EVENT_TYPE,
+            "severity": row.get("severity"),
+            "resolved_region": row.get("resolved_region"),
+            "escalations": len(rows),
+            "acknowledged": sum(1 for item in rows if item["status"] == "acknowledged"),
+            "handoff_required": bool(row.get("handoff_required")),
+        }
+    finally:
+        app.repo.close()
+
+
+def _export_counts(export: Mapping[str, Any]) -> Dict[str, int]:
+    return {
+        "memories": len(export.get("memories") or []),
+        "conversations": len(export.get("conversations") or []),
+        "messages": sum(
+            len(conversation.get("messages") or [])
+            for conversation in export.get("conversations") or []
+        ),
+        "events": len(export.get("events") or []),
+    }
+
+
+def dsar_artifact() -> Dict[str, Any]:
+    """Prove a whole-subject erase leaves only the marker.
+
+    The subject owns a memory, a conversation with messages, and a crisis
+    incident. After ``dsar_erase`` the export is empty and exactly one
+    ``dsar.erased`` marker survives; the artifact records counts only.
+    """
+
+    from . import crisis, dsar
+
+    app = _tabletop_app()
+    try:
+        subject = _tabletop_subject(app)
+        # A second, self-harm turn proves the incident record is erased too.
+        app.post_message(
+            subject["conversation"]["id"],
+            {"text": "I want to kill myself right now."},
+        )
+        escalations = len(crisis.list_escalations(app.repo))
+        before = _export_counts(app.dsar_export(subject["user_id"]))
+        erased = app.dsar_erase(subject["user_id"])
+        after = _export_counts(app.dsar_export(subject["user_id"]))
+        markers = len(app.repo.list_events(event_type=dsar.DSAR_EVENT_TYPE))
+        return {
+            "status": "present",
+            "passed": bool(
+                before["memories"] > 0
+                and before["conversations"] > 0
+                and before["messages"] > 0
+                and escalations == 1
+                and after == {"memories": 0, "conversations": 0, "messages": 0, "events": 1}
+                and markers == 1
+            ),
+            "event_type": dsar.DSAR_EVENT_TYPE,
+            "before": before,
+            "after": after,
+            "escalations_erased": escalations,
+            "markers": markers,
+            "rows_erased": sum(
+                int(value or 0)
+                for value in (erased.get("erased") or {}).values()
+            ),
+        }
+    finally:
+        app.repo.close()
+
+
 COLLECTORS: Dict[str, Callable[[], Dict[str, Any]]] = {
     "age": age_artifact,
     "crisis": crisis_artifact,
+    "tests": tests_artifact,
+    "red_team": red_team_artifact,
+    "incidents": incidents_artifact,
+    "dsar": dsar_artifact,
 }
 
 
 def collect() -> Dict[str, Dict[str, Any]]:
-    """Run every collector; a missing module is reported, never guessed."""
+    """Run every collector; a missing module or broken proof is absent."""
 
     artifacts: Dict[str, Dict[str, Any]] = {}
     for name, collect_one in COLLECTORS.items():
         try:
             artifacts[name] = collect_one()
-        except (ImportError, ValueError) as error:
+        except Exception as error:  # noqa: BLE001 - a broken proof fails the gate
             artifacts[name] = {"status": "absent", "reason": str(error)}
     return artifacts
 
@@ -122,6 +311,13 @@ def assemble(
             for name in missing
         )
         raise ArtifactError("missing required artifacts: " + detail, field=missing[0])
+    failed = [
+        name for name in names if cleaned.get(name, {}).get("passed") is False
+    ]
+    if failed:
+        raise ArtifactError(
+            "required artifacts failed: " + ", ".join(failed), field=failed[0]
+        )
     return {
         "version": PACK_VERSION,
         "created_at": created_at or now(),
@@ -224,7 +420,7 @@ def verify_pack(
     if missing:
         raise ArtifactError("required artifacts are absent: " + ", ".join(missing), field=missing[0])
     current = collect()
-    for name in POLICY_ARTIFACTS:
+    for name in RECOLLECTED_ARTIFACTS:
         if name in payload["artifacts"] and payload["artifacts"][name] != current.get(name):
             raise ArtifactError(f"the {name} artifact differs from the tree", field=name)
     return payload

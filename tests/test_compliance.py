@@ -22,6 +22,10 @@ from lares.compliance import (
     assemble,
     build_pack,
     collect,
+    dsar_artifact,
+    incidents_artifact,
+    red_team_artifact,
+    tests_artifact,
     verify_pack,
     write_pack,
 )
@@ -156,6 +160,71 @@ class GateTests(unittest.TestCase):
         pack = build_pack(required=("age",), commit=COMMIT)
         self.assertEqual(pack["required"], ["age"])
         self.assertEqual(pack["artifacts"]["age"]["status"], "present")
+
+    def test_a_failed_proof_fails_the_gate(self):
+        artifact = {"status": "present", "passed": False}
+        with self.assertRaises(ArtifactError) as caught:
+            assemble({"tests": artifact}, required=("tests",), commit=COMMIT)
+        self.assertEqual(caught.exception.field, "tests")
+
+
+class ProofArtifactTests(unittest.TestCase):
+    def test_the_age_artifact_names_each_region_method(self):
+        row = age_artifact()
+        self.assertEqual(sorted(row["required_levels"]), row["regions"])
+        self.assertTrue(
+            set(row["required_levels"].values())
+            <= {"none", "self_declared", "document", "vendor"}
+        )
+
+    def test_the_tests_artifact_records_the_controls_result(self):
+        row = tests_artifact()
+        self.assertEqual(row["status"], "present")
+        self.assertEqual(row["suite"], "controls")
+        self.assertGreater(row["cases"], 0)
+        self.assertTrue(row["passed"])
+
+    def test_the_red_team_artifact_covers_every_case(self):
+        row = red_team_artifact()
+        self.assertEqual(row["status"], "present")
+        self.assertGreater(row["cases"], 0)
+        self.assertEqual(sum(row["categories"].values()), row["cases"])
+        self.assertEqual(row["failed"], len(row["failures"]))
+        self.assertTrue(row["passed"])
+
+    def test_the_incidents_artifact_captures_and_acknowledges(self):
+        row = incidents_artifact()
+        self.assertEqual(row["status"], "present")
+        self.assertTrue(row["passed"])
+        self.assertEqual(row["escalations"], 1)
+        self.assertEqual(row["acknowledged"], 1)
+        self.assertTrue(row["handoff_required"])
+        self.assertEqual(row["severity"], "imminent")
+        self.assertNotIn("compliance-tabletop", json.dumps(row))
+
+    def test_the_dsar_artifact_proves_erasure(self):
+        row = dsar_artifact()
+        self.assertEqual(row["status"], "present")
+        self.assertTrue(row["passed"])
+        self.assertGreater(row["before"]["memories"], 0)
+        self.assertGreater(row["before"]["messages"], 0)
+        self.assertEqual(row["after"]["memories"], 0)
+        self.assertEqual(row["after"]["conversations"], 0)
+        self.assertEqual(row["after"]["messages"], 0)
+        self.assertEqual(row["escalations_erased"], 1)
+        self.assertEqual(row["markers"], 1)
+        self.assertNotIn("compliance-tabletop", json.dumps(row))
+
+    def test_verify_recollects_a_proof_artifact(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.dict(os.environ, {KEY_ENV: KEY}):
+            tampered = {**tests_artifact(), "cases": 0}
+            pack = assemble({"tests": tampered}, required=("tests",), commit=COMMIT)
+            write_pack(tmp.name, pack, bytes.fromhex(KEY))
+            with self.assertRaises(ArtifactError) as caught:
+                verify_pack(tmp.name, commit=COMMIT)
+        self.assertEqual(caught.exception.field, "tests")
 
 
 if __name__ == "__main__":
