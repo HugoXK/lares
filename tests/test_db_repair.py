@@ -12,6 +12,7 @@ from unittest.mock import patch
 from lares import cli
 from lares.migrations import (
     MIGRATION_STEPS,
+    POSTGRES_MIGRATION_STEPS,
     apply_schema_repair,
     migration_checksum,
     migration_location,
@@ -275,14 +276,24 @@ class PostgresRepairContractTests(unittest.TestCase):
         original = repository.recorded_migrations()
         self.assertTrue(original)
         try:
+            # Postgres hashes its own SQL text, so the expected digest must come
+            # from ``POSTGRES_MIGRATION_STEPS``: with the SQLite ladder the plan
+            # reports stale checksums for versions ``db migrate`` had just called
+            # ``ok`` (#8).
+            plan = schema_repair_plan(repository, POSTGRES_MIGRATION_STEPS)
+            self.assertEqual(plan["drift"], [])
+            self.assertFalse(plan["unrepairable"])
+
             repository._execute(
                 "DELETE FROM schema_migrations WHERE version = %s", (version,)
             )
-            plan = schema_repair_plan(repository)
+            plan = schema_repair_plan(repository, POSTGRES_MIGRATION_STEPS)
             finding = [item for item in plan["drift"] if item["version"] == version][0]
             self.assertEqual(finding["kind"], "missing_row")
             self.assertTrue(finding["repairable"])
-            result = apply_schema_repair(repository, plan)
+            result = apply_schema_repair(
+                repository, plan, steps_map=POSTGRES_MIGRATION_STEPS
+            )
             self.assertEqual(result["after"]["drift"], [])
         finally:
             repository._execute(
