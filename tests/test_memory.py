@@ -1,7 +1,12 @@
+import os
 import unittest
+from unittest import mock
 
 from lares.embeddings import DeterministicEmbedder
 from lares.memory import (
+    SCOPE_ORDER,
+    SCOPE_WEIGHTS,
+    SCOPE_WEIGHTS_ENV,
     Memory,
     admit_write,
     decay,
@@ -11,6 +16,7 @@ from lares.memory import (
     rank_candidates,
     recency,
     relevance,
+    resolve_scope_weights,
     retrieve,
     retrieve_with_candidates,
     rollback,
@@ -785,3 +791,67 @@ class RetrievalConflictWiringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScopeWeightConfigTests(unittest.TestCase):
+    """#618: the resolution order is a product default an operator may tune."""
+
+    def test_the_defaults_are_the_ones_the_card_pins(self):
+        with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: ""}):
+            self.assertEqual(resolve_scope_weights(), dict(SCOPE_WEIGHTS))
+        self.assertEqual(
+            [SCOPE_WEIGHTS[scope] for scope in SCOPE_ORDER],
+            [1.0, 1.0, 0.8, 0.6],
+        )
+
+    def test_the_environment_merges_over_the_defaults_and_an_explicit_map_wins(self):
+        with mock.patch.dict(
+            os.environ, {SCOPE_WEIGHTS_ENV: '{"world": 1.0, "character": 0.1}'}
+        ):
+            weights = resolve_scope_weights()
+            self.assertEqual((weights["world"], weights["character"]), (1.0, 0.1))
+            self.assertEqual(weights["user_profile"], SCOPE_WEIGHTS["user_profile"])
+            self.assertEqual(resolve_scope_weights({"world": 0.2})["world"], 0.2)
+
+    def test_a_bad_key_or_weight_refuses_to_start(self):
+        cases = (
+            ('{"worldwide": 0.5}', "unknown scope"),
+            ('{"world": 0}', "0 < w <= 1"),
+            ('{"world": 1.5}', "0 < w <= 1"),
+            ('{"world": -0.1}', "0 < w <= 1"),
+            ('{"world": true}', "must be a number"),
+            ('{"world": "high"}', "must be a number"),
+            ("{", "not valid JSON"),
+            ("[0.5]", "JSON object"),
+        )
+        for text, message in cases:
+            with self.subTest(text=text):
+                with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: text}):
+                    with self.assertRaises(ValueError) as caught:
+                        resolve_scope_weights()
+                self.assertIn(message, str(caught.exception))
+
+    def test_the_tuned_weight_is_reported_and_the_one_ranking_uses(self):
+        relics = [
+            Memory(
+                id=memory_id,
+                kind="fact",
+                text="Lives in Paris",
+                created_at=NOW,
+                meta={"scope": scope, "scope_id": scope},
+            )
+            for memory_id, scope in (("m_char", "character"), ("m_world", "world"))
+        ]
+        default = rank_candidates(relics, "Lives in Paris", NOW, k=5)
+        self.assertEqual([row["memory_id"] for row in default], ["m_char", "m_world"])
+        tuned = rank_candidates(
+            relics,
+            "Lives in Paris",
+            NOW,
+            k=5,
+            scope_weights={"character": 0.1, "world": 1.0},
+        )
+        self.assertEqual([row["memory_id"] for row in tuned], ["m_world", "m_char"])
+        self.assertEqual(
+            [row["scope_weight"] for row in tuned], [1.0, 0.1]
+        )

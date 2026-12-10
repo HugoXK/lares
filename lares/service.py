@@ -126,6 +126,7 @@ from .memory import (
     DEFAULT_HALF_LIFE,
     KINDS,
     MAX_CANDIDATE_TEXT,
+    SCOPE_WEIGHTS_ENV,
     SCOPES,
     Memory,
     WriteDecision,
@@ -138,6 +139,7 @@ from .memory import (
     new_memory,
     plan_writes,
     resolve_candidate_text,
+    resolve_scope_weights,
     retrieve_with_candidates,
     rollback,
     shared_scope_ids,
@@ -799,6 +801,7 @@ class App:
         require_api_keys: Optional[bool] = None,
         residency: Optional[ResidencyPolicy] = None,
         age_gate: Optional[Any] = None,
+        scope_weights: Optional[Mapping[str, float]] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -816,6 +819,16 @@ class App:
         # read from configuration today; swapping in a stored tenant row is a
         # constructor change, not a route change.
         self.residency = residency or ResidencyPolicy.from_env()
+        # #618: the retrieval order is a product default an operator may tune.
+        # Validated here so a bad value refuses to start, and re-read per
+        # retrieval when the operator passed no explicit mapping: the card's
+        # contract is that LARES_SCOPE_WEIGHTS takes effect for readers that do
+        # not pin it, and a process that never re-reads would contradict it.
+        self.scope_weights = resolve_scope_weights(scope_weights)
+        self._scope_weights_fixed = scope_weights is not None
+        self._scope_weights_raw = (
+            None if self._scope_weights_fixed else os.environ.get(SCOPE_WEIGHTS_ENV)
+        )
         # Bulk/undo confirmations are signed even when the deployment runs
         # without auth (local dev): an unauthenticated operator must not be able
         # to forge a "confirmed" bulk delete by editing the request body.
@@ -1205,6 +1218,22 @@ class App:
     @_observe_latency(
         "lares_retrieval_latency_seconds", RETRIEVAL_LATENCY_BUCKETS
     )
+    def _retrieval_scope_weights(self) -> Dict[str, float]:
+        """The weights this retrieval ranks with.
+
+        An explicit constructor mapping (or an unset/changed variable) is
+        resolved without re-parsing the environment on every call: the raw
+        string is compared first, so the hot path costs one comparison.
+        """
+
+        if self._scope_weights_fixed:
+            return self.scope_weights
+        raw = os.environ.get(SCOPE_WEIGHTS_ENV)
+        if raw != self._scope_weights_raw:
+            self.scope_weights = resolve_scope_weights()
+            self._scope_weights_raw = raw
+        return self.scope_weights
+
     def _retrieve_memories(
         self,
         character_id: str,
@@ -1345,6 +1374,7 @@ class App:
                 user_id=user_id,
                 shared_ids=shared_ids,
                 pool_out=pool_out,
+                scope_weights=self._retrieval_scope_weights(),
                 # P15a-1: the prompt path fuses BM25, dense and quality by
                 # RRF. The pure `retrieve*` defaults stay on the legacy
                 # arithmetic so parity replays keep their exact order.
@@ -2403,6 +2433,7 @@ class App:
             user_id=user_id,
             shared_ids=shared_ids,
             fusion=True,
+            scope_weights=self._retrieval_scope_weights(),
         )
         return {
             "as_of": instant,
