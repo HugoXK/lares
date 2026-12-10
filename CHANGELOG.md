@@ -86,6 +86,11 @@ record.
   operator page. The versioned matrix now carries a per-region `teen_quiet`
   night window that `policy_for` hands to `Policy`, so a stricter market cannot
   be narrowed by a request.
+- **Crisis replies carry regional resources (#628)**: a self-harm turn is
+  routed once to `support` or `imminent`; the fixed reply appends the region's
+  helplines from `lares/policies/crisis_matrix.json` and falls back to the
+  international directory rather than another market's number. The matrix is
+  versioned, so a reply can be tied to the data that produced it.
 
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as

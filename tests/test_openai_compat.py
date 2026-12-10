@@ -515,7 +515,8 @@ class CompatDispatchTests(unittest.TestCase):
             for frame in chunks
             if frame.get("choices")
         )
-        self.assertEqual(content, SUPPORT_REPLY)
+        self.assertTrue(content.startswith(SUPPORT_REPLY))
+        self.assertIn("988", content)
         self.assertEqual(recorder.calls, [])
         self.assertEqual(handle.meta["engine"], "safety")
         messages = app.repo.list_messages(conversation["id"])
