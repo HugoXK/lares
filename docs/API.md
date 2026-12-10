@@ -28,7 +28,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/health` | liveness, version, counts |
-| GET | `/ready` | readiness (repository check) |
+| GET | `/ready` | readiness: `ready`/`degraded` with repository, keyring, cipher, extraction, outbox and mode checks |
 | GET | `/metrics` | Prometheus text exposition |
 | GET | `/openapi.json` | OpenAPI 3 document |
 | POST | `/v1/auth/session` | exchange an authenticated principal for a signed token |
@@ -44,7 +44,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/conversations` | list conversations; `character_id=` |
 | POST | `/v1/conversations` | start a conversation |
 | GET | `/v1/conversations/:id` | conversation summary |
-| GET | `/v1/conversations/:id/messages` | message history |
+| GET | `/v1/conversations/:id/messages` | message history; `receipts=1` attaches the retrieval receipt behind each assistant turn |
 | POST | `/v1/conversations/:id/messages` | memory-grounded reply + extraction |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat completion (streaming optional) |
 | POST | `/v1/conversations/:id/regenerate` | regenerate the last assistant reply |
@@ -126,6 +126,28 @@ curl -s -X POST http://127.0.0.1:8787/v1/retrieve \
 read-only: it records no moderation log. `action` is `allow`, `support`
 (self-harm: answer with resources instead of roleplay) or `block`, and
 `allowed` is `action == "allow"`.
+
+### Message receipts
+
+`GET /v1/conversations/:id/messages?receipts=1` attaches a compact `receipt`
+to each assistant message whose turn recorded a retrieval snapshot; it is
+opt-in and omitted when no snapshot exists (for example, the greeting).
+
+```json
+{"turn_id":"conv_...:2","trace_id":"...","prompt_hash":"...","erased":false,
+ "candidates":[{"memory_id":"mem_...","kind":"preference","branch_id":"main",
+   "source_turn":1,"score":0.71,"components":{"jaccard":0.5,"dense":0.0},
+   "matched_terms":["tea"],"reason":"...","text":"I prefer jasmine tea.",
+   "text_truncated":false,"erased":false}]}
+```
+
+Only the selected candidates are included, capped at 32. The snapshot and trace
+are read in one bounded, tenant-scoped batch per page (no N+1). The body is
+resolved from the live relic and is **not** copied into the message row: once a
+relic is deleted, tombstoned or no longer active its candidate reports `erased:
+true` and `text: null`, and the receipt flag says a cited relic is gone. This is
+the evidence `GET /v1/turns/:id/retrieval` returns, joined into the transcript
+so a reload keeps the citations the live reply carried.
 
 Every response may carry `X-Lares-Trace-Id`; a valid inbound 32-hex value
 becomes the request trace id (with a fresh span) and is echoed, and the turn
@@ -327,6 +349,33 @@ session. The endpoint is not an anonymous login form.
 - `GET /v1/admin/stats` and `GET /v1/moderation/logs` require the `admin` role.
 - `GET /v1/events` requires `session_id` (tenant-checked) or the `admin` role;
   the `auth.session.issued` class is operator-only.
+
+### Data residency
+
+`LARES_TENANT_REGIONS` pins tenants to a region with a JSON object, for example
+`{"t1": "eu", "t2": "us"}`. A tenant with no entry is unpinned. The pin is
+enforced on the one route that carries conversation text,
+`POST /v1/conversations/:id/messages`:
+
+```bash
+# t1 is pinned to us: this is refused with 403 residency_mismatch
+curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_1/messages \
+  -H 'Authorization: Bearer <token>' \
+  -H 'X-Lares-Region: eu' \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"hello"}'
+```
+
+- A request that omits `X-Lares-Region` is allowed, so existing clients are not
+  forced to add a header.
+- A declared region is lowercased and trimmed; an invalid token is
+  `400 invalid_region`.
+- A declared region that differs from the pin is `403 residency_mismatch`, and
+  no message row is written. The refusal appends one `residency.rejected` event
+  with the tenant and declared region; it does not copy the message text.
+- The pin source is configuration in this build. There is no `tenants` table
+  yet; a database-backed region source is a follow-up on #49 and must keep the
+  same `assert_region` seam.
 
 ## Pagination
 
@@ -714,7 +763,9 @@ before parsing JSON.
 | Event | Meaning |
 | --- | --- |
 | `admin.job.replayed` | An operator replayed a dead job. An audit row, never delivered. |
+| `admin.flag.changed` | An operator changed a feature flag. An audit row, never delivered. |
 | `admin.moderation.resolved` | An operator resolved a moderation item. An audit row, never delivered. |
+| `age_gate` | An age gate decision. An audit row, never delivered. |
 | `age_verification` | Age verification completed or failed. |
 | `auth.session.issued` | An authenticated session token was issued. |
 | `billing.coins` | A coin purchase was recorded. |
@@ -747,6 +798,7 @@ before parsing JSON.
 | `message.assistant` | An assistant message was generated. |
 | `message.regenerated` | An assistant message was regenerated. |
 | `message.user` | A user message was accepted. |
+| `residency.rejected` | An explicit cross-region write was refused. |
 
 Subscription patterns are `*`, an exact event name, or a prefix ending in
 `.*` (for example `memory.*`). Endpoints registered before the SSRF guard

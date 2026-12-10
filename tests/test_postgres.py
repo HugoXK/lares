@@ -152,7 +152,7 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
             expected.append((memory_id, dot / norm))
         expected.sort(key=lambda item: (-item[1], item[0]))
 
-        ranked = self.repo.exact_embedding_scan("default", query, 6)
+        ranked = self.repo.exact_embedding_scan("default", query, 6, model="model-a")
         self.assertEqual([row["memory_id"] for row in ranked], [m for m, _ in expected])
         for row, (_, score) in zip(ranked, expected):
             self.assertAlmostEqual(row["score"], score, places=6)

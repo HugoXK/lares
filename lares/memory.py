@@ -8,7 +8,9 @@ scoring deterministic and dependency-free so it can be replayed.
 from __future__ import annotations
 
 import copy
+import json
 import math
+import os
 import re
 import time
 import uuid
@@ -43,10 +45,67 @@ SCOPES = ("user_profile", "character", "conversation", "world")
 SCOPE_ORDER = ("conversation", "character", "user_profile", "world")
 SCOPE_WEIGHTS = {
     "conversation": 1.0,
-    "character": 0.9,
+    "character": 1.0,
     "user_profile": 0.8,
     "world": 0.6,
 }
+
+# The operator knob for the order (#618), read once at construction: a weight
+# that could change mid-request would make the reported ranking unreproducible.
+SCOPE_WEIGHTS_ENV = "LARES_SCOPE_WEIGHTS"
+SOURCE_ENV = SCOPE_WEIGHTS_ENV
+
+
+def resolve_scope_weights(
+    override: Optional[Mapping[str, float]] = None,
+    source: Optional[str] = None,
+) -> Dict[str, float]:
+    """``SCOPE_WEIGHTS`` overlaid by an operator mapping, validated here rather
+    than at ranking time so a typo refuses to start instead of quietly ranking
+    with the defaults.
+
+    ``source`` names the mapping in the error text: the same validation guards
+    an environment read, an ``App(scope_weights=...)`` argument and a direct
+    ``rank_candidates`` call, and an operator log should say which one was
+    wrong.
+    """
+
+    weights = dict(SCOPE_WEIGHTS)
+    if override is None:
+        source = SOURCE_ENV
+        text = os.environ.get(SOURCE_ENV)
+        if not text or not text.strip():
+            return weights
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "%s is not valid JSON: %s" % (SOURCE_ENV, exc.msg)
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                "%s must be a JSON object of scope -> weight" % SOURCE_ENV
+            )
+        override = parsed
+    if source is None:
+        source = "scope weights"
+    if not isinstance(override, Mapping):
+        raise ValueError("scope weights must be a mapping of scope -> weight")
+    for name, weight in override.items():
+        if name not in SCOPES:
+            raise ValueError(
+                "unknown scope %r in %s (known: %s)"
+                % (name, source, ", ".join(SCOPES))
+            )
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+            raise ValueError("weight for scope %r must be a number" % name)
+        if not 0 < float(weight) <= 1:
+            raise ValueError(
+                "weight for scope %r in %s must satisfy 0 < w <= 1, got %r"
+                % (name, source, weight)
+            )
+        weights[name] = float(weight)
+    return weights
 
 # The undo journal lives in the record's existing ``meta`` field (#300), so a
 # write can be reversed inside a bounded window without a new column: it keeps
@@ -657,6 +716,150 @@ def score_components(
     return components
 
 
+# P15a-1: Okapi BM25 and reciprocal-rank fusion. The constants are part of the
+# receipt: a stored citation names the fusion it was ranked under, so a later
+# tuning change is visible instead of silently rewriting history.
+BM25_K1 = 1.2
+BM25_B = 0.75
+RRF_K = 60
+# ``quality`` carries the non-lexical signals (importance, recency, trust and
+# scope); lexical and dense carry the two relevance views. Weighting quality
+# lower keeps RRF from counting the same overlap twice, because the legacy
+# composite already folds relevance in through Jaccard.
+FUSION_WEIGHTS = {"quality": 0.3, "lexical": 1.0, "dense": 1.0}
+FUSION_VERSION = "rrf-1"
+
+
+def bm25_scores(
+    documents: Mapping[str, Sequence[str]],
+    query_tokens: Iterable[str],
+    *,
+    k1: float = BM25_K1,
+    b: float = BM25_B,
+) -> Dict[str, float]:
+    """Okapi BM25 over the turn's own pool.
+
+    Document frequencies come from the pool this reader may see, so idf never
+    counts another tenant's relics. A token in no document scores zero; the
+    caller ranks only positive rows, so no spurious lexical rank is created.
+    """
+
+    terms = {token for token in query_tokens if token}
+    if not terms or not documents:
+        return {memory_id: 0.0 for memory_id in documents}
+    total = len(documents)
+    lengths = {memory_id: len(doc) for memory_id, doc in documents.items()}
+    average = (sum(lengths.values()) / total) if total else 0.0
+    if average <= 0:
+        return {memory_id: 0.0 for memory_id in documents}
+    frequency: Dict[str, int] = {term: 0 for term in terms}
+    for doc in documents.values():
+        seen = set(doc)
+        for term in terms:
+            if term in seen:
+                frequency[term] += 1
+    idf = {
+        term: math.log(1.0 + (total - frequency[term] + 0.5) / (frequency[term] + 0.5))
+        for term in terms
+    }
+    scores: Dict[str, float] = {}
+    for memory_id, doc in documents.items():
+        length = lengths[memory_id]
+        norm = k1 * (1.0 - b + b * (length / average))
+        score = 0.0
+        for term in terms:
+            tf = doc.count(term)
+            if not tf:
+                continue
+            score += idf[term] * (tf * (k1 + 1.0)) / (tf + norm)
+        scores[memory_id] = score
+    return scores
+
+
+def _fuse_rankings(
+    rows: List[Dict[str, Any]],
+    *,
+    rrf_k: int,
+    weights: Mapping[str, float],
+) -> None:
+    """Reciprocal-rank fusion with deterministic tie-breaks.
+
+    ``quality`` (importance/recency/trust/scope), ``lexical`` (BM25) and
+    ``dense`` (cosine) have different scales, so RRF combines positions rather
+    than raw scores. Every sort falls through to ``created_at``, the declared
+    scope order and finally the memory id, so replicas over the same pool agree
+    byte for byte and a tie does not hand the order to an arbitrary id.
+    """
+
+    def positions(value) -> Dict[str, int]:
+        eligible = [row for row in rows if value(row) is not None]
+        eligible.sort(
+            key=lambda row: (
+                -float(value(row)),
+                -row["created_at"],
+                # Without the scope term two identical relics inside one table
+                # are ordered by id, and the id decides the fused rank too --
+                # so `conversation` lost to `character` on every exact tie.
+                # Ascending here, unlike the legacy path: this sort is not
+                # reversed, so the earlier scope must carry the smaller index.
+                _scope_order_index(row["scope"]),
+                row["memory"].id,
+            )
+        )
+        return {
+            row["memory"].id: index + 1 for index, row in enumerate(eligible)
+        }
+
+    # The operator's scope weight multiplies every table, not only ``quality``:
+    # lexical and dense are otherwise scale-free with respect to scopes, so a
+    # tuned weight would move the composite score and leave the fused order
+    # untouched -- the exact "silently ignored" failure #618 is about. A pool of
+    # one scope multiplies every value by the same constant and ranks as before.
+    scales = {row["memory"].id: float(row.get("scope_weight") or 1.0) for row in rows}
+
+    def scaled(row, value):
+        return None if value is None else float(value) * scales[row["memory"].id]
+
+    tables = {
+        "quality": positions(lambda row: scaled(row, row["quality_score"])),
+        "lexical": positions(
+            lambda row: scaled(row, row["bm25"]) if row["bm25"] > 0.0 else None
+        ),
+        "dense": positions(
+            lambda row: scaled(row, row["components"].get("dense"))
+        ),
+    }
+    for row in rows:
+        memory_id = row["memory"].id
+        ranks: Dict[str, Optional[int]] = {}
+        contributions: Dict[str, float] = {}
+        total = 0.0
+        for name, table in tables.items():
+            position = table.get(memory_id)
+            ranks[name] = position
+            weight = float(weights.get(name, 0.0))
+            if position is None or weight <= 0.0:
+                continue
+            contribution = weight / (rrf_k + position)
+            contributions[name] = contribution
+            total += contribution
+        row["ranks"] = ranks
+        row["rrf"] = total
+        row["rrf_components"] = contributions
+    rows.sort(
+        key=lambda row: (
+            -row["rrf"],
+            -row["rank_score"],
+            -row["created_at"],
+            # The fused path is the prompt path, so the declared order has to
+            # survive a tie here too (#22): without this term two relics of
+            # equal text and score are ordered by memory id, which is arbitrary.
+            _scope_order_index(row["scope"]),
+            row["memory"].id,
+        )
+    )
+
+
 def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> str:
     parts: List[str] = []
     if matched:
@@ -674,6 +877,13 @@ def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> s
     return "; ".join(parts)
 
 
+def _scope_order_index(scope: Any) -> int:
+    """Where a scope sits in ``SCOPE_ORDER``, last for anything unknown."""
+
+    name = str(scope or "")
+    return SCOPE_ORDER.index(name) if name in SCOPE_ORDER else len(SCOPE_ORDER)
+
+
 def rank_candidates(
     memories: Iterable[Memory],
     query: str,
@@ -689,6 +899,9 @@ def rank_candidates(
     candidate_limit: int = MAX_RETRIEVAL_CANDIDATES,
     as_of: Optional[float] = None,
     scope_weights: Optional[Mapping[str, float]] = None,
+    fusion: bool = False,
+    rrf_k: int = RRF_K,
+    fusion_weights: Optional[Mapping[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """Rank the pool and record why each candidate was selected or dropped.
 
@@ -697,6 +910,12 @@ def rank_candidates(
     that would overflow ``max_chars`` once something is selected, and stop at
     ``k``. The returned rows are the inspection payload; selected memories are
     touched exactly as before.
+
+    ``fusion`` opts into P15a-1: BM25 over the same pool is fused with the
+    dense ranking and the quality score by reciprocal-rank fusion. The default
+    keeps the reference arithmetic, so ``score()``, the parity tests and a
+    replay of an older snapshot keep their exact order. The service turns it
+    on for prompt retrieval, where hybrid evidence matters.
 
     With ``as_of`` the pool is read as the store saw it at that instant: a
     relic is eligible when its validity window covers ``as_of`` (so a relic
@@ -736,7 +955,21 @@ def rank_candidates(
         pool.append(memory)
     query_tokens = _token_set(query)
     query_bigrams = _query_bigrams(query)
-    weights_for_scope = SCOPE_WEIGHTS if scope_weights is None else scope_weights
+    # A caller may hand over a partial mapping ({"world": 0.1}); merge it over the
+    # defaults so an unspecified scope keeps its documented weight rather than
+    # silently jumping to 1.0.
+    weights_for_scope = resolve_scope_weights(scope_weights, source="scope_weights")
+    bm25 = (
+        bm25_scores(
+            {
+                memory.id: tuple(tokens(memory.text)) + tuple(memory.keywords)
+                for memory in pool
+            },
+            query_tokens,
+        )
+        if fusion
+        else {}
+    )
     rows: List[Dict[str, Any]] = []
     for memory in pool:
         scope = memory_scope(memory)
@@ -765,16 +998,46 @@ def rank_candidates(
                 # pool that is all one scope, so an existing store ranks
                 # exactly as it did; only a mixed pool re-orders.
                 "rank_score": raw_score * scope_weight,
+                # P15a-1: non-lexical half of the legacy composite, so fusion
+                # does not count term overlap twice.
+                # The scope weight is applied by whoever consumes this: the
+                # legacy path multiplies ``rank_score`` and fusion multiplies
+                # each table, so carrying it here too would square it on the
+                # quality table only.
+                "quality_score": (
+                    weights[1] * importance(memory)
+                    + weights[2] * recency(memory, now, half_life)
+                )
+                * trust_factor(memory),
                 "scope": scope,
                 "scope_weight": scope_weight,
                 "components": components,
                 "matched": _matched_terms_from_tokens(
                     query_tokens, memory_tokens
                 ),
+                "bm25": bm25.get(memory.id, 0.0),
                 "created_at": memory.created_at,
             }
         )
-    rows.sort(key=lambda row: (row["rank_score"], row["created_at"]), reverse=True)
+    if fusion:
+        _fuse_rankings(
+            rows,
+            rrf_k=max(1, int(rrf_k)),
+            weights=FUSION_WEIGHTS if fusion_weights is None else fusion_weights,
+        )
+    else:
+        # ``conversation`` and ``character`` carry the same default weight (#22),
+        # so a tie is expected rather than exceptional: the declared order breaks
+        # it, which is what makes "what was said here outranks what the character
+        # knows" true even when both score the same text.
+        rows.sort(
+            key=lambda row: (
+                row["rank_score"],
+                row["created_at"],
+                -_scope_order_index(row["scope"]),
+            ),
+            reverse=True,
+        )
 
     window = rows[: max(0, int(k) * 4)]
     for row in rows[len(window):]:
@@ -810,6 +1073,13 @@ def rank_candidates(
         ]
 
     candidates: List[Dict[str, Any]] = []
+    fusion_receipt = {
+        "version": FUSION_VERSION,
+        "k": max(1, int(rrf_k)),
+        "weights": dict(
+            FUSION_WEIGHTS if fusion_weights is None else fusion_weights
+        ),
+    }
     for row in payload_rows:
         memory = row["memory"]
         matched = row["matched"]
@@ -842,6 +1112,22 @@ def rank_candidates(
                 "components": dict(row["components"]),
                 "matched_terms": matched,
                 "reason": _citation_reason(row["components"], matched),
+                # P15a-1: per-signal receipt; ``None`` on the legacy path so an
+                # old snapshot keeps its shape.
+                "fusion": (
+                    None
+                    if not fusion
+                    else dict(
+                        fusion_receipt,
+                        bm25=round(row["bm25"], 6),
+                        rrf=round(row["rrf"], 6),
+                        ranks=row["ranks"],
+                        signals={
+                            name: round(value, 9)
+                            for name, value in row["rrf_components"].items()
+                        },
+                    )
+                ),
             }
         )
     return candidates
@@ -867,6 +1153,10 @@ def retrieve_with_candidates(
     user_id: Optional[str] = None,
     shared_ids: Optional[Iterable[str]] = None,
     pool_out: Optional[List[Memory]] = None,
+    fusion: bool = False,
+    rrf_k: int = RRF_K,
+    fusion_weights: Optional[Mapping[str, float]] = None,
+    scope_weights: Optional[Mapping[str, float]] = None,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them.
 
@@ -909,6 +1199,10 @@ def retrieve_with_candidates(
         embeddings=embeddings,
         candidate_limit=candidate_limit,
         as_of=as_of,
+        fusion=fusion,
+        rrf_k=rrf_k,
+        fusion_weights=fusion_weights,
+        scope_weights=scope_weights,
     )
     by_id = {memory.id: memory for memory in pool}
     selected = [

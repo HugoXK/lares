@@ -285,8 +285,14 @@ EVENT_CATALOG: Dict[str, str] = {
     "admin.job.replayed": (
         "An operator replayed a dead job. An audit row, never delivered."
     ),
+    "admin.flag.changed": (
+        "An operator changed a feature flag. An audit row, never delivered."
+    ),
     "admin.moderation.resolved": (
         "An operator resolved a moderation item. An audit row, never delivered."
+    ),
+    "age_gate": (
+        "An age gate decision. An audit row, never delivered."
     ),
     "age_verification": "Age verification completed or failed.",
     "auth.session.issued": "A signed-in session was issued.",
@@ -320,6 +326,7 @@ EVENT_CATALOG: Dict[str, str] = {
     "message.assistant": "An assistant message was produced.",
     "message.regenerated": "An assistant message was regenerated.",
     "message.user": "A user message was accepted.",
+    "residency.rejected": "An explicit cross-region write was refused.",
 }
 
 DELIVERY_JOB_TYPE = "webhook_delivery"

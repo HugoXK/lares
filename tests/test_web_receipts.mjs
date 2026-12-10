@@ -1,0 +1,213 @@
+/*
+  The console is served as plain ES modules with no build step, so this is the
+  one place its receipt hydration runs for real instead of being grepped.
+  Run: node --test tests/test_web_receipts.mjs   (also `make web-test`, and CI's
+  `make ci`).
+
+  #630: a hydrated receipt and a live turn both lived in state.turns and could
+  not be told apart, so a conversation re-entered after a memory was forgotten
+  kept rendering the forgotten body. The record now carries its provenance:
+  "live" always wins, "receipt" is refreshed on every load.
+*/
+import test from "node:test";
+import assert from "node:assert/strict";
+
+/* ------------------------------------------------ the smallest console DOM */
+
+class FakeNode {
+  constructor(tag = "div") {
+    this.tagName = String(tag).toUpperCase();
+    this.nodeType = 1;
+    this.children = [];
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = {};
+    this.className = "";
+    this.textContent = "";
+    this.handlers = new Map();
+    this.classList = {
+      add: () => {},
+      remove: () => {},
+      toggle: () => {},
+      contains: () => false,
+    };
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+    if (name === "class") this.className = String(value);
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+
+  append(...nodes) {
+    this.children.push(...nodes);
+  }
+
+  replaceChildren(...nodes) {
+    this.children = nodes;
+  }
+
+  addEventListener(type, handler) {
+    const list = this.handlers.get(type) || [];
+    list.push(handler);
+    this.handlers.set(type, list);
+  }
+
+  querySelector() {
+    return new FakeNode();
+  }
+
+  querySelectorAll() {
+    return [];
+  }
+
+  scrollIntoView() {}
+
+  focus() {}
+
+  get firstElementChild() {
+    return this.children.find((child) => child.nodeType === 1) || null;
+  }
+}
+
+function fakeStore() {
+  const values = new Map();
+  return {
+    getItem: (key) => (values.has(key) ? values.get(key) : null),
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key),
+  };
+}
+
+globalThis.document = {
+  documentElement: new FakeNode("html"),
+  title: "",
+  createElement: (tag) => new FakeNode(tag),
+  createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+  querySelector: () => new FakeNode(),
+  querySelectorAll: () => [],
+  getElementById: () => new FakeNode(),
+  addEventListener: () => {},
+};
+globalThis.window = {
+  innerHeight: 900,
+  scrollY: 0,
+  addEventListener: () => {},
+  scrollTo: () => {},
+};
+globalThis.location = { hash: "", pathname: "/" };
+globalThis.history = { replaceState: () => {} };
+globalThis.localStorage = fakeStore();
+globalThis.sessionStorage = fakeStore();
+globalThis.fetch = () =>
+  Promise.reject(new Error("offline fixture: the console must load without a service"));
+try {
+  globalThis.navigator = { language: "en" };
+} catch {
+  Object.defineProperty(globalThis, "navigator", { value: { language: "en" }, configurable: true });
+}
+
+/* Load the console the way the browser does. boot() finds no service and
+   settles into its empty shelf, which is exactly what the stub is for. */
+const { applyReceipt, citationIsActionable, groundingBlock, receiptRecord } = await import(
+  "../lares/web/app.js"
+);
+
+/* ------------------------------------------------------------------ tests */
+
+test("a live turn keeps its record when the stored receipt is hydrated", () => {
+  const turns = new Map();
+  const key = "conv_1:3";
+  const live = {
+    source: "live",
+    used: 2,
+    written: 1,
+    critic: { score: 0.82 },
+    citations: [{ memory_id: "mem_live", text: "Miso by the hearth", erased: false }],
+    grounding: { status: "grounded", claims: 2, supported: 2 },
+  };
+  turns.set(key, live);
+
+  const changed = applyReceipt(turns, key, {
+    candidates: [{ memory_id: "mem_stale", text: "a replaced relic" }],
+  });
+
+  assert.equal(changed, false);
+  assert.equal(turns.get(key), live, "the live record is the same object");
+  assert.equal(turns.get(key).source, "live");
+  assert.deepEqual(turns.get(key).citations.map((item) => item.text), ["Miso by the hearth"]);
+  assert.equal(turns.get(key).grounding.status, "grounded");
+});
+
+test("a receipt record is refreshed on the next load of its conversation", () => {
+  const turns = new Map();
+  const key = "conv_1:4";
+
+  applyReceipt(turns, key, {
+    candidates: [
+      { memory_id: "mem_1", text: "the lighthouse keeper" },
+      { memory_id: "mem_2", text: "Miso" },
+    ],
+  });
+  assert.equal(turns.get(key).source, "receipt");
+  assert.equal(turns.get(key).used, 2);
+
+  // The keeper forgot one of the two; the stored receipt now resolves that
+  // candidate to the erased marker. The old body must not survive the reload.
+  applyReceipt(turns, key, {
+    candidates: [
+      { memory_id: "mem_1", text: "", erased: true },
+      { memory_id: "mem_2", text: "Miso" },
+    ],
+  });
+
+  const record = turns.get(key);
+  assert.equal(record.source, "receipt");
+  assert.equal(record.used, 2);
+  assert.equal(record.citations[0].erased, true);
+  assert.equal(record.citations[1].text, "Miso");
+});
+
+test("a receipt with nothing left to show drops the stale record", () => {
+  const turns = new Map();
+  const key = "conv_1:5";
+  applyReceipt(turns, key, { candidates: [{ memory_id: "mem_1", text: "here for now" }] });
+
+  const changed = applyReceipt(turns, key, { candidates: [] });
+
+  assert.equal(changed, true);
+  assert.equal(turns.has(key), false, "no record is better than a forgotten body");
+});
+
+test("an erased candidate renders as the non-actionable chip", () => {
+  const record = receiptRecord({
+    candidates: [{ memory_id: "mem_gone", text: "", erased: true }],
+  });
+  const [chip, ...rest] = groundingBlock(record).children;
+
+  assert.equal(rest.length, 0);
+  assert.equal(chip.tagName, "SPAN");
+  assert.match(chip.className, /citation/);
+  assert.match(chip.className, /erased/);
+  assert.equal(chip.handlers.has("click"), false, "the erased chip opens nothing");
+  assert.equal(citationIsActionable({ memory_id: "mem_gone", text: "", erased: true }), false);
+});
+
+test("a live candidate stays a button that opens its relic", () => {
+  const record = receiptRecord({
+    candidates: [{ memory_id: "mem_live", text: "Miso by the hearth", score: 0.64 }],
+  });
+  const [button, ...rest] = groundingBlock(record).children;
+
+  assert.equal(rest.length, 0);
+  assert.equal(button.tagName, "BUTTON");
+  assert.equal(citationIsActionable({ memory_id: "mem_live", text: "Miso by the hearth" }), true);
+  assert.equal(typeof button.handlers.get("click")?.[0], "function");
+});

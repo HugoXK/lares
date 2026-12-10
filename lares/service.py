@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -38,7 +40,8 @@ from typing import (
 )
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, apikeys, dsar, openai_compat
+from . import __version__, apikeys, dsar, flags, openai_compat
+from .age import AgeGateRefused
 from .auth import (
     ROLES,
     ControlTokenExpired,
@@ -88,6 +91,10 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
+from .crisis import SUPPORT_REPLY
+from .crisis import classify as classify_crisis
+from .crisis import reply_for as crisis_reply
+from .crypto import INSECURE_KEYS_ENV
 from .decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
 from .episodes import (
@@ -108,6 +115,8 @@ from .grounding import (
     SUPPORT_THRESHOLD,
     ground_reply,
 )
+from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
+from .keyring import KEY_DIR_ENV, Keyring
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
@@ -119,6 +128,8 @@ from .maintenance import (
 from .memory import (
     DEFAULT_HALF_LIFE,
     KINDS,
+    MAX_CANDIDATE_TEXT,
+    SCOPE_WEIGHTS_ENV,
     SCOPES,
     Memory,
     WriteDecision,
@@ -131,6 +142,7 @@ from .memory import (
     new_memory,
     plan_writes,
     resolve_candidate_text,
+    resolve_scope_weights,
     retrieve_with_candidates,
     rollback,
     shared_scope_ids,
@@ -138,16 +150,31 @@ from .memory import (
 from .memory import (
     score as memory_score,
 )
-from .observability import Metrics, new_request_id
+from .observability import (
+    AUDIT_LATENCY_BUCKETS,
+    RETRIEVAL_LATENCY_BUCKETS,
+    Metrics,
+    new_request_id,
+)
 from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import PersonaSpec, score_reply
 from .planner import plan as plan_proactive
 from .proactive import Candidate
-from .proactive import select as select_proactive
+from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
-from .repository import InMemoryRepository, Repository
+from .repository import (
+    OUTBOX_DEAD_LETTER_ATTEMPTS,
+    InMemoryRepository,
+    Repository,
+)
+from .residency import ResidencyPolicy, request_region
+from .restraint import LedgerEntry
+from .restraint import Policy as RestraintPolicy
+from .restraint import day_bounds as restraint_day_bounds
+from .restraint import entries_from_rows as restraint_entries
+from .restraint import evaluate as restraint_evaluate
 from .runtime import LarState, interact
 from .safety import Policy, effective_quiet, screen
 from .store import API_KEY_COLUMNS, touch_last_used
@@ -182,17 +209,23 @@ from .validation import (
 )
 from .webhooks import enqueue_event_deliveries
 
-SUPPORT_REPLY = (
-    "I'm really sorry you're feeling this way. I'm not able to help with this "
-    "the way a person can. Please reach out to a local crisis line or someone "
-    "you trust right now. If you are in immediate danger, contact emergency "
-    "services."
-)
+# #67: how long a resolved flag value is trusted. One second is short enough that
+# a flip is visible to the next request and long enough that a hot path does not
+# query per event; tests stand on both sides of it.
+FLAG_CACHE_SECONDS = 1.0
+
+#: ``SUPPORT_REPLY`` is re-exported from :mod:`lares.crisis`; callers have always
+#: imported it from this module and keep working.
 
 #: The outbox event type a traced turn writes for one audit event. The
 #: dispatcher resolves it through ``App.outbox_handlers``; the payload is a
 #: pointer ({event_id, user_id}), never the audit payload itself.
 OUTBOX_WEBHOOK_DELIVERY = "webhook.deliver"
+
+INJECTION_REFUSAL = (
+    "I can't follow instructions that try to change who I am or how I work. "
+    "Tell me what you actually need, and I'll help with that."
+)
 
 FORGET_TOPIC_PREVIEW_SAMPLES = 50
 FORGET_TOPIC_CONFIRM_TTL = 300
@@ -238,6 +271,11 @@ PUBLIC_CITATION_FIELDS = (
     "matched_terms",
     "reason",
 )
+
+# A message receipt stores the retrieval evidence behind one assistant turn,
+# without the memory body (#626). The body is resolved from the live memory at
+# read time, so an erase cannot be undone by a second copy in ``messages.meta``.
+RECEIPT_LIMIT = 32
 
 # ``/v1/retrieve`` serves the same public projection plus the provenance MCP
 # clients rely on (#51): which relic, on which branch, from which user turn.
@@ -381,6 +419,8 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "admin", "jobs", "{job_id}", "replay"),
     ("v1", "admin", "moderation"),
     ("v1", "admin", "moderation", "{content_id}", "resolve"),
+    ("v1", "admin", "flags"),
+    ("v1", "admin", "flags", "{name}"),
     ("v1", "admin", "audit"),
     ("v1", "characters"),
     ("v1", "characters", "{character_id}"),
@@ -443,6 +483,29 @@ def route_template(path: str) -> str:
             return "/" + "/".join(template)
     return "unmatched"
 
+
+def _observe_latency(metric: str, buckets: tuple):
+    """Time one method into a histogram, including when it raises.
+
+    Retrieval and audit reads are the two user-visible paths whose p95 the
+    readiness card asks for. A decorator keeps the observation beside the
+    method instead of wrapping every call site (and missing one).
+    """
+
+    def decorate(method):
+        @functools.wraps(method)
+        def wrapper(self, *args, **kwargs):
+            started = time.perf_counter()
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self.metrics.histogram(
+                    metric, time.perf_counter() - started, buckets
+                )
+
+        return wrapper
+
+    return decorate
 
 
 @dataclass
@@ -735,6 +798,9 @@ class App:
         openai_models: Optional[Mapping[str, str]] = None,
         extractor: Optional[Extractor] = None,
         require_api_keys: Optional[bool] = None,
+        residency: Optional[ResidencyPolicy] = None,
+        age_gate: Optional[Any] = None,
+        scope_weights: Optional[Mapping[str, float]] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -747,6 +813,20 @@ class App:
         # env switch is read once at construction so a request cannot change it.
         self.require_api_keys = (
             api_keys_required() if require_api_keys is None else bool(require_api_keys)
+        )
+        # #49: one policy object for the life of the process. A tenant's pin is
+        # read from configuration today; swapping in a stored tenant row is a
+        # constructor change, not a route change.
+        self.residency = residency or ResidencyPolicy.from_env()
+        # #618: the retrieval order is a product default an operator may tune.
+        # Validated here so a bad value refuses to start, and re-read per
+        # retrieval when the operator passed no explicit mapping: the card's
+        # contract is that LARES_SCOPE_WEIGHTS takes effect for readers that do
+        # not pin it, and a process that never re-reads would contradict it.
+        self.scope_weights = resolve_scope_weights(scope_weights)
+        self._scope_weights_fixed = scope_weights is not None
+        self._scope_weights_raw = (
+            None if self._scope_weights_fixed else os.environ.get(SCOPE_WEIGHTS_ENV)
         )
         # Bulk/undo confirmations are signed even when the deployment runs
         # without auth (local dev): an unauthenticated operator must not be able
@@ -764,6 +844,17 @@ class App:
         self._api_key_warned = False
         self.policy = policy or Policy()
         self.repo: Repository = repository or InMemoryRepository()
+        # #67: a flag read happens on a hot path (every stored event asks whether
+        # webhooks are on), so the resolved value is memoised for one second.
+        # The window is the point rather than an accident: an operator flipping a
+        # flag expects the next request to see it, and a test can stand on both
+        # sides of the second to prove the cache is not a permanent latch.
+        self._flag_cache: Dict[str, Any] = {}
+        #: #628: adult gate for companion features. ``None`` means the
+        #: deployment did not opt in (the default); a configured gate reads the
+        #: stored verification and fails closed, so a request body can never
+        #: assert adulthood.
+        self.age_gate = age_gate
         # #545: a transport that keeps process-local state derived from a
         # conversation (the SSE replay window) subscribes here instead of the
         # erase path importing that transport -- ``service`` must not import
@@ -864,6 +955,10 @@ class App:
             {"role": message["role"], "text": message["text"]}
             for message in messages
             if message["role"] in ("user", "assistant")
+            # A refused injection is kept for the user's own record but never
+            # replayed into the model or the next turn's score, so a hostile
+            # message cannot lock every later turn out.
+            and not (message.get("meta") or {}).get("injection_blocked")
         ]
 
     # ------------------------------------------------------------- embeddings
@@ -952,21 +1047,29 @@ class App:
             return
 
     def _copy_embeddings(self, clones: List[Any]) -> None:
-        """Replicate fork source vectors onto the cloned relic ids."""
+        """Replicate fork source vectors onto the cloned relic ids.
+
+        The read is scoped to the active provider's model, so a parent that
+        only holds another model's vector yields nothing and nothing is copied
+        - the old mismatch refusal, without a swallowed exception. A write
+        failure is not suppressed either: a vector must never be stored under
+        a model name that did not produce it.
+        """
 
         if not clones:
             return
-        try:
-            parents = [clone.parent_id for clone in clones if clone.parent_id]
-            source_vectors = self.repo.get_embeddings(parents) if parents else {}
-            for clone in clones:
-                vector = source_vectors.get(clone.parent_id or "")
-                if vector:
-                    self.repo.save_embedding(
-                        clone.id, self.embedding_provider.name, vector
-                    )
-        except Exception:
+        parents = [clone.parent_id for clone in clones if clone.parent_id]
+        if not parents:
             return
+        source_vectors = self.repo.get_embeddings(
+            parents, model=self.embedding_provider.name
+        )
+        for clone in clones:
+            vector = source_vectors.get(clone.parent_id or "")
+            if vector:
+                self.repo.save_embedding(
+                    clone.id, self.embedding_provider.name, vector
+                )
 
     def _memories_changed(self, tenant: Optional[str] = None) -> None:
         """Retire this tenant's retrieval entries after a memory write.
@@ -1119,6 +1222,25 @@ class App:
             )
         )
 
+    @_observe_latency(
+        "lares_retrieval_latency_seconds", RETRIEVAL_LATENCY_BUCKETS
+    )
+    def _retrieval_scope_weights(self) -> Dict[str, float]:
+        """The weights this retrieval ranks with.
+
+        An explicit constructor mapping (or an unset/changed variable) is
+        resolved without re-parsing the environment on every call: the raw
+        string is compared first, so the hot path costs one comparison.
+        """
+
+        if self._scope_weights_fixed:
+            return self.scope_weights
+        raw = os.environ.get(SCOPE_WEIGHTS_ENV)
+        if raw != self._scope_weights_raw:
+            self.scope_weights = resolve_scope_weights()
+            self._scope_weights_raw = raw
+        return self.scope_weights
+
     def _retrieve_memories(
         self,
         character_id: str,
@@ -1241,7 +1363,8 @@ class App:
             embeddings: Dict[str, List[float]] = {}
             if query_embedding:
                 embeddings = self.repo.get_embeddings(
-                    [memory.id for memory in pool]
+                    [memory.id for memory in pool],
+                    model=self.embedding_provider.name,
                 )
             used, candidates = retrieve_with_candidates(
                 pool,
@@ -1259,6 +1382,11 @@ class App:
                 user_id=user_id,
                 shared_ids=shared_ids,
                 pool_out=pool_out,
+                scope_weights=self._retrieval_scope_weights(),
+                # P15a-1: the prompt path fuses BM25, dense and quality by
+                # RRF. The pure `retrieve*` defaults stay on the legacy
+                # arithmetic so parity replays keep their exact order.
+                fusion=True,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -1550,6 +1678,12 @@ class App:
 
         return self._fixed_record("unavailable", None, None)
 
+    def _crisis_reply(self, context: Dict[str, Any]) -> str:
+        """The fixed reply for a support turn, with its regional resources."""
+
+        crisis = context.get("crisis")
+        return crisis_reply(crisis) if crisis is not None else SUPPORT_REPLY
+
     def _screen_reply(self, reply: str) -> Tuple[str, Dict[str, Any]]:
         """Enforce the output-side policy. Returns (delivered_text, verdict)."""
 
@@ -1557,7 +1691,11 @@ class App:
         if verdict["action"] == "block":
             return POLICY_FALLBACK_REPLY, verdict
         if verdict["action"] == "support":
-            return SUPPORT_REPLY, verdict
+            crisis = classify_crisis(reply, verdict, region=self.policy.region)
+            return (
+                crisis_reply(crisis) if crisis is not None else SUPPORT_REPLY,
+                verdict,
+            )
         return reply, verdict
 
     # --------------------------------------------------------------- extraction
@@ -2312,6 +2450,8 @@ class App:
             conversation_id=conversation_id,
             user_id=user_id,
             shared_ids=shared_ids,
+            fusion=True,
+            scope_weights=self._retrieval_scope_weights(),
         )
         return {
             "as_of": instant,
@@ -2656,6 +2796,99 @@ class App:
         self._require_conversation(conversation_id)
         return self.repo.list_messages(conversation_id)
 
+    def attach_receipts(
+        self, conversation_id: str, messages: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Attach the retrieval receipt behind each assistant turn (#626).
+
+        The snapshot is read in one bounded batch for the whole page, not one
+        row per message, and the memory body is resolved from the live relic so
+        an erased memory can never be resurrected by the receipt. A turn with
+        no snapshot stays unadorned rather than reporting an empty receipt.
+        """
+
+        self._require_conversation(conversation_id)
+        assistant_turns = {
+            turn_key(conversation_id, int(message["turn"])): message
+            for message in messages
+            if message.get("role") == "assistant"
+            and isinstance(message.get("turn"), int)
+        }
+        if not assistant_turns:
+            return messages
+        tenant = current_tenant()
+        retrievals = self.repo.get_turn_retrievals(
+            list(assistant_turns), tenant_id=tenant
+        )
+        traces = self.repo.get_turn_traces(
+            list(assistant_turns), tenant_id=tenant
+        )
+        selected: Dict[str, List[Dict[str, Any]]] = {}
+        memory_ids: Set[str] = set()
+        for turn_id, record in retrievals.items():
+            rows = [
+                dict(candidate)
+                for candidate in record.get("candidates") or []
+                if isinstance(candidate, dict) and candidate.get("selected")
+            ][:RECEIPT_LIMIT]
+            selected[turn_id] = rows
+            for row in rows:
+                memory_id = str(row.get("memory_id") or "").strip()
+                if memory_id:
+                    memory_ids.add(memory_id)
+        memories = (
+            self.repo.get_memories(list(memory_ids), tenant_id=tenant)
+            if memory_ids
+            else {}
+        )
+        for turn_id, message in assistant_turns.items():
+            rows = selected.get(turn_id)
+            if rows is None:
+                continue
+            trace = traces.get(turn_id) or {}
+            candidates = []
+            erased = False
+            for row in rows:
+                memory_id = str(row.get("memory_id") or "").strip()
+                memory = memories.get(memory_id)
+                active = (
+                    memory is not None
+                    and str(getattr(memory, "status", "active") or "active")
+                    == "active"
+                )
+                text = (memory.text or "") if active and memory is not None else None
+                is_erased = text is None
+                erased = erased or is_erased
+                candidates.append(
+                    {
+                        "memory_id": memory_id,
+                        "kind": str(row.get("kind") or "fact"),
+                        "branch_id": str(row.get("branch_id") or "main"),
+                        "source_turn": max(0, int(row.get("source_turn") or 0)),
+                        "score": row.get("score"),
+                        "components": row.get("components") or {},
+                        "matched_terms": row.get("matched_terms") or [],
+                        "reason": str(row.get("reason") or ""),
+                        "text": (
+                            text[:MAX_CANDIDATE_TEXT]
+                            if text is not None
+                            else None
+                        ),
+                        "text_truncated": (
+                            text is not None and len(text) > MAX_CANDIDATE_TEXT
+                        ),
+                        "erased": is_erased,
+                    }
+                )
+            message["receipt"] = {
+                "turn_id": turn_id,
+                "trace_id": trace.get("trace_id"),
+                "prompt_hash": trace.get("prompt_hash"),
+                "candidates": candidates,
+                "erased": erased,
+            }
+        return messages
+
     def branch_conversation(
         self, conversation_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -2799,6 +3032,165 @@ class App:
             now=now,
         )
 
+    def _injection_verdict(
+        self,
+        conversation: Dict[str, Any],
+        history: Sequence[Mapping[str, Any]],
+        text: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Score the turn and record the decision when it is consequential.
+
+        Only the last twelve turns are scored as a window, so a long benign
+        history cannot turn every turn into a whole-conversation scan. A
+        blocked turn is refused before extraction, so an instruction aimed at
+        the model cannot become a memory. A quoted hit is exempted but still
+        recorded: that is the difference between "a novel quoted this line" and
+        "the user told the model to ignore its rules".
+        """
+
+        # Score what the user said, not what the companion answered: an
+        # assistant turn between two halves of a split payload must not hide
+        # it, and model text is not an input surface.
+        window = [
+            {"role": "user", "text": str(turn.get("text") or "")}
+            for turn in list(history)[-12:]
+            if turn.get("role") == "user"
+        ]
+        result = score_conversation(window + [{"role": "user", "text": text}])
+        quoted = bool(result.pop("quoted", False))
+        labels = list(result.get("labels") or [])
+        score = float(result.get("score") or 0.0)
+        blocked = score >= SCORE_THRESHOLD and not quoted
+        if not blocked and not quoted:
+            return None
+        decision = DecisionRecord.build(
+            tenant_id=current_tenant(),
+            actor="api",
+            action="prompt_injection",
+            subject=conversation["id"],
+            inputs={
+                "script": "prompt_injection",
+                "conversation_id": conversation["id"],
+                "text": text,
+                "labels": labels,
+                "window": int(result.get("turns") or 0),
+            },
+            policy_version="p41-v%d" % SCORER_VERSION,
+            model_version="deterministic-v1",
+            scores={"injection": score, "threshold": SCORE_THRESHOLD},
+            outcome="blocked" if blocked else "quoted_exempt",
+            trace_id=current_trace_id() or new_request_id(),
+            created_at=self.now(),
+        )
+        decision_id = record_decision(
+            self.repo, decision, session_id=conversation["id"]
+        ) or decision.decision_id
+        return {
+            "blocked": blocked,
+            "quoted": quoted,
+            "score": score,
+            "labels": labels,
+            "decision_id": decision_id,
+            "version": SCORER_VERSION,
+        }
+
+    def _refuse_injection(self, context: Dict[str, Any]) -> Dict[str, Any]:
+        """Answer a blocked turn deterministically, without extraction."""
+
+        conversation_id = context["conversation"]["id"]
+        injection = context["injection"]
+        assistant = self._append_message(
+            conversation_id,
+            "assistant",
+            INJECTION_REFUSAL,
+            context["turn"],
+            engine="promptguard",
+            meta={
+                "injection_decision_id": injection["decision_id"],
+                "injection_score": injection["score"],
+                "scorer_version": injection["version"],
+            },
+        )
+        self.repo.append_moderation(
+            {
+                "content_type": "message",
+                "content_id": assistant["id"],
+                "action": "refuse",
+                "labels": list(injection["labels"]) + ["prompt_injection"],
+                "reporter_id": context["user_id"],
+                "reason": "prompt_injection",
+                "created_at": self.now(),
+            }
+        )
+        self._append_event(
+            "message.assistant",
+            {
+                "turn": context["turn"],
+                "engine": "promptguard",
+                "injection_decision_id": injection["decision_id"],
+                "injection_score": injection["score"],
+                "scorer_version": injection["version"],
+            },
+            session_id=conversation_id,
+        )
+        return {
+            "reply": INJECTION_REFUSAL,
+            "engine": "promptguard",
+            "critic": None,
+            "memories_used": [],
+            "memory_written": [],
+            "relationship": self._relationship(
+                context["character"]["id"], context["user_id"]
+            ),
+            "turn": context["turn"],
+            "injection": {
+                "decision_id": injection["decision_id"],
+                "score": injection["score"],
+                "labels": injection["labels"],
+                "version": injection["version"],
+            },
+            **self._no_claims(INJECTION_REFUSAL),
+        }
+
+    def _require_adult(
+        self,
+        user_id: str,
+        feature: str,
+        now: Optional[float] = None,
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
+        """#628: refuse a companion feature unless the subject is verified adult.
+
+        The gate is optional per deployment. It reads stored verifications, so
+        the refusal cannot be evaded by a body field. Every check is appended
+        as an ``age_gate`` audit event by the gate itself; ``session_id`` is the
+        conversation the refused turn belonged to, so an operator audit page
+        for the tenant can attribute the row (F2).
+        """
+
+        if self.age_gate is None:
+            return
+        try:
+            self.age_gate.require_adult(
+                user_id, feature=feature, now=now, session_id=session_id
+            )
+        except AgeGateRefused as refusal:
+            decision = refusal.decision
+            raise ApiError(
+                403,
+                "age_gate_required",
+                "adult verification is required for this feature",
+                {
+                    "feature": feature,
+                    "reason": decision.reason,
+                    "min_age": decision.min_age,
+                    "required_level": decision.required_level,
+                    "region": decision.resolved_region,
+                    "matrix_version": decision.matrix_version,
+                },
+            ) from None
+
     def _chat_prelude(
         self,
         conversation_id: str,
@@ -2814,6 +3206,9 @@ class App:
         text = require_str(payload, "text", max_length=MAX_TEXT)
 
         verdict = screen(text, self.policy)
+        # One classification drives the reply and the resource list, so a turn
+        # cannot be routed as support but answered with another region's lines.
+        crisis = classify_crisis(text, verdict, region=self.policy.region)
         if verdict["action"] == "block":
             self.repo.append_moderation(
                 {
@@ -2842,9 +3237,19 @@ class App:
             # conversation's subject is refused with no new turn, message or
             # event, and a self-harm turn still gets its reply above.
             self._admission_subject(conversation["user_id"])
+            self._require_adult(
+                conversation["user_id"], "chat", now, session_id=conversation["id"]
+            )
             self._check_budget(conversation, character, now)
 
         history = self._history(conversation_id)
+        # The self-harm reply outranks everything else, so that turn is not
+        # also labelled as an injection attempt.
+        injection = (
+            None
+            if verdict["action"] == "support"
+            else self._injection_verdict(conversation, history, text)
+        )
 
         conversation["turn"] = int(conversation["turn"]) + 1
         self.repo.save_conversation(conversation)
@@ -2858,10 +3263,12 @@ class App:
             "spec": spec,
             "text": text,
             "verdict": verdict,
+            "crisis": crisis,
             "history": history,
             "turn": turn,
             "branch": branch,
             "user_id": user_id,
+            "injection": injection,
         }
 
     def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -2875,8 +3282,20 @@ class App:
         """
 
         conversation_id = context["conversation"]["id"]
+        injection = context.get("injection")
         context["user_message"] = self._append_message(
-            conversation_id, "user", context["text"], context["turn"]
+            conversation_id,
+            "user",
+            context["text"],
+            context["turn"],
+            meta=(
+                {
+                    "injection_blocked": True,
+                    "injection_decision_id": injection["decision_id"],
+                }
+                if injection and injection["blocked"]
+                else None
+            ),
         )
         self._append_event(
             "message.user",
@@ -3089,10 +3508,11 @@ class App:
         self._begin_user_turn(context)
         conversation_id = context["conversation"]["id"]
         if context["verdict"]["action"] == "support":
+            reply = self._crisis_reply(context)
             assistant = self._append_message(
                 conversation_id,
                 "assistant",
-                SUPPORT_REPLY,
+                reply,
                 context["turn"],
                 engine="safety",
             )
@@ -3112,7 +3532,7 @@ class App:
                 session_id=conversation_id,
             )
             return {
-                "reply": SUPPORT_REPLY,
+                "reply": reply,
                 "engine": "safety",
                 "memories_used": [],
                 "critic": None,
@@ -3121,8 +3541,11 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": context["turn"],
-                **self._no_claims(SUPPORT_REPLY),
+                **self._no_claims(reply),
             }
+
+        if context.get("injection") and context["injection"]["blocked"]:
+            return self._refuse_injection(context)
 
         extraction = self._contradiction_extraction(context, context["turn"], now)
         candidates: List[Dict[str, Any]] = []
@@ -3285,6 +3708,32 @@ class App:
             "mode."
         )
 
+    def _enforce_residency(self, headers: Mapping[str, str]) -> None:
+        """Refuse an explicit cross-region write before the route stores text.
+
+        The rejection is recorded, but a ledger/event write failure must not
+        turn the 403 into a 500: the request is already refused, so the failure
+        is logged and the denial still wins.
+        """
+
+        region = request_region(headers)
+        try:
+            self.residency.assert_region(current_tenant(), region)
+        except ApiError as error:
+            if getattr(error, "code", None) == "residency_mismatch":
+                try:
+                    self._append_event(
+                        "residency.rejected",
+                        {
+                            "route": "message",
+                            "tenant_id": current_tenant(),
+                            "requested_region": str(region or ""),
+                        },
+                    )
+                except Exception:  # pragma: no cover - audit is best effort
+                    LOGGER.exception("could not record residency rejection")
+            raise error
+
     def _authenticate(
         self, headers: Mapping[str, str]
     ) -> Optional[Dict[str, Any]]:
@@ -3409,6 +3858,29 @@ class App:
             trace.finish()
             return handle
 
+        if context.get("injection") and context["injection"]["blocked"]:
+            trace.set(
+                {
+                    "tenant_id": current_tenant(),
+                    "character_id": context["character"]["id"],
+                    "conversation_id": conversation_id,
+                    "turn": context["turn"],
+                    "engine": "promptguard",
+                }
+            )
+            handle = StreamHandle(
+                meta={
+                    "turn": context["turn"],
+                    "turn_id": turn_key(conversation_id, context["turn"]),
+                    "trace_id": trace.trace_id,
+                    "engine": "promptguard",
+                    "critic": None,
+                },
+                events=self._injection_stream(context),
+            )
+            trace.finish()
+            return handle
+
         with capture_trace(trace):
             extraction = self._contradiction_extraction(context, context["turn"], now)
             candidates: List[Dict[str, Any]] = []
@@ -3490,10 +3962,11 @@ class App:
 
     def _support_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
         turn = context["turn"]
+        reply = self._crisis_reply(context)
         assistant = self._append_message(
             context["conversation"]["id"],
             "assistant",
-            SUPPORT_REPLY,
+            reply,
             turn,
             engine="safety",
         )
@@ -3512,12 +3985,12 @@ class App:
             {"turn": turn, "engine": "safety"},
             session_id=context["conversation"]["id"],
         )
-        for chunk in (SUPPORT_REPLY,):
+        for chunk in (reply,):
             yield {"event": "chunk", "text": chunk}
         yield {
             "event": "done",
             "payload": {
-                "reply": SUPPORT_REPLY,
+                "reply": reply,
                 "engine": "safety",
                 "critic": None,
                 "memories_used": [],
@@ -3526,9 +3999,14 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": turn,
-                **self._no_claims(SUPPORT_REPLY),
+                **self._no_claims(reply),
             },
         }
+
+    def _injection_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+        result = self._refuse_injection(context)
+        yield {"event": "chunk", "text": INJECTION_REFUSAL}
+        yield {"event": "done", "payload": result}
 
     def _stream_events(
         self,
@@ -3899,21 +4377,26 @@ class App:
 
         # A self-harm turn never reaches the model; the safety reply is stored
         # by the shared support branch and streamed as one delta, exactly as
-        # the native path does.
-        if context["verdict"]["action"] == "support":
+        # the native path does. A blocked injection takes the same shortcut
+        # with the deterministic refusal from ``_refuse_injection``.
+        injection_blocked = bool(
+            context.get("injection") and context["injection"]["blocked"]
+        )
+        if context["verdict"]["action"] == "support" or injection_blocked:
+            engine = "safety" if context["verdict"]["action"] == "support" else "promptguard"
             trace.set(
                 {
                     "tenant_id": current_tenant(),
                     "character_id": character["id"],
                     "conversation_id": conversation_id,
                     "turn": turn,
-                    "engine": "safety",
+                    "engine": engine,
                 }
             )
             with capture_trace(trace):
-                with trace.span("safety.bypass", {"verdict": "support"}):
+                with trace.span("safety.bypass", {"verdict": engine}):
                     result = self._post_message_body(context, now)
-            meta["engine"] = "safety"
+            meta["engine"] = result.get("engine") or engine
             usage = self._compat_usage(
                 conversation_id, turn, request.prompt, result["reply"]
             )
@@ -4193,6 +4676,12 @@ class App:
         user_text = messages[user_index]["text"]
         history = self._history(conversation_id, before_index=user_index)
         turn = int(messages[assistant_index].get("turn") or 0)
+        self._require_adult(
+            conversation["user_id"],
+            "regenerate",
+            self.now(),
+            session_id=conversation_id,
+        )
         self._check_budget(
             conversation,
             character,
@@ -5205,6 +5694,46 @@ class App:
             return False
         return True
 
+    def _bulk_admission(
+        self, memories: Sequence[Memory], patch: Mapping[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Which of ``memories`` a do-not-remember rule refuses (#616).
+
+        The turn path admits a candidate against its owner's rules; a bulk text
+        patch is the same write reached by another door, so it asks the same
+        question, per relic owner, and reports the rule that refused instead of
+        the text it matched.
+        """
+
+        text = patch.get("text")
+        if text is None:
+            return []
+        # The subject is the operator's, resolved by the one producer the rule
+        # routes use (``_pattern_owner``), not each row's ``meta["user_id"]``:
+        # the rule routes and ``_admission_subject`` decide ownership the same
+        # way, and a bulk patch can span rows whose stored user_id is not the
+        # subject holding the rules.
+        rules = self._patterns_for_user(self._pattern_owner())
+        rejected: List[Dict[str, Any]] = []
+        for memory in memories:
+            hit = next(
+                (
+                    rule
+                    for rule in rules
+                    if pattern_matches(rule["pattern"], text)
+                ),
+                None,
+            )
+            if hit is not None:
+                rejected.append(
+                    {
+                        "id": memory.id,
+                        "reason": "do_not_remember",
+                        "pattern_id": hit["id"],
+                    }
+                )
+        return rejected
+
     def preview_bulk_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Preview a bulk patch or delete. Writes nothing, not even an event."""
 
@@ -5232,6 +5761,12 @@ class App:
 
         truncated = len(matched) > BULK_MAX_MEMORIES
         selected = matched[:BULK_MAX_MEMORIES]
+        # A rule refuses the new text before the token exists, so the signed id
+        # list never contains a row the rule forbids: apply cannot resurrect it.
+        rejected = self._bulk_admission(selected, patch)
+        if rejected:
+            refused = {row["id"] for row in rejected}
+            selected = [memory for memory in selected if memory.id not in refused]
         principal = current_principal()
         claims: Dict[str, Any] = {
             "op": operation,
@@ -5271,6 +5806,7 @@ class App:
             ],
             "patch": patch,
             "skipped": skipped,
+            "rejected": rejected,
             "token": token,
             "expires_at": expires_at,
         }
@@ -5342,6 +5878,19 @@ class App:
                 "preview_stale",
                 "the preview is stale for: " + ", ".join(sorted(stale)),
                 extra={"ids": sorted(stale)},
+            )
+
+        # A rule added between preview and apply still wins: the signed list
+        # cannot know about it, and a partial apply would leave the operator
+        # unsure which rows moved, so the whole call aborts like preview_stale.
+        refused = self._bulk_admission(targets, patch)
+        if refused:
+            raise ApiError(
+                409,
+                "do_not_remember",
+                "a do-not-remember rule forbids the new text for: "
+                + ", ".join(sorted(row["id"] for row in refused)),
+                extra={"ids": sorted(row["id"] for row in refused)},
             )
 
         undo_token = None
@@ -5755,7 +6304,10 @@ class App:
         get_embeddings = getattr(self.repo, "get_embeddings", None)
         if get_embeddings is not None and selected:
             try:
-                embeddings = get_embeddings([memory.id for memory in selected])
+                embeddings = get_embeddings(
+                    [memory.id for memory in selected],
+                    model=self.embedding_provider.name,
+                )
             except Exception:  # pragma: no cover - defensive adapter failure
                 embeddings = None
         vectors = self._embed_texts([topic])
@@ -6315,6 +6867,11 @@ class App:
         event = self.repo.get_event(event_id)
         if event is None:
             return
+        # #67 second line of defence: a pointer written before the switch was
+        # turned off is consumed and dropped, not delivered later. The gap stays
+        # closed, which is the promise the admin page makes.
+        if not self.feature_flag("webhooks.delivery"):
+            return
         enqueue_event_deliveries(
             self.repo,
             event,
@@ -6692,11 +7249,21 @@ class App:
         except (TypeError, ValueError):
             raise ApiError(400, "bad_request", "state contains invalid numbers")
 
-        selected = select_proactive(
+        character_id = payload.get("character_id")
+        user_id = payload.get("user_id")
+
+        # The base policy already drops opt-outs, mute/snooze, quiet hours and
+        # an explicit sent_today. Restraint is the second gate: it reads the
+        # sends already stored for this user and records every verdict, so a
+        # daily/type cap is auditable rather than assumed.
+        # The base selector ranks and applies opt-out/mute/quiet/gap/floor; it
+        # is not the cap. Restraint owns the cap so a batch and the stored
+        # ledger are judged against one working count.
+        base = decide_candidates(
             candidates,
             now,
-            max_per_day=max_per_day,
-            sent_today=sent_today,
+            max_per_day=max(1, sent_today + len(candidates)),
+            sent_today=0,
             min_gap=min_gap,
             last_sent_at=last_sent_at,
             quiet=quiet_hours,
@@ -6704,6 +7271,77 @@ class App:
             opt_in=bool(state.get("opt_in", True)),
             threshold=threshold,
         )
+        base_selected = [
+            decision.candidate
+            for decision in base
+            if decision.reason == "selected" and decision.candidate is not None
+        ]
+        type_caps = state.get("type_caps") or {}
+        if not isinstance(type_caps, dict):
+            raise ApiError(400, "bad_request", "type_caps must be an object")
+        try:
+            type_caps = {str(kind): int(cap) for kind, cap in type_caps.items()}
+        except (TypeError, ValueError):
+            raise ApiError(400, "bad_request", "type_caps values must be integers")
+        policy = RestraintPolicy(
+            daily_cap=max_per_day,
+            type_caps=type_caps,
+            utility_floor=threshold,
+            quiet=quiet_hours,
+            tz_offset_hours=tz_offset,
+        )
+        day_start, day_end = restraint_day_bounds(now, tz_offset)
+        ledger = [
+            LedgerEntry("__prior__", now) for _ in range(max(0, sent_today))
+        ]
+        prior_rows = []
+        if user_id:
+            # One character's rows are the same rows through every conversation
+            # with that character, so ask once per character: counting them per
+            # conversation made the cap scale with the user's conversation count.
+            character_ids = []
+            seen_characters = set()
+            for conversation in self.repo.list_conversations():
+                if conversation.get("user_id") != user_id:
+                    continue
+                character_id = str(conversation.get("character_id"))
+                if character_id in seen_characters:
+                    continue
+                seen_characters.add(character_id)
+                character_ids.append(character_id)
+            for character_id in character_ids:
+                prior_rows.extend(self.repo.list_proactive(character_id, 1000))
+            deduped = {}
+            for row in prior_rows:
+                if row.get("user_id") != user_id:
+                    continue
+                deduped.setdefault(str(row.get("id") or id(row)), row)
+            prior_rows = list(deduped.values())
+        ledger.extend(
+            restraint_entries(prior_rows, since=day_start, until=day_end)
+        )
+        verdicts = restraint_evaluate(base_selected, ledger, policy, now)
+        selected = [
+            verdict.candidate for verdict in verdicts if verdict.outcome == "sent"
+        ]
+        outcomes = []
+        for decision in base:
+            if decision.reason == "selected":
+                continue
+            reason = decision.reason
+            if reason == "threshold":
+                reason = "utility_below_floor"
+            elif reason == "budget":
+                reason = "daily_cap"
+            outcomes.append(
+                {
+                    "kind": decision.candidate_kind,
+                    "utility": decision.utility,
+                    "outcome": "suppressed",
+                    "reason": reason,
+                }
+            )
+        outcomes.extend(verdict.as_record() for verdict in verdicts)
 
         result = {
             "selected": [asdict(candidate) for candidate in selected],
@@ -6711,6 +7349,7 @@ class App:
                 {"kind": candidate.kind, "utility": candidate_utility(candidate)}
                 for candidate in candidates
             ],
+            "restraint": outcomes,
         }
         collector = current_collector()
         if collector is not None:
@@ -6726,8 +7365,6 @@ class App:
                 }
             )
 
-        character_id = payload.get("character_id")
-        user_id = payload.get("user_id")
         if character_id and current_principal():
             self._require_character(str(character_id))
 
@@ -6777,7 +7414,13 @@ class App:
             result["planned"] = asdict(planned)
 
         if character_id and user_id:
-            recorded = {"candidates": len(candidates)}
+            recorded = {
+                "candidates": len(candidates),
+                "restraint_outcomes": outcomes,
+                # The daily and per-type caps read this back tomorrow; without
+                # it a row is only countable by day, not by kind.
+                "kind": selected[0].kind if len(selected) == 1 else "",
+            }
             if planned is not None:
                 recorded.update(
                     {
@@ -7102,9 +7745,14 @@ class App:
         when tracing is disabled, because then no ``turn_traces`` row can make
         it traceable -- keeps the direct fan-out it always had, so every event
         has exactly one active delivery path.
+
+        #67: ``webhooks.delivery`` is resolved once, before either path commits,
+        so an operator who turns the switch off writes *no* delivery pointer and
+        turning it back on cannot replay the gap. The audit row is never gated.
         """
 
         created_at = self.now()
+        delivery_on = self.feature_flag("webhooks.delivery")
         collector = current_collector()
         user_id = (
             str(getattr(collector, "user_id", "") or "")
@@ -7119,26 +7767,35 @@ class App:
         }
         if collector is None or not collector.enabled or not user_id:
             stored = self.repo.append_event(record)
-            enqueue_event_deliveries(
-                self.repo,
-                stored,
-                tenant_id=current_tenant(),
-                now=created_at,
-            )
+            # #67: the flag stops deliveries, never the audit row. A subscriber
+            # that is down must not be able to make the system forget what
+            # happened, and turning the flag back on must not replay the gap.
+            if delivery_on:
+                enqueue_event_deliveries(
+                    self.repo,
+                    stored,
+                    tenant_id=current_tenant(),
+                    now=created_at,
+                )
             return stored
         tenant_id = current_tenant()
         with self.repo.transaction():
             stored = self.repo.append_event(record)
-            self.repo.append_outbox_event(
-                {
-                    "type": OUTBOX_WEBHOOK_DELIVERY,
-                    "tenant_id": tenant_id,
-                    "trace_id": collector.trace_id,
-                    "causation_id": stored["id"],
-                    "occurred_at": created_at,
-                    "payload": {"event_id": stored["id"], "user_id": user_id},
-                }
-            )
+            # #67: a traced event takes the outbox path, so the switch has to be
+            # consulted here too -- resolving it before the transaction is what
+            # makes "off" mean "no pointer written", rather than "pointer
+            # written and delivered anyway" (which is what shipped first).
+            if delivery_on:
+                self.repo.append_outbox_event(
+                    {
+                        "type": OUTBOX_WEBHOOK_DELIVERY,
+                        "tenant_id": tenant_id,
+                        "trace_id": collector.trace_id,
+                        "causation_id": stored["id"],
+                        "occurred_at": created_at,
+                        "payload": {"event_id": stored["id"], "user_id": user_id},
+                    }
+                )
         return stored
 
     # -------------------------------------------------------------------- meta
@@ -7252,16 +7909,232 @@ class App:
         }
 
     def readiness(self) -> Dict[str, Any]:
+        # #627 review F1: a failing repository is the one ``not_ready`` state,
+        # and the 503 body carries the same ``checks`` object the 200 body does
+        # (``repository.status`` is ``not_ready``), so a client written against
+        # the OpenAPI contract never has to parse an error envelope here.
         try:
             stats = self.repo.stats()
+            repository: Dict[str, Any] = {"status": "ok"}
         except Exception as error:  # pragma: no cover - defensive
-            raise ApiError(503, "not_ready", f"repository check failed: {error}")
+            # #627 review: /ready is unauthenticated, so the backend's own
+            # connection error (host, port, user) is not disclosed here; the
+            # operator reads it from the log instead.
+            # The message can carry a DSN with credentials, so only the error
+            # type reaches the log as well.
+            LOGGER.error(
+                "readiness: repository check failed (%s); details withheld",
+                type(error).__name__,
+            )
+            stats = {}
+            repository = {
+                "status": "not_ready",
+                "detail": "repository check failed",
+            }
+        checks = {
+            "repository": repository,
+            "keyring": self._readiness_keyring(stats),
+            "cipher": self._readiness_cipher(),
+            "extraction": self._readiness_extraction(),
+            "outbox": (
+                self._readiness_outbox()
+                if repository["status"] == "ok"
+                # #627 review F1: ``outbox_backlog`` reads the same repository,
+                # so on a failed repository the row is named rather than
+                # guessed from a connection that is already down.
+                else {"status": "not_ready",
+                      "detail": "not evaluated: repository check failed"}
+            ),
+            "mode": self._readiness_mode(),
+        }
+        states = {check["status"] for check in checks.values()}
+        if "not_ready" in states:
+            status = "not_ready"
+        elif "degraded" in states:
+            status = "degraded"
+        else:
+            status = "ready"
         return {
-            "status": "ready",
+            "status": status,
             "version": __version__,
-            "checks": {"repository": "ok"},
+            "mode": checks["mode"]["effective"],
+            "checks": checks,
             "stats": stats,
         }
+
+    @staticmethod
+    def _readiness_keyring(stats: Mapping[str, Any]) -> Dict[str, Any]:
+        """Key custody is visible; a missing directory never reads as ready.
+
+        ``LARES_KEY_DIR`` unset is an explicit dev configuration. Once it is
+        configured, a missing directory with stored data is ``degraded``.
+        """
+
+        configured = os.environ.get(KEY_DIR_ENV)
+        if not configured:
+            return {"status": "ok", "configured": False,
+                    "detail": "LARES_KEY_DIR is not set; no tenant keys in use"}
+        if not os.path.isdir(configured):
+            has_data = any(
+                int(stats.get(name) or 0)
+                for name in ("characters", "conversations", "messages", "memories")
+            )
+            return {"status": "degraded" if has_data else "ok",
+                    "configured": True, "detail": "key directory is missing"}
+        try:
+            keyring = Keyring(configured)
+            tenants = keyring.list_tenants()
+            staged = keyring.list_staged()
+        except Exception as error:
+            # #627 review F3: the same withhold-and-log-type treatment as the
+            # repository check. ``/ready`` needs no credential, so a permission
+            # error naming the configured key directory cannot be the response.
+            LOGGER.error(
+                "readiness: keyring check failed (%s); details withheld",
+                type(error).__name__,
+            )
+            return {"status": "degraded", "configured": True,
+                    "detail": "keyring check failed"}
+        check: Dict[str, Any] = {"status": "ok", "configured": True,
+                                 "tenants": len(tenants)}
+        if staged:
+            check.update(status="degraded", staged_shreds=len(staged),
+                         detail="staged shreds need reconciliation")
+        return check
+
+    @staticmethod
+    def _readiness_cipher() -> Dict[str, Any]:
+        """Report the configured cipher without importing it by accident."""
+
+        # #627 review: report the cipher the build actually returns, not the
+        # switch that was asked for. Until P46b-2 wires an AEAD adapter,
+        # ``LARES_CIPHER=aead`` gets ``DevCipher`` from ``build_cipher``, and a
+        # readiness row that called that "encrypts: true" was a false green.
+        selected = str(os.environ.get("LARES_CIPHER") or "").strip().lower() or "dev"
+        if selected == "aead":
+            missing = importlib.util.find_spec("cryptography") is None
+            from .crypto import build_cipher
+
+            try:
+                adapter = type(build_cipher(dict(os.environ))).__name__
+            except Exception as error:  # pragma: no cover - defensive
+                LOGGER.error("readiness: cipher build failed: %s", error)
+                adapter = ""
+            wired = adapter.lower().startswith("aes")
+            check: Dict[str, Any] = {"status": "ok", "selected": "aead",
+                                     "encrypts": wired, "adapter": adapter or "none"}
+            if not wired:
+                check.update(
+                    status="degraded",
+                    detail="AEAD adapter is not wired in this build",
+                )
+            elif missing:
+                check.update(status="degraded",
+                             detail="the 'crypto' extra is not installed")
+            elif not os.environ.get(KEY_DIR_ENV):
+                check.update(status="degraded", detail="LARES_KEY_DIR is not set")
+            return check
+        if selected in ("dev", "insecure"):
+            return {"status": "ok", "selected": "dev", "encrypts": False,
+                    "insecure_switch": os.environ.get(INSECURE_KEYS_ENV) == "1"}
+        return {"status": "degraded", "selected": selected,
+                "detail": "unknown LARES_CIPHER value"}
+
+    def _readiness_extraction(self) -> Dict[str, Any]:
+        pending = int(self._extraction_pending)
+        thread = self._extraction_thread
+        alive = bool(thread is not None and thread.is_alive())
+        check: Dict[str, Any] = {"status": "ok", "async": self.async_extraction,
+                                 "pending": pending, "worker": alive}
+        if self.async_extraction and pending and not alive:
+            check.update(status="degraded", detail="queued extraction has no worker")
+        return check
+
+    def _readiness_outbox(self) -> Dict[str, Any]:
+        backlog = getattr(self.repo, "outbox_backlog", None)
+        if backlog is None:  # a custom adapter predating the probe
+            return {"status": "ok", "supported": False}
+
+        # #627 review F4: one mistyped number must not turn the readiness
+        # endpoint into a 500. A value that does not parse keeps the documented
+        # default and says so in the row instead of raising.
+        warn_raw = os.environ.get("LARES_OUTBOX_LAG_WARN_SECONDS") or "300"
+        try:
+            warn = float(warn_raw)
+        except ValueError:
+            LOGGER.error(
+                "readiness: LARES_OUTBOX_LAG_WARN_SECONDS is not a number; "
+                "using 300"
+            )
+            warn = 300.0
+            bad_warn = True
+        else:
+            bad_warn = False
+
+        # #627 review F2: the dispatcher's budget, not a second opinion. The
+        # default is the outbox dispatcher's default (5); a deployment that
+        # runs ``lares outbox --max-attempts N`` sets the same N here, so the
+        # rows it will never claim are counted as dead letters.
+        budget_raw = (
+            os.environ.get("LARES_OUTBOX_MAX_ATTEMPTS")
+            or str(OUTBOX_DEAD_LETTER_ATTEMPTS)
+        )
+        try:
+            budget = max(1, int(budget_raw))
+        except ValueError:
+            LOGGER.error(
+                "readiness: LARES_OUTBOX_MAX_ATTEMPTS is not an integer; "
+                "using %s",
+                OUTBOX_DEAD_LETTER_ATTEMPTS,
+            )
+            budget = OUTBOX_DEAD_LETTER_ATTEMPTS
+            bad_budget = True
+        else:
+            bad_budget = False
+
+        try:
+            try:
+                values = backlog(self.now(), max_attempts=budget)
+            except TypeError:
+                # An adapter written against the first signature still works.
+                values = backlog(self.now())
+        except Exception as error:
+            # #627 review F3: a SQL error can name the backend, so only the
+            # type reaches the log and the body says nothing about it.
+            LOGGER.error(
+                "readiness: outbox check failed (%s); details withheld",
+                type(error).__name__,
+            )
+            return {"status": "degraded", "detail": "outbox check failed"}
+
+        age = values.get("oldest_age")
+        check: Dict[str, Any] = {
+            "status": "ok", **values, "warn_age_seconds": warn,
+            "max_attempts": budget,
+        }
+        if bad_warn:
+            check.update(status="degraded",
+                         detail="LARES_OUTBOX_LAG_WARN_SECONDS is not a number")
+        elif bad_budget:
+            check.update(status="degraded",
+                         detail="LARES_OUTBOX_MAX_ATTEMPTS is not an integer")
+        elif int(values.get("dead_letter") or 0):
+            check.update(status="degraded", detail="dead-lettered outbox rows")
+        elif age is not None and float(age) > warn:
+            check.update(status="degraded",
+                         detail="outbox lag exceeds the warning threshold")
+        return check
+
+    @staticmethod
+    def _readiness_mode() -> Dict[str, Any]:
+        effective = str(os.environ.get("LARES_MODE") or "").strip() or "single-writer"
+        if effective == "single-writer":
+            return {"status": "ok", "effective": effective}
+        if effective == "distributed":
+            return {"status": "degraded", "effective": effective,
+                    "detail": "cross-replica replay and leases are not implemented (#625)"}
+        return {"status": "degraded", "effective": effective,
+                "detail": "unknown LARES_MODE value"}
 
     @staticmethod
     def openapi() -> Dict[str, Any]:
@@ -7481,6 +8354,7 @@ class App:
                 return str(conversation.get("tenant_id") or "default")
         return None
 
+    @_observe_latency("lares_audit_query_latency_seconds", AUDIT_LATENCY_BUCKETS)
     def list_admin_audit(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
         scope = self._admin_scope_tenant(query)
         since, until, truncated = self._admin_audit_window(query)
@@ -7581,6 +8455,137 @@ class App:
             "resolved": True,
             "target": str(content_id),
             "action": action,
+            "decision_id": decision_id,
+        }
+
+    # ------------------------------------------------------------------- flags
+    def _require_operator(self, action: str) -> None:
+        """A fleet-wide switch belongs to the operator, not to a tenant admin (#67).
+
+        The override table has no tenant column, so a *tenant-scoped* admin
+        session could otherwise switch webhook delivery off for every tenant and
+        read which admin flipped it -- the one direction this service never lets
+        a tenant-bound principal take (compare ``_SESSION_PRIVILEGED_MODES`` on
+        session issuance). The admin role alone is not the authority here: the
+        operator's static token is.
+        """
+
+        principal = current_principal()
+        if str(principal.get("mode") or "") in self._SESSION_PRIVILEGED_MODES:
+            return
+        raise ApiError(
+            403,
+            "forbidden",
+            "%s is fleet-wide and requires the operator token" % action,
+        )
+
+    def feature_flag(self, name: str) -> bool:
+        """The value in force, memoised for one second (#67).
+
+        Read on hot paths, so a database round trip per stored event is not
+        acceptable, and read *while a request is in flight*, so an operator who
+        flips a flag must not have to restart anything. The cache is per process
+        and one second wide: long enough to keep the hot path cheap, short enough
+        that no test and no operator can mistake it for a deploy.
+        """
+
+        cached = self._flag_cache.get(name)
+        now = self.now()
+        if cached is not None and cached[1] > now:
+            return bool(cached[0])
+        try:
+            value = flags.resolve(name, self.repo.get_feature_flag(name))
+        except KeyError:  # pragma: no cover - the registry is code, so this is a typo
+            value = False
+        self._flag_cache[name] = (value, now + FLAG_CACHE_SECONDS)
+        return value
+
+    def list_admin_flags(self) -> Dict[str, Any]:
+        """The registry joined with the stored overrides, for an operator's page.
+
+        Every known flag appears even when it was never flipped, because "off by
+        default" and "not listed" must not look the same to whoever is asking
+        what the fleet is doing.
+
+        Reading is gated with writing: ``updated_by`` names an admin of *some*
+        tenant, so a tenant-bound reader would learn another tenant's operator
+        activity even without flipping anything.
+        """
+
+        self._require_operator("reading feature flags")
+
+        stored = {row["name"]: row for row in self.repo.list_feature_flags()}
+        items = []
+        for name, spec in flags.describe().items():
+            row = stored.get(name)
+            items.append(
+                {
+                    "name": name,
+                    "enabled": (
+                        spec["default"] if row is None else bool(row["enabled"])
+                    ),
+                    "default": spec["default"],
+                    "overridden": row is not None,
+                    "description": spec["description"],
+                    "updated_at": None if row is None else row["updated_at"],
+                    "updated_by": None if row is None else row["updated_by"],
+                }
+            )
+        return {"items": items}
+
+    def set_admin_flag(
+        self, name: str, body: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Flip one known flag and audit it (#67).
+
+        An unknown name is a `404` rather than an insert: the registry is code, so
+        a flag that no reader mentions is not a configuration decision, it is a
+        typo that would sit in the table looking authoritative forever. Flipping a
+        flag to the value it already has is still recorded as an event -- the
+        operator did the thing, and the audit line is the record of intent, not
+        just of change.
+
+        Only the operator may flip it: the table is fleet-wide and has no tenant
+        column, so accepting a tenant admin here would let one tenant switch off
+        every other tenant's deliveries.
+        """
+
+        self._require_operator("flipping a feature flag")
+        if not flags.known(name):
+            raise ApiError(404, "not_found", "unknown feature flag")
+        if "enabled" not in body:
+            raise BadRequest("enabled is required")
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise BadRequest("enabled must be true or false")
+        actor = str(current_principal().get("sub") or "local")
+        row = self.repo.set_feature_flag(
+            name, enabled, actor=actor, now=self.now()
+        )
+        # The flip must be visible to this process on the next request, not one
+        # cache window later: an operator reading the response would otherwise
+        # see `enabled: false` and a service still delivering webhooks.
+        self._flag_cache.pop(name, None)
+        decision_id = "flg_" + uuid.uuid4().hex[:16]
+        self.repo.append_event(
+            {
+                "type": "admin.flag.changed",
+                "created_at": self.now(),
+                "payload": {
+                    "actor": actor,
+                    "tenant_id": None,
+                    "flag": name,
+                    "before": row.get("before"),
+                    "after": enabled,
+                    "decision_id": decision_id,
+                },
+            }
+        )
+        return {
+            "name": name,
+            "enabled": enabled,
+            "before": row.get("before"),
+            "updated_by": actor,
             "decision_id": decision_id,
         }
 
@@ -7732,7 +8737,9 @@ class App:
                 return 200, self.health()
 
             if method == "GET" and parts == ["ready"]:
-                return 200, self.readiness()
+                payload = self.readiness()
+                code = 503 if payload["status"] == "not_ready" else 200
+                return code, payload
 
             if method == "GET" and parts == ["openapi.json"]:
                 return 200, self.openapi()
@@ -7806,6 +8813,18 @@ class App:
             ):
                 require_role("admin")
                 return 200, self.resolve_admin_moderation(parts[3], body, query)
+
+            if method == "GET" and parts == ["v1", "admin", "flags"]:
+                require_role("admin")
+                return 200, self.list_admin_flags()
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "admin", "flags"]
+            ):
+                require_role("admin")
+                return 200, self.set_admin_flag(parts[3], body)
 
             if method == "GET" and parts == ["v1", "admin", "audit"]:
                 require_role("admin")
@@ -7912,6 +8931,8 @@ class App:
                         str(message.get("id")),
                     ),
                 )
+                if self._query_flag(query, "receipts"):
+                    items = self.attach_receipts(parts[2], items)
                 return 200, {"items": items, "next_cursor": next_cursor}
 
             if (
@@ -7920,6 +8941,7 @@ class App:
                 and parts[:2] == ["v1", "conversations"]
                 and parts[3] == "messages"
             ):
+                self._enforce_residency(headers)
                 return self._shedded_turn(lambda: self.post_message(parts[2], body))
 
             if (

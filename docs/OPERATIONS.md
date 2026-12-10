@@ -21,6 +21,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_REQUIRE_API_KEYS` | unset | `1` refuses every authenticated route while `api_keys` is empty (401); any unrecognised value is treated as `1` so a typo fails closed |
 | `LARES_TENANT_ID` | unset | required tenant binding for `lares mcp serve`; never a tool argument |
 | `LARES_AUTH_SECRET` | unset | HMAC secret for session tokens |
+| `LARES_SCOPE_WEIGHTS` | unset | JSON object of retrieval scope -> weight, merged over `conversation 1.0, character 1.0, user_profile 0.8, world 0.6`. Every key must be a scope and every weight must satisfy `0 < w <= 1`; anything else raises at startup, so a typo cannot silently rank with the defaults. The ceiling is deliberate: a weight is relative emphasis between scopes, not an absolute score, so raising one scope above 1.0 would mean nothing while making the other three look de-emphasised; lower the scopes you want to demote instead. `App(scope_weights=...)` wins over the variable for that app and is fixed for its lifetime; without it the variable is re-read on each retrieval, so an operator can change the knob without a restart (an invalid value then raises on the read rather than at startup). Ties at equal fused rank, score and creation time fall back to the fixed order conversation > character > user_profile > world, and only then to the memory id. |
 | `LARES_LOG_LEVEL` | `INFO` | log level |
 | `LARES_LOG_JSON` | `true` | JSON logs |
 | `LARES_RATE_LIMIT_PER_MINUTE` | `120` | per-key rate; `0` disables |
@@ -78,6 +79,9 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
+| `LARES_AGE_GATE` | `off` | `require` enforces the adult gate on companion chat/regeneration; `off` (default) does not enforce it |
+| `LARES_AGE_REGION` | `US` | ISO country used to pick the age matrix row; an unknown code composes the strictest row |
+| `LARES_AGE_MATRIX` | bundled | path to a versioned age matrix JSON; an invalid file fails startup |
 | `LARES_MAX_INFLIGHT` | `32` | global cap on turns running at once; the rest get `429 overloaded` |
 | `LARES_TENANT_SHARE` | `0.5` | one tenant's fraction of the cap |
 | `LARES_SHED_LATENCY` | `2.5` | turn latency (seconds) at or above which the gate sheds; `0` disables |
@@ -599,7 +603,22 @@ docker compose --profile postgres --profile worker up
 
 ## Metrics and logs
 
-- `GET /health` is liveness; `GET /ready` checks the repository.
+- `GET /health` is liveness; `GET /ready` returns `ready`, `degraded`, or
+  `not_ready` with a per-check object: `repository`, `keyring`, `cipher`,
+  `extraction`, `outbox`, and `mode`. A configured-but-missing key directory, a
+  staged shred, dead-lettered outbox rows, outbox lag over
+  `LARES_OUTBOX_LAG_WARN_SECONDS` (default 300), an unwired `LARES_CIPHER`, or
+  `LARES_MODE=distributed` marks the process `degraded` rather than hiding the
+  gap; only a failing repository is `not_ready`, and that 503 carries the same
+  `checks` object with `repository.status: not_ready` (the `outbox` row is
+  `not_ready` as well, because it cannot be evaluated without the repository).
+  `LARES_OUTBOX_MAX_ATTEMPTS` is the dispatcher budget `/ready` counts dead
+  letters against: set it to the same value as
+  `lares outbox --max-attempts` (default 5), or a row the worker will never
+  claim again reads as merely pending. A non-numeric
+  `LARES_OUTBOX_LAG_WARN_SECONDS` / `LARES_OUTBOX_MAX_ATTEMPTS` falls back to
+  the default and marks the `outbox` row `degraded`; it never turns `/ready`
+  into a 500.
 - `GET /metrics` returns Prometheus text. It needs no credential (it is answered
   before routing), so the queue aggregates are read through a **one-second
   snapshot** (#380): two scrapes inside that window answer from the same read,
@@ -625,6 +644,18 @@ docker compose --profile postgres --profile worker up
   - `lares_embedding_failures_total` — embedding provider errors; three
     consecutive failures open a 60s circuit and retrieval falls back to
     keywords.
+- Latency histograms (`#627`): every series below renders `_bucket`, `_sum`,
+  and `_count`, so `histogram_quantile(0.95, ...)` is a real quantile rather
+  than an average of a summary.
+  - `lares_request_latency_seconds{method,route}` — one request, labelled by
+    the bounded route template (`unmatched` for an unknown shape), so a client
+    cannot mint a series with an id;
+  - `lares_retrieval_latency_seconds` — one memory retrieval, including the
+    warm-cache path;
+  - `lares_audit_query_latency_seconds` — one `/v1/admin/audit` page;
+  - `lares_request_errors_total{route,status_class="4xx|5xx"}` — failed
+    requests by route class. The `method` label is also bounded to the known
+    HTTP verbs (`other` otherwise), so neither label is caller-mintable.
 - Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
   - `lares_tokens_total` — prompt/completion tokens, labelled `kind` and
     `model`; `model` is bounded to the price book's keys and any unpriced
@@ -677,12 +708,78 @@ docker compose --profile postgres --profile worker up
   - `lares_trace_spans_total` — spans recorded, labelled by the bounded span
     name;
   - `lares_trace_dropped_total` — spans or rows dropped by `span_cap`,
+    `size_cap`, `usage_summary`, `write_failed`, `conversation_erased` (the
+    conversation was erased during the turn), `export_queue` (the exporter's
+    queue was full) or `export_failed` (the export raised); sustained drops
+    mean the trace is losing evidence.
     `size_cap`, `usage_summary`, or `write_failed`; sustained drops mean the
     trace is losing evidence.
-- Suggested alerts: 5xx rate, p95 latency, 429 rate, model 502 rate, rising
-  `lares_model_fallback_total`, TTFT p95, disk usage, a rising
-  `lares_usage_ledger_failures_total`, and any `lares_budget_rejections_total`
-  that is not explained by a known tenant cap.
+- The alert rules are checked in at `ops/prometheus/lares.rules.yml`.
+  `tests/test_observability_assets.py` fails when an alert expression
+  references a metric the code never emits, when an alert has no
+  severity/`for`, or when an alert has no runbook section below.
+
+## Alert runbook
+
+Each alert names the operator action. A missing section fails the
+observability test, so an alert cannot be added without its step.
+
+### LaresHighRequestLatency
+
+Read the `route` label. A single slow route is a code or query problem; every
+route is capacity, a slow model, or a slow database. Compare with
+`lares_retrieval_latency_seconds` before shedding traffic; if the service is
+already shedding (`lares_shed_total`), add capacity or reduce the per-tenant
+rate limit instead of raising the timeout.
+
+### LaresHighErrorRate
+
+Read `status_class`. A 5xx spike points at the service, the model gateway, or
+the store; a 4xx spike points at clients or a bad deploy of the contract. Check
+the `X-Request-Id` in the access log, then the model failure and fallback
+series. This is an error-budget burn: page the on-call.
+
+### LaresRetrievalSlow
+
+Retrieval is over the SLO while requests may still be inside theirs. Check the
+embedding provider and its circuit (`lares_embedding_failures_total`), then
+the memory store. If the provider is open, retrieval falls back to keywords;
+the turn stays correct but slower, so fix the provider rather than the timeout.
+
+### LaresAuditSlow
+
+The audit page is a read on the ledger. Check for a missing index after a
+migration, a long-running transaction holding locks, or an export sharing the
+database. Do not widen the page size to make p95 look better; the admin UI
+already pages.
+
+### LaresQueueBacklog
+
+The oldest pending job is more than five minutes old. Check
+`lares_queue_depth{state="pending"}` by priority and whether the worker is
+alive. Scale workers for a deep, moving queue; for a shallow, stuck one inspect
+the claim path and the model provider instead.
+
+### LaresDeadLetters
+
+Any dead-letter row needs a human. Run `lares jobs dead` to read the failures,
+fix the cause, then `lares jobs replay --dead`. A dead-letter row is not retried
+automatically, so silence here means the queue is lying about progress.
+
+### LaresInsecureCipher
+
+`DevCipher` handled traffic. It frames values but does not encrypt them; treat
+the deployment as plaintext until it is fixed. Set `LARES_CIPHER=aead` with the
+`crypto` extra and a provisioned `LARES_KEY_DIR`, then restart. Do not silence
+the alert.
+
+### LaresEmbeddingFailures
+
+The embedding call failed at least once in the window. Check credentials,
+quota, and the upstream status. Three consecutive failures open the circuit and
+retrieval falls back to keywords, so a sustained alert means recall is running
+degraded even though requests succeed.
+
 
 ## Model provider
 
@@ -1024,9 +1121,9 @@ Reads are tenant-scoped and return `404` for another tenant's turn. Retention
 uses the existing `LARES_RETENTION_DAYS` maintenance pass (`traces_pruned` in
 the maintenance report). Tracing adds `lares_trace_spans_total` (labelled by
 span name), `lares_trace_dropped_total` (labelled by `span_cap`, `size_cap`,
-`usage_summary`, `write_failed`, or `export_queue`), and
-`lares_trace_export_failures_total` (labelled by `reason`); alert on
-sustained drops or export failures. DSAR erase removes the subject's traces,
+`usage_summary`, `write_failed`, `conversation_erased`, `export_queue`, or
+`export_failed`), and `lares_trace_export_failures_total` (labelled by
+`reason`); alert on sustained drops or export failures. DSAR erase removes the subject's traces,
 and DSAR export includes a `traces` section with the same ownership rule as
 usage rows.
 
@@ -1628,20 +1725,22 @@ final delete fails, the event is already durable and the call raises
 loadable tenant key and is reported by `Keyring.list_staged`; it is never
 silently overwritten by a later shred. No key bytes appear in the event.
 
-The operator command is in the existing `lares keys` group (the same group that
-mints scoped API keys):
+The operator commands are in the existing `lares keys` group (the same group
+that mints scoped API keys):
 
 ```bash
 lares keys check --no-database   # key files only
 lares keys check                 # also list data tenants with no key
 lares keys check --json
+lares keys shred --tenant t1 --confirm t1
 ```
 
 `keys check` exits 1 for a key that is not regular, `0600`, process-owned and
 valid, for a staged `.shredding` file, and for a tenant that owns a character,
 conversation, or memory but has no loadable key. It exits 0 on a clean
-directory. `shred_tenant` is available to a caller that already has a
-repository; the destructive CLI verb is a later slice of this card.
+directory. `keys shred` requires the tenant id twice — once in `--tenant`, once
+in `--confirm` — and refuses any other confirmation before touching the key.
+It prints the `tenant.key_shredded` event id and key id on success.
 
 ## Data and backups
 
@@ -1796,7 +1895,7 @@ DSAR erase; endpoints are tenant configuration and are exempt.
 
 | Symptom | Check | Action |
 | --- | --- | --- |
-| readiness fails | `GET /ready` | inspect repository path, disk, migrations |
+| readiness fails | `GET /ready` | repository check is `not_ready`: inspect path, disk, migrations; `degraded`: read the failing check (keyring, cipher, outbox, mode) |
 | 500s | logs by `request_id` | inspect traceback; roll back the last deploy |
 | 502s | provider status, key, quota | rotate key or fall back to deterministic |
 | 429s | `lares_requests_total{status="429"}` | raise limits or fix a hot client |

@@ -1,0 +1,83 @@
+site_name: Lares · 家灵
+site_description: Agent-native companions that remember, live, and stay themselves.
+site_author: Hugo Xu
+docs_dir: docs
+site_dir: site
+use_directory_urls: true
+strict: true
+
+theme:
+  name: material
+  language: en
+  logo: images/lares-wordmark.svg
+  favicon: images/lares-wordmark.svg
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: amber
+      toggle:
+        icon: material/weather-night
+        name: Switch to the hearth theme
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: amber
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to the day theme
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+    - search.suggest
+
+plugins:
+  - search
+
+nav:
+  - Home: index.md
+  - API: API.md
+  - Architecture: ARCHITECTURE.md
+  - CompanionBench: COMPANIONBENCH.md
+  - Design: DESIGN.md
+  - MCP: MCP.md
+  - Memory: MEMORY.md
+  - Operations: OPERATIONS.md
+  - Persona: PERSONA.md
+  - Proactivity: PROACTIVITY.md
+  - Roadmap: ROADMAP.md
+  - Safety: SAFETY.md
+  - SDK: SDK.md
+  - Reference:
+      - API reference: reference/API.md
+      - CLI reference: reference/CLI.md
+  - Release:
+      - Release process: RELEASE.md
+      - Releases: releases/README.md
+  - Backup runbook: RUNBOOK-BACKUP.md
+  - Decisions:
+      - "0001 Checksummed schema migrations": adr/0001-checksummed-schema-migrations.md
+      - "0002 Webhook payload erase": adr/0002-webhook-payload-erase.md
+      - "0003 Memory pattern storage": adr/0003-memory-pattern-storage.md
+      - "0004 Scoped API keys table": adr/0004-scoped-api-keys-table.md
+      - "0005 Temporal memory and episodes": adr/0005-temporal-memory-and-episodes.md
+      - "0006 Webhook delivery tables": adr/0006-webhook-delivery-tables.md
+      - "0007 Job priority and dead letters": adr/0007-job-priority-and-dead-letters.md
+      - "0008 Queue tenant deficits": adr/0008-queue-tenant-deficits.md
+      - "0009 Frozen scope and trust columns": adr/0009-frozen-scope-and-trust-columns.md
+      - "0010 Quarantine and trust weight": adr/0010-quarantine-and-trust-weight.md
+      - "0011 Memory shares": adr/0011-memory-shares.md
+      - "0012 Envelope encryption": adr/0012-envelope-encryption.md
+      - "0013 Feature flags": adr/0013-feature-flags.md
+      - "0014 Embedding identity key": adr/0014-embedding-identity-key.md
+      - "0015 No runtime third-party translation": adr/0015-no-runtime-third-party-translation.md
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - footnotes
+  - tables
+  - toc:
+      permalink: true

@@ -146,10 +146,10 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "Ready"
+            "description": "Ready or degraded; `status` distinguishes them and `checks` names each dependency."
           },
           "503": {
-            "description": "Not ready"
+            "description": "Not ready; the body carries `checks` with `repository.status: not_ready` (other checks still appear; `outbox` is `not_ready` when it could not be evaluated)."
           }
         }
       }
@@ -697,6 +697,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "receipts",
+            "in": "query",
+            "description": "Attach the retrieval receipt behind each assistant turn.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           }
         ],
         "responses": {
@@ -751,7 +760,7 @@
             }
           },
           "403": {
-            "description": "Policy blocked"
+            "description": "Policy blocked, including residency_mismatch for an explicit cross-region write"
           },
           "402": {
             "description": "Budget exhausted (quota_exceeded)"
@@ -2494,6 +2503,86 @@
             "description": "No such job in this tenant"
           }
         }
+      }
+    },
+    "/v1/admin/flags": {
+      "get": {
+        "summary": "List every feature flag the service knows",
+        "description": "The registry from code joined with the stored overrides, so a flag that was never flipped still appears with its default. An operator who cannot see a flag cannot tell whether it is off or missing. Requires the operator token: flags are fleet-wide, and `updated_by` names an admin of some other tenant.",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Ignored: flags are global. Present so a client that always sends it is not surprised by a 400."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The flags in force, with their registry defaults."
+          },
+          "403": {
+            "description": "The caller is not the operator. A session, even an admin one, is tenant-bound and cannot read a fleet-wide switch."
+          }
+        },
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/v1/admin/flags/{name}": {
+      "post": {
+        "summary": "Turn one feature flag on or off",
+        "description": "Writes one override and one `admin.flag.changed` audit event, then answers with the previous value. An unknown name is `404`: the registry is code, so a flag nothing reads is a typo, not configuration. The flip is visible to the next request in this process; other processes see it within a second. Requires the operator token: the table has no tenant column, so one tenant's admin must not be able to silence every other tenant.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "A flag name from `GET /v1/admin/flags`."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "enabled"
+                ],
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The flag as stored, with `before` naming what it replaced (`null` if it had no override)."
+          },
+          "400": {
+            "description": "`enabled` is missing or not a boolean."
+          },
+          "403": {
+            "description": "The caller is not the operator. A session, even an admin one, is tenant-bound and cannot flip a fleet-wide switch."
+          },
+          "404": {
+            "description": "No flag by that name exists in the registry."
+          }
+        },
+        "tags": [
+          "admin"
+        ]
       }
     }
   },

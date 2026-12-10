@@ -126,6 +126,31 @@ class KeyCliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("missing tenant=t2", out)
 
+    def test_shred_requires_the_tenant_id_twice(self):
+        path = write_key(self.dir, "t1")
+        code, _, err = self.run_cli(
+            ["keys", "shred", "--tenant", "t1", "--confirm", "t2"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("repeat the tenant id", err)
+        self.assertTrue(os.path.exists(path))
+
+    def test_shred_deletes_the_key_and_writes_the_event(self):
+        path = write_key(self.dir, "t1", key_id="kid-7")
+        code, out, _ = self.run_cli(
+            ["keys", "shred", "--tenant", "t1", "--confirm", "t1"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("key_id=kid-7", out)
+        self.assertFalse(os.path.exists(path))
+        repo = SqliteRepository(self.db)
+        try:
+            events = repo.list_events(event_type="tenant.key_shredded")
+        finally:
+            repo.close()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["payload"]["key_id"], "kid-7")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

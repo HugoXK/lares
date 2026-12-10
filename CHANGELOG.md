@@ -5,12 +5,93 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The retrieval order is tunable without a code change (#618)**:
+  `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
+  `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
+  world 0.6`) and validated at construction: an unknown scope, a non-number, or
+  a weight outside `0 < w <= 1` raises `ValueError` naming the offender.
+  `App(scope_weights=...)` pins the weights for that app; without it the
+  variable is re-read per retrieval, so a change does not need a restart. The
+  weight multiplies every
+  fusion table, not only the quality signal: a weight that moves the composite
+  score while leaving the fused order untouched is the "silently ignored"
+  failure the card names. `character` moves `0.9 -> 1.0`, and equal fused rank,
+  score and creation time fall back to the fixed order before the memory id.
+- **Retrieval fuses BM25 and dense rankings (#624)**: `rank_candidates(...,
+  fusion=True)` adds Okapi BM25 over the turn's visible pool and fuses it with
+  the dense cosine ranking and a non-lexical quality signal by reciprocal-rank
+  fusion. Sorting is deterministic, each citation carries a versioned `fusion`
+  receipt with every signal's rank and contribution, and the legacy
+  `score()`/`retrieve()` arithmetic remains the replay reference.
+  `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+- **A reload keeps the memory receipt behind every reply (#18/#626)**: `GET
+  /v1/conversations/:id/messages?receipts=1` joins the retrieval snapshot behind
+  each assistant turn into the message list (selected ids, score/components,
+  matched terms, reason, `trace_id`, `prompt_hash`, per-candidate `erased`).
+  Bodies are resolved from the live relic, never copied into the message row, so
+  an erased memory reports `erased: true`/`text: null` instead of reappearing.
+  Both the snapshot and the trace reads are one bounded, tenant-scoped batch
+  per page; each cited relic's body is then resolved with one tenant-scoped
+  row read, so a page cites at most 32 relics per assistant turn. The console
+  does not request receipts yet, so a reload there shows no chips until the
+  read path is wired.
+- **Readiness names its dependencies (#61/#627)**: `/ready` now returns
+  `ready`, `degraded`, or `not_ready` with per-check detail for the repository,
+  tenant keyring, cipher mode, extraction queue, outbox backlog and deployment
+  mode. A configured-but-missing key directory, staged shred, dead-lettered
+  outbox rows, lag over `LARES_OUTBOX_LAG_WARN_SECONDS`, an unwired cipher, or
+  `LARES_MODE=distributed` is `degraded` (HTTP 200) instead of silently green;
+  only a failing repository is `not_ready`, and that 503 keeps the documented
+  `checks` body (`repository.status: not_ready`). The dead-letter count uses
+  `LARES_OUTBOX_MAX_ATTEMPTS` (default 5) so it matches the budget of
+  `lares outbox --max-attempts`; an unparseable threshold degrades the row
+  instead of returning a 500. Adds payload-free `outbox_backlog(now,
+  max_attempts)` to the in-memory and SQL adapters.
+- **Embedding vectors are keyed by tenant and model (#16/#623)**: migration
+  v25 rebuilds `memory_embeddings` under `(tenant_id, memory_id, model)`,
+  deriving the tenant from the relic's character path. Every production reader passes the active model
+  (`get_embeddings(..., model=...)`), `exact_embedding_scan` is model-scoped, and
+  the fork copy refuses to relabel, so two models neither overwrite nor silently
+  compare. The Postgres adapter adds the tenant
+  column and moves the primary key in place.
+- **A pinned tenant refuses an explicit cross-region message write (#49)**:
+  `LARES_TENANT_REGIONS` maps a tenant to a region. On
+  `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before
+  any row is written: a mismatch is `403 residency_mismatch`, records one
+  `residency.rejected` event (tenant and declared region, never message text),
+  and leaves the conversation untouched; an omitted header is allowed, and an
+  invalid value is `400 invalid_region`. The pin source is configuration
+  because the schema has no `tenants` table yet.
+
 - **Key custody is operable from the CLI and paired with data tenants (#49)**:
   `lares keys check` validates every `<tenant>.key` file, reports staged
   `.shredding` files, and exits 1 when a tenant that owns a character,
   conversation, or memory has no loadable key; `--no-database` checks files
-  only and `--json` emits the report. The data-tenant set comes from a new
+  only and `--json` emits the report. `lares keys shred --tenant t1 --confirm
+  t1` deletes the key and writes `tenant.key_shredded`, refusing unless the
+  tenant id is typed twice. The data-tenant set comes from a new
   `Repository.list_data_tenants()` implemented in all adapters.
+- **SLO alerts are checked in and gated (#627)**: `ops/prometheus/lares.rules.yml` carries alerts for request latency/errors, retrieval, audit, queue age, dead letters, insecure cipher, and embedding failures. `tests/test_observability_assets.py` (and `scripts/check_observability.py`) fail when an expression references a metric the code never emits, when a histogram suffix is mistyped, when an alert lacks severity/`for`, or when its runbook section is missing from `docs/OPERATIONS.md`.
+
+- **Request, retrieval, and audit latency expose real p95s (#627)**: `Metrics.histogram` keeps cumulative buckets and renders `_bucket`/`_sum`/`_count`, so Prometheus can compute a quantile. `/v1/admin/audit` and memory retrieval are timed, requests carry a bounded route template plus a 4xx/5xx error counter, and the HTTP verb label is bounded to known verbs. The exposition also places `_sum`/`_count` before the label block for labeled summaries, which is the form Prometheus parses.
+- **Companion features get an opt-in adult gate and a regional child-safe
+  floor (#628)**: `AgeGate` reads the newest stored `age_verification` and
+  guards native chat, regeneration, and the OpenAI-compatible path with
+  `403 age_gate_required`; self-harm support is never gated. `LARES_AGE_GATE=require`,
+  `LARES_AGE_REGION`, and `LARES_AGE_MATRIX` opt a deployment in, and an invalid
+  matrix fails startup. Every check appends an `age_gate` event with the
+  outcome, reason, method, threshold, region, and matrix version - no evidence
+  or birth date. A verification is scoped to the tenant that recorded it and
+  the audit row names its tenant and conversation, so one tenant's user id
+  never opens another tenant's gate and the refusal is on that tenant's
+  operator page. The versioned matrix now carries a per-region `teen_quiet`
+  night window that `policy_for` hands to `Policy`, so a stricter market cannot
+  be narrowed by a request.
+- **Crisis replies carry regional resources (#628)**: a self-harm turn is
+  routed once to `support` or `imminent`; the fixed reply appends the region's
+  helplines from `lares/policies/crisis_matrix.json` and falls back to the
+  international directory rather than another market's number. The matrix is
+  versioned, so a reply can be tied to the data that produced it.
 
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
@@ -19,6 +100,27 @@ record.
   failed final delete keeps the event and raises `ShredError` naming the staged
   file. A leftover staged shred is never overwritten, and no key bytes reach the
   event.
+- **Safety rules are a versioned pack, not branches in code (#41)**: the new
+  `lares/policy.py` loads `{version, region, rules}` into immutable rule
+  objects, resolves matching labels by priority with a deterministic `id`
+  tie-break, and lints duplicate ids, unreachable rules and mandatory-rule
+  relaxations against a base pack. `lares/safety.py::screen` keeps its exact
+  signature and keys and now resolves over the shipped `policies/v1.json`; a
+  regional `policies/<region>.json` overrides it, and an unknown region falls
+  back to `v1`. The lint/eval CLI is a follow-up.
+
+- **The documentation is a searchable, linked site (#70)**: `mkdocs.yml` builds
+  the existing `docs/*.md`, the ADRs and the generated reference pages with
+  Material's client-side search, and `docs/index.md` is the README rendered for
+  the site (root-relative links become site paths, source links become GitHub
+  blob URLs) by `scripts/gen_docs_reference.py --home`. A new `docs` CI job
+  installs the pinned `docs/requirements.txt`, runs all three generators with
+  `--check`, the link checker, and `mkdocs build --strict`; `make docs` and
+  `make docs-check` do the same locally. `tests/test_docs_toolchain.py`
+  also asserts every `docs/**/*.md` page appears in the nav, because
+  `--strict` only logs a missing page instead of failing. `pyproject.toml`
+  still declares no runtime dependency, and `docs/requirements.txt` pins
+  only the toolchain the build actually runs.
 
 - **Per-tenant key custody is checked before any key is used (#49)**:
   `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when
@@ -47,8 +149,18 @@ record.
   inside a balanced, paired quotation; a narration prefix the text writes for
   itself ("story:", "for example:") is not provenance and exempts nothing,
   because the scored text is attacker-controlled. Quoting one's own payload
-  still exempts, since the scorer is not told who wrote the text. Enforcement
-  and the red-team bench are the next slices of the card.
+  still exempts, since the scorer is not told who wrote the text.
+  `lares bench security --redteam` runs the committed
+  `tests/fixtures/redteam.jsonl` corpus (direct, indirect, encoded,
+  multilingual, multi-turn, memory-persisted, quoted, ordinary) and prints the
+  scorer's attack success rate and benign false-positive rate; it fails above
+  5% ASR or 2% FPR. ASR is measured on the scorer, not on model compliance.
+  A blocked turn is now refused in the chat prelude, before extraction and the
+  model call, and recorded as a `prompt_injection` decision with the score,
+  labels, scorer version, and `decision_id`; the blocked user message is kept
+  for the user's record but excluded from later history. Quoted fiction is
+  answered and logged as `quoted_exempt`. The canary critical event is the
+  remaining slice of the card.
 - **Recalled memories are labelled untrusted data in the prompt (#44)**:
   `lares.promptguard.wrap_retrieved(kind, text)` puts each memory, lore, tool,
   web, or recall payload inside a typed

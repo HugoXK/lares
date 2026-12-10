@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+from .age import AgeGate, load_matrix
 from .budget import BudgetGuard
 from .config import Config
 from .embeddings import build_provider
@@ -100,6 +101,16 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         if meter_usage
         else None
     )
+    # #628: an opt-in adult gate. Building it here means an invalid matrix
+    # fails startup instead of letting the first companion turn decide against
+    # a half-read policy.
+    age_gate = None
+    if config.age_gate_mode == "require":
+        age_gate = AgeGate(
+            repository,
+            matrix=load_matrix(config.age_matrix_path),
+            region=config.age_region,
+        )
     return App(
         token=config.token if token is None else token,
         auth_secret=config.auth_secret,
@@ -121,4 +132,5 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         embedding_provider=build_provider(config),
         policy_version=config.policy_version,
         model_version=config.model_name,
+        age_gate=age_gate,
     )

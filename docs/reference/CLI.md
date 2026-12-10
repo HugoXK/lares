@@ -69,7 +69,9 @@ Lares — agent-native companions that remember.
 ## lares bench
 
 - `-h, --help`: show this help message and exit
-- `{calibrate,all,verify,leaderboard,gate}`
+- `{calibrate,all,verify,leaderboard,gate,security}`
+- `--redteam`: bench security: run the committed prompt-injection corpus
+- `--fixture`: bench security: JSONL corpus path (default: tests/fixtures/redteam.jsonl)
 - `report`
 - `--baseline`
 - `--current`
@@ -511,6 +513,13 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 
 - `-h, --help`: show this help message and exit
 - `--no-database`: check key files only; do not list tenants that own data
+- `--json`
+
+## lares keys shred
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--confirm`: repeat --tenant exactly; typing it twice is the confirmation
 - `--json`
 
 ## lares replay
