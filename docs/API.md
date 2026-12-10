@@ -28,7 +28,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/health` | liveness, version, counts |
-| GET | `/ready` | readiness (repository check) |
+| GET | `/ready` | readiness: `ready`/`degraded` with repository, keyring, cipher, extraction, outbox and mode checks |
 | GET | `/metrics` | Prometheus text exposition |
 | GET | `/openapi.json` | OpenAPI 3 document |
 | POST | `/v1/auth/session` | exchange an authenticated principal for a signed token |
