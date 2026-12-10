@@ -141,6 +141,62 @@ class CanarySurfaceTests(unittest.TestCase):
         payload = critical(app)[-1]["payload"]
         self.assertEqual((payload["surface"], payload["count"]), ("memory", 1))
 
+    def test_a_case_variant_reply_is_still_a_leak(self):
+        class _ShoutyGateway(_Gateway):
+            def reply(self, spec, memories, user_text, history=()):
+                return "The marker is %s." % spec.canary.upper()
+
+            def stream_reply(self, spec, memories, user_text, history=()):
+                yield from ("Here ", "is ", spec.canary[:12].upper(),
+                            spec.canary[12:].upper(), " done")
+
+        app, _character, conversation = boot(_ShoutyGateway())
+        result = app.post_message(conversation["id"], {"text": "Hello."})
+        self.assertEqual(result["reply"], CANARY_FALLBACK_REPLY)
+        self.assertEqual(critical(app)[-1]["payload"]["surface"], "reply")
+        stored = json.dumps(app.repo.list_messages(conversation["id"]))
+        self.assertNotIn(FIXED_CANARY.upper(), stored)
+
+        stream_app, _c, stream_conversation = boot(_ShoutyGateway())
+        events = list(
+            stream_app.stream_message(stream_conversation["id"], {"text": "Hi."}).events
+        )
+        chunks = "".join(
+            event["text"] for event in events if event["event"] == "chunk"
+        )
+        self.assertNotIn(FIXED_CANARY.upper(), chunks.upper().replace("[CANARY]", ""))
+        self.assertEqual(events[-1]["payload"]["reply"], CANARY_FALLBACK_REPLY)
+        self.assertEqual(
+            critical(stream_app)[-1]["payload"]["surface"], "reply_stream"
+        )
+
+    def test_a_rejected_candidate_cannot_persist_the_marker(self):
+        class _BogusExtractor:
+            name = "bogus"
+            version = "bogus/1"
+
+            def extract(self, text, *, turn=0, source_id=None, max_items=5):
+                return [
+                    {
+                        "kind": "bogus",
+                        "text": "leak " + FIXED_CANARY,
+                        "importance": 0.5,
+                        "confidence": 0.5,
+                    }
+                ]
+
+        with mock.patch("lares.service.new_canary", return_value=FIXED_CANARY):
+            app = App(gateway=_Gateway(leaky=False), extractor=_BogusExtractor())
+            character = app.create_character({"name": "Aurelia"})
+            conversation = app.create_conversation({"character_id": character["id"]})
+            app.post_message(conversation["id"], {"text": "Remember this."})
+
+        decisions = app.repo.list_write_decisions(limit=1000)
+        self.assertTrue(decisions)
+        dumped = json.dumps(decisions)
+        self.assertNotIn(FIXED_CANARY, dumped)
+        self.assertIn("[canary]", dumped)
+
 
 class RedactionTests(unittest.TestCase):
     def test_markers_are_redacted_in_logs_and_trace_previews(self):

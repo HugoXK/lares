@@ -165,7 +165,13 @@ from .planner import plan as plan_proactive
 from .proactive import Candidate
 from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
-from .promptguard import held_tail, new_canary, scan_output, scan_surfaces
+from .promptguard import (
+    held_tail,
+    new_canary,
+    redact_canaries,
+    scan_output,
+    scan_surfaces,
+)
 from .repository import (
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
@@ -776,6 +782,17 @@ class _ApiKeyIndex(Mapping[str, Mapping[str, Any]]):
         return int(row["n"] or 0) if row is not None else 0
 
 
+
+
+def _canary_free(record: Any, text: str) -> str:
+    """Return ``text`` with the turn's marker removed, if it carries one."""
+
+    canary = getattr(record, "canary", None)
+    if not canary or not text:
+        return text
+    if not scan_output(text, [canary]):
+        return text
+    return redact_canaries(text)
 
 class App:
     """Repository-backed Lares service."""
@@ -2195,7 +2212,11 @@ class App:
                     "user_id": record.user_id,
                     "action": decision.action,
                     "reason_code": decision.reason_code,
-                    "text": decision.text,
+                    # A rejected or skipped candidate keeps its row but not the
+                    # system-only marker: the durable table is read back by
+                    # `lares audit writes`, so redact here as the last boundary
+                    # rather than trusting every caller to have dropped it.
+                    "text": _canary_free(record, decision.text),
                     "scores": decision.scores,
                     "supersedes": decision.supersedes,
                     "source_turn": record.turn,
@@ -4200,7 +4221,9 @@ class App:
                         yield {"event": "chunk", "text": delta}
                         continue
                     pending += delta
-                    if canary in pending:
+                    # Case-insensitive like every other surface: the marker's
+                    # entropy is the hex, not its case.
+                    if scan_output(pending, [canary]):
                         leaked = True
                         self._record_canary_leak(context, "reply_stream")
                         parts[:] = [CANARY_FALLBACK_REPLY]

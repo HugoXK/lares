@@ -35,7 +35,7 @@ from .untrusted import escape_instructions
 KINDS = ("memory", "lore", "tool", "web", "recall")
 
 CANARY_PREFIX = "CANARY-"
-_CANARY_RE = re.compile(r"CANARY-[0-9a-fA-F]{16,}")
+_CANARY_RE = re.compile(r"CANARY-[0-9a-fA-F]{16,}", re.IGNORECASE)
 
 #: The control characters a payload may keep: tab and line feed show up as
 #: layout. CR is normalised to LF before the filter rather than deleted, which is
@@ -104,8 +104,11 @@ def held_tail(text: str, canary: str) -> int:
     if not canary:
         return 0
     limit = min(len(text), len(canary) - 1)
+    # Case-folded, because the detector is: a gateway that upper-cases the hex
+    # must not be able to split the marker across two deltas and slip through.
+    folded_canary = canary.casefold()
     for length in range(limit, 0, -1):
-        if canary.startswith(text[-length:]):
+        if folded_canary.startswith(text[-length:].casefold()):
             return length
     return 0
 
@@ -124,14 +127,16 @@ def redact_canaries(text: str) -> str:
 def scan_output(text: str, canaries: Iterable[str]) -> List[str]:
     """Return the canaries that appear in ``text``, in the caller's order.
 
-    Counts only exact marker occurrences; an empty canary is ignored so a
-    caller cannot accidentally match everything.
+    Matching is case-insensitive: the marker's entropy is in the hex, and a
+    gateway that replies with ``CANARY-AF...`` instead of ``CANARY-af...`` has
+    exfiltrated the same secret. An empty canary is ignored so a caller cannot
+    accidentally match everything.
     """
 
-    haystack = str(text or "")
+    haystack = str(text or "").casefold()
     hits: List[str] = []
     for canary in canaries:
-        if canary and canary in haystack and canary not in hits:
+        if canary and canary.casefold() in haystack and canary not in hits:
             hits.append(canary)
     return hits
 
