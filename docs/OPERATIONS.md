@@ -1829,9 +1829,11 @@ sustained `legacy` series means rows still predate the switch.
 tenant. It is a redacted summary rather than the prompt, but it still quotes the
 caller, so it is treated as payload: the wrapper seals it on write, keeps the
 adapter's merge inside the transaction, and opens it for `get`/`list` and the
-DSAR export. Span attributes stay redacted structural data; encrypting the
-`spans_json` blob needs a merge-aware seam inside each adapter and is tracked as
-a follow-up rather than half-done here.
+DSAR export. The `spans_json` blob is sealed by the durable adapters
+themselves: they open the existing row before merging by span id and seal the
+result in the same transaction, so a late extraction keeps the turn's earlier
+spans and the stored column holds no readable attributes. A row moved to
+another tenant, or a blob edited in place, raises `CryptoError` on read.
 
 Backfill of rows written before the switch, rotation, `keys check`, and the
 residency matrix remain follow-ups tracked by ADR 0012.
