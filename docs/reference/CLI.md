@@ -441,6 +441,23 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--signature-only`: check the signature but not the tree binding (explicit opt-out)
 - `--json`
 
+## lares compliance
+
+- `-h, --help`: show this help message and exit
+
+## lares compliance build
+
+- `-h, --help`: show this help message and exit
+- `--out`
+- `--require`: comma-separated artifacts that must be present (default: all)
+- `--commit`: expected commit (defaults to git HEAD)
+
+## lares compliance verify
+
+- `-h, --help`: show this help message and exit
+- `directory`
+- `--commit`
+
 ## lares episodes
 
 - `-h, --help`: show this help message and exit

@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from lares import compliance
+from lares.cli import main
 from lares.compliance import (
     PACK_FILE,
     SIGNATURE_FILE,
@@ -128,6 +129,17 @@ class SigningTests(unittest.TestCase):
         with self.assertRaises(ArtifactError) as caught:
             verify_pack(self.directory, commit=COMMIT)
         self.assertEqual(caught.exception.field, "signature")
+
+    def test_the_cli_builds_and_verifies(self):
+        argv = ["compliance", "build", "--out", self.directory, "--require", "age"]
+        self.assertEqual(main(argv + ["--commit", COMMIT]), 0)
+        self.assertEqual(
+            main(["compliance", "verify", self.directory, "--commit", COMMIT]), 0
+        )
+        self.assertEqual(
+            main(["compliance", "verify", self.directory, "--commit", OTHER]), 1
+        )
+
 
 
 class GateTests(unittest.TestCase):

@@ -41,6 +41,7 @@ nav:
   - API: API.md
   - Architecture: ARCHITECTURE.md
   - CompanionBench: COMPANIONBENCH.md
+  - Compliance: COMPLIANCE.md
   - Design: DESIGN.md
   - MCP: MCP.md
   - Memory: MEMORY.md
