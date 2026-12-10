@@ -94,16 +94,24 @@ class RepositoryContract:
         )
         self.assertEqual(self.repo.get_embeddings(["mem_dim_b"]), {})
 
-    def test_embedding_write_rejects_model_mismatch(self):
+    def test_a_second_model_is_stored_alongside_and_isolated(self):
+        """P14b-1: a model swap is a new space, not a rejected write."""
         self.repo.save_memory(new_memory("fact", "model", id="mem_model_a"))
         self.repo.save_memory(new_memory("fact", "model", id="mem_model_b"))
         self.repo.save_embedding("mem_model_a", "model-a", [0.1, 0.2])
-        with self.assertRaises(EmbeddingDimensionMismatch) as raised:
-            self.repo.save_embedding("mem_model_b", "model-b", [0.3, 0.4])
-        self.assertEqual(raised.exception.stored_model, "model-a")
-        self.assertEqual(raised.exception.offered_model, "model-b")
-        self.assertEqual(raised.exception.stored_dim, 2)
-        self.assertEqual(raised.exception.offered_dim, 2)
+        self.repo.save_embedding("mem_model_b", "model-b", [0.3, 0.4])
+        self.assertEqual(
+            self.repo.get_embeddings(["mem_model_a", "mem_model_b"], model="model-b"),
+            {"mem_model_b": [0.3, 0.4]},
+        )
+        a_only = self.repo.exact_embedding_scan(
+            "default", [0.1, 0.2], 10, model="model-a"
+        )
+        b_only = self.repo.exact_embedding_scan(
+            "default", [0.3, 0.4], 10, model="model-b"
+        )
+        self.assertEqual([row["memory_id"] for row in a_only], ["mem_model_a"])
+        self.assertEqual([row["memory_id"] for row in b_only], ["mem_model_b"])
 
     def test_embedding_write_accepts_matching_identity(self):
         self.repo.save_embedding("mem_ok_a", "model-a", [0.1, 0.2])
@@ -198,7 +206,7 @@ class RepositoryContract:
             expected.append((memory_id, dot / norm))
         expected.sort(key=lambda item: (-item[1], item[0]))
 
-        scanned = self.repo.exact_embedding_scan("default", query, 6)
+        scanned = self.repo.exact_embedding_scan("default", query, 6, model="model-a")
         self.assertEqual([row["memory_id"] for row in scanned], [m for m, _ in expected])
         for row, (_, score) in zip(scanned, expected):
             self.assertAlmostEqual(row["score"], score, places=9)
@@ -210,7 +218,9 @@ class RepositoryContract:
         self._seed_vectors(
             "chr_scan_b", {"mem_theirs": [1.0, 0.0, 0.0]}, tenant_id="tenant-b"
         )
-        rows = self.repo.exact_embedding_scan("tenant-a", [1.0, 0.0, 0.0], 10)
+        rows = self.repo.exact_embedding_scan(
+            "tenant-a", [1.0, 0.0, 0.0], 10, model="model-a"
+        )
         self.assertEqual([row["memory_id"] for row in rows], mine)
 
     def test_exact_scan_orders_descending_and_honours_k(self):
@@ -222,11 +232,18 @@ class RepositoryContract:
                 "mem_mid": [1.0, 1.0, 0.0],
             },
         )
-        rows = self.repo.exact_embedding_scan("default", [1.0, 0.0, 0.0], 2)
+        rows = self.repo.exact_embedding_scan(
+            "default", [1.0, 0.0, 0.0], 2, model="model-a"
+        )
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["memory_id"], "mem_close")
         self.assertGreaterEqual(rows[0]["score"], rows[1]["score"])
-        self.assertEqual(self.repo.exact_embedding_scan("default", [1.0, 0.0, 0.0], 0), [])
+        self.assertEqual(
+            self.repo.exact_embedding_scan(
+                "default", [1.0, 0.0, 0.0], 0, model="model-a"
+            ),
+            [],
+        )
 
     def test_an_unowned_memory_is_checked_under_default(self):
         # A relic with no ``character_id`` has no characters row: the tenant
@@ -239,7 +256,9 @@ class RepositoryContract:
         self.repo.save_embedding(orphan.id, "model-a", [0.1, 0.2])
         scanned = [
             row["memory_id"]
-            for row in self.repo.exact_embedding_scan("default", [0.1, 0.2], 10)
+            for row in self.repo.exact_embedding_scan(
+                "default", [0.1, 0.2], 10, model="model-a"
+            )
         ]
         self.assertIn(orphan.id, scanned)
 
@@ -3148,11 +3167,17 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "feature flag overrides"),
+            (migrations.SCHEMA_VERSION, "tenant and model keyed embeddings"),
         )
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 1)
+        feature_flags = next(
+            item for item in migrations.STEPS if item.name == "feature flag overrides"
+        )
+        self.assertEqual(feature_flags.version, 24)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
+        self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 5)
         self.assertIn(
-            "feature_flags",
+            "tenant_id",
             migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],
         )
         leases = next(

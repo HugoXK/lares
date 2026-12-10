@@ -472,13 +472,14 @@ async function selectConversation(id, { silent = false } = {}) {
   if (!silent) say(roomNote, t("note.room.reading"));
   try {
     const [messages, memories, relationship] = await Promise.all([
-      apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages`),
+      apiAll(`/v1/conversations/${encodeURIComponent(id)}/messages?receipts=1`),
       apiAll(`/v1/characters/${encodeURIComponent(state.characterId)}/memories?branch=${encodeURIComponent(state.branch)}&status=all`),
       api(`/v1/relationships/${encodeURIComponent(state.characterId)}?user_id=keeper`),
     ]);
     state.messages = messages;
     state.memories = memories;
     state.relationship = relationship;
+    hydrateReceipts(id, messages);
     renderMessages({ stick: true });
     renderMemories();
     renderHearth();
@@ -486,6 +487,65 @@ async function selectConversation(id, { silent = false } = {}) {
   } catch (error) {
     if (!silent) say(roomNote, error.message, { error: true });
   }
+}
+
+function hydrateReceipts(conversationId, messages) {
+  // A reload keeps the "why" behind every assistant turn: the receipt is the
+  // same retrieval evidence the live reply carried, with body text resolved
+  // from the live relic at read time.
+  for (const message of messages) {
+    if (!message.receipt || message.role !== "assistant") continue;
+    applyReceipt(state.turns, `${conversationId}:${message.turn}`, message.receipt);
+  }
+}
+
+/* A receipt is evidence the service kept, not evidence this page witnessed, so
+   the record carries where it came from. A "live" record already holds stronger
+   evidence (grounding, critic) for that turn and always wins. A "receipt" record
+   is refreshed on every load of its conversation: a memory forgotten in between
+   turns the stored body into the erased marker, and the record has to follow the
+   new receipt instead of keeping the old body because it arrived first (#630). */
+export function applyReceipt(turns, key, receipt) {
+  const existing = turns.get(key);
+  if (existing && existing.source === "live") return false;
+  const record = receiptRecord(receipt);
+  if (!record) {
+    // The turn still has a receipt but nothing left to show: every candidate
+    // was removed. Drop the stale receipt rather than render it again.
+    if (!existing) return false;
+    turns.delete(key);
+    return true;
+  }
+  turns.set(key, record);
+  return true;
+}
+
+export function receiptRecord(receipt) {
+  if (!receipt) return null;
+  const candidates = receipt.candidates || [];
+  if (!candidates.length) return null;
+  return {
+    source: "receipt",
+    used: candidates.length,
+    written: 0,
+    critic: null,
+    citations: candidates.map((candidate) => ({
+      memory_id: candidate.memory_id,
+      text: candidate.text,
+      score: candidate.score,
+      reason: candidate.reason,
+      matched_terms: candidate.matched_terms,
+      erased: candidate.erased || !candidate.text,
+    })),
+    grounding: null,
+  };
+}
+
+/* The one place that decides whether a citation is a link to its relic or the
+   non-actionable chip: a relic that was erased, or came back without a body,
+   cannot be opened. */
+export function citationIsActionable(citation) {
+  return Boolean(citation) && !citation.erased && Boolean(citation.text);
 }
 
 function renderConversationSelect() {
@@ -612,6 +672,7 @@ function abortStream() {
 function rememberTurn(conversationId, payload) {
   if (!payload || typeof payload.turn !== "number") return;
   state.turns.set(`${conversationId}:${payload.turn}`, {
+    source: "live",
     used: (payload.memories_used || []).length,
     written: (payload.memory_written || []).length,
     critic: payload.critic || null,
@@ -629,23 +690,32 @@ function summarizeTurn(payload) {
   return parts.join(" · ");
 }
 
-function groundingBlock(record) {
-  const grounding = record.grounding || {};
-  const claims = Number(grounding.claims) || 0;
-  const supported = Number(grounding.supported) || 0;
-  const labels = {
-    grounded: t("grounding.grounded", { supported, claims }),
-    partial: t("grounding.partial", { supported, claims }),
-    unsupported: t("grounding.unsupported", { claims: plural(claims, "claim") }),
-    no_claims: t("grounding.none"),
-  };
-  const box = el("div", { class: "grounding" },
-    el("span", {
+export function groundingBlock(record) {
+  const grounding = record.grounding || null;
+  const box = el("div", { class: "grounding" });
+  if (grounding) {
+    const claims = Number(grounding.claims) || 0;
+    const supported = Number(grounding.supported) || 0;
+    const labels = {
+      grounded: t("grounding.grounded", { supported, claims }),
+      partial: t("grounding.partial", { supported, claims }),
+      unsupported: t("grounding.unsupported", { claims: plural(claims, "claim") }),
+      no_claims: t("grounding.none"),
+    };
+    box.append(el("span", {
       class: grounding.status === "unsupported" ? "grounding-status warn" : "grounding-status",
       text: labels[grounding.status] || t("grounding.unknown"),
-    }),
-  );
+    }));
+  }
   for (const citation of record.citations || []) {
+    if (!citationIsActionable(citation)) {
+      box.append(el("span", {
+        class: "citation erased",
+        title: t("citation.erased"),
+        text: t("citation.erased"),
+      }));
+      continue;
+    }
     const terms = Array.isArray(citation.matched_terms)
       ? citation.matched_terms.filter((term) => typeof term === "string" && term)
       : [];
@@ -1115,12 +1185,6 @@ async function undoMemory(memory) {
     state.relicBusy = false;
   }
 }
-
-function cssEscape(value) {
-  if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(String(value));
-  return String(value).replace(/["\\]/g, "\\$&");
-}
-
 
 function openEdit(memory, item) {
   if (item.querySelector(".relic-edit")) return;

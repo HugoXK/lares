@@ -786,36 +786,6 @@ def memory_tenant(
     return _meta_tenant(memory.meta, character_tenant)
 
 
-def embedding_identity_conflict(
-    stored: Iterable[Tuple[str, Optional[int]]], model: str, dim: int
-) -> Optional[EmbeddingDimensionMismatch]:
-    """The first stored vector identity that disagrees with the offered one.
-
-    ``memory_embeddings`` carries ``model`` and ``embedding_dim`` since v19, so
-    the comparison is data, not a convention. A row whose dimension predates
-    the column (``None``) still disagrees on the model, and is not compared on
-    the dimension it never recorded. Keeping the rule here means the SQL and
-    in-memory adapters cannot drift apart.
-    """
-
-    for stored_model, stored_dim in stored:
-        if str(stored_model) != str(model):
-            return EmbeddingDimensionMismatch(
-                stored_model=stored_model,
-                stored_dim=stored_dim,
-                offered_model=model,
-                offered_dim=dim,
-            )
-        if stored_dim is not None and int(stored_dim) != int(dim):
-            return EmbeddingDimensionMismatch(
-                stored_model=stored_model,
-                stored_dim=stored_dim,
-                offered_model=model,
-                offered_dim=dim,
-            )
-    return None
-
-
 def rank_embedding_rows(
     rows: Iterable[Tuple[str, Sequence[float]]], vector: Sequence[float], k: int
 ) -> List[Dict[str, Any]]:
@@ -963,6 +933,14 @@ def _normalize_outbox_event(event: Dict[str, Any]) -> Dict[str, Any]:
 #: query without ``tenant_id`` reads. The outbox column default and the query
 #: rule must be the same value; ``all_tenants`` is the only read that escapes it.
 OUTBOX_DEFAULT_TENANT = "default"
+
+#: The default budget for dead-lettering an outbox row in readiness reporting.
+#: It is the outbox dispatcher's default (``lares/outbox.py:DEFAULT_MAX_ATTEMPTS``,
+#: 5), not the webhook worker's (3): the dispatcher is what claims outbox rows.
+#: A deployment that runs ``lares outbox --max-attempts N`` passes the same N as
+#: ``max_attempts`` (``/ready`` reads ``LARES_OUTBOX_MAX_ATTEMPTS``, default 5),
+#: so the two cannot disagree about which rows are stranded.
+OUTBOX_DEAD_LETTER_ATTEMPTS = 5
 
 
 def _outbox_tenant(tenant_id: Any) -> str:
@@ -1440,6 +1418,10 @@ class Repository(Protocol):
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
     ) -> Optional[Memory]: ...
+    def get_memories(
+        self, memory_ids: Sequence[str], *, tenant_id: Optional[str]
+    ) -> Dict[str, Memory]:
+        """Read many bodies in one bounded query, keyed by memory id."""
     def delete_memory(self, memory_id: str) -> bool: ...
     def list_memories(
         self,
@@ -1849,10 +1831,10 @@ class Repository(Protocol):
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None: ...
     def get_embeddings(
-        self, memory_ids: Sequence[str]
+        self, memory_ids: Sequence[str], model: Optional[str] = None
     ) -> Dict[str, List[float]]: ...
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]: ...
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None: ...
     def prune_events(self, before: float, keep_types: Sequence[str] = ()) -> int: ...
@@ -2190,6 +2172,16 @@ class InMemoryRepository:
             if owner != tenant_id:
                 return None
         return Memory.from_dict(memory.to_dict())
+
+    def get_memories(
+        self, memory_ids: Sequence[str], *, tenant_id: Optional[str]
+    ) -> Dict[str, Memory]:
+        result: Dict[str, Memory] = {}
+        for memory_id in dict.fromkeys(str(item) for item in memory_ids):
+            memory = self.get_memory(memory_id, tenant_id=tenant_id)
+            if memory is not None:
+                result[memory_id] = memory
+        return result
 
     def list_memories(
         self,
@@ -4020,6 +4012,13 @@ class InMemoryRepository:
             for index in reversed(removed):
                 del self.events[index]
             erased["events"] = len(removed)
+        # #612: the one table a subject erase cannot reach is still counted, so
+        # the marker carries one key per real table. ``lar_state`` is keyed by
+        # character and has no user column (``dsar.ERASE_EXEMPTIONS``), so this
+        # zero is structural, not a missing count: a non-zero value only becomes
+        # possible when a sweep names the characters the erase touched, which is
+        # a different path (G3, #120).
+        erased["lar_state"] = 0
         if marker is not None:
             payload = dict(marker.get("payload") or {})
             payload["erased"] = erased
@@ -4053,35 +4052,51 @@ class InMemoryRepository:
         self, memory_id: str, model: str, vector: Sequence[float]
     ) -> None:
         values = [float(value) for value in vector]
-        tenant = self._embedding_tenant(memory_id)
-        if tenant is not None:  # a mixed model/dim makes cosine scores meaningless
-            for other_id, stored in dict(self.embeddings).items():
+        tenant = self._embedding_tenant(memory_id) or ""
+        if tenant:
+            for other_id, models in dict(self.embeddings).items():
                 if self._embedding_tenant(other_id) != tenant:
                     continue
-                if stored["model"] != model or len(stored["vector"]) != len(values):
-                    raise EmbeddingDimensionMismatch(
-                        stored["model"], len(stored["vector"]), model, len(values)
-                    )
-        self.embeddings[memory_id] = {"model": model, "vector": values}
-
-    def get_embeddings(self, memory_ids: Sequence[str]) -> Dict[str, List[float]]:
-        return {
-            memory_id: list(self.embeddings[memory_id]["vector"])
-            for memory_id in memory_ids
-            if memory_id in self.embeddings
+                stored = models.get(model)
+                if stored is None or len(stored["vector"]) == len(values):
+                    continue
+                raise EmbeddingDimensionMismatch(
+                    model, len(stored["vector"]), model, len(values)
+                )
+        self.embeddings.setdefault(memory_id, {})[model] = {
+            "tenant": tenant,
+            "vector": values,
+            "updated_at": time.time(),
         }
+
+    def get_embeddings(
+        self, memory_ids: Sequence[str], model: Optional[str] = None
+    ) -> Dict[str, List[float]]:
+        result: Dict[str, List[float]] = {}
+        for memory_id in memory_ids:
+            models = self.embeddings.get(memory_id)
+            if not models:
+                continue
+            if model is not None:
+                stored = models.get(model)
+            else:
+                stored = max(models.values(), key=lambda row: row["updated_at"])
+            if stored is not None:
+                result[memory_id] = list(stored["vector"])
+        return result
 
     def delete_embeddings(self, memory_ids: Sequence[str]) -> None:
         for memory_id in memory_ids:
             self.embeddings.pop(memory_id, None)
 
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]:
         rows = [
-            (memory_id, record.get("vector") or [])
-            for memory_id, record in list(self.embeddings.items())
-            if self._embedding_tenant(memory_id) == str(tenant_id)
+            (memory_id, stored["vector"])
+            for memory_id, models in list(self.embeddings.items())
+            for stored in [models.get(model)]
+            if stored is not None and stored["tenant"] == str(tenant_id)
         ]
         return rank_embedding_rows(rows, vector, k)
 
@@ -4315,6 +4330,44 @@ class InMemoryRepository:
                     and row.get("last_error")]
         rows.sort(key=lambda row: (float(row["available_at"]), str(row["id"])))
         return rows[: max(0, int(limit))]
+
+    def outbox_backlog(
+        self,
+        now: Optional[float] = None,
+        max_attempts: int = OUTBOX_DEAD_LETTER_ATTEMPTS,
+    ) -> Dict[str, Any]:
+        """Undispatched depth, dead letters and the oldest row's age.
+
+        Read-only and payload-free: readiness needs a number, not a message.
+        ``oldest_age`` is ``None`` when nothing is pending, so a caller can
+        tell "empty" apart from "just written at epoch zero". ``max_attempts``
+        is the dispatcher's effective budget (#627 review F2); a row at or
+        above it is one the running dispatcher will never claim again.
+        """
+
+        cap = max(1, int(max_attempts))
+        moment = time.time() if now is None else float(now)
+        with self._outbox_lock:
+            pending = [
+                row for row in self.outbox if row.get("published_at") is None
+            ]
+            dead = [
+                row
+                for row in pending
+                if int(row.get("attempts") or 0) >= cap
+                and row.get("last_error")
+            ]
+            oldest = min(
+                (float(row.get("occurred_at") or 0.0) for row in pending),
+                default=None,
+            )
+        return {
+            "pending": len(pending),
+            "dead_letter": len(dead),
+            "oldest_age": (
+                None if oldest is None else max(0.0, moment - oldest)
+            ),
+        }
 
     def list_outbox_tenants(self) -> List[str]:
         """Tenants holding at least one undispatched row, sorted.
@@ -5119,6 +5172,26 @@ class SqliteRepository:
         if tenant_id is not None and memory_tenant(memory, self._character_tenant) != tenant_id:
             return None
         return memory
+
+    def get_memories(
+        self, memory_ids: Sequence[str], *, tenant_id: Optional[str]
+    ) -> Dict[str, Memory]:
+        ids = [str(item) for item in memory_ids if str(item)]
+        result: Dict[str, Memory] = {}
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self._fetchall(
+                f"SELECT * FROM memories WHERE id IN ({marks})", tuple(chunk)
+            )
+            for row in rows:
+                memory = self._memory_from_row(row)
+                if tenant_id is not None and (
+                    memory_tenant(memory, self._character_tenant) != tenant_id
+                ):
+                    continue
+                result[memory.id] = memory
+        return result
 
     def list_memories(
         self,
@@ -7811,6 +7884,14 @@ class SqliteRepository:
                             )
                             webhook_erased += 1
                 erased["webhook_events"] = webhook_erased
+                # #612: the one table a subject erase cannot reach is still
+                # counted, so the marker carries one key per real table.
+                # ``lar_state`` is keyed by character and has no user column
+                # (``dsar.ERASE_EXEMPTIONS``), so this zero is structural, not a
+                # missing count: a non-zero value only becomes possible when a
+                # sweep names the characters the erase touched, which is a
+                # different path (G3, #120).
+                erased["lar_state"] = 0
                 if marker is not None:
                     self._insert_event(marker, erased)
                 self._connection.commit()
@@ -7831,27 +7912,23 @@ class SqliteRepository:
     def _reject_embedding_identity(
         self, memory_id: str, model: str, dim: int
     ) -> None:
-        """Refuse a write whose ``(model, dim)`` disagrees with this tenant's rows."""
+        """Refuse a dimension that disagrees with this ``(tenant, model)`` row."""
 
         tenant = self._embedding_tenant(memory_id)
         if tenant is None:
             return
         rows = self._fetchall(
-            "SELECT e.model, e.embedding_dim, m.meta "
-            "FROM memory_embeddings e "
-            "LEFT JOIN memories m ON m.id = e.memory_id"
+            "SELECT embedding_dim FROM memory_embeddings "
+            "WHERE tenant_id = ? AND model = ?",
+            (tenant, model),
         )
         for row in rows:
-            if row["meta"] is None:  # the owning memory is gone: no tenant
-                continue
-            if _meta_tenant(_meta_object(row["meta"]), self._character_tenant) != tenant:
-                continue
             stored_dim = row["embedding_dim"]
             if stored_dim is None:  # only a manual INSERT can leave it NULL
                 continue
-            if row["model"] != model or int(stored_dim) != dim:
+            if int(stored_dim) != dim:
                 raise EmbeddingDimensionMismatch(
-                    row["model"], int(stored_dim), model, dim
+                    model, int(stored_dim), model, dim
                 )
 
     def save_embedding(
@@ -7859,11 +7936,14 @@ class SqliteRepository:
     ) -> None:
         values = [float(value) for value in vector]
         self._reject_embedding_identity(memory_id, model, len(values))
+        tenant = self._embedding_tenant(memory_id) or ""
         self._execute(
             "INSERT OR REPLACE INTO memory_embeddings "
-            "(memory_id, model, vector, updated_at, embedding_dim, index_version) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "(tenant_id, memory_id, model, vector, updated_at, "
+            "embedding_dim, index_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
+                tenant,
                 memory_id,
                 model,
                 json.dumps(values),
@@ -7873,18 +7953,28 @@ class SqliteRepository:
             ),
         )
 
-    def get_embeddings(self, memory_ids: Sequence[str]) -> Dict[str, List[float]]:
+    def get_embeddings(
+        self, memory_ids: Sequence[str], model: Optional[str] = None
+    ) -> Dict[str, List[float]]:
         result: Dict[str, List[float]] = {}
         ids = list(dict.fromkeys(memory_ids))
         for start in range(0, len(ids), 100):
             chunk = ids[start : start + 100]
             placeholders = ", ".join("?" for _ in chunk)
+            clause = f" WHERE memory_id IN ({placeholders})"
+            params: List[Any] = list(chunk)
+            if model is not None:
+                clause += " AND model = ?"
+                params.append(model)
             rows = self._fetchall(
-                f"SELECT memory_id, vector FROM memory_embeddings "
-                f"WHERE memory_id IN ({placeholders})",
-                tuple(chunk),
+                "SELECT memory_id, vector FROM memory_embeddings"
+                + clause
+                + " ORDER BY updated_at DESC, model",
+                tuple(params),
             )
             for row in rows:
+                if row["memory_id"] in result:
+                    continue  # a newer row for this relic already answered
                 try:
                     result[row["memory_id"]] = [
                         float(value) for value in json.loads(row["vector"])
@@ -7894,15 +7984,14 @@ class SqliteRepository:
         return result
 
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]:
         rows = self._fetchall(
             "SELECT e.memory_id AS memory_id, e.vector AS vector "
             "FROM memory_embeddings e "
             "JOIN memories m ON m.id = e.memory_id "
-            "LEFT JOIN characters c ON c.id = m.character_id "
-            "WHERE COALESCE(c.tenant_id, 'default') = ?",
-            (str(tenant_id),),
+            "WHERE e.tenant_id = ? AND e.model = ?",
+            (str(tenant_id), model),
         )
         parsed = []
         for row in rows:
@@ -8209,6 +8298,40 @@ class SqliteRepository:
             value["attempts"] = int(value["attempts"])
             values.append(value)
         return values
+
+    def outbox_backlog(
+        self,
+        now: Optional[float] = None,
+        max_attempts: int = OUTBOX_DEAD_LETTER_ATTEMPTS,
+    ) -> Dict[str, Any]:
+        """Undispatched depth, dead letters and the oldest row's age.
+
+        Shared by SQLite and Postgres through this class; the SQL is portable
+        and reads no payload. ``oldest_age`` is ``None`` when nothing is
+        pending. ``max_attempts`` is the dispatcher's effective budget (#627
+        review F2), so the count matches what the worker will stop claiming.
+        """
+
+        cap = max(1, int(max_attempts))
+        moment = time.time() if now is None else float(now)
+        row = self._fetchone(
+            "SELECT COUNT(*) AS n, MIN(occurred_at) AS oldest FROM outbox "
+            "WHERE published_at IS NULL",
+            (),
+        )
+        dead = self._fetchone(
+            "SELECT COUNT(*) AS n FROM outbox WHERE published_at IS NULL "
+            "AND attempts >= ? AND last_error IS NOT NULL",
+            (cap,),
+        )
+        oldest = row["oldest"] if row is not None else None
+        return {
+            "pending": int(row["n"]) if row is not None else 0,
+            "dead_letter": int(dead["n"]) if dead is not None else 0,
+            "oldest_age": (
+                None if oldest is None else max(0.0, moment - float(oldest))
+            ),
+        }
 
     def list_outbox_tenants(self) -> List[str]:
         """Tenants holding at least one undispatched row, sorted.

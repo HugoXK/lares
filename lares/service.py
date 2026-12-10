@@ -16,6 +16,7 @@ import contextlib
 import copy
 import functools
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -90,6 +91,10 @@ from .controls import (
     restore_tombstone,
     soft_delete,
 )
+from .crisis import SUPPORT_REPLY
+from .crisis import classify as classify_crisis
+from .crisis import reply_for as crisis_reply
+from .crypto import INSECURE_KEYS_ENV
 from .decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
 from .embeddings import EmbeddingProvider, build_provider
 from .episodes import (
@@ -111,6 +116,7 @@ from .grounding import (
     ground_reply,
 )
 from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
+from .keyring import KEY_DIR_ENV, Keyring
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
@@ -123,6 +129,7 @@ from .memory import (
     DEFAULT_HALF_LIFE,
     KINDS,
     MAX_CANDIDATE_TEXT,
+    SCOPE_WEIGHTS_ENV,
     SCOPES,
     Memory,
     WriteDecision,
@@ -135,6 +142,7 @@ from .memory import (
     new_memory,
     plan_writes,
     resolve_candidate_text,
+    resolve_scope_weights,
     retrieve_with_candidates,
     rollback,
     shared_scope_ids,
@@ -156,7 +164,11 @@ from .planner import plan as plan_proactive
 from .proactive import Candidate
 from .proactive import decide as decide_candidates
 from .proactive import utility as candidate_utility
-from .repository import InMemoryRepository, Repository
+from .repository import (
+    OUTBOX_DEAD_LETTER_ATTEMPTS,
+    InMemoryRepository,
+    Repository,
+)
 from .residency import ResidencyPolicy, request_region
 from .restraint import LedgerEntry
 from .restraint import Policy as RestraintPolicy
@@ -202,12 +214,8 @@ from .webhooks import enqueue_event_deliveries
 # query per event; tests stand on both sides of it.
 FLAG_CACHE_SECONDS = 1.0
 
-SUPPORT_REPLY = (
-    "I'm really sorry you're feeling this way. I'm not able to help with this "
-    "the way a person can. Please reach out to a local crisis line or someone "
-    "you trust right now. If you are in immediate danger, contact emergency "
-    "services."
-)
+#: ``SUPPORT_REPLY`` is re-exported from :mod:`lares.crisis`; callers have always
+#: imported it from this module and keep working.
 
 #: The outbox event type a traced turn writes for one audit event. The
 #: dispatcher resolves it through ``App.outbox_handlers``; the payload is a
@@ -792,6 +800,7 @@ class App:
         require_api_keys: Optional[bool] = None,
         residency: Optional[ResidencyPolicy] = None,
         age_gate: Optional[Any] = None,
+        scope_weights: Optional[Mapping[str, float]] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -809,6 +818,16 @@ class App:
         # read from configuration today; swapping in a stored tenant row is a
         # constructor change, not a route change.
         self.residency = residency or ResidencyPolicy.from_env()
+        # #618: the retrieval order is a product default an operator may tune.
+        # Validated here so a bad value refuses to start, and re-read per
+        # retrieval when the operator passed no explicit mapping: the card's
+        # contract is that LARES_SCOPE_WEIGHTS takes effect for readers that do
+        # not pin it, and a process that never re-reads would contradict it.
+        self.scope_weights = resolve_scope_weights(scope_weights)
+        self._scope_weights_fixed = scope_weights is not None
+        self._scope_weights_raw = (
+            None if self._scope_weights_fixed else os.environ.get(SCOPE_WEIGHTS_ENV)
+        )
         # Bulk/undo confirmations are signed even when the deployment runs
         # without auth (local dev): an unauthenticated operator must not be able
         # to forge a "confirmed" bulk delete by editing the request body.
@@ -1028,21 +1047,29 @@ class App:
             return
 
     def _copy_embeddings(self, clones: List[Any]) -> None:
-        """Replicate fork source vectors onto the cloned relic ids."""
+        """Replicate fork source vectors onto the cloned relic ids.
+
+        The read is scoped to the active provider's model, so a parent that
+        only holds another model's vector yields nothing and nothing is copied
+        - the old mismatch refusal, without a swallowed exception. A write
+        failure is not suppressed either: a vector must never be stored under
+        a model name that did not produce it.
+        """
 
         if not clones:
             return
-        try:
-            parents = [clone.parent_id for clone in clones if clone.parent_id]
-            source_vectors = self.repo.get_embeddings(parents) if parents else {}
-            for clone in clones:
-                vector = source_vectors.get(clone.parent_id or "")
-                if vector:
-                    self.repo.save_embedding(
-                        clone.id, self.embedding_provider.name, vector
-                    )
-        except Exception:
+        parents = [clone.parent_id for clone in clones if clone.parent_id]
+        if not parents:
             return
+        source_vectors = self.repo.get_embeddings(
+            parents, model=self.embedding_provider.name
+        )
+        for clone in clones:
+            vector = source_vectors.get(clone.parent_id or "")
+            if vector:
+                self.repo.save_embedding(
+                    clone.id, self.embedding_provider.name, vector
+                )
 
     def _memories_changed(self, tenant: Optional[str] = None) -> None:
         """Retire this tenant's retrieval entries after a memory write.
@@ -1198,6 +1225,22 @@ class App:
     @_observe_latency(
         "lares_retrieval_latency_seconds", RETRIEVAL_LATENCY_BUCKETS
     )
+    def _retrieval_scope_weights(self) -> Dict[str, float]:
+        """The weights this retrieval ranks with.
+
+        An explicit constructor mapping (or an unset/changed variable) is
+        resolved without re-parsing the environment on every call: the raw
+        string is compared first, so the hot path costs one comparison.
+        """
+
+        if self._scope_weights_fixed:
+            return self.scope_weights
+        raw = os.environ.get(SCOPE_WEIGHTS_ENV)
+        if raw != self._scope_weights_raw:
+            self.scope_weights = resolve_scope_weights()
+            self._scope_weights_raw = raw
+        return self.scope_weights
+
     def _retrieve_memories(
         self,
         character_id: str,
@@ -1320,7 +1363,8 @@ class App:
             embeddings: Dict[str, List[float]] = {}
             if query_embedding:
                 embeddings = self.repo.get_embeddings(
-                    [memory.id for memory in pool]
+                    [memory.id for memory in pool],
+                    model=self.embedding_provider.name,
                 )
             used, candidates = retrieve_with_candidates(
                 pool,
@@ -1338,6 +1382,7 @@ class App:
                 user_id=user_id,
                 shared_ids=shared_ids,
                 pool_out=pool_out,
+                scope_weights=self._retrieval_scope_weights(),
                 # P15a-1: the prompt path fuses BM25, dense and quality by
                 # RRF. The pure `retrieve*` defaults stay on the legacy
                 # arithmetic so parity replays keep their exact order.
@@ -1633,6 +1678,12 @@ class App:
 
         return self._fixed_record("unavailable", None, None)
 
+    def _crisis_reply(self, context: Dict[str, Any]) -> str:
+        """The fixed reply for a support turn, with its regional resources."""
+
+        crisis = context.get("crisis")
+        return crisis_reply(crisis) if crisis is not None else SUPPORT_REPLY
+
     def _screen_reply(self, reply: str) -> Tuple[str, Dict[str, Any]]:
         """Enforce the output-side policy. Returns (delivered_text, verdict)."""
 
@@ -1640,7 +1691,11 @@ class App:
         if verdict["action"] == "block":
             return POLICY_FALLBACK_REPLY, verdict
         if verdict["action"] == "support":
-            return SUPPORT_REPLY, verdict
+            crisis = classify_crisis(reply, verdict, region=self.policy.region)
+            return (
+                crisis_reply(crisis) if crisis is not None else SUPPORT_REPLY,
+                verdict,
+            )
         return reply, verdict
 
     # --------------------------------------------------------------- extraction
@@ -2396,6 +2451,7 @@ class App:
             user_id=user_id,
             shared_ids=shared_ids,
             fusion=True,
+            scope_weights=self._retrieval_scope_weights(),
         )
         return {
             "as_of": instant,
@@ -2780,11 +2836,11 @@ class App:
                 memory_id = str(row.get("memory_id") or "").strip()
                 if memory_id:
                     memory_ids.add(memory_id)
-        memories = {}
-        for memory_id in memory_ids:
-            memories[memory_id] = self.repo.get_memory(
-                memory_id, tenant_id=tenant
-            )
+        memories = (
+            self.repo.get_memories(list(memory_ids), tenant_id=tenant)
+            if memory_ids
+            else {}
+        )
         for turn_id, message in assistant_turns.items():
             rows = selected.get(turn_id)
             if rows is None:
@@ -3150,6 +3206,9 @@ class App:
         text = require_str(payload, "text", max_length=MAX_TEXT)
 
         verdict = screen(text, self.policy)
+        # One classification drives the reply and the resource list, so a turn
+        # cannot be routed as support but answered with another region's lines.
+        crisis = classify_crisis(text, verdict, region=self.policy.region)
         if verdict["action"] == "block":
             self.repo.append_moderation(
                 {
@@ -3204,6 +3263,7 @@ class App:
             "spec": spec,
             "text": text,
             "verdict": verdict,
+            "crisis": crisis,
             "history": history,
             "turn": turn,
             "branch": branch,
@@ -3448,10 +3508,11 @@ class App:
         self._begin_user_turn(context)
         conversation_id = context["conversation"]["id"]
         if context["verdict"]["action"] == "support":
+            reply = self._crisis_reply(context)
             assistant = self._append_message(
                 conversation_id,
                 "assistant",
-                SUPPORT_REPLY,
+                reply,
                 context["turn"],
                 engine="safety",
             )
@@ -3471,7 +3532,7 @@ class App:
                 session_id=conversation_id,
             )
             return {
-                "reply": SUPPORT_REPLY,
+                "reply": reply,
                 "engine": "safety",
                 "memories_used": [],
                 "critic": None,
@@ -3480,7 +3541,7 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": context["turn"],
-                **self._no_claims(SUPPORT_REPLY),
+                **self._no_claims(reply),
             }
 
         if context.get("injection") and context["injection"]["blocked"]:
@@ -3901,10 +3962,11 @@ class App:
 
     def _support_stream(self, context: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
         turn = context["turn"]
+        reply = self._crisis_reply(context)
         assistant = self._append_message(
             context["conversation"]["id"],
             "assistant",
-            SUPPORT_REPLY,
+            reply,
             turn,
             engine="safety",
         )
@@ -3923,12 +3985,12 @@ class App:
             {"turn": turn, "engine": "safety"},
             session_id=context["conversation"]["id"],
         )
-        for chunk in (SUPPORT_REPLY,):
+        for chunk in (reply,):
             yield {"event": "chunk", "text": chunk}
         yield {
             "event": "done",
             "payload": {
-                "reply": SUPPORT_REPLY,
+                "reply": reply,
                 "engine": "safety",
                 "critic": None,
                 "memories_used": [],
@@ -3937,7 +3999,7 @@ class App:
                     context["character"]["id"], context["user_id"]
                 ),
                 "turn": turn,
-                **self._no_claims(SUPPORT_REPLY),
+                **self._no_claims(reply),
             },
         }
 
@@ -5632,6 +5694,46 @@ class App:
             return False
         return True
 
+    def _bulk_admission(
+        self, memories: Sequence[Memory], patch: Mapping[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Which of ``memories`` a do-not-remember rule refuses (#616).
+
+        The turn path admits a candidate against its owner's rules; a bulk text
+        patch is the same write reached by another door, so it asks the same
+        question, per relic owner, and reports the rule that refused instead of
+        the text it matched.
+        """
+
+        text = patch.get("text")
+        if text is None:
+            return []
+        # The subject is the operator's, resolved by the one producer the rule
+        # routes use (``_pattern_owner``), not each row's ``meta["user_id"]``:
+        # the rule routes and ``_admission_subject`` decide ownership the same
+        # way, and a bulk patch can span rows whose stored user_id is not the
+        # subject holding the rules.
+        rules = self._patterns_for_user(self._pattern_owner())
+        rejected: List[Dict[str, Any]] = []
+        for memory in memories:
+            hit = next(
+                (
+                    rule
+                    for rule in rules
+                    if pattern_matches(rule["pattern"], text)
+                ),
+                None,
+            )
+            if hit is not None:
+                rejected.append(
+                    {
+                        "id": memory.id,
+                        "reason": "do_not_remember",
+                        "pattern_id": hit["id"],
+                    }
+                )
+        return rejected
+
     def preview_bulk_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Preview a bulk patch or delete. Writes nothing, not even an event."""
 
@@ -5659,6 +5761,12 @@ class App:
 
         truncated = len(matched) > BULK_MAX_MEMORIES
         selected = matched[:BULK_MAX_MEMORIES]
+        # A rule refuses the new text before the token exists, so the signed id
+        # list never contains a row the rule forbids: apply cannot resurrect it.
+        rejected = self._bulk_admission(selected, patch)
+        if rejected:
+            refused = {row["id"] for row in rejected}
+            selected = [memory for memory in selected if memory.id not in refused]
         principal = current_principal()
         claims: Dict[str, Any] = {
             "op": operation,
@@ -5698,6 +5806,7 @@ class App:
             ],
             "patch": patch,
             "skipped": skipped,
+            "rejected": rejected,
             "token": token,
             "expires_at": expires_at,
         }
@@ -5769,6 +5878,19 @@ class App:
                 "preview_stale",
                 "the preview is stale for: " + ", ".join(sorted(stale)),
                 extra={"ids": sorted(stale)},
+            )
+
+        # A rule added between preview and apply still wins: the signed list
+        # cannot know about it, and a partial apply would leave the operator
+        # unsure which rows moved, so the whole call aborts like preview_stale.
+        refused = self._bulk_admission(targets, patch)
+        if refused:
+            raise ApiError(
+                409,
+                "do_not_remember",
+                "a do-not-remember rule forbids the new text for: "
+                + ", ".join(sorted(row["id"] for row in refused)),
+                extra={"ids": sorted(row["id"] for row in refused)},
             )
 
         undo_token = None
@@ -6182,7 +6304,10 @@ class App:
         get_embeddings = getattr(self.repo, "get_embeddings", None)
         if get_embeddings is not None and selected:
             try:
-                embeddings = get_embeddings([memory.id for memory in selected])
+                embeddings = get_embeddings(
+                    [memory.id for memory in selected],
+                    model=self.embedding_provider.name,
+                )
             except Exception:  # pragma: no cover - defensive adapter failure
                 embeddings = None
         vectors = self._embed_texts([topic])
@@ -7784,16 +7909,232 @@ class App:
         }
 
     def readiness(self) -> Dict[str, Any]:
+        # #627 review F1: a failing repository is the one ``not_ready`` state,
+        # and the 503 body carries the same ``checks`` object the 200 body does
+        # (``repository.status`` is ``not_ready``), so a client written against
+        # the OpenAPI contract never has to parse an error envelope here.
         try:
             stats = self.repo.stats()
+            repository: Dict[str, Any] = {"status": "ok"}
         except Exception as error:  # pragma: no cover - defensive
-            raise ApiError(503, "not_ready", f"repository check failed: {error}")
+            # #627 review: /ready is unauthenticated, so the backend's own
+            # connection error (host, port, user) is not disclosed here; the
+            # operator reads it from the log instead.
+            # The message can carry a DSN with credentials, so only the error
+            # type reaches the log as well.
+            LOGGER.error(
+                "readiness: repository check failed (%s); details withheld",
+                type(error).__name__,
+            )
+            stats = {}
+            repository = {
+                "status": "not_ready",
+                "detail": "repository check failed",
+            }
+        checks = {
+            "repository": repository,
+            "keyring": self._readiness_keyring(stats),
+            "cipher": self._readiness_cipher(),
+            "extraction": self._readiness_extraction(),
+            "outbox": (
+                self._readiness_outbox()
+                if repository["status"] == "ok"
+                # #627 review F1: ``outbox_backlog`` reads the same repository,
+                # so on a failed repository the row is named rather than
+                # guessed from a connection that is already down.
+                else {"status": "not_ready",
+                      "detail": "not evaluated: repository check failed"}
+            ),
+            "mode": self._readiness_mode(),
+        }
+        states = {check["status"] for check in checks.values()}
+        if "not_ready" in states:
+            status = "not_ready"
+        elif "degraded" in states:
+            status = "degraded"
+        else:
+            status = "ready"
         return {
-            "status": "ready",
+            "status": status,
             "version": __version__,
-            "checks": {"repository": "ok"},
+            "mode": checks["mode"]["effective"],
+            "checks": checks,
             "stats": stats,
         }
+
+    @staticmethod
+    def _readiness_keyring(stats: Mapping[str, Any]) -> Dict[str, Any]:
+        """Key custody is visible; a missing directory never reads as ready.
+
+        ``LARES_KEY_DIR`` unset is an explicit dev configuration. Once it is
+        configured, a missing directory with stored data is ``degraded``.
+        """
+
+        configured = os.environ.get(KEY_DIR_ENV)
+        if not configured:
+            return {"status": "ok", "configured": False,
+                    "detail": "LARES_KEY_DIR is not set; no tenant keys in use"}
+        if not os.path.isdir(configured):
+            has_data = any(
+                int(stats.get(name) or 0)
+                for name in ("characters", "conversations", "messages", "memories")
+            )
+            return {"status": "degraded" if has_data else "ok",
+                    "configured": True, "detail": "key directory is missing"}
+        try:
+            keyring = Keyring(configured)
+            tenants = keyring.list_tenants()
+            staged = keyring.list_staged()
+        except Exception as error:
+            # #627 review F3: the same withhold-and-log-type treatment as the
+            # repository check. ``/ready`` needs no credential, so a permission
+            # error naming the configured key directory cannot be the response.
+            LOGGER.error(
+                "readiness: keyring check failed (%s); details withheld",
+                type(error).__name__,
+            )
+            return {"status": "degraded", "configured": True,
+                    "detail": "keyring check failed"}
+        check: Dict[str, Any] = {"status": "ok", "configured": True,
+                                 "tenants": len(tenants)}
+        if staged:
+            check.update(status="degraded", staged_shreds=len(staged),
+                         detail="staged shreds need reconciliation")
+        return check
+
+    @staticmethod
+    def _readiness_cipher() -> Dict[str, Any]:
+        """Report the configured cipher without importing it by accident."""
+
+        # #627 review: report the cipher the build actually returns, not the
+        # switch that was asked for. Until P46b-2 wires an AEAD adapter,
+        # ``LARES_CIPHER=aead`` gets ``DevCipher`` from ``build_cipher``, and a
+        # readiness row that called that "encrypts: true" was a false green.
+        selected = str(os.environ.get("LARES_CIPHER") or "").strip().lower() or "dev"
+        if selected == "aead":
+            missing = importlib.util.find_spec("cryptography") is None
+            from .crypto import build_cipher
+
+            try:
+                adapter = type(build_cipher(dict(os.environ))).__name__
+            except Exception as error:  # pragma: no cover - defensive
+                LOGGER.error("readiness: cipher build failed: %s", error)
+                adapter = ""
+            wired = adapter.lower().startswith("aes")
+            check: Dict[str, Any] = {"status": "ok", "selected": "aead",
+                                     "encrypts": wired, "adapter": adapter or "none"}
+            if not wired:
+                check.update(
+                    status="degraded",
+                    detail="AEAD adapter is not wired in this build",
+                )
+            elif missing:
+                check.update(status="degraded",
+                             detail="the 'crypto' extra is not installed")
+            elif not os.environ.get(KEY_DIR_ENV):
+                check.update(status="degraded", detail="LARES_KEY_DIR is not set")
+            return check
+        if selected in ("dev", "insecure"):
+            return {"status": "ok", "selected": "dev", "encrypts": False,
+                    "insecure_switch": os.environ.get(INSECURE_KEYS_ENV) == "1"}
+        return {"status": "degraded", "selected": selected,
+                "detail": "unknown LARES_CIPHER value"}
+
+    def _readiness_extraction(self) -> Dict[str, Any]:
+        pending = int(self._extraction_pending)
+        thread = self._extraction_thread
+        alive = bool(thread is not None and thread.is_alive())
+        check: Dict[str, Any] = {"status": "ok", "async": self.async_extraction,
+                                 "pending": pending, "worker": alive}
+        if self.async_extraction and pending and not alive:
+            check.update(status="degraded", detail="queued extraction has no worker")
+        return check
+
+    def _readiness_outbox(self) -> Dict[str, Any]:
+        backlog = getattr(self.repo, "outbox_backlog", None)
+        if backlog is None:  # a custom adapter predating the probe
+            return {"status": "ok", "supported": False}
+
+        # #627 review F4: one mistyped number must not turn the readiness
+        # endpoint into a 500. A value that does not parse keeps the documented
+        # default and says so in the row instead of raising.
+        warn_raw = os.environ.get("LARES_OUTBOX_LAG_WARN_SECONDS") or "300"
+        try:
+            warn = float(warn_raw)
+        except ValueError:
+            LOGGER.error(
+                "readiness: LARES_OUTBOX_LAG_WARN_SECONDS is not a number; "
+                "using 300"
+            )
+            warn = 300.0
+            bad_warn = True
+        else:
+            bad_warn = False
+
+        # #627 review F2: the dispatcher's budget, not a second opinion. The
+        # default is the outbox dispatcher's default (5); a deployment that
+        # runs ``lares outbox --max-attempts N`` sets the same N here, so the
+        # rows it will never claim are counted as dead letters.
+        budget_raw = (
+            os.environ.get("LARES_OUTBOX_MAX_ATTEMPTS")
+            or str(OUTBOX_DEAD_LETTER_ATTEMPTS)
+        )
+        try:
+            budget = max(1, int(budget_raw))
+        except ValueError:
+            LOGGER.error(
+                "readiness: LARES_OUTBOX_MAX_ATTEMPTS is not an integer; "
+                "using %s",
+                OUTBOX_DEAD_LETTER_ATTEMPTS,
+            )
+            budget = OUTBOX_DEAD_LETTER_ATTEMPTS
+            bad_budget = True
+        else:
+            bad_budget = False
+
+        try:
+            try:
+                values = backlog(self.now(), max_attempts=budget)
+            except TypeError:
+                # An adapter written against the first signature still works.
+                values = backlog(self.now())
+        except Exception as error:
+            # #627 review F3: a SQL error can name the backend, so only the
+            # type reaches the log and the body says nothing about it.
+            LOGGER.error(
+                "readiness: outbox check failed (%s); details withheld",
+                type(error).__name__,
+            )
+            return {"status": "degraded", "detail": "outbox check failed"}
+
+        age = values.get("oldest_age")
+        check: Dict[str, Any] = {
+            "status": "ok", **values, "warn_age_seconds": warn,
+            "max_attempts": budget,
+        }
+        if bad_warn:
+            check.update(status="degraded",
+                         detail="LARES_OUTBOX_LAG_WARN_SECONDS is not a number")
+        elif bad_budget:
+            check.update(status="degraded",
+                         detail="LARES_OUTBOX_MAX_ATTEMPTS is not an integer")
+        elif int(values.get("dead_letter") or 0):
+            check.update(status="degraded", detail="dead-lettered outbox rows")
+        elif age is not None and float(age) > warn:
+            check.update(status="degraded",
+                         detail="outbox lag exceeds the warning threshold")
+        return check
+
+    @staticmethod
+    def _readiness_mode() -> Dict[str, Any]:
+        effective = str(os.environ.get("LARES_MODE") or "").strip() or "single-writer"
+        if effective == "single-writer":
+            return {"status": "ok", "effective": effective}
+        if effective == "distributed":
+            return {"status": "degraded", "effective": effective,
+                    "detail": "cross-replica replay and leases are not implemented (#625)"}
+        return {"status": "degraded", "effective": effective,
+                "detail": "unknown LARES_MODE value"}
 
     @staticmethod
     def openapi() -> Dict[str, Any]:
@@ -8396,7 +8737,9 @@ class App:
                 return 200, self.health()
 
             if method == "GET" and parts == ["ready"]:
-                return 200, self.readiness()
+                payload = self.readiness()
+                code = 503 if payload["status"] == "not_ready" else 200
+                return code, payload
 
             if method == "GET" and parts == ["openapi.json"]:
                 return 200, self.openapi()

@@ -107,9 +107,11 @@ Production:
 
 - Postgres for users, tenants, characters, conversations, subscriptions.
 - pgvector (or Milvus) for embeddings; `memory_embeddings` is the portable
-  seam today (see `lares/embeddings.py`). The Postgres adapter probes for the
-  `vector` extension once per open and reports `json`/`pgvector` through
-  `embedding_index_mode()`; the JSON path stays the default without it.
+  seam today (see `lares/embeddings.py`). It is keyed by
+  `(tenant_id, memory_id, model)`, so two models coexist as separate rows. The
+  Postgres adapter probes for the `vector` extension once per open and reports
+  `json`/`pgvector` through `embedding_index_mode()`; the JSON path stays the
+  default without it.
 - `memory_edges` for temporal/causal/contradiction links.
 - Redis for hot retrieval, rate limits, and idempotency.
 - Object storage for audio and avatars.

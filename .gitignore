@@ -26,3 +26,6 @@ lares.db
 *.db-shm
 *.sqlite3
 data/
+
+# MkDocs build output (#70)
+site/

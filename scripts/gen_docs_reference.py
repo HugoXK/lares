@@ -1,14 +1,18 @@
-"""Generate the API and CLI reference pages from their real sources.
+"""Generate the API, CLI, and home reference pages from their real sources.
 
-Two modes share one script so a docs change stays inside one reviewable file:
+Three modes share one script so a docs change stays inside one reviewable file:
 
 * ``--api`` reads ``lares/openapi.json`` and writes one heading per literal
   ``METHOD /path`` operation. The service publishes no ``operationId``, so the
   heading *is* the identifier and its anchor is slugged from it.
 * ``--cli`` imports :func:`lares.cli.build_parser` and walks the argparse tree,
   so a new subcommand appears in the page without editing this script.
+* ``--home`` copies ``README.md`` into ``docs/index.md`` and rewrites the links
+  that only make sense from the repository root (``docs/...`` becomes a site
+  path; a root file becomes a GitHub blob URL), so the README stays the single
+  source for the site home.
 
-Both honour ``--check``: they exit ``1`` and print a unified diff when the
+All modes honour ``--check``: they exit ``1`` and print a unified diff when the
 committed page differs from what would be written, which is what the ``docs``
 job gates on.
 """
@@ -19,6 +23,7 @@ import argparse
 import difflib
 import json
 import pathlib
+import posixpath
 import re
 import sys
 import unicodedata
@@ -30,6 +35,14 @@ if str(ROOT) not in sys.path:
 OPENAPI = ROOT / "lares" / "openapi.json"
 API_PAGE = ROOT / "docs" / "reference" / "API.md"
 CLI_PAGE = ROOT / "docs" / "reference" / "CLI.md"
+README = ROOT / "README.md"
+HOME_PAGE = ROOT / "docs" / "index.md"
+
+GITHUB_BLOB = "https://github.com/HugoXK/lares/blob/main/"
+MARKDOWN_TARGET = re.compile(r"(?P<prefix>!?\[[^\]]*\]\()(?P<target>[^)\s]+)(?P<suffix>\))")
+HTML_TARGET = re.compile(
+    r"(?P<prefix>(?:href|src|srcset)=[\"'])(?P<target>[^\"']+)(?P<suffix>[\"'])"
+)
 
 METHOD_ORDER = ("get", "post", "put", "patch", "delete", "head", "options")
 
@@ -159,6 +172,42 @@ def render_cli(parser: argparse.ArgumentParser) -> str:
     return "\n".join(lines)
 
 
+def _site_target(target: str) -> str:
+    """Rewrite a README link for the site, keeping external links untouched."""
+
+    if target.startswith(("#", "//")) or re.match(r"^[a-z][a-z0-9+.-]*:", target):
+        return target
+    location, separator, fragment = target.partition("#")
+    suffix = separator + fragment
+    if location.endswith("/"):
+        # A directory is not a page: send the reader to the repository view
+        # rather than to a site path that mkdocs would 404.
+        return GITHUB_BLOB + location + suffix
+    cleaned = posixpath.normpath(location)
+    if cleaned.startswith(".."):
+        # A path that leaves the repository has no site equivalent either.
+        return GITHUB_BLOB + location + suffix
+    if cleaned.startswith("docs/"):
+        candidate = cleaned[len("docs/") :]
+        if (ROOT / "docs" / candidate).exists():
+            return candidate + suffix
+    if (ROOT / "docs" / cleaned).exists():
+        return cleaned + suffix
+    return GITHUB_BLOB + location + suffix
+
+
+def render_home(text: str) -> str:
+    """Render ``README.md`` as the site home, rewriting repository-root links."""
+
+    def rewrite(match: re.Match) -> str:
+        return match.group("prefix") + _site_target(match.group("target")) + match.group("suffix")
+
+    rewritten = MARKDOWN_TARGET.sub(rewrite, text)
+    rewritten = HTML_TARGET.sub(rewrite, rewritten)
+    header = HEADER + "\n<!-- Home is generated from README.md; edit that file. -->"
+    return f"{header}\n\n{rewritten}"
+
+
 def _compare(path: pathlib.Path, rendered: str) -> int:
     current = path.read_text() if path.exists() else ""
     if current == rendered:
@@ -178,15 +227,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--api", action="store_true", help="render the OpenAPI reference")
     mode.add_argument("--cli", action="store_true", help="render the CLI reference")
+    mode.add_argument("--home", action="store_true", help="render README as the site home")
     parser.add_argument("--check", action="store_true", help="exit 1 on drift")
     parser.add_argument("--openapi", type=pathlib.Path, default=OPENAPI)
     parser.add_argument("--out", type=pathlib.Path, default=None)
+    parser.add_argument("--readme", type=pathlib.Path, default=README)
     args = parser.parse_args(argv)
 
     if args.api:
         document = json.loads(args.openapi.read_text())
         rendered = render_api(document)
         target = args.out or API_PAGE
+    elif args.home:
+        rendered = render_home(args.readme.read_text())
+        target = args.out or HOME_PAGE
     else:
         from lares.cli import build_parser
 

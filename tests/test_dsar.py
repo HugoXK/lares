@@ -7,7 +7,7 @@ import unittest
 import warnings
 from unittest.mock import patch
 
-from lares import cli
+from lares import cli, dsar
 from lares.app import App
 from lares.memory import SCOPES, Memory
 from lares.repository import InMemoryRepository, SqliteRepository
@@ -598,6 +598,47 @@ class DsarTests(unittest.TestCase):
         self.assertEqual(export["conversations"], [])
         self.assertEqual(export["memories"], [])
 
+
+class DsarEraseLedgerTests(unittest.TestCase):
+    """#612: a subject erase reports one key per real table, on every adapter.
+
+    The parametrisation is the point: the key is added once per adapter, and a
+    test that only constructed the in-memory repository would let the SQL pair
+    drift apart from it again.
+    """
+
+    def _adapters(self):
+        yield "memory", InMemoryRepository()
+
+        sqlite = SqliteRepository(":memory:")
+        self.addCleanup(sqlite.close)
+        yield "sqlite", sqlite
+
+        dsn = os.environ.get("LARES_TEST_POSTGRES_DSN")
+        if not dsn:
+            return
+        from lares.postgres import PostgresRepository
+
+        postgres = PostgresRepository(dsn)
+        self.addCleanup(postgres.close)
+        yield "postgres", postgres
+
+    def test_the_table_a_subject_erase_cannot_reach_is_still_counted(self):
+        for name, repository in self._adapters():
+            with self.subTest(adapter=name):
+                app, character = make_app(repository=repository)
+                seed_activity(app, character, "u1")
+                erased = app.dsar_erase("u1")["erased"]
+
+                self.assertEqual(erased["lar_state"], 0)
+                self.assertEqual(erased["memories"], 1, "the other counters moved")
+                marker = next(
+                    event
+                    for event in repository.list_events()
+                    if event["type"] == "dsar.erased"
+                )
+                self.assertEqual(marker["payload"]["erased"]["lar_state"], 0)
+                self.assertIn("lar_state", dsar.ERASE_EXEMPTIONS)
 
 class DsarSessionlessEventExportTests(unittest.TestCase):
     """#151: erase and export must attribute events with the same predicate.

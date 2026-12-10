@@ -175,6 +175,14 @@ not claim that a model outside the reference gateway obeys the hierarchy.
 - Do not proactive-message about self-harm.
 - Keep a human escalation path where required by law.
 
+The reply is fixed policy, never a model call. A self-harm turn is classified
+once and routed to `support` (ideation) or `imminent` (an immediacy marker such
+as "right now", "have a gun", "took the pills"); the two severities use
+different fixed heads, and both append the region's resources from
+`lares/policies/crisis_matrix.json`. A region absent from the matrix gets the
+international default instead of another market's phone number, and the matrix
+is versioned so a reply can be tied to the data that produced it.
+
 ## 5. Data
 
 - Memory is user-visible and user-editable.

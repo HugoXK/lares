@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "The console ships as plain ES modules with no build step. This marker only tells Node how to read them for tests/test_web_receipts.mjs; the browser never fetches it."
+}

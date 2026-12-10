@@ -2362,7 +2362,7 @@ class PostgresRepository(SqliteRepository):
         return self._embedding_mode
 
     def exact_embedding_scan(
-        self, tenant_id: str, vector: Sequence[float], k: int
+        self, tenant_id: str, vector: Sequence[float], k: int, *, model: str
     ) -> List[Dict[str, Any]]:
         limit = int(k)
         if limit <= 0:
@@ -2370,7 +2370,7 @@ class PostgresRepository(SqliteRepository):
         if self._embedding_mode != "pgvector":
             # The JSON path is the SQLite body: one implementation, and a
             # server without the extension never takes a different route.
-            return super().exact_embedding_scan(tenant_id, vector, limit)
+            return super().exact_embedding_scan(tenant_id, vector, limit, model=model)
         values = [float(value) for value in vector]
         # The stored column stays TEXT (a typed vector column needs a
         # migration and an ADR); the cast makes the existing JSON literal a
@@ -2381,12 +2381,11 @@ class PostgresRepository(SqliteRepository):
             "(e.vector::vector <=> ?::vector) AS distance "
             "FROM memory_embeddings e "
             "JOIN memories m ON m.id = e.memory_id "
-            "LEFT JOIN characters c ON c.id = m.character_id "
-            "WHERE COALESCE(c.tenant_id, 'default') = ? "
+            "WHERE e.tenant_id = ? AND e.model = ? "
             "AND e.embedding_dim = ? "
             "ORDER BY distance ASC, e.memory_id ASC "
             "LIMIT ?",
-            (literal, str(tenant_id), len(values), limit),
+            (literal, str(tenant_id), model, len(values), limit),
         )
         return [
             {"memory_id": row["memory_id"], "score": 1.0 - float(row["distance"])}
@@ -2400,9 +2399,11 @@ class PostgresRepository(SqliteRepository):
         # The shared guard keeps the identity rule identical to SQLite; only
         # the write differs (ON CONFLICT instead of INSERT OR REPLACE).
         self._reject_embedding_identity(memory_id, model, len(values))
+        tenant = self._embedding_tenant(memory_id) or ""
         self._upsert(
             "memory_embeddings",
             (
+                "tenant_id",
                 "memory_id",
                 "model",
                 "vector",
@@ -2410,8 +2411,9 @@ class PostgresRepository(SqliteRepository):
                 "embedding_dim",
                 "index_version",
             ),
-            "memory_id",
+            ("tenant_id", "memory_id", "model"),
             (
+                tenant,
                 memory_id,
                 model,
                 json.dumps(values),
@@ -2920,6 +2922,14 @@ class PostgresRepository(SqliteRepository):
                             (webhook_stub, webhook_id),
                         )
                     erased["webhook_events"] = len(webhook_ids)
+                    # #612: the one table a subject erase cannot reach is still
+                    # counted, so the marker carries one key per real table.
+                    # ``lar_state`` is keyed by character and has no user column
+                    # (``dsar.ERASE_EXEMPTIONS``), so this zero is structural,
+                    # not a missing count: a non-zero value only becomes possible
+                    # when a sweep names the characters the erase touched, which
+                    # is a different path (G3, #120).
+                    erased["lar_state"] = 0
                     if marker is not None:
                         payload = dict(marker.get("payload") or {})
                         payload["erased"] = erased
