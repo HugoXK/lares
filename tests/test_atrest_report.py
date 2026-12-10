@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from lares.atrest import AtRest, SealedMemories, SealedMessages, SealedTraces
 from lares.atrest_report import coverage, readable_after_shred
@@ -219,6 +220,53 @@ class CoverageTests(unittest.TestCase):
         self.addCleanup(raw.close)
         report = coverage(raw, tenant_id="acme")
         self.assertEqual(report["tables"]["messages"]["sealed"], 1)
+
+
+class CliTests(unittest.TestCase):
+    def test_check_reports_json_and_fails_on_plaintext(self):
+        from lares.cli import main
+
+        path = tempfile.mktemp(suffix=".db")
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        repo = SqliteRepository(path)
+        repo.save_conversation(
+            {
+                "id": "conv_1",
+                "character_id": "char_1",
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "acme",
+            }
+        )
+        repo._execute(
+            "INSERT INTO messages "
+            "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("msg_1", "conv_1", "user", "plain", 1, None, 1.0, "{}"),
+        )
+        repo.close()
+        env = {"LARES_DATABASE_URL": "sqlite:///" + path, "LARES_AT_REST": "off"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(main(["crypto", "check", "--json"]), 0)
+            self.assertEqual(
+                main(["crypto", "check", "--require-sealed", "--json"]), 1
+            )
+            self.assertEqual(
+                main(
+                    [
+                        "crypto",
+                        "check",
+                        "--tenant",
+                        "acme",
+                        "--require-shredded",
+                        "--json",
+                    ]
+                ),
+                1,
+            )
 
 
 if __name__ == "__main__":
