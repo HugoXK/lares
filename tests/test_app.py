@@ -946,6 +946,64 @@ class MemoryControlsTests(unittest.TestCase):
         texts = [memory["text"] for memory in self._memories()]
         self.assertIn("I actually prefer cocoa.", texts)
 
+    def test_bulk_patch_rejects_text_a_rule_forbids(self):
+        # Direct calls, not ``dispatch``: the rule routes and these two calls
+        # must run as the same principal, and a bearer token is a different one.
+        rule = self.app.create_do_not_remember({"pattern": "pineapple"})
+        memory_id = sorted(self._snapshot())[0]
+        before = self._snapshot()
+        preview = self.app.preview_bulk_memories(
+            {
+                "operation": "patch",
+                "ids": [memory_id],
+                "patch": {"text": "I now love pineapple."},
+            }
+        )
+        self.assertEqual(
+            preview["rejected"],
+            [
+                {
+                    "id": memory_id,
+                    "reason": "do_not_remember",
+                    "pattern_id": rule["pattern"]["id"],
+                }
+            ],
+        )
+        self.assertEqual(preview["matched"], 0)
+        self.assertEqual(preview["samples"], [])
+        self.assertEqual(preview["diffs"], [])
+        self.assertEqual(self._snapshot(), before, "a refused preview writes nothing")
+
+        applied = self.app.bulk_memories({"token": preview["token"]}, "patch")
+        self.assertEqual(applied["results"], [], "the token never carried the id")
+        self.assertEqual(self._snapshot(), before, "the refused text was not written")
+
+    def test_bulk_patch_aborts_every_id_when_one_is_rejected(self):
+        ids = sorted(self._snapshot())
+        preview = self.app.preview_bulk_memories(
+            {
+                "operation": "patch",
+                "ids": ids,
+                "patch": {"text": "I now love pineapple."},
+            }
+        )
+        self.assertEqual(preview["matched"], 3)
+        self.assertEqual(preview["rejected"], [])
+        # A rule added between preview and apply still wins: the signed list
+        # cannot know about it, and a partial apply would be ambiguous.
+        self.app.create_do_not_remember({"pattern": "pineapple"})
+        before = self._snapshot()
+
+        with self.assertRaises(ApiError) as caught:
+            self.app.bulk_memories({"token": preview["token"]}, "patch")
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (409, "do_not_remember"))
+        self.assertEqual(caught.exception.extra["ids"], ids)
+        self.assertEqual(self._snapshot(), before, "no row was written")
+        self.assertNotIn(
+            "I now love pineapple.", [memory["text"] for memory in self._memories()]
+        )
+
     def test_bulk_delete_and_undo_restores_exact_state(self):
         before = self._snapshot()
         status, preview = self._preview(operation="delete", ids=sorted(before))
