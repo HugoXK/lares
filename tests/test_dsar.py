@@ -11,7 +11,7 @@ from lares import cli, dsar
 from lares.app import App
 from lares.memory import SCOPES, Memory
 from lares.repository import InMemoryRepository, SqliteRepository
-from lares.tracing import start_turn_trace
+from lares.tracing import MAX_SPANS, start_turn_trace
 
 # Every table ``hard_delete_user_data`` touches, for atomicity assertions.
 ERASED_TABLES = (
@@ -1337,12 +1337,30 @@ class _RecordingMetrics:
 
 
 class _ExplodingMetrics:
+    """Raises on every counter, including the span and drop counters."""
+
     def inc(self, *args, **kwargs):
         raise RuntimeError("metrics down")
 
 
+class _SpanCapExplodingMetrics(_RecordingMetrics):
+    """Records counters but raises on the ``span_cap`` drop itself.
+
+    This is the #593 counterexample: the failure happens inside
+    ``TurnTrace._enforce_limits`` before any store write, so it is not a guard
+    failure and must not be counted as one.
+    """
+
+    def inc(self, name, value=1.0, labels=None):
+        if name == "lares_trace_dropped_total" and dict(labels or {}).get(
+            "reason"
+        ) == "span_cap":
+            raise RuntimeError("counter down")
+        super().inc(name, value, labels=labels)
+
+
 class TraceGuardFailureTests(unittest.TestCase):
-    """#593: a failing guard is logged, fails closed, and never masks settle."""
+    """#593: a failing collector is logged, fails closed, never masks settle."""
 
     def setUp(self):
         self.app, self.character = make_app()
@@ -1368,6 +1386,8 @@ class TraceGuardFailureTests(unittest.TestCase):
         repo = self.app.repo
         self._erase()
         metrics = _RecordingMetrics()
+        service_metrics = _RecordingMetrics()
+        self.app.metrics = service_metrics
         trace = self._trace(
             _FailingTraceGuard(repo, RuntimeError("store down")), metrics
         )
@@ -1380,22 +1400,94 @@ class TraceGuardFailureTests(unittest.TestCase):
             ("lares_trace_dropped_total", {"reason": "write_failed"}),
             metrics.counters,
         )
-        self.assertEqual(repo.list_turn_traces(user_id="u1"), [])
-
-    def test_a_failing_metric_is_logged_and_the_row_stays_absent(self):
-        repo = self.app.repo
-        self._erase()
-        trace = self._trace(repo, _ExplodingMetrics())
-        with self.assertLogs("lares.service", level="WARNING") as logs:
-            with self.assertRaisesRegex(RuntimeError, "settle failed"):
-                try:
-                    raise RuntimeError("settle failed")
-                finally:
-                    self.app._finish_trace(trace)
-        self.assertTrue(
-            any("trace guard failed" in line for line in logs.output)
+        # F1: the raising erase guard is the collector's write failure, so the
+        # service must not claim a ``finish_failed`` (or the old
+        # ``guard_failed``) drop for it.
+        self.assertEqual(
+            [
+                counter
+                for counter in service_metrics.counters
+                if counter[0] == "lares_trace_dropped_total"
+            ],
+            [],
         )
         self.assertEqual(repo.list_turn_traces(user_id="u1"), [])
+
+    def test_a_limit_counter_failure_still_writes_the_row(self):
+        # F1b/#593: the counter explodes in ``_enforce_limits`` before any
+        # store write, on a healthy store and an intact conversation. That is
+        # not a guard failure and it must not cost the turn its trace row.
+        repo = self.app.repo
+        service_metrics = _RecordingMetrics()
+        self.app.metrics = service_metrics
+        trace = self._trace(repo, _SpanCapExplodingMetrics())
+        for index in range(MAX_SPANS + 2):
+            with trace.span(f"noise{index}", {}):
+                pass
+        with self.assertRaisesRegex(RuntimeError, "settle failed"):
+            try:
+                raise RuntimeError("settle failed")
+            finally:
+                self.app._finish_trace(trace)
+        rows = [
+            row
+            for row in repo.list_turn_traces(limit=1000)
+            if row.get("conversation_id") == self.conversation["id"]
+        ]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["turn_id"], f"{self.conversation['id']}:1")
+        self.assertEqual(
+            [
+                counter
+                for counter in service_metrics.counters
+                if counter[0] == "lares_trace_dropped_total"
+            ],
+            [],
+        )
+
+    def test_a_finish_failure_is_logged_and_counted_as_finish_failed(self):
+        # The catch-all that keeps ``finish`` from masking the settle error is
+        # still pinned: a finish that raises for a non-write reason is counted
+        # as ``finish_failed`` and never as a guard failure.
+        service_metrics = _RecordingMetrics()
+        self.app.metrics = service_metrics
+        trace = self._trace(self.app.repo, service_metrics)
+        with patch.object(
+            trace, "finish", side_effect=RuntimeError("finish down")
+        ):
+            with self.assertLogs("lares.service", level="WARNING") as logs:
+                with self.assertRaisesRegex(RuntimeError, "settle failed"):
+                    try:
+                        raise RuntimeError("settle failed")
+                    finally:
+                        self.app._finish_trace(trace)
+        self.assertTrue(
+            any("trace finish failed" in line for line in logs.output)
+        )
+        self.assertIn(
+            ("lares_trace_dropped_total", {"reason": "finish_failed"}),
+            service_metrics.counters,
+        )
+        self.assertNotIn(
+            ("lares_trace_dropped_total", {"reason": "guard_failed"}),
+            service_metrics.counters,
+        )
+
+    def test_an_exploding_metrics_object_does_not_lose_the_row(self):
+        # Same failure, raised by every single counter: the spans still close,
+        # the limits still trim, and the row lands.
+        repo = self.app.repo
+        trace = self._trace(repo, _ExplodingMetrics())
+        for index in range(MAX_SPANS + 2):
+            with trace.span(f"noise{index}", {}):
+                pass
+        self.assertIsNotNone(trace.finish())
+        rows = [
+            row
+            for row in repo.list_turn_traces(limit=1000)
+            if row.get("conversation_id") == self.conversation["id"]
+        ]
+        self.assertEqual(len(rows), 1)
 
 
 class _EraseBeforeReplaceMessages:

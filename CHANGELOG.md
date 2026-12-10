@@ -54,11 +54,16 @@ record.
   the fork copy refuses to relabel, so two models neither overwrite nor silently
   compare. The Postgres adapter adds the tenant
   column and moves the primary key in place.
-- **A failing trace guard cannot mask the settle error (#593)**: `_finish_trace`
-  now logs and counts a guard failure instead of letting it escape. The store
-  guard runs inside the collector's write, so an exception leaves no row; the
-  turn reports the error it actually produced, and a broken metric counter is
-  logged without replacing it.
+- **A failing trace collector cannot mask the settle error (#593)**: the trace
+  used to be finished in a `finally:` block whose own exception replaced the
+  error the turn was reporting; `_finish_trace` now catches it and the turn
+  reports what it actually produced. A store write that raises — the erase
+  guard runs inside it — is counted by the collector as
+  `lares_trace_dropped_total{reason="write_failed"}` and leaves no row; any
+  other `finish()` failure is logged by the service and counted as
+  `{reason="finish_failed"}`, and neither label claims the other's cause. A
+  broken metrics object no longer costs the turn its trace row: the span and
+  drop counters cannot abort `finish()` before the write.
 - **A pinned tenant refuses an explicit cross-region message write (#49)**:
   `LARES_TENANT_REGIONS` maps a tenant to a region. On
   `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before

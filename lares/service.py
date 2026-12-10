@@ -3333,10 +3333,13 @@ class App:
         """Attach the ledger summary and persist the turn trace.
 
         Tracing never breaks a turn: a collector failure is counted and the
-        request's result is returned unchanged. The guard runs inside the
-        collector's store write, so a failure here means no row was written;
-        it is logged and counted, never raised over the settle error the turn
-        is already reporting (#593).
+        request's result is returned unchanged. A store write that raises is
+        counted by the collector itself as ``write_failed`` (that is where the
+        erase guard runs, so a raising guard lands there too), and a broken
+        counter is swallowed there as well; what reaches this handler is a
+        ``finish()`` that raised for some other reason, and it is counted as
+        ``finish_failed``. Either way it is logged and counted, never raised
+        over the settle error the turn is already reporting (#593).
         """
 
         if trace is None:
@@ -3393,12 +3396,14 @@ class App:
                 )
             )
         except Exception as error:
-            # #593: the guard is best effort, but its failure must not replace
-            # the settle error the turn is about to report. The store write is
-            # guarded in one transaction, so an exception means the row did
-            # not land; fail closed rather than writing it anyway.
-            LOGGER.warning("trace guard failed: %s", type(error).__name__)
-            self._count_trace_drop("guard_failed")
+            # #593: finishing is best effort, but its failure must not replace
+            # the settle error the turn is about to report. ``TurnTrace.finish``
+            # already swallows a raising store write (the erase guard runs
+            # inside it) and a raising counter; what escapes to here failed for
+            # some other reason, so it is counted as ``finish_failed`` and
+            # never blamed on the erase guard it did not touch.
+            LOGGER.warning("trace finish failed: %s", type(error).__name__)
+            self._count_trace_drop("finish_failed")
 
     def _extract_and_write(
         self, context: Dict[str, Any], turn: int
