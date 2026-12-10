@@ -1737,13 +1737,35 @@ ignores files that are not `<tenant>.key`. Key bytes stay out of logs:
 tenant, key id and path with the bytes replaced by a redacted marker, so either
 string is safe to log.
 
-This build still does not encrypt tenant data. `DevCipher` remains
-framing-only and refuses to start unless `LARES_INSECURE_KEYS=1`; it logs
-`security.insecure_cipher` and increments
-`lares_insecure_cipher_total{operation=...}` on every call. The real AEAD
-adapter, rotation/backfill, and the residency matrix are follow-up slices
-tracked by ADR 0012. Until that adapter lands, treat the key directory as
-custody groundwork, not as a claim that stored rows are encrypted.
+The production cipher is `AesGcmCipher` (P46b-1): AES-256-GCM with a 96-bit
+random nonce, a self-describing
+`magic|version|key_id_len|key_id|nonce|ciphertext` frame, and
+`tenant_id\0key_id` as associated data. A blob copied to another tenant (even
+one whose key file holds the same bytes under the same key id), opened with
+another key, or edited in transit raises `CryptoError`; it never returns bytes,
+and every authentication failure logs `security.cipher_auth_failed` and
+increments `lares_cipher_auth_failed_total{operation="open"}`. Select it
+explicitly and install the extra:
+
+```bash
+pip install 'lares[crypto]'
+# LARES_CIPHER=aead LARES_KEY_DIR=/var/lib/lares/keys
+```
+
+An unavailable `cryptography` install is a construction error, and selecting
+`aead` without `LARES_KEY_DIR` pointing at an existing directory is refused at
+construction rather than on the first `seal()`; neither is a fallback to
+`DevCipher`. `DevCipher` remains framing-only and refuses to start unless
+`LARES_INSECURE_KEYS=1`; it logs `security.insecure_cipher` and increments
+`lares_insecure_cipher_total{operation=...}` on every call.
+
+At-rest wiring is a separate slice (P46b-2). No `lares/` module constructs the
+cipher yet, so `LARES_CIPHER=aead` selects the port for callers and tests but
+no service path reads or writes through it, and message/memory/trace columns
+stay plaintext until the storage migration lands. Rotation, backfill,
+`keys check`, and the residency matrix remain follow-ups tracked by ADR 0012.
+Until those land, treat the key directory and this adapter as custody and
+crypto groundwork, not as a claim that stored rows are encrypted.
 
 Crypto-shredding is the one destructive key action that is implemented:
 `shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one

@@ -35,6 +35,19 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **AES-256-GCM behind the cipher port (#49/#622)**: `AesGcmCipher` seals with
+  the per-tenant key from `LARES_KEY_DIR`, a 96-bit random nonce, and
+  `tenant_id\0key_id` as associated data; the blob is self-describing
+  (`magic|version|key_id_len|key_id|nonce|ciphertext`). A copied (even under
+  identical key bytes and key id), re-keyed, or tampered blob raises
+  `CryptoError` rather than returning bytes, and each authentication failure
+  logs `security.cipher_auth_failed` and increments
+  `lares_cipher_auth_failed_total{operation="open"}`. It is selected explicitly
+  with `LARES_CIPHER=aead` and the optional `crypto` extra; a missing extra, or
+  `aead` without an existing `LARES_KEY_DIR`, fails at construction rather than
+  on the first `seal()`, and never downgrades to `DevCipher`. No `lares/`
+  module constructs the cipher yet, so at-rest wiring, rotation and
+  `keys check` remain follow-ups (P46b-2..4).
 - **Readiness names its dependencies (#61/#627)**: `/ready` now returns
   `ready`, `degraded`, or `not_ready` with per-check detail for the repository,
   tenant keyring, cipher mode, extraction queue, outbox backlog and deployment

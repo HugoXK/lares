@@ -93,7 +93,26 @@ class ReadinessCheckTests(unittest.TestCase):
         cipher = payload["checks"]["cipher"]
         self.assertFalse(cipher["encrypts"])
         self.assertEqual(cipher["status"], "degraded")
-        self.assertIn("not wired", cipher["detail"])
+        self.assertIn("LARES_KEY_DIR", cipher["detail"])
+
+    def test_aead_with_a_keyring_reports_the_real_adapter(self):
+        # #631: ``build_cipher`` was called without ``keyring=``, so a correctly
+        # configured AEAD deployment still read ``adapter: none`` and
+        # ``encrypts: false``. The row must report the adapter the runtime
+        # would build from the same ``LARES_KEY_DIR``.
+        directory = tempfile.mkdtemp()
+        os.chmod(directory, 0o700)
+        make_key(directory, "t1")
+        with mock.patch.dict(
+            os.environ, {"LARES_CIPHER": "aead", "LARES_KEY_DIR": directory}
+        ):
+            status, payload = ready(self.app)
+        cipher = payload["checks"]["cipher"]
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ready")
+        self.assertEqual(cipher["selected"], "aead")
+        self.assertTrue(cipher["encrypts"])
+        self.assertEqual(cipher["adapter"], "AesGcmCipher")
 
     def test_a_failing_repository_does_not_echo_its_error(self):
         # #627 review: the 503 body repeated the backend's connection error on
