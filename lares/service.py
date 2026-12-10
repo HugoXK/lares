@@ -8004,35 +8004,54 @@ class App:
 
     @staticmethod
     def _readiness_cipher() -> Dict[str, Any]:
-        """Report the configured cipher without importing it by accident."""
+        """Report the cipher ``build_cipher`` returns for this process.
 
-        # #627 review: report the cipher the build actually returns, not the
-        # switch that was asked for. Until P46b-2 wires an AEAD adapter,
-        # ``LARES_CIPHER=aead`` gets ``DevCipher`` from ``build_cipher``, and a
-        # readiness row that called that "encrypts: true" was a false green.
+        #631: the row used to build the adapter without the keyring, so an
+        AEAD deployment that was configured correctly still read
+        ``adapter: none`` / ``encrypts: false``. The keyring is now built from
+        ``LARES_KEY_DIR`` exactly as the runtime path does, and a missing
+        extra, a missing directory or a missing keyring is ``degraded`` — the
+        row never falls back to calling ``DevCipher`` encryption.
+        """
+
         selected = str(os.environ.get("LARES_CIPHER") or "").strip().lower() or "dev"
         if selected == "aead":
-            missing = importlib.util.find_spec("cryptography") is None
+            check: Dict[str, Any] = {"status": "ok", "selected": "aead",
+                                     "encrypts": False, "adapter": "none"}
+            if importlib.util.find_spec("cryptography") is None:
+                check.update(status="degraded",
+                             detail="the 'crypto' extra is not installed")
+                return check
+            configured = os.environ.get(KEY_DIR_ENV)
+            if not configured:
+                check.update(status="degraded",
+                             detail="LARES_KEY_DIR is not set")
+                return check
+            if not os.path.isdir(configured):
+                check.update(status="degraded",
+                             detail="key directory is missing")
+                return check
             from .crypto import build_cipher
 
             try:
-                adapter = type(build_cipher(dict(os.environ))).__name__
+                adapter = type(
+                    build_cipher(dict(os.environ), keyring=Keyring(configured))
+                ).__name__
             except Exception as error:  # pragma: no cover - defensive
-                LOGGER.error("readiness: cipher build failed: %s", error)
-                adapter = ""
+                # ``/ready`` needs no credential: log the type, not the path.
+                LOGGER.error(
+                    "readiness: cipher build failed (%s); details withheld",
+                    type(error).__name__,
+                )
+                check.update(status="degraded", detail="cipher build failed")
+                return check
             wired = adapter.lower().startswith("aes")
-            check: Dict[str, Any] = {"status": "ok", "selected": "aead",
-                                     "encrypts": wired, "adapter": adapter or "none"}
-            if not wired:
+            check.update(encrypts=wired, adapter=adapter)
+            if not wired:  # pragma: no cover - defensive
                 check.update(
                     status="degraded",
                     detail="AEAD adapter is not wired in this build",
                 )
-            elif missing:
-                check.update(status="degraded",
-                             detail="the 'crypto' extra is not installed")
-            elif not os.environ.get(KEY_DIR_ENV):
-                check.update(status="degraded", detail="LARES_KEY_DIR is not set")
             return check
         if selected in ("dev", "insecure"):
             return {"status": "ok", "selected": "dev", "encrypts": False,

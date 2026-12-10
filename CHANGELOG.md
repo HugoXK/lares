@@ -1,6 +1,6 @@
-﻿# Changelog
+# Changelog
 
-## 0.1.0 鈥?in development
+## 0.1.0 — in development
 
 The first public release will be `0.1.0`. Until then this section is the working
 record.
@@ -238,7 +238,7 @@ record.
   too long to use whole instead of letting it evict the other relics; the
   relic stays ranked by its capped cost, and a capped relic is shortened, not
   summarised. Relics whose `text.strip()` matches are collapsed to one section
-  before allocation 鈥?the highest-utility copy, ties to the earliest 鈥?so the
+  before allocation — the highest-utility copy, ties to the earliest — so the
   same text no longer spends the budget twice. Both are opt-in at the call
   site: with `max_item_tokens` unset a relic is not capped, and
   `collapse_duplicates=False` keeps every copy.
@@ -251,7 +251,7 @@ record.
   rows; switching rooms aborts the stream. No API or persistence change.
 
 - **The console speaks English and Chinese as one page (#66, #493)**: a
-  masthead switch (EN / 涓? rewrites the static chrome, the dynamic notes,
+  masthead switch (EN / 中) rewrites the static chrome, the dynamic notes,
   labels and buttons, and the date/time formatters together, persists in
   `localStorage`, and sets `<html lang>`. `lares/web/locale.js` is a small
   classic boot that owns the single `[English, Chinese]` table and rewrites the
@@ -260,7 +260,7 @@ record.
   for runtime switching and the date/time formatters. The page keeps English
   fallbacks for a browser without scripts, and `Intl.DateTimeFormat` now takes
   the chosen locale instead of `undefined`, so an English page never prints
-  骞存湀鏃?and a Chinese page is Chinese through its dates. A test derives every
+  年月日 and a Chinese page is Chinese through its dates. A test derives every
   `t()`/`plural()` key and every `data-i18n` key from the shipped files, and
   fails when either locale is missing or empty. No API or persistence change.
 
@@ -307,11 +307,11 @@ record.
   fully carried. `You told me that` / `she said that` is now peeled before the
   claim is scored, while a frame with nothing behind it is still not a claim
   and a reversed clause (`prefer coffee over tea`) still fails the order guard.
-  Default grounding suite: framing recall `0.000 鈫?1.000`, overall recall
-  `0.857 鈫?1.000`, precision unchanged at `1.000`.
+  Default grounding suite: framing recall `0.000 → 1.000`, overall recall
+  `0.857 → 1.000`, precision unchanged at `1.000`.
 
 - **The room says what just happened, where it happened (#66, #497)**: creating
-  a Lar selects it silently and writes 鈥渰name} has moved in.鈥?into the room
+  a Lar selects it silently and writes “{name} has moved in.” into the room
   note instead of leaving it in the closed form; a Lar with no conversation
   shows the ready line, and the form status is cleared. The niche's accessible
   name is derived from its own visible text, so it is never an English label
@@ -350,8 +350,8 @@ record.
   CompanionBench v0/v1 report is byte-identical.
 - **Embedding writes carry one identity per tenant, and there is an exact
   scan (#459, #460, #461)**: `save_embedding` compares the offered
-  `(model, dim)` with the same tenant's stored rows 鈥?the v19 `model` /
-  `embedding_dim` columns already carry them 鈥?and refuses a disagreement with
+  `(model, dim)` with the same tenant's stored rows — the v19 `model` /
+  `embedding_dim` columns already carry them — and refuses a disagreement with
   the new `EmbeddingDimensionMismatch`, which names stored and offered
   identities. `exact_embedding_scan(tenant_id, vector, k)` is the reference
   reader: the tenant's stored JSON vectors ranked by cosine, descending, with
@@ -382,12 +382,12 @@ record.
 - **The memory suite is the fifth release-gate suite (#24, 21a-2)**:
   `run_all_benchmarks()` now runs `run_memory_suite()` with the fixed
   `MEMORY_GATE_SEED = 20261206` under the `memory` results key, so
-  `make bench-gate` prints a `memory PASS/FAIL measured=鈥?baseline=鈥?threshold=鈥?
-  delta=鈥 row next to the untouched four and a memory regression exits `1` with
+  `make bench-gate` prints a `memory PASS/FAIL measured=… baseline=… threshold=…
+  delta=…` row next to the untouched four and a memory regression exits `1` with
   `regression: memory`. The block self-describes `seed`, `turns`, `sessions` and
   `checks` (58) and publishes a flat `cases` list, so the gate scores the
   fraction of passing cases instead of trusting the suite's aggregate `passed`
-  flag 鈥?a report saying `passed: true` over a red case now fails the gate
+  flag — a report saying `passed: true` over a red case now fails the gate
   (measured `0.983`) instead of passing it. `_suite_score` prefers measured items
   over that flag for exactly this reason. The row is the full 58-check world
   (4 sessions, 46 turns at that seed, ~0.3s), deterministic because the suite
@@ -402,7 +402,7 @@ record.
   score (#21, P18b)**: `Memory.status` gains `quarantined`. A candidate that
   declares `imported` or `external` provenance is stored under that status and
   skipped by the default `list_memories` read and by both the live and `as_of`
-  ranking paths 鈥?it reaches no prompt and no historical view 鈥?while
+  ranking paths — it reaches no prompt and no historical view — while
   `include_all=True` still returns it for audit. Admission (`admit_write()`)
   resolves the tier once and freezes it into `meta.source_trust` before the row
   is saved, so the v19 column, the ranker and the quarantine decision use the
@@ -411,9 +411,9 @@ record.
   instead of being rejected (a candidate whose evidence contradicts its span is
   still rejected). `Memory.release(confirmed_by=...)` promotes a row to `active`,
   records who confirmed it under `meta.quarantine`, and keeps the tier.
-  Retrieval multiplies the score by `trust_factor = min(1, trust/0.8)` 鈥?
+  Retrieval multiplies the score by `trust_factor = min(1, trust/0.8)` —
   `extracted`/`user_confirmed`/`user_authored` are `1.0`, `imported` `0.625`,
-  `external` `0.375` 鈥?applied once inside the shared scoring path and published
+  `external` `0.375` — applied once inside the shared scoring path and published
   as its own component; the default store ranks exactly as before and
   CompanionBench v0/v1 output is byte-identical. No schema change: the status is
   a value of the existing column, so the rollback is a revert plus
@@ -442,7 +442,7 @@ record.
   body (#356)**: rule routes stored whatever `user_id` the body named while the write path
   keyed memories by the conversation's `user_id` (default `keeper`), so a member's rule
   could match nothing. `lares/controls.py::pattern_owner()` is now the single producer of
-  a rule's subject 鈥?the authenticated `sub`, with `admin` and the service modes
+  a rule's subject — the authenticated `sub`, with `admin` and the service modes
   `static`/`api_key` allowed to name another subject and a member refused with `403
   subject_mismatch` before any row is written. Write admission resolves the same key, and
   a suppression is reported on `memory.written` as `suppressed` (rule id and text hash,
@@ -503,14 +503,14 @@ record.
   `claim_job` on all three adapters now orders by
   `priority + aging + deficit`. Every claim rotation credits each tenant that
   still has pending work and every claim spends a credit, so a tenant served in
-  the last rotation ranks behind one that was not 鈥?across ticks and across
+  the last rotation ranks behind one that was not — across ticks and across
   workers, which the in-memory `served` list could never do. The balance is
   clamped at zero (a debt, never a bank), `LARES_QUEUE_DRR=0` restores the pure
   rotation, and a database that has not migrated to `v17` claims exactly as
   before. The rotation shipped in `#386` is unchanged and still does its job
   inside one batch; this is the part that survives the process. Balances are
   dropped with the backlog they belong to, and `PostgresRepository.reset()` now
-  truncates every table the ladder creates 鈥?its hand-written list had drifted,
+  truncates every table the ladder creates — its hand-written list had drifted,
   and the new table is what made the leak between contract tests visible.
 - **Lore reset (#399)**: `v18` adds `lore_entries`, and the hand-written
   `PostgresRepository.reset()` truncate list did not learn the table, so
@@ -525,7 +525,7 @@ record.
   publishes under with a re-check on every candidate right before it is
   unlinked, so a blob a concurrent snapshot re-promoted survives the sweep.
 - **Chaos drills (#65, slice 1)**: `lares chaos run` injects a seeded model
-  fault and fails unless the fault both landed and the invariants held 鈥?a run
+  fault and fails unless the fault both landed and the invariants held — a run
   that never failed a call is a violation, not a pass, and the report carries
   the counters it stands on. `FaultyGateway` refuses to build unless
   `LARES_CHAOS=1` is set, so a drill cannot reach a deployment by accident. One
@@ -536,7 +536,7 @@ record.
   restore and comparison, and writes the quarterly artifact: `restore_seconds`,
   `snapshot_seconds`, `restored`/`note` from the verifier, `rpo_seconds` and
   `within_rpo` against the 5 min target, `rows_compared`, every mismatch by
-  table, and `restore_without_keys` 鈥?the outcome of restoring in a subprocess
+  table, and `restore_without_keys` — the outcome of restoring in a subprocess
   whose environment has every URL/DSN/key/secret/token/password variable removed
   (including `LARES_DATABASE_URL` and `PGPASSWORD`), with the scrubbed names
   listed. `rto_measured` is false: the artifact does not claim the scratch
@@ -566,16 +566,16 @@ record.
   report`, and `lares audit usage` now key every bucket by
   `(group, currency)` instead of adding across currencies. A window holding
   more than one currency reports `totals.cost = null` plus `totals_by_currency`
-  and prints one TOTAL line per currency 鈥?previously 1 USD + 2 GBP rendered
+  and prints one TOTAL line per currency — previously 1 USD + 2 GBP rendered
   as `3.0 mixed`. `usage_spend` gained a `currency` filter, and `BudgetGuard`
   is denominated by `LARES_BUDGET_CURRENCY` (default `usd`), so a gbp row can
   no longer be spent against a usd limit. Single-currency ledgers keep the
   same output; the in-memory, SQLite, and Postgres adapters share one
   per-currency contract test.
 - **Tenant fairness within a rotation (#58)**: `LARES_QUEUE_BATCH` (default 10)
-  is how many distinct tenants one claim rotation serves before restarting 鈥?
+  is how many distinct tenants one claim rotation serves before restarting —
   not a cap on claims per tick (that is the worker's `max_jobs`). Within a
-  rotation a tenant already served is skipped (`claim_job(skip_tenants=鈥?` on
+  rotation a tenant already served is skipped (`claim_job(skip_tenants=…)` on
   all three adapters), so a tenant holding a hundred jobs cannot starve a
   tenant holding one. A new rotation starts when only served tenants remain, so
   the tick does not end early.
@@ -618,17 +618,17 @@ record.
   `now` is never served warm, and a relic whose window opens after the fill
   forces a fresh ranking. The tenant-isolation test pin is a **test-pin repair,
   not scope creep**: a character is single-tenant, so the fixture now writes its
-  tenant-a relic under a second tenant-a character, and the assertion by name 鈥?
-  one tenant's write does not retire another tenant's entries 鈥?is unchanged.
+  tenant-a relic under a second tenant-a character, and the assertion by name —
+  one tenant's write does not retire another tenant's entries — is unchanged.
   Switch it off with `LARES_CACHE_RETRIEVAL=0`; key construction is fail-open,
   so a broken key takes the cold path instead of failing retrieval.
-  Invalidation is in-process only 鈥?the shared tier and cross-process
+  Invalidation is in-process only — the shared tier and cross-process
   invalidation are the next card.
 - **Admission control and saturation shedding (#60)**: turns behind a global
   in-flight cap with a per-tenant share get an immediate `429 overloaded`
   instead of queueing, and three consecutive slow turns narrow the cap while
   the service is saturated, restoring it only after the newest sample has
-  stayed below threshold for the configured cooldown 鈥?time on the service
+  stayed below threshold for the configured cooldown — time on the service
   clock rather than a sample count, and renewed heat restarts that cooldown.
   One outlier cannot shed every model turn. Every route that spends a
   model turn passes admission: native message and regenerate, the native
@@ -644,7 +644,7 @@ record.
   number, including the dead-letter count. The claim-wait summary is recorded at
   the claim because a wait distribution cannot be reconstructed from a scrape
   (shipped as `lares_queue_claim_wait_seconds`, renamed to
-  `lares_claim_latency_seconds` in the entry below 鈥?the old name is gone, not
+  `lares_claim_latency_seconds` in the entry below — the old name is gone, not
   aliased).
 - **Queue metrics at scrape time (#58)**: `/metrics` gained
   `lares_queue_depth{state="..."}` and
@@ -657,7 +657,7 @@ record.
   Tenant ids are not labels, because `/metrics` is unauthenticated.
 - **Dead letters and `lares jobs` (#58, slice 2)**: a job that exhausts
   `max_attempts` now lands in `dead` rather than `failed`, keeping its payload,
-  `last_error`, `dead_at`, and the full `attempt_errors` list 鈥?the last error
+  `last_error`, `dead_at`, and the full `attempt_errors` list — the last error
   alone is not enough to decide whether a job is worth replaying.
   `lares jobs dead [--tenant]` lists them, and `lares jobs replay --dead
   [--tenant] [--limit]` puts them back with `attempts = 0` and the history
@@ -697,7 +697,7 @@ record.
   `lares/openapi.json` list the same set.
 - **Bulk preview (#358)**: `POST /v1/memories/bulk/preview` names explicit ids
   (at most 400, at most 200 matched) and returns the per-row diff plus a `c1.`
-  HMAC token that expires in 300s, without writing anything 鈥?not even an
+  HMAC token that expires in 300s, without writing anything — not even an
   event. The token binds the operation, the id list, a SHA-256 of each row's
   canonical state, the tenant and the principal, and carries no relic text; it
   passes the same character guard as the single-id routes. A deployment without
@@ -706,7 +706,7 @@ record.
   id, and apply the whole set in one transaction: one stale row is `409
   preview_stale` with no write, an unknown or invisible id is `not_found`, and a
   replayed delete token converges instead of double-deleting. `lares memory
-  bulk --patch FILE|--delete --ids 鈥 previews and prints the token (exit 2),
+  bulk --patch FILE|--delete --ids …` previews and prints the token (exit 2),
   then `--confirm TOKEN` applies it (exit 0; `3` stale, `4` invalid token).
   Deletes tombstone with a 24h undo token and emit per-owner
   `memory.bulk_updated`/`memory.bulk_deleted` events.
@@ -821,7 +821,7 @@ record.
   min_age, matrix_version}` - no evidence, birth date, or name. `Policy(teen)` forces the sexual screen on,
   labels `teen`, and widens proactive quiet to 21:00-08:00; `teen=False` is
   byte-identical to today.
-- **Release boundary (#331)**: `release` no longer needs `publish-pypi` 鈥?a refused upload could skip `gh release create` and freeze the release
+- **Release boundary (#331)**: `release` no longer needs `publish-pypi` — a refused upload could skip `gh release create` and freeze the release
   planner on an `unreleased-tag` that never resolves. The workflow now
   builds the Release from `build`/`attest`/`sign` alone and reports the PyPI
   outcome in a `report-pypi` job's run summary, so a failure is visible and
@@ -856,7 +856,7 @@ record.
   signature and names the field that disagrees. Stdlib only, no network,
   and the key never enters the bundle.
 - **Decision audit trail (#73)**: `decision.recorded` events now cover all
-  three P0 decision points 鈥?memory write, retrieval, and safety refusal 鈥?with
+  three P0 decision points — memory write, retrieval, and safety refusal — with
   the memory-write record naming the rows it wrote. Retrieval records the
   candidate count, selected count, and selected characters in `scores` and
   `outcome="selected"`/`"empty"`; a policy refusal records
@@ -892,7 +892,7 @@ record.
   `scripts/check_release_workflow.py` machine-checks the invariants.
 - **Follow-up query rewriting (#17)**: `lares.query_rewrite.rewrite()` is a
   deterministic, rule-based rewriter for pronouns and ellipsis over the last
-  four turns. It returns up to three deduped `Variant`s 鈥?the literal query
+  four turns. It returns up to three deduped `Variant`s — the literal query
   first and never altered, then a resolved variant that binds the pronoun to
   the most recent named entity (both candidates when the pronoun is ambiguous,
   never a guess; a place named after a preposition is not the person), then an
@@ -905,8 +905,8 @@ record.
   pin, correction and rollback. Same-origin only, keyboard-navigable, 375 px,
   `prefers-reduced-motion`; the bearer token is entered once in the tab or
   injected by a same-origin proxy.
-- **Doctor (#233)**: `lares doctor` runs nine isolated checks 鈥?`database`,
-  `schema`, `drift`, `clock`, `disk`, `model`, `embedding`, `auth`, `billing` 鈥?
+- **Doctor (#233)**: `lares doctor` runs nine isolated checks — `database`,
+  `schema`, `drift`, `clock`, `disk`, `model`, `embedding`, `auth`, `billing` —
   as a table or one `--json` document, exiting 1 when any check fails. It never
   creates, migrates, or repairs a database, never probes the model or Stripe,
   and never prints a token.
@@ -920,7 +920,7 @@ record.
   (attempts + exponential backoff; streams retry only before the first token
   reaches the client) and `FallbackGateway` (secondary provider), composed in
   `build_gateway` from `LARES_MODEL_RETRIES` / `LARES_MODEL_FALLBACK_*`.
-- **Outbox schema v8 (#105)**: SQLite schema moves 7 鈫?8 with a forward-only
+- **Outbox schema v8 (#105)**: SQLite schema moves 7 → 8 with a forward-only
   step that creates the `outbox` / `outbox_consumers` tables from the same
   `OUTBOX_SCHEMA` DDL the bootstrap uses (`CREATE TABLE/INDEX IF NOT EXISTS`).
   A v7 database that already has those tables upgrades as a no-op DDL replay
@@ -933,7 +933,7 @@ record.
   idempotent DDL at connect time). No downgrade path; the two adapters report
   their own version.
 - **Usage ledger (P02 slice 1, #4)**: opt-in `LARES_USAGE_LEDGER=1` writes one
-  `usage_records` row per **provider attempt** 鈥?retries and a fallback create
+  `usage_records` row per **provider attempt** — retries and a fallback create
   separate rows, priced by the model that actually answered. Integer
   `cost_micros`, a versioned price book (`price_version` on every row),
   cached-token rates, `estimated` when the provider omitted usage, and error
@@ -1057,7 +1057,7 @@ record.
 - **Auth**: static bearer token and HMAC-signed session tokens; issuance
   requires an authenticated principal and cannot widen tenant, subject, or role
   authority.
-- **Security (#19, #90)**: session issuance is principal-bound 鈥?an
+- **Security (#19, #90)**: session issuance is principal-bound — an
   unauthenticated caller cannot mint a session at all (`401
   authentication_required`); member sessions must match `current_tenant()` and
   `principal.sub` and may only carry a subset of the caller's roles; omitting
@@ -1066,10 +1066,10 @@ record.
   `auth.session.issued` event. Deployments upgrading across this change **must
   rotate `LARES_AUTH_SECRET`** in the release window (release blocker;
   Owner/deployment operator).
-- **Scoped API keys (P05a-2, #7)**: migration 13 adds `api_keys` 鈥?`id`,
+- **Scoped API keys (P05a-2, #7)**: migration 13 adds `api_keys` — `id`,
   `tenant_id`, `key_prefix` (globally unique lookup handle), `key_hash` (the
   scrypt digest `lares.apikeys` produced; the secret is never stored),
-  `scopes_json`, `created_at`, `revoked_at`, `last_used_at` 鈥?plus a
+  `scopes_json`, `created_at`, `revoked_at`, `last_used_at` — plus a
   `tenant_id` index. Four accessors (`create_key_record`, `lookup_by_prefix`,
   `revoke_key`, `touch_last_used`) take a repository so SQLite and Postgres
   share one implementation, and every read filters on `tenant_id` even after
@@ -1134,13 +1134,13 @@ record.
 - **DSAR**: `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase`
   (GDPR art. 15/17): owner/admin-gated hard delete across memories, embeddings,
   conversations, messages, relationships, billing, moderation, proactive, and
-  events 鈥?implemented for in-memory, SQLite, and Postgres adapters; the
+  events — implemented for in-memory, SQLite, and Postgres adapters; the
   `dsar.erased` audit event survives by design. Blocks and cached idempotency
   responses are erased too, in the same transaction; session endpoints are
   never idempotency-cached.
 - **DSAR on Postgres (#118)**: erase now also deletes the subject's `outbox`
   rows and their `outbox_consumers` offsets inside the erase transaction, so the
-  `erased` payload gains an `outbox` count 鈥?additive, no key is renamed.
+  `erased` payload gains an `outbox` count — additive, no key is renamed.
   Matching is structural (`user_id`, the subject's conversation ids, message
   ids); another user's event is kept even when its free text mentions the
   subject. Postgres keeps `schema_version()` at 7: its outbox tables arrive
@@ -1149,7 +1149,7 @@ record.
 - **Model observability**: `lares_model_failures_total`,
   `lares_model_retries_total`, `lares_model_fallback_total`,
   `lares_stream_ttft_seconds`, and `lares_stream_errors_total`.
-- **CompanionBench v1**: conversation-scale checks on the real service 鈥?
+- **CompanionBench v1**: conversation-scale checks on the real service —
   contradiction rate after preference flips (EN + CJK), future-leak replay
   through fork/rollback, correction acceptance, a simulated week of proactive
   decisions, and a model-judge port; `lares bench` runs v0 and v1 together.
@@ -1190,7 +1190,7 @@ record.
 - **Mixed bind sets are refused (#214, #215)**: a host whose resolved set mixes
   a non-loopback IPv6 entry with a loopback IPv4 address is now refused with
   `rc 2` (`UnsupportedBindFamily`) instead of binding the loopback address, and
-  `--allow-unauthenticated-public` does not override that refusal 鈥?it only
+  `--allow-unauthenticated-public` does not override that refusal — it only
   accepts the exposure class (a set that holds a public IPv4), still printing
   the one-line warning. Resolver order no longer decides which of the two
   refusals fires.
