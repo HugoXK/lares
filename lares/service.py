@@ -5639,6 +5639,46 @@ class App:
             return False
         return True
 
+    def _bulk_admission(
+        self, memories: Sequence[Memory], patch: Mapping[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Which of ``memories`` a do-not-remember rule refuses (#616).
+
+        The turn path admits a candidate against its owner's rules; a bulk text
+        patch is the same write reached by another door, so it asks the same
+        question, per relic owner, and reports the rule that refused instead of
+        the text it matched.
+        """
+
+        text = patch.get("text")
+        if text is None:
+            return []
+        # The subject is the operator's, resolved by the one producer the rule
+        # routes use (``_pattern_owner``), not each row's ``meta["user_id"]``:
+        # the rule routes and ``_admission_subject`` decide ownership the same
+        # way, and a bulk patch can span rows whose stored user_id is not the
+        # subject holding the rules.
+        rules = self._patterns_for_user(self._pattern_owner())
+        rejected: List[Dict[str, Any]] = []
+        for memory in memories:
+            hit = next(
+                (
+                    rule
+                    for rule in rules
+                    if pattern_matches(rule["pattern"], text)
+                ),
+                None,
+            )
+            if hit is not None:
+                rejected.append(
+                    {
+                        "id": memory.id,
+                        "reason": "do_not_remember",
+                        "pattern_id": hit["id"],
+                    }
+                )
+        return rejected
+
     def preview_bulk_memories(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Preview a bulk patch or delete. Writes nothing, not even an event."""
 
@@ -5666,6 +5706,12 @@ class App:
 
         truncated = len(matched) > BULK_MAX_MEMORIES
         selected = matched[:BULK_MAX_MEMORIES]
+        # A rule refuses the new text before the token exists, so the signed id
+        # list never contains a row the rule forbids: apply cannot resurrect it.
+        rejected = self._bulk_admission(selected, patch)
+        if rejected:
+            refused = {row["id"] for row in rejected}
+            selected = [memory for memory in selected if memory.id not in refused]
         principal = current_principal()
         claims: Dict[str, Any] = {
             "op": operation,
@@ -5705,6 +5751,7 @@ class App:
             ],
             "patch": patch,
             "skipped": skipped,
+            "rejected": rejected,
             "token": token,
             "expires_at": expires_at,
         }
@@ -5776,6 +5823,19 @@ class App:
                 "preview_stale",
                 "the preview is stale for: " + ", ".join(sorted(stale)),
                 extra={"ids": sorted(stale)},
+            )
+
+        # A rule added between preview and apply still wins: the signed list
+        # cannot know about it, and a partial apply would leave the operator
+        # unsure which rows moved, so the whole call aborts like preview_stale.
+        refused = self._bulk_admission(targets, patch)
+        if refused:
+            raise ApiError(
+                409,
+                "do_not_remember",
+                "a do-not-remember rule forbids the new text for: "
+                + ", ".join(sorted(row["id"] for row in refused)),
+                extra={"ids": sorted(row["id"] for row in refused)},
             )
 
         undo_token = None
