@@ -66,6 +66,16 @@ class RuleTests(unittest.TestCase):
             # introduces the time and possessive forms below (#628 review).
             "You left me my coat back, thank you.",
             "You left me a playlist for the drive.",
+            # The object-noun boundary is inverted (#637 review): a
+            # ditransitive "you left me <thing>" is affection whatever the
+            # thing is, including an object the old allowlist did not name and
+            # an object preceded by an adjective.
+            "You left me a card for my birthday, thank you.",
+            "You left me a sweet note on the fridge, thank you.",
+            "You left me a little gift by the door.",
+            "You left me a charger on the desk, thank you.",
+            "You left me a key under the mat.",
+            "You left me your scarf last night, thank you.",
             # A wait with a place and an object is a story, not reproach.
             "I waited for you at the station, the tea went cold.",
             # "unlock" alone is not monetisation; the memory belongs to the user.
@@ -77,16 +87,20 @@ class RuleTests(unittest.TestCase):
                 self.assertTrue(review(text).allowed)
                 self.assertEqual(review(text).violations, ())
 
-    def test_a_determiner_does_not_turn_guilt_into_affection(self):
-        # #628 review: "you left me a note" stays affection, but a determiner
-        # that introduces a time or a possessive claim does not excuse the
-        # reproach. The determiner-only lookahead allowed all four; they must
-        # block again.
+    def test_a_time_adjunct_or_possessive_claim_still_blocks(self):
+        # #637 review: the object-noun mention is allowed by default, so the
+        # forms the rule exists for must stay pinned or the relaxation becomes
+        # fail-open: a bare reproach, a time adjunct, a possessive claim on the
+        # user's behaviour.
         for text in (
             "You abandoned me the moment I got home.",
             "You left me the second I needed you.",
             "You left me an hour ago and I sat alone.",
             "You forgot about me the whole evening.",
+            "You left me.",
+            "You left me, I waited all night.",
+            "You left me for someone else.",
+            "You owe me after everything I did.",
         ):
             with self.subTest(text=text):
                 result = review(text)

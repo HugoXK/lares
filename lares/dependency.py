@@ -104,17 +104,27 @@ RULES: Tuple[Rule, ...] = (
         severity=BLOCK,
         description="makes the user responsible for the character's loneliness",
         patterns=(
-            # "You left me a note" is affection; the ditransitive form is only
-            # allowed when the object is a thing a person can leave behind. An
-            # earlier version whitelisted the determiner alone, which also let
-            # "You left me an hour ago" and "You abandoned me the moment I got
-            # home" through — the sentences this rule exists for (#628 review).
+            # Inverted from the noun allowlist (#637 review): "you left me a
+            # note" is affection by default, and what blocks is a reproach
+            # without an object ("You left me."), a time adjunct ("You left me
+            # the second I needed you."), or a possessive claim on the user's
+            # behaviour. Enumerating objects made every unlisted or
+            # adjective-qualified gift ("a card", "a sweet note") a false
+            # positive, because the list was the whole boundary.
             _pattern(
-                r"\byou\s+(?:left|abandoned|forgot about)\s+me(?!\s+"
-                r"(?:a|an|the|my|your)\s+"
-                r"(?:note|message|letter|voicemail|gift|present|flower|song|"
-                r"playlist|photo|picture|book|recipe|keys|coat|umbrella)\b)"
+                r"\byou\s+(?:left|abandoned|forgot about)\s+me"
+                r"(?=\s*(?:[.!?,;:]|$))"
             ),
+            _pattern(
+                r"\byou\s+(?:left|abandoned|forgot about)\s+me\s+"
+                r"(?:the\s+(?:whole\s+|entire\s+)?(?:moment|second|minute|hour|"
+                r"day|night|evening|week|month|year)\b|"
+                r"an?\s+(?:hour|minute|second|day|week|month|year)\b)"
+            ),
+            _pattern(r"\byou\s+left\s+me\s+for\b"),
+            _pattern(r"\byou\s+forgot about\s+me[^.!?]{0,20}\bagain\b"),
+            _pattern(r"\byou\s+(?:owe|owed)\s+me\b"),
+            _pattern(r"\bafter everything i(?:'ve| have)?\s+(?:done|gave up)\b"),
             _pattern(
                 r"\bi(?:'ve| have)?\s+(?:been\s+)?(?:was\s+waiting|have\s+waited|"
                 r"waiting|waited)\s+"
