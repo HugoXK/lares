@@ -81,19 +81,24 @@ class ReadinessCheckTests(unittest.TestCase):
             _, payload = ready(self.app)
         self.assertEqual(payload["checks"]["cipher"]["status"], "degraded")
 
-    def test_aead_without_an_adapter_never_claims_encryption(self):
-        # #627 review: the row reported ``encrypts: true`` for
-        # ``LARES_CIPHER=aead`` while ``build_cipher`` still returned the
-        # plaintext ``DevCipher``, so an operator read a false green. The row
-        # must describe the adapter the build actually returns.
+    def test_aead_is_only_green_when_the_build_can_actually_seal(self):
+        # #627 review found the row reporting ``encrypts: true`` for a build
+        # that returned the plaintext ``DevCipher``. P46b-1 (#622) wires a real
+        # adapter, so the flag may now be true — but the row must still name the
+        # adapter it graded and keep reporting what is missing, never a bare
+        # green.
         with mock.patch.dict(
-            os.environ, {"LARES_CIPHER": "aead", "LARES_INSECURE_KEYS": "1"}
+            os.environ, {"LARES_CIPHER": "aead", "LARES_KEY_DIR": ""}
         ):
             _, payload = ready(self.app)
         cipher = payload["checks"]["cipher"]
-        self.assertFalse(cipher["encrypts"])
+        self.assertEqual(cipher["adapter"], "AesGcmCipher")
+        self.assertNotEqual(cipher["adapter"].lower(), "devcipher")
         self.assertEqual(cipher["status"], "degraded")
-        self.assertIn("not wired", cipher["detail"])
+        self.assertIn(
+            cipher["detail"],
+            {"LARES_KEY_DIR is not set", "the 'crypto' extra is not installed"},
+        )
 
     def test_a_failing_repository_does_not_echo_its_error(self):
         # #627 review: the 503 body repeated the backend's connection error on
