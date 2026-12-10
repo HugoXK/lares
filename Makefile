@@ -118,6 +118,20 @@ docker:
 docker-run:
 	docker compose up --build
 
+# Regenerate the reference/home pages, then build the site (#70). `make ci`
+# keeps its current meaning; this is its own target and its own CI job.
+docs:
+	python3 scripts/gen_docs_reference.py --api
+	python3 scripts/gen_docs_reference.py --cli
+	python3 scripts/gen_docs_reference.py --home
+	mkdocs build --strict
+
+docs-check:
+	python3 scripts/gen_docs_reference.py --api --check
+	python3 scripts/gen_docs_reference.py --cli --check
+	python3 scripts/gen_docs_reference.py --home --check
+	python3 scripts/check_docs_links.py
+
 ci: lint sdk-check test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
 
 # #271: both release artifacts from the tree, with no network and no `build`
