@@ -13,7 +13,7 @@ groups:
           summary: "p95 request latency is above 1.5s on a route"
           runbook_url: "#lareshighrequestlatency"
       - alert: LaresHighErrorRate
-        expr: sum(rate(lares_request_errors_total[5m])) / clamp_min(sum(rate(lares_requests_total[5m])), 1) > 0.05
+        expr: sum(rate(lares_request_errors_total[5m])) / sum(rate(lares_requests_total[5m])) > 0.05
         for: 5m
         labels:
           severity: critical
