@@ -494,29 +494,58 @@ function hydrateReceipts(conversationId, messages) {
   // same retrieval evidence the live reply carried, with body text resolved
   // from the live relic at read time.
   for (const message of messages) {
-    const receipt = message.receipt;
-    if (!receipt || message.role !== "assistant") continue;
-    const candidates = receipt.candidates || [];
-    if (!candidates.length) continue;
-    const key = `${conversationId}:${message.turn}`;
-    // A live turn already carries stronger evidence (grounding, critic); the
-    // receipt is the fallback for turns this page did not witness.
-    if (state.turns.has(key)) continue;
-    state.turns.set(key, {
-      used: candidates.length,
-      written: 0,
-      critic: null,
-      citations: candidates.map((candidate) => ({
-        memory_id: candidate.memory_id,
-        text: candidate.text,
-        score: candidate.score,
-        reason: candidate.reason,
-        matched_terms: candidate.matched_terms,
-        erased: candidate.erased || !candidate.text,
-      })),
-      grounding: null,
-    });
+    if (!message.receipt || message.role !== "assistant") continue;
+    applyReceipt(state.turns, `${conversationId}:${message.turn}`, message.receipt);
   }
+}
+
+/* A receipt is evidence the service kept, not evidence this page witnessed, so
+   the record carries where it came from. A "live" record already holds stronger
+   evidence (grounding, critic) for that turn and always wins. A "receipt" record
+   is refreshed on every load of its conversation: a memory forgotten in between
+   turns the stored body into the erased marker, and the record has to follow the
+   new receipt instead of keeping the old body because it arrived first (#630). */
+export function applyReceipt(turns, key, receipt) {
+  const existing = turns.get(key);
+  if (existing && existing.source === "live") return false;
+  const record = receiptRecord(receipt);
+  if (!record) {
+    // The turn still has a receipt but nothing left to show: every candidate
+    // was removed. Drop the stale receipt rather than render it again.
+    if (!existing) return false;
+    turns.delete(key);
+    return true;
+  }
+  turns.set(key, record);
+  return true;
+}
+
+export function receiptRecord(receipt) {
+  if (!receipt) return null;
+  const candidates = receipt.candidates || [];
+  if (!candidates.length) return null;
+  return {
+    source: "receipt",
+    used: candidates.length,
+    written: 0,
+    critic: null,
+    citations: candidates.map((candidate) => ({
+      memory_id: candidate.memory_id,
+      text: candidate.text,
+      score: candidate.score,
+      reason: candidate.reason,
+      matched_terms: candidate.matched_terms,
+      erased: candidate.erased || !candidate.text,
+    })),
+    grounding: null,
+  };
+}
+
+/* The one place that decides whether a citation is a link to its relic or the
+   non-actionable chip: a relic that was erased, or came back without a body,
+   cannot be opened. */
+export function citationIsActionable(citation) {
+  return Boolean(citation) && !citation.erased && Boolean(citation.text);
 }
 
 function renderConversationSelect() {
@@ -643,6 +672,7 @@ function abortStream() {
 function rememberTurn(conversationId, payload) {
   if (!payload || typeof payload.turn !== "number") return;
   state.turns.set(`${conversationId}:${payload.turn}`, {
+    source: "live",
     used: (payload.memories_used || []).length,
     written: (payload.memory_written || []).length,
     critic: payload.critic || null,
@@ -660,7 +690,7 @@ function summarizeTurn(payload) {
   return parts.join(" · ");
 }
 
-function groundingBlock(record) {
+export function groundingBlock(record) {
   const grounding = record.grounding || null;
   const box = el("div", { class: "grounding" });
   if (grounding) {
@@ -678,7 +708,7 @@ function groundingBlock(record) {
     }));
   }
   for (const citation of record.citations || []) {
-    if (citation.erased || !citation.text) {
+    if (!citationIsActionable(citation)) {
       box.append(el("span", {
         class: "citation erased",
         title: t("citation.erased"),

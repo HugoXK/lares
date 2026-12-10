@@ -1,10 +1,11 @@
-.PHONY: help test test-warnings demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
+.PHONY: help test test-warnings web-test demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
 	@echo ""
 	@echo "  make test      run the unit test suite"
 	@echo "  make test-warnings  run it strictly (tracemalloc + -W error::ResourceWarning)"
+	@echo "  make web-test  run the console fixture under node --test"
 	@echo "  make bench-gate  compare a live bench run against the pinned baseline"
 	@echo "  make bench-calibrate  fail when judge agreement drops below the kappa floor"
 	@echo "  make demo      run the end-to-end reference demo"
@@ -37,6 +38,16 @@ test:
 # not assumed. Tests that must tolerate a foreign warning assert that themselves.
 test-warnings:
 	python3 scripts/check_resource_warnings.py
+
+# The console is plain ES modules with no build step, so the only thing that can
+# run its receipt hydration is Node itself. It is a language runtime, not a
+# project dependency: nothing under lares/ imports it.
+web-test:
+	@command -v node >/dev/null 2>&1 || { \
+		echo "node is required to run the console fixture (tests/test_web_receipts.mjs)" >&2; \
+		exit 1; \
+	}
+	node --test tests/test_web_receipts.mjs
 
 demo:
 	python3 -m lares demo
@@ -132,7 +143,7 @@ docs-check:
 	python3 scripts/gen_docs_reference.py --home --check
 	python3 scripts/check_docs_links.py
 
-ci: lint sdk-check test test-warnings bench bench-adversarial bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
+ci: lint sdk-check test test-warnings web-test bench bench-adversarial bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
 
 # #271: both release artifacts from the tree, with no network and no `build`
 # package — setuptools' PEP 517 hooks are called directly. `DIST_DIR` is
