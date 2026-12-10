@@ -54,6 +54,7 @@ from .repository import (
     _outbox_tenant,
     _usage_bucket,
     aging_sql_params,
+    encode_stream_frame_payload,
     migration_checksum,
     migration_checksum_verdict,
     migration_lock_wait,
@@ -375,6 +376,20 @@ POSTGRES_SCHEMA = [
     "ON memory_patterns(tenant_id, user_id, pattern)",
     "CREATE INDEX IF NOT EXISTS idx_memory_patterns_user "
     "ON memory_patterns(tenant_id, user_id, created_at)",
+    # #625 P07c-1: shared replay window (see repository.STREAM_REPLAY_SCHEMA).
+    """
+    CREATE TABLE IF NOT EXISTS stream_frames (
+        tenant_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        event TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (tenant_id, turn_id, seq)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_stream_frames_created "
+    "ON stream_frames(created_at)",
 ]
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
@@ -384,7 +399,8 @@ TRUNCATE_TABLES = (
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
-    "queue_tenants, lore_entries, memory_shares, leases, feature_flags"
+    "queue_tenants, lore_entries, memory_shares, leases, feature_flags, "
+    "stream_frames"
 )
 
 
@@ -2156,6 +2172,35 @@ class PostgresRepository(SqliteRepository):
                 connection.commit()
         return removed
 
+    # ------------------------------------------------------- shared replay
+    def append_stream_frame(
+        self,
+        tenant_id: str,
+        turn_id: str,
+        seq: int,
+        event: str,
+        payload: Any,
+        created_at: float,
+    ) -> None:
+        """Upsert one frame; Postgres has no ``INSERT OR REPLACE`` (#625)."""
+
+        if int(seq) < 0:
+            raise BadRequest("stream frame seq must be non-negative")
+        encoded = encode_stream_frame_payload(payload)
+        self._upsert(
+            "stream_frames",
+            ("tenant_id", "turn_id", "seq", "event", "payload", "created_at"),
+            ("tenant_id", "turn_id", "seq"),
+            (
+                str(tenant_id),
+                str(turn_id),
+                int(seq),
+                str(event),
+                encoded,
+                float(created_at),
+            ),
+        )
+
     def _turn_retrieval_row(self, row: Mapping[str, Any]) -> Dict[str, Any]:
         return {
             "turn_id": row["turn_id"],
@@ -2276,7 +2321,6 @@ class PostgresRepository(SqliteRepository):
                 connection.commit()
         return removed
 
-    # ------------------------------------------------------------- moderation
     def append_moderation(self, log: Dict[str, Any]) -> None:
         self._upsert(
             "moderation_logs",
@@ -2773,6 +2817,13 @@ class PostgresRepository(SqliteRepository):
                 "messages",
                 "DELETE FROM messages WHERE conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id,),
+            ),
+            (
+                "stream_frames",
+                "DELETE FROM stream_frames WHERE EXISTS ("
+                "SELECT 1 FROM conversations c WHERE c.user_id = %s AND "
+                "left(stream_frames.turn_id, length(c.id) + 1) = c.id || ':')",
                 (user_id,),
             ),
             ("conversations", "DELETE FROM conversations WHERE user_id = %s", (user_id,)),

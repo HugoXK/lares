@@ -160,6 +160,11 @@ def _seed(repo, tag: str):
             meta={"character_id": character, "user_id": user},
         )
     )
+    # #625: a replay frame carries the reply text for one of this subject's
+    # turns; erase must remove the bytes, not just the conversation lookup.
+    repo.append_stream_frame(
+        "default", conversation + ":1", 1, "chunk", {"text": "subject reply"}, 1.0
+    )
     repo.save_embedding(memory, "test", [0.1, 0.2])
     # #462: one grant on the subject's relic, held by somebody else. Erasing the
     # subject must remove it, because a permission over a deleted relic is a
@@ -484,6 +489,7 @@ def _assert_erased(test, repo, ids) -> None:
     test.assertFalse(repo.outbox_offset_recorded("probe", "obx-" + user[2:]))
     test.assertEqual(repo.list_turn_traces(user_id=user), [])
     test.assertEqual(repo.list_turn_retrievals(user_id=user), [])
+    test.assertEqual(repo.list_stream_frames("default", conversation + ":1"), [])
     tag = user[2:]
     remaining = repo.list_write_decisions(tenant_id="default", limit=10_000)
     test.assertEqual(

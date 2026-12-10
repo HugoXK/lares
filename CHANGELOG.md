@@ -124,6 +124,17 @@ record.
   international directory rather than another market's number. The matrix is
   versioned, so a reply can be tied to the data that produced it.
 
+- **SSE replay frames persist in the store (#625)**: `stream_frames` stores
+  `<turn>-<seq>` frames keyed by `(tenant_id, turn_id, seq)`. This slice is
+  storage only: nothing writes or serves frames over HTTP yet, the read path
+  arrives with the replay window in P07c-1b, and there is no seq-0 marker row
+  holding a turn open after its frames age out. SQLite and Postgres run one
+  implementation; both clones inherit `prune_stream_frames`, which applies the
+  TTL and keeps the newest `keep` frames per `(tenant, turn)` regardless of gaps
+  in `seq`, and `drop_stream_frames` removes a conversation's rows on erase. A
+  frame's payload is capped at 256 KiB of UTF-8 bytes rather than characters,
+  and `seq` must be non-negative.
+
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
   `<tenant>.key.shredding`, appends `tenant.key_shredded` with the tenant id and

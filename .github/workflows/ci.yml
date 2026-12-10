@@ -138,6 +138,14 @@ jobs:
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
         run: python -m unittest discover -s tests -p "test_dsar_coverage.py" -v
+      - name: Stream-frame contract (Postgres half)
+        # #625 review F1: the contract class in tests/test_stream_frames.py is
+        # skipUnless(DSN), so the default matrix and `make ci` never ran it and
+        # a Postgres-only regression in list/prune/drop passed every required
+        # context. This job is the one that has a server.
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: python -m unittest discover -s tests -p "test_stream_frames.py" -v
       - name: Migration checksum tests (fresh-database index assertions)
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
