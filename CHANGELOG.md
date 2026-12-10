@@ -12,6 +12,13 @@ record.
   receipt with every signal's rank and contribution, and the legacy
   `score()`/`retrieve()` arithmetic remains the replay reference.
   `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+- **Forward-only payload backfill (#622)**: `lares.backfill.backfill` pages
+  the raw rows that still lack the sealed prefix in `messages`, `memories`,
+  `turn_traces.spans_json`, and `turn_traces.prompt_preview`, and rewrites each
+  through the sealing wrappers. It uses the erase-safe write variants, so it
+  cannot resurrect a row erased while it runs; a rewritten row stops matching,
+  so an interrupted run is resumable and the next run reports zero.
+
 - **At-rest coverage and shred proof (#622)**: `lares crypto check` scans the
   raw `messages`, `memories`, `turn_traces.spans_json`, and
   `turn_traces.prompt_preview` columns and reports sealed versus plaintext
