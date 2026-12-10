@@ -1874,20 +1874,22 @@ def schema_repair_plan(
             )
 
     highest = max(recorded, default=0)
-    for version in range(1, highest + 1):
-        if version in recorded:
-            continue
-        repairable = version <= SCHEMA_VERSION and version in expected_steps
+    # Iterate the adapter's own ladder, not the integer range: Postgres starts at
+    # v2 and skips v8 by design, so a range walk reports two permanent
+    # ``missing_row`` findings that no one can repair and that make
+    # ``apply_schema_repair`` refuse every run (#8). A step the ladder does not
+    # list is not a row this database was ever supposed to have.
+    for version in sorted(
+        step for step in expected_steps if 1 <= step <= highest and step not in recorded
+    ):
         findings.append(
             {
                 "version": version,
                 "kind": "missing_row",
-                "repairable": repairable,
+                "repairable": True,
                 "detail": (
                     f"version {version} is below the recorded head v{highest} but "
                     "has no schema_migrations row"
-                    if repairable
-                    else f"version {version} has no row and no registry step"
                 ),
                 "location": migration_location(version),
             }
