@@ -661,6 +661,60 @@ MIGRATION_V24_FEATURE_FLAGS = (
     "updated_by TEXT NOT NULL)",
 )
 POSTGRES_V24_FEATURE_FLAGS = MIGRATION_V24_FEATURE_FLAGS
+# P14b-1 (#623): the vector store is keyed by the tenant and model that
+# produced the vector, so a relic holds one vector per model and the tenant is
+# a column the scan filters in SQL. SQLite cannot alter a primary key, so the
+# step rebuilds the table (replay-safe); an orphan keeps the ``''`` sentinel.
+# The tenant is derived from ``memories.character_id`` here while the runtime
+# path derives it from ``memories.meta.character_id``; ``save_memory`` writes
+# both from the same memory, so they agree for every row this app wrote. A row
+# that hand-sets them differently freezes the column value into the vector's
+# tenant, which is the value the migration can see.
+MIGRATION_V25_EMBEDDING_KEYS = """
+DROP TABLE IF EXISTS memory_embeddings_v25;
+CREATE TABLE memory_embeddings_v25 (
+    tenant_id TEXT NOT NULL DEFAULT '',
+    memory_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    vector TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    embedding_dim INTEGER,
+    index_version TEXT,
+    PRIMARY KEY (tenant_id, memory_id, model)
+);
+INSERT OR REPLACE INTO memory_embeddings_v25
+    (tenant_id, memory_id, model, vector, updated_at,
+     embedding_dim, index_version)
+SELECT CASE WHEN m.id IS NULL THEN ''
+            ELSE COALESCE(c.tenant_id, 'default') END,
+       e.memory_id, e.model, e.vector, e.updated_at,
+       e.embedding_dim, e.index_version
+FROM memory_embeddings e
+LEFT JOIN memories m ON m.id = e.memory_id
+LEFT JOIN characters c ON c.id = m.character_id;
+DROP TABLE memory_embeddings;
+ALTER TABLE memory_embeddings_v25 RENAME TO memory_embeddings;
+CREATE INDEX IF NOT EXISTS idx_memory_embeddings_tenant
+    ON memory_embeddings(tenant_id, model);
+"""
+# Postgres can move a primary key in place, so it keeps one table: add the
+# column, derive the tenant with the same join the SQLite script uses, then
+# swap the constraint. Every statement is replay-safe.
+POSTGRES_V25_EMBEDDING_KEYS = (
+    "ALTER TABLE memory_embeddings "
+    "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT ''",
+    "UPDATE memory_embeddings e SET tenant_id = "
+    "CASE WHEN m.id IS NULL THEN '' "
+    "ELSE COALESCE(c.tenant_id, 'default') END "
+    "FROM memories m LEFT JOIN characters c ON c.id = m.character_id "
+    "WHERE m.id = e.memory_id",
+    "ALTER TABLE memory_embeddings "
+    "DROP CONSTRAINT IF EXISTS memory_embeddings_pkey",
+    "ALTER TABLE memory_embeddings "
+    "ADD PRIMARY KEY (tenant_id, memory_id, model)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_tenant "
+    "ON memory_embeddings(tenant_id, model)",
+)
 
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
@@ -1474,7 +1528,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1619,6 +1673,12 @@ STEPS: Tuple[Migration, ...] = (
         "feature flag overrides",
         MIGRATION_V24_FEATURE_FLAGS,
         POSTGRES_V24_FEATURE_FLAGS,
+    ),
+    Migration(
+        25,
+        "tenant and model keyed embeddings",
+        (MIGRATION_V25_EMBEDDING_KEYS,),
+        POSTGRES_V25_EMBEDDING_KEYS,
     ),
 )
 

@@ -47,6 +47,13 @@ record.
   `lares outbox --max-attempts`; an unparseable threshold degrades the row
   instead of returning a 500. Adds payload-free `outbox_backlog(now,
   max_attempts)` to the in-memory and SQL adapters.
+- **Embedding vectors are keyed by tenant and model (#16/#623)**: migration
+  v25 rebuilds `memory_embeddings` under `(tenant_id, memory_id, model)`,
+  deriving the tenant from the relic's character path. Every production reader passes the active model
+  (`get_embeddings(..., model=...)`), `exact_embedding_scan` is model-scoped, and
+  the fork copy refuses to relabel, so two models neither overwrite nor silently
+  compare. The Postgres adapter adds the tenant
+  column and moves the primary key in place.
 - **A pinned tenant refuses an explicit cross-region message write (#49)**:
   `LARES_TENANT_REGIONS` maps a tenant to a region. On
   `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before

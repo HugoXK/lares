@@ -11,9 +11,11 @@ everything else:
 - ``OpenAICompatibleEmbedder`` — any ``POST /embeddings`` endpoint
   (OpenAI, DeepSeek, vLLM, Ollama, ...), stdlib ``urllib`` only.
 
-Embeddings are stored per relic in the ``memory_embeddings`` table
-(schema v7) so they never bloat API payloads. The production upgrade path is a
-pgvector column behind the same ``Repository`` port.
+Embeddings are stored per relic in the ``memory_embeddings`` table (schema
+v25) so they never bloat API payloads. The row is keyed by
+``(tenant_id, memory_id, model)``, so a model change occupies its own row
+instead of overwriting a vector from an incompatible space. The production
+upgrade path is a pgvector column behind the same ``Repository`` port.
 """
 
 from __future__ import annotations
