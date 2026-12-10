@@ -14,6 +14,11 @@ jobs:
   test:
     name: test (py${{ matrix.python-version }})
     runs-on: ubuntu-24.04
+    env:
+      # #676/#631: demand the AEAD conformance class wherever the crypto extra
+      # is installed. Without this the guard skips and the class can vanish
+      # from the suite and the coverage denominator with a green run.
+      LARES_REQUIRE_CRYPTO: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -65,6 +70,11 @@ jobs:
   coverage:
     name: coverage
     runs-on: ubuntu-24.04
+    env:
+      # #676/#631: demand the AEAD conformance class wherever the crypto extra
+      # is installed. Without this the guard skips and the class can vanish
+      # from the suite and the coverage denominator with a green run.
+      LARES_REQUIRE_CRYPTO: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -171,6 +181,11 @@ jobs:
   make-ci:
     name: make-ci (py3.12)
     runs-on: ubuntu-24.04
+    env:
+      # #676/#631: demand the AEAD conformance class wherever the crypto extra
+      # is installed. Without this the guard skips and the class can vanish
+      # from the suite and the coverage denominator with a green run.
+      LARES_REQUIRE_CRYPTO: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
