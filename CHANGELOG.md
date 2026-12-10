@@ -12,6 +12,13 @@ record.
   receipt with every signal's rank and contribution, and the legacy
   `score()`/`retrieve()` arithmetic remains the replay reference.
   `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
+- **Rotate and rekey from the CLI (#622)**: `lares crypto rotate` makes a new
+  key current and re-seals the tenant's rows under it; `--no-rekey` stops after
+  the rotation and leaves the dual-read window open. `lares crypto rekey` runs
+  the re-seal alone with `--dry-run` and `--batch`. A rotation that would rekey
+  refuses to start unless `LARES_AT_REST=seal`, so a mistaken rotation cannot
+  leave rows in a half-claimed state.
+
 - **Re-seal a tenant after rotation (#622)**: `lares.rekey.rekey` reads each
   payload row through the normal open path (which resolves the retired key id)
   and writes it back through the normal seal path (which uses the current key).
