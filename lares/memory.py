@@ -53,45 +53,56 @@ SCOPE_WEIGHTS = {
 # The operator knob for the order (#618), read once at construction: a weight
 # that could change mid-request would make the reported ranking unreproducible.
 SCOPE_WEIGHTS_ENV = "LARES_SCOPE_WEIGHTS"
+SOURCE_ENV = SCOPE_WEIGHTS_ENV
 
 
 def resolve_scope_weights(
     override: Optional[Mapping[str, float]] = None,
+    source: Optional[str] = None,
 ) -> Dict[str, float]:
     """``SCOPE_WEIGHTS`` overlaid by an operator mapping, validated here rather
     than at ranking time so a typo refuses to start instead of quietly ranking
     with the defaults.
+
+    ``source`` names the mapping in the error text: the same validation guards
+    an environment read, an ``App(scope_weights=...)`` argument and a direct
+    ``rank_candidates`` call, and an operator log should say which one was
+    wrong.
     """
 
     weights = dict(SCOPE_WEIGHTS)
     if override is None:
-        text = os.environ.get(SCOPE_WEIGHTS_ENV)
+        source = SOURCE_ENV
+        text = os.environ.get(SOURCE_ENV)
         if not text or not text.strip():
             return weights
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError as exc:
             raise ValueError(
-                "%s is not valid JSON: %s" % (SCOPE_WEIGHTS_ENV, exc.msg)
+                "%s is not valid JSON: %s" % (SOURCE_ENV, exc.msg)
             ) from exc
         if not isinstance(parsed, dict):
             raise ValueError(
-                "%s must be a JSON object of scope -> weight" % SCOPE_WEIGHTS_ENV
+                "%s must be a JSON object of scope -> weight" % SOURCE_ENV
             )
         override = parsed
+    if source is None:
+        source = "scope weights"
     if not isinstance(override, Mapping):
         raise ValueError("scope weights must be a mapping of scope -> weight")
     for name, weight in override.items():
         if name not in SCOPES:
             raise ValueError(
                 "unknown scope %r in %s (known: %s)"
-                % (name, SCOPE_WEIGHTS_ENV, ", ".join(SCOPES))
+                % (name, source, ", ".join(SCOPES))
             )
         if isinstance(weight, bool) or not isinstance(weight, (int, float)):
             raise ValueError("weight for scope %r must be a number" % name)
         if not 0 < float(weight) <= 1:
             raise ValueError(
-                "weight for scope %r must satisfy 0 < w <= 1, got %r" % (name, weight)
+                "weight for scope %r in %s must satisfy 0 < w <= 1, got %r"
+                % (name, source, weight)
             )
         weights[name] = float(weight)
     return weights
@@ -775,8 +786,9 @@ def _fuse_rankings(
 
     ``quality`` (importance/recency/trust/scope), ``lexical`` (BM25) and
     ``dense`` (cosine) have different scales, so RRF combines positions rather
-    than raw scores. Every sort falls through to ``created_at`` and the memory
-    id, so replicas over the same pool agree byte for byte.
+    than raw scores. Every sort falls through to ``created_at``, the declared
+    scope order and finally the memory id, so replicas over the same pool agree
+    byte for byte and a tie does not hand the order to an arbitrary id.
     """
 
     def positions(value) -> Dict[str, int]:
@@ -785,6 +797,12 @@ def _fuse_rankings(
             key=lambda row: (
                 -float(value(row)),
                 -row["created_at"],
+                # Without the scope term two identical relics inside one table
+                # are ordered by id, and the id decides the fused rank too --
+                # so `conversation` lost to `character` on every exact tie.
+                # Ascending here, unlike the legacy path: this sort is not
+                # reversed, so the earlier scope must carry the smaller index.
+                _scope_order_index(row["scope"]),
                 row["memory"].id,
             )
         )
@@ -833,6 +851,10 @@ def _fuse_rankings(
             -row["rrf"],
             -row["rank_score"],
             -row["created_at"],
+            # The fused path is the prompt path, so the declared order has to
+            # survive a tie here too (#22): without this term two relics of
+            # equal text and score are ordered by memory id, which is arbitrary.
+            _scope_order_index(row["scope"]),
             row["memory"].id,
         )
     )
@@ -933,7 +955,10 @@ def rank_candidates(
         pool.append(memory)
     query_tokens = _token_set(query)
     query_bigrams = _query_bigrams(query)
-    weights_for_scope = SCOPE_WEIGHTS if scope_weights is None else scope_weights
+    # A caller may hand over a partial mapping ({"world": 0.1}); merge it over the
+    # defaults so an unspecified scope keeps its documented weight rather than
+    # silently jumping to 1.0.
+    weights_for_scope = resolve_scope_weights(scope_weights, source="scope_weights")
     bm25 = (
         bm25_scores(
             {

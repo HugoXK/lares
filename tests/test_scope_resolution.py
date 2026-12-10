@@ -318,17 +318,73 @@ class OperatorScopeWeightsTests(unittest.TestCase):
         )
         return [row["id"] for row in out["items"]]
 
-    def test_the_probe_from_the_card_inverts_the_order(self):
+    def test_the_probe_from_the_card_inverts_the_order_on_one_app(self):
+        # The card's acceptance probe sets the variable *between two reads of
+        # the same app*; a second App would prove a different thing.
         with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: ""}):
             app, character = self._seeded()
             self.assertEqual(self._order(app, character), ["m_char", "m_world"])
         with mock.patch.dict(
             os.environ, {SCOPE_WEIGHTS_ENV: '{"character": 0.1, "world": 1.0}'}
         ):
-            tuned, tuned_character = self._seeded()
             self.assertEqual(
-                self._order(tuned, tuned_character), ["m_world", "m_char"]
+                self._order(app, character), ["m_world", "m_char"]
             )
+
+    def test_a_pinned_constructor_mapping_ignores_the_variable(self):
+        with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: ""}):
+            app, character = self._seeded(scope_weights={"character": 1.0})
+            self.assertEqual(self._order(app, character), ["m_char", "m_world"])
+        with mock.patch.dict(
+            os.environ, {SCOPE_WEIGHTS_ENV: '{"character": 0.1, "world": 1.0}'}
+        ):
+            # Pinned at construction: the variable must not move this reader.
+            self.assertEqual(self._order(app, character), ["m_char", "m_world"])
+
+    def test_a_bad_variable_after_startup_refuses_the_read(self):
+        with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: ""}):
+            app, character = self._seeded()
+        with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: '{"typo": 0.5}'}):
+            with self.assertRaises(ValueError) as caught:
+                self._order(app, character)
+        self.assertIn("unknown scope 'typo'", str(caught.exception))
+
+    def test_the_fused_path_also_keeps_the_declared_order(self):
+        # #22: the prompt path is fused, and its final keys used to be recency
+        # then memory id -- so two identical relics were ordered by an id that
+        # carries no meaning. The declared order has to decide first.
+        for insertion in (
+            (("m_conv", "conversation"), ("m_char", "character")),
+            (("m_char", "character"), ("m_conv", "conversation")),
+        ):
+            with self.subTest(first=insertion[0][0]):
+                app = App(token="dev", auth_secret="secret")
+                for memory_id, scope in insertion:
+                    app.repo.save_memory(
+                        Memory(
+                            id=memory_id,
+                            kind="fact",
+                            text="the harbour festival is in June",
+                            created_at=1000.0,
+                            meta={
+                                "character_id": "char-1",
+                                "user_id": "u1",
+                                "conversation_id": "conv-1",
+                                "scope": scope,
+                                "tenant_id": "default",
+                            },
+                        )
+                    )
+                _items, rows = retrieve_with_candidates(
+                    app.repo.list_memories(include_all=True),
+                    "harbour festival June",
+                    1000.0,
+                    k=2,
+                    fusion=True,
+                )
+                self.assertEqual(
+                    [row["memory_id"] for row in rows], ["m_conv", "m_char"]
+                )
 
     def test_the_constructor_wins_and_a_bad_variable_breaks_construction(self):
         with mock.patch.dict(os.environ, {SCOPE_WEIGHTS_ENV: '{"world": 1.0}'}):

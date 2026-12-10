@@ -10,11 +10,13 @@ record.
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
   world 0.6`) and validated at construction: an unknown scope, a non-number, or
   a weight outside `0 < w <= 1` raises `ValueError` naming the offender.
-  `App(scope_weights=...)` overrides the variable. The weight multiplies every
+  `App(scope_weights=...)` pins the weights for that app; without it the
+  variable is re-read per retrieval, so a change does not need a restart. The
+  weight multiplies every
   fusion table, not only the quality signal: a weight that moves the composite
   score while leaving the fused order untouched is the "silently ignored"
-  failure the card names. `character` moves `0.9 -> 1.0`, and equal scores fall
-  back to the fixed order.
+  failure the card names. `character` moves `0.9 -> 1.0`, and equal fused rank,
+  score and creation time fall back to the fixed order before the memory id.
 - **Retrieval fuses BM25 and dense rankings (#624)**: `rank_candidates(...,
   fusion=True)` adds Okapi BM25 over the turn's visible pool and fuses it with
   the dense cosine ranking and a non-lexical quality signal by reciprocal-rank
