@@ -2916,12 +2916,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     db_parser.add_argument(
         "action",
-        choices=["check", "migrate", "plan", "repair"],
+        choices=["check", "migrate", "plan", "repair", "reindex"],
         help=(
             "check: report schema facts; migrate: apply pending steps; "
             "plan: list the pending steps and write nothing (exit 3 when any); "
             "repair: report fixable drift and write nothing (exit 3 when any), "
-            "with --apply apply only the safe repairs"
+            "with --apply apply only the safe repairs; "
+            "reindex: re-embed relics for the active embedding model"
         ),
     )
     db_parser.add_argument(
@@ -2930,9 +2931,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="with repair: apply the safe fixes instead of only reporting them",
     )
     db_parser.add_argument(
+        "--tenant",
+        default=None,
+        help="with reindex: only re-embed relics in this tenant",
+    )
+    db_parser.add_argument(
+        "--batch",
+        type=int,
+        default=None,
+        help="with reindex: relics per embedding call (default: 32)",
+    )
+    db_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="with reindex: report the work that would run, write nothing",
+    )
+    db_parser.add_argument(
         "--json",
         action="store_true",
-        help="print a single JSON document on stdout (check, plan)",
+        help="print a single JSON document on stdout (check, plan, reindex)",
     )
     doctor_parser = subparsers.add_parser(
         "doctor", help="run the nine isolated health checks and exit 1 on any fail"
@@ -3666,6 +3683,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from .repository import MigrationLockBusy, SqliteRepository
 
         config = Config.from_env()
+        if args.action == "reindex":
+            from .factory import build_app
+            from .maintenance import EMBEDDING_BATCH, reindex_embeddings
+
+            app = build_app(config)
+            try:
+                report = reindex_embeddings(
+                    app,
+                    tenant_id=args.tenant,
+                    batch=args.batch or EMBEDDING_BATCH,
+                    dry_run=args.dry_run,
+                )
+            finally:
+                app.repo.close()
+            if args.json:
+                print(json.dumps(report, sort_keys=True))
+            elif report["dry_run"]:
+                print(
+                    f"model {report['model']}: {report['already']} current, "
+                    f"{report['total'] - report['already']} would be reindexed"
+                )
+            else:
+                print(
+                    f"model {report['model']}: reindexed {report['reindexed']} "
+                    f"of {report['total']} ({report['already']} already current)"
+                )
+            return 0
         if args.action == "repair":
             from .migrations import (
                 MIGRATION_NAMES,

@@ -189,6 +189,58 @@ def _backfill_embeddings(app: Any, memories: List[Memory], report: MaintenanceRe
             report.embeddings_backfilled += 1
 
 
+def reindex_embeddings(
+    app: Any,
+    *,
+    tenant_id: Optional[str] = None,
+    batch: int = EMBEDDING_BATCH,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Embed every active relic for the provider's current model, in batches.
+
+    A model swap leaves the old rows in place for rollback, but a reader must
+    never compare them against a query from the new model. This is the explicit
+    rebuild (``lares db reindex``): it re-embeds only the relics that have no
+    vector for ``app.embedding_provider.name`` and commits one batch at a time,
+    so scans keep being served while it runs. The old model's rows are kept.
+    """
+
+    provider = getattr(app, "embedding_provider", None)
+    if provider is None:
+        raise ApiError(
+            500, "no_embedding_provider", "an embedding provider is required"
+        )
+    repo = app.repo
+    memories = repo.list_memories(include_all=False, tenant_id=tenant_id)
+    ids = [memory.id for memory in memories]
+    existing = set(repo.get_embeddings(ids, model=provider.name))
+    missing = [memory for memory in memories if memory.id not in existing]
+    report: Dict[str, Any] = {
+        "model": provider.name,
+        "tenant_id": tenant_id,
+        "total": len(memories),
+        "already": len(memories) - len(missing),
+        "reindexed": 0,
+        "dry_run": bool(dry_run),
+    }
+    if dry_run:
+        return report
+    limit = max(1, int(batch))
+    for start in range(0, len(missing), limit):
+        chunk = missing[start : start + limit]
+        vectors = provider.embed([memory.text for memory in chunk])
+        if len(vectors) != len(chunk):
+            raise ApiError(
+                502,
+                "embedding_response_mismatch",
+                "provider returned the wrong number of vectors",
+            )
+        for memory, vector in zip(chunk, vectors):
+            repo.save_embedding(memory.id, provider.name, vector)
+            report["reindexed"] += 1
+    return report
+
+
 def _prune(
     app: Any,
     now: float,

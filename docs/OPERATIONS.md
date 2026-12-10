@@ -794,6 +794,33 @@ hash embedder keeps vectors offline; with them the service calls
 scores fall back to keyword relevance. The maintenance pass backfills vectors
 for relics written before the provider was configured.
 
+### Embedding model lifecycle
+
+Vectors are stored per `(tenant_id, memory_id, model)`, so a model change
+occupies a new row instead of overwriting the old one. Reads — retrieval,
+topic matching, and fork copy — pass the active provider's name and only
+compare against that model's rows; a vector from an old model is never used as
+if it belonged to the new one. The maintenance backfill uses the same rule, so
+a swap is repaired on the next pass even without an explicit rebuild.
+
+`lares db reindex` builds the new model's vectors in bounded batches:
+
+```bash
+lares db reindex --dry-run          # model, current, and would-reindex counts
+lares db reindex --batch 64         # one embedding call and commit per batch
+lares db reindex --tenant t1        # one tenant only
+```
+
+Reindex is additive and idempotent: it embeds only relics with no row for the
+active model, keeps the previous model's rows for rollback, and can be re-run
+after an interruption. `--dry-run` writes nothing and exits 0. A provider
+error or a response with the wrong number of vectors fails the command; the
+relics already embedded stay, so the next run resumes where this one stopped.
+
+The SQLite and in-memory stores scan exactly. Postgres probes for the
+`vector` extension once at startup and orders by `<=>` when it is present;
+without it the adapter keeps the JSON exact scan and never raises.
+
 The chat path is synchronous in the reference. Production should stream tokens
 from the provider and keep memory extraction asynchronous.
 
