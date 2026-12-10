@@ -3319,11 +3319,27 @@ class App:
             sample_rate=self.trace_sample_rate,
         )
 
+    def _count_trace_drop(self, reason: str) -> None:
+        """Count a dropped trace without letting the counter break the turn."""
+
+        try:
+            self.metrics.inc(
+                "lares_trace_dropped_total", labels={"reason": reason}
+            )
+        except Exception:
+            LOGGER.warning("could not count trace drop %s", reason)
+
     def _finish_trace(self, trace: Any) -> None:
         """Attach the ledger summary and persist the turn trace.
 
         Tracing never breaks a turn: a collector failure is counted and the
-        request's result is returned unchanged.
+        request's result is returned unchanged. A store write that raises is
+        counted by the collector itself as ``write_failed`` (that is where the
+        erase guard runs, so a raising guard lands there too), and a broken
+        counter is swallowed there as well; what reaches this handler is a
+        ``finish()`` that raised for some other reason, and it is counted as
+        ``finish_failed``. Either way it is logged and counted, never raised
+        over the settle error the turn is already reporting (#593).
         """
 
         if trace is None:
@@ -3366,10 +3382,8 @@ class App:
                     }
                 )
         except Exception:  # provenance is an observer, never a chat dependency
-            self.metrics.inc(
-                "lares_trace_dropped_total", labels={"reason": "usage_summary"}
-            )
-        finally:
+            self._count_trace_drop("usage_summary")
+        try:
             # #567/#582: the conversation's existence travels with the trace
             # write, not as a read taken here. An erase that lands between this
             # call and the store then refuses the row instead of leaving the
@@ -3381,6 +3395,15 @@ class App:
                     trace.conversation_id is not None
                 )
             )
+        except Exception as error:
+            # #593: finishing is best effort, but its failure must not replace
+            # the settle error the turn is about to report. ``TurnTrace.finish``
+            # already swallows a raising store write (the erase guard runs
+            # inside it) and a raising counter; what escapes to here failed for
+            # some other reason, so it is counted as ``finish_failed`` and
+            # never blamed on the erase guard it did not touch.
+            LOGGER.warning("trace finish failed: %s", type(error).__name__)
+            self._count_trace_drop("finish_failed")
 
     def _extract_and_write(
         self, context: Dict[str, Any], turn: int

@@ -535,15 +535,31 @@ class TraceCollector:
         self._count_span(span)
 
     def _count_span(self, span: Mapping[str, Any]) -> None:
-        if self.metrics is not None:
-            self.metrics.inc(
-                "lares_trace_spans_total",
-                labels={"name": str(span.get("name") or "unknown")},
-            )
+        self._inc(
+            "lares_trace_spans_total",
+            labels={"name": str(span.get("name") or "unknown")},
+        )
 
     def _drop(self, reason: str) -> None:
-        if self.metrics is not None:
-            self.metrics.inc("lares_trace_dropped_total", labels={"reason": reason})
+        self._inc("lares_trace_dropped_total", labels={"reason": reason})
+
+    def _inc(self, name: str, *, labels: Dict[str, str]) -> None:
+        """Count without letting a broken counter break the trace (#593).
+
+        A counter is a diagnostic, never a gate. ``finish`` is reachable from
+        request paths that do not guard it, so a metrics object that raises
+        must not turn a limit trim into a lost row or a completed turn into a
+        refused trace.
+        """
+
+        if self.metrics is None:
+            return
+        try:
+            self.metrics.inc(name, labels=labels)
+        except Exception:
+            # The counter is the only channel, so a failing one cannot be
+            # reported; swallowing it keeps the trace itself correct.
+            pass
 
     def _enforce_limits(self) -> None:
         # Keep errors and slow spans first; drop the shortest plain spans.
