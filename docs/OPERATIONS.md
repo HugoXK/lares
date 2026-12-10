@@ -1611,6 +1611,14 @@ ignores files that are not `<tenant>.key`. Key bytes stay out of logs:
 tenant, key id and path with the bytes replaced by a redacted marker, so either
 string is safe to log.
 
+`Keyring.rotate(tenant)` generates a new current key and moves the predecessor
+into a `retired` list in the same `0600` file. New writes seal under the new
+`key_id`; `Keyring.load_key(tenant, key_id)` still returns the retired key, so a
+blob framed before the rotation keeps opening during the dual-read window. The
+rewrite is a same-directory temp file plus `os.replace`, and a malformed retired
+entry is refused rather than skipped. Shredding the tenant removes the whole
+history with the file, so no retired key survives a shred.
+
 The production cipher is `AesGcmCipher` (P46b-1): AES-256-GCM with a 96-bit
 random nonce, a self-describing `magic|version|key_id|nonce|ciphertext` frame,
 and `tenant_id\0key_id` as associated data. A blob copied to another tenant,
@@ -1639,8 +1647,8 @@ authenticated frames and opened at the repository boundary, so every route (a
 branch copy, a rollback, a DSAR export) sees plaintext and stores ciphertext. A
 memory has no tenant column: it is sealed under the tenant of its character
 path, the same rule the adapters use to attribute the row. Rows written before
-the switch are still readable plaintext and are not rewritten; backfill is
-P46b-2b. A prefix that fails to authenticate raises `CryptoError` instead of
+the switch are still readable plaintext until `lares crypto backfill` rewrites
+them. A prefix that fails to authenticate raises `CryptoError` instead of
 returning the blob. `seal` refuses `DevCipher`, so the framing adapter cannot
 be mistaken for encryption. `lares_at_rest_writes_total{kind}` and
 `lares_at_rest_opens_total{kind,state="sealed|legacy"}` show coverage; a

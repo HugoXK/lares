@@ -21,8 +21,9 @@ import base64
 import json
 import os
 import stat
+import time
 from dataclasses import dataclass, field
-from typing import Mapping, Optional
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from .crypto import CryptoError, tenant_name
 
@@ -77,6 +78,15 @@ class ShredHandle:
     staged_path: str
 
 
+@dataclass(frozen=True)
+class Rotation:
+    """The result of one key rotation: the predecessor and the new current key."""
+
+    tenant_id: str
+    old_key_id: str
+    material: KeyMaterial
+
+
 class Keyring:
     """Per-tenant key files under ``LARES_KEY_DIR``."""
 
@@ -107,7 +117,9 @@ class Keyring:
             raise KeyringError(str(error)) from error
         return os.path.join(self._directory(), name + KEY_SUFFIX)
 
-    def load(self, tenant_id: str) -> KeyMaterial:
+    def _read_document(self, tenant_id: str) -> Tuple[str, Dict[str, object]]:
+        """Read and validate the file, returning the path and the document."""
+
         path = self.path_for(tenant_id)
         try:
             descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -139,10 +151,14 @@ class Keyring:
             raise KeyringError("key for tenant %r is not JSON: %s" % (tenant_id, error))
         if not isinstance(document, dict):
             raise KeyringError("key for tenant %r is not an object" % tenant_id)
-        key_id = document.get("key_id")
+        return path, document
+
+    @staticmethod
+    def _material(
+        tenant_id: str, path: str, key_id: object, encoded: object
+    ) -> KeyMaterial:
         if not isinstance(key_id, str) or not key_id.strip():
             raise KeyringError("key for tenant %r needs a non-empty key_id" % tenant_id)
-        encoded = document.get("key")
         if not isinstance(encoded, str):
             raise KeyringError("key for tenant %r needs a base64 key" % tenant_id)
         try:
@@ -155,6 +171,134 @@ class Keyring:
                 % (tenant_id, KEY_BYTES, len(key))
             )
         return KeyMaterial(tenant_id=tenant_id, key_id=key_id, key=key, path=path)
+
+    @staticmethod
+    def _retired(document: Dict[str, object], path: str, tenant_id: str) -> List[Dict[str, object]]:
+        retired = document.get("retired") or []
+        if not isinstance(retired, list):
+            raise KeyringError("key for tenant %r has a non-list retired field" % tenant_id)
+        cleaned: List[Dict[str, object]] = []
+        for entry in retired:
+            if not isinstance(entry, dict):
+                raise KeyringError(
+                    "key for tenant %r has a malformed retired key" % tenant_id
+                )
+            Keyring._material(
+                tenant_id, path, entry.get("key_id"), entry.get("key")
+            )
+            cleaned.append(entry)
+        return cleaned
+
+    def load(self, tenant_id: str) -> KeyMaterial:
+        """The current key, which is the one new writes are sealed under."""
+
+        path, document = self._read_document(tenant_id)
+        return self._material(
+            tenant_id, path, document.get("key_id"), document.get("key")
+        )
+
+    def load_key(self, tenant_id: str, key_id: str) -> KeyMaterial:
+        """The key with this id, current or retired, for reading old blobs.
+
+        Rotation keeps the predecessor in the same 0600 file under ``retired``
+        so a blob framed with the old id still opens during the dual-read
+        window, and a shred still removes the whole history with the file.
+        """
+
+        path, document = self._read_document(tenant_id)
+        current = self._material(
+            tenant_id, path, document.get("key_id"), document.get("key")
+        )
+        if current.key_id == key_id:
+            return current
+        for entry in self._retired(document, path, tenant_id):
+            if entry.get("key_id") == key_id:
+                return self._material(
+                    tenant_id, path, entry.get("key_id"), entry.get("key")
+                )
+        raise KeyringError(
+            "key id %r is not available for tenant %r" % (key_id, tenant_id)
+        )
+
+    def rotate(
+        self,
+        tenant_id: str,
+        *,
+        key_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> "Rotation":
+        """Make a new key current, keeping the predecessor for reads.
+
+        The write is a temp file plus ``os.replace`` in the same directory, so
+        a reader never sees a half-written key file. The old key stays in the
+        same 0600 document, not in a second path that could drift in mode.
+        """
+
+        path, document = self._read_document(tenant_id)
+        current = self._material(
+            tenant_id, path, document.get("key_id"), document.get("key")
+        )
+        retired = self._retired(document, path, tenant_id)
+        retired.append(
+            {
+                "key_id": current.key_id,
+                "key": base64.b64encode(current.key).decode("ascii"),
+                "retired_at": float(now if now is not None else time.time()),
+            }
+        )
+        new_id = key_id or ("kid-" + os.urandom(8).hex())
+        if new_id == current.key_id:
+            raise KeyringError("the new key id must differ from the current one")
+        new_key = os.urandom(KEY_BYTES)
+        updated = {
+            "key_id": new_id,
+            "key": base64.b64encode(new_key).decode("ascii"),
+            "created_at": float(now if now is not None else time.time()),
+            "retired": retired,
+        }
+        self._write_document(path, updated)
+        material = KeyMaterial(
+            tenant_id=tenant_id, key_id=new_id, key=new_key, path=path
+        )
+        return Rotation(
+            tenant_id=tenant_id, old_key_id=current.key_id, material=material
+        )
+
+    @staticmethod
+    def _write_document(path: str, document: Dict[str, object]) -> None:
+        directory = os.path.dirname(path)
+        temporary = path + ".tmp"
+        try:
+            descriptor = os.open(
+                temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            )
+        except OSError as error:
+            raise KeyringError("cannot stage the key rewrite: %s" % error)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(
+                    json.dumps(document, ensure_ascii=False).encode("utf-8")
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+        try:
+            directory_fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(directory_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(directory_fd)
 
     def stage_shred(self, tenant_id: str) -> ShredHandle:
         """Move a live key out of the loadable path, keeping it recoverable.
