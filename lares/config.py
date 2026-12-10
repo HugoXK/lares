@@ -131,6 +131,8 @@ class Config:
     host: str = "127.0.0.1"
     port: int = 8787
     database_url: str = "sqlite:///lares.db"
+    #: ``off`` stores message text as written; ``seal`` requires LARES_CIPHER=aead.
+    at_rest_mode: str = "off"
     token: Optional[str] = None
     auth_secret: Optional[str] = None
     log_level: str = "INFO"
@@ -216,6 +218,11 @@ class Config:
             raise ValueError(
                 "LARES_BUDGET_MODE must be off, observe, or reject"
             )
+        # At-rest sealing is a data-shape change: an unknown value must stop
+        # startup instead of silently leaving rows in plaintext.
+        at_rest_mode = os.getenv("LARES_AT_REST", "off").strip().lower()
+        if at_rest_mode not in ("off", "seal"):
+            raise ValueError("LARES_AT_REST must be off or seal")
         budget_period = os.getenv("LARES_BUDGET_PERIOD", "month").strip().lower()
         if budget_period not in ("day", "month", "total"):
             raise ValueError(
@@ -289,6 +296,7 @@ class Config:
             fixture_dir=os.getenv("LARES_FIXTURE_DIR") or "tests/fixtures/chat",
             fixture_mode=fixture_mode,
             usage_ledger=_env_bool("LARES_USAGE_LEDGER", False),
+            at_rest_mode=at_rest_mode,
             budget_mode=budget_mode,
             budget_period=budget_period,
             budget_tenant_micros=max(
