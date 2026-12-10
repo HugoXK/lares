@@ -487,6 +487,14 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--require-sealed`: exit 1 if any payload row is still plaintext
 - `--require-shredded`: exit 1 unless the key is absent and no plaintext row remains
 
+## lares crypto backfill
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--batch`
+- `--dry-run`
+- `--json`
+
 ## lares keys
 
 - `-h, --help`: show this help message and exit
