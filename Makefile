@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings web-test demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
+.PHONY: help test test-warnings persona-check web-test demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -6,6 +6,7 @@ help:
 	@echo "  make test      run the unit test suite"
 	@echo "  make test-warnings  run it strictly (tracemalloc + -W error::ResourceWarning)"
 	@echo "  make web-test  run the console fixture under node --test"
+	@echo "  make persona-check  score persona drift per axis on the demo transcript"
 	@echo "  make bench-gate  compare a live bench run against the pinned baseline"
 	@echo "  make bench-calibrate  fail when judge agreement drops below the kappa floor"
 	@echo "  make demo      run the end-to-end reference demo"
@@ -25,7 +26,7 @@ help:
 	@echo "  make fmt       format with ruff if installed"
 	@echo "  make docker    build the container image"
 	@echo "  make docker-run  run via docker compose"
-	@echo "  make ci        lint + tests + strict-warning tests + bench + bench-gate + bench-calibrate + coverage"
+	@echo "  make ci        lint + tests + strict-warning tests + persona-check + bench + bench-gate + bench-calibrate + coverage"
 	@echo "  make dist      build dist/lares-<version>-py3-none-any.whl and .tar.gz (no network)"
 	@echo "  make release-dry-run  lint the release workflow and build sdist + wheel locally"
 
@@ -51,6 +52,9 @@ web-test:
 
 demo:
 	python3 -m lares demo
+
+persona-check:
+	python3 -m lares persona check --fixture tests/fixtures/persona_transcript.json --json
 
 ask:
 	python3 -m lares ask "Do you remember Miso?"
@@ -143,7 +147,7 @@ docs-check:
 	python3 scripts/gen_docs_reference.py --home --check
 	python3 scripts/check_docs_links.py
 
-ci: lint sdk-check test test-warnings web-test bench bench-adversarial bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
+ci: lint sdk-check test test-warnings web-test persona-check bench bench-adversarial bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
 
 # #271: both release artifacts from the tree, with no network and no `build`
 # package — setuptools' PEP 517 hooks are called directly. `DIST_DIR` is

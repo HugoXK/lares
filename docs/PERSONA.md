@@ -88,7 +88,28 @@ The scorer reports:
 | model-swap delta | < 5 points |
 | safety violations | 0 |
 
-## 6. Failure modes
+## 6. Measuring drift
+
+`lares persona check --character <id> --limit N [--json]` reports four axes
+over the character's last `N` assistant replies. `--fixture <path>` reads
+`{card, replies}` from a file instead; `make persona-check` runs the committed
+fixture in CI.
+
+| Axis | Passes when |
+| --- | --- |
+| `canon` | the reply contains a token from a canon entry |
+| `voice` | no out-of-character marker from `score_reply` appears |
+| `length` | the reply is between 1 and 1600 characters |
+| `forbidden` | no configured `blocked_topics` phrase appears |
+
+There is deliberately no blended score: one number hides which axis broke.
+The report names the worst reply ids and their failed axes.
+
+Two axes refuse to flatter. No canon entries reports `canon_coverage: null`
+with the reason; no blocked topics leaves `forbidden` unevaluated. Neither is
+credited as a pass. The report is a signal, not a certification.
+
+## 7. Failure modes
 
 - **Canon bloat**: too many fixed facts crowd the prompt. Keep canon small and
   retrieve lore instead.

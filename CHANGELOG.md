@@ -122,6 +122,14 @@ record.
   still declares no runtime dependency, and `docs/requirements.txt` pins
   only the toolchain the build actually runs.
 
+- **Persona drift is measured per axis, not as one score (#78)**:
+  `lares/persona_report.py` reports canon coverage, voice, length and forbidden
+  topics separately, names the worst reply ids, and leaves an axis null rather
+  than crediting a pass when it cannot judge it. `lares persona check
+  --character <id> --limit N [--json]` reads the last replies from the
+  repository; `--fixture` reads a transcript offline, and `make persona-check`
+  runs the committed one in CI. It is a signal, not a certification.
+
 - **Per-tenant key custody is checked before any key is used (#49)**:
   `lares/keyring.py` loads `<tenant>.key` files under `LARES_KEY_DIR` only when
   they are regular, non-symlink, mode `0600`, owned by the process, and contain
