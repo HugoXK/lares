@@ -71,6 +71,7 @@ record.
   t1` deletes the key and writes `tenant.key_shredded`, refusing unless the
   tenant id is typed twice. The data-tenant set comes from a new
   `Repository.list_data_tenants()` implemented in all adapters.
+- **SLO alerts are checked in and gated (#627)**: `ops/prometheus/lares.rules.yml` carries alerts for request latency/errors, retrieval, audit, queue age, dead letters, insecure cipher, and embedding failures. `tests/test_observability_assets.py` (and `scripts/check_observability.py`) fail when an expression references a metric the code never emits, when a histogram suffix is mistyped, when an alert lacks severity/`for`, or when its runbook section is missing from `docs/OPERATIONS.md`.
 
 - **Request, retrieval, and audit latency expose real p95s (#627)**: `Metrics.histogram` keeps cumulative buckets and renders `_bucket`/`_sum`/`_count`, so Prometheus can compute a quantile. `/v1/admin/audit` and memory retrieval are timed, requests carry a bounded route template plus a 4xx/5xx error counter, and the HTTP verb label is bounded to known verbs. The exposition also places `_sum`/`_count` before the label block for labeled summaries, which is the form Prometheus parses.
 - **Companion features get an opt-in adult gate and a regional child-safe
