@@ -535,6 +535,7 @@ a { color: var(--terracotta-deep); }
   font-size: 12px; color: var(--ink-soft); text-align: left;
 }
 .citation:hover, .citation:focus-visible { border-color: var(--bronze); color: var(--ink); }
+.citation.erased { color: var(--ink-faint, #8a8378); border-style: dashed; cursor: default; }
 .relic.flash { background: var(--plaster-high); outline: 1px solid var(--bronze); outline-offset: 3px; }
 
 .composer {

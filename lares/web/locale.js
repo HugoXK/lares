@@ -166,6 +166,7 @@
   "citation.matched": ["matched terms: {terms}", "命中词：{terms}"],
   "citation.score": ["score {score}", "分数 {score}"],
   "citation.relic": ["Relic cited: {text}", "引用遗物：{text}"],
+  "citation.erased": ["erased", "已删除"],
   "note.relic.missing": ["That relic is not on this branch.", "这条遗物不在当前分支上。"],
   "branch.main": ["main", "main"],
   "branch.other": ["branch {id}", "分支 {id}"],
