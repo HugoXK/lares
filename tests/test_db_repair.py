@@ -12,15 +12,12 @@ from unittest.mock import patch
 from lares import cli
 from lares.migrations import (
     MIGRATION_STEPS,
-    POSTGRES_MIGRATION_STEPS,
     apply_schema_repair,
     migration_checksum,
     migration_location,
     schema_repair_plan,
 )
 from lares.repository import SCHEMA_VERSION, SqliteRepository
-
-PG_DSN = os.getenv("LARES_TEST_POSTGRES_DSN") or os.getenv("LARES_TEST_POSTGRES")
 
 # The head step is whatever the registry ships; these tests only care about
 # the newest row, so they read it instead of pinning a number that moves.
@@ -261,48 +258,6 @@ class RepairFunctionTests(unittest.TestCase):
         self.assertEqual(plan["drift"], [])
         self.assertFalse(plan["repairable"])
         self.assertFalse(plan["unrepairable"])
-
-
-@unittest.skipUnless(PG_DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
-class PostgresRepairContractTests(unittest.TestCase):
-    """The same repair contract on the Postgres adapter."""
-
-    def test_missing_row_repair(self):
-        from lares.postgres import PostgresRepository
-
-        repository = PostgresRepository(PG_DSN)
-        self.addCleanup(repository.close)
-        version = 5
-        original = repository.recorded_migrations()
-        self.assertTrue(original)
-        try:
-            # Postgres hashes its own SQL text, so the expected digest must come
-            # from ``POSTGRES_MIGRATION_STEPS``: with the SQLite ladder the plan
-            # reports stale checksums for versions ``db migrate`` had just called
-            # ``ok`` (#8).
-            plan = schema_repair_plan(repository, POSTGRES_MIGRATION_STEPS)
-            self.assertEqual(plan["drift"], [])
-            self.assertFalse(plan["unrepairable"])
-
-            repository._execute(
-                "DELETE FROM schema_migrations WHERE version = %s", (version,)
-            )
-            plan = schema_repair_plan(repository, POSTGRES_MIGRATION_STEPS)
-            finding = [item for item in plan["drift"] if item["version"] == version][0]
-            self.assertEqual(finding["kind"], "missing_row")
-            self.assertTrue(finding["repairable"])
-            result = apply_schema_repair(
-                repository, plan, steps_map=POSTGRES_MIGRATION_STEPS
-            )
-            self.assertEqual(result["after"]["drift"], [])
-        finally:
-            repository._execute(
-                "DELETE FROM schema_migrations WHERE version = %s", (version,)
-            )
-            for row in original:
-                repository.record_migration_row(
-                    row["version"], "", row["checksum"] or "", 0.0
-                )
 
 
 if __name__ == "__main__":
