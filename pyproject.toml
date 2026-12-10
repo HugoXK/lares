@@ -60,6 +60,7 @@ lares = [
     "openapi.json",
     "adversarial_cases.json",
     "policies/*.json",
+    "resources/*.json",
     "web/*.html",
     "web/*.css",
     "web/*.js",
