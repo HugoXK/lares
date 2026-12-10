@@ -51,6 +51,10 @@ ERASE_COVERED: Dict[str, str] = {
     # grant is a permission, and the relic it points at is already under
     # ``memories``.
     "memory_shares": "shares",
+    # #625 P07c-1: the shared SSE replay window holds reply frames for a turn.
+    # Selection is through the erased conversation ids (``turn_id`` starts with
+    # ``<conversation>:``), so an erase removes the bytes, not just the lookup.
+    "stream_frames": "stream_frames",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -146,6 +150,12 @@ EXPORT_SECTION_CAP = 1000
 # table -> one-line reason it is not in the export envelope.
 EXPORT_EXEMPTIONS: Dict[str, str] = {
     "messages": "nested under conversations: each conversation carries its own messages",
+    # #625: a replay frame duplicates a message the same envelope already
+    # carries; exporting it again would publish the same text twice.
+    "stream_frames": (
+        "transient replay frames of messages the conversation section already "
+        "carries; exporting them again would duplicate the same text (#625)"
+    ),
     # #234: counters and lease slots carry no subject content to return.
     "rate_limit_buckets": (
         "refilling counters over caller-chosen bucket keys; nothing here is a "
@@ -292,6 +302,11 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "episode_memories": (
         "episode_memories: erase clears them with the episodes they belong to; "
         "the ids alone are not a subject record (#14 P12a)"    ),
+    "stream_frames": (
+        "stream_frames: erase removes the replay bytes with the conversation "
+        "they belong to; a frame duplicates a message the envelope already "
+        "carries (#625 P07c-1)"
+    ),
 }
 
 # #120 G2: the one payload an erased webhook delivery keeps. It names no field,

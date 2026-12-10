@@ -403,6 +403,45 @@ CREATE INDEX IF NOT EXISTS idx_memory_patterns_user
 
 MAX_PATTERN_ROW_LENGTH = 200
 
+# #625 P07c-1: the shared SSE replay window. The process-local window in
+# ``server.StreamReplay`` stays the hot path; these rows are the copy a second
+# replica can read after a load balancer moves the client. The key includes the
+# tenant: a turn id is guessable, so the tenant is part of the lookup, not a
+# post-read check. Nothing writes or reads this table yet: P07c-1b wires the
+# writer and the reader, and only then can a turn whose frames aged out be told
+# apart from one that never existed (``StreamReplay`` bounds that tombstone with
+# ``max_gone``; this table would need the same bound).
+STREAM_REPLAY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS stream_frames (
+    tenant_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (tenant_id, turn_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_stream_frames_created
+    ON stream_frames(created_at);
+"""
+
+MAX_STREAM_FRAME_PAYLOAD = 256 * 1024
+
+
+def encode_stream_frame_payload(payload: Any) -> str:
+    """JSON-encode one frame payload, capped by its UTF-8 size (#639 F3).
+
+    The cap counts the bytes actually stored, not code points: a CJK frame of
+    200k characters is ~600k bytes, so a ``len(str)`` check would let it pass
+    while the changelog promises 256 KiB. Both SQL adapters and the in-memory
+    one call this, so the contract cannot drift per adapter.
+    """
+
+    encoded = json.dumps(payload, ensure_ascii=False)
+    if len(encoded.encode("utf-8")) > MAX_STREAM_FRAME_PAYLOAD:
+        raise BadRequest("stream frame payload is too large")
+    return encoded
+
 
 def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
     """Validate one provenance row.
@@ -1621,6 +1660,27 @@ class Repository(Protocol):
         limit: int = 1000,
     ) -> List[Dict[str, Any]]: ...
     def prune_turn_retrievals(self, before: float) -> int: ...
+    def append_stream_frame(
+        self,
+        tenant_id: str,
+        turn_id: str,
+        seq: int,
+        event: str,
+        payload: Any,
+        created_at: float,
+    ) -> None: ...
+    def list_stream_frames(
+        self, tenant_id: str, turn_id: str, after_seq: int = 0
+    ) -> List[Dict[str, Any]]: ...
+    def prune_stream_frames(
+        self,
+        before: float,
+        *,
+        tenant_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        keep: Optional[int] = None,
+    ) -> int: ...
+    def drop_stream_frames(self, tenant_id: str, conversation_id: str) -> int: ...
 
     def append_moderation(self, log: Dict[str, Any]) -> None: ...
     def list_moderation(
@@ -1890,6 +1950,11 @@ class InMemoryRepository:
         self.proactive_prefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
+        # #625: (tenant, turn, seq) -> frame. Every stored seq carries a
+        # frame: there is no seq-0 marker row holding a turn open, and a
+        # reader paging from the beginning passes ``after_seq=-1`` because
+        # ``list_stream_frames`` returns strictly greater seqs.
+        self.stream_frames: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
         self.memory_patterns: Dict[str, Dict[str, Any]] = {}
         self.write_decisions: List[Dict[str, Any]] = []
         self.episodes: Dict[str, Dict[str, Any]] = {}
@@ -2801,6 +2866,87 @@ class InMemoryRepository:
         ]
         for turn_id in doomed:
             del self.turn_retrievals[turn_id]
+        return len(doomed)
+
+    # ------------------------------------------------------- shared replay
+    def append_stream_frame(
+        self,
+        tenant_id: str,
+        turn_id: str,
+        seq: int,
+        event: str,
+        payload: Any,
+        created_at: float,
+    ) -> None:
+        if seq < 0:
+            raise BadRequest("stream frame seq must be non-negative")
+        # Same 256 KiB UTF-8 cap as the SQL adapters, so a caller cannot store
+        # a frame here that ``append_stream_frame`` would refuse on SQLite or
+        # Postgres (#639 F3/F4).
+        encode_stream_frame_payload(payload)
+        self.stream_frames[(str(tenant_id), str(turn_id), int(seq))] = {
+            "event": str(event),
+            "payload": copy.deepcopy(payload),
+            "created_at": float(created_at),
+        }
+
+    def list_stream_frames(
+        self, tenant_id: str, turn_id: str, after_seq: int = 0
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            {"seq": seq, **copy.deepcopy(frame)}
+            for (tenant, turn, seq), frame in self.stream_frames.items()
+            if tenant == tenant_id and turn == turn_id and seq > int(after_seq)
+        ]
+        rows.sort(key=lambda row: row["seq"])
+        return rows
+
+    def prune_stream_frames(
+        self,
+        before: float,
+        *,
+        tenant_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        keep: Optional[int] = None,
+    ) -> int:
+        doomed = [
+            key
+            for key, frame in self.stream_frames.items()
+            if frame["created_at"] < float(before)
+            and (tenant_id is None or key[0] == tenant_id)
+            and (turn_id is None or key[1] == turn_id)
+        ]
+        for key in doomed:
+            del self.stream_frames[key]
+        removed = len(doomed)
+        if keep is not None:
+            # ``keep`` is a per-turn budget on the newest frames, applied to
+            # every group the filters select — no ``seq == 0`` marker exemption
+            # (#639 F2) and no "only when both ids are given" rule (#639 F4),
+            # so both adapters answer the same way.
+            groups: Dict[Tuple[str, str], List[int]] = {}
+            for tenant, turn, seq in self.stream_frames:
+                if tenant_id is not None and tenant != tenant_id:
+                    continue
+                if turn_id is not None and turn != turn_id:
+                    continue
+                groups.setdefault((tenant, turn), []).append(seq)
+            surplus = max(0, int(keep))
+            for (group_tenant, group_turn), seqs in groups.items():
+                for seq in sorted(seqs, reverse=True)[surplus:]:
+                    del self.stream_frames[(group_tenant, group_turn, seq)]
+                    removed += 1
+        return removed
+
+    def drop_stream_frames(self, tenant_id: str, conversation_id: str) -> int:
+        prefix = f"{conversation_id}:"
+        doomed = [
+            key
+            for key in self.stream_frames
+            if key[0] == tenant_id and key[1].startswith(prefix)
+        ]
+        for key in doomed:
+            del self.stream_frames[key]
         return len(doomed)
 
     def append_moderation(self, log: Dict[str, Any]) -> None:
@@ -3778,6 +3924,14 @@ class InMemoryRepository:
         # insert between this pop and the next. Ordering here is messages then
         # conversation (the count below is the messages row count), and either
         # order is safe once both are inside the same critical section.
+        conversation_tenants = {
+            conversation_id: str(
+                (self.conversations.get(conversation_id) or {}).get(
+                    "tenant_id", "default"
+                )
+            )
+            for conversation_id in conversation_ids
+        }
         with self._list_lock:
             erased["messages"] = sum(
                 len(self.messages.pop(conversation_id, []) or [])
@@ -3786,6 +3940,16 @@ class InMemoryRepository:
             for conversation_id in conversation_ids:
                 self.conversations.pop(conversation_id, None)
         erased["conversations"] = len(conversation_ids)
+        # #625: replay frames are addressable by ``<conversation>:<turn>``, so
+        # they are selected through the same conversation ids the erase just
+        # removed. Tenant is part of the key; read it from the row before the
+        # pop above, or fall back to the default this adapter writes.
+        erased["stream_frames"] = sum(
+            self.drop_stream_frames(
+                conversation_tenants[conversation_id], conversation_id
+            )
+            for conversation_id in conversation_ids
+        )
 
         # P12a rows: an episode is derived from a conversation and its links
         # from the memories it names, so both are selected through the ids
@@ -4442,6 +4606,7 @@ class SqliteRepository:
                 self._connection.executescript(TRACE_SCHEMA)
                 self._connection.executescript(RETRIEVAL_SCHEMA)
                 self._connection.executescript(PATTERN_SCHEMA)
+                self._connection.executescript(STREAM_REPLAY_SCHEMA)
                 self._ensure_column(
                     "usage_records", "currency", "TEXT NOT NULL DEFAULT 'usd'"
                 )
@@ -6387,7 +6552,129 @@ class SqliteRepository:
             self._connection.commit()
             return max(0, cursor.rowcount)
 
-    # ------------------------------------------------------------- moderation
+    # ------------------------------------------------------- shared replay
+    def append_stream_frame(
+        self,
+        tenant_id: str,
+        turn_id: str,
+        seq: int,
+        event: str,
+        payload: Any,
+        created_at: float,
+    ) -> None:
+        if int(seq) < 0:
+            raise BadRequest("stream frame seq must be non-negative")
+        encoded = encode_stream_frame_payload(payload)
+        self._execute(
+            "INSERT OR REPLACE INTO stream_frames "
+            "(tenant_id, turn_id, seq, event, payload, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                str(tenant_id),
+                str(turn_id),
+                int(seq),
+                str(event),
+                encoded,
+                float(created_at),
+            ),
+        )
+
+    def list_stream_frames(
+        self, tenant_id: str, turn_id: str, after_seq: int = 0
+    ) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT seq, event, payload, created_at FROM stream_frames "
+            "WHERE tenant_id = ? AND turn_id = ? AND seq > ? ORDER BY seq ASC",
+            (str(tenant_id), str(turn_id), int(after_seq)),
+        )
+        return [
+            {
+                "seq": int(row["seq"]),
+                "event": str(row["event"]),
+                "payload": json.loads(row["payload"]),
+                "created_at": float(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    def prune_stream_frames(
+        self,
+        before: float,
+        *,
+        tenant_id: Optional[str] = None,
+        turn_id: Optional[str] = None,
+        keep: Optional[int] = None,
+    ) -> int:
+        """Drop frames older than ``before``, then cap each turn at ``keep``.
+
+        ``keep`` keeps the newest ``keep`` frames of every ``(tenant, turn)``
+        group the filters select, whether or not both ids are given — the
+        in-memory adapter answers identically (#639 F4).
+
+        Survivors are picked with ``ORDER BY seq DESC LIMIT keep`` rather than
+        ``MAX(seq) - keep`` arithmetic: seqs need not be contiguous, so
+        ``{1, 5, 9}`` with ``keep=2`` keeps ``[5, 9]`` (#639 F1/F4). Only the
+        portable helpers are used — ``self._connection`` does not exist on the
+        Postgres adapter, which inherits this method, while ``_execute_count``
+        and ``_fetchall`` translate ``?`` to ``%s`` there, so both stores run
+        this exact code without a copy of the SQL (#639 F1).
+        """
+
+        clauses = ["created_at < ?"]
+        params: List[Any] = [float(before)]
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(str(tenant_id))
+        if turn_id is not None:
+            clauses.append("turn_id = ?")
+            params.append(str(turn_id))
+        removed = self._execute_count(
+            "DELETE FROM stream_frames WHERE " + " AND ".join(clauses),
+            tuple(params),
+        )
+        if keep is None:
+            return removed
+        group_clauses: List[str] = []
+        group_params: List[Any] = []
+        if tenant_id is not None:
+            group_clauses.append("tenant_id = ?")
+            group_params.append(str(tenant_id))
+        if turn_id is not None:
+            group_clauses.append("turn_id = ?")
+            group_params.append(str(turn_id))
+        where = (" WHERE " + " AND ".join(group_clauses)) if group_clauses else ""
+        rows = self._fetchall(
+            "SELECT tenant_id, turn_id, seq FROM stream_frames"
+            + where
+            + " ORDER BY tenant_id ASC, turn_id ASC, seq DESC",
+            tuple(group_params),
+        )
+        groups: Dict[Tuple[str, str], List[int]] = {}
+        for row in rows:
+            groups.setdefault(
+                (str(row["tenant_id"]), str(row["turn_id"])), []
+            ).append(int(row["seq"]))
+        surplus = max(0, int(keep))
+        for (group_tenant, group_turn), seqs in groups.items():
+            doomed = seqs[surplus:]
+            if not doomed:
+                continue
+            placeholders = ", ".join("?" for _ in doomed)
+            removed += self._execute_count(
+                "DELETE FROM stream_frames WHERE tenant_id = ? "
+                "AND turn_id = ? AND seq IN (" + placeholders + ")",
+                (group_tenant, group_turn, *doomed),
+            )
+        return removed
+
+    def drop_stream_frames(self, tenant_id: str, conversation_id: str) -> int:
+        prefix = str(conversation_id) + ":"
+        return self._execute_count(
+            "DELETE FROM stream_frames WHERE tenant_id = ? "
+            "AND substr(turn_id, 1, ?) = ?",
+            (str(tenant_id), len(prefix), prefix),
+        )
+
     def append_moderation(self, log: Dict[str, Any]) -> None:
         self._execute(
             "INSERT OR REPLACE INTO moderation_logs "
@@ -7697,6 +7984,13 @@ class SqliteRepository:
                 "messages",
                 "DELETE FROM messages WHERE conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "stream_frames",
+                "DELETE FROM stream_frames WHERE EXISTS ("
+                "SELECT 1 FROM conversations c WHERE c.user_id = ? AND "
+                "substr(stream_frames.turn_id, 1, length(c.id) + 1) = c.id || ':')",
                 (user_id,),
             ),
             (
