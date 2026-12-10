@@ -138,14 +138,17 @@ opt-in and omitted when no snapshot exists (for example, the greeting).
  "candidates":[{"memory_id":"mem_...","kind":"preference","branch_id":"main",
    "source_turn":1,"score":0.71,"components":{"jaccard":0.5,"dense":0.0},
    "matched_terms":["tea"],"reason":"...","text":"I prefer jasmine tea.",
-   "text_truncated":false,"erased":false}]}
+   "text_truncated":false,"erased":false,"corrected_to":null}]}
 ```
 
 Only the selected candidates are included, capped at 32. The snapshot and trace
 are read in one bounded, tenant-scoped batch per page (no N+1). The body is
 resolved from the live relic and is **not** copied into the message row: once a
 relic is deleted, tombstoned or no longer active its candidate reports `erased:
-true` and `text: null`, and the receipt flag says a cited relic is gone. This is
+true` and `text: null`, and the receipt flag says a cited relic is gone. A relic
+that was *corrected* is not erased: it reports `erased: false` together with
+`corrected_to: <successor memory id>`, so the console can open the body that
+replaced it instead of claiming the memory was deleted. This is
 the evidence `GET /v1/turns/:id/retrieval` returns, joined into the transcript
 so a reload keeps the citations the live reply carried.
 

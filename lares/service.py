@@ -2924,13 +2924,28 @@ class App:
             for row in rows:
                 memory_id = str(row.get("memory_id") or "").strip()
                 memory = memories.get(memory_id)
-                active = (
-                    memory is not None
-                    and str(getattr(memory, "status", "active") or "active")
-                    == "active"
+                status = (
+                    str(getattr(memory, "status", "active") or "active")
+                    if memory is not None
+                    else "missing"
                 )
+                active = memory is not None and status == "active"
                 text = (memory.text or "") if active and memory is not None else None
-                is_erased = text is None
+                # A corrected relic is not an erased one. ``correct_memory``
+                # supersedes the old row and leaves ``meta.superseded_by``
+                # pointing at the body that replaced it, so the chip can say
+                # "corrected" and open the successor instead of telling the
+                # reader the memory was deleted (#626 P18b-3). Everything else
+                # without a body stays erased.
+                corrected_to = (
+                    str(
+                        (getattr(memory, "meta", None) or {}).get("superseded_by")
+                        or ""
+                    )
+                    if memory is not None and status == "superseded"
+                    else ""
+                )
+                is_erased = text is None and not corrected_to
                 erased = erased or is_erased
                 candidates.append(
                     {
@@ -2951,6 +2966,7 @@ class App:
                             text is not None and len(text) > MAX_CANDIDATE_TEXT
                         ),
                         "erased": is_erased,
+                        "corrected_to": corrected_to or None,
                     }
                 )
             message["receipt"] = {

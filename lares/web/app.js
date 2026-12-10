@@ -535,7 +535,8 @@ export function receiptRecord(receipt) {
       score: candidate.score,
       reason: candidate.reason,
       matched_terms: candidate.matched_terms,
-      erased: candidate.erased || !candidate.text,
+      erased: candidate.erased || (!candidate.text && !candidate.corrected_to),
+      corrected_to: candidate.corrected_to || null,
     })),
     grounding: null,
   };
@@ -708,6 +709,17 @@ export function groundingBlock(record) {
     }));
   }
   for (const citation of record.citations || []) {
+    /* A corrected relic keeps a successor, so the chip is a link to the body
+       that replaced it rather than a tombstone: the reader asked what happened
+       to the thing they were shown, and "deleted" would be a lie (#626 P18b-3). */
+    if (citation.corrected_to) {
+      box.append(el("button", {
+        type: "button", class: "citation corrected",
+        title: t("citation.corrected"),
+        onclick: () => focusRelic(citation.corrected_to),
+      }, t("citation.corrected")));
+      continue;
+    }
     if (!citationIsActionable(citation)) {
       box.append(el("span", {
         class: "citation erased",
