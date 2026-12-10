@@ -8,13 +8,16 @@ branch copy, a rollback, a regenerate, and a DSAR export all see plaintext and
 all store ciphertext, including routes added later.
 
 Sealed values are prefixed and base64-wrapped, and the field name is bound
-inside the authenticated plaintext. A value without the prefix is a row written
-before the switch and is returned unchanged (forward-only migration); a value
-with the prefix that fails to open raises ``CryptoError`` instead of returning
-the ciphertext. Sealing is opt-in: ``LARES_AT_REST=off`` (the default) makes
-every method a passthrough, and ``seal`` refuses the framing-only adapter, so a
-deployment cannot believe it is encrypted while ``DevCipher`` is writing the
-tenant id next to the text.
+inside the authenticated plaintext. The prefix alone does not decide: it is
+plain ASCII and a message body is arbitrary UTF-8, so a row written before the
+switch can begin with ``LAR1:`` (#646 review). A value is a sealed frame only
+when its bytes carry the adapter's ``frame_magic``; anything else is legacy text
+and is returned unchanged (forward-only migration). A frame that carries the
+magic but fails to authenticate still raises ``CryptoError`` instead of
+returning the ciphertext, so tampering stays fail-closed. Sealing is opt-in:
+``LARES_AT_REST=off`` (the default) makes every method a passthrough, and
+``seal`` refuses the framing-only adapter, so a deployment cannot believe it is
+encrypted while ``DevCipher`` is writing the tenant id next to the text.
 """
 
 from __future__ import annotations
@@ -31,6 +34,40 @@ MESSAGE_KIND = "message"
 AT_REST_ENV = "LARES_AT_REST"
 OFF = "off"
 SEAL = "seal"
+
+
+def _frame_header(magic: bytes) -> str:
+    """The base64url prefix every frame carrying ``magic`` begins with.
+
+    Only whole base64 groups are compared, so a frame whose body was edited is
+    still recognised as a frame (and then fails the tag check), while text that
+    merely starts with :data:`PREFIX` is not.
+    """
+
+    aligned = magic[: len(magic) - len(magic) % 3]
+    if not aligned:
+        return ""
+    return base64.urlsafe_b64encode(aligned).decode("ascii").rstrip("=")
+
+
+def _carries_frame(cipher: Any, payload: str) -> bool:
+    """True when ``payload`` (the part after :data:`PREFIX`) is a cipher frame."""
+
+    magic = getattr(cipher, "frame_magic", None)
+    if magic is None:
+        # An adapter that declares no frame keeps the marker-only rule: a
+        # failed open is an error, never a silent pass-through.
+        return True
+    header = _frame_header(magic)
+    if header and payload.startswith(header):
+        return True
+    try:
+        blob = base64.urlsafe_b64decode(
+            payload.encode("ascii") + b"=" * (-len(payload) % 4)
+        )
+    except (ValueError, binascii.Error, UnicodeEncodeError):
+        return False
+    return blob.startswith(magic)
 
 
 class AtRest:
@@ -58,17 +95,25 @@ class AtRest:
             self._metrics.inc("lares_at_rest_writes_total", labels={"kind": kind})
         return PREFIX + base64.urlsafe_b64encode(blob).decode("ascii")
 
+    def _legacy(self, kind: str, value: str) -> str:
+        if self._metrics is not None:
+            self._metrics.inc(
+                "lares_at_rest_opens_total", labels={"kind": kind, "state": "legacy"}
+            )
+        return value
+
     def open(self, tenant_id: str, kind: str, value: str) -> str:
         if self._cipher is None:
             return value
         if not isinstance(value, str) or not value.startswith(PREFIX):
-            if self._metrics is not None:
-                self._metrics.inc(
-                    "lares_at_rest_opens_total", labels={"kind": kind, "state": "legacy"}
-                )
-            return value
+            return self._legacy(kind, value)
+        payload = value[len(PREFIX) :]
+        if not _carries_frame(self._cipher, payload):
+            # A pre-switch row whose text happens to begin with PREFIX is the
+            # user's own message, not a damaged frame.
+            return self._legacy(kind, value)
         try:
-            blob = base64.urlsafe_b64decode(value[len(PREFIX) :].encode("ascii"))
+            blob = base64.urlsafe_b64decode(payload.encode("ascii"))
             frame = self._cipher.open(tenant_id, blob)
         except (CryptoError, ValueError, binascii.Error) as error:
             raise CryptoError(f"cannot open a sealed {kind}") from error

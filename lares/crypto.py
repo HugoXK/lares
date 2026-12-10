@@ -83,6 +83,8 @@ class DevCipher:
     ``lares_insecure_cipher_total{operation=...}``.
     """
 
+    frame_magic = DEV_MAGIC
+
     def __init__(
         self,
         *,
@@ -137,6 +139,8 @@ class AesGcmCipher:
     """AES-256-GCM ``Cipher`` backed by per-tenant keys.
 
     Frame: ``magic || version || key_id_len || key_id || nonce || ciphertext``.
+    ``frame_magic`` is public so the storage seam can tell a frame from a
+    plaintext row that happens to start with the seam's marker.
     The tag is appended to the ciphertext by GCM. The associated data is
     ``tenant_id \\x00 key_id``, so a blob copied to another tenant, opened with
     another key, or edited in transit fails authentication instead of
@@ -146,6 +150,8 @@ class AesGcmCipher:
     ``cryptography`` is imported at construction, so a deployment that selects
     ``LARES_CIPHER=aead`` without the extra gets a typed startup error.
     """
+
+    frame_magic = AEAD_MAGIC
 
     def __init__(
         self,
