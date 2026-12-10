@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, List, Optional, Sequence
 
+from .dependency import review as review_dependency
+
 DEFAULT_WEIGHTS = (1.0, 1.0, 1.5, 0.5)
 
 #: Fatigue added by one proactive send, before decay.
@@ -37,6 +39,10 @@ class Candidate:
     interruption_cost: float
     cost: float
     scheduled_at: float
+    #: Outbound copy, when the scheduler has already drafted it. An empty
+    #: string means the candidate carries no text and the guard cannot judge
+    #: it; the send path still has to screen the final text before delivery.
+    copy: str = ""
 
 
 def utility(candidate: Candidate, weights: Sequence[float] = DEFAULT_WEIGHTS) -> float:
@@ -142,7 +148,8 @@ def decide(
 
     The gates are checked in a fixed order, and the first one that fires names
     the decision: ``opt_out``, ``muted``, ``snoozed``, ``quiet_hours``,
-    ``budget``, ``gap``, ``fatigued``, ``threshold``, then ``selected``.
+    ``budget``, ``gap``, ``fatigued``, ``threshold``, ``dependency``, then
+    ``selected``.
 
     Mute and snooze windows that have already elapsed are treated as unset, so
     no cleanup job is needed to end them.
@@ -175,6 +182,8 @@ def decide(
             reason = "fatigued"
         elif score <= threshold:
             reason = "threshold"
+        elif candidate.copy and not review_dependency(candidate.copy).allowed:
+            reason = "dependency"
         else:
             remaining -= 1
         decisions.append(

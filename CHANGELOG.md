@@ -85,6 +85,15 @@ record.
   `{reason="finish_failed"}`, and neither label claims the other's cause. A
   broken metrics object no longer costs the turn its trace row: the span and
   drop counters cannot abort `finish()` before the write.
+- **Proactive copy is screened for dependency design (#628)**: `lares.dependency`
+  is a versioned rule set that blocks streak pressure, guilt about attention,
+  and monetisation of the relationship, and flags engagement bait for review.
+  `proactive.decide` drops a blocked candidate with reason `dependency`; the
+  decision payload's `guard` array names the rule, severity, and matched span.
+  Ordinary affection is allowed, and a client-supplied `copy` must be a string.
+  The guard is installed on the decide path and the shipped scheduler supplies
+  no copy, so no production proactive text is screened until a delivery
+  adapter passes its text through `review()`.
 - **A pinned tenant refuses an explicit cross-region message write (#49)**:
   `LARES_TENANT_REGIONS` maps a tenant to a region. On
   `POST /v1/conversations/:id/messages`, `X-Lares-Region` is compared before

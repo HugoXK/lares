@@ -96,6 +96,8 @@ from .crisis import classify as classify_crisis
 from .crisis import reply_for as crisis_reply
 from .crypto import INSECURE_KEYS_ENV
 from .decision import DECISION_EVENT_TYPE, DecisionRecord, record_decision
+from .dependency import DEPENDENCY_POLICY_VERSION
+from .dependency import review as review_dependency
 from .embeddings import EmbeddingProvider, build_provider
 from .episodes import (
     DEFAULT_GAP_SECONDS,
@@ -7256,6 +7258,9 @@ class App:
         for raw in raw_candidates:
             if not isinstance(raw, dict):
                 raise ApiError(400, "bad_request", "candidate items must be objects")
+            copy = raw.get("copy")
+            if copy is not None and not isinstance(copy, str):
+                raise ApiError(400, "bad_request", "copy must be a string")
             candidates.append(
                 Candidate(
                     kind=str(raw.get("kind") or "check_in")[:40],
@@ -7264,6 +7269,7 @@ class App:
                     interruption_cost=number(raw, "interruption_cost", 0.0),
                     cost=number(raw, "cost", 0.0),
                     scheduled_at=number(raw, "scheduled_at", now),
+                    copy=(copy or "")[:MAX_TEXT],
                 )
             )
 
@@ -7387,6 +7393,20 @@ class App:
                 for candidate in candidates
             ],
             "restraint": outcomes,
+            "guard": [
+                {
+                    "kind": candidate.kind,
+                    # The rule set is versioned so a decision can be cited
+                    # against the policy that produced it (#628).
+                    "policy_version": DEPENDENCY_POLICY_VERSION,
+                    "violations": [
+                        asdict(violation)
+                        for violation in review_dependency(candidate.copy).violations
+                    ],
+                }
+                for candidate in candidates
+                if candidate.copy
+            ],
         }
         collector = current_collector()
         if collector is not None:
