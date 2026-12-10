@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set
 
 ROOT = Path(__file__).resolve().parents[1]
 RULES = Path("ops/prometheus/lares.rules.yml")
+DASHBOARD = Path("ops/grafana/lares-overview.json")
 RUNBOOK = Path("docs/OPERATIONS.md")
 
 _METRIC = re.compile(r"\blares_[a-z0-9_]+\b")
@@ -104,11 +106,45 @@ def _headings(text: str) -> Set[str]:
     }
 
 
+def check_dashboard(root: Path = ROOT, names: Optional[Set[str]] = None) -> List[str]:
+    """Every panel needs a query, and every query a metric the code emits."""
+
+    problems: List[str] = []
+    names = source_metrics(root) if names is None else names
+    try:
+        dashboard = json.loads((root / DASHBOARD).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return [f"{DASHBOARD}: {error}"]
+    panels = dashboard.get("panels") if isinstance(dashboard, dict) else None
+    if not isinstance(panels, list) or not panels:
+        return [f"{DASHBOARD}: no panels"]
+    for index, panel in enumerate(panels):
+        if not isinstance(panel, dict) or not panel.get("title"):
+            problems.append(f"{DASHBOARD}: panel {index} has no title")
+            continue
+        targets = panel.get("targets")
+        if not isinstance(targets, list) or not targets:
+            problems.append(f"{DASHBOARD}: {panel['title']} has no target")
+            continue
+        for target in targets:
+            expr = target.get("expr") if isinstance(target, dict) else None
+            if not expr:
+                problems.append(f"{DASHBOARD}: {panel['title']} has no expr")
+                continue
+            for reference in _METRIC.findall(expr):
+                if not known_metric(reference, names):
+                    problems.append(
+                        f"{DASHBOARD}: {panel['title']} references {reference}"
+                    )
+    return problems
+
+
 def check_assets(root: Path = ROOT) -> List[str]:
-    """Return every alert-asset problem; an empty list means the gate passes."""
+    """Return every asset problem; an empty list means the gate passes."""
 
     problems: List[str] = []
     names = source_metrics(root)
+    problems.extend(check_dashboard(root, names))
 
     try:
         rules = (root / RULES).read_text(encoding="utf-8")

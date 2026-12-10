@@ -721,9 +721,12 @@ docker compose --profile postgres --profile worker up
     collector could not finish for a reason other than its store write);
     sustained drops mean the trace is losing evidence. A broken counter is
     swallowed and loses no row.
-- The alert rules are checked in at `ops/prometheus/lares.rules.yml`.
-  `tests/test_observability_assets.py` fails when an alert expression
-  references a metric the code never emits, when an alert has no
+- The alert rules and dashboard are checked in:
+  - `ops/prometheus/lares.rules.yml` — the SLO alerts;
+  - `ops/grafana/lares-overview.json` — request, error, retrieval, audit,
+    TTFT, queue-age, and cipher panels.
+  `tests/test_observability_assets.py` fails when a panel target or alert
+  expression references a metric the code never emits, when an alert has no
   severity/`for`, or when an alert has no runbook section below.
 
 ## Alert runbook
