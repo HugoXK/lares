@@ -72,6 +72,7 @@ nav:
       - "0012 Envelope encryption": adr/0012-envelope-encryption.md
       - "0013 Feature flags": adr/0013-feature-flags.md
       - "0014 Embedding identity key": adr/0014-embedding-identity-key.md
+      - "0015 No runtime third-party translation": adr/0015-no-runtime-third-party-translation.md
 
 markdown_extensions:
   - admonition
