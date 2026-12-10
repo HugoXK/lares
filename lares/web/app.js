@@ -252,6 +252,41 @@ themeToggle.addEventListener("click", () => {
 
 applyTheme(currentTheme());
 
+/* ---------------------------------------------------------- transparency */
+
+/* #628: the disclosure is shown before the first companion reply and the
+   acknowledgement is remembered in this browser. It is chrome, not a secret:
+   the server still enforces the age gate regardless of this local flag. */
+const AI_ACK_KEY = "lares.aiNotice";
+
+const aiNotice = $("#ai-notice");
+const aiNoticeAck = $("#ai-notice-ack");
+
+function aiNoticeAcknowledged() {
+  try {
+    return localStorage.getItem(AI_ACK_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function syncAiNotice() {
+  if (aiNotice) aiNotice.hidden = aiNoticeAcknowledged();
+}
+
+if (aiNoticeAck) {
+  aiNoticeAck.addEventListener("click", () => {
+    try {
+      localStorage.setItem(AI_ACK_KEY, "1");
+    } catch {
+      // The notice still closes for this page.
+    }
+    if (aiNotice) aiNotice.hidden = true;
+  });
+}
+
+syncAiNotice();
+
 /* ---------------------------------------------------------------- access */
 
 const access = $("#access");

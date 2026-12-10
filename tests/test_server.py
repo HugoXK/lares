@@ -1054,6 +1054,17 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertIn("LaresI18nData", module)
         self.assertNotIn('"motto":', module)
 
+    def test_console_discloses_that_the_companion_is_ai(self):
+        status, body, _ = self._get("/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        self.assertIn('id="ai-notice"', page)
+        self.assertIn('data-i18n="ai.notice"', page)
+        self.assertIn('id="ai-notice-ack"', page)
+        self.assertIn('data-i18n="ai.badge"', page)
+        _, body, _ = self._get("/assets/app.js")
+        self.assertIn("lares.aiNotice", body.decode("utf-8"))
+
     @unittest.skipUnless(shutil.which("node"), "node is needed to run the boot")
     def test_locale_boot_honours_the_stored_locale(self):
         _, body, _ = self._get("/assets/locale.js")
