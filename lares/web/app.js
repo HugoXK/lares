@@ -538,6 +538,8 @@ export function receiptRecord(receipt) {
       erased: candidate.erased || (!candidate.text && !candidate.corrected_to),
       corrected_to: candidate.corrected_to || null,
     })),
+    trace_id: receipt.trace_id || null,
+    turn_id: receipt.turn_id || null,
     grounding: null,
   };
 }
@@ -744,7 +746,58 @@ export function groundingBlock(record) {
       onclick: () => focusRelic(citation.memory_id),
     }, `“${citation.text}”`));
   }
+  if (record.trace_id) box.append(tracePanel(record));
   return box;
+}
+
+/* The trace is the only place that says *how* a reply was assembled, and the
+   receipt already carries its id -- the console used to drop it. The panel
+   deliberately renders status, the prompt digest and the span names only:
+   ``prompt_preview`` is a redacted preview, but a preview is still prompt text,
+   and a provenance panel is exactly where that turns into a leak (#626 P18b-4). */
+export function tracePath(turnId) {
+  // The service unquotes the composite ``<conversation_id>:<turn>``, so the
+  // colon has to survive as %3A rather than being read as part of the path.
+  return `/v1/turns/${encodeURIComponent(String(turnId || ""))}/trace`;
+}
+
+export function formatTrace(trace) {
+  if (!trace || typeof trace !== "object") return "";
+  const spans = Array.isArray(trace.spans) ? trace.spans : [];
+  const lines = [
+    `status: ${trace.status || "ok"}`,
+    `trace: ${trace.trace_id || "-"}`,
+    `prompt: ${trace.prompt_hash || "-"}`,
+  ];
+  for (const span of spans) {
+    if (!span || typeof span !== "object") continue;
+    const ms = typeof span.duration_ms === "number" ? span.duration_ms.toFixed(1) : "?";
+    lines.push(`${span.name || "span"} · ${span.status || "ok"} · ${ms}ms`);
+  }
+  if (!spans.length) lines.push("(no spans recorded)");
+  return lines.join("\n");
+}
+
+function tracePanel(record) {
+  const body = el("pre", { class: "trace-body", hidden: true });
+  const note = el("span", { class: "trace-note" });
+  const details = el("details", { class: "trace" },
+    el("summary", { text: t("trace.open") }), note, body);
+  details.addEventListener("toggle", async () => {
+    if (!details.open || details.dataset.loaded) return;
+    details.dataset.loaded = "1";
+    try {
+      const trace = await api(tracePath(record.turn_id));
+      body.textContent = formatTrace(trace);
+      body.hidden = false;
+    } catch (error) {
+      details.dataset.loaded = "";
+      note.textContent = error && error.status === 404
+        ? t("trace.expired")
+        : (error && error.message) || t("trace.failed");
+    }
+  });
+  return details;
 }
 
 function focusRelic(memoryId) {
