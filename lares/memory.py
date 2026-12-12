@@ -721,6 +721,16 @@ def score_components(
 # tuning change is visible instead of silently rewriting history.
 BM25_K1 = 1.2
 BM25_B = 0.75
+# P15a-2 (#624): a reranker scores only the fused head, bounded by count and
+# wall-clock. Off by default: an LLM reranker is the operator's choice, and a
+# deterministic baseline must not change the reference arithmetic unless asked.
+RERANK_ENV = "LARES_RERANK"
+RERANK_OFF = "off"
+RERANK_LEXICAL = "lexical"
+RERANK_VERSION = 1
+RERANK_TOP_N = 20
+RERANK_TIMEOUT = 0.25
+
 RRF_K = 60
 # ``quality`` carries the non-lexical signals (importance, recency, trust and
 # scope); lexical and dense carry the two relevance views. Weighting quality
@@ -860,6 +870,147 @@ def _fuse_rankings(
     )
 
 
+@dataclass(frozen=True)
+class RerankOutcome:
+    """One bounded rerank call: a score per text, plus what it cost."""
+
+    scores: Tuple[float, ...]
+    cost_micros: int = 0
+    model: str = "lexical-overlap"
+
+
+class RerankError(Exception):
+    """A reranker answered a shape the caller cannot use."""
+
+
+class LexicalReranker:
+    """Deterministic, zero-cost cross-encoder stand-in.
+
+    It scores query-document relevance rather than position: term coverage,
+    CJK bigram presence and an exact-phrase bonus. It is deliberately simple
+    and local, so the port, the timeout path and the receipt can be exercised
+    without a provider; an LLM reranker implements the same ``rerank`` method.
+    """
+
+    name = "lexical-overlap"
+
+    def rerank(
+        self,
+        query: str,
+        texts: Sequence[str],
+        *,
+        timeout: float = RERANK_TIMEOUT,
+    ) -> RerankOutcome:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        query_terms = _token_set(query)
+        bigrams = _query_bigrams(query)
+        phrase = str(query or "").strip().lower()
+        scores: List[float] = []
+        for text in texts:
+            if time.monotonic() > deadline:
+                raise TimeoutError("rerank deadline exceeded")
+            lowered = str(text or "").lower()
+            document = _token_set(lowered)
+            coverage = (
+                len(query_terms & document) / len(query_terms)
+                if query_terms
+                else 0.0
+            )
+            score = coverage
+            if bigrams and any(bigram in lowered for bigram in bigrams):
+                score += 0.5
+            if len(phrase) >= 2 and phrase in lowered:
+                score += 1.0
+            scores.append(score)
+        return RerankOutcome(tuple(scores), 0, self.name)
+
+
+def build_reranker(mode: Optional[str]) -> Optional[Any]:
+    """The configured reranker, or ``None``; an unknown value refuses to start."""
+
+    value = str(mode or RERANK_OFF).strip().lower()
+    if value in ("", RERANK_OFF):
+        return None
+    if value == RERANK_LEXICAL:
+        return LexicalReranker()
+    raise ValueError(
+        f"{RERANK_ENV} must be {RERANK_OFF} or {RERANK_LEXICAL}, not {value!r}"
+    )
+
+
+def _apply_rerank(
+    rows: List[Dict[str, Any]],
+    query: str,
+    reranker: Any,
+    *,
+    top_n: int,
+    timeout: float,
+) -> Dict[str, Any]:
+    """Reorder the fused head, or restore it on any failure.
+
+    A provider error, a timeout, a wrong-length answer or a non-finite score
+    leaves the fused order exactly as it was: a failed rerank can cost latency
+    but never a result. Every row still receives a receipt.
+    """
+
+    limit = max(0, min(int(top_n), len(rows)))
+    model = str(getattr(reranker, "name", type(reranker).__name__))
+    receipt: Dict[str, Any] = {
+        "version": RERANK_VERSION,
+        "model": model,
+        "top_n": limit,
+        "status": "empty" if limit == 0 else "ok",
+    }
+    head = rows[:limit]
+    tail = rows[limit:]
+    if limit == 0:
+        return receipt
+    started = time.monotonic()
+    try:
+        outcome = reranker.rerank(
+            query, [row["memory"].text or "" for row in head], timeout=timeout
+        )
+        elapsed = time.monotonic() - started
+        scores = [float(score) for score in outcome.scores]
+        if len(scores) != len(head):
+            raise RerankError(
+                f"reranker returned {len(scores)} scores for {len(head)} texts"
+            )
+        if not all(math.isfinite(score) for score in scores):
+            raise RerankError("reranker returned a non-finite score")
+        if elapsed > max(0.0, float(timeout)):
+            raise TimeoutError(
+                f"reranker took {elapsed:.3f}s over its {float(timeout):.3f}s budget"
+            )
+    except Exception as error:  # provider failure, timeout, bad shape
+        reason = "%s: %s" % (type(error).__name__, error)
+        for index, row in enumerate(head):
+            row["rerank"] = dict(
+                receipt, status="fallback", score=None, rank=index + 1,
+                reason=reason, cost_micros=0,
+            )
+        for row in tail:
+            row["rerank"] = dict(receipt, status="outside_window", score=None,
+                                 rank=None, cost_micros=0)
+        receipt.update(status="fallback", reason=reason, cost_micros=0)
+        return receipt
+
+    ordered = sorted(range(limit), key=lambda index: (-scores[index], index))
+    rank_of = {id(head[index]): position + 1
+               for position, index in enumerate(ordered)}
+    rows[:limit] = [head[index] for index in ordered]
+    for index, row in enumerate(head):
+        row["rerank"] = dict(
+            receipt, status="reranked", score=round(scores[index], 6),
+            rank=rank_of[id(row)], cost_micros=int(outcome.cost_micros),
+        )
+    for row in tail:
+        row["rerank"] = dict(receipt, status="outside_window", score=None,
+                             rank=None, cost_micros=int(outcome.cost_micros))
+    receipt["cost_micros"] = int(outcome.cost_micros)
+    return receipt
+
+
 def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> str:
     parts: List[str] = []
     if matched:
@@ -902,6 +1053,9 @@ def rank_candidates(
     fusion: bool = False,
     rrf_k: int = RRF_K,
     fusion_weights: Optional[Mapping[str, float]] = None,
+    rerank: Optional[Any] = None,
+    rerank_top_n: int = RERANK_TOP_N,
+    rerank_timeout: float = RERANK_TIMEOUT,
 ) -> List[Dict[str, Any]]:
     """Rank the pool and record why each candidate was selected or dropped.
 
@@ -916,6 +1070,12 @@ def rank_candidates(
     keeps the reference arithmetic, so ``score()``, the parity tests and a
     replay of an older snapshot keep their exact order. The service turns it
     on for prompt retrieval, where hybrid evidence matters.
+
+    ``rerank`` opts into P15a-2: a bounded reranker scores only the fused head
+    (``rerank_top_n``), and a provider error, a timeout or a malformed answer
+    restores the fused order. ``None`` keeps every existing caller on the
+    fusion order, and each row carries its rerank receipt only when the port
+    was supplied.
 
     With ``as_of`` the pool is read as the store saw it at that instant: a
     relic is eligible when its validity window covers ``as_of`` (so a relic
@@ -1039,6 +1199,15 @@ def rank_candidates(
             reverse=True,
         )
 
+    if rerank is not None:
+        _apply_rerank(
+            rows,
+            query,
+            rerank,
+            top_n=rerank_top_n,
+            timeout=rerank_timeout,
+        )
+
     window = rows[: max(0, int(k) * 4)]
     for row in rows[len(window):]:
         row["dropped_reason"] = "window"
@@ -1114,6 +1283,11 @@ def rank_candidates(
                 "reason": _citation_reason(row["components"], matched),
                 # P15a-1: per-signal receipt; ``None`` on the legacy path so an
                 # old snapshot keeps its shape.
+                # P15a-2: the rerank receipt, including the fallback reason
+                # and the batch cost. ``None`` when no reranker was supplied.
+                "rerank": (
+                    None if rerank is None else dict(row.get("rerank") or {})
+                ),
                 "fusion": (
                     None
                     if not fusion
@@ -1157,6 +1331,9 @@ def retrieve_with_candidates(
     rrf_k: int = RRF_K,
     fusion_weights: Optional[Mapping[str, float]] = None,
     scope_weights: Optional[Mapping[str, float]] = None,
+    rerank: Optional[Any] = None,
+    rerank_top_n: int = RERANK_TOP_N,
+    rerank_timeout: float = RERANK_TIMEOUT,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them.
 
@@ -1203,6 +1380,9 @@ def retrieve_with_candidates(
         rrf_k=rrf_k,
         fusion_weights=fusion_weights,
         scope_weights=scope_weights,
+        rerank=rerank,
+        rerank_top_n=rerank_top_n,
+        rerank_timeout=rerank_timeout,
     )
     by_id = {memory.id: memory for memory in pool}
     selected = [

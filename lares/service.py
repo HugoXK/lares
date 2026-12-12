@@ -129,12 +129,14 @@ from .memory import (
     DEFAULT_HALF_LIFE,
     KINDS,
     MAX_CANDIDATE_TEXT,
+    RERANK_ENV,
     SCOPE_WEIGHTS_ENV,
     SCOPES,
     Memory,
     WriteDecision,
     WritePlan,
     admit_write,
+    build_reranker,
     fork,
     memory_conflicts,
     memory_scope,
@@ -849,6 +851,11 @@ class App:
         # retrieval when the operator passed no explicit mapping: the card's
         # contract is that LARES_SCOPE_WEIGHTS takes effect for readers that do
         # not pin it, and a process that never re-reads would contradict it.
+        # P15a-2 (#624): one reranker for the process, chosen once from the
+        # env like the scope weights. A bad value refuses to start rather than
+        # silently retrieving with a different quality than the operator asked
+        # for. Default off keeps the fusion baseline byte-for-byte.
+        self.reranker = build_reranker(os.environ.get(RERANK_ENV))
         self.scope_weights = resolve_scope_weights(scope_weights)
         self._scope_weights_fixed = scope_weights is not None
         self._scope_weights_raw = (
@@ -1429,6 +1436,9 @@ class App:
                 # RRF. The pure `retrieve*` defaults stay on the legacy
                 # arithmetic so parity replays keep their exact order.
                 fusion=True,
+                # P15a-2: only when the operator configured a reranker; the
+                # port falls back to fusion order on any failure.
+                rerank=self.reranker,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -2524,6 +2534,7 @@ class App:
             shared_ids=shared_ids,
             fusion=True,
             scope_weights=self._retrieval_scope_weights(),
+            rerank=self.reranker,
         )
         return {
             "as_of": instant,
