@@ -617,3 +617,15 @@ Writes one override and one `admin.flag.changed` audit event, then answers with 
 
 **Responses**: `200`, `400`, `403`, `404`
 
+## POST /v1/scenes/{sceneId}/turns
+
+Run a scene turn
+
+Selects the next speaker with the scene's policy and runs one turn. The reply carries the speaker and the participant list; the shared transcript stores the speaker on every message.
+
+**Parameters**
+
+- `sceneId` in `path` (required)
+
+**Responses**: `200`, `400`, `403`, `402`
+

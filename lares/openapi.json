@@ -2584,6 +2584,69 @@
           "admin"
         ]
       }
+    },
+    "/v1/scenes/{sceneId}/turns": {
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Run a scene turn",
+        "description": "Selects the next speaker with the scene's policy and runs one turn. The reply carries the speaker and the participant list; the shared transcript stores the speaker on every message.",
+        "parameters": [
+          {
+            "name": "sceneId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "character_id": {
+                    "type": "string",
+                    "description": "Required by a user_directed scene; must be a member of the cast."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Scene reply with speaker and participants",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatReply"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown turn policy, an empty cast, or a character outside the cast (bad_request)"
+          },
+          "403": {
+            "description": "Policy blocked, including residency_mismatch"
+          },
+          "402": {
+            "description": "Budget exhausted (quota_exceeded)"
+          }
+        }
+      }
     }
   },
   "components": {

@@ -5,6 +5,16 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Multi-character scenes (#33)**: migration v26 adds `scenes`, v27 adds the
+  `scene_members` cast, both forward-only and mirrored in SQLite, Postgres and
+  the in-memory store. `round_robin` selects the next speaker deterministically
+  after the most recent attributed reply (a removed member is skipped and a
+  later joiner is appended); `user_directed` requires an explicit cast member.
+  `POST /v1/scenes/{sceneId}/turns` returns the reply with `speaker` and
+  `participants`, stores `meta.speaker` on every transcript row, and retrieves
+  and writes memory only under the speaking character. An unknown policy, an
+  empty cast or an outsider is a typed 400 before any write, and the DSAR erase
+  drops scenes and cast rows with their conversation.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
