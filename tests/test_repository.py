@@ -3167,7 +3167,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "media quarantine store"),
+            (migrations.SCHEMA_VERSION, "media review chain"),
         )
         self.assertEqual(
             len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
