@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A reply cannot be silently truncated any more (#681)**: the output budget
+  is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
+  and is passed to the primary and fallback providers. Both call paths check
+  the provider's terminal `finish_reason`: `length` raises `model_truncated`,
+  a stream that ends without `[DONE]`/a terminal reason raises
+  `stream_incomplete`, and a provider `content_filter` raises `model_filtered`.
+  The partial text is still streamed and billed, but the turn is no longer
+  stored as complete. A deterministic cut is not retried.
+
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,

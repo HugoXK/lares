@@ -46,6 +46,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MODEL_API_KEY` | unset | model API key |
 | `LARES_MODEL_NAME` | `deepseek-chat` | model id |
 | `LARES_MODEL_TIMEOUT` | `30` | model timeout in seconds |
+| `LARES_MODEL_MAX_TOKENS` | `2048` | output budget for one reply; a cut reply fails loudly |
 | `LARES_MODEL_RETRIES` | `2` | retries on upstream failure (0 disables) |
 | `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
@@ -796,6 +797,24 @@ degraded even though requests succeed.
 The deterministic gateway is used unless `LARES_MODEL_BASE_URL` and
 `LARES_MODEL_API_KEY` are set. The gateway speaks the OpenAI chat-completions
 shape, so DeepSeek, vLLM, Ollama, MiniMax-compatible endpoints, and others work.
+
+### Output budget and truncation
+
+`LARES_MODEL_MAX_TOKENS` (default `2048`) is the output budget for one reply.
+The old hard-coded 512-token cap cut long answers without a signal; the budget
+is now configurable and passed to both the primary and fallback providers.
+
+Every call is checked for a terminal `finish_reason`. A provider that stops
+with `finish_reason: "length"` is reported as `model_truncated` (HTTP 502 on the
+blocking route, `event: error` on the native stream) and is never stored as a
+finished turn. A stream that ends without `[DONE]` or a terminal
+`finish_reason` is `stream_incomplete`; a provider-side `content_filter` is
+`model_filtered`. The partial text is still streamed and billed, so a client
+can show it and offer a retry instead of pretending the answer is complete.
+
+Raise the budget for a persona that legitimately writes long answers. Do not
+suppress the code: a truncated turn is a content defect, not a transport
+hiccup, and retrying it with the same budget produces the same cut.
 
 Semantic retrieval is independent: without `LARES_EMBEDDING_*` the deterministic
 hash embedder keeps vectors offline; with them the service calls

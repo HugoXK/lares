@@ -562,6 +562,7 @@ set. A complete commented template lives in [`.env.example`](.env.example).
 | `LARES_MODEL_API_KEY` | unset | model API key |
 | `LARES_MODEL_NAME` | `deepseek-chat` | model id |
 | `LARES_MODEL_TIMEOUT` | `30` | request timeout, seconds |
+| `LARES_MODEL_MAX_TOKENS` | `2048` | output budget; a cut reply fails as `model_truncated` |
 | `LARES_MODEL_RETRIES` | `2` | retries on transient upstream failure |
 | `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |

@@ -55,6 +55,19 @@ class ConfigTests(unittest.TestCase):
             config = Config.from_env()
         self.assertEqual(config.port, 8787)
 
+    def test_model_output_budget(self):
+        self.assertEqual(Config().model_max_tokens, 2048)
+        with patch.dict(
+            os.environ, {"LARES_MODEL_MAX_TOKENS": "4096"}, clear=False
+        ):
+            self.assertEqual(Config.from_env().model_max_tokens, 4096)
+        with patch.dict(
+            os.environ, {"LARES_MODEL_MAX_TOKENS": "nonsense"}, clear=False
+        ):
+            self.assertEqual(Config.from_env().model_max_tokens, 2048)
+        with patch.dict(os.environ, {"LARES_MODEL_MAX_TOKENS": "0"}, clear=False):
+            self.assertEqual(Config.from_env().model_max_tokens, 1)
+
     def test_embedding_and_retention_config(self):
         env = {
             "LARES_EMBEDDING_BASE_URL": "https://api.test/v1",
