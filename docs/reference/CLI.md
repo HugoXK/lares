@@ -264,6 +264,30 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `memory_id`: the memory id to explain
 - `--json`
 
+## lares memory shares
+
+- `-h, --help`: show this help message and exit
+
+## lares memory shares list
+
+- `-h, --help`: show this help message and exit
+- `--user`
+- `--json`
+
+## lares memory shares grant
+
+- `-h, --help`: show this help message and exit
+- `--memory`
+- `--character`
+- `--json`
+
+## lares memory shares revoke
+
+- `-h, --help`: show this help message and exit
+- `--memory`
+- `--character`
+- `--json`
+
 ## lares usage
 
 - `-h, --help`: show this help message and exit

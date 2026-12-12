@@ -5,6 +5,12 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Consent can be granted and withdrawn from the CLI (#617)**: `lares memory
+  shares {list,grant,revoke}` creates and removes a `memory_shares` grant for a
+  character in the caller's tenant. The service methods refuse to grant over
+  another subject's relic (403) and a foreign character (404); revoke is
+  idempotent and never deletes the source relic. A member only lists its own
+  subject; an operator may name another.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,

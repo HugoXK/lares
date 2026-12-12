@@ -858,6 +858,48 @@ class MemoryShareTests(unittest.TestCase):
         self.assertEqual(raised.exception.status, 404)
 
 
+    def test_cli_grant_and_revoke_round_trip(self):
+        code, output, err = self._run(
+            [
+                "memory", "shares", "grant",
+                "--memory", self.relic.id,
+                "--character", self.character["id"],
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            json.loads(output)["share"]["grantee_id"], self.character["id"]
+        )
+        code, output, err = self._run(
+            [
+                "memory", "shares", "revoke",
+                "--memory", self.relic.id,
+                "--character", self.character["id"],
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(output)["revoked"])
+        self.assertIsNotNone(
+            self.repository.get_memory(self.relic.id, tenant_id="default")
+        )
+
+    def test_cli_lists_a_grant_and_the_help_names_three_actions(self):
+        self.app.grant_memory_share(self.relic.id, self.character["id"])
+        code, output, err = self._run(
+            ["memory", "shares", "list", "--user", "u1", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(output)["shares"][0]["memory_id"], self.relic.id)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            with self.assertRaises(SystemExit) as raised:
+                cli.main(["memory", "shares", "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("{list,grant,revoke}", out.getvalue())
+
+
 class MemoryBulkCliTests(unittest.TestCase):
     """``lares memory bulk`` previews then applies through the service (#358)."""
 
