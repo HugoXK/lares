@@ -187,6 +187,16 @@ class BurnTests(unittest.TestCase):
         self.assertFalse(alerts["fast"])
         self.assertFalse(alerts["slow"])
 
+    def test_the_checked_in_rules_use_the_same_thresholds(self):
+        root = Path(__file__).resolve().parents[1]
+        text = (root / "ops/prometheus/slo.rules.yml").read_text(encoding="utf-8")
+        alerts = burn_alerts(0.0, 0.0, 0.999)
+        self.assertIn("LaresSloFastBurn", text)
+        self.assertIn("LaresSloSlowBurn", text)
+        self.assertIn(f"{alerts['fast_threshold']:.4f}", text)
+        self.assertIn(f"{alerts['slow_threshold']:.4f}", text)
+        self.assertIn("[6h]", text)
+
 
 class CommandTests(unittest.TestCase):
     def setUp(self):

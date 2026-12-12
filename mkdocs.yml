@@ -49,6 +49,7 @@ nav:
   - Proactivity: PROACTIVITY.md
   - Roadmap: ROADMAP.md
   - Safety: SAFETY.md
+  - SLO: SLO.md
   - SDK: SDK.md
   - Reference:
       - API reference: reference/API.md

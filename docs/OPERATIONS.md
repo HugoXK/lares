@@ -731,6 +731,18 @@ docker compose --profile postgres --profile worker up
   expression references a metric the code never emits, when an alert has no
   severity/`for`, or when an alert has no runbook section below.
 
+## SLO reports (P58, #61)
+
+`lares slo report` evaluates one `/metrics` snapshot against
+`lares/policies/slo.json`; `lares slo check --fail-on-burn` exits 1 when an SLI
+is burning or has no data, so a release job cannot pass on a blank scrape. The
+tier objectives and the PromQL are in `docs/SLO.md`.
+
+The burn alerts are `ops/prometheus/slo.rules.yml`: a fast 1h burn at 14.4x the
+standard budget and a slow 6h burn at 6x, the latter reported only while the
+1h rate is below the fast threshold. The enterprise objective overrides the
+expressions with its own rule file.
+
 ## Alert runbook
 
 Each alert names the operator action. A missing section fails the
@@ -777,6 +789,20 @@ the claim path and the model provider instead.
 Any dead-letter row needs a human. Run `lares jobs dead` to read the failures,
 fix the cause, then `lares jobs replay --dead`. A dead-letter row is not retried
 automatically, so silence here means the queue is lying about progress.
+
+### LaresSloFastBurn
+
+The one-hour error ratio is above 14.4x the standard budget (2% of the 30-day
+budget in one hour). Read `status_class`: a 5xx spike points at the service,
+the model gateway, or the store. Check the deploy and the request ids, then
+shed traffic only if the error is capacity-driven.
+
+### LaresSloSlowBurn
+
+The six-hour error ratio is above 6x the budget (5% in six hours) while the
+one-hour rate is quiet. This is a sustained leak rather than a spike: compare
+the failing route with `lares_request_errors_total{route=...}`, then fix the
+provider or the query before the budget is gone.
 
 ### LaresInsecureCipher
 
