@@ -1,4 +1,4 @@
-"""P43 (#46): uploading media and serving only approved bytes."""
+"""P43 (#46): the media upload, review and serving routes."""
 
 import base64
 import unittest
@@ -16,30 +16,39 @@ def encoded(data=BYTES):
     return base64.b64encode(data).decode("ascii")
 
 
-class MediaUploadTests(unittest.TestCase):
+class MediaApiTests(unittest.TestCase):
     def setUp(self):
         self.app = App(repository=InMemoryRepository(), auth_secret="secret")
         self.app.now = lambda: 100.0
         self.member = self._token("u-1", ("member",))
+        self.reviewer = self._token("mod-1", ("reviewer",))
 
     def _token(self, sub, roles, tenant="default"):
         token, _ = sign_session(sub, "secret", tenant_id=tenant, roles=roles)
         return {"Authorization": "Bearer " + token}
 
-    def _upload(self, headers=None, data=BYTES, mime="image/png"):
-        return self.app.dispatch(
-            "POST",
-            "/v1/media",
-            {"content_base64": encoded(data), "mime": mime},
-            headers or self.member,
-        )
+    def _upload(self, headers=None, data=BYTES, mime="image/png", tenant=None):
+        if headers is None:
+            headers = self.member
+        body = {"content_base64": encoded(data), "mime": mime}
+        if tenant:
+            body["tenant_id"] = tenant
+        return self.app.dispatch("POST", "/v1/media", body, headers)
 
     def _get(self, asset_id, headers=None):
         return self.app.dispatch(
             "GET", "/v1/media/" + asset_id, {}, headers or self.member
         )
 
-    def test_upload_quarantines_until_a_scan_approves_it(self):
+    def _review(self, asset_id, decision, note="", headers=None):
+        return self.app.dispatch(
+            "POST",
+            "/v1/media/reviews/" + asset_id,
+            {"decision": decision, "note": note},
+            headers or self.reviewer,
+        )
+
+    def test_upload_quarantines_until_a_scan_and_review_approve_it(self):
         status, uploaded = self._upload()
         self.assertEqual(status, 202)
         self.assertEqual(uploaded["state"], "quarantined")
@@ -53,15 +62,28 @@ class MediaUploadTests(unittest.TestCase):
         self.assertEqual(report["processed"], 1)
         self.assertEqual(self.app.repo.get_media_asset(asset_id)["state"], "quarantined")
 
-        asset = self.app.repo.get_media_asset(asset_id)
-        asset["state"] = "approved"
-        asset["decision"] = "approved"
-        self.app.repo.save_media_asset(asset)
+        status, reviewed = self._review(asset_id, "approved", "looks fine")
+        self.assertEqual(status, 200)
+        self.assertEqual((reviewed["state"], reviewed["decision"]), ("approved", "approved"))
+
         status, served = self._get(asset_id)
         self.assertEqual(status, 200)
         self.assertEqual(base64.b64decode(served["content_base64"]), BYTES)
         self.assertEqual(served["mime"], "image/png")
-        self.assertTrue(self.app.repo.list_events(event_type="media.scanned"))
+
+        chain = self.app.repo.list_media_reviews("default", asset_id=asset_id)
+        self.assertEqual(len(chain), 1)
+        self.assertEqual(chain[0]["decision_id"], reviewed["decision_id"])
+        events = self.app.repo.list_events(event_type="media.reviewed")
+        self.assertEqual(events[0]["payload"]["decision_id"], reviewed["decision_id"])
+
+    def test_a_rejection_keeps_the_bytes_unserved(self):
+        _, uploaded = self._upload()
+        Worker(self.app).tick()
+        status, reviewed = self._review(uploaded["asset_id"], "rejected", "unsafe")
+        self.assertEqual(status, 200)
+        self.assertEqual(reviewed["state"], "rejected")
+        self.assertEqual(self._get(uploaded["asset_id"])[0], 409)
 
     def test_a_scanner_failure_or_unknown_never_approves(self):
         class Boom:
@@ -75,6 +97,26 @@ class MediaUploadTests(unittest.TestCase):
         self.assertEqual(asset["state"], "quarantined")
         self.assertIn("RuntimeError", asset["decision_reason"])
 
+    def test_only_a_reviewer_may_decide(self):
+        _, uploaded = self._upload()
+        Worker(self.app).tick()
+        status, body = self._review(uploaded["asset_id"], "approved", headers=self.member)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.app.repo.list_media_reviews("default"), [])
+
+    def test_the_queue_lists_quarantined_assets_without_their_bytes(self):
+        _, uploaded = self._upload()
+        status, queue = self.app.dispatch(
+            "GET", "/v1/media/reviews?queue=media", {}, self.reviewer
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual([row["asset_id"] for row in queue["assets"]], [uploaded["asset_id"]])
+        self.assertNotIn("content_base64", queue["assets"][0])
+        self.assertEqual(
+            self.app.dispatch("GET", "/v1/media/reviews?queue=other", {}, self.reviewer)[0],
+            400,
+        )
+
     def test_a_digest_dedupes_inside_one_tenant_only(self):
         _, first = self._upload()
         _, again = self._upload()
@@ -83,19 +125,13 @@ class MediaUploadTests(unittest.TestCase):
         _, other = self._upload(headers=self._token("u-2", ("member",), "other"))
         self.assertFalse(other["deduplicated"])
         self.assertNotEqual(other["asset_id"], first["asset_id"])
-        status, _ = self._get(
-            first["asset_id"], self._token("x", ("member",), "other")
-        )
-        self.assertEqual(status, 404)
+        self.assertEqual(self._get(first["asset_id"], self._token("x", ("member",), "other"))[0], 404)
 
     def test_the_policy_refuses_before_any_bytes_are_stored(self):
         self.assertEqual(self._upload(mime="video/mp4")[0], 415)
         self.assertEqual(self._upload(data=b"")[0], 422)
         status, _ = self.app.dispatch(
-            "POST",
-            "/v1/media",
-            {"content_base64": "***", "mime": "image/png"},
-            self.member,
+            "POST", "/v1/media", {"content_base64": "***", "mime": "image/png"}, self.member
         )
         self.assertEqual(status, 400)
         self.app._media_policy = MediaPolicy(max_bytes=3)
@@ -104,6 +140,7 @@ class MediaUploadTests(unittest.TestCase):
 
     def test_an_unknown_asset_is_not_found_and_a_missing_job_is_skipped(self):
         self.assertEqual(self._get("asset_missing")[0], 404)
+        self.assertEqual(self._review("asset_missing", "approved")[0], 404)
         self.assertIn(
             "skipped", self.app.scan_media_asset("asset_missing", "default")
         )

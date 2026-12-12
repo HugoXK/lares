@@ -783,6 +783,7 @@ before parsing JSON.
 | `maintenance.applied` | A scheduled maintenance run completed. |
 | `mcp.tool.called` | An MCP tool call was served. |
 | `media.scanned` | A scanner verdict was stored for a media asset. |
+| `media.reviewed` | A reviewer approved or rejected a media asset. |
 | `media.uploaded` | Media bytes were stored in quarantine. |
 | `memory.bulk_deleted` | A confirmed bulk delete tombstoned (or purged) memories. |
 | `memory.bulk_updated` | A signed bulk token updated memories. |
