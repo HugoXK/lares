@@ -11,7 +11,9 @@ record.
   report` evaluates a saved or scraped `/metrics` snapshot, `lares slo check
   --fail-on-burn` gates a release, and `no_data` is never counted as good.
   `ops/prometheus/slo.rules.yml` adds the 1h fast and 6h slow burn alerts over
-  the same budget arithmetic; `docs/SLO.md` carries the PromQL.
+  the same budget arithmetic; `docs/SLO.md` carries the PromQL. `lares probe`
+  runs the same user path (chat, memory, proactive) against a served
+  deployment with a bounded per-step timeout and a named failing step.
 
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)

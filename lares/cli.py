@@ -2637,6 +2637,34 @@ def _backup(args: argparse.Namespace) -> int:
     return 0 if report.get("ok", True) else 1
 
 
+def _probe(args: argparse.Namespace) -> int:
+    """Run the bounded synthetic probe against a served deployment."""
+
+    from .probe import run_probe
+
+    report = run_probe(
+        args.base_url, token=args.token, timeout=args.timeout
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(
+            f"probe {report['base_url']} "
+            f"{'ok' if report['ok'] else 'failed'} in {report['duration_ms']}ms"
+        )
+        for step in report["steps"]:
+            suffix = f"  {step['detail']}" if step.get("detail") else ""
+            print(
+                f"  {step['step']:<14} "
+                f"{'ok' if step['ok'] else 'FAIL':<4} {step['duration_ms']:>8}ms"
+                + suffix
+            )
+    if not report["ok"]:
+        print(f"probe failed at {report['failed_step']}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _slo(args: argparse.Namespace) -> int:
     """Render or gate on the executable SLO report (#61)."""
 
@@ -2851,6 +2879,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="path the drill artifact is written to (JSON)",
     )
     backup_drill.add_argument("--json", action="store_true")
+    probe_parser = subparsers.add_parser(
+        "probe", help="exercise a served deployment with a synthetic turn"
+    )
+    probe_parser.add_argument(
+        "--base-url", default=os.environ.get(
+            "LARES_BASE_URL", "http://127.0.0.1:8787"
+        ),
+    )
+    probe_parser.add_argument(
+        "--token",
+        default=os.environ.get("LARES_PROBE_TOKEN")
+        or os.environ.get("LARES_API_TOKEN"),
+        help="probe-tenant bearer token; prefer LARES_PROBE_TOKEN",
+    )
+    probe_parser.add_argument("--timeout", type=float, default=5.0)
+    probe_parser.add_argument("--json", action="store_true")
+
     slo_parser = subparsers.add_parser(
         "slo", help="report or check the service-level objectives"
     )
@@ -4011,6 +4056,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.command == "backup":
         return _backup(args)
+
+    if args.command == "probe":
+        return _probe(args)
 
     if args.command == "slo":
         return _slo(args)
