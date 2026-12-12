@@ -422,7 +422,7 @@ TRUNCATE_TABLES = (
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
     "queue_tenants, lore_entries, memory_shares, proactive_deliveries, scenes, "
-    "inbox_items, leases, "
+    "inbox_items, memory_approvals, leases, "
     "feature_flags, stream_frames"
 )
 
@@ -3069,6 +3069,11 @@ class PostgresRepository(SqliteRepository):
             return self._hard_delete_scoped(user_id, scopes, marker)
 
         statements = (
+            (
+                "approvals",
+                "DELETE FROM memory_approvals WHERE user_id = %s",
+                (user_id,),
+            ),
             (
                 "usage",
                 "DELETE FROM usage_records WHERE user_id = %s OR conversation_id IN "

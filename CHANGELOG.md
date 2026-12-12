@@ -49,6 +49,9 @@ record.
   idempotent `CREATE TABLE IF NOT EXISTS` text; a database built by the old
   baseline adopts v8 on the next open only after the step's post-check proves
   both tables exist, and no data is rewritten.
+- **Pending memory-tool approvals are durable (#55)**: schema v29 adds
+  `memory_approvals`, erased with its subject; resolution follows in a stacked
+  slice.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
