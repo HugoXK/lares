@@ -69,12 +69,15 @@ Lares — agent-native companions that remember.
 ## lares bench
 
 - `-h, --help`: show this help message and exit
-- `{calibrate,all,verify,leaderboard,gate,security}`
+- `{calibrate,all,verify,leaderboard,gate,security,recall}`
 - `--redteam`: bench security: run the committed prompt-injection corpus
 - `--fixture`: bench security: JSONL corpus path (default: tests/fixtures/redteam.jsonl)
 - `report`
 - `--baseline`
 - `--current`
+- `--labels`: recall: labelled-neighbour fixture (default: tests/fixtures/recall_labels.json)
+- `--repeats`: recall: timed repetitions per query (default: 7)
+- `--write-baseline`: recall: write the current measurement as the pinned baseline
 - `--suite`
 - `--cases`: override the adversarial registry
 - `--fixtures`
