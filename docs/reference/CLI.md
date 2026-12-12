@@ -550,3 +550,13 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--tenant`: tenant whose turns to read (default: default)
 - `--json`
 
+## lares replay run
+
+- `-h, --help`: show this help message and exit
+- `conversation_id`
+- `turn`
+- `--dry-run`
+- `--commit`: the only path that writes
+- `--tenant`: tenant whose turn to read (default: default)
+- `--json`
+

@@ -1224,7 +1224,14 @@ recomputes both SHA-256 hashes over the stored text. A mismatch prints
 `MISMATCH` and exits `2`; the command never writes. `lares replay diff <a> <b>`
 compares two `CONVERSATION_ID:TURN` refs per section (persona, prompt,
 retrieval, params, usage, output); a difference exits `1`, a missing or
-tampered record exits `2`. Replay execution and signed bundles follow.
+tampered record exits `2`.
+
+`lares replay run <conversation_id> <turn> [--commit] [--tenant <id>] [--json]`
+reconstructs the turn from the live conversation, character card and recalled
+relic ids, verifies the reconstructed prompt hash, then runs the deterministic
+gateway. It is read-only by default (messages, relics, events and jobs are
+untouched); `--commit` appends one `replay.committed` event with the turn id
+and both hashes, never text. Real-model replay and signed bundles follow.
 
 ## Retrieval inspection (P16)
 
