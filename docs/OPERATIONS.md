@@ -1867,8 +1867,25 @@ result in the same transaction, so a late extraction keeps the turn's earlier
 spans and the stored column holds no readable attributes. A row moved to
 another tenant, or a blob edited in place, raises `CryptoError` on read.
 
-Backfill of rows written before the switch, rotation, `keys check`, and the
-residency matrix remain follow-ups tracked by ADR 0012.
+Backfill of rows written before the switch, rotation, and the residency matrix
+remain follow-ups tracked by ADR 0012.
+
+### Proving coverage and a shred
+
+`lares crypto check` counts the sealed and still-plaintext payload rows from
+the raw columns, without decrypting anything:
+
+```bash
+lares crypto check --tenant acme --json
+lares crypto check --require-sealed          # exit 1 if any plaintext remains
+lares crypto check --tenant acme --require-shredded
+```
+
+`--require-shredded` fails if the tenant key is still present or if any
+plaintext row remains. Sealed rows with an absent key are the proof: the bytes
+are still stored and cannot be opened. The same report is what makes a
+forward-only migration honest — a nonzero `legacy` count means rows written
+before the switch are still readable.
 
 Crypto-shredding is the one destructive key action that is implemented:
 `shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one
