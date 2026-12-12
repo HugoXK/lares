@@ -1708,6 +1708,13 @@ class Repository(Protocol):
         state: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]: ...
+    def transition_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        expected_states: Sequence[str],
+        changes: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]: ...
     def get_feature_flag(self, name: str) -> Optional[Dict[str, Any]]: ...
     def set_feature_flag(
         self, name: str, enabled: bool, actor: str = "", now: Optional[float] = None
@@ -3170,6 +3177,32 @@ class InMemoryRepository:
         return sorted(
             rows, key=lambda row: (-row["created_at"], row["id"])
         )[: max(0, int(limit))]
+
+    def transition_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        expected_states: Sequence[str],
+        changes: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        allowed = {
+            "state", "scan_labels", "decision", "decision_reason", "decided_at",
+        }
+        changes = {key: value for key, value in changes.items() if key in allowed}
+        if not changes:
+            return None
+        with self._list_lock:
+            row = self.media_assets.get(str(asset_id))
+            if (
+                row is None
+                or row["tenant_id"] != tenant_id
+                or row["state"] not in expected_states
+            ):
+                return None
+            row = copy.deepcopy(row)
+            row.update(copy.deepcopy(changes))
+            self.media_assets[row["id"]] = row
+            return copy.deepcopy(row)
 
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
@@ -7193,6 +7226,39 @@ class SqliteRepository:
             tuple(params),
         )
         return [self._media_review_from_row(row) for row in rows]
+
+    _MEDIA_TRANSITION_FIELDS = frozenset(
+        {"state", "scan_labels", "decision", "decision_reason", "decided_at"}
+    )
+
+    def transition_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        expected_states: Sequence[str],
+        changes: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        fields = [name for name in changes if name in self._MEDIA_TRANSITION_FIELDS]
+        if not fields or not expected_states:
+            return None
+        values: List[Any] = []
+        assignments = []
+        for name in fields:
+            value = changes[name]
+            if name == "scan_labels":
+                value = json.dumps(list(value or []))
+            assignments.append(f"{name} = ?")
+            values.append(value)
+        placeholders = ", ".join("?" for _ in expected_states)
+        values.extend([str(asset_id), str(tenant_id), *map(str, expected_states)])
+        updated = self._execute_count(
+            f"UPDATE media_assets SET {', '.join(assignments)} "
+            f"WHERE id = ? AND tenant_id = ? AND state IN ({placeholders})",
+            tuple(values),
+        )
+        if updated == 0:
+            return None
+        return self.get_media_asset(asset_id, tenant_id)
 
     def resolve_moderation(
         self,
