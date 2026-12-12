@@ -5829,8 +5829,13 @@ class App:
 
         tenant = current_tenant()
         memory = self.repo.get_memory(memory_id, tenant_id=tenant)
-        if memory is not None:
-            self._assert_share_owner(memory)
+        if memory is None:
+            # #702 F3: a missing relic is a 404 here too. Returning
+            # ``revoked: False`` for an id that never existed let a caller
+            # read "the permission was already gone" into a typo, and the
+            # grant path already draws that line at the same lookup.
+            raise ApiError(404, "not_found", "memory not found")
+        self._assert_share_owner(memory)
         revoked = self.repo.revoke_share(
             tenant_id=tenant,
             memory_id=memory_id,
@@ -5854,7 +5859,15 @@ class App:
         tenant = current_tenant()
         principal = current_principal()
         caller = self._member_scope()
-        subject = str(user_id or principal.get("sub") or "") or None
+        # #702 F1: "omit the subject" means the tenant, not the credential's own
+        # subject. A service principal always carries a ``sub`` (``service`` for
+        # a static token), so defaulting to it made the documented operator call
+        # list only that credential's own relics -- normally none -- while
+        # ``may_read_all_subjects`` was consulted on the named-subject path only.
+        if user_id is None and may_read_all_subjects(principal):
+            subject = None
+        else:
+            subject = str(user_id or principal.get("sub") or "") or None
         if (
             user_id is not None
             and caller is not None
@@ -5863,16 +5876,20 @@ class App:
         ):
             raise ApiError(403, "forbidden", "cannot list another subject's shares")
         rows = self.repo.list_shares(tenant_id=tenant)
-        selected = []
-        for row in rows:
-            if subject is None:
-                selected.append(row)
-                continue
-            memory = self.repo.get_memory(row["memory_id"], tenant_id=tenant)
-            if memory is None:
-                continue
-            if str(memory.meta.get("user_id") or "") == subject:
-                selected.append(row)
+        if subject is None:
+            selected = rows
+        else:
+            # #702 F4: one bounded batch, not one full relic read per share.
+            memories = self.repo.get_memories(
+                [row["memory_id"] for row in rows], tenant_id=tenant
+            )
+            selected = []
+            for row in rows:
+                memory = memories.get(row["memory_id"])
+                if memory is None:
+                    continue
+                if str(memory.meta.get("user_id") or "") == subject:
+                    selected.append(row)
         return {
             "user_id": subject,
             "count": len(selected),
