@@ -2134,6 +2134,90 @@ class PostgresRepository(SqliteRepository):
         )
         return row is not None
 
+    def _lock_subject(self, user_id: Optional[str]) -> None:
+        """Serialise one subject's erase against a trace write (#664).
+
+        Postgres runs both sides under READ COMMITTED, where a statement
+        snapshot taken before the erase commits still misses the
+        ``dsar.erased`` marker. Both ``hard_delete_user_data`` and this sink
+        take the same transaction-scoped advisory lock on the subject id, so
+        the erase and the write cannot interleave: the loser of the lock sees
+        the other's committed state (a marker to refuse, or a row to sweep).
+        """
+
+        if not user_id:
+            return
+        self._fetchone(
+            "SELECT pg_advisory_xact_lock(hashtext(?))", (str(user_id),)
+        )
+
+    def _merge_turn_trace_without_conversation(
+        self, value: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Write a conversation-less trace with the erase predicate in the insert.
+
+        #664: same shape as the SQLite adapter. ``_user_erased_since`` is only
+        an early exit; the statement that stores the row repeats the marker
+        predicate, and both it and ``hard_delete_user_data`` hold the subject
+        advisory lock, so no erase can commit between the check and the write.
+        """
+
+        user_id = value.get("user_id")
+        created_at = float(value["created_at"] or 0.0)
+        with self._lock:
+            with self._transaction_scope():
+                self._lock_subject(user_id)
+                row = self._fetchone(
+                    "SELECT * FROM turn_traces WHERE turn_id = ? FOR UPDATE",
+                    (value["turn_id"],),
+                )
+                if row is not None:
+                    value = _normalize_turn_trace(
+                        merge_trace_records(self._turn_trace_row(row), value)
+                    )
+                written = self._execute_count(
+                    "INSERT INTO turn_traces "
+                    "(turn_id, tenant_id, user_id, conversation_id, turn, "
+                    "trace_id, spans_json, prompt_hash, prompt_preview, status, "
+                    "created_at, updated_at) "
+                    "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                    "WHERE NOT EXISTS ("
+                    "SELECT 1 FROM events WHERE type = 'dsar.erased' "
+                    "AND (payload::jsonb ->> 'user_id') = ? "
+                    "AND created_at >= ?) "
+                    "ON CONFLICT (turn_id) DO UPDATE SET "
+                    "tenant_id = EXCLUDED.tenant_id, "
+                    "user_id = EXCLUDED.user_id, "
+                    "conversation_id = EXCLUDED.conversation_id, "
+                    "turn = EXCLUDED.turn, "
+                    "trace_id = EXCLUDED.trace_id, "
+                    "spans_json = EXCLUDED.spans_json, "
+                    "prompt_hash = EXCLUDED.prompt_hash, "
+                    "prompt_preview = EXCLUDED.prompt_preview, "
+                    "status = EXCLUDED.status, "
+                    "created_at = EXCLUDED.created_at, "
+                    "updated_at = EXCLUDED.updated_at",
+                    (
+                        value["turn_id"],
+                        value["tenant_id"],
+                        user_id,
+                        None,
+                        value["turn"],
+                        value["trace_id"],
+                        json.dumps(value["spans"], ensure_ascii=False),
+                        value["prompt_hash"],
+                        value["prompt_preview"],
+                        value["status"],
+                        value["created_at"],
+                        value["updated_at"],
+                        user_id,
+                        created_at,
+                    ),
+                )
+        if written <= 0:
+            return None
+        return value
+
     def merge_turn_trace_if_conversation_exists(
         self, trace: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
@@ -2157,12 +2241,13 @@ class PostgresRepository(SqliteRepository):
             # #592: ``user_id`` is the only anchor for a conversation-less
             # trace. The ``dsar.erased`` marker survives the erase, so a marker
             # created at/after the trace began means the row is the last copy
-            # of an erased tool call and must not land.
+            # of an erased tool call and must not land. #664: the read is only
+            # an early exit; the insert below carries the same predicate.
             if self._user_erased_since(
                 value.get("user_id"), value["created_at"]
             ):
                 return None
-            return self.merge_turn_trace(value)
+            return self._merge_turn_trace_without_conversation(value)
         with self._lock:
             with self._transaction_scope():
                 row = self._fetchone(
@@ -2821,6 +2906,8 @@ class PostgresRepository(SqliteRepository):
         erased: Dict[str, int] = {}
         with self._lock:
             with self._transaction_scope() as connection:
+                # #664: shared with the conversation-less trace sink.
+                self._lock_subject(user_id)
                 with connection.cursor() as cursor:
                     cursor.execute(
                         "SELECT id FROM memories WHERE "
@@ -3028,6 +3115,9 @@ class PostgresRepository(SqliteRepository):
         erased: Dict[str, int] = {}
         with self._lock:
             with self._transaction_scope() as connection:
+                # #664: the trace sink takes the same lock, so an erase cannot
+                # commit between a conversation-less trace's check and write.
+                self._lock_subject(user_id)
                 with connection.cursor() as cursor:
                     cursor.execute(
                         "SELECT id FROM conversations WHERE user_id = %s",

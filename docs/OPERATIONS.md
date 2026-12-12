@@ -1209,8 +1209,12 @@ A trace with no `conversation_id` — an MCP tool call — is attributable throu
 its `user_id` instead. It is stored only while no `dsar.erased` marker for that
 user exists at or after the trace began; an erase that lands after the tool
 call started therefore refuses the row, and neither the trace list nor the
-export returns it. The rule is enforced in the shared store sink, so every
-conversation-less caller is covered, not just the MCP route.
+export returns it. The predicate is evaluated by the INSERT that stores the
+row, not by a read taken before it, so an erase that commits between the check
+and the write is still observed; on Postgres the sink and the erase also hold
+the same transaction-scoped advisory lock on the subject id. The rule is
+enforced in the shared store sink, so every conversation-less caller is
+covered, not just the MCP route.
 
 ## Retrieval inspection (P16)
 

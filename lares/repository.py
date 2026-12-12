@@ -6417,6 +6417,58 @@ class SqliteRepository:
         )
         return row is not None
 
+    def _merge_turn_trace_without_conversation(
+        self, value: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Write a conversation-less trace with the erase predicate in the insert.
+
+        #664: the marker read in ``_user_erased_since`` is advisory only. The
+        predicate is repeated inside the INSERT (``WHERE NOT EXISTS``) under
+        the same ``BEGIN IMMEDIATE`` that writes the row, so a marker committed
+        between the read and the write is observed by the statement that
+        stores the row rather than by an earlier read -- the shape the
+        conversation path already uses at ``WHERE EXISTS`` above.
+        """
+
+        user_id = value.get("user_id")
+        created_at = float(value["created_at"] or 0.0)
+        with self.transaction():
+            existing = self.get_turn_trace(value["turn_id"])
+            if existing is not None:
+                value = _normalize_turn_trace(
+                    merge_trace_records(existing, value)
+                )
+            written = self._execute_count(
+                "INSERT OR REPLACE INTO turn_traces "
+                "(turn_id, tenant_id, user_id, conversation_id, turn, trace_id, "
+                "spans_json, prompt_hash, prompt_preview, status, created_at, "
+                "updated_at) "
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                "WHERE NOT EXISTS ("
+                "SELECT 1 FROM events WHERE type = 'dsar.erased' "
+                "AND json_extract(payload, '$.user_id') = ? "
+                "AND created_at >= ?)",
+                (
+                    value["turn_id"],
+                    value["tenant_id"],
+                    user_id,
+                    None,
+                    value["turn"],
+                    value["trace_id"],
+                    json.dumps(value["spans"], ensure_ascii=False),
+                    value["prompt_hash"],
+                    value["prompt_preview"],
+                    value["status"],
+                    value["created_at"],
+                    value["updated_at"],
+                    user_id,
+                    created_at,
+                ),
+            )
+        if written <= 0:
+            return None
+        return value
+
     def merge_turn_trace_if_conversation_exists(
         self, trace: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
@@ -6435,11 +6487,13 @@ class SqliteRepository:
             # trace. A ``dsar.erased`` marker created at/after the trace began
             # proves the subject was erased before this row was written, so
             # the erase sweep has already run and the row must be refused.
+            # The read is an early exit; #664 makes the insert itself carry the
+            # same predicate, so a stale answer here cannot store the row.
             if self._user_erased_since(
                 value.get("user_id"), value["created_at"]
             ):
                 return None
-            return self.merge_turn_trace(value)
+            return self._merge_turn_trace_without_conversation(value)
         with self.transaction():
             existing = self.get_turn_trace(value["turn_id"])
             if existing is not None:

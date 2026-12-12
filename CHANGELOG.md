@@ -97,6 +97,10 @@ record.
   with no `conversation_id` has no conversation row to hang the #582 guard on,
   so the store sink now anchors it to `user_id`: it is refused when a
   `dsar.erased` marker for that subject exists at or after the trace began.
+  The predicate travels inside the INSERT (`WHERE NOT EXISTS`), not in a read
+  taken beforehand, so an erase that commits between the check and the write
+  still refuses the row (#664); on Postgres the sink and the erase also hold
+  the same transaction-scoped advisory lock on the subject (see docs/OPERATIONS.md).
   The collector always routes a conversation-less trace through that sink, so
   MCP tool calls — and any future conversation-less caller — are covered
   without a per-route check. A refused trace is counted as

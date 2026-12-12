@@ -1411,6 +1411,61 @@ class DsarConversationlessTraceTests(unittest.TestCase):
         self.assertIn(self.TEXT, json.dumps(stored[0]))
 
 
+class DsarErasureTest(unittest.TestCase):
+    """#664: the erase predicate travels with the insert, not a prior read."""
+
+    TEXT = "The erased tool argument."
+
+    def test_erase_between_guard_and_write_does_not_store_trace(self):
+        repository = SqliteRepository(":memory:")
+        self.addCleanup(repository.close)
+        app, _character = make_app(repository=repository)
+
+        # The deterministic interleave: the guard read answers against the
+        # pre-erase state, the real erase commits before the insert statement
+        # runs, and the store must still refuse the row.
+        original = repository._user_erased_since
+        self.addCleanup(setattr, repository, "_user_erased_since", original)
+        fired = {"done": False}
+
+        def stale_guard(user_id, created_at):
+            answer = original(user_id, created_at)
+            if not fired["done"]:
+                fired["done"] = True
+                status, _ = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+                self.assertEqual(status, 200)
+            return answer
+
+        repository._user_erased_since = stale_guard
+
+        trace = TraceCollector(
+            repository,
+            turn_id="mcp:" + new_trace_id(),
+            trace_id=new_trace_id(),
+            tenant_id="default",
+            user_id="u1",
+            conversation_id=None,
+            turn=0,
+            metrics=app.metrics,
+            clock=app.now,
+            root_name="mcp.request",
+        )
+        with trace.span("tool.call", {"tool.argument_preview": self.TEXT}):
+            pass
+
+        record = trace.finish()
+
+        # The interleave has to have happened, or this test proves nothing.
+        self.assertTrue(fired["done"])
+        self.assertIsNone(record)
+        self.assertEqual(repository.list_turn_traces(user_id="u1"), [])
+
+        status, export = app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))
+
+
 class TraceGuardFailureTests(unittest.TestCase):
     """#593: a failing collector is logged, fails closed, never masks settle."""
 
