@@ -12,6 +12,10 @@ record.
   rollback of conversation A leaves conversation B of the same owner intact;
   a forked child branch keeps the turn-only rule. ADR 0016 records why `main`
   stays the branch id and what readers see.
+- **Memory provenance stops publishing a field it cannot fill (#536)**:
+  `GET /v1/memories/{id}/provenance` and `lares memory why` no longer carry
+  `fixture_digest`; no writer ever stamped it, so it was always null. The
+  OpenAPI description and generated references now match the response.
 
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
