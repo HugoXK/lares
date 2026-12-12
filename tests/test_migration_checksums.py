@@ -110,8 +110,13 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[25]["checksum"],
             "e164dacf38d93617bd853bef783d1d836fe86ec918b64ce60c9368ef2442bc1a",
         )
+        # v27 (#46): the append-only media review chain.
+        self.assertEqual(
+            rows[26]["checksum"],
+            "4308ede79826c53ded9ac3c28241eb0a72a01736885e3a5dc08f06d0f01e2265",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 26)
+        self.assertEqual(SCHEMA_VERSION, 27)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

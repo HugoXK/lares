@@ -59,6 +59,9 @@ ERASE_COVERED: Dict[str, str] = {
     # row deletes the media. Selection is the uploader's ``user_id``, not the
     # tenant, so a tenant's other members keep their own uploads.
     "media_assets": "media_assets",
+    # #46: a decision is about the uploader's asset. Erase removes the chain
+    # before the asset it points at; the reviewer is staff, not the subject.
+    "media_reviews": "media_reviews",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -165,6 +168,10 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "media_assets": (
         "raw image/audio bytes and their moderation decision; erase deletes "
         "them, but the JSON envelope does not carry binary payloads (#46)"
+    ),
+    "media_reviews": (
+        "review decisions reference the asset; the asset and its chain are "
+        "erased together, and the owner reads them through the audit CLI (#46)"
     ),
     # #234: counters and lease slots carry no subject content to return.
     "rate_limit_buckets": (
@@ -290,6 +297,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "media_assets": (
         "media_assets: erase deletes the bytes and the decision chain; the JSON "
         "envelope does not carry binary payloads (#46)"
+    ),
+    "media_reviews": (
+        "media_reviews: erase deletes the chain with the asset; decisions are "
+        "audit evidence, retrievable through ``lares audit media`` (#46)"
     ),
     "embeddings": "carried by memory_embeddings: derived from the exported memories themselves",
     "messages": "carried by conversations: every conversation embeds its messages",

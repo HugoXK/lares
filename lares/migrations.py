@@ -740,6 +740,42 @@ POSTGRES_V26_MEDIA = (
     "CREATE INDEX IF NOT EXISTS idx_media_assets_retention "
     "ON media_assets(tenant_id, retention_until)",
 )
+# #46 (P43): the review chain. A decision is append-only: the asset row keeps
+# the current state, and this table keeps who decided what, when, and why, so
+# ``lares audit media --asset`` can reconstruct the path without mutating the
+# evidence. ``decision_id`` is the audit handle; ``tenant_id`` keeps a queue
+# query inside one tenant even when two tenants store the same digest.
+MIGRATION_V27_MEDIA_REVIEWS = """
+CREATE TABLE IF NOT EXISTS media_reviews (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    queue TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    decision_id TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_media_reviews_queue
+    ON media_reviews(tenant_id, queue, state, created_at);
+CREATE INDEX IF NOT EXISTS idx_media_reviews_asset
+    ON media_reviews(tenant_id, asset_id, created_at);
+"""
+POSTGRES_V27_MEDIA_REVIEWS = (
+    "CREATE TABLE IF NOT EXISTS media_reviews ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, asset_id TEXT NOT NULL, "
+    "queue TEXT NOT NULL, state TEXT NOT NULL, reviewer TEXT NOT NULL, "
+    "decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', "
+    "decision_id TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL, "
+    "decided_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_media_reviews_queue "
+    "ON media_reviews(tenant_id, queue, state, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_media_reviews_asset "
+    "ON media_reviews(tenant_id, asset_id, created_at)",
+)
 # Postgres can move a primary key in place, so it keeps one table: add the
 # column, derive the tenant with the same join the SQLite script uses, then
 # swap the constraint. Every statement is replay-safe.
@@ -1571,7 +1607,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1728,6 +1764,12 @@ STEPS: Tuple[Migration, ...] = (
         "media quarantine store",
         (MIGRATION_V26_MEDIA,),
         POSTGRES_V26_MEDIA,
+    ),
+    Migration(
+        27,
+        "media review chain",
+        (MIGRATION_V27_MEDIA_REVIEWS,),
+        POSTGRES_V27_MEDIA_REVIEWS,
     ),
 )
 
