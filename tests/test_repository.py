@@ -2277,7 +2277,92 @@ class ShareContract:
         self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
 
 
-class InMemoryRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
+class SceneContract:
+    """P30a (#33): scenes, asserted for every adapter."""
+
+    def scene_fixture(self, tenant_id="t1"):
+        self.repo.save_character(
+            {
+                "id": "lar_1",
+                "name": "Aurelia",
+                "card": {"name": "Aurelia"},
+                "created_at": 1.0,
+                "tenant_id": tenant_id,
+            }
+        )
+        self.repo.save_conversation(
+            {
+                "id": "conv_1",
+                "character_id": "lar_1",
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 0,
+                "created_at": 10.0,
+                "tenant_id": tenant_id,
+            }
+        )
+        return self.repo.save_scene(
+            {
+                "id": "scene_1",
+                "conversation_id": "conv_1",
+                "world_id": "world_1",
+                "turn_policy": "round_robin",
+                "created_at": 20.0,
+            }
+        )
+
+    def test_scene_round_trip_and_tenant_isolation(self):
+        scene = self.scene_fixture()
+        self.assertEqual(
+            (scene["id"], scene["world_id"], scene["turn_policy"]),
+            ("scene_1", "world_1", "round_robin"),
+        )
+        self.assertEqual(
+            self.repo.get_scene("scene_1", tenant_id="t1")["turn_policy"],
+            "round_robin",
+        )
+        self.assertIsNone(self.repo.get_scene("scene_1", tenant_id="t2"))
+        self.assertIsNone(self.repo.get_scene("scene_missing"))
+        self.assertEqual(
+            [row["id"] for row in self.repo.list_scenes(tenant_id="t1")],
+            ["scene_1"],
+        )
+        self.assertEqual(self.repo.list_scenes(tenant_id="t2"), [])
+        self.assertEqual(self.repo.list_scenes(conversation_id="conv_missing"), [])
+
+    def test_unknown_policy_and_missing_conversation_are_typed(self):
+        self.scene_fixture()
+        for scene in (
+            {"id": "scene_bad", "conversation_id": "conv_1", "turn_policy": "director"},
+            {"id": "scene_bad", "conversation_id": "conv_missing"},
+        ):
+            with self.assertRaises(BadRequest):
+                self.repo.save_scene(scene)
+        self.assertIsNone(self.repo.get_scene("scene_bad"))
+
+
+class SceneSchemaTests(unittest.TestCase):
+    """P30a (#33): v26 is forward-only and both bootstraps carry the table."""
+
+    def test_v26_builds_scenes_and_leaves_no_pending_step(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        columns = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA table_info(scenes)")
+        }
+        self.assertEqual(
+            columns,
+            {"id", "conversation_id", "world_id", "turn_policy", "created_at"},
+        )
+        self.assertEqual(repo.pending_migrations(), [])
+        self.assertTrue(
+            any("scenes" in sql for sql in migrations.POSTGRES_MIGRATION_STEPS[26])
+        )
+
+
+class InMemoryRepositoryTests(RepositoryContract, ShareContract, SceneContract, unittest.TestCase):
     def make_repo(self):
         return InMemoryRepository()
 
@@ -2326,7 +2411,7 @@ class InMemoryListMemoriesRaceTests(unittest.TestCase):
         self.assertTrue(any(text.startswith("live ") for text in texts))
 
 
-class SqliteRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
+class SqliteRepositoryTests(RepositoryContract, ShareContract, SceneContract, unittest.TestCase):
     def make_repo(self):
         return SqliteRepository(":memory:")
 
@@ -3167,7 +3252,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "tenant and model keyed embeddings"),
+            (migrations.SCHEMA_VERSION, "multi-character scenes"),
         )
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
@@ -3175,11 +3260,10 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(feature_flags.version, 24)
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 5)
-        self.assertIn(
-            "tenant_id",
-            migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],
-        )
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[25]), 5)
+        self.assertIn("tenant_id", migrations.POSTGRES_MIGRATION_STEPS[25][0])
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 2)
+        self.assertIn("scenes", migrations.POSTGRES_MIGRATION_STEPS[26][1])
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"
         )

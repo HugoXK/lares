@@ -1360,6 +1360,45 @@ def _lore_row(row: Any) -> Dict[str, Any]:
     }
 
 
+# -------------------------------------------------------------------- scenes
+# P30a (#33): a scene is a shared transcript owned by its conversation. The
+# two supported policies are deterministic; utility/director are follow-ups.
+SCENE_TURN_POLICIES = ("round_robin", "user_directed")
+
+
+def _normalise_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one scene and return the adapter-neutral stored shape."""
+
+    for name in ("id", "conversation_id"):
+        value = scene.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise BadRequest(f"{name} must be a non-empty string")
+    policy = str(scene.get("turn_policy") or "round_robin")
+    if policy not in SCENE_TURN_POLICIES:
+        raise BadRequest(f"unknown scene turn policy {policy!r}")
+    world = scene.get("world_id")
+    created = scene.get("created_at")
+    return {
+        "id": scene["id"],
+        "conversation_id": scene["conversation_id"],
+        "world_id": None if world in (None, "") else str(world),
+        "turn_policy": policy,
+        "created_at": time.time() if created is None else float(created),
+    }
+
+
+def _scene_from_row(row: Any) -> Dict[str, Any]:
+    """A SQL row back into the shape ``save_scene`` accepted."""
+
+    return {
+        "id": str(row["id"]),
+        "conversation_id": str(row["conversation_id"]),
+        "world_id": None if row["world_id"] is None else str(row["world_id"]),
+        "turn_policy": str(row["turn_policy"]),
+        "created_at": float(row["created_at"]),
+    }
+
+
 SHARE_GRANTEE_KINDS = ("user", "character")
 
 
@@ -1402,6 +1441,22 @@ class Repository(Protocol):
     def list_conversations(
         self, character_id: Optional[str] = None, tenant_id: Optional[str] = None
     ) -> List[Dict[str, Any]]: ...
+    def save_scene(self, scene: Dict[str, Any]) -> Dict[str, Any]:
+        """Store a scene; its conversation must already exist."""
+
+    def get_scene(
+        self, scene_id: str, *, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """One scene; a supplied tenant that differs reads ``None``."""
+
+    def list_scenes(
+        self,
+        *,
+        conversation_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Scenes oldest first, optionally by conversation and tenant."""
+
     def append_message(self, message: Dict[str, Any]) -> None: ...
     def append_message_if_conversation_exists(
         self, message: Dict[str, Any]
@@ -1924,6 +1979,7 @@ class InMemoryRepository:
     def __init__(self) -> None:
         self.characters: Dict[str, Dict[str, Any]] = {}
         self.conversations: Dict[str, Dict[str, Any]] = {}
+        self.scenes: Dict[str, Dict[str, Any]] = {}
         self.messages: Dict[str, List[Dict[str, Any]]] = {}
         self.memories: Dict[str, Memory] = {}
         # (tenant, memory, kind, grantee) -> share row; a revoked row stays
@@ -2060,6 +2116,50 @@ class InMemoryRepository:
             copy.deepcopy(value)
             for value in sorted(values, key=lambda item: item["created_at"])
         ]
+
+    def save_scene(self, scene: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalise_scene(scene)
+        if self.get_conversation(value["conversation_id"]) is None:
+            raise BadRequest("scene conversation does not exist")
+        self.scenes[value["id"]] = value
+        return copy.deepcopy(value)
+
+    def get_scene(
+        self, scene_id: str, *, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        scene = self.scenes.get(str(scene_id))
+        if scene is None:
+            return None
+        if tenant_id is not None:
+            conversation = self.conversations.get(scene["conversation_id"]) or {}
+            if conversation.get("tenant_id", "default") != tenant_id:
+                return None
+        return copy.deepcopy(scene)
+
+    def list_scenes(
+        self,
+        *,
+        conversation_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        values = [dict(scene) for scene in self.scenes.values()]
+        if conversation_id is not None:
+            values = [
+                value
+                for value in values
+                if value["conversation_id"] == conversation_id
+            ]
+        if tenant_id is not None:
+            values = [
+                value
+                for value in values
+                if (self.conversations.get(value["conversation_id"]) or {}).get(
+                    "tenant_id", "default"
+                )
+                == tenant_id
+            ]
+        values.sort(key=lambda value: (value["created_at"], value["id"]))
+        return values
 
     def append_message(self, message: Dict[str, Any]) -> None:
         self.messages.setdefault(message["conversation_id"], []).append(
@@ -3928,6 +4028,16 @@ class InMemoryRepository:
             for conversation_id, conversation in self.conversations.copy().items()
             if conversation.get("user_id") == user_id
         ]
+        # P30a (#33): a scene belongs to its conversation, so it is selected
+        # through the conversation ids the erase is about to remove.
+        scene_ids = [
+            scene_id
+            for scene_id, scene in self.scenes.copy().items()
+            if scene["conversation_id"] in conversation_ids
+        ]
+        for scene_id in scene_ids:
+            del self.scenes[scene_id]
+        erased["scenes"] = len(scene_ids)
 
         memory_ids = [
             memory_id
@@ -5070,6 +5180,65 @@ class SqliteRepository:
             params,
         )
         return [self._conversation_from_row(row) for row in rows]
+
+    def save_scene(self, scene: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalise_scene(scene)
+        if self.get_conversation(value["conversation_id"]) is None:
+            raise BadRequest("scene conversation does not exist")
+        self._execute(
+            "INSERT INTO scenes (id, conversation_id, world_id, turn_policy, "
+            "created_at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT (id) DO UPDATE SET "
+            "conversation_id = excluded.conversation_id, "
+            "world_id = excluded.world_id, "
+            "turn_policy = excluded.turn_policy, "
+            "created_at = excluded.created_at",
+            (
+                value["id"],
+                value["conversation_id"],
+                value["world_id"],
+                value["turn_policy"],
+                value["created_at"],
+            ),
+        )
+        return value
+
+    def get_scene(
+        self, scene_id: str, *, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone("SELECT * FROM scenes WHERE id = ?", (scene_id,))
+        else:
+            row = self._fetchone(
+                "SELECT s.* FROM scenes s JOIN conversations c "
+                "ON c.id = s.conversation_id WHERE s.id = ? AND c.tenant_id = ?",
+                (scene_id, tenant_id),
+            )
+        return None if row is None else _scene_from_row(row)
+
+    def list_scenes(
+        self,
+        *,
+        conversation_id: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if conversation_id is not None:
+            clauses.append("s.conversation_id = ?")
+            params.append(conversation_id)
+        if tenant_id is not None:
+            clauses.append("c.tenant_id = ?")
+            params.append(tenant_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT s.* FROM scenes s JOIN conversations c "
+            "ON c.id = s.conversation_id"
+            + where
+            + " ORDER BY s.created_at, s.id",
+            params,
+        )
+        return [_scene_from_row(row) for row in rows]
 
     def append_message(self, message: Dict[str, Any]) -> None:
         self._execute(
@@ -8134,6 +8303,12 @@ class SqliteRepository:
                 "DELETE FROM stream_frames WHERE EXISTS ("
                 "SELECT 1 FROM conversations c WHERE c.user_id = ? AND "
                 "substr(stream_frames.turn_id, 1, length(c.id) + 1) = c.id || ':')",
+                (user_id,),
+            ),
+            (
+                "scenes",
+                "DELETE FROM scenes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id,),
             ),
             (
