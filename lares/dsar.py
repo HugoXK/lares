@@ -37,6 +37,8 @@ ERASE_COVERED: Dict[str, str] = {
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",
     "proactive_prefs": "proactive_prefs",
+    # #34 / P31a: the policy ledger shares the proactive erase class.
+    "proactive_decisions": "proactive", "proactive_outcomes": "proactive",
     "webhook_events": "webhook_events",
     # #53: deliveries made for the subject's events are selected by the same
     # event ownership predicate and deleted with those events.
@@ -205,6 +207,8 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "are control state rather than conversation content, so export omits "
         "them until `/v1/proactive/why` can name them (#38 P35a-3)"
     ),
+    "proactive_decisions": "policy decision telemetry: erase removes it, no export section in P31a (#34)",
+    "proactive_outcomes": "policy outcome telemetry: erase removes it with its decision, no export section in P31a (#34)",
     "characters": (
         "tenant-owned persona definition; no user linkage, so there is nothing "
         "to return for one subject"

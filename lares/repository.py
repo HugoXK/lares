@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    Mapping,
     Optional,
     Protocol,
     Sequence,
@@ -714,6 +715,123 @@ def _normalize_proactive_prefs(record: Dict[str, Any]) -> Dict[str, Any]:
         "snooze_until": timestamps["snooze_until"],
         "last_feedback": feedback,
     }
+
+
+# #34 / P31a: the decision/outcome ledger. The fixed-rule policy records the
+# action it chose with propensity 1.0; reward weights are configuration and their
+# version travels with every report so a stored estimate is explainable.
+PROACTIVE_OUTCOMES = ("reply", "ignore", "mute", "unsubscribe")
+PROACTIVE_REWARD_WEIGHTS = {"reply": 1.0, "ignore": 0.0, "mute": -3.0,
+                            "unsubscribe": -10.0}
+
+def proactive_reward_config() -> Tuple[Dict[str, float], int]:
+    """Reward weights and their version, overridable from the environment."""
+    weights = dict(PROACTIVE_REWARD_WEIGHTS)
+    raw = os.getenv("LARES_PROACTIVE_REWARD_WEIGHTS")
+    if raw:
+        try:
+            weights.update({str(k): float(v) for k, v in json.loads(raw).items()})
+        except (AttributeError, TypeError, ValueError) as error:
+            raise BadRequest(f"invalid LARES_PROACTIVE_REWARD_WEIGHTS: {error}")
+    try:
+        return weights, int(os.getenv("LARES_PROACTIVE_REWARD_VERSION", "1"))
+    except ValueError:
+        raise BadRequest("LARES_PROACTIVE_REWARD_VERSION must be an integer")
+
+
+def _normalize_proactive_decision(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one logged decision; the policy layer owns the numbers."""
+    allowed = {"id", "tenant_id", "user_id", "character_id", "context_json",
+               "utility", "action", "propensity", "model_version", "created_at"}
+    if not isinstance(record, dict) or set(record) - allowed:
+        raise BadRequest("invalid proactive decision fields")
+    if any(not str(record.get(name) or "").strip()
+           for name in ("user_id", "character_id", "action")):
+        raise BadRequest("proactive decision needs user_id, character_id and action")
+    context = record.get("context_json", {})
+    if not isinstance(context, dict):
+        raise BadRequest("proactive decision context_json must be an object")
+    try:
+        utility = float(record.get("utility", 0.0))
+        propensity = float(record.get("propensity", 1.0))
+        created_at = float(record.get("created_at", time.time()))
+    except (TypeError, ValueError):
+        raise BadRequest("proactive decision numbers must be numeric")
+    if not (math.isfinite(utility) and math.isfinite(created_at) and 0 < propensity <= 1):
+        raise BadRequest("proactive decision needs finite numbers and 0 < propensity <= 1")
+    return {"id": str(record.get("id") or "pd_" + uuid.uuid4().hex[:16]),
+            "tenant_id": str(record.get("tenant_id") or "default"),
+            "user_id": str(record["user_id"]), "character_id": str(record["character_id"]),
+            "context_json": copy.deepcopy(context), "utility": utility,
+            "action": str(record["action"]), "propensity": propensity,
+            "model_version": str(record.get("model_version") or "rules-v1"),
+            "created_at": created_at}
+
+
+def _normalize_proactive_outcome(
+    decision_id: Any, outcome: Any, latency: Any, created_at: Any
+) -> Dict[str, Any]:
+    # The acceptance script passes the logged object as well as its id.
+    if isinstance(decision_id, dict):
+        decision_id = decision_id.get("id")
+    if not str(decision_id or "").strip() or outcome not in PROACTIVE_OUTCOMES:
+        raise BadRequest("proactive outcome needs a decision id and reply|ignore|mute|unsubscribe")
+    try:
+        latency_value = None if latency is None else float(latency)
+        created = float(created_at if created_at is not None else time.time())
+    except (TypeError, ValueError):
+        raise BadRequest("proactive outcome latency and created_at must be numbers")
+    if (latency_value is not None and (latency_value < 0 or not math.isfinite(latency_value))) \
+            or not math.isfinite(created):
+        raise BadRequest("proactive outcome latency must be non-negative and finite")
+    return {"decision_id": str(decision_id), "outcome": str(outcome),
+            "latency": latency_value, "created_at": created}
+
+
+def _proactive_ips_report(
+    decisions: Sequence[Dict[str, Any]], outcomes: Mapping[str, Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Realised rates and the IPS estimate over decisions that have an outcome."""
+    weights, version = proactive_reward_config()
+    counts = {name: 0 for name in PROACTIVE_OUTCOMES}
+    rewards: List[float] = []
+    for decision in decisions:
+        outcome = outcomes.get(str(decision["id"]))
+        if outcome is not None:
+            counts[outcome["outcome"]] += 1
+            rewards.append(weights[outcome["outcome"]] / float(decision["propensity"]))
+    decided = len(rewards)
+    ips = sum(rewards) / decided if decided else 0.0
+    half = 0.0
+    if decided > 1:
+        variance = sum((value - ips) ** 2 for value in rewards) / (decided - 1)
+        half = 1.96 * math.sqrt(variance / decided)
+    return {"decisions": len(decisions), "decided": decided,
+            "pending": len(decisions) - decided,
+            "outcome_rate": counts["reply"] / decided if decided else 0.0,
+            "ips": ips, "ips_ci": (ips - half, ips + half),
+            "weights_version": version, "outcomes": counts}
+
+
+def _proactive_ledger_record(event: Dict[str, Any], tenant_id: str) -> Dict[str, Any]:
+    """Derive one ledger row from the decision event the service already writes."""
+    decision, payload = event.get("decision") or {}, event.get("payload") or {}
+    selected = decision.get("selected") or []
+    kind = str(payload.get("kind") or (selected[0].get("kind") if selected else "") or "none")
+    utilities = {row.get("kind"): row.get("utility")
+                 for row in decision.get("utilities") or [] if isinstance(row, dict)}
+    utility = utilities.get(kind)
+    if utility is None:
+        known = [float(value) for value in utilities.values() if value is not None]
+        utility = max(known) if known else 0.0
+    return {"id": str(event["id"]), "tenant_id": str(tenant_id),
+            "user_id": str(event["user_id"]), "character_id": str(event["character_id"]),
+            "context_json": {"candidates": payload.get("candidates"),
+                             "reason_code": payload.get("reason_code"),
+                             "restraint": payload.get("restraint_outcomes")},
+            "utility": utility, "action": kind, "propensity": 1.0,
+            "model_version": "rules-v1",
+            "created_at": float(event.get("created_at") or time.time())}
 
 
 def _memory_pattern_key(value: Dict[str, Any]) -> Tuple[str, str, str]:
@@ -1607,6 +1725,16 @@ class Repository(Protocol):
         self, *, tenant_id: str, user_id: str
     ) -> Optional[Dict[str, Any]]: ...
     def save_proactive_prefs(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def log_proactive_decision(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_proactive_decision(self, decision_id: str) -> Optional[Dict[str, Any]]: ...
+    def record_proactive_outcome(
+        self, decision_id: str, *, outcome: str,
+        latency: Optional[float] = None, created_at: Optional[float] = None,
+    ) -> Dict[str, Any]: ...
+    def proactive_ips_report(
+        self, since: float = 0.0, until: Optional[float] = None,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
     def merge_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -1956,6 +2084,8 @@ class InMemoryRepository:
         self.usage_records: List[Dict[str, Any]] = []
         self.model_prices: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.proactive_prefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.proactive_decisions: Dict[str, Dict[str, Any]] = {}
+        self.proactive_outcomes: Dict[str, Dict[str, Any]] = {}
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
         # #625: (tenant, turn, seq) -> frame. Every stored seq carries a
@@ -2497,8 +2627,15 @@ class InMemoryRepository:
         return [copy.deepcopy(event) for event in values[-limit:]][::-1]
 
     def append_proactive(self, event: Dict[str, Any]) -> None:
+        stored = _identified(event, "pro_")
         with self._list_lock:
-            self.proactive.append(_identified(event, "pro_"))
+            self.proactive.append(stored)
+        if stored.get("kind") == "decision" and stored.get("user_id") \
+                and stored.get("character_id"):
+            character = self.get_character(str(stored["character_id"]))
+            self.log_proactive_decision(_proactive_ledger_record(
+                stored, str((character or {}).get("tenant_id") or "default")
+            ))
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         if limit <= 0:
@@ -2670,6 +2807,47 @@ class InMemoryRepository:
         value = _normalize_proactive_prefs(record)
         self.proactive_prefs[(value["tenant_id"], value["user_id"])] = value
         return copy.deepcopy(value)
+
+    def log_proactive_decision(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_proactive_decision(record)
+        with self._list_lock:
+            existing = self.proactive_decisions.get(value["id"])
+            if existing is not None and existing != value:
+                raise BadRequest(f"proactive decision {value['id']} already exists")
+            self.proactive_decisions[value["id"]] = value
+        return copy.deepcopy(value)
+
+    def get_proactive_decision(self, decision_id: str) -> Optional[Dict[str, Any]]:
+        decision_id = decision_id.get("id") if isinstance(decision_id, dict) else decision_id
+        with self._list_lock:
+            value = self.proactive_decisions.get(str(decision_id))
+        return copy.deepcopy(value) if value is not None else None
+
+    def record_proactive_outcome(self, decision_id: str, *, outcome: str,
+                                 latency: Optional[float] = None,
+                                 created_at: Optional[float] = None) -> Dict[str, Any]:
+        value = _normalize_proactive_outcome(decision_id, outcome, latency, created_at)
+        with self._list_lock:
+            if value["decision_id"] not in self.proactive_decisions:
+                raise BadRequest(f"unknown proactive decision: {value['decision_id']}")
+            existing = self.proactive_outcomes.get(value["decision_id"])
+            if existing is not None:
+                if (existing["outcome"], existing["latency"]) != (value["outcome"], value["latency"]):
+                    raise BadRequest("proactive outcome already recorded")
+                return copy.deepcopy(existing)
+            self.proactive_outcomes[value["decision_id"]] = value
+        return copy.deepcopy(value)
+
+    def proactive_ips_report(self, since: float = 0.0, until: Optional[float] = None,
+                             tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        with self._list_lock:
+            decisions = [copy.deepcopy(row) for row in self.proactive_decisions.values()
+                         if float(row["created_at"]) >= float(since)
+                         and (until is None or float(row["created_at"]) <= float(until))
+                         and (tenant_id is None or row["tenant_id"] == str(tenant_id))]
+            outcomes = {row["decision_id"]: {"outcome": row["outcome"]}
+                        for row in self.proactive_outcomes.values()}
+        return _proactive_ips_report(decisions, outcomes)
 
     def save_memory_pattern(self, record: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_memory_pattern(record)
@@ -4162,7 +4340,12 @@ class InMemoryRepository:
             ]
             for index in reversed(removed):
                 del self.proactive[index]
-            erased["proactive"] = len(removed)
+            ledger_ids = [decision_id for decision_id, row
+                          in self.proactive_decisions.items() if row.get("user_id") == user_id]
+            for decision_id in ledger_ids:
+                del self.proactive_decisions[decision_id]
+                self.proactive_outcomes.pop(decision_id, None)
+            erased["proactive"] = len(removed) + len(ledger_ids)
 
         with self._list_lock:
             pattern_ids = [
@@ -5802,20 +5985,29 @@ class SqliteRepository:
 
     # -------------------------------------------------------------- proactive
     def append_proactive(self, event: Dict[str, Any]) -> None:
+        created_at = float(event.get("created_at", time.time()))
+        event_id = event.get("id") or ("pro_" + uuid.uuid4().hex[:16])
         self._execute(
             "INSERT OR REPLACE INTO proactive_events "
             "(id, character_id, user_id, kind, payload, decision, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
-                event.get("id") or ("pro_" + uuid.uuid4().hex[:16]),
+                event_id,
                 event["character_id"],
                 event["user_id"],
                 event["kind"],
                 json.dumps(event.get("payload", {}), ensure_ascii=False),
                 json.dumps(event.get("decision", {}), ensure_ascii=False),
-                float(event.get("created_at", time.time())),
+                created_at,
             ),
         )
+        if event.get("kind") == "decision" and event.get("user_id") \
+                and event.get("character_id"):
+            character = self.get_character(str(event["character_id"]))
+            stored = dict(event, id=event_id, created_at=created_at)
+            self.log_proactive_decision(_proactive_ledger_record(
+                stored, str((character or {}).get("tenant_id") or "default")
+            ))
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         rows = self._fetchall(
@@ -6208,6 +6400,79 @@ class SqliteRepository:
             ),
         )
         return value
+
+    def log_proactive_decision(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_proactive_decision(record)
+        self._execute(
+            "INSERT INTO proactive_decisions (id, tenant_id, user_id, character_id, "
+            "context_json, utility, action, propensity, model_version, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            (value["id"], value["tenant_id"], value["user_id"], value["character_id"],
+             json.dumps(value["context_json"], sort_keys=True, separators=(",", ":")),
+             value["utility"], value["action"], value["propensity"],
+             value["model_version"], value["created_at"]),
+        )
+        if self.get_proactive_decision(value["id"]) != value:
+            raise BadRequest(f"proactive decision {value['id']} already exists")
+        return value
+
+    def get_proactive_decision(self, decision_id: str) -> Optional[Dict[str, Any]]:
+        decision_id = decision_id.get("id") if isinstance(decision_id, dict) else decision_id
+        row = self._fetchone("SELECT * FROM proactive_decisions WHERE id = ?",
+                             (str(decision_id),))
+        if row is None:
+            return None
+        try:
+            context = json.loads(row["context_json"] or "{}")
+        except (TypeError, ValueError):
+            context = {}
+        return {"id": row["id"], "tenant_id": row["tenant_id"],
+                "user_id": row["user_id"], "character_id": row["character_id"],
+                "context_json": context if isinstance(context, dict) else {},
+                "utility": float(row["utility"]), "action": row["action"],
+                "propensity": float(row["propensity"]),
+                "model_version": row["model_version"],
+                "created_at": float(row["created_at"])}
+
+    def record_proactive_outcome(self, decision_id: str, *, outcome: str,
+                                 latency: Optional[float] = None,
+                                 created_at: Optional[float] = None) -> Dict[str, Any]:
+        value = _normalize_proactive_outcome(decision_id, outcome, latency, created_at)
+        if self.get_proactive_decision(value["decision_id"]) is None:
+            raise BadRequest(f"unknown proactive decision: {value['decision_id']}")
+        self._execute(
+            "INSERT INTO proactive_outcomes (decision_id, outcome, latency, created_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(decision_id) DO NOTHING",
+            (value["decision_id"], value["outcome"], value["latency"], value["created_at"]),
+        )
+        row = self._fetchone("SELECT * FROM proactive_outcomes WHERE decision_id = ?",
+                             (value["decision_id"],))
+        stored = {"decision_id": row["decision_id"], "outcome": row["outcome"],
+                  "latency": float(row["latency"]) if row["latency"] is not None else None,
+                  "created_at": float(row["created_at"])}
+        if (stored["outcome"], stored["latency"]) != (value["outcome"], value["latency"]):
+            raise BadRequest("proactive outcome already recorded")
+        return stored
+
+    def proactive_ips_report(self, since: float = 0.0, until: Optional[float] = None,
+                             tenant_id: Optional[str] = None) -> Dict[str, Any]:
+        sql = ("SELECT d.id, d.propensity, o.outcome FROM proactive_decisions d "
+               "LEFT JOIN proactive_outcomes o ON o.decision_id = d.id "
+               "WHERE d.created_at >= ?")
+        params: List[Any] = [float(since)]
+        if until is not None:
+            sql += " AND d.created_at <= ?"
+            params.append(float(until))
+        if tenant_id is not None:
+            sql += " AND d.tenant_id = ?"
+            params.append(str(tenant_id))
+        sql += " ORDER BY d.created_at, d.id"
+        decisions, outcomes = [], {}
+        for row in self._fetchall(sql, tuple(params)):
+            decisions.append({"id": row["id"], "propensity": float(row["propensity"])})
+            if row["outcome"] is not None:
+                outcomes[row["id"]] = {"outcome": row["outcome"]}
+        return _proactive_ips_report(decisions, outcomes)
 
     @staticmethod
     def _memory_pattern_row(row: Any) -> Dict[str, Any]:
@@ -8192,6 +8457,17 @@ class SqliteRepository:
             ),
             (
                 "proactive",
+                "DELETE FROM proactive_outcomes WHERE decision_id IN "
+                "(SELECT id FROM proactive_decisions WHERE user_id = ?)",
+                (user_id,),
+            ),
+            (
+                "proactive",
+                "DELETE FROM proactive_decisions WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "proactive",
                 "DELETE FROM proactive_events WHERE user_id = ?",
                 (user_id,),
             ),
@@ -8217,7 +8493,7 @@ class SqliteRepository:
                 ]
                 for name, sql, params in statements:
                     cursor = self._connection.execute(sql, params)
-                    erased[name] = max(0, cursor.rowcount)
+                    erased[name] = erased.get(name, 0) + max(0, cursor.rowcount)
                 entries = []
                 for row in self._connection.execute(
                     "SELECT key, response FROM idempotency_keys"

@@ -52,6 +52,7 @@ from .repository import (
     _outbox_list_tenant,
     _outbox_since,
     _outbox_tenant,
+    _proactive_ledger_record,
     _usage_bucket,
     aging_sql_params,
     encode_stream_frame_payload,
@@ -400,7 +401,7 @@ TRUNCATE_TABLES = (
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
     "queue_tenants, lore_entries, memory_shares, leases, feature_flags, "
-    "stream_frames"
+    "stream_frames, proactive_decisions, proactive_outcomes"
 )
 
 
@@ -1634,20 +1635,26 @@ class PostgresRepository(SqliteRepository):
 
     # -------------------------------------------------------------- proactive
     def append_proactive(self, event: Dict[str, Any]) -> None:
+        created_at = float(event.get("created_at", time.time()))
+        event_id = event.get("id") or ("pro_" + uuid.uuid4().hex[:16])
         self._upsert(
             "proactive_events",
             ("id", "character_id", "user_id", "kind", "payload", "decision", "created_at"),
             "id",
             (
-                event.get("id") or ("pro_" + uuid.uuid4().hex[:16]),
+                event_id,
                 event["character_id"],
                 event["user_id"],
                 event["kind"],
                 json.dumps(event.get("payload", {}), ensure_ascii=False),
                 json.dumps(event.get("decision", {}), ensure_ascii=False),
-                float(event.get("created_at", time.time())),
+                created_at,
             ),
         )
+        if event.get("kind") == "decision" and event.get("user_id") and event.get("character_id"):
+            tenant = (self.get_character(str(event["character_id"])) or {}).get("tenant_id")
+            self.log_proactive_decision(_proactive_ledger_record(
+                dict(event, id=event_id, created_at=created_at), str(tenant or "default")))
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         if limit <= 0:
@@ -3107,6 +3114,17 @@ class PostgresRepository(SqliteRepository):
             ),
             (
                 "proactive",
+                "DELETE FROM proactive_outcomes WHERE decision_id IN "
+                "(SELECT id FROM proactive_decisions WHERE user_id = %s)",
+                (user_id,),
+            ),
+            (
+                "proactive",
+                "DELETE FROM proactive_decisions WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
+                "proactive",
                 "DELETE FROM proactive_events WHERE user_id = %s",
                 (user_id,),
             ),
@@ -3132,7 +3150,7 @@ class PostgresRepository(SqliteRepository):
                     message_ids = [row["id"] for row in cursor.fetchall()]
                     for name, sql, params in statements:
                         cursor.execute(sql, params)
-                        erased[name] = max(0, cursor.rowcount)
+                        erased[name] = erased.get(name, 0) + max(0, cursor.rowcount)
                     cursor.execute("SELECT key, response FROM idempotency_keys")
                     entries = []
                     for row in cursor.fetchall():
