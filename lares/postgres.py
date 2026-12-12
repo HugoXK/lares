@@ -390,6 +390,17 @@ POSTGRES_SCHEMA = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_stream_frames_created "
     "ON stream_frames(created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS proactive_deliveries (
+        id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL, character_id TEXT NOT NULL, channel TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL, attempts INTEGER NOT NULL,
+        last_error TEXT, created_at DOUBLE PRECISION NOT NULL,
+        delivered_at DOUBLE PRECISION
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_tenant "
+    "ON proactive_deliveries(tenant_id, created_at)",
 ]
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
@@ -399,8 +410,8 @@ TRUNCATE_TABLES = (
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
-    "queue_tenants, lore_entries, memory_shares, leases, feature_flags, "
-    "stream_frames"
+    "queue_tenants, lore_entries, memory_shares, proactive_deliveries, leases, "
+    "feature_flags, stream_frames"
 )
 
 
