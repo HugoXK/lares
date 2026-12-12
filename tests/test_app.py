@@ -298,6 +298,78 @@ class AppTests(unittest.TestCase):
         self.assertEqual(len(child_active), 1)
         self.assertEqual(child_active[0]["kind"], "preference")
 
+    def _branch_texts(self, branch, owner):
+        return [
+            memory.text
+            for memory in self.app.repo.list_memories(
+                self.character["id"], branch
+            )
+            if memory.meta.get("user_id") == owner
+        ]
+
+    def test_rollback_keeps_another_owners_memory_on_the_shared_branch(self):
+        # #621: every conversation starts on branch ``main``, so a rollback
+        # filtered by branch alone would tombstone u2's private relic too.
+        other = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u2"}
+        )
+        self.app.post_message(self.conversation["id"], {"text": "I prefer tea."})
+        self.app.post_message(other["id"], {"text": "My private diary says rain."})
+
+        self.app.rollback_conversation(self.conversation["id"], {"to_turn": 0})
+
+        self.assertTrue(
+            any("private diary" in text for text in self._branch_texts("main", "u2"))
+        )
+        self.assertFalse(
+            any(
+                "tea" in text
+                for text in self._branch_texts("main", self.conversation["user_id"])
+            )
+        )
+
+    def test_rollback_does_not_reach_the_same_owners_second_conversation(self):
+        # #621: both conversations are on ``main`` and share an owner, so a
+        # turn-only filter would tombstone B's turn 1 when A rolls back to 0.
+        second = self.app.create_conversation(
+            {"character_id": self.character["id"]}
+        )
+        self.app.post_message(self.conversation["id"], {"text": "I prefer tea."})
+        self.app.post_message(second["id"], {"text": "My diary says lilac."})
+
+        result = self.app.rollback_conversation(
+            self.conversation["id"], {"to_turn": 0}
+        )
+
+        self.assertEqual(len(result["rolled_back"]), 1)
+        remaining = [
+            memory.text
+            for memory in self.app.repo.list_memories(
+                self.character["id"], "main"
+            )
+        ]
+        self.assertTrue(any("lilac" in text for text in remaining))
+        self.assertFalse(any("tea" in text for text in remaining))
+
+    def test_branch_copies_only_the_parent_owners_memory(self):
+        other = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u2"}
+        )
+        self.app.post_message(self.conversation["id"], {"text": "I prefer tea."})
+        self.app.post_message(other["id"], {"text": "My private diary says rain."})
+
+        child = self.app.branch_conversation(self.conversation["id"], {})
+        parent = self._branch_texts("main", self.conversation["user_id"])
+        cloned = [
+            memory.text
+            for memory in self.app.repo.list_memories(
+                self.character["id"], child["branch_id"]
+            )
+        ]
+
+        self.assertEqual(sorted(cloned), sorted(parent))
+        self.assertFalse(any("private diary" in text for text in cloned))
+
     def test_regenerate_replaces_last_assistant(self):
         first = self.app.post_message(
             self.conversation["id"], {"text": "I prefer tea."}
