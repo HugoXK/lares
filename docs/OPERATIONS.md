@@ -1206,11 +1206,18 @@ usage rows.
 `turn_records` (schema v26) is the replay store behind #56: one row per settled
 turn holding the exact prompt and output, hashes over the stored (possibly
 redacted) text, and the retrieval, parameter, tool-call and usage snapshots.
-Pruning shares the same `LARES_RETENTION_DAYS` pass (`records_pruned` in the
-maintenance report). DSAR erase removes the subject's rows; export omits them
-on purpose, because they derive from the exported messages and a prompt can
-quote a shared relic the subject does not own. The replay commands land in a
-follow-up slice.
+Finalisation writes it from the prompt the leaf gateway actually assembled, so
+history and budget-dropped sections are captured as sent; tracing being off
+does not disable it. The prompt is stored as a compact JSON message list, the
+per-turn system canary is replaced with `[canary]` and the row is marked
+`redacted`, and `usage` sums every successful leaf call with the model that
+answered last. Safety replies call no model and write no row. A write failure
+is counted as `lares_turn_record_dropped_total{reason="write_failed"}` and never
+fails the reply. Pruning shares the same `LARES_RETENTION_DAYS` pass
+(`records_pruned` in the maintenance report). DSAR erase removes the subject's
+rows; export omits them on purpose, because they derive from the exported
+messages and a prompt can quote a shared relic the subject does not own. The
+replay commands land in a follow-up slice.
 
 ## Retrieval inspection (P16)
 

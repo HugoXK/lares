@@ -14,8 +14,21 @@ record.
   existing `LARES_RETENTION_DAYS` pass prunes old rows (`records_pruned` in the
   maintenance report). DSAR erase removes the subject's rows; export omits them
   on purpose, because they derive from the exported messages and the prompt can
-  quote a shared relic the subject does not own. Recording on finalisation and
-  the replay CLI land in the follow-up slices.
+  quote a shared relic the subject does not own.
+- **Every settled model turn is now replayable (#56)**: finalisation writes the
+  `turn_records` row from the prompt the leaf actually assembled, so history,
+  budget-dropped sections and relic order are captured byte for byte rather
+  than reconstructed later. The record carries the reply the user saw, the
+  selected relic ids, the request knobs (`temperature`, `max_tokens`, fixture
+  mode when that is the source), and the turn's usage summed over every
+  successful leaf call (a fallback or a continuation therefore adds up). The
+  per-turn system canary is replaced with `[canary]` and the row is marked
+  `redacted`; every other byte stays exact. Recording works with tracing
+  disabled, covers native streaming, the OpenAI-compatible façade and
+  regeneration (an upsert on the turn), and never fails the reply — a write
+  error is counted as `lares_turn_record_dropped_total{reason="write_failed"}`.
+  Safety replies call no model and write no record. The replay CLI lands in the
+  follow-up slice.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,

@@ -250,8 +250,9 @@ def _record_prompt(
     model: str,
     max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
     budget_tokens: Optional[int] = None,
+    params: Optional[Mapping[str, Any]] = None,
 ) -> List[Dict[str, str]]:
-    """Assemble the prompt and publish its digest to the active turn trace."""
+    """Assemble the prompt and publish it to the active turn trace/replay."""
 
     collector = current_collector()
     allocation = None
@@ -263,6 +264,7 @@ def _record_prompt(
         messages = _legacy_messages(
             spec, memories, user_text, history, max_history_chars
         )
+    knobs = dict(params or {})
     if collector is None:
         return messages
     attributes: Dict[str, Any] = {
@@ -284,7 +286,7 @@ def _record_prompt(
             }
         )
     with collector.span("prompt.assemble", attributes):
-        record_prompt(messages)
+        record_prompt(messages, params=knobs, model=model)
     return messages
 
 
@@ -540,6 +542,7 @@ class OpenAICompatibleGateway:
             model=self.model,
             max_history_chars=self.max_history_chars,
             budget_tokens=self.budget_tokens,
+            params={"temperature": self.temperature, "max_tokens": self.max_tokens},
         )
 
     def _request(self, body: Dict[str, Any]) -> urllib.request.Request:
@@ -845,6 +848,7 @@ class FixtureGateway:
             model=self.model,
             max_history_chars=self.max_history_chars,
             budget_tokens=self.budget_tokens,
+            params={"temperature": self.temperature, "fixture_mode": self.mode},
         )
         return ChatRequest(
             model=self.model, messages=messages, temperature=self.temperature
