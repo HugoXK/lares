@@ -68,6 +68,13 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {"LARES_MODEL_MAX_TOKENS": "0"}, clear=False):
             self.assertEqual(Config.from_env().model_max_tokens, 1)
 
+    def test_model_required_flag(self):
+        self.assertFalse(Config().model_required)
+        with patch.dict(os.environ, {"LARES_MODEL_REQUIRED": "1"}, clear=False):
+            self.assertTrue(Config.from_env().model_required)
+        with patch.dict(os.environ, {"LARES_MODEL_REQUIRED": "0"}, clear=False):
+            self.assertFalse(Config.from_env().model_required)
+
     def test_embedding_and_retention_config(self):
         env = {
             "LARES_EMBEDDING_BASE_URL": "https://api.test/v1",

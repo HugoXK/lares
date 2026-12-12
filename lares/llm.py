@@ -1046,6 +1046,34 @@ def build_gateway(
             return leaf
         return ObservedGateway(leaf, usage_recorder)
 
+    # A half-configured provider is a typo, not a request for the demo: one of
+    # the pair set means the other was meant to be. Fail at startup instead of
+    # silently answering with the deterministic gateway (#681 P07d-5).
+    if bool(resolved_base) != bool(resolved_key):
+        raise ValueError(
+            "LARES_MODEL_BASE_URL and LARES_MODEL_API_KEY must be set together"
+        )
+    fallback_base = config.model_fallback_base_url if config else None
+    fallback_key = config.model_fallback_api_key if config else None
+    fallback_model = config.model_fallback_name if config else None
+    if bool(fallback_base) != bool(fallback_key):
+        raise ValueError(
+            "LARES_MODEL_FALLBACK_BASE_URL and LARES_MODEL_FALLBACK_API_KEY "
+            "must be set together"
+        )
+    mode = config.fixture_mode if config is not None else "off"
+    if (
+        not resolved_base
+        and config is not None
+        and config.model_required
+        and mode != "replay"
+    ):
+        raise ValueError(
+            "LARES_MODEL_REQUIRED is set but no model provider is configured; "
+            "set LARES_MODEL_BASE_URL and LARES_MODEL_API_KEY, or unset "
+            "LARES_MODEL_REQUIRED for a local demo"
+        )
+
     primary: ModelGateway
     if resolved_base and resolved_key:
         primary = observed(
@@ -1067,9 +1095,6 @@ def build_gateway(
     if retries > 0:
         primary = RetryingGateway(primary, retries=retries, backoff=backoff)
 
-    fallback_base = config.model_fallback_base_url if config else None
-    fallback_key = config.model_fallback_api_key if config else None
-    fallback_model = config.model_fallback_name if config else None
     if fallback_base and fallback_key:
         secondary = observed(
             OpenAICompatibleGateway(
@@ -1088,7 +1113,6 @@ def build_gateway(
             )
         primary = FallbackGateway(primary, secondary)
 
-    mode = config.fixture_mode if config is not None else "off"
     if mode != "off":
         store = fixture_store
         if store is None:

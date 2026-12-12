@@ -496,6 +496,58 @@ class FlakyGateway:
         yield self.marker + "-1"
 
 
+class ProviderRequirementTests(unittest.TestCase):
+    """A production deploy cannot silently answer with the demo (#681)."""
+
+    def test_the_default_is_the_local_demo(self):
+        gateway = build_gateway(Config(model_retries=0))
+        self.assertIsInstance(gateway, DeterministicGateway)
+
+    def test_required_without_a_provider_refuses_to_build(self):
+        config = Config(model_required=True, model_retries=0)
+        with self.assertRaises(ValueError) as context:
+            build_gateway(config)
+        self.assertIn("LARES_MODEL_REQUIRED", str(context.exception))
+
+    def test_required_allows_a_configured_provider(self):
+        config = Config(
+            model_required=True,
+            model_base_url="https://provider.test/v1",
+            model_api_key="key",
+            model_retries=0,
+        )
+        self.assertIsInstance(build_gateway(config), OpenAICompatibleGateway)
+
+    def test_replay_fixtures_are_a_provider(self):
+        config = Config(
+            model_required=True,
+            model_retries=0,
+            fixture_mode="replay",
+            fixture_dir="tests/fixtures/chat",
+        )
+        gateway = build_gateway(config)
+        self.assertNotIsInstance(gateway, DeterministicGateway)
+        if isinstance(gateway, RetryingGateway):
+            self.assertNotIsInstance(gateway.inner, DeterministicGateway)
+
+    def test_a_half_configured_provider_is_refused(self):
+        with self.assertRaises(ValueError) as context:
+            build_gateway(
+                Config(model_base_url="https://provider.test/v1")
+            )
+        self.assertIn("must be set together", str(context.exception))
+
+    def test_a_half_configured_fallback_is_refused(self):
+        config = Config(
+            model_base_url="https://provider.test/v1",
+            model_api_key="key",
+            model_fallback_base_url="https://secondary.test/v1",
+        )
+        with self.assertRaises(ValueError) as context:
+            build_gateway(config)
+        self.assertIn("FALLBACK", str(context.exception))
+
+
 class ResilienceTests(unittest.TestCase):
     def _spec_memories(self):
         return SPEC, [MEMORY]

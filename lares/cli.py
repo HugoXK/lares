@@ -3670,14 +3670,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # ``LARES_HOST``. An explicit empty flag still falls back to the
         # environment inside ``serve`` (``host or config.host``).
         host = args.host if args.host is not None else config.host
-        return serve(
-            host=host,
-            port=args.port,
-            token=args.token,
-            verbose=args.verbose,
-            config=config,
-            allow_unauthenticated_public=args.allow_unauthenticated_public,
-        )
+        try:
+            return serve(
+                host=host,
+                port=args.port,
+                token=args.token,
+                verbose=args.verbose,
+                config=config,
+                allow_unauthenticated_public=args.allow_unauthenticated_public,
+            )
+        except ValueError as error:
+            # A configuration contract (e.g. LARES_MODEL_REQUIRED with no
+            # provider) must stop the process with a sentence, not a traceback.
+            print(f"lares serve: {error}", file=sys.stderr)
+            return 2
     if args.command == "schedule":
         from .config import Config
         from .factory import build_app

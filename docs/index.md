@@ -566,6 +566,7 @@ set. A complete commented template lives in [`.env.example`](https://github.com/
 | `LARES_MODEL_NAME` | `deepseek-chat` | model id |
 | `LARES_MODEL_TIMEOUT` | `30` | request timeout, seconds |
 | `LARES_MODEL_MAX_TOKENS` | `2048` | output budget; a cut reply fails as `model_truncated` |
+| `LARES_MODEL_REQUIRED` | `false` | `1` refuses to start without a provider instead of serving the demo |
 | `LARES_MODEL_RETRIES` | `2` | retries on transient upstream failure |
 | `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
