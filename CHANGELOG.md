@@ -34,8 +34,13 @@ record.
   stored SHA-256 hashes over the on-disk text. A mismatch prints `MISMATCH` and
   exits `2`, so an edited row cannot masquerade as a replay. `--json` returns
   the record, the hash check and the parsed messages; reads are tenant-scoped
-  (`--tenant`, default `default`). The command is read-only; `replay diff` and
-  stub/real re-runs are the next slices.
+  (`--tenant`, default `default`). The command is read-only.
+- **Two stored turns can be diffed section by section (#56)**:
+  `lares replay diff <a> <b>` takes `CONVERSATION_ID:TURN` refs and reports
+  persona, prompt, retrieval, params, usage and output deltas, naming the first
+  differing message or offset and the added/removed/reordered relics. A changed
+  persona version stays in the persona section. Identical exits `0`,
+  differences exit `1`, and a missing or tampered record exits `2`.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
