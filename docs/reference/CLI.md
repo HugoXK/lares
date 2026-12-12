@@ -45,6 +45,29 @@ Lares — agent-native companions that remember.
 - `--report`: path the drill artifact is written to (JSON)
 - `--json`
 
+## lares slo
+
+- `-h, --help`: show this help message and exit
+
+## lares slo report
+
+- `-h, --help`: show this help message and exit
+- `--tier`
+- `--window`: evaluation window; the spec's window is the only supported one
+- `--metrics-file`: read a saved Prometheus exposition instead of scraping
+- `--base-url`
+- `--json`
+
+## lares slo check
+
+- `-h, --help`: show this help message and exit
+- `--tier`
+- `--window`: evaluation window; the spec's window is the only supported one
+- `--metrics-file`: read a saved Prometheus exposition instead of scraping
+- `--base-url`
+- `--json`
+- `--fail-on-burn`: exit 1 when an SLI is burning or has no data
+
 ## lares chaos
 
 - `-h, --help`: show this help message and exit

@@ -24,6 +24,22 @@ class ObservabilityTests(unittest.TestCase):
         self.assertIn("lares_latency_seconds_sum 0.25", text)
         self.assertIn("lares_latency_seconds_count 1", text)
 
+    def test_a_summary_without_buckets_renders_exactly_as_before(self):
+        metrics = Metrics()
+        metrics.inc("lares_requests_total", labels={"status": "200"})
+        metrics.gauge("lares_active", 3)
+        metrics.observe("lares_latency_seconds", 0.25)
+        self.assertEqual(
+            metrics.render(),
+            "# TYPE lares_requests_total counter\n"
+            'lares_requests_total{status="200"} 1\n'
+            "# TYPE lares_active gauge\n"
+            "lares_active 3\n"
+            "# TYPE lares_latency_seconds summary\n"
+            "lares_latency_seconds_sum 0.25\n"
+            "lares_latency_seconds_count 1\n",
+        )
+
     def test_a_labeled_summary_keeps_the_label_block_before_the_suffix(self):
         metrics = Metrics()
         metrics.observe(

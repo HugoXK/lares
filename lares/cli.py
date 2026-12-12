@@ -2637,6 +2637,72 @@ def _backup(args: argparse.Namespace) -> int:
     return 0 if report.get("ok", True) else 1
 
 
+def _slo(args: argparse.Namespace) -> int:
+    """Render or gate on the executable SLO report (#61)."""
+
+    import urllib.request
+    from pathlib import Path
+
+    from .slo import SloSpecError, evaluate, load_spec, parse_exposition
+
+    if args.action not in ("report", "check"):
+        print(
+            "usage: lares slo {report,check} [--tier TIER] [--window 30d] "
+            "[--metrics-file PATH] [--base-url URL] [--json]",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        spec = load_spec()
+    except SloSpecError as error:
+        print(f"slo failed: {error}", file=sys.stderr)
+        return 2
+    window = args.window or f"{spec['window_days']}d"
+    if window != f"{spec['window_days']}d":
+        print(
+            f"slo failed: only a {spec['window_days']}d window is supported "
+            f"(got {window})",
+            file=sys.stderr,
+        )
+        return 2
+    if args.metrics_file:
+        try:
+            text = Path(args.metrics_file).read_text(encoding="utf-8")
+        except OSError as error:
+            print(f"slo failed: cannot read {args.metrics_file}: {error}", file=sys.stderr)
+            return 2
+    else:
+        url = args.base_url.rstrip("/") + "/metrics"
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                text = response.read().decode("utf-8")
+        except (OSError, ValueError) as error:
+            print(f"slo failed: cannot scrape {url}: {error}", file=sys.stderr)
+            return 2
+    try:
+        report = evaluate(spec, parse_exposition(text), args.tier)
+    except SloSpecError as error:
+        print(f"slo failed: {error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"tier {report['tier']}  window {report['window_days']}d")
+        for row in report["slis"]:
+            good = "-" if row["good_ratio"] is None else f"{row['good_ratio']:.2%}"
+            budget = (
+                "-" if row["budget_consumed"] is None
+                else f"{row['budget_consumed']:.1f}x"
+            )
+            print(
+                f"{row['name']:<28} {row['status']:<8} "
+                f"good {good:<8} budget {budget}"
+            )
+    if args.action == "check" and args.fail_on_burn and not report["ok"]:
+        return 1
+    return 0
+
+
 def _chaos(args: argparse.Namespace) -> int:
     """Run the deterministic fault-injection scenarios (#65)."""
 
@@ -2785,6 +2851,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="path the drill artifact is written to (JSON)",
     )
     backup_drill.add_argument("--json", action="store_true")
+    slo_parser = subparsers.add_parser(
+        "slo", help="report or check the service-level objectives"
+    )
+    slo_sub = slo_parser.add_subparsers(dest="action")
+    for action, summary in (
+        ("report", "print each SLI, its budget consumed, and its burn rate"),
+        ("check", "evaluate the SLOs and optionally fail on a burn"),
+    ):
+        slo_command = slo_sub.add_parser(action, help=summary)
+        slo_command.add_argument(
+            "--tier", choices=["standard", "enterprise"], default="standard"
+        )
+        slo_command.add_argument(
+            "--window", default=None, metavar="30d",
+            help="evaluation window; the spec's window is the only supported one",
+        )
+        slo_command.add_argument(
+            "--metrics-file", default=None, metavar="PATH",
+            help="read a saved Prometheus exposition instead of scraping",
+        )
+        slo_command.add_argument(
+            "--base-url", default=os.environ.get(
+                "LARES_BASE_URL", "http://127.0.0.1:8787"
+            ),
+        )
+        slo_command.add_argument("--json", action="store_true")
+        if action == "check":
+            slo_command.add_argument(
+                "--fail-on-burn", action="store_true",
+                help="exit 1 when an SLI is burning or has no data",
+            )
+
     chaos_parser = subparsers.add_parser("chaos", help="run fault-injection scenarios")
     chaos_run = chaos_parser.add_subparsers(dest="action").add_parser(
         "run", help="exercise the seeded scenarios and report their invariants"
@@ -3913,6 +4011,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.command == "backup":
         return _backup(args)
+
+    if args.command == "slo":
+        return _slo(args)
 
     if args.command == "chaos":
         return _chaos(args)
