@@ -37,6 +37,9 @@ ERASE_COVERED: Dict[str, str] = {
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",
     "proactive_prefs": "proactive_prefs",
+    # #40 P37a: a proactive item names the subject, so erase drops it. The row
+    # holds ids, state and timestamps, never message text.
+    "inbox_items": "inbox_items",
     "webhook_events": "webhook_events",
     # #53: deliveries made for the subject's events are selected by the same
     # event ownership predicate and deleted with those events.
@@ -205,6 +208,10 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "are control state rather than conversation content, so export omits "
         "them until `/v1/proactive/why` can name them (#38 P35a-3)"
     ),
+    "inbox_items": (
+        "inbox bookkeeping (decision, character, state, timestamps), not content; "
+        "the envelope already returns the decision it points at (#40 P37a)"
+    ),
     "characters": (
         "tenant-owned persona definition; no user linkage, so there is nothing "
         "to return for one subject"
@@ -285,6 +292,11 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "proactive_prefs": (
         "proactive_prefs: erase clears the per-user controls; no list or export "
         "API exists yet, so there is no section to return (#38 P35a-3)"
+    ),
+    "inbox_items": (
+        "inbox_items: erase clears the subject's items; the row is ids, state "
+        "and timing, while the decision and content live in their own tables "
+        "(#40 P37a)"
     ),
     "webhook_deliveries": (
         "webhook_deliveries: erase deletes the subject's deliveries with their "
