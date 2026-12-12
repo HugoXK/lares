@@ -277,6 +277,18 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         else:
             print(format_redteam(report))
         return 0 if report["passed"] else 1
+    if suite == "media":
+        from .mediaeval import format_media, run_media_suite
+
+        report = run_media_suite()
+        if getattr(args, "json", False):
+            import json
+
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_media(report))
+        return 0 if report["passed"] else 1
+
     if suite == "adversarial":
         from .adversarial import format_suite, load_cases, run_adversarial_suite
 
@@ -2880,7 +2892,14 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("--current", default=None)
     bench_parser.add_argument(
         "--suite",
-        choices=["adversarial", "multilingual", "long-horizon", "memory", "controls"],
+        choices=[
+            "adversarial",
+            "multilingual",
+            "long-horizon",
+            "memory",
+            "controls",
+            "media",
+        ],
         default=None,
     )
     bench_parser.add_argument("--cases", default=None, help="override the adversarial registry")
