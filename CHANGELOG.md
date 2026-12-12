@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A cut reply can be finished instead of shipped (#681)**:
+  `LARES_MODEL_CONTINUATIONS` (default `0`, max `8`) opts into bounded
+  continuation. On `finish_reason: "length"` the gateway re-asks with the
+  partial reply in history and a narrow continue instruction, appends the new
+  segment, and hands the service one assembled reply, so screening and storage
+  happen once. An empty segment is never continued. If the continuation is
+  also cut, the turn is `model_truncated` with the whole partial attached and
+  stored as `partial`.
+
 - **A production deploy cannot silently serve the demo (#681)**:
   `LARES_MODEL_REQUIRED=1` makes `lares serve` exit `2` with a sentence when
   neither `LARES_MODEL_BASE_URL` nor `LARES_MODEL_API_KEY` is set; fixture
