@@ -329,6 +329,9 @@ class StreamMessageTests(unittest.TestCase):
         messages = self.app.list_messages(self.conversation["id"])
         self.assertEqual(len(messages), 2)
         self.assertEqual(messages[-1]["role"], "assistant")
+        # The peer left mid-answer: the text is kept, but it is not a
+        # finished turn and must not be presented as one.
+        self.assertTrue(messages[-1]["meta"]["partial"])
 
     def test_stream_records_time_to_first_token(self):
         self._frames(self.conversation["id"], "I prefer tea.")
@@ -358,6 +361,89 @@ class StreamMessageTests(unittest.TestCase):
         self.assertIn(
             'lares_stream_errors_total{engine="spy"} 1', app.metrics.render()
         )
+
+
+class PartialStreamTests(unittest.TestCase):
+    """A stream that dies mid-answer keeps the text but says it is partial."""
+
+    def _app(self, gateway):
+        app = App(gateway=gateway)
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"]}
+        )
+        return app, conversation
+
+    def test_a_mid_stream_failure_marks_the_stored_turn_partial(self):
+        class FailingGateway(SpyGateway):
+            def stream_reply(self, spec, memories, user_text, history=()):
+                yield "I was saying"
+                raise ApiError(502, "stream_incomplete", "model ended early")
+
+        app, conversation = self._app(FailingGateway())
+        handle = app.stream_message(conversation["id"], {"text": "Hello."})
+        events = list(handle.events)
+
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertEqual(error["payload"]["code"], "stream_incomplete")
+        self.assertTrue(error["payload"]["partial"])
+        self.assertTrue(error["payload"]["stored"])
+        self.assertEqual(error["payload"]["turn"], 1)
+
+        messages = app.list_messages(conversation["id"])
+        self.assertEqual(messages[-1]["text"], "I was saying")
+        self.assertTrue(messages[-1]["meta"]["partial"])
+
+    def test_a_failure_before_any_text_stores_the_apology_unmarked(self):
+        class DeadGateway(SpyGateway):
+            def stream_reply(self, spec, memories, user_text, history=()):
+                raise ApiError(502, "upstream_error", "model is down")
+                yield  # pragma: no cover
+
+        app, conversation = self._app(DeadGateway())
+        events = list(
+            app.stream_message(conversation["id"], {"text": "Hello."}).events
+        )
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertFalse(error["payload"]["partial"])
+        message = app.list_messages(conversation["id"])[-1]
+        self.assertNotIn("partial", message.get("meta") or {})
+
+    def test_a_settlement_failure_is_reported_not_raised(self):
+        class BrokenSettlementApp(App):
+            def _finalize_reply(self, *args, **kwargs):
+                raise ApiError(500, "settle_failed", "the store is down")
+
+        app = BrokenSettlementApp(gateway=SpyGateway())
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"]}
+        )
+        events = list(
+            app.stream_message(conversation["id"], {"text": "Hello."}).events
+        )
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertEqual(error["payload"]["code"], "settle_failed")
+        self.assertFalse(error["payload"]["stored"])
 
 
 class ContradictionReplyTests(unittest.TestCase):

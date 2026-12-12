@@ -417,9 +417,13 @@ curl -N -X POST \
 ```
 
 Events: `meta` (turn, turn_id, trace_id, engine), `chunk` (token deltas from
-the model gateway), `error` (mid-stream failure; the turn is still persisted),
-and `done` (the final payload with `memories_used`, `extraction`, `critic`,
-`relationship`).
+the model gateway), `error` (mid-stream failure; the partial turn is persisted
+and marked `meta.partial`), and `done` (the final payload with `memories_used`,
+`extraction`, `critic`, `relationship`).
+An `error` frame carries `code`, `message`, `partial`, `stored`, and `turn`.
+It is written after settlement, so a client that refreshes on it sees the
+stored turn rather than racing the finalisation; `stored: false` means the
+text could not be persisted. No `done` frame follows an `error`.
 The reference gateway chunks the deterministic reply; a configured
 OpenAI-compatible provider streams real tokens.
 
