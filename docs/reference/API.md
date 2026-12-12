@@ -63,6 +63,45 @@ Repository statistics for operators
 
 **Responses**: `200`
 
+## POST /v1/media
+
+Upload media into quarantine
+
+Stores the asset as quarantined and enqueues a media_scan job; bytes are not served until a scan and, if needed, a reviewer approve them.
+
+**Responses**: `202`, `400`, `413`, `415`, `422`
+
+## GET /v1/media/{assetId}
+
+Fetch approved media bytes
+
+**Parameters**
+
+- `assetId` in `path` (required)
+
+**Responses**: `200`, `404`, `409`
+
+## GET /v1/media/reviews
+
+List quarantined assets awaiting review
+
+**Parameters**
+
+- `queue` in `query`
+- `limit` in `query`
+
+**Responses**: `200`, `403`
+
+## POST /v1/media/reviews/{assetId}
+
+Approve or reject a quarantined asset
+
+**Parameters**
+
+- `assetId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`, `409`
+
 ## GET /v1/characters
 
 List Lares
