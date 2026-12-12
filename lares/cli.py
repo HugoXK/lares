@@ -2976,6 +2976,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print one JSON document instead of one line per check",
     )
+    model_parser = subparsers.add_parser(
+        "model", help="probe the configured model provider with one tiny call"
+    )
+    model_parser.add_argument(
+        "action",
+        choices=["check"],
+        help="check: send one short completion and report what the provider did",
+    )
+    model_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON document instead of a health line",
+    )
+    model_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="call timeout (default: min(LARES_MODEL_TIMEOUT, 30))",
+    )
     worker_parser = subparsers.add_parser("worker", help="run the durable job worker")
     worker_parser.add_argument("--once", action="store_true")
     worker_parser.add_argument("--interval", type=float, default=5.0)
@@ -3928,6 +3948,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for entry in checks:
                 print(_doctor_line(entry))
         return 0 if ok else 1
+    if args.command == "model":
+        import json
+
+        from .modelcheck import check_model
+
+        result = check_model(timeout=args.timeout)
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        elif result["ok"]:
+            print(
+                "ok  model  %s -> %s  %.1fms"
+                % (
+                    result["model"],
+                    result.get("served_model") or result["model"],
+                    result["latency_ms"],
+                )
+            )
+        else:
+            line = "fail  model  " + str(result.get("message") or result["reason"])
+            if result.get("hint"):
+                line += " — " + str(result["hint"])
+            print(line)
+        if result["ok"]:
+            return 0
+        return 2 if result.get("reason") == "not_configured" else 1
     if args.command == "worker":
         from .config import Config
         from .factory import build_app

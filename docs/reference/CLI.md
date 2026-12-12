@@ -133,6 +133,13 @@ Lares — agent-native companions that remember.
 - `-h, --help`: show this help message and exit
 - `--json`: print one JSON document instead of one line per check
 
+## lares model
+
+- `-h, --help`: show this help message and exit
+- `{check}`: check: send one short completion and report what the provider did
+- `--json`: print one JSON document instead of a health line
+- `--timeout`: call timeout (default: min(LARES_MODEL_TIMEOUT, 30))
+
 ## lares worker
 
 - `-h, --help`: show this help message and exit

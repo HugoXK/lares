@@ -818,6 +818,25 @@ Raise the budget for a persona that legitimately writes long answers. Do not
 suppress the code: a truncated turn is a content defect, not a transport
 hiccup, and retrying it with the same budget produces the same cut.
 
+### Preflight: `lares model check`
+
+`lares doctor` reports whether a provider is configured, not whether it answers.
+`lares model check` sends one 32-token completion and reports the result, so a
+wrong key, an unknown model id, a blocked egress path, or an exhausted quota is
+found before a user does:
+
+```bash
+lares model check          # ok  model  deepseek-chat -> deepseek-chat  312ms
+lares model check --json   # the same facts, machine-readable
+```
+
+Exit codes: `0` the provider answered, `1` it answered with an error, `2` no
+provider is configured. The result names the likely cause without printing the
+key: a `401`/`403` points at `LARES_MODEL_API_KEY`, a `404` at
+`LARES_MODEL_NAME`, a `402` at quota, and a connection failure at
+`LARES_MODEL_BASE_URL` and outbound connectivity. The same hints are attached
+to upstream errors, so the runbook and the message agree.
+
 Semantic retrieval is independent: without `LARES_EMBEDDING_*` the deterministic
 hash embedder keeps vectors offline; with them the service calls
 `POST {base}/embeddings`. Provider failures never break chat or retrieval —
