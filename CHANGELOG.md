@@ -5,6 +5,21 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A slow provider no longer looks like a dead stream (#681)**: while the
+  native SSE stream waits for a frame, the server writes a `: keepalive`
+  comment every 15 seconds. Comments carry no event or data, so EventSource
+  and the console ignore them, but a proxy no longer closes a socket that is
+  merely waiting on the model. The comment is not replayed and does not
+  replace `done`/`error`.
+
+- **A production deploy cannot silently serve the demo (#681)**:
+  `LARES_MODEL_REQUIRED=1` makes `lares serve` exit `2` with a sentence when
+  neither `LARES_MODEL_BASE_URL` nor `LARES_MODEL_API_KEY` is set; fixture
+  replay still counts as a provider. Independently, a half-configured primary
+  or fallback (only one of the pair) is refused at startup instead of falling
+  back to the deterministic gateway. `/ready` adds a `model` check and reports
+  `not_ready` when a required deployment is still on the demo gateway.
+
 - **A bad provider is found before a user finds it (#681)**: `lares model check`
   sends one 32-token completion and reports the result with exit `0`/`1`/`2`
   (answered / provider error / not configured). It never prints the key. The

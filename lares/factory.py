@@ -147,4 +147,5 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         policy_version=config.policy_version,
         model_version=config.model_name,
         age_gate=age_gate,
+        model_required=config.model_required,
     )

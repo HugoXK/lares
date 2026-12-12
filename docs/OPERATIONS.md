@@ -47,6 +47,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MODEL_NAME` | `deepseek-chat` | model id |
 | `LARES_MODEL_TIMEOUT` | `30` | model timeout in seconds |
 | `LARES_MODEL_MAX_TOKENS` | `2048` | output budget for one reply; a cut reply fails loudly |
+| `LARES_MODEL_REQUIRED` | `false` | `1` refuses to start without a provider instead of serving the deterministic demo |
 | `LARES_MODEL_RETRIES` | `2` | retries on upstream failure (0 disables) |
 | `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
 | `LARES_MODEL_FALLBACK_BASE_URL` | unset | secondary provider base URL |
@@ -836,6 +837,32 @@ key: a `401`/`403` points at `LARES_MODEL_API_KEY`, a `404` at
 `LARES_MODEL_NAME`, a `402` at quota, and a connection failure at
 `LARES_MODEL_BASE_URL` and outbound connectivity. The same hints are attached
 to upstream errors, so the runbook and the message agree.
+
+### Production: refuse the demo
+
+The deterministic gateway is a local plaything, not a companion: it answers
+from a template with no provider. Set `LARES_MODEL_REQUIRED=1` in a production
+environment so `lares serve` exits `2` with a sentence instead of serving the
+demo when `LARES_MODEL_BASE_URL`/`LARES_MODEL_API_KEY` are missing. Fixture
+replay (`LARES_FIXTURE_MODE=replay`) counts as a provider for this check, so an
+offline drill still starts. `/ready` reports the same condition as
+`checks.model: not_ready` when an app is constructed directly with the demo
+gateway, so a health probe cannot call a demo healthy.
+
+A *partial* provider configuration always fails, required or not: setting only
+one of `LARES_MODEL_BASE_URL`/`LARES_MODEL_API_KEY`, or only one of the
+`LARES_MODEL_FALLBACK_*` pair, is treated as a typo rather than a request for
+the deterministic path.
+
+### Stream liveness
+
+A provider can think for longer than a proxy's idle timeout. While the native
+stream waits for a frame, the server writes an SSE comment
+(`: keepalive`) every 15 seconds. Comments carry no event or data, so the
+console and every SSE client ignore them, but the socket is never silent long
+enough for an intermediary to close it as dead. The comment is not replayed on
+reconnect and is not a substitute for the `done` frame: a client still needs
+`done` or `error` to know the turn ended.
 
 Semantic retrieval is independent: without `LARES_EMBEDDING_*` the deterministic
 hash embedder keeps vectors offline; with them the service calls

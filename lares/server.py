@@ -80,6 +80,11 @@ QUEUE_METRICS_TTL = 1.0
 SSE_REPLAY_MAX_FRAMES = 1024
 SSE_REPLAY_MAX_TURNS = 64
 SSE_REPLAY_TTL = 300.0
+# #681 P07d-4: a provider can think for longer than a proxy's idle timeout, and
+# a silent socket looks dead. An SSE comment is invisible to EventSource and to
+# the console's frame parser, but it is traffic: send one while a stream waits.
+SSE_KEEPALIVE_SECONDS = 15.0
+SSE_KEEPALIVE_FRAME = b": keepalive\n\n"
 access_logger = logging.getLogger("lares.access")
 
 WEB_DIR = Path(__file__).resolve().with_name("web")
@@ -1237,30 +1242,36 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
+        lock = self._sse_guard()
+
+        def write(raw: str) -> None:
+            encoded = raw.encode("utf-8")
+            with lock:
+                self.wfile.write(encoded)
+                self.wfile.flush()
+
+        stop, heartbeat = self._start_sse_keepalive()
         try:
             for frame in handle.events:
-                self.wfile.write(frame.encode("utf-8"))
-                self.wfile.flush()
+                write(frame)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except LaresError as error:
             # A failure after the headers cannot change the status; report it
             # as an SSE error frame and close the stream cleanly.
             try:
-                self.wfile.write(
-                    (
-                        "data: "
-                        + json.dumps(
-                            error.to_payload(), default=_project_unserializable
-                        )
-                        + "\n\n"
-                    ).encode("utf-8")
+                write(
+                    "data: "
+                    + json.dumps(
+                        error.to_payload(), default=_project_unserializable
+                    )
+                    + "\n\n"
                 )
-                self.wfile.write(DONE_FRAME.encode("utf-8"))
-                self.wfile.flush()
+                write(DONE_FRAME)
             except (BrokenPipeError, ConnectionResetError):
                 pass
         finally:
+            self._stop_sse_keepalive(stop, heartbeat)
             close = getattr(handle.events, "close", None)
             if close is not None:
                 close()
@@ -1375,10 +1386,11 @@ class _Handler(BaseHTTPRequestHandler):
             )
             self._sse(event, data, frame_id=f"{turn_id}:{seq}" if seq else None)
 
+        if turn_id:
+            replay.open(tenant_id, turn_id)
+        emit("meta", handle.meta)
+        stop, heartbeat = self._start_sse_keepalive()
         try:
-            if turn_id:
-                replay.open(tenant_id, turn_id)
-            emit("meta", handle.meta)
             for frame in handle.events:
                 event = frame.get("event")
                 if event == "chunk":
@@ -1386,6 +1398,7 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     emit(str(event), frame.get("payload") or {})
         finally:
+            self._stop_sse_keepalive(stop, heartbeat)
             # A client that vanishes mid-stream leaves the generator suspended
             # at a yield. Close it here so the partial attempt is billed instead
             # of waiting for GC to finalize the frame.
@@ -1393,6 +1406,52 @@ class _Handler(BaseHTTPRequestHandler):
             if close is not None:
                 close()
             self.server.app.clear_principal()
+
+    def _sse_guard(self) -> threading.Lock:
+        """The lock that serialises SSE writes and the keepalive thread."""
+
+        lock = getattr(self, "_sse_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._sse_lock = lock
+        return lock
+
+    def _start_sse_keepalive(
+        self,
+    ) -> Tuple[threading.Event, threading.Thread]:
+        """Send an SSE comment while the frame loop is blocked on the model.
+
+        A provider that takes 20 seconds to emit its first token otherwise
+        leaves the socket silent long enough for a proxy to close it, which the
+        client can only read as a dead stream. Comments are ignored by every
+        SSE parser, so this adds liveness without inventing a frame.
+        """
+
+        stop = threading.Event()
+        lock = self._sse_guard()
+
+        def beat() -> None:
+            while not stop.wait(SSE_KEEPALIVE_SECONDS):
+                try:
+                    with lock:
+                        self.wfile.write(SSE_KEEPALIVE_FRAME)
+                        self.wfile.flush()
+                except OSError:
+                    # The peer is gone. The frame loop will notice on its next
+                    # write; there is nothing useful to raise from this thread.
+                    return
+
+        thread = threading.Thread(
+            target=beat, name="lares-sse-keepalive", daemon=True
+        )
+        thread.start()
+        return stop, thread
+
+    def _stop_sse_keepalive(
+        self, stop: threading.Event, thread: threading.Thread
+    ) -> None:
+        stop.set()
+        thread.join(timeout=1.0)
 
     def _sse(
         self,
@@ -1416,8 +1475,15 @@ class _Handler(BaseHTTPRequestHandler):
             + json.dumps(data, ensure_ascii=False, default=_project_unserializable)
             + "\n\n"
         )
-        self.wfile.write(frame.encode("utf-8"))
-        self.wfile.flush()
+        encoded = frame.encode("utf-8")
+        lock = getattr(self, "_sse_lock", None)
+        if lock is None:
+            self.wfile.write(encoded)
+            self.wfile.flush()
+            return
+        with lock:
+            self.wfile.write(encoded)
+            self.wfile.flush()
 
     def _common_headers(
         self,

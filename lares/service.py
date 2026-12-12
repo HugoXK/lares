@@ -794,6 +794,25 @@ def _canary_free(record: Any, text: str) -> str:
         return text
     return redact_canaries(text)
 
+def _gateway_is_deterministic(gateway: Any) -> bool:
+    """True when every path that can answer is the local reference gateway.
+
+    Wrappers are transparent: a retried demo is still a demo, while a fallback
+    with a real secondary provider is not.
+    """
+
+    if isinstance(gateway, DeterministicGateway):
+        return True
+    primary = getattr(gateway, "primary", None)
+    secondary = getattr(gateway, "secondary", None)
+    if primary is not None and secondary is not None:
+        return _gateway_is_deterministic(primary) and _gateway_is_deterministic(
+            secondary
+        )
+    inner = getattr(gateway, "inner", None)
+    return inner is not None and _gateway_is_deterministic(inner)
+
+
 class App:
     """Repository-backed Lares service."""
 
@@ -827,6 +846,7 @@ class App:
         residency: Optional[ResidencyPolicy] = None,
         age_gate: Optional[Any] = None,
         scope_weights: Optional[Mapping[str, float]] = None,
+        model_required: bool = False,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -889,6 +909,11 @@ class App:
             Callable[[str, Sequence[str]], None]
         ] = []
         self.gateway: ModelGateway = gateway or DeterministicGateway()
+        # #681 P07d-5: a production deployment that requires a provider must
+        # also report the demo as not ready, not only refuse at startup. The
+        # flag is carried on the app so /ready can be honest about an app that
+        # was constructed by an embedder or a test.
+        self.model_required = bool(model_required)
         self.budget = budget
         self._clock = clock or time.time
         self.async_extraction = bool(async_extraction)
@@ -8232,6 +8257,7 @@ class App:
                       "detail": "not evaluated: repository check failed"}
             ),
             "mode": self._readiness_mode(),
+            "model": self._readiness_model(),
         }
         states = {check["status"] for check in checks.values()}
         if "not_ready" in states:
@@ -8247,6 +8273,24 @@ class App:
             "checks": checks,
             "stats": stats,
         }
+
+    def _readiness_model(self) -> Dict[str, Any]:
+        """A required provider that resolved to the demo is not ready.
+
+        ``build_gateway`` refuses this combination at startup, but an app can
+        also be constructed directly (an embedder, a test, an older wiring).
+        The row makes the demo visible instead of letting a health check call it
+        healthy.
+        """
+
+        engine = self._engine_name()
+        if self.model_required and _gateway_is_deterministic(self.gateway):
+            return {
+                "status": "not_ready",
+                "engine": engine,
+                "detail": "no model provider is configured",
+            }
+        return {"status": "ok", "engine": engine}
 
     @staticmethod
     def _readiness_keyring(stats: Mapping[str, Any]) -> Dict[str, Any]:
