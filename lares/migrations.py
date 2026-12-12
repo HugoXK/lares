@@ -1097,6 +1097,50 @@ MIGRATION_V36_VOICE_EXEMPLARS = (
     ";\n".join(_V36_VOICE_EXEMPLAR_STATEMENTS) + ";"
 )
 POSTGRES_V36_VOICE_EXEMPLARS = _V36_VOICE_EXEMPLAR_STATEMENTS
+# #46 (P43): media is unsafe until a scan approves it. The asset row keeps the
+# bytes and the scan evidence in one place so a review, an erase or a retention
+# sweep is one statement. ``sha256`` is unique per tenant, not globally: a
+# dedupe hit must never hand tenant B the id of tenant A's upload. ``user_id``
+# is the DSAR key; ``tenant_id`` is the access-control key, so neither can be
+# derived from the other. ``content`` is BLOB (SQLite) / BYTEA (Postgres).
+# Main took v26..v36 while this branch waited, so the store lands as v37.
+MIGRATION_V37_MEDIA = """
+CREATE TABLE IF NOT EXISTS media_assets (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    scan_labels TEXT NOT NULL DEFAULT '[]',
+    decision TEXT NOT NULL DEFAULT '',
+    decision_reason TEXT NOT NULL DEFAULT '',
+    content BLOB NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL,
+    retention_until REAL NOT NULL,
+    UNIQUE (tenant_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state
+    ON media_assets(tenant_id, state);
+CREATE INDEX IF NOT EXISTS idx_media_assets_retention
+    ON media_assets(tenant_id, retention_until);
+"""
+POSTGRES_V37_MEDIA = (
+    "CREATE TABLE IF NOT EXISTS media_assets ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, "
+    "user_id TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, mime TEXT NOT NULL, "
+    "size BIGINT NOT NULL, state TEXT NOT NULL, "
+    "scan_labels TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '', "
+    "decision_reason TEXT NOT NULL DEFAULT '', content BYTEA NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, decided_at DOUBLE PRECISION, "
+    "retention_until DOUBLE PRECISION NOT NULL, UNIQUE (tenant_id, sha256))",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state "
+    "ON media_assets(tenant_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_retention "
+    "ON media_assets(tenant_id, retention_until)",
+)
 
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
@@ -2055,7 +2099,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 37
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2280,6 +2324,12 @@ STEPS: Tuple[Migration, ...] = (
         (MIGRATION_V36_VOICE_EXEMPLARS,),
         POSTGRES_V36_VOICE_EXEMPLARS,
         check_fn=_voice_exemplars_exist,
+    ),
+    Migration(
+        37,
+        "media quarantine store",
+        (MIGRATION_V37_MEDIA,),
+        POSTGRES_V37_MEDIA,
     ),
 )
 

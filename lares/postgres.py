@@ -415,6 +415,24 @@ POSTGRES_SCHEMA = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_tenant "
     "ON proactive_deliveries(tenant_id, created_at)",
+    # #46 (P43): the quarantined upload and its scan evidence. Keyed per tenant
+    # for dedupe and by uploader for DSAR erase; ``content`` is BYTEA here.
+    """
+    CREATE TABLE IF NOT EXISTS media_assets (
+        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, mime TEXT NOT NULL,
+        size BIGINT NOT NULL, state TEXT NOT NULL,
+        scan_labels TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '',
+        decision_reason TEXT NOT NULL DEFAULT '', content BYTEA NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL, decided_at DOUBLE PRECISION,
+        retention_until DOUBLE PRECISION NOT NULL,
+        UNIQUE (tenant_id, sha256)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state "
+    "ON media_assets(tenant_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_retention "
+    "ON media_assets(tenant_id, retention_until)",
     """
     CREATE TABLE IF NOT EXISTS scenes (
         id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, world_id TEXT,
@@ -491,7 +509,7 @@ TRUNCATE_TABLES = (
     "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
     "proactive_decisions, proactive_outcomes, persona_versions, worlds, "
     "world_facts, character_knowledge, relationship_events, "
-    "audit_ledger, voice_exemplars"
+    "audit_ledger, voice_exemplars, media_assets"
 )
 
 
@@ -3226,6 +3244,11 @@ class PostgresRepository(SqliteRepository):
             (
                 "approvals",
                 "DELETE FROM memory_approvals WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
+                "media_assets",
+                "DELETE FROM media_assets WHERE user_id = %s",
                 (user_id,),
             ),
             (
