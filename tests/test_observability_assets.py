@@ -7,6 +7,7 @@ from ops.observability import (
     DASHBOARD,
     ROOT,
     RULES,
+    SLO_RULES,
     check_assets,
     known_metric,
     parse_alerts,
@@ -32,6 +33,14 @@ class ObservabilityAssetTests(unittest.TestCase):
             self.assertTrue(panel.get("title"), panel)
             exprs = [target.get("expr") for target in panel["targets"]]
             self.assertTrue(all(exprs), panel["title"])
+
+    def test_the_slo_burn_rules_are_checked_too(self):
+        alerts = parse_alerts((ROOT / SLO_RULES).read_text(encoding="utf-8"))
+        self.assertEqual(
+            {alert["alert"] for alert in alerts},
+            {"LaresSloFastBurn", "LaresSloSlowBurn"},
+        )
+        self.assertEqual(check_assets(), [])
 
     def test_every_alert_has_severity_for_and_a_runbook_step(self):
         alerts = parse_alerts((ROOT / RULES).read_text(encoding="utf-8"))
