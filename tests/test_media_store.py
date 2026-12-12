@@ -33,6 +33,24 @@ def asset(**overrides):
     return row
 
 
+def review(**overrides):
+    row = {
+        "id": "review-1",
+        "tenant_id": "default",
+        "asset_id": "asset-1",
+        "queue": "media",
+        "state": "approved",
+        "reviewer": "moderator-1",
+        "decision": "approved",
+        "note": "looks fine",
+        "decision_id": "decision-1",
+        "created_at": 30.0,
+        "decided_at": 30.0,
+    }
+    row.update(overrides)
+    return row
+
+
 class MediaStoreContract:
     def make(self):
         raise NotImplementedError
@@ -58,6 +76,15 @@ class MediaStoreContract:
         }
         defaults.update(overrides)
         return asset(**defaults)
+
+    def build_review(self, **overrides):
+        defaults = {
+            "id": "r-" + self.id().rsplit(".", 1)[-1],
+            "tenant_id": self.tenant,
+            "asset_id": self.asset_id,
+        }
+        defaults.update(overrides)
+        return review(**defaults)
 
     def test_round_trip_keeps_bytes_labels_and_tenant_scope(self):
         self.repo.save_media_asset(self.build())
@@ -104,6 +131,62 @@ class MediaStoreContract:
         self.assertEqual(kept["state"], "quarantined")
         self.assertIsNone(self.repo.find_media_asset(self.other_tenant, "c" * 64))
 
+    def test_the_review_chain_is_append_only_and_tenant_scoped(self):
+        self.repo.save_media_asset(self.build())
+        first = self.build_review()
+        self.repo.save_media_review(first)
+        self.repo.save_media_review(
+            self.build_review(id=first["id"] + "-2", state="rejected",
+                              decision="rejected", created_at=40.0)
+        )
+        self.repo.save_media_review(
+            self.build_review(id=first["id"] + "-3", tenant_id=self.other_tenant)
+        )
+        chain = self.repo.list_media_reviews(self.tenant, asset_id=self.asset_id)
+        self.assertEqual([row["id"] for row in chain], [first["id"] + "-2", first["id"]])
+        self.assertEqual(
+            [row["id"] for row in self.repo.list_media_reviews(self.tenant, queue="media")],
+            [first["id"] + "-2", first["id"]],
+        )
+        self.assertEqual(
+            [row["id"] for row in self.repo.list_media_reviews(self.tenant, state="approved")],
+            [first["id"]],
+        )
+        self.assertEqual(
+            self.repo.list_media_reviews(self.other_tenant)[0]["id"], first["id"] + "-3"
+        )
+        self.assertIsNone(self.repo.get_media_review(first["id"], tenant_id=self.other_tenant))
+        self.assertIsNone(self.repo.get_media_review(first["id"] + "-missing"))
+
+    def test_a_review_is_immutable_evidence_except_for_resolution_fields(self):
+        # Re-saving the same decision id records a new outcome (state, decision,
+        # note) but never a new reviewer: who looked at the evidence is part of
+        # the evidence.
+        self.repo.save_media_review(self.build_review())
+        self.repo.save_media_review(
+            self.build_review(state="rejected", decision="rejected", note="second look")
+        )
+        row = self.repo.get_media_review("r-" + self.id().rsplit(".", 1)[-1])
+        self.assertEqual((row["state"], row["decision"]), ("rejected", "rejected"))
+        self.assertEqual(row["reviewer"], "moderator-1")
+
+    def test_erase_removes_reviews_for_the_uploaders_assets(self):
+        self.repo.save_media_asset(self.build())
+        self.repo.save_media_asset(
+            self.build(id=self.asset_id + "-2", user_id=self.other_user, sha256="b" * 64)
+        )
+        first = self.build_review()
+        self.repo.save_media_review(first)
+        self.repo.save_media_review(
+            self.build_review(id=first["id"] + "-2", asset_id=self.asset_id + "-2")
+        )
+        erased = self.repo.hard_delete_user_data(self.user)
+        self.assertEqual(erased["media_reviews"], 1)
+        self.assertIsNone(self.repo.get_media_review(first["id"]))
+        self.assertEqual(
+            self.repo.get_media_review(first["id"] + "-2")["asset_id"], self.asset_id + "-2"
+        )
+
     def test_erase_removes_only_the_uploaders_assets(self):
         self.repo.save_media_asset(self.build())
         self.repo.save_media_asset(
@@ -134,6 +217,19 @@ class SqliteMediaStoreTests(MediaStoreContract, unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.repo.save_media_asset(asset(id="asset-2", sha256="b" * 64, mime=None))
 
+    def test_the_review_table_has_the_decision_columns(self):
+        columns = {
+            row["name"]
+            for row in self.repo._connection.execute("PRAGMA table_info(media_reviews)")
+        }
+        self.assertLessEqual(
+            {
+                "tenant_id", "asset_id", "queue", "state", "reviewer",
+                "decision", "note", "decision_id", "created_at", "decided_at",
+            },
+            columns,
+        )
+
     def test_the_asset_table_has_the_quarantine_columns(self):
         columns = {
             row["name"]
@@ -148,18 +244,19 @@ class SqliteMediaStoreTests(MediaStoreContract, unittest.TestCase):
             columns,
         )
 
-    def test_the_previous_schema_gains_the_table_in_place(self):
-        # v26 went to the delivery ledger on main while this slice waited, so
-        # the store is the newest step; replay it onto a database that has the
-        # rest of the ladder and the table must come back.
+    def test_the_previous_schema_gains_the_media_tables_in_place(self):
+        # Both media steps are the newest two on main (v37 store, v38 review
+        # chain), so replaying them onto a database that has the rest of the
+        # ladder must bring both tables back.
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "lares.db")
             SqliteRepository(path).close()
             connection = sqlite3.connect(path)
+            connection.execute("DROP TABLE media_reviews")
             connection.execute("DROP TABLE media_assets")
             connection.execute(
-                "DELETE FROM schema_migrations WHERE version = ?",
-                (SCHEMA_VERSION,),
+                "DELETE FROM schema_migrations WHERE version >= ?",
+                (SCHEMA_VERSION - 1,),
             )
             connection.commit()
             connection.close()
@@ -167,7 +264,9 @@ class SqliteMediaStoreTests(MediaStoreContract, unittest.TestCase):
             self.addCleanup(repo.close)
             self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             repo.save_media_asset(asset())
+            repo.save_media_review(review())
             self.assertEqual(repo.get_media_asset("asset-1")["mime"], "image/jpeg")
+            self.assertEqual(repo.get_media_review("review-1")["queue"], "media")
 
 
 @unittest.skipUnless(DSN, "requires LARES_TEST_POSTGRES_DSN")
