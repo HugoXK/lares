@@ -299,6 +299,15 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn(job["id"], remaining)
         self.assertIn(pending["id"], remaining)
 
+    def test_maintenance_prunes_old_turn_records(self):
+        self.app.repo.save_turn_record({
+            "conversation_id": "conv_1", "turn": 1, "character_id": "c1",
+            "prompt_text": "p", "output_text": "o", "created_at": 1.0,
+        })
+        report = self.app.run_maintenance(consolidate=False, now=time.time())
+        self.assertEqual(report["records_pruned"], 1)
+        self.assertIsNone(self.app.repo.get_turn_record("conv_1", 1))
+
     def test_retention_can_be_disabled(self):
         self.app.repo.append_event(
             {

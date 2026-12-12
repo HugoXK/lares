@@ -35,6 +35,7 @@ ERASE_COVERED: Dict[str, str] = {
     "usage_records": "usage",
     "jobs": "jobs",
     "turn_traces": "traces",
+    "turn_records": "turn_records",
     "turn_retrievals": "retrievals",
     "proactive_prefs": "proactive_prefs",
     "webhook_events": "webhook_events",
@@ -150,6 +151,13 @@ EXPORT_SECTION_CAP = 1000
 # table -> one-line reason it is not in the export envelope.
 EXPORT_EXEMPTIONS: Dict[str, str] = {
     "messages": "nested under conversations: each conversation carries its own messages",
+    # P53a: the replay record derives from the messages and retrieval snapshot
+    # already exported, and its prompt can quote a shared relic, so a second
+    # copy would leak another person's memory (#56).
+    "turn_records": (
+        "derived from the exported messages and retrieval snapshot; a second "
+        "copy would leak a shared relic quoted in the prompt (#56)"
+    ),
     # #625: a replay frame duplicates a message the same envelope already
     # carries; exporting it again would publish the same text twice.
     "stream_frames": (
@@ -276,6 +284,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "webhook_events": (
         "webhook_events: erase overwrites the payload with a stub; the envelope "
         "has no section for delivery bookkeeping (#120 G2)"
+    ),
+    "turn_records": (
+        "turn_records: derived from the exported messages and retrieval "
+        "snapshot; its prompt can quote a relic the subject does not own (#56)"
     ),
     "embeddings": "carried by memory_embeddings: derived from the exported memories themselves",
     "messages": "carried by conversations: every conversation embeds its messages",

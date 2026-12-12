@@ -5,6 +5,17 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Replayable turn records get their storage (#56)**: migration v26 adds
+  `turn_records`, one row per `(tenant, conversation, turn)` holding the exact
+  prompt and output, hashes over the stored (possibly redacted) text, the
+  retrieval snapshot, params, tool calls and usage. Saving is an upsert keyed
+  by the turn, so a retried finalisation replaces the reply instead of leaving
+  two; reads are tenant-scoped and the adapter refuses a malformed row. The
+  existing `LARES_RETENTION_DAYS` pass prunes old rows (`records_pruned` in the
+  maintenance report). DSAR erase removes the subject's rows; export omits them
+  on purpose, because they derive from the exported messages and the prompt can
+  quote a shared relic the subject does not own. Recording on finalisation and
+  the replay CLI land in the follow-up slices.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,

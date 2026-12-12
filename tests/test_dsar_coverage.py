@@ -410,6 +410,11 @@ def _seed(repo, tag: str):
             "updated_at": 1.0,
         }
     )
+    repo.save_turn_record({
+        "user_id": user, "conversation_id": conversation, "turn": 1,
+        "character_id": character, "prompt_text": "private " + tag,
+        "output_text": "reply " + tag, "created_at": 1.0,
+    })
     repo.enqueue_job(
         {
             "id": "job-" + tag,
@@ -488,6 +493,7 @@ def _assert_erased(test, repo, ids) -> None:
     )
     test.assertFalse(repo.outbox_offset_recorded("probe", "obx-" + user[2:]))
     test.assertEqual(repo.list_turn_traces(user_id=user), [])
+    test.assertIsNone(repo.get_turn_record(conversation, 1))
     test.assertEqual(repo.list_turn_retrievals(user_id=user), [])
     test.assertEqual(repo.list_stream_frames("default", conversation + ":1"), [])
     tag = user[2:]
