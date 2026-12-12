@@ -845,7 +845,9 @@ from a template with no provider. Set `LARES_MODEL_REQUIRED=1` in a production
 environment so `lares serve` exits `2` with a sentence instead of serving the
 demo when `LARES_MODEL_BASE_URL`/`LARES_MODEL_API_KEY` are missing. Fixture
 replay (`LARES_FIXTURE_MODE=replay`) counts as a provider for this check, so an
-offline drill still starts.
+offline drill still starts. `/ready` reports the same condition as
+`checks.model: not_ready` when an app is constructed directly with the demo
+gateway, so a health probe cannot call a demo healthy.
 
 A *partial* provider configuration always fails, required or not: setting only
 one of `LARES_MODEL_BASE_URL`/`LARES_MODEL_API_KEY`, or only one of the

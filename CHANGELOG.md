@@ -10,7 +10,8 @@ record.
   neither `LARES_MODEL_BASE_URL` nor `LARES_MODEL_API_KEY` is set; fixture
   replay still counts as a provider. Independently, a half-configured primary
   or fallback (only one of the pair) is refused at startup instead of falling
-  back to the deterministic gateway.
+  back to the deterministic gateway. `/ready` adds a `model` check and reports
+  `not_ready` when a required deployment is still on the demo gateway.
 
 - **A bad provider is found before a user finds it (#681)**: `lares model check`
   sends one 32-token completion and reports the result with exit `0`/`1`/`2`
