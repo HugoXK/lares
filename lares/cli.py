@@ -2438,6 +2438,120 @@ def _audit_turn(args: argparse.Namespace) -> int:
 
 
 
+def _audit_tools(args: argparse.Namespace) -> int:
+    """Print the agent tool calls recorded for one turn.
+
+    ``tool_call`` events keep the argument hash, decision, latency and memory
+    ids, never the argument text, so this view is safe to paste into an
+    incident. ``--turn`` is ``<conversation>:<turn>`` (the same id ``audit
+    turn`` takes) or a bare turn number when the caller does not know the
+    conversation.
+    """
+
+    from .config import Config
+    from .errors import BadRequest
+    from .factory import build_repository
+    from .tools import TOOL_EVENT_TYPE
+    from .usage_report import parse_window
+
+    try:
+        since = parse_window(getattr(args, "since", None))
+    except (BadRequest, ValueError) as error:
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    try:
+        limit = int(getattr(args, "limit", TOOL_SCAN_LIMIT))
+    except (TypeError, ValueError):
+        limit = 0
+    if limit < 1:
+        print("error: --limit must be a positive integer", file=sys.stderr)
+        return 2
+    turn_id = str(args.turn)
+    conversation_id, separator, suffix = turn_id.rpartition(":")
+    try:
+        if separator and suffix.isdigit():
+            wanted_turn: Optional[int] = int(suffix)
+            session = conversation_id
+        else:
+            wanted_turn, session = int(turn_id), None
+    except ValueError:
+        print("error: --turn must be <conversation>:<turn> or a turn number", file=sys.stderr)
+        return 2
+    # The turn filter runs in Python, so the page must be wider than the answer:
+    # a limit read before filtering would answer "no calls" for a turn that only
+    # fell outside the newest N rows. ``--limit`` caps the rows printed, after
+    # the filter; it never sizes the scan.
+    scan = TOOL_SCAN_LIMIT
+    repository = build_repository(Config.from_env())
+    try:
+        events = repository.list_events(
+            session_id=session, event_type=TOOL_EVENT_TYPE, limit=scan
+        )
+    finally:
+        repository.close()
+    truncated = len(events) >= scan
+    rows = []
+    for event in reversed(events):
+        payload = event.get("payload") or {}
+        if payload.get("turn") != wanted_turn:
+            continue
+        if since is not None and float(event.get("created_at") or 0.0) < since:
+            continue
+        rows.append(
+            {
+                "created_at": float(event.get("created_at") or 0.0),
+                "session_id": str(event.get("session_id") or ""),
+                "tool": payload.get("tool"),
+                "decision": payload.get("decision"),
+                "call_id": payload.get("call_id"),
+                "argument_hash": payload.get("argument_hash"),
+                "latency_ms": payload.get("latency_ms"),
+                "memory_ids": payload.get("memory_ids") or [],
+                "reason": payload.get("reason"),
+            }
+        )
+    rows = rows[:limit]
+    if args.json:
+        print(json.dumps({"turn": turn_id, "calls": rows}, ensure_ascii=False, indent=2))
+        if truncated:
+            print(SCAN_CAP_NOTE, file=sys.stderr)
+        return 0
+    if not rows:
+        if truncated:
+            print(SCAN_CAP_NOTE, file=sys.stderr)
+            print(
+                "no tool calls for turn %s in the newest %d rows (scan truncated)"
+                % (turn_id, scan)
+            )
+            return 0
+        print("no tool calls for turn %s" % turn_id)
+        return 0
+    for row in rows:
+        print(
+            "%12.3f  %-8s %-16s %-24s %-12s %s  %s  %s"
+            % (
+                row["created_at"],
+                row["tool"],
+                row["decision"],
+                row["call_id"],
+                row["session_id"] or "-",
+                str(row["argument_hash"] or "")[:16] or "-",
+                ",".join(str(value) for value in row["memory_ids"]) or "-",
+                row["reason"] or "",
+            )
+        )
+    if truncated:
+        print(SCAN_CAP_NOTE, file=sys.stderr)
+    return 0
+
+
+#: How many journal rows one ``audit tools`` call scans. The turn filter runs in
+#: Python, so a page sized like the answer would drop older calls silently.
+TOOL_SCAN_LIMIT = 5000
+
+#: Printed when a filtered audit page may have stopped before the matching rows.
+SCAN_CAP_NOTE = "note: scan cap reached; narrow the window with --since"
+
 #: How many journal rows one ``audit decisions`` call scans when a filter is
 #: active. ``list_events`` has no offset, so the filters run in Python; the cap
 #: keeps the call bounded and the footer says when it was reached.
@@ -4176,6 +4290,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify", action="store_true", help="rebuild each prompt from live state"
     )
     audit_replay_parser.add_argument("--json", action="store_true")
+    audit_tools_parser = audit_sub.add_parser(
+        "tools", help="agent tool calls for one turn, by argument hash and decision"
+    )
+    audit_tools_parser.add_argument("--turn", required=True)
+    audit_tools_parser.add_argument(
+        "--limit", type=int, default=1000, help="rows to print (default 1000)"
+    )
+    audit_tools_parser.add_argument("--since", default=None)
+    audit_tools_parser.add_argument("--json", action="store_true")
 
     audit_memory_parser = audit_sub.add_parser(
         "memory", help="every memory edit, deletion, undo, and actor for a user"
@@ -5038,6 +5161,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "replay":
             return _audit_replay(args)
+
+        if args.action == "tools":
+            return _audit_tools(args)
 
 
         if args.action == "decisions":
