@@ -41,6 +41,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
 | POST | `/v1/tools/memory/search` | agent tool: the same ranked read, in the P52 envelope |
+| POST | `/v1/tools/memory/write` | agent tool: write a relic from a cited turn + evidence span |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
 | POST | `/v1/conversations` | start a conversation |
@@ -124,6 +125,12 @@ curl -s -X POST http://127.0.0.1:8787/v1/retrieve \
   MCP tools; see [`MCP.md`](MCP.md).
 
 ### Agent memory tools
+
+`POST /v1/tools/memory/write` takes `kind`, `text`, `source_turn` and an
+`evidence` span (`turn`, `start`, `end`, `text`) of that turn. A missing or
+unknown turn, a bad span, or blocked text is `rejected` and writes nothing. It
+runs the extraction pipeline, so the caller cannot set `status`, `importance`
+or `branch_id`.
 
 `POST /v1/tools/memory/search` is the same read as `/v1/retrieve`, wrapped in
 the envelope every P52 tool shares: `tool`, `call_id` (echoed when supplied),

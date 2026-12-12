@@ -133,3 +133,110 @@ class ToolSearchTests(unittest.TestCase):
             tools.envelope(tool="delete", decision="not_written", call_id="c", reason="")
         with self.assertRaises(ValueError):
             tools.envelope(tool="search", decision="ok", call_id="c", reason="")
+
+
+def add_turn(app, character, turn=1, text="I like tea."):
+    """A stored user turn the write tool can cite as provenance."""
+
+    conversation_id = "conv_tools_%d" % turn
+    app.repo.save_conversation(
+        {
+            "id": conversation_id,
+            "character_id": character["id"],
+            "user_id": "u1",
+            "branch_id": "main",
+            "parent_id": None,
+            "turn": turn,
+            "created_at": 1.0,
+            "tenant_id": "default",
+        }
+    )
+    app.repo.append_message(
+        {
+            "id": "msg_tools_%d" % turn,
+            "conversation_id": conversation_id,
+            "role": "user",
+            "text": text,
+            "turn": turn,
+            "sequence": 2,
+            "engine": None,
+            "created_at": 1.0,
+            "meta": {},
+        }
+    )
+    return conversation_id
+
+
+class ToolWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.addCleanup(self.app.repo.close)
+        self.conversation_id = add_turn(self.app, self.character)
+
+    def _body(self, **overrides):
+        text = overrides.pop("text", "I like jasmine tea")
+        body = {
+            "character_id": self.character["id"],
+            "kind": "preference",
+            "text": text,
+            "source_turn": 1,
+            "evidence": {"turn": 1, "start": 0, "end": len(text), "text": text},
+        }
+        body.update(overrides)
+        return body
+
+    def _tool_memories(self):
+        return [
+            memory
+            for memory in self.app.repo.list_memories(self.character["id"])
+            if (memory.meta or {}).get("source") == "tool"
+        ]
+
+    def test_a_write_needs_a_source_turn_and_evidence(self):
+        for body in (
+            {key: value for key, value in self._body().items() if key != "evidence"},
+            {key: value for key, value in self._body().items() if key != "source_turn"},
+            self._body(evidence={"turn": 1, "start": 0, "end": 3, "text": "nope"}),
+        ):
+            result = self.app.memory_tool_write(body)
+            self.assertEqual(result["decision"], "rejected")
+        self.assertEqual(self._tool_memories(), [])
+
+    def test_an_unknown_turn_is_rejected_and_writes_nothing(self):
+        result = self.app.memory_tool_write(self._body(source_turn=9))
+        self.assertEqual((result["decision"], result["reason"]), ("rejected", "bad_request"))
+        result = self.app.memory_tool_write(
+            self._body(evidence={"turn": 2, "start": 0, "end": 1, "text": "I"})
+        )
+        self.assertEqual(result["reason"], "evidence_turn_mismatch")
+        self.assertEqual(self._tool_memories(), [])
+
+    def test_a_write_goes_through_the_pipeline_and_ignores_agent_fields(self):
+        result = self.app.memory_tool_write(
+            self._body(status="active", importance=1.0, branch_id="evil")
+        )
+        self.assertEqual(result["decision"], "written")
+        self.assertEqual(result["provenance"]["source_turn"], 1)
+        self.assertEqual(result["memory"]["branch_id"], "main")
+        self.assertEqual(result["memory"]["importance"], 0.5)
+        self.assertEqual(result["memory"]["meta"]["source"], "tool")
+
+    def test_the_event_has_the_turn_and_hash_but_no_argument_text(self):
+        self.app.memory_tool_write(self._body(call_id="call_write"))
+        events = [
+            event
+            for event in self.app.repo.list_events(limit=100)
+            if event["type"] == tools.TOOL_EVENT_TYPE
+        ]
+        payload = events[0]["payload"]
+        self.assertEqual((payload["tool"], payload["turn"]), ("write", 1))
+        self.assertEqual(payload["decision"], "written")
+        self.assertNotIn("jasmine", json.dumps(payload))
+
+    def test_the_route_dispatches_and_is_scoped_for_api_keys(self):
+        status, result = self.app.dispatch("POST", "/v1/tools/memory/write", self._body())
+        self.assertEqual((status, result["decision"]), (200, "written"))
+        self.assertEqual(
+            api_key_route_scope("POST", ["v1", "tools", "memory", "write"]),
+            (True, "memory:write"),
+        )

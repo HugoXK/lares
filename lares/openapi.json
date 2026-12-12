@@ -2614,6 +2614,94 @@
           "admin"
         ]
       }
+    },
+    "/v1/tools/memory/write": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Write a relic as an agent tool",
+        "description": "The extraction write pipeline behind an agent call. source_turn must resolve to a user turn of this character and evidence must be a well-formed span of that turn; kind, text and provenance are the only inputs, so status, importance and branch are chosen by the pipeline, never by the caller. The call is audited by argument hash.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "text",
+                  "source_turn",
+                  "evidence"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "source_turn": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    ],
+                    "description": "Turn number, <conversation>:<turn>, or a user-message id."
+                  },
+                  "source_id": {
+                    "type": "string"
+                  },
+                  "evidence": {
+                    "type": "object",
+                    "required": [
+                      "turn",
+                      "start",
+                      "end",
+                      "text"
+                    ],
+                    "properties": {
+                      "turn": {
+                        "type": "integer"
+                      },
+                      "start": {
+                        "type": "integer"
+                      },
+                      "end": {
+                        "type": "integer"
+                      },
+                      "text": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "call_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result: written or not_written"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
     }
   },
   "components": {

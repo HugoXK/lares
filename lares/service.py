@@ -440,6 +440,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "characters", "{character_id}", "memories"),
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
+    ("v1", "tools", "memory", "write"),
     ("v1", "safety", "screen"),
     ("v1", "conversations"),
     ("v1", "conversations", "{conversation_id}"),
@@ -651,6 +652,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("GET", ("v1", "memories", "*", "provenance"), "memory:read"),
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
     ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
+    ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
     # Reading your own principal needs no scope: it is how a caller checks
@@ -1680,6 +1682,147 @@ class App:
             conflicts=result["conflicts"],
         )
 
+    def memory_tool_write(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_write``: the extraction pipeline behind an agent call.
+
+        Turn, text and provenance go to ``plan_writes``/``_apply_plan``.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        arguments = {
+            key: payload[key]
+            for key in ("character_id", "kind", "text", "source_turn",
+                        "source_turn_id", "source_id", "evidence", "user_id")
+            if key in payload
+        }
+        def answered(decision: str, reason: str, **extra: Any) -> Dict[str, Any]:
+            self._record_tool_call(
+                "write", call_id, arguments, decision, started, reason=reason,
+                turn=extra.get("turn"),
+                session_id=extra.get("conversation_id"),
+            )
+            return memory_tools.envelope(
+                tool="write", decision=decision, call_id=call_id, reason=reason,
+                **extra,
+            )
+
+        character = self._require_character(
+            require_str(payload, "character_id", max_length=MAX_USER_ID)
+        )
+        kind = ensure_allowed(
+            require_str(payload, "kind", max_length=MAX_NAME), KINDS, "kind"
+        )
+        text = require_str(payload, "text", max_length=MAX_TEXT)
+        evidence = payload.get("evidence")
+        reason = evidence_error(evidence)
+        if reason is not None:
+            return answered("rejected", reason)
+        raw_turn = payload.get("source_turn", payload.get("source_turn_id"))
+        if isinstance(raw_turn, bool) or not isinstance(raw_turn, (int, str)):
+            return answered("rejected", "source_turn_missing")
+
+        caller = self._member_scope()
+        declared = optional_str(payload, "user_id", max_length=MAX_USER_ID)
+        if caller is not None and declared is not None and declared != caller:
+            raise ApiError(403, "forbidden", "user_id does not match the caller")
+        try:
+            if isinstance(raw_turn, int):
+                conversation, turn, source_id = self._resolve_turn_number(
+                    character["id"],
+                    raw_turn,
+                    optional_str(payload, "source_id", max_length=MAX_USER_ID),
+                    caller,
+                    declared,
+                )
+            else:
+                conversation, turn, source_id = self._resolve_source_turn(
+                    character["id"], raw_turn
+                )
+        except ApiError as error:
+            if error.status == 403:
+                self._record_tool_call(
+                    "write", call_id, arguments, "rejected", started,
+                    reason=error.code,
+                )
+                raise
+            return answered("rejected", error.code)
+
+        owner = str(conversation.get("user_id") or "")
+        if caller is not None and owner and owner != caller:
+            raise ApiError(403, "forbidden", "user_id does not match the caller")
+        if declared is not None and owner and owner != declared:
+            return answered("rejected", "source_turn_belongs_to_another_user")
+        if int(evidence.get("turn")) != turn:
+            # The span and the cited turn must be the same event; accepting a
+            # span from another turn would store a proof of the wrong thing.
+            return answered("rejected", "evidence_turn_mismatch")
+        if screen(text, self.policy)["action"] == "block":
+            return answered("rejected", "policy_blocked")
+
+        conversation_id = str(conversation["id"])
+        user_id = owner or caller or "keeper"
+        branch = str(conversation.get("branch_id") or "main")
+        tenant_id = current_tenant()
+        novel_turn = {"turn": turn, "conversation_id": conversation_id}
+        plan = plan_writes(
+            self.repo.list_memories(
+                character["id"], branch=branch, tenant_id=tenant_id
+            ),
+            [{"kind": kind, "text": text, "evidence": dict(evidence)}],
+            branch_id=branch,
+            source_turn=turn,
+            source_id=source_id,
+            created_at=self.now(),
+            meta={
+                "character_id": character["id"],
+                "user_id": user_id,
+                "conversation_id": conversation_id,
+                "source": "tool",
+            },
+        )
+        rejected = next((row for row in plan.decisions if row.action == "rejected"), None)
+        if rejected is not None:
+            return answered("rejected", rejected.reason_code)
+        if not plan.writes and not plan.superseded:
+            skipped = plan.decisions[0] if plan.decisions else None
+            return answered(
+                "not_written",
+                skipped.reason_code if skipped is not None else "no_change",
+                memory_id=skipped.memory_id if skipped is not None else None,
+                **novel_turn,
+            )
+        record = ExtractionRecord(
+            conversation_id=conversation_id,
+            character_id=character["id"],
+            user_id=user_id,
+            branch_id=branch,
+            turn=turn,
+            text=text,
+            source_id=source_id,
+            tenant_id=tenant_id,
+            created_at=self.now(),
+        )
+        self._apply_plan(plan, record)
+        memory = plan.writes[0] if plan.writes else None
+        if memory is None:
+            return answered("not_written", "no_change", **novel_turn)
+        return answered(
+            "written",
+            "written from turn provenance",
+            memory_id=memory.id,
+            provenance={
+                "source_turn": turn,
+                "source_id": source_id,
+                "conversation_id": conversation_id,
+            },
+            memory=memory.to_dict(),
+            **novel_turn,
+        )
+
     def _record_tool_call(
         self,
         tool: str,
@@ -1690,6 +1833,8 @@ class App:
         *,
         memory_ids: Sequence[str] = (),
         reason: Optional[str] = None,
+        turn: Optional[int] = None,
+        session_id: Optional[str] = None,
     ) -> None:
         """Append the audit event; the argument itself never enters the row."""
 
@@ -1704,8 +1849,9 @@ class App:
                     latency_ms=(time.monotonic() - started) * 1000.0,
                     memory_ids=memory_ids,
                     reason=reason,
+                    turn=turn,
                 ),
-                "session_id": None,
+                "session_id": session_id,
                 "created_at": self.now(),
             }
         )
@@ -9150,6 +9296,9 @@ class App:
 
             if method == "POST" and parts == ["v1", "tools", "memory", "search"]:
                 return 200, self.memory_tool_search(body)
+
+            if method == "POST" and parts == ["v1", "tools", "memory", "write"]:
+                return 200, self.memory_tool_write(body)
 
             if method == "POST" and parts == ["v1", "safety", "screen"]:
                 return 200, self.screen_text(body)

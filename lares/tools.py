@@ -79,8 +79,13 @@ def event_payload(
     latency_ms: float,
     memory_ids: Sequence[str] = (),
     reason: Optional[str] = None,
+    turn: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """What the ``tool_call`` audit event carries: never the argument text."""
+    """What the ``tool_call`` audit event carries: never the argument text.
+
+    ``turn`` is the resolved provenance turn, not a caller string, so the
+    per-turn write cap can count accepted writes without trusting a header.
+    """
 
     return {
         "tool": tool,
@@ -90,4 +95,5 @@ def event_payload(
         "latency_ms": round(float(latency_ms), 3),
         "memory_ids": [str(value) for value in list(memory_ids)[:MAX_EVENT_MEMORY_IDS]],
         "reason": str(reason) if reason is not None else None,
+        "turn": None if turn is None else int(turn),
     }
