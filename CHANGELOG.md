@@ -11,6 +11,11 @@ record.
   `expired`, never applied). Every maintenance pass lapses overdue rows and
   reports `approvals_expired`.
 
+- **The agent forget tool needs confirmation and admin (#55)**: `POST
+  /v1/tools/memory/forget` tombstones only with `confirm=true` and the admin
+  role; without confirmation it records a pending approval, and a non-admin
+  that confirms gets 403.
+
 - **The agent correct tool reuses the correction path (#55)**: `POST
   /v1/tools/memory/correct` writes a superseding relic with `corrected_from`
   and marks the old one superseded; a missing id is `rejected`.
