@@ -2803,6 +2803,51 @@
           }
         }
       }
+    },
+    "/v1/tools/memory/forget": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Forget a relic as an agent tool",
+        "description": "Destructive: requires confirm=true and the admin role. Otherwise the call records a pending approval and leaves the relic untouched; an admin resolves it through POST /v1/tools/approvals/{id}. Audited by argument hash.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "memory_id"
+                ],
+                "properties": {
+                  "memory_id": {
+                    "type": "string"
+                  },
+                  "confirm": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "call_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result: written, pending_approval or rejected"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
     }
   },
   "components": {

@@ -49,6 +49,7 @@ from .auth import (
     ControlTokenInvalid,
     authenticate,
     current_principal,
+    current_roles,
     current_tenant,
     require_role,
     require_scope,
@@ -443,6 +444,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
     ("v1", "tools", "memory", "correct"),
+    ("v1", "tools", "memory", "forget"),
     ("v1", "tools", "approvals", "{id}"),
     ("v1", "safety", "screen"),
     ("v1", "conversations"),
@@ -657,6 +659,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
     ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
     ("POST", ("v1", "tools", "memory", "correct"), "memory:write"),
+    ("POST", ("v1", "tools", "memory", "forget"), "memory:write"),
     ("POST", ("v1", "tools", "approvals", "*"), "approvals:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
@@ -1957,6 +1960,88 @@ class App:
             memory=corrected,
         )
 
+    def memory_tool_forget(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_forget``: destructive, so it needs confirmation *and* admin.
+
+        A call that passes ``confirm=true`` without the admin role is refused
+        with 403. A call without confirmation records a pending approval and
+        leaves the relic untouched; an admin resolves it through ``POST
+        /v1/tools/approvals/{id}``, so the request is not a dead end.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        memory_id = require_str(payload, "memory_id", max_length=MAX_USER_ID)
+        arguments = {
+            key: payload[key]
+            for key in ("memory_id", "confirm", "call_id")
+            if key in payload
+        }
+        confirmed = payload.get("confirm") is True
+        if confirmed:
+            try:
+                require_role("admin")
+            except Forbidden:
+                self._record_tool_call(
+                    "forget", call_id, arguments, "rejected", started,
+                    reason="forbidden",
+                )
+                raise
+            try:
+                self.delete_memory(memory_id)
+            except ApiError as error:
+                self._record_tool_call(
+                    "forget", call_id, arguments, "rejected", started,
+                    reason=error.code,
+                )
+                if error.status == 404:
+                    return memory_tools.envelope(
+                        tool="forget", decision="rejected", call_id=call_id,
+                        reason=error.code,
+                    )
+                raise
+            self._record_tool_call(
+                "forget", call_id, arguments, "written", started,
+                memory_ids=[memory_id], reason="forgotten",
+            )
+            return memory_tools.envelope(
+                tool="forget", decision="written", call_id=call_id,
+                reason="forgotten", memory_id=memory_id,
+            )
+        memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
+        if memory is None:
+            return memory_tools.envelope(
+                tool="forget", decision="rejected", call_id=call_id,
+                reason="not_found",
+            )
+        reasons = ["confirm_required"]
+        if "admin" not in current_roles():
+            reasons.append("admin_required")
+        approval = self.repo.save_memory_approval(
+            {
+                "tenant_id": current_tenant(),
+                "user_id": memory.meta.get("user_id"),
+                "character_id": memory.meta.get("character_id"),
+                "tool": "forget",
+                "payload": {"call_id": call_id, "memory_id": memory_id},
+            }
+        )
+        self._record_tool_call(
+            "forget", call_id, arguments, "pending_approval", started,
+            memory_ids=[memory_id], reason=";".join(reasons),
+        )
+        return memory_tools.envelope(
+            tool="forget",
+            decision="pending_approval",
+            call_id=call_id,
+            reason=";".join(reasons),
+            memory_id=memory_id,
+            approval_id=approval["id"],
+        )
+
     def resolve_tool_approval(
         self, approval_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -1998,6 +2083,19 @@ class App:
             return answered("not_written", reason, approval_status=current["status"])
         if status == "denied":
             return answered("not_written", "denied", approval_status="denied")
+        if resolved["tool"] == "forget":
+            memory_id = str((resolved.get("payload") or {}).get("memory_id") or "")
+            try:
+                self.delete_memory(memory_id)
+            except ApiError as error:
+                return answered(
+                    "not_written", error.code, approval_status="approved",
+                    memory_id=memory_id,
+                )
+            return answered(
+                "written", "forgotten", approval_status="approved",
+                memory_id=memory_id,
+            )
         if resolved["tool"] != "write":
             return answered(
                 "not_written",
@@ -9553,6 +9651,9 @@ class App:
 
             if method == "POST" and parts == ["v1", "tools", "memory", "correct"]:
                 return 200, self.memory_tool_correct(body)
+
+            if method == "POST" and parts == ["v1", "tools", "memory", "forget"]:
+                return 200, self.memory_tool_forget(body)
 
             if (
                 method == "POST"

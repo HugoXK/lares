@@ -653,3 +653,11 @@ Writes a superseding relic that carries corrected_from and marks the old one sup
 
 **Responses**: `200`, `400`, `403`
 
+## POST /v1/tools/memory/forget
+
+Forget a relic as an agent tool
+
+Destructive: requires confirm=true and the admin role. Otherwise the call records a pending approval and leaves the relic untouched; an admin resolves it through POST /v1/tools/approvals/{id}. Audited by argument hash.
+
+**Responses**: `200`, `400`, `403`
+

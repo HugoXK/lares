@@ -320,6 +320,73 @@ class ToolCorrectTests(unittest.TestCase):
         self.assertEqual(result["reason"], "not_found")
 
 
+class ToolForgetTests(unittest.TestCase):
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.addCleanup(self.app.repo.close)
+        add_turn(self.app, self.character)
+        text = "I like jasmine tea"
+        self.memory_id = self.app.memory_tool_write(
+            {
+                "character_id": self.character["id"],
+                "kind": "preference",
+                "text": text,
+                "source_turn": 1,
+                "evidence": {"turn": 1, "start": 0, "end": len(text), "text": text},
+            }
+        )["memory_id"]
+
+    def _status(self):
+        return self.app.repo.get_memory(self.memory_id, tenant_id="default").status
+
+    def test_forget_without_confirmation_waits_for_approval(self):
+        result = self.app.memory_tool_forget({"memory_id": self.memory_id})
+        self.assertEqual(result["decision"], "pending_approval")
+        self.assertEqual(result["reason"], "confirm_required;admin_required")
+        self.assertEqual(self._status(), "active")
+        approval = self.app.repo.get_memory_approval(result["approval_id"])
+        self.assertEqual((approval["tool"], approval["status"]), ("forget", "pending"))
+
+    def test_a_member_that_confirms_is_forbidden(self):
+        with self.assertRaises(Forbidden):
+            self.app.memory_tool_forget(
+                {"memory_id": self.memory_id, "confirm": True}
+            )
+        self.assertEqual(self._status(), "active")
+
+    def test_an_admin_with_confirmation_tombstones(self):
+        token = set_principal({"tenant_id": "default", "roles": ["admin"]})
+        try:
+            result = self.app.memory_tool_forget(
+                {"memory_id": self.memory_id, "confirm": True}
+            )
+        finally:
+            reset_principal(token)
+        self.assertEqual(result["decision"], "written")
+        self.assertEqual(self._status(), "tombstoned")
+
+    def test_an_approved_forget_runs_once(self):
+        pending = self.app.memory_tool_forget({"memory_id": self.memory_id})
+        token = set_principal({"tenant_id": "default", "roles": ["admin"]})
+        try:
+            first = self.app.resolve_tool_approval(
+                pending["approval_id"], {"status": "approved"}
+            )
+            second = self.app.resolve_tool_approval(
+                pending["approval_id"], {"status": "approved"}
+            )
+        finally:
+            reset_principal(token)
+        self.assertEqual((first["decision"], second["decision"]), ("written", "not_written"))
+        self.assertEqual(second["reason"], "already_resolved")
+        self.assertEqual(self._status(), "tombstoned")
+
+    def test_an_unknown_relic_is_rejected(self):
+        result = self.app.memory_tool_forget({"memory_id": "mem_missing"})
+        self.assertEqual(result["decision"], "rejected")
+        self.assertEqual(result["reason"], "not_found")
+
+
 class ToolApprovalTests(unittest.TestCase):
     def setUp(self):
         self.app, self.character = make_app()

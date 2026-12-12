@@ -43,6 +43,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/tools/memory/search` | agent tool: the same ranked read, in the P52 envelope |
 | POST | `/v1/tools/memory/write` | agent tool: write a relic from a cited turn + evidence span |
 | POST | `/v1/tools/memory/correct` | agent tool: supersede a relic, keeping `corrected_from` |
+| POST | `/v1/tools/memory/forget` | agent tool: destructive; needs `confirm=true` + admin, else `pending_approval` |
 | POST | `/v1/tools/approvals/:id` | admin: resolve a pending tool approval (`approved`/`denied`) |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
@@ -140,6 +141,12 @@ admin resolves it.
 `corrected_from` and marks the old one `superseded`; it calls the same
 correction path as `PATCH /v1/memories/:id`, so the new relic inherits the
 original turn provenance. A missing id is `rejected`.
+
+`POST /v1/tools/memory/forget` is destructive and needs `confirm=true` **and**
+the admin role. Without `confirm=true` it returns `pending_approval` and leaves
+the relic untouched; a caller that passes `confirm=true` without the admin role
+gets `403`. An admin can resolve the pending request, which runs the same
+tombstone path.
 
 `POST /v1/tools/approvals/:id` is admin-only. `approved` replays the stored
 write through the same pipeline exactly once — the pending→approved store
