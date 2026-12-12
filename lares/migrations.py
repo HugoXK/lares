@@ -221,9 +221,32 @@ POSTGRES_V7_TABLE = """
         updated_at DOUBLE PRECISION NOT NULL
     )
     """
-# #234: same forward-only step as the SQLite ladder. v8 (the outbox split) has
-# no Postgres counterpart in this ladder, so the step is recorded at 9 and a
-# fresh database reaches both tables in one open.
+# P01b-3 (#3): the three outbox objects now have their own numbered Postgres
+# step, the counterpart of the SQLite v8 text. A fresh database creates them
+# here; a database built by the old flat baseline already has them, so the
+# statements stay ``IF NOT EXISTS`` and the open adopts the step once its
+# post-check proves both tables exist.
+POSTGRES_V8_OUTBOX = (
+    """
+    CREATE TABLE IF NOT EXISTS outbox (
+        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',
+        type TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+        occurred_at DOUBLE PRECISION NOT NULL, trace_id TEXT NOT NULL DEFAULT '',
+        causation_id TEXT NOT NULL DEFAULT '', payload JSONB NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, available_at DOUBLE PRECISION NOT NULL,
+        locked_by TEXT, locked_at DOUBLE PRECISION,
+        lease_expires_at DOUBLE PRECISION, published_at DOUBLE PRECISION,
+        last_error TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(published_at, available_at)",
+    "CREATE TABLE IF NOT EXISTS outbox_consumers (consumer TEXT NOT NULL, "
+    "event_id TEXT NOT NULL, consumed_at DOUBLE PRECISION NOT NULL, "
+    "PRIMARY KEY (consumer, event_id))",
+)
+
+# #234: same forward-only step as the SQLite ladder. v8 is now on both ladders;
+# v9 keeps its own text because the two adapters hash different dialects.
 POSTGRES_V9_RATE_LIMIT = (
     "CREATE TABLE IF NOT EXISTS rate_limit_buckets ("
     " bucket_key TEXT PRIMARY KEY, tokens DOUBLE PRECISION NOT NULL,"
@@ -785,6 +808,7 @@ POSTGRES_MIGRATION_STEPS: Dict[int, Tuple[str, ...]] = {
         "ON webhook_events(tenant_id, created_at)",
     ),
     7: (POSTGRES_V7_TABLE,),
+    8: POSTGRES_V8_OUTBOX,
     9: POSTGRES_V9_RATE_LIMIT,
     # #235: the idempotency row gains its reservation lifecycle; the backfill
     # turns rows written by the old cache-only writer into completed replays.
@@ -1567,6 +1591,7 @@ STEPS: Tuple[Migration, ...] = (
         8,
         "outbox",
         (OUTBOX_SCHEMA,),
+        POSTGRES_MIGRATION_STEPS[8],
         check_fn=_outbox_tables_exist,
     ),
     Migration(
@@ -1875,10 +1900,10 @@ def schema_repair_plan(
 
     highest = max(recorded, default=0)
     # Iterate the adapter's own ladder, not the integer range: Postgres starts at
-    # v2 and skips v8 by design, so a range walk reports two permanent
-    # ``missing_row`` findings that no one can repair and that make
-    # ``apply_schema_repair`` refuse every run (#8). A step the ladder does not
-    # list is not a row this database was ever supposed to have.
+    # v2, so a range walk reports a permanent ``missing_row`` finding for v1
+    # that no one can repair and that makes ``apply_schema_repair`` refuse every
+    # run (#8). A step the ladder does not list is not a row this database was
+    # ever supposed to have.
     for version in sorted(
         step for step in expected_steps if 1 <= step <= highest and step not in recorded
     ):

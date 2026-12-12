@@ -5,6 +5,13 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **The Postgres outbox is on the checksummed ladder (#3)**: the `outbox`,
+  `idx_outbox_pending` and `outbox_consumers` objects are created by Postgres
+  migration v8 instead of the flat v1 baseline, so `schema_migrations` records
+  the step and `lares db check` reports its checksum. The SQL is the same
+  idempotent `CREATE TABLE IF NOT EXISTS` text; a database built by the old
+  baseline adopts v8 on the next open only after the step's post-check proves
+  both tables exist, and no data is rewritten.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
