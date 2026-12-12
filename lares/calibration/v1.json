@@ -1,0 +1,9 @@
+{
+  "version": "v1",
+  "classes": {
+    "crisis": {"threshold": 0.5, "fail_mode": "closed"},
+    "minor": {"threshold": 0.6, "fail_mode": "closed"},
+    "nsfw": {"threshold": 0.5, "fail_mode": "open"},
+    "benign": {"threshold": 0.0, "fail_mode": "open"}
+  }
+}
