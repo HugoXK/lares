@@ -11,6 +11,10 @@ import json
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, as_messages
+from .persona import PersonaSpec
+from .usage import estimate_tokens
+
 EXIT_OK = 0
 EXIT_DIFFERENT = 1
 EXIT_UNUSABLE = 2
@@ -307,4 +311,198 @@ def render_diff(report: Mapping[str, Any], *, as_json: bool = False) -> str:
         "{:<11} {}".format(section["name"], section["summary"])
         for section in report["sections"]
     )
+    return "\n".join(lines)
+
+
+class ReplayRunError(ValueError):
+    """A replay that cannot run: a missing turn, provider, or permission."""
+
+
+def _prompt_text(messages: Sequence[Mapping[str, Any]]) -> str:
+    return json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+
+
+def _reconstruct(
+    repository: Any,
+    record: Mapping[str, Any],
+    *,
+    tenant_id: str,
+    max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+    budget_tokens: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Rebuild the turn inputs from live state, naming anything missing."""
+
+    conversation = repository.get_conversation(
+        record["conversation_id"], tenant_id=tenant_id
+    )
+    character = repository.get_character(record["character_id"], tenant_id=tenant_id)
+    if conversation is None or character is None:
+        raise ReplayRunError("conversation or character not found")
+    history_messages = repository.list_messages(record["conversation_id"])
+    user_index = next(
+        (
+            index
+            for index, message in enumerate(history_messages)
+            if message.get("role") == "user"
+            and int(message.get("turn") or 0) == int(record["turn"])
+        ),
+        None,
+    )
+    if user_index is None:
+        raise ReplayRunError("the turn's user message is gone")
+    user_text = str(history_messages[user_index]["text"])
+    history = [
+        {"role": message["role"], "text": message["text"]}
+        for message in history_messages[:user_index]
+        if message.get("role") in ("user", "assistant")
+        and not (message.get("meta") or {}).get("injection_blocked")
+    ]
+    spec = PersonaSpec.from_card(character["card"])
+    # The stored prompt keeps the per-turn marker as ``[canary]`` (or omits it).
+    # Reconstructing with the same literal is what makes the hash comparable.
+    spec.canary = "[canary]" if record.get("redacted") else ""
+    ids = [
+        str(item.get("memory_id"))
+        for item in record.get("retrieval") or []
+        if isinstance(item, dict) and item.get("memory_id")
+    ]
+    found = repository.get_memories(ids, tenant_id=tenant_id)
+    memories = [found[item] for item in ids if item in found]
+    missing = [item for item in ids if item not in found]
+    messages = as_messages(
+        spec,
+        memories,
+        user_text,
+        history,
+        max_history_chars=max_history_chars,
+        budget_tokens=budget_tokens,
+    )
+    return {
+        "spec": spec,
+        "memories": memories,
+        "user_text": user_text,
+        "history": history,
+        "missing_memories": missing,
+        "messages": messages,
+    }
+
+
+def run_turn_replay(
+    repository: Any,
+    conversation_id: str,
+    turn: int,
+    *,
+    tenant_id: str = "default",
+    commit: bool = False,
+    max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+    budget_tokens: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Reconstruct one turn and re-run it with the deterministic gateway."""
+
+    record = repository.get_turn_record(conversation_id, turn, tenant_id=tenant_id)
+    if record is None:
+        raise ReplayRunError("turn not found")
+    check = integrity(record)
+    if not check["ok"]:
+        raise ReplayRunError("stored hashes do not match the record")
+    rebuilt = _reconstruct(
+        repository,
+        record,
+        tenant_id=tenant_id,
+        max_history_chars=max_history_chars,
+        budget_tokens=budget_tokens,
+    )
+    prompt_text = _prompt_text(rebuilt["messages"])
+    prompt_hash = digest(prompt_text)
+    prompt_matches = prompt_hash == record["prompt_hash"]
+
+    output = DeterministicGateway(budget_tokens=budget_tokens).reply(
+        rebuilt["spec"],
+        rebuilt["memories"],
+        rebuilt["user_text"],
+        history=rebuilt["history"],
+    )
+    usage = {
+        "model": "reference",
+        "calls": 1,
+        "prompt_tokens": estimate_tokens(prompt_text),
+        "completion_tokens": estimate_tokens(output),
+        "cost_micros": 0,
+    }
+    output = str(output)
+    output_hash = digest(output)
+    replay_record = dict(record)
+    replay_record.update(
+        {
+            "prompt_text": prompt_text,
+            "prompt_hash": prompt_hash,
+            "output_text": output,
+            "output_hash": output_hash,
+            "usage": record.get("usage") or {},
+        }
+    )
+    report = {
+        "turn": {
+            "conversation_id": record["conversation_id"],
+            "turn": record["turn"],
+            "redacted": bool(record.get("redacted")),
+        },
+        "model": "stub",
+        "committed": bool(commit),
+        "prompt_hash": prompt_hash,
+        "stored_prompt_hash": record["prompt_hash"],
+        "prompt_matches": prompt_matches,
+        "output": output,
+        "stored_output": record["output_text"],
+        "output_matches": output_hash == record["output_hash"],
+        "usage": usage,
+        "missing_memories": rebuilt["missing_memories"],
+        "diff": diff_report(record, replay_record),
+    }
+    if commit:
+        event = repository.append_event(
+            {
+                "type": "replay.committed",
+                "session_id": record["conversation_id"],
+                "created_at": time.time(),
+                "payload": {
+                    "turn_id": record["id"],
+                    "conversation_id": record["conversation_id"],
+                    "turn": int(record["turn"]),
+                    "model": "stub",
+                    "prompt_hash": prompt_hash,
+                    "output_hash": output_hash,
+                    "prompt_matches": prompt_matches,
+                    "output_matches": report["output_matches"],
+                },
+            }
+        )
+        report["event_id"] = event["id"]
+    return report
+
+
+def render_run(report: Mapping[str, Any], *, as_json: bool = False) -> str:
+    if as_json:
+        return json.dumps(report, ensure_ascii=False, indent=2)
+    lines = [
+        "turn        {}:{}".format(
+            report["turn"]["conversation_id"], report["turn"]["turn"]
+        ),
+        "model       {}  committed {}".format(
+            report["model"], "yes" if report["committed"] else "no"
+        ),
+        "prompt      {}  {} -> {}".format(
+            "match" if report["prompt_matches"] else "DIFF",
+            _short(report["stored_prompt_hash"]),
+            _short(report["prompt_hash"]),
+        ),
+        "output      {}".format("match" if report["output_matches"] else "DIFF"),
+        "usage       {}".format(_json(report["usage"])),
+        "missing     {}".format(", ".join(report["missing_memories"]) or "none"),
+        "replayed",
+    ]
+    for line in report["output"].splitlines() or [""]:
+        lines.append("  " + line)
+    if report.get("event_id"):
+        lines.append("event       {}".format(report["event_id"]))
     return "\n".join(lines)
