@@ -2489,6 +2489,72 @@ def _memory_why(args: argparse.Namespace) -> int:
     return 0
 
 
+def _memory_shares(args: argparse.Namespace) -> int:
+    """Grant, list or revoke a relic share through the service methods (#617).
+
+    The CLI never writes ``memory_shares`` itself: owner checks, tenant scope
+    and the grantee-character guard live in ``App``, so HTTP and the CLI cannot
+    disagree about who may consent.
+    """
+
+    from .config import Config
+    from .errors import LaresError
+    from .factory import build_app
+
+    app = build_app(Config.from_env())
+    try:
+        if args.shares_action == "list":
+            document = app.list_memory_shares(args.user)
+        elif args.shares_action == "grant":
+            document = app.grant_memory_share(args.memory, args.character)
+        else:
+            document = app.revoke_memory_share(args.memory, args.character)
+    except LaresError as error:
+        if args.json:
+            print(json.dumps(error.to_payload(), ensure_ascii=False, sort_keys=True))
+        else:
+            print(f"error: {error.code}: {error.message}", file=sys.stderr)
+        return 2
+    finally:
+        app.repo.close()
+    if args.json:
+        print(json.dumps(document, ensure_ascii=False, sort_keys=True))
+        return 0
+    if args.shares_action == "list":
+        print(f"user        {document['user_id'] or '-'}")
+        print(f"shares      {document['count']}")
+        for share in document["shares"]:
+            print(
+                "  memory {}  character {}  by {}  at {:.0f}".format(
+                    share["memory_id"],
+                    share["grantee_id"],
+                    share["granted_by"],
+                    float(share["granted_at"]),
+                )
+            )
+    elif args.shares_action == "grant":
+        share = document["share"] or {}
+        print(
+            "granted      {} -> character {}".format(
+                document["memory_id"], document["character_id"]
+            )
+        )
+        print(f"granted_by   {share.get('granted_by') or '-'}")
+    elif document["revoked"]:
+        print(
+            "revoked      {} -> character {}".format(
+                document["memory_id"], document["character_id"]
+            )
+        )
+    else:
+        print(
+            "no live share {} -> character {}".format(
+                document["memory_id"], document["character_id"]
+            )
+        )
+    return 0
+
+
 def _audit_memory(args: argparse.Namespace) -> int:
     """List memory activity recorded for one user, newest first."""
 
@@ -3197,6 +3263,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     memory_why_parser.add_argument("memory_id", help="the memory id to explain")
     memory_why_parser.add_argument("--json", action="store_true")
+
+    memory_shares_parser = memory_sub.add_parser(
+        "shares", help="grant, list or revoke a relic share for one character"
+    )
+    memory_shares_sub = memory_shares_parser.add_subparsers(dest="shares_action")
+    shares_list = memory_shares_sub.add_parser(
+        "list", help="live shares over one subject's relics"
+    )
+    shares_list.add_argument("--user", required=True)
+    shares_list.add_argument("--json", action="store_true")
+    for name, help_text in (
+        ("grant", "let one character read one relic"),
+        ("revoke", "withdraw a grant; the relic is kept"),
+    ):
+        shares_action = memory_shares_sub.add_parser(name, help=help_text)
+        shares_action.add_argument("--memory", required=True)
+        shares_action.add_argument("--character", required=True)
+        shares_action.add_argument("--json", action="store_true")
 
     usage_parser = subparsers.add_parser(
         "usage", help="report token and cost totals from the usage ledger"
@@ -4050,6 +4134,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 item.strip() for item in (args.ids or "").split(",") if item.strip()
             ]
             return _memory_bulk(args)
+        if args.action == "shares":
+            if args.shares_action in ("list", "grant", "revoke"):
+                return _memory_shares(args)
+            _subparser(parser, "memory", "shares").print_help()
+            return 2
         _subparser(parser, "memory").print_help()
         return 2
 
