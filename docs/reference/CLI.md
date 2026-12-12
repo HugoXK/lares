@@ -357,6 +357,13 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--tenant`: tenant whose turn to read (default: default)
 - `--json`
 
+## lares audit tools
+
+- `-h, --help`: show this help message and exit
+- `--turn`
+- `--limit`
+- `--json`
+
 ## lares audit memory
 
 - `-h, --help`: show this help message and exit

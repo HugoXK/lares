@@ -2016,6 +2016,77 @@ def _audit_turn(args: argparse.Namespace) -> int:
 
 
 
+def _audit_tools(args: argparse.Namespace) -> int:
+    """Print the agent tool calls recorded for one turn.
+
+    ``tool_call`` events keep the argument hash, decision, latency and memory
+    ids, never the argument text, so this view is safe to paste into an
+    incident. ``--turn`` is ``<conversation>:<turn>`` (the same id ``audit
+    turn`` takes) or a bare turn number when the caller does not know the
+    conversation.
+    """
+
+    from .config import Config
+    from .factory import build_repository
+    from .tools import TOOL_EVENT_TYPE
+
+    turn_id = str(args.turn)
+    conversation_id, separator, suffix = turn_id.rpartition(":")
+    try:
+        if separator and suffix.isdigit():
+            wanted_turn: Optional[int] = int(suffix)
+            session = conversation_id
+        else:
+            wanted_turn, session = int(turn_id), None
+    except ValueError:
+        print("error: --turn must be <conversation>:<turn> or a turn number", file=sys.stderr)
+        return 2
+    repository = build_repository(Config.from_env())
+    try:
+        events = repository.list_events(
+            session_id=session, event_type=TOOL_EVENT_TYPE, limit=args.limit
+        )
+    finally:
+        repository.close()
+    rows = []
+    for event in reversed(events):
+        payload = event.get("payload") or {}
+        if payload.get("turn") != wanted_turn:
+            continue
+        rows.append(
+            {
+                "created_at": float(event.get("created_at") or 0.0),
+                "tool": payload.get("tool"),
+                "decision": payload.get("decision"),
+                "call_id": payload.get("call_id"),
+                "argument_hash": payload.get("argument_hash"),
+                "latency_ms": payload.get("latency_ms"),
+                "memory_ids": payload.get("memory_ids") or [],
+                "reason": payload.get("reason"),
+            }
+        )
+    if args.json:
+        print(json.dumps({"turn": turn_id, "calls": rows}, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print("no tool calls for turn %s" % turn_id)
+        return 0
+    for row in rows:
+        print(
+            "%12.3f  %-8s %-16s %-24s %s  %s  %s"
+            % (
+                row["created_at"],
+                row["tool"],
+                row["decision"],
+                row["call_id"],
+                str(row["argument_hash"])[:16],
+                ",".join(str(value) for value in row["memory_ids"]) or "-",
+                row["reason"] or "",
+            )
+        )
+    return 0
+
+
 #: How many journal rows one ``audit decisions`` call scans when a filter is
 #: active. ``list_events`` has no offset, so the filters run in Python; the cap
 #: keeps the call bounded and the footer says when it was reached.
@@ -3367,6 +3438,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_turn_parser.add_argument("--json", action="store_true")
 
+    audit_tools_parser = audit_sub.add_parser(
+        "tools", help="agent tool calls for one turn, by argument hash and decision"
+    )
+    audit_tools_parser.add_argument("--turn", required=True)
+    audit_tools_parser.add_argument("--limit", type=int, default=1000)
+    audit_tools_parser.add_argument("--json", action="store_true")
+
     audit_memory_parser = audit_sub.add_parser(
         "memory", help="every memory edit, deletion, undo, and actor for a user"
     )
@@ -4004,6 +4082,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_retrieval(args)
         if args.action == "turn":
             return _audit_turn(args)
+
+        if args.action == "tools":
+            return _audit_tools(args)
 
 
         if args.action == "decisions":

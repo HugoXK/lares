@@ -11,6 +11,10 @@ record.
   `expired`, never applied). Every maintenance pass lapses overdue rows and
   reports `approvals_expired`.
 
+- **`lares audit tools --turn` reads the tool journal (#55)**: every
+  `tool_call` for a turn is listed by tool, decision, call id, argument hash,
+  latency, memory ids and reason — never the argument text.
+
 - **The agent forget tool needs confirmation and admin (#55)**: `POST
   /v1/tools/memory/forget` tombstones only with `confirm=true` and the admin
   role; without confirmation it records a pending approval, and a non-admin
