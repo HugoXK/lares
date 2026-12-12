@@ -2683,6 +2683,30 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]:
         """Consented picks: scene match, then style; one per scene tag."""
 
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Mark unread/snoozed read; a repeat leaves ``read_at`` untouched."""
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Dismiss without deleting; a repeat keeps the first timestamp."""
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        """Hide until ``until``; refuses a missing, dismissed or started row.
+
+        Dismissal and "started" are terminal: snoozing them would rewrite the
+        state to ``snoozed``, and the row would then come back once the clock
+        passed ``until`` while still carrying ``dismissed_at``. A read row can
+        be snoozed -- rescheduling is the point of the verb. A past or equal
+        instant raises ``ValueError``, but only for a row that could be
+        snoozed: a missing id returns ``False`` first, like every other
+        missing-id path in the store.
+        """
+
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
     ) -> Optional[Memory]: ...
@@ -3765,6 +3789,44 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         return _rank_exemplars(
             self.list_exemplars(character_id), scene, k, token_budget
         )
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] in ("read", "dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        if row["read_at"] is None:
+            row["read_at"] = stamp
+        row["state"] = "read"
+        return True
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] == "dismissed":
+            return False
+        stamp = time.time() if now is None else float(now)
+        if row["dismissed_at"] is None:
+            row["dismissed_at"] = stamp
+        row["state"] = "dismissed"
+        return True
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] in ("dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        until = float(until)
+        if until <= stamp:
+            raise ValueError("until must be after now")
+        row["snoozed_until"] = until
+        row["state"] = "snoozed"
+        return True
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -7654,6 +7716,53 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
     ) -> List[Dict[str, Any]]:
         return _rank_exemplars(
             self.list_exemplars(character_id), scene, k, token_budget
+        )
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'read', "
+                "read_at = COALESCE(read_at, ?) "
+                "WHERE id = ? AND state NOT IN ('read', 'dismissed', 'started')",
+                (stamp, inbox_id),
+            )
+            > 0
+        )
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'dismissed', "
+                "dismissed_at = COALESCE(dismissed_at, ?) "
+                "WHERE id = ? AND state != 'dismissed'",
+                (stamp, inbox_id),
+            )
+            > 0
+        )
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        row = self._fetchone("SELECT state FROM inbox_items WHERE id = ?", (inbox_id,))
+        if row is None or str(row["state"]) in ("dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        until = float(until)
+        if until <= stamp:
+            raise ValueError("until must be after now")
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'snoozed', snoozed_until = ? "
+                "WHERE id = ? AND state NOT IN ('dismissed', 'started')",
+                (until, inbox_id),
+            )
+            > 0
         )
 
     def get_memory(
