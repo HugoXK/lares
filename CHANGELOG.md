@@ -11,6 +11,10 @@ record.
   `expired`, never applied). Every maintenance pass lapses overdue rows and
   reports `approvals_expired`.
 
+- **The agent write tool goes through extraction (#55)**: `POST
+  /v1/tools/memory/write` requires a cited turn and evidence span and hands
+  kind/text/provenance to `plan_writes`, not a second write path.
+
 - **The first agent memory tool is a read (#55)**: `POST
   /v1/tools/memory/search` returns the chat ranking inside the shared tool
   envelope (`tool`, `call_id`, `decision`, `memory_id`, `provenance`,
