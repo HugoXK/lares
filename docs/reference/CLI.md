@@ -531,6 +531,14 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 ## lares replay
 
 - `-h, --help`: show this help message and exit
-- `--fixtures`: JSONL case file
+- `--fixtures`: JSONL judge case file
 - `--strict`: exit 1 on a mismatch
+
+## lares replay show
+
+- `-h, --help`: show this help message and exit
+- `conversation_id`
+- `turn`
+- `--tenant`: tenant whose turn to read (default: default)
+- `--json`
 
