@@ -17,6 +17,7 @@ from lares.errors import BadRequest
 from lares.migrations import (
     POSTGRES_MIGRATION_STEPS,
     apply_schema_repair,
+    migration_checksum_verdict,
     schema_repair_plan,
 )
 from lares.postgres import (
@@ -213,7 +214,7 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
 
     def test_schema_version(self):
         # PostgresRepository inherits schema_version() but keeps its own
-        # migration list; #105 only moved the SQLite outbox into v8.
+        # migration list; its v8 step creates the outbox (#3).
         self.assertEqual(self.repo.schema_version(), SCHEMA_VERSION)
 
     def test_a_takeover_loser_is_told_in_flight(self):
@@ -819,6 +820,22 @@ class PostgresApiKeyAuthTests(unittest.TestCase):
 @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
 class PostgresRepairContractTests(unittest.TestCase):
     """The same repair contract on the Postgres adapter."""
+
+    def test_reopen_adopts_the_pre_ladder_outbox_step(self):
+        # P01b-3 (#3): a database built by the flat baseline has the outbox
+        # tables but no v8 row. Re-opening records v8 once its post-check
+        # proves both tables exist; the checksum is the step's own text.
+        repository = PostgresRepository(DSN)
+        self.addCleanup(repository.close)
+        repository._execute("DELETE FROM schema_migrations WHERE version = 8")
+        repository.close()
+        repository = PostgresRepository(DSN)
+        self.addCleanup(repository.close)
+        rows = {row["version"]: row["checksum"] for row in repository.recorded_migrations()}
+        self.assertIn(8, rows)
+        self.assertEqual(
+            migration_checksum_verdict(8, rows[8], POSTGRES_MIGRATION_STEPS), "ok"
+        )
 
     def test_missing_row_repair(self):
         from lares.postgres import PostgresRepository
