@@ -2299,7 +2299,30 @@ class DeliveryContract:
         for decision_id, channel in (("dec_3", "inbox"), ("dec_1", "email")):
             with self.assertRaises(DeliveryConflict):
                 self.repo.record_delivery(decision_id, channel, "dk_1", 1030.0)
+        with self.assertRaises(DeliveryConflict):
+            self.repo.suppress_delivery("dec_4", "inbox", "dk_1", "opt_out", 1040.0)
         self.assertEqual(len(self.repo.list_deliveries()), 1)
+
+    def test_suppression_records_every_reason_and_never_overwrites(self):
+        for index, reason in enumerate(("opt_out", "block", "closed")):
+            receipt = self.repo.suppress_delivery(
+                f"dec_s{index}", "inbox", f"dk_s{index}", reason, 2000.0 + index)
+            self.assertEqual(
+                (receipt["state"], receipt["last_error"], receipt["attempts"]),
+                ("suppressed", reason, 0))
+        self.assertEqual(
+            [(r["last_error"], r["decision_id"])
+             for r in self.repo.list_deliveries("suppressed")],
+            [("closed", "dec_s2"), ("block", "dec_s1"), ("opt_out", "dec_s0")])
+        replay = self.delivery("dec_s0", "inbox", "dk_s0", now=3000.0)
+        self.assertEqual(
+            (replay["state"], replay["last_error"]), ("suppressed", "opt_out"))
+        delivered = self.delivery("dec_ok", "inbox", "dk_ok", now=4000.0)
+        self.assertEqual(self.repo.suppress_delivery(
+            "dec_ok", "inbox", "dk_ok", "opt_out", now=4010.0)["state"], "pending")
+        self.assertEqual(self.repo.get_delivery(delivered["id"])["attempts"], 1)
+        with self.assertRaises(ValueError):
+            self.repo.suppress_delivery("dec_bad", "inbox", "dk_bad", " ", now=1.0)
 
     def test_delivery_reads_are_tenant_scoped_and_newest_first(self):
         t1 = self.delivery("dec_1", "inbox", "dk_1", 1000.0, tenant_id="t1",
