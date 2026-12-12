@@ -168,6 +168,8 @@
   "citation.relic": ["Relic cited: {text}", "引用遗物：{text}"],
   "citation.erased": ["erased", "已删除"],
   "citation.corrected": ["corrected since this reply", "自本条回复后已修正"],
+  "citation.edit": ["edit this relic", "修正这件遗物"],
+  "citation.forget": ["forget this relic", "忘却这件遗物"],
   "trace.open": ["how this reply was built", "本条回复的构建轨迹"],
   "trace.expired": ["trace expired (retention pruned it)", "轨迹已过期（已按保留策略清理）"],
   "trace.failed": ["trace unavailable", "轨迹暂不可用"],
