@@ -398,6 +398,15 @@ POSTGRES_SCHEMA = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_scenes_conversation "
     "ON scenes(conversation_id)",
+    """
+    CREATE TABLE IF NOT EXISTS scene_members (
+        scene_id TEXT NOT NULL, character_id TEXT NOT NULL,
+        role TEXT NOT NULL, joined_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (scene_id, character_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_scene_members_character "
+    "ON scene_members(character_id)",
 ]
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
@@ -407,8 +416,8 @@ TRUNCATE_TABLES = (
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
-    "queue_tenants, lore_entries, memory_shares, scenes, leases, "
-    "feature_flags, stream_frames"
+    "queue_tenants, lore_entries, memory_shares, scenes, scene_members, "
+    "leases, feature_flags, stream_frames"
 )
 
 

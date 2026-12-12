@@ -2341,11 +2341,45 @@ class SceneContract:
                 self.repo.save_scene(scene)
         self.assertIsNone(self.repo.get_scene("scene_bad"))
 
+    def test_cast_is_idempotent_and_removable(self):
+        self.repo.save_character(
+            {"id": "lar_1", "name": "Aurelia", "card": {}, "created_at": 1.0,
+             "tenant_id": "t1"}
+        )
+        self.repo.save_character(
+            {"id": "lar_2", "name": "Bram", "card": {}, "created_at": 2.0,
+             "tenant_id": "t1"}
+        )
+        self.scene_fixture()
+        first = self.repo.join_scene("scene_1", "lar_1", "lead", 30.0)
+        self.repo.join_scene("scene_1", "lar_2", "cast", 31.0)
+        self.assertEqual(
+            [row["character_id"] for row in self.repo.list_scene_members("scene_1")],
+            ["lar_1", "lar_2"],
+        )
+        again = self.repo.join_scene("scene_1", "lar_1", "narrator", 32.0)
+        self.assertEqual((again["role"], again["joined_at"]), ("narrator", 32.0))
+        self.assertEqual(len(self.repo.list_scene_members("scene_1")), 2)
+        self.assertTrue(self.repo.remove_scene_member("scene_1", "lar_2"))
+        self.assertFalse(self.repo.remove_scene_member("scene_1", "lar_2"))
+        self.assertEqual(
+            [row["character_id"] for row in self.repo.list_scene_members("scene_1")],
+            ["lar_1"],
+        )
+        for scene_id, character_id, role in (
+            ("scene_missing", "lar_1", "cast"),
+            ("scene_1", "lar_missing", "cast"),
+            ("scene_1", "lar_1", " "),
+        ):
+            with self.assertRaises(BadRequest):
+                self.repo.join_scene(scene_id, character_id, role)
+        self.assertEqual(first["role"], "lead")
+
 
 class SceneSchemaTests(unittest.TestCase):
-    """P30a (#33): v26 is forward-only and both bootstraps carry the table."""
+    """P30a (#33): v26/v27 are forward-only on both bootstraps."""
 
-    def test_v26_builds_scenes_and_leaves_no_pending_step(self):
+    def test_v26_v27_build_scenes_and_the_cast_with_no_pending_step(self):
         repo = SqliteRepository(":memory:")
         self.addCleanup(repo.close)
         columns = {
@@ -2356,9 +2390,16 @@ class SceneSchemaTests(unittest.TestCase):
             columns,
             {"id", "conversation_id", "world_id", "turn_policy", "created_at"},
         )
+        member_columns = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA table_info(scene_members)")
+        }
+        self.assertEqual(
+            member_columns, {"scene_id", "character_id", "role", "joined_at"}
+        )
         self.assertEqual(repo.pending_migrations(), [])
         self.assertTrue(
-            any("scenes" in sql for sql in migrations.POSTGRES_MIGRATION_STEPS[26])
+            any("scene_members" in sql for sql in migrations.POSTGRES_MIGRATION_STEPS[27])
         )
 
 
@@ -3252,7 +3293,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "multi-character scenes"),
+            (migrations.SCHEMA_VERSION, "scene cast"),
         )
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
@@ -3262,8 +3303,10 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[25]), 5)
         self.assertIn("tenant_id", migrations.POSTGRES_MIGRATION_STEPS[25][0])
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 2)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[26]), 2)
         self.assertIn("scenes", migrations.POSTGRES_MIGRATION_STEPS[26][1])
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[27]), 2)
+        self.assertIn("scene_members", migrations.POSTGRES_MIGRATION_STEPS[27][0])
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"
         )
