@@ -105,8 +105,13 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[24]["checksum"],
             "470b2c7387a167b437842b81558f411cf4b1a9d4b556b66e8b9c6a01b52d0570",
         )
+        # v26 (#34): the proactive decision/outcome ledger.
+        self.assertEqual(
+            rows[25]["checksum"],
+            "ade4944eecdaf50f8a942979516344f18d373521ef831d3749cab11044296879",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 25)
+        self.assertEqual(SCHEMA_VERSION, 26)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

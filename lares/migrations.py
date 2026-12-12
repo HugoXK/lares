@@ -716,6 +716,33 @@ POSTGRES_V25_EMBEDDING_KEYS = (
     "ON memory_embeddings(tenant_id, model)",
 )
 
+# #34 / P31a: the proactive decision/outcome ledger; outcomes are one row per
+# decision and propensity is logged so off-policy scoring works from row one.
+MIGRATION_V26_PROACTIVE_LEDGER = """
+CREATE TABLE IF NOT EXISTS proactive_decisions (
+    id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    character_id TEXT NOT NULL, context_json TEXT NOT NULL, utility REAL NOT NULL,
+    action TEXT NOT NULL, propensity REAL NOT NULL, model_version TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proactive_decisions_created ON proactive_decisions(created_at);
+CREATE INDEX IF NOT EXISTS idx_proactive_decisions_tenant ON proactive_decisions(tenant_id, created_at);
+CREATE TABLE IF NOT EXISTS proactive_outcomes (
+    decision_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, latency REAL, created_at REAL NOT NULL
+);
+"""
+POSTGRES_V26_PROACTIVE_LEDGER = (
+    "CREATE TABLE IF NOT EXISTS proactive_decisions (id TEXT PRIMARY KEY, "
+    "tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, character_id TEXT NOT NULL, "
+    "context_json TEXT NOT NULL, utility DOUBLE PRECISION NOT NULL, action TEXT NOT NULL, "
+    "propensity DOUBLE PRECISION NOT NULL, model_version TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_proactive_decisions_created ON proactive_decisions(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_proactive_decisions_tenant ON proactive_decisions(tenant_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS proactive_outcomes (decision_id TEXT PRIMARY KEY, "
+    "outcome TEXT NOT NULL, latency DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)",
+)
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1528,7 +1555,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1679,6 +1706,12 @@ STEPS: Tuple[Migration, ...] = (
         "tenant and model keyed embeddings",
         (MIGRATION_V25_EMBEDDING_KEYS,),
         POSTGRES_V25_EMBEDDING_KEYS,
+    ),
+    Migration(
+        26,
+        "proactive decision and outcome ledger",
+        (MIGRATION_V26_PROACTIVE_LEDGER,),
+        POSTGRES_V26_PROACTIVE_LEDGER,
     ),
 )
 

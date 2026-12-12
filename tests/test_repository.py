@@ -1805,6 +1805,47 @@ class RepositoryContract:
         self.assertTrue(self.repo.acquire_lease("tick", "dev-2", 10.0, now=115.0))
 
 
+    # ------------------------------------------------- proactive ledger (#34)
+    def test_proactive_ledger_reports_ips_excludes_pending_and_replays_once(self):
+        base = dict(tenant_id="t1", user_id="u1", character_id="c1",
+                    context_json={"idle_hours": 30}, utility=0.71,
+                    model_version="rules-v1", created_at=1000.0)
+        d1 = self.repo.log_proactive_decision(dict(base, action="nudge"))
+        d2 = self.repo.log_proactive_decision(dict(base, action="wait", utility=0.2))
+        d3 = self.repo.log_proactive_decision(dict(base, action="nudge", created_at=1060.0))
+        first = self.repo.record_proactive_outcome(d1["id"], outcome="reply", latency=12.5)
+        again = self.repo.record_proactive_outcome(d1["id"], outcome="reply", latency=12.5)
+        self.assertEqual(first["decision_id"], again["decision_id"])
+        with self.assertRaises(BadRequest):
+            self.repo.record_proactive_outcome(d1["id"], outcome="mute", latency=12.5)
+        self.repo.record_proactive_outcome(d2["id"], outcome="ignore", latency=4.0)
+        report = self.repo.proactive_ips_report(since=0.0, tenant_id="t1")
+        self.assertEqual((report["decisions"], report["decided"], report["pending"]), (3, 2, 1))
+        self.assertEqual(report["outcome_rate"], 0.5)
+        self.assertAlmostEqual(report["ips"], 0.5)
+        self.assertTrue(report["ips_ci"][0] <= report["ips"] <= report["ips_ci"][1])
+        self.assertEqual(self.repo.get_proactive_decision(d3["id"])["propensity"], 1.0)
+        self.assertEqual(report["weights_version"], 1)
+
+    def test_append_proactive_logs_a_ledger_row_and_erase_removes_it(self):
+        self.repo.save_character({"id": "chr-ledger", "name": "A",
+                                  "card": {"name": "A"}, "created_at": 1.0,
+                                  "tenant_id": "t1"})
+        self.repo.append_proactive({
+            "id": "pro-ledger", "character_id": "chr-ledger", "user_id": "u-ledger",
+            "kind": "decision", "payload": {"kind": "check_in", "reason_code": "sent"},
+            "decision": {"selected": [{"kind": "check_in"}],
+                         "utilities": [{"kind": "check_in", "utility": 0.7}]},
+            "created_at": 1.0,
+        })
+        decision = self.repo.get_proactive_decision("pro-ledger")
+        self.assertEqual((decision["tenant_id"], decision["utility"]), ("t1", 0.7))
+        self.repo.record_proactive_outcome("pro-ledger", outcome="reply", latency=1.0)
+        erased = self.repo.hard_delete_user_data("u-ledger")
+        self.assertGreater(erased["proactive"], 0)
+        self.assertIsNone(self.repo.get_proactive_decision("pro-ledger"))
+        self.assertEqual(self.repo.proactive_ips_report(since=0.0, tenant_id="t1")["decisions"], 0)
+
 class ShareContract:
     """The share API, asserted for every adapter that claims to store it.
 
@@ -3167,7 +3208,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "tenant and model keyed embeddings"),
+            (migrations.SCHEMA_VERSION, "proactive decision and outcome ledger"),
         )
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
@@ -3175,9 +3216,9 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(feature_flags.version, 24)
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 5)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 4)
         self.assertIn(
-            "tenant_id",
+            "proactive_decisions",
             migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],
         )
         leases = next(
