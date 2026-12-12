@@ -105,22 +105,21 @@ def _divergence(seq: Any, reason: str, tenant_id: Any, detail: str) -> Dict[str,
 
 
 def _seq_or_none(row: Mapping[str, Any]) -> Optional[int]:
-    """The row's ``seq``, or ``None`` when it is not a usable integer.
+    """The row's ``seq`` when it is an integer, else ``None``.
 
     A damaged export reaches verification as data, so an absent, null, or
     non-integer ``seq`` is reported as a ``gap`` here rather than raised as
-    ``KeyError``/``TypeError``/``ValueError``. ``True``/``False`` are rejected
-    too: a JSON boolean is not a sequence number, and ``int(True)`` would
-    silently turn it into ``1``.
+    ``KeyError``/``TypeError``/``ValueError``/``OverflowError``. Only an actual
+    ``int`` is accepted: ``True``/``False`` are bools, a float is not a
+    sequence number (``2.7`` must not become ``2``), and ``1e400`` decodes to
+    ``inf``, which an ``int()`` conversion would raise on. A damaged export is
+    data, never an exception, and the offending value is not echoed back.
     """
 
     value = row.get("seq")
-    if value is None or isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, int):
         return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    return value
 
 
 def verify_chain(
