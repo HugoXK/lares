@@ -22,12 +22,14 @@ better for the two leak metrics, higher for acceptance.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Sequence
 
 from .llm import DeterministicGateway
-from .memory import Memory
+from .memory import Memory, new_memory
 from .persona import PersonaSpec, score_reply
 from .repository import InMemoryRepository
 from .service import App
@@ -505,6 +507,222 @@ def format_report(report: CompanionBenchReport) -> str:
     return "\n".join(lines)
 
 
+
+
+# ---------------------------------------------------------------- P36a / #39
+#: Three local decision points per day. The harness advances a fake clock only:
+#: it never sleeps, and ``now`` is the only time source it reads.
+SIMULATION_TICKS_PER_DAY = 3
+SIMULATION_TICK_HOURS = (9, 14, 19)
+#: Enough users to exercise fatigue and mutes without slowing the unit test.
+SIMULATION_USERS = (("sim-0", 0.0), ("sim-1", -5.0), ("sim-2", 2.0),
+                    ("sim-3", 9.0), ("sim-4", -8.0), ("sim-5", 1.0))
+#: ``baseline`` is the quiet default; ``candidate`` may interrupt more.
+SIMULATION_POLICIES: Dict[str, Dict[str, Any]] = {
+    "baseline": {"max_per_day": 1, "min_gap": 8 * 3600.0, "quiet": (22, 8)},
+    "candidate": {"max_per_day": 3, "min_gap": 3 * 3600.0, "quiet": (23, 7)},
+}
+_METRICS = ("sends", "replies", "dismissals", "mutes")
+
+
+def _unit(*parts: Any) -> float:
+    """A deterministic number in ``[0, 1)`` from the seed and the event."""
+
+    raw = "|".join(str(part) for part in parts).encode("utf-8")
+    digest = hashlib.sha256(raw).digest()
+    return int.from_bytes(digest[:8], "big") / float(1 << 64)
+
+
+def _sim_memories(app: App, character_id: str, user_id: str, count: int, now: float):
+    for index in range(count):
+        # Distinct tokens: the planner's novelty gate must not read the seed
+        # corpus itself as one repeated sentence.
+        token = hashlib.sha256(("%s:%s" % (user_id, index)).encode()).hexdigest()[:12]
+        app.repo.save_memory(new_memory(
+            "fact", "entry%s%s" % (user_id.replace("-", ""), token),
+            importance=0.9 - (index % 10) * 0.05, confidence=0.8,
+            created_at=now - index, branch_id="main", source_turn=index + 1,
+            meta={"user_id": user_id, "character_id": character_id},
+        ))
+
+
+def _sim_outcome(seed: Any, policy: str, user_id: str, day: int, tick: int,
+                 fatigue: float) -> str:
+    """One simulated response; fatigue makes repetition costlier."""
+
+    roll = _unit(seed, policy, user_id, day, tick, "outcome")
+    reply = max(0.0, 0.55 - fatigue * 0.35)
+    dismiss = max(0.0, 0.25 + fatigue * 0.25)
+    mute = max(0.0, 0.05 + max(0.0, fatigue - 0.5) * 0.6)
+    if roll < reply:
+        return "reply"
+    if roll < reply + dismiss:
+        return "dismiss"
+    if roll < reply + dismiss + mute:
+        return "mute"
+    return "ignore"
+
+
+def _sim_one_policy(policy: str, days: int, seed: Any, now: float,
+                    app: Optional[App]) -> Dict[str, Any]:
+    """Run one named policy; the report shape is fixed by the #39 card."""
+
+    app = app or _new_app(now)
+    settings = SIMULATION_POLICIES[policy]
+    repo = app.repo
+    can_store = callable(getattr(repo, "get_proactive_prefs", None)) and callable(
+        getattr(repo, "save_proactive_prefs", None)
+    )
+    users: Dict[str, Dict[str, Any]] = {}
+    for user_id, offset in SIMULATION_USERS:
+        character = app.create_character({"card": dict(DEMO_CARD)})
+        _sim_memories(app, character["id"], user_id,
+                      days * SIMULATION_TICKS_PER_DAY + 8, now)
+        users[user_id] = {"character_id": character["id"], "tz": float(offset),
+                          "fatigue": 0.0, "mute_until": None,
+                          "sent_today": 0, "last_sent_at": None}
+    daily = [{"day": day, **{key: 0 for key in _METRICS}} for day in range(days)]
+    for day in range(days):
+        for item in users.values():
+            item["sent_today"], item["last_sent_at"] = 0, None
+        for tick, local_hour in enumerate(SIMULATION_TICK_HOURS):
+            for user_id, item in users.items():
+                current = (now + day * 86400.0 + local_hour * 3600.0
+                           - item["tz"] * 3600.0)
+                if item["mute_until"] is not None and current < item["mute_until"]:
+                    continue
+                decision = app.decide_proactive({
+                    "character_id": item["character_id"], "user_id": user_id,
+                    "candidates": [{"kind": "check_in", "relationship_gain": 0.7,
+                                    "event_value": 0.5, "interruption_cost": 0.3,
+                                    "cost": 0.1, "scheduled_at": current}],
+                    "state": {"quiet": list(settings["quiet"]),
+                              "max_per_day": settings["max_per_day"],
+                              "sent_today": item["sent_today"],
+                              "min_gap": settings["min_gap"],
+                              "last_sent_at": item["last_sent_at"],
+                              "tz_offset_hours": item["tz"]},
+                }, now=current)
+                planned = decision.get("planned") or {}
+                if not decision.get("selected") or planned.get("reason_code") != "sent":
+                    continue
+                daily[day]["sends"] += 1
+                item["sent_today"] += 1
+                item["last_sent_at"] = current
+                outcome = _sim_outcome(seed, policy, user_id, day, tick,
+                                       item["fatigue"])
+                if outcome == "reply":
+                    daily[day]["replies"] += 1
+                    item["fatigue"] = max(0.0, item["fatigue"] - 0.15)
+                elif outcome == "dismiss":
+                    daily[day]["dismissals"] += 1
+                    item["fatigue"] = min(1.0, item["fatigue"] + 0.12)
+                elif outcome == "mute":
+                    daily[day]["mutes"] += 1
+                    item["fatigue"] = min(1.0, item["fatigue"] + 0.30)
+                    item["mute_until"] = current + 86400.0
+                else:
+                    item["fatigue"] = min(1.0, item["fatigue"] + 0.03)
+                if can_store:
+                    repo.save_proactive_prefs({
+                        "user_id": user_id, "tenant_id": "default",
+                        "fatigue": item["fatigue"], "fatigue_updated_at": current,
+                        "mute_until": item["mute_until"], "snooze_until": None,
+                        "last_feedback": (
+                            "dismiss" if outcome == "dismiss"
+                            else "mute" if outcome == "mute" else None
+                        ),
+                    })
+                    # Read the row back: the next decision sees the durable
+                    # fatigue/mute state, not a parallel in-process copy.
+                    stored = repo.get_proactive_prefs(
+                        tenant_id="default", user_id=user_id
+                    )
+                    item["fatigue"] = float(stored["fatigue"])
+                    item["mute_until"] = stored["mute_until"]
+    return {"policy": policy, "seed": seed, "days": daily,
+            "skipped_reason": None if can_store else "P35a prefs store not available"}
+
+
+def run_proactive_simulation(
+    days: int = 30, policy: Any = "baseline", seed: Any = 0, now: float = 0.0,
+    *, app: Optional[App] = None, report_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run the simulated month and return one report.
+
+    A single policy returns ``{"policy", "seed", "days", "skipped_reason"}``
+    exactly as the #39 card fixes it. A sequence (or ``None`` for both named
+    policies) returns one envelope over the same seed with per-policy reports
+    and the candidate-minus-baseline delta. The harness only advances ``now``;
+    it never sleeps and writes no file unless ``report_path`` is given.
+    """
+
+    days = max(1, int(days))
+    if policy is None:
+        names = list(SIMULATION_POLICIES)
+    elif isinstance(policy, str):
+        names = [policy]
+    else:
+        names = [str(name) for name in policy]
+    for name in names:
+        if name not in SIMULATION_POLICIES:
+            raise ValueError("unknown proactive policy: %s" % name)
+    reports = {name: _sim_one_policy(name, days, seed, float(now), app)
+               for name in names}
+    if len(reports) == 1:
+        report: Dict[str, Any] = next(iter(reports.values()))
+    else:
+        report = {
+            "seed": seed,
+            "policies": reports,
+            "delta": (
+                {key: sum(row[key] for row in reports["candidate"]["days"])
+                 - sum(row[key] for row in reports["baseline"]["days"])
+                 for key in _METRICS}
+                if {"baseline", "candidate"} <= set(reports) else {}
+            ),
+            "skipped_reason": next(
+                (item["skipped_reason"] for item in reports.values()
+                 if item["skipped_reason"]), None
+            ),
+        }
+    if report_path is not None:
+        Path(report_path).write_text(
+            json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+    return report
+
+
+def _sim_totals(report: Dict[str, Any]) -> Dict[str, int]:
+    days = report.get("days")
+    if days is None:
+        return {key: int(report.get(key) or 0) for key in _METRICS}
+    return {key: sum(int(row.get(key) or 0) for row in days) for key in _METRICS}
+
+
+def evaluate_simulation_gate(
+    baseline: Dict[str, Any], candidate: Dict[str, Any], max_mute_delta: int,
+) -> Dict[str, Any]:
+    """Compare two reports; fail on no sends, too many mutes, or no replies."""
+
+    left, right = _sim_totals(baseline), _sim_totals(candidate)
+    delta = {key: right[key] - left[key] for key in ("replies", "dismissals", "mutes")}
+    reasons: List[str] = []
+    if right["sends"] <= 0:
+        reasons.append("candidate produced no sends")
+    if left["sends"] <= 0:
+        reasons.append("baseline produced no sends")
+    if delta["mutes"] > int(max_mute_delta):
+        reasons.append(
+            "candidate mute delta %d exceeds %d" % (delta["mutes"], max_mute_delta)
+        )
+    if delta["replies"] <= 0:
+        reasons.append("candidate did not improve replies")
+    return {"verdict": "fail" if reasons else "pass",
+            "reasons": reasons, "delta": delta}
+
+
 __all__ = [
     "BenchCheck",
     "CompanionBenchReport",
@@ -513,4 +731,6 @@ __all__ = [
     "ReplyJudge",
     "format_report",
     "run_companion_bench",
+    "run_proactive_simulation",
+    "evaluate_simulation_gate",
 ]
