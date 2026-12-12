@@ -790,14 +790,15 @@ class MemoryWhyCliTests(unittest.TestCase):
 class MemoryShareServiceTests(unittest.TestCase):
     """``App.grant/revoke/list_memory_shares`` contract (#617).
 
-    The service layer only: ``lares memory shares`` is the next stacked slice,
-    so this class names no CLI and keeps no CLI scaffolding it does not use.
+    Covers both the service layer and the ``lares memory shares`` CLI surface
+    that this slice adds, so the class carries the small CLI harness too.
     """
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "lares.db")
+        self.env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
         self.repository = SqliteRepository(self.path)
         self.addCleanup(self.repository.close)
         self.app = App(repository=self.repository)
@@ -813,6 +814,13 @@ class MemoryShareServiceTests(unittest.TestCase):
         return self.app.grant_memory_share(
             self.relic.id, self.character["id"]
         )
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env, clear=False), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
 
     def test_grant_lists_the_share_for_the_subject(self):
         result = self._grant()
@@ -919,6 +927,48 @@ class MemoryShareServiceTests(unittest.TestCase):
         with self.assertRaises(ApiError) as raised:
             self.app.grant_memory_share(self.relic.id, foreign["id"])
         self.assertEqual(raised.exception.status, 404)
+
+
+    def test_cli_grant_and_revoke_round_trip(self):
+        code, output, err = self._run(
+            [
+                "memory", "shares", "grant",
+                "--memory", self.relic.id,
+                "--character", self.character["id"],
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            json.loads(output)["share"]["grantee_id"], self.character["id"]
+        )
+        code, output, err = self._run(
+            [
+                "memory", "shares", "revoke",
+                "--memory", self.relic.id,
+                "--character", self.character["id"],
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(output)["revoked"])
+        self.assertIsNotNone(
+            self.repository.get_memory(self.relic.id, tenant_id="default")
+        )
+
+    def test_cli_lists_a_grant_and_the_help_names_three_actions(self):
+        self.app.grant_memory_share(self.relic.id, self.character["id"])
+        code, output, err = self._run(
+            ["memory", "shares", "list", "--user", "u1", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(output)["shares"][0]["memory_id"], self.relic.id)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            with self.assertRaises(SystemExit) as raised:
+                cli.main(["memory", "shares", "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("{list,grant,revoke}", out.getvalue())
 
 
 class MemoryBulkCliTests(unittest.TestCase):
