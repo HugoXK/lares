@@ -536,6 +536,7 @@ set. A complete commented template lives in [`.env.example`](https://github.com/
 | `LARES_LOG_LEVEL` | `INFO` | log level |
 | `LARES_LOG_JSON` | `true` | structured JSON logs |
 | `LARES_ALLOWED_ORIGINS` | empty | comma-separated CORS origins; `*` allows all |
+| `LARES_MODE` | `single-writer` | writer mode reported by `/ready`; `distributed` needs a repository another process can reach |
 
 ### Auth, tenancy, and the edge
 

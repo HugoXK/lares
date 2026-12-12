@@ -165,12 +165,34 @@ class ReadinessCheckTests(unittest.TestCase):
                 self.assertEqual(outbox["status"], "degraded")
                 self.assertIn(variable, outbox["detail"])
 
-    def test_distributed_mode_is_reported_as_not_implemented(self):
+    def test_distributed_mode_is_degraded_on_a_process_local_repository(self):
+        # #625 P07c-3: the process-local adapter cannot share frames or
+        # leases, so distributed mode must say so rather than claim success.
         with mock.patch.dict(os.environ, {"LARES_MODE": "distributed"}):
             _, payload = ready(self.app)
         self.assertEqual(payload["mode"], "distributed")
         self.assertEqual(payload["checks"]["mode"]["status"], "degraded")
+        self.assertIn("process-local", payload["checks"]["mode"]["detail"])
         self.assertEqual(payload["status"], "degraded")
+
+    def test_distributed_mode_is_ready_on_a_durable_repository(self):
+        directory = tempfile.mkdtemp()
+        repository = SqliteRepository(os.path.join(directory, "lares.db"))
+        self.addCleanup(repository.close)
+        app = App(repository=repository)
+        with mock.patch.dict(os.environ, {"LARES_MODE": "distributed"}):
+            status, payload = ready(app)
+        self.assertEqual(payload["mode"], "distributed")
+        self.assertEqual(payload["checks"]["mode"]["status"], "ok")
+        self.assertIn("shared", payload["checks"]["mode"]["detail"])
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["status"], "ready")
+
+    def test_an_unknown_mode_is_degraded(self):
+        with mock.patch.dict(os.environ, {"LARES_MODE": "cluster"}):
+            _, payload = ready(self.app)
+        self.assertEqual(payload["checks"]["mode"]["status"], "degraded")
+        self.assertIn("unknown", payload["checks"]["mode"]["detail"])
 
     def test_outbox_lag_and_dead_letters_are_degraded(self):
         event = self.app.repo.append_outbox_event(
