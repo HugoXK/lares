@@ -158,7 +158,7 @@ class MemoryProvenanceTests(unittest.TestCase):
 
     def test_extracted_memory_resolves_its_turn_and_model(self):
         memory = self._relic()
-        self._trace(models=["model-x"], fixture_digest="b" * 64)
+        self._trace(models=["model-x"])
 
         status, body = self.app.dispatch(
             "GET", "/v1/memories/%s/provenance" % memory.id
@@ -171,7 +171,7 @@ class MemoryProvenanceTests(unittest.TestCase):
         self.assertEqual(body["turn"], "%s:1" % self.conversation_id)
         self.assertEqual(body["conversation_id"], self.conversation_id)
         self.assertEqual(body["model_version"], "model-x")
-        self.assertEqual(body["fixture_digest"], "b" * 64)
+        self.assertNotIn("fixture_digest", body)
         self.assertEqual(body["kind"], "preference")
         self.assertEqual(body["text"], "the user takes coffee black")
         self.assertTrue(body["scope"])
@@ -190,7 +190,7 @@ class MemoryProvenanceTests(unittest.TestCase):
         self.assertEqual(body["provenance"], "turn")
         self.assertEqual(body["turn"], "%s:1" % self.conversation_id)
         self.assertIsNone(body["model_version"])
-        self.assertIsNone(body["fixture_digest"])
+        self.assertNotIn("fixture_digest", body)
 
     def test_manual_row_reports_manual_and_invents_nothing(self):
         memory = self._relic(
@@ -210,8 +210,21 @@ class MemoryProvenanceTests(unittest.TestCase):
         self.assertIsNone(body["turn"])
         self.assertIsNone(body["conversation_id"])
         self.assertIsNone(body["model_version"])
-        self.assertIsNone(body["fixture_digest"])
+        self.assertNotIn("fixture_digest", body)
         self.assertEqual(body["kind"], "preference")
+
+    def test_provenance_publishes_no_fixture_digest_without_a_producer(self):
+        # #536(b): no writer stamps the attribute, so the route must not offer
+        # a field that can only ever be null.
+        memory = self._relic()
+        self._trace(models=["model-x"])
+
+        status, body = self.app.dispatch(
+            "GET", "/v1/memories/%s/provenance" % memory.id
+        )
+
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("fixture_digest", body)
 
     def test_a_rolled_back_relic_is_refused_not_named_as_a_foreign_conversation(self):
         # Security's repro on #511: an extraction-path relic (no declared

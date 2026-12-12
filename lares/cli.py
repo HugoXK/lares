@@ -2485,7 +2485,6 @@ def _memory_why(args: argparse.Namespace) -> int:
         print(f"turn         {provenance['source_turn']}")
     print(f"conversation {provenance.get('conversation_id') or '-'}")
     print(f"model        {provenance.get('model_version') or '-'}")
-    print(f"fixture      {provenance.get('fixture_digest') or '-'}")
     return 0
 
 
@@ -3185,12 +3184,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     memory_why_parser = memory_sub.add_parser(
         "why",
-        help="print where a memory came from: turn, conversation, model, fixture",
+        help="print where a memory came from: turn, conversation, model",
         description=(
             "Print the provenance of one memory: its kind and text, the turn that "
-            "wrote it, the conversation and model that turn belongs to, and the "
-            "fixture digest when the turn recorded one. A memory with no source "
-            "turn reports `manual`. The document is the same one the HTTP "
+            "wrote it, and the conversation and model that turn belongs to. A "
+            "memory with no source turn reports `manual`. The document is the same one the HTTP "
             "`/v1/memories/{id}/provenance` route returns, so the two cannot drift. "
             "Exit 2 `not_found` when the id does not exist in this tenant."
         ),

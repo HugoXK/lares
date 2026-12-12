@@ -5,6 +5,11 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Memory provenance stops publishing a field it cannot fill (#536)**:
+  `GET /v1/memories/{id}/provenance` and `lares memory why` no longer carry
+  `fixture_digest`; no writer ever stamped it, so it was always null. The
+  OpenAPI description and generated references now match the response.
+
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check

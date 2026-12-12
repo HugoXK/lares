@@ -5101,7 +5101,6 @@ class App:
             "turn": None,
             "conversation_id": None,
             "model_version": None,
-            "fixture_digest": None,
             "decision_id": None,
             "decision_created_at": None,
         }
@@ -5127,10 +5126,6 @@ class App:
         if trace is not None:
             attributes = self._trace_root_attributes(trace)
             provenance["model_version"] = self._trace_model_version(attributes)
-            digest = attributes.get("fixture_digest")
-            provenance["fixture_digest"] = (
-                str(digest) if isinstance(digest, str) and digest else None
-            )
         return provenance
 
     def _write_decision(self, memory_id: str) -> Optional[Dict[str, Any]]:

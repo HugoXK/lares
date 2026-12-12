@@ -759,6 +759,7 @@ class MemoryWhyCliTests(unittest.TestCase):
         self.assertIn("turn         1", output)
         self.assertIn(self.conversation_id, output)
         self.assertIn("preference", output)
+        self.assertNotIn("fixture", output)
 
     def test_a_manual_relic_reports_manual_instead_of_a_turn(self):
         code, output, _ = self._run(["memory", "why", self.manual.id])
