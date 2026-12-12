@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Single-writer mode is explicit, and the counters admit it (#625)**: `/ready`
+  now reports `LARES_MODE` honestly. `single-writer` stays the default and is
+  `ok`; `distributed` is `ok` only on an adapter another process can reach
+  (SQLite with a file path, or Postgres) and stays `degraded` on the in-memory
+  adapter instead of claiming replay and leases are unimplemented. Prometheus
+  gains `lares_idempotency_replays_total` and
+  `lares_idempotency_conflicts_total`, so a reused key answered from cache is
+  distinguishable from a `409`.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check

@@ -1387,6 +1387,12 @@ def _assert_share_fields(
 
 
 class Repository(Protocol):
+    #: True when replay frames and idempotency leases live in storage another
+    #: process can reach (#625 P07c-3). ``/ready`` uses this to report
+    #: ``LARES_MODE=distributed`` honestly instead of claiming it works on an
+    #: adapter whose state dies with the process.
+    shares_state_across_processes: bool
+
     def save_character(self, character: Dict[str, Any]) -> None: ...
     def get_character(
         self, character_id: str, tenant_id: Optional[str] = None
@@ -1920,6 +1926,8 @@ class InMemoryRepository:
     # Its transaction journal covers the outbox only, not domain collections,
     # so atomic dispatch must not treat it as a durable transaction.
     durable_transactions = False
+    # A second process cannot see this adapter's frames or leases (#625).
+    shares_state_across_processes = False
 
     def __init__(self) -> None:
         self.characters: Dict[str, Dict[str, Any]] = {}
@@ -4616,6 +4624,16 @@ class SqliteRepository:
     # BEGIN IMMEDIATE covers domain writes and outbox writes together, which is
     # what lets an atomic dispatch roll back a crashed handler's side effect.
     durable_transactions = True
+
+    @property
+    def shares_state_across_processes(self) -> bool:
+        """A file database is reachable by another process; ``:memory:`` is not.
+
+        Postgres inherits this and sets ``path`` to its DSN, so the same
+        property answers for both durable adapters (#625 P07c-3).
+        """
+
+        return str(getattr(self, "path", ":memory:")) != ":memory:"
 
     def __init__(
         self,

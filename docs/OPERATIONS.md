@@ -29,6 +29,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAX_BODY_BYTES` | `1000000` | request body limit |
 | `LARES_IDEMPOTENCY_TTL` | `86400` | idempotency key lifetime (seconds) |
 | `LARES_IDEMPOTENCY_LEASE` | `60` | in-flight reservation lease before a retry may take over (seconds) |
+| `LARES_MODE` | `single-writer` | writer mode; `distributed` requires a repository another process can reach |
 | `LARES_ALLOWED_ORIGINS` | empty | comma-separated CORS origins; `*` allows all |
 | `LARES_OIDC_ISSUER` | unset | OIDC issuer; with `_AUDIENCE`, enables JWT auth |
 | `LARES_OIDC_AUDIENCE` | unset | expected `aud` |
@@ -609,10 +610,13 @@ docker compose --profile postgres --profile worker up
   `extraction`, `outbox`, and `mode`. A configured-but-missing key directory, a
   staged shred, dead-lettered outbox rows, outbox lag over
   `LARES_OUTBOX_LAG_WARN_SECONDS` (default 300), an unwired `LARES_CIPHER`, or
-  `LARES_MODE=distributed` marks the process `degraded` rather than hiding the
-  gap; only a failing repository is `not_ready`, and that 503 carries the same
-  `checks` object with `repository.status: not_ready` (the `outbox` row is
-  `not_ready` as well, because it cannot be evaluated without the repository).
+  `LARES_MODE=distributed` on a process-local repository marks the process
+  `degraded` rather than hiding the gap; on SQLite with a file path or on
+  Postgres the `mode` check is `ok`, because replay frames and idempotency
+  leases live where another process can reach them. Only a failing repository
+  is `not_ready`, and that 503 carries the same `checks` object with
+  `repository.status: not_ready` (the `outbox` row is `not_ready` as well,
+  because it cannot be evaluated without the repository).
   `LARES_OUTBOX_MAX_ATTEMPTS` is the dispatcher budget `/ready` counts dead
   letters against: set it to the same value as
   `lares outbox --max-attempts` (default 5), or a row the worker will never
@@ -663,6 +667,12 @@ docker compose --profile postgres --profile worker up
   - `lares_stream_gaps_total` — resumes answered with `stream_gap` because the
     frames were evicted or trimmed; the reply itself is still fetchable from
     the conversation messages route, so this is a UX counter, not data loss.
+- Idempotency series (`#625`):
+  - `lares_idempotency_replays_total` — requests answered from a stored
+    response instead of running again;
+  - `lares_idempotency_conflicts_total` — requests refused with `409` because
+    the key was reused for a different request or its lease is still held;
+    a sustained rise means clients are not reusing one key per operation.
 - Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
   - `lares_tokens_total` — prompt/completion tokens, labelled `kind` and
     `model`; `model` is bounded to the price book's keys and any unpriced

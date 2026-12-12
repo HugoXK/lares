@@ -857,6 +857,9 @@ class _Handler(BaseHTTPRequestHandler):
             )
             outcome = reservation["outcome"]
             if outcome in ("method_conflict", "path_conflict", "body_conflict"):
+                # #625 P07c-3: a reused key with a different request is a
+                # conflict, distinct from the ordinary replay below.
+                self.server.metrics.inc("lares_idempotency_conflicts_total")
                 message = (
                     "Idempotency-Key was reused with a different body"
                     if outcome == "body_conflict"
@@ -870,6 +873,9 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return 409
             if outcome == "in_flight":
+                # Another owner holds an unexpired lease: also not a replay,
+                # and the client is expected to retry after ``Retry-After``.
+                self.server.metrics.inc("lares_idempotency_conflicts_total")
                 self._send_json(
                     409,
                     {
@@ -891,6 +897,7 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return 409
             if outcome == "replay":
+                self.server.metrics.inc("lares_idempotency_replays_total")
                 row = reservation["row"]
                 stored = dict(row.get("response_headers") or {})
                 content_type = stored.pop("Content-Type", None)

@@ -8350,14 +8350,37 @@ class App:
                          detail="outbox lag exceeds the warning threshold")
         return check
 
-    @staticmethod
-    def _readiness_mode() -> Dict[str, Any]:
+    def _readiness_mode(self) -> Dict[str, Any]:
+        """Report the configured writer mode and whether it can be honoured.
+
+        ``single-writer`` is the default: replay frames, idempotency leases and
+        the queue live in this process. ``distributed`` is honest only on an
+        adapter another process can reach (#625 P07c-3), so a process-local
+        repository marks it degraded instead of pretending.
+        """
+
         effective = str(os.environ.get("LARES_MODE") or "").strip() or "single-writer"
         if effective == "single-writer":
-            return {"status": "ok", "effective": effective}
+            return {
+                "status": "ok",
+                "effective": effective,
+                "detail": "one process owns replay frames, idempotency leases "
+                "and the queue",
+            }
         if effective == "distributed":
-            return {"status": "degraded", "effective": effective,
-                    "detail": "cross-replica replay and leases are not implemented (#625)"}
+            if not getattr(self.repo, "shares_state_across_processes", False):
+                return {
+                    "status": "degraded",
+                    "effective": effective,
+                    "detail": "repository is process-local; distributed needs "
+                    "SQLite on shared storage or Postgres",
+                }
+            return {
+                "status": "ok",
+                "effective": effective,
+                "detail": "replay frames and idempotency leases are shared "
+                "through the repository",
+            }
         return {"status": "degraded", "effective": effective,
                 "detail": "unknown LARES_MODE value"}
 
