@@ -48,6 +48,29 @@ _CHUNK_RE = re.compile(r"\S+\s*|\s+")
 LOGGER = logging.getLogger("lares.llm")
 
 
+def provider_hint(status: Optional[int]) -> Optional[str]:
+    """A safe, actionable sentence for a provider HTTP status.
+
+    The message never contains a credential or the response body. It names the
+    likely cause so an operator can fix a 401/404/402 without reading code.
+    """
+
+    if status in (401, 403):
+        return "the provider rejected the API key (check LARES_MODEL_API_KEY)"
+    if status == 404:
+        return "the provider does not know this model (check LARES_MODEL_NAME)"
+    if status == 402:
+        return "the provider reports no quota or credit for this key"
+    if status == 429:
+        return "the provider is rate-limiting this key; retry later or raise the limit"
+    if status is not None and 500 <= status < 600:
+        return (
+            "the provider itself failed; check its status or configure "
+            "LARES_MODEL_FALLBACK_*"
+        )
+    return None
+
+
 def _untrusted_section(blocks: Sequence[str]) -> str:
     """The data rule followed by the blocks it governs.
 
@@ -589,9 +612,15 @@ class OpenAICompatibleGateway:
     ) -> UpstreamError:
         if detail is None:
             detail = cls._read_error_detail(error)
+        extra: Dict[str, Any] = {
+            "provider_status": error.code,
+            "detail": detail,
+        }
+        hint = provider_hint(error.code)
+        if hint:
+            extra["hint"] = hint
         return UpstreamError(
-            f"model provider returned HTTP {error.code}",
-            extra={"provider_status": error.code, "detail": detail},
+            f"model provider returned HTTP {error.code}", extra=extra
         )
 
     def _raise_if_cut(self, finish_reason: Optional[str]) -> None:
@@ -700,7 +729,15 @@ class OpenAICompatibleGateway:
             except UpstreamError:
                 raise
             except Exception as error:
-                raise UpstreamError(f"model call failed: {error}")
+                raise UpstreamError(
+                    f"model call failed: {error}",
+                    extra={
+                        "hint": (
+                            "check LARES_MODEL_BASE_URL and outbound "
+                            "connectivity from this host"
+                        )
+                    },
+                )
 
             try:
                 choice = payload["choices"][0]
@@ -713,6 +750,7 @@ class OpenAICompatibleGateway:
                 raise UpstreamError("model returned an empty reply")
             usage = _normalize_usage(payload.get("usage"))
             served_model = str(payload.get("model") or self.model)
+            self.last_model = served_model
             publish_leaf_usage(self, served_model, usage)
             if span is not None:
                 span["attributes"].update(
@@ -817,7 +855,15 @@ class OpenAICompatibleGateway:
             except UpstreamError:
                 raise
             except Exception as error:
-                raise UpstreamError(f"model stream failed: {error}")
+                raise UpstreamError(
+                    f"model stream failed: {error}",
+                    extra={
+                        "hint": (
+                            "check LARES_MODEL_BASE_URL and outbound "
+                            "connectivity from this host"
+                        )
+                    },
+                )
 
             if not produced:
                 raise UpstreamError("model returned an empty stream")
@@ -827,6 +873,7 @@ class OpenAICompatibleGateway:
             # stream still cost the tokens it produced.
             usage = _normalize_usage(observed_usage)
             resolved_model = served_model or self.model
+            self.last_model = resolved_model
             publish_leaf_usage(self, resolved_model, usage)
             if span is not None:
                 span["attributes"].update(
