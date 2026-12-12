@@ -44,6 +44,12 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **Forward-only payload backfill (#622)**: `lares.backfill.backfill` pages
+  the raw rows that still lack the sealed prefix in `messages`, `memories`,
+  `turn_traces.spans_json`, and `turn_traces.prompt_preview`, and rewrites each
+  through the sealing wrappers. It uses the erase-safe write variants, so it
+  cannot resurrect a row erased while it runs; a rewritten row stops matching,
+  so an interrupted run is resumable and the next run reports zero.
 - **At-rest coverage and shred proof (#622)**: `lares crypto check` scans the
   raw `messages`, `memories`, `turn_traces.spans_json`, and
   `turn_traces.prompt_preview` columns and reports sealed versus plaintext
