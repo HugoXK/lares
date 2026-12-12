@@ -2474,6 +2474,8 @@ answers `409 media_not_ready` for anything that is not `approved`.
   old chain out of view; `--limit N` (default 1000) bounds that read per type,
   and a full page is reported (`truncated   yes`, `"truncated": true`) rather
   than silently showing a shorter trail.
+- Run the refusal drill with `python3 -m lares bench --suite media`; a clean run
+  ends `14/14 cases, 0 unapproved read(s) served, positive control served`.
 
 ## Outbound webhooks
 
