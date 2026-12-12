@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -16,9 +17,12 @@ from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_s
 from lares.postgres import PostgresRepository
 from lares.repository import (
     SCHEMA_VERSION,
+    STYLE_FEATURES,
     InMemoryRepository,
     SqliteRepository,
     aging_sql_params,
+    compute_style_vector,
+    style_similarity,
 )
 from lares.runtime import LarState
 
@@ -39,6 +43,55 @@ class AgingSqlParamsTests(unittest.TestCase):
         with mock.patch.object(repository, "QUEUE_AGING_SECONDS", 300.0), \
                 mock.patch.object(repository, "QUEUE_AGING_CAP", 10.0):
             self.assertEqual(aging_sql_params(now), (now, 10.0, now, 300.0))
+
+class VoiceStyleTests(unittest.TestCase):
+    """P24a (#27): the seven-feature vector is deterministic and text-free."""
+
+    TEXT = "I never said that. You heard me. Fine."
+
+    def test_the_vector_has_exactly_seven_features_and_is_stable(self):
+        first = compute_style_vector(self.TEXT)
+        self.assertEqual(len(STYLE_FEATURES), 7)
+        self.assertEqual(set(first), set(STYLE_FEATURES))
+        self.assertEqual(first, compute_style_vector(self.TEXT))
+
+    def test_a_fresh_process_prints_the_same_json(self):
+        code = (
+            "import json; from lares.repository import compute_style_vector; "
+            f"print(json.dumps(compute_style_vector({self.TEXT!r}), "
+            "sort_keys=True))"
+        )
+        fresh = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(
+            fresh, json.dumps(compute_style_vector(self.TEXT), sort_keys=True)
+        )
+
+    def test_features_describe_the_text_and_stay_bounded(self):
+        vector = compute_style_vector("yes!! 😀😀 Don't go. okay?")
+        self.assertEqual(
+            vector["signature_ngrams"], ["don't go", "go okay", "yes don't"]
+        )
+        self.assertGreater(vector["emoji_rate"], 0.0)
+        self.assertLess(vector["formality"], 1.0)
+        for key in ("lexical_diversity", "fragment_rate", "formality"):
+            self.assertGreaterEqual(vector[key], 0.0)
+            self.assertLessEqual(vector[key], 1.0)
+
+    def test_similarity_is_one_for_identical_and_symmetric_otherwise(self):
+        left = compute_style_vector("I never said that. You heard me.")
+        right = compute_style_vector("Sure. Fine. Whatever!")
+        self.assertEqual(style_similarity(left, left), 1.0)
+        self.assertEqual(
+            style_similarity(left, right), style_similarity(right, left)
+        )
+        self.assertLess(style_similarity(left, right), 1.0)
+
 
 class RepositoryContract:
     def make_repo(self):
