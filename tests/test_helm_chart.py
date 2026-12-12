@@ -1,12 +1,9 @@
 """P59 (#63): the Helm chart renders, fails loudly, and never holds a secret.
 
 The chart is the deployment contract, so these tests render it with the same
-binary an operator runs instead of re-implementing template rules in Python.
+binary the CI job runs instead of re-implementing template rules in Python.
 ``helm`` is an external tool: without it the class skips rather than pretending
-the chart was checked. No CI job installs ``helm`` yet, so this module skips
-everywhere until a workflow PR adds one; run it locally with ``helm`` and
-``kubeconform`` on PATH. That gap is deliberate and tracked, not hidden: the
-chart ships with local render evidence only.
+the chart was checked. The CI `helm` job installs it and runs this module.
 """
 
 import shutil

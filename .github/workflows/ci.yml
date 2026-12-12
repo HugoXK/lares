@@ -178,6 +178,42 @@ jobs:
           python -m unittest tests.test_backup.PostgresBackupTests -v
           python -m unittest tests.test_backup_verify.PostgresVerifyTests -v
 
+  helm:
+    name: helm chart
+    runs-on: ubuntu-24.04
+    env:
+      # Pinned versions and their linux-amd64 digests: a moved tag cannot
+      # silently change what renders the chart.
+      HELM_VERSION: v3.16.3
+      HELM_SHA256: f5355c79190951eed23c5432a3b920e071f4c00a64f75e077de0dd4cb7b294ea
+      KUBECONFORM_VERSION: v0.6.7
+      KUBECONFORM_SHA256: 95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install pinned helm and kubeconform
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o helm.tgz
+          echo "${HELM_SHA256}  helm.tgz" | sha256sum -c -
+          tar xzf helm.tgz
+          sudo install linux-amd64/helm /usr/local/bin/helm
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" -o kubeconform.tgz
+          echo "${KUBECONFORM_SHA256}  kubeconform.tgz" | sha256sum -c -
+          tar xzf kubeconform.tgz
+          sudo install kubeconform /usr/local/bin/kubeconform
+      - name: Lint the chart
+        run: helm lint --strict deploy/helm/lares
+      - name: Render the defaults and an existing secret
+        run: |
+          helm template lares deploy/helm/lares > /tmp/default.yaml
+          helm template lares deploy/helm/lares --set existingSecret=ci-secrets > /tmp/secret.yaml
+      - name: Validate the rendered manifests
+        run: kubeconform -strict -summary -kubernetes-version 1.29.0 /tmp/default.yaml /tmp/secret.yaml
+      - name: Chart render tests
+        run: python -m unittest tests.test_helm_chart -v
+
   docker:
     name: docker build
     runs-on: ubuntu-24.04
