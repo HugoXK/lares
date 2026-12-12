@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A bad provider is found before a user finds it (#681)**: `lares model check`
+  sends one 32-token completion and reports the result with exit `0`/`1`/`2`
+  (answered / provider error / not configured). It never prints the key. The
+  same categorized hints (`401` → `LARES_MODEL_API_KEY`, `404` →
+  `LARES_MODEL_NAME`, `402` → quota, connection failure → base URL/egress) are
+  attached to upstream errors, so the CLI and the runtime message agree. The
+  gateway also records the served model id for the preflight and for traces.
+
 - **An interrupted reply is kept as partial, not as a finished turn (#681)**:
   a mid-stream provider failure, a cut reply, or a client disconnect now
   persists the text it produced with `meta.partial = true`. The native `error`
