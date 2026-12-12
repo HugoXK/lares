@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Executable SLO reports and burn alerts (#61)**: `lares/policies/slo.json`
+  is a versioned spec for availability, TTFT, retrieval, extraction freshness
+  and proactive delivery, with standard and enterprise objectives. `lares slo
+  report` evaluates a saved or scraped `/metrics` snapshot, `lares slo check
+  --fail-on-burn` gates a release, and `no_data` is never counted as good.
+  `ops/prometheus/slo.rules.yml` adds the 1h fast and 6h slow burn alerts over
+  the same budget arithmetic; `docs/SLO.md` carries the PromQL.
+
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check

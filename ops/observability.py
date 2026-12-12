@@ -10,6 +10,8 @@ from typing import Dict, Iterable, List, Optional, Set
 
 ROOT = Path(__file__).resolve().parents[1]
 RULES = Path("ops/prometheus/lares.rules.yml")
+SLO_RULES = Path("ops/prometheus/slo.rules.yml")
+RULE_FILES = (RULES, SLO_RULES)
 DASHBOARD = Path("ops/grafana/lares-overview.json")
 RUNBOOK = Path("docs/OPERATIONS.md")
 
@@ -139,51 +141,59 @@ def check_dashboard(root: Path = ROOT, names: Optional[Set[str]] = None) -> List
     return problems
 
 
+def _check_rules(
+    root: Path, path: Path, names: Set[str], headings: Set[str]
+) -> List[str]:
+    """One rules file: every alert names an emitted metric and a runbook step."""
+
+    problems: List[str] = []
+    try:
+        text = (root / path).read_text(encoding="utf-8")
+    except OSError as error:
+        return [f"{path}: {error}"]
+    alerts = parse_alerts(text)
+    if not alerts:
+        problems.append(f"{path}: no alerts")
+    seen: Set[str] = set()
+    for alert in alerts:
+        name = str(alert.get("alert") or "")
+        if not name.startswith("Lares"):
+            problems.append(f"{path}: alert {name!r} must start with Lares")
+        if name in seen:
+            problems.append(f"{path}: duplicate alert {name}")
+        seen.add(name)
+        if not alert.get("expr"):
+            problems.append(f"{path}: {name} has no expr")
+        else:
+            for reference in _METRIC.findall(str(alert["expr"])):
+                if not known_metric(reference, names):
+                    problems.append(f"{path}: {name} references {reference}")
+        if not alert.get("for"):
+            problems.append(f"{path}: {name} has no for")
+        severity = (alert.get("labels") or {}).get("severity")  # type: ignore[union-attr]
+        if severity not in _SEVERITIES:
+            problems.append(f"{path}: {name} has severity {severity!r}")
+        annotations = alert.get("annotations") or {}  # type: ignore[assignment]
+        if not annotations.get("summary"):
+            problems.append(f"{path}: {name} has no summary")
+        if not annotations.get("runbook_url"):
+            problems.append(f"{path}: {name} has no runbook_url")
+        if name not in headings:
+            problems.append(f"{RUNBOOK}: no runbook section for {name}")
+    return problems
+
+
 def check_assets(root: Path = ROOT) -> List[str]:
     """Return every asset problem; an empty list means the gate passes."""
 
     problems: List[str] = []
     names = source_metrics(root)
     problems.extend(check_dashboard(root, names))
-
-    try:
-        rules = (root / RULES).read_text(encoding="utf-8")
-    except OSError as error:
-        problems.append(f"{RULES}: {error}")
-        rules = ""
-    alerts = parse_alerts(rules)
-    if not alerts:
-        problems.append(f"{RULES}: no alerts")
     try:
         headings = _headings((root / RUNBOOK).read_text(encoding="utf-8"))
     except OSError as error:
         problems.append(f"{RUNBOOK}: {error}")
         headings = set()
-
-    seen: Set[str] = set()
-    for alert in alerts:
-        name = str(alert.get("alert") or "")
-        if not name.startswith("Lares"):
-            problems.append(f"{RULES}: alert {name!r} must start with Lares")
-        if name in seen:
-            problems.append(f"{RULES}: duplicate alert {name}")
-        seen.add(name)
-        if not alert.get("expr"):
-            problems.append(f"{RULES}: {name} has no expr")
-        else:
-            for reference in _METRIC.findall(str(alert["expr"])):
-                if not known_metric(reference, names):
-                    problems.append(f"{RULES}: {name} references {reference}")
-        if not alert.get("for"):
-            problems.append(f"{RULES}: {name} has no for")
-        severity = (alert.get("labels") or {}).get("severity")  # type: ignore[union-attr]
-        if severity not in _SEVERITIES:
-            problems.append(f"{RULES}: {name} has severity {severity!r}")
-        annotations = alert.get("annotations") or {}  # type: ignore[assignment]
-        if not annotations.get("summary"):
-            problems.append(f"{RULES}: {name} has no summary")
-        if not annotations.get("runbook_url"):
-            problems.append(f"{RULES}: {name} has no runbook_url")
-        if name not in headings:
-            problems.append(f"{RUNBOOK}: no runbook section for {name}")
+    for path in RULE_FILES:
+        problems.extend(_check_rules(root, path, names, headings))
     return problems
