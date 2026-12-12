@@ -39,6 +39,7 @@ class Worker:
             "extraction.apply": self._extraction_apply,
             "maintenance.tick": self._maintenance_tick,
             "webhook_delivery": self._webhook_delivery,
+            "media_scan": self._media_scan,
         }
 
     def _proactive_tick(self, job: Dict[str, Any]) -> Any:
@@ -56,6 +57,11 @@ class Worker:
 
     def _webhook_delivery(self, job: Dict[str, Any]) -> Any:
         return process_delivery_job(self.app.repo, job)
+
+    def _media_scan(self, job: Dict[str, Any]) -> Any:
+        payload = dict(job.get("payload") or {})
+        tenant = str(job.get("tenant_id") or "default")
+        return self.app.scan_media_asset(str(payload.get("asset_id") or ""), tenant)
 
     def _maintenance_tick(self, job: Dict[str, Any]) -> Any:
         payload = job.get("payload") or {}
