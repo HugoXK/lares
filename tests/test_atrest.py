@@ -15,7 +15,14 @@ import unittest
 from unittest import mock
 
 from lares.app import App
-from lares.atrest import PREFIX, AtRest, SealedMemories, SealedMessages, build_at_rest
+from lares.atrest import (
+    PREFIX,
+    AtRest,
+    SealedMemories,
+    SealedMessages,
+    SealedTraces,
+    build_at_rest,
+)
 from lares.config import Config
 from lares.crypto import AEAD_MAGIC, AesGcmCipher, CryptoError
 from lares.keyring import KEY_BYTES, Keyring
@@ -353,6 +360,130 @@ class SealedMemoryTests(unittest.TestCase):
         rows = {row.id: row for row in self.memories.list_memories()}
         self.assertEqual(rows["mem_2"].text, "orphan")
 
+
+
+class SealedTraceTests(unittest.TestCase):
+    """The trace preview is sealed under the row's own tenant."""
+
+    def setUp(self):
+        self.repo = InMemoryRepository()
+        self.addCleanup(self.repo.close)
+        self.repo.save_conversation(
+            {
+                "id": "conv_1",
+                "character_id": "lar_1",
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "acme",
+            }
+        )
+        self.traces = SealedTraces(self.repo, AtRest(FakeCipher()))
+
+    def trace(self, preview="user: the secret plan", **overrides):
+        value = {
+            "turn_id": "turn_1",
+            "tenant_id": "acme",
+            "user_id": "u1",
+            "conversation_id": "conv_1",
+            "turn": 1,
+            "trace_id": "a" * 32,
+            "spans": [{"name": "chat.turn", "span_id": "s1", "attributes": {}}],
+            "prompt_hash": "digest",
+            "prompt_preview": preview,
+            "status": "ok",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        }
+        value.update(overrides)
+        return value
+
+    def test_a_saved_preview_is_sealed_and_opens_on_read(self):
+        self.traces.save_turn_trace(self.trace())
+        raw = self.repo.get_turn_trace("turn_1", tenant_id="acme")
+        self.assertTrue(raw["prompt_preview"].startswith(PREFIX))
+        self.assertNotIn("secret plan", raw["prompt_preview"])
+        opened = self.traces.get_turn_trace("turn_1", tenant_id="acme")
+        self.assertEqual(opened["prompt_preview"], "user: the secret plan")
+        self.assertEqual(opened["spans"][0]["name"], "chat.turn")
+
+    def test_a_list_opens_every_preview(self):
+        self.traces.save_turn_trace(self.trace("first"))
+        self.traces.save_turn_trace(self.trace("second", turn_id="turn_2"))
+        previews = {
+            row["turn_id"]: row["prompt_preview"]
+            for row in self.traces.list_turn_traces(tenant_id="acme")
+        }
+        self.assertEqual(previews, {"turn_1": "first", "turn_2": "second"})
+
+    def test_a_plaintext_row_from_before_the_switch_still_opens(self):
+        self.repo.save_turn_trace(self.trace("legacy preview"))
+        opened = self.traces.get_turn_trace("turn_1", tenant_id="acme")
+        self.assertEqual(opened["prompt_preview"], "legacy preview")
+
+    def test_merge_keeps_an_existing_preview_without_double_sealing(self):
+        self.traces.save_turn_trace(self.trace("first"))
+        merged = self.traces.merge_turn_trace(
+            self.trace(
+                None,
+                spans=[
+                    {"name": "chat.turn", "span_id": "s1", "attributes": {}},
+                    {"name": "extract", "span_id": "s2", "attributes": {}},
+                ],
+            )
+        )
+        self.assertEqual(merged["prompt_preview"], "first")
+        self.assertEqual([span["name"] for span in merged["spans"]], ["chat.turn", "extract"])
+        raw = self.repo.get_turn_trace("turn_1", tenant_id="acme")
+        self.assertTrue(raw["prompt_preview"].startswith(PREFIX))
+        self.assertEqual(
+            self.traces.get_turn_trace("turn_1")["prompt_preview"], "first"
+        )
+
+    def test_merge_prefers_an_incoming_preview(self):
+        self.traces.save_turn_trace(self.trace("first"))
+        merged = self.traces.merge_turn_trace(self.trace("second"))
+        self.assertEqual(merged["prompt_preview"], "second")
+        self.assertEqual(
+            self.traces.get_turn_trace("turn_1")["prompt_preview"], "second"
+        )
+
+    def test_merge_refuses_after_an_erase_and_writes_nothing(self):
+        self.repo.hard_delete_user_data("u1")
+        merged = self.traces.merge_turn_trace_if_conversation_exists(self.trace())
+        self.assertIsNone(merged)
+        self.assertIsNone(self.repo.get_turn_trace("turn_1"))
+
+    def test_merge_if_conversation_exists_opens_the_result(self):
+        merged = self.traces.merge_turn_trace_if_conversation_exists(
+            self.trace("kept")
+        )
+        self.assertIsNotNone(merged)
+        self.assertEqual(merged["prompt_preview"], "kept")
+        raw = self.repo.get_turn_trace("turn_1")
+        self.assertTrue(raw["prompt_preview"].startswith(PREFIX))
+
+    def test_a_tampered_preview_fails_closed(self):
+        self.traces.save_turn_trace(self.trace())
+        raw = self.repo.get_turn_trace("turn_1")
+        raw["prompt_preview"] = raw["prompt_preview"][:-2] + "ZZ"
+        self.repo.save_turn_trace(raw)
+        with self.assertRaises(CryptoError):
+            self.traces.get_turn_trace("turn_1")
+
+    def test_the_durable_adapter_round_trips_the_same_way(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        traces = SealedTraces(repo, AtRest(FakeCipher()))
+        traces.save_turn_trace(self.trace("durable"))
+        self.assertTrue(
+            repo.get_turn_trace("turn_1")["prompt_preview"].startswith(PREFIX)
+        )
+        self.assertEqual(
+            traces.get_turn_trace("turn_1")["prompt_preview"], "durable"
+        )
 
 
 class CompositionTests(unittest.TestCase):

@@ -44,6 +44,13 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **Trace prompt previews are sealed at rest (#622)**: `SealedTraces` seals
+  `turn_traces.prompt_preview` under the trace row's tenant on save and merge,
+  and opens it for `get`/`list` and the DSAR export. Merge stays inside the
+  adapter, so the sealed preview is copied whole and spans still merge by id.
+  Span attributes remain redacted structural data; encrypting `spans_json`
+  needs a merge-aware adapter seam and is tracked as a follow-up.
+
 - **Memory text is sealed at rest too (#622)**: `SealedMemories` seals
   `memories.text` on save and update, and opens it in `get_memory` and
   `list_memories`, under the tenant of the memory's character path (the rule
