@@ -1560,6 +1560,35 @@ class RepositoryContract:
         self.assertEqual(loaded["created_at"], 2.0)
         self.assertIsNone(self.repo.get_turn_record("conv_2", 1, tenant_id="t1"))
 
+    def test_turn_records_list_newest_first_and_scope(self):
+        for conversation, turn, tenant, created in (
+            ("conv_1", 1, "t1", 1.0),
+            ("conv_1", 2, "t1", 3.0),
+            ("conv_2", 1, "t1", 2.0),
+            ("conv_2", 1, "t2", 4.0),
+        ):
+            self.repo.save_turn_record(
+                self._turn_record(
+                    conversation_id=conversation,
+                    turn=turn,
+                    tenant_id=tenant,
+                    created_at=created,
+                )
+            )
+        rows = self.repo.list_turn_records(tenant_id="t1", limit=10)
+        self.assertEqual(
+            [(row["conversation_id"], row["turn"]) for row in rows],
+            [("conv_1", 2), ("conv_2", 1), ("conv_1", 1)],
+        )
+        self.assertEqual(
+            [row["turn"] for row in self.repo.list_turn_records(
+                tenant_id="t1", conversation_id="conv_1"
+            )],
+            [2, 1],
+        )
+        self.assertEqual(self.repo.list_turn_records(limit=0), [])
+        self.assertEqual(len(self.repo.list_turn_records(tenant_id="t2")), 1)
+
     def test_turn_record_rejects_a_missing_identity_or_bad_json(self):
         for bad in (
             {"conversation_id": ""}, {"turn": 0}, {"retrieval": {"bad": True}}
