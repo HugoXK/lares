@@ -318,6 +318,16 @@ def _seed(repo, tag: str):
         }
     )
     repo.add_block(user, "target-" + tag, tenant_id="default")
+    # P37a (#40): an inbox item names the subject, so an erase must drop it.
+    repo.save_inbox_item(
+        {
+            "decision_id": "dec-" + tag,
+            "tenant_id": "default",
+            "user_id": user,
+            "character_id": character,
+            "created_at": 1.0,
+        }
+    )
     repo.save_proactive_prefs(
         {
             "user_id": user,

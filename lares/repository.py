@@ -4362,6 +4362,16 @@ class InMemoryRepository:
             del self.proactive_prefs[key]
         erased["proactive_prefs"] = len(prefs_keys)
 
+        # P37a (#40): an item names its subject, so an erase drops it.
+        inbox_ids = [
+            item_id
+            for item_id, row in self.inbox_items.items()
+            if user_id and row.get("user_id") == user_id
+        ]
+        for item_id in inbox_ids:
+            del self.inbox_items[item_id]
+        erased["inbox_items"] = len(inbox_ids)
+
         with self._list_lock:
             removed = [
                 index
@@ -8529,6 +8539,11 @@ class SqliteRepository:
             (
                 "proactive",
                 "DELETE FROM proactive_events WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "inbox_items",
+                "DELETE FROM inbox_items WHERE user_id = ?",
                 (user_id,),
             ),
         )
