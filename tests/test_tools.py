@@ -10,7 +10,8 @@ import json
 import unittest
 
 from lares import tools
-from lares.errors import ApiError
+from lares.auth import reset_principal, set_principal
+from lares.errors import ApiError, Forbidden
 from lares.memory import Memory
 from lares.service import App, api_key_route_scope
 
@@ -279,3 +280,76 @@ class ToolWriteTests(unittest.TestCase):
             api_key_route_scope("POST", ["v1", "tools", "memory", "write"]),
             (True, "memory:write"),
         )
+
+
+class ToolApprovalTests(unittest.TestCase):
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.addCleanup(self.app.repo.close)
+        add_turn(self.app, self.character)
+        self._principal = set_principal({"tenant_id": "default", "roles": ["admin"]})
+        self.addCleanup(reset_principal, self._principal)
+        text = "My card is 4111 1111 1111 1111."
+        self.pending = self.app.memory_tool_write(
+            {
+                "character_id": self.character["id"],
+                "kind": "fact",
+                "text": text,
+                "source_turn": 1,
+                "evidence": {"turn": 1, "start": 0, "end": len(text), "text": text},
+            }
+        )
+        self.assertEqual(self.pending["decision"], "pending_approval")
+
+    def _resolve(self, status="approved"):
+        return self.app.dispatch(
+            "POST", "/v1/tools/approvals/" + self.pending["approval_id"],
+            {"status": status},
+        )
+
+    def _tool_relics(self):
+        return [
+            memory
+            for memory in self.app.repo.list_memories(self.character["id"])
+            if (memory.meta or {}).get("source") == "tool"
+        ]
+
+    def test_approve_writes_exactly_once_and_a_replay_writes_nothing(self):
+        status, first = self._resolve()
+        self.assertEqual((status, first["decision"]), (200, "written"))
+        self.assertIsNotNone(first["memory_id"])
+        self.assertEqual(len(self._tool_relics()), 1)
+        status, second = self._resolve()
+        self.assertEqual(second["decision"], "not_written")
+        self.assertEqual(second["reason"], "already_resolved")
+        self.assertEqual(len(self._tool_relics()), 1)
+
+    def test_denied_writes_nothing(self):
+        status, result = self._resolve("denied")
+        self.assertEqual((status, result["decision"]), (200, "not_written"))
+        self.assertEqual(result["approval_status"], "denied")
+        self.assertEqual(self._tool_relics(), [])
+
+    def test_an_expired_approval_reports_not_written(self):
+        self.app._clock = lambda: 9e9
+        status, result = self._resolve()
+        self.assertEqual((status, result["reason"]), (200, "expired"))
+        self.assertEqual(result["approval_status"], "expired")
+        self.assertEqual(self._tool_relics(), [])
+
+    def test_a_member_role_cannot_resolve(self):
+        token = set_principal({"tenant_id": "default", "roles": ["member"]})
+        try:
+            with self.assertRaises(Forbidden):
+                self.app.resolve_tool_approval(
+                    self.pending["approval_id"], {"status": "approved"}
+                )
+        finally:
+            reset_principal(token)
+        self.assertEqual(self._tool_relics(), [])
+
+    def test_an_unknown_approval_is_404(self):
+        status, _ = self.app.dispatch(
+            "POST", "/v1/tools/approvals/appr_missing", {"status": "approved"}
+        )
+        self.assertEqual(status, 404)

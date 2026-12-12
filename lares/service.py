@@ -442,6 +442,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
+    ("v1", "tools", "approvals", "{id}"),
     ("v1", "safety", "screen"),
     ("v1", "conversations"),
     ("v1", "conversations", "{conversation_id}"),
@@ -654,6 +655,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
     ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
     ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
+    ("POST", ("v1", "tools", "approvals", "*"), "approvals:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
     # Reading your own principal needs no scope: it is how a caller checks
@@ -1828,6 +1830,7 @@ class App:
                         "character_id": character["id"],
                         "tool": "write",
                         "payload": {
+                            "call_id": call_id,
                             "character_id": character["id"],
                             "user_id": user_id,
                             "conversation_id": conversation_id,
@@ -1896,6 +1899,123 @@ class App:
             ):
                 count += 1
         return count
+
+    def resolve_tool_approval(
+        self, approval_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Resolve one pending tool approval; only the winner executes it.
+
+        The store transition is the claim: ``resolve_memory_approval`` turns
+        ``pending`` into ``approved`` for exactly one caller, so a retry or a
+        second admin cannot write twice. An expired row is never replayed.
+        """
+
+        require_role("admin")
+        status = require_str(payload, "status", max_length=16)
+        if status not in ("approved", "denied"):
+            raise ApiError(400, "bad_request", "status must be approved or denied")
+        tenant_id = current_tenant()
+        approval = self.repo.get_memory_approval(approval_id, tenant_id=tenant_id)
+        if approval is None:
+            raise ApiError(404, "not_found", "approval not found")
+        call_id = str((approval.get("payload") or {}).get("call_id") or approval_id)
+
+        def answered(decision: str, reason: str, **extra: Any) -> Dict[str, Any]:
+            return memory_tools.envelope(
+                tool=approval["tool"],
+                decision=decision,
+                call_id=call_id,
+                reason=reason,
+                approval_id=approval_id,
+                **extra,
+            )
+
+        resolved = self.repo.resolve_memory_approval(
+            approval_id, tenant_id, status, self.now()
+        )
+        if resolved is None:
+            current = self.repo.get_memory_approval(
+                approval_id, tenant_id=tenant_id
+            ) or approval
+            reason = "expired" if current["status"] == "expired" else "already_resolved"
+            return answered("not_written", reason, approval_status=current["status"])
+        if status == "denied":
+            return answered("not_written", "denied", approval_status="denied")
+        if resolved["tool"] != "write":
+            return answered(
+                "not_written",
+                "unsupported_tool",
+                approval_status="approved",
+            )
+        memory_id, reason = self._apply_approved_write(resolved)
+        return answered(
+            "written" if memory_id else "not_written",
+            reason,
+            approval_status="approved",
+            memory_id=memory_id,
+            provenance={
+                "source_turn": resolved["payload"].get("source_turn"),
+                "source_id": resolved["payload"].get("source_id"),
+                "conversation_id": resolved["payload"].get("conversation_id"),
+            },
+        )
+
+    def _apply_approved_write(
+        self, approval: Dict[str, Any]
+    ) -> Tuple[Optional[str], str]:
+        """Replay one approved write through the pipeline; never bypasses it."""
+
+        payload = approval.get("payload") or {}
+        tenant_id = str(approval["tenant_id"])
+        character_id = str(payload.get("character_id") or "")
+        conversation = self.repo.get_conversation(
+            str(payload.get("conversation_id") or ""), tenant_id=tenant_id
+        )
+        if conversation is None or conversation.get("character_id") != character_id:
+            return None, "conversation_gone"
+        turn = int(payload.get("source_turn") or 0)
+        branch = str(payload.get("branch_id") or conversation.get("branch_id") or "main")
+        text = str(payload.get("text") or "")
+        evidence = payload.get("evidence")
+        if evidence_error(evidence) is not None or not text:
+            return None, "payload_invalid"
+        existing = self.repo.list_memories(
+            character_id, branch=branch, tenant_id=tenant_id
+        )
+        plan = plan_writes(
+            existing,
+            [{"kind": payload.get("kind"), "text": text, "evidence": evidence}],
+            branch_id=branch,
+            source_turn=turn,
+            source_id=payload.get("source_id"),
+            created_at=self.now(),
+            meta={
+                "character_id": character_id,
+                "user_id": payload.get("user_id"),
+                "conversation_id": conversation["id"],
+                "source": "tool",
+            },
+        )
+        if not plan.writes and not plan.superseded:
+            skipped = plan.decisions[0] if plan.decisions else None
+            return (
+                skipped.memory_id if skipped is not None else None,
+                skipped.reason_code if skipped is not None else "no_change",
+            )
+        record = ExtractionRecord(
+            conversation_id=str(conversation["id"]),
+            character_id=character_id,
+            user_id=str(payload.get("user_id") or "keeper"),
+            branch_id=branch,
+            turn=turn,
+            text=text,
+            source_id=str(payload.get("source_id") or ""),
+            tenant_id=tenant_id,
+            created_at=self.now(),
+        )
+        self._apply_plan(plan, record)
+        memory = plan.writes[0] if plan.writes else None
+        return (memory.id if memory is not None else None, "written from turn provenance")
 
     def _record_tool_call(
         self,
@@ -9373,6 +9493,13 @@ class App:
 
             if method == "POST" and parts == ["v1", "tools", "memory", "write"]:
                 return 200, self.memory_tool_write(body)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "tools", "approvals"]
+            ):
+                return 200, self.resolve_tool_approval(parts[3], body)
 
             if method == "POST" and parts == ["v1", "safety", "screen"]:
                 return 200, self.screen_text(body)

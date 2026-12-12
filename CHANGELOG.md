@@ -11,6 +11,11 @@ record.
   `expired`, never applied). Every maintenance pass lapses overdue rows and
   reports `approvals_expired`.
 
+- **An approved tool write executes exactly once (#55)**: admin-only
+  `POST /v1/tools/approvals/{id}` approves or denies; the pending→approved
+  transition is the claim, so a retry cannot write twice, and an expired
+  approval answers `not_written` without replay.
+
 - **A sensitive tool write waits for approval (#55)**: a write carrying PII,
   or one that would supersede an active relic, answers `pending_approval` with
   a durable `memory_approvals` row and stores nothing; the per-turn cap counts
