@@ -1346,6 +1346,30 @@ class ExportTruncationTests(unittest.TestCase):
         self.assertEqual(payload["truncated"], {**TRUNCATED_SECTIONS, "events": True})
         self.assertEqual(len(payload["events"]), CAP)
 
+    def test_the_ledger_outcome_rides_on_the_subject_event(self):
+        # #34: every ledger row is written from ``append_proactive``, so the
+        # export must not return the judgement twice; the row the subject owns
+        # gains the outcome its event cannot carry.
+        self.repo.append_proactive(
+            {
+                "id": "pro-ledger",
+                "character_id": "chr-1",
+                "user_id": "u-1",
+                "kind": "decision",
+                "payload": {"note": "u1-own-proactive"},
+                "decision": {},
+                "created_at": 1.0,
+            }
+        )
+        self.repo.record_proactive_outcome("pro-ledger", outcome="reply")
+
+        proactive = self._payload()["proactive"]
+
+        ids = [row["id"] for row in proactive]
+        self.assertEqual(ids.count("pro-ledger"), 1)
+        row = next(row for row in proactive if row["id"] == "pro-ledger")
+        self.assertEqual(row["outcome"], "reply")
+
     def test_proactive_is_measured_before_the_owner_filter(self):
         self._proactive("subject", user="u-1")
         for index in range(CAP):
