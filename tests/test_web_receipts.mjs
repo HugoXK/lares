@@ -116,7 +116,7 @@ try {
 
 /* Load the console the way the browser does. boot() finds no service and
    settles into its empty shelf, which is exactly what the stub is for. */
-const { applyReceipt, citationIsActionable, groundingBlock, receiptRecord } = await import(
+const { applyReceipt, citationIsActionable, formatTrace, groundingBlock, receiptRecord, tracePath } = await import(
   "../lares/web/app.js"
 );
 
@@ -227,4 +227,34 @@ test("a corrected relic keeps a link to its successor instead of reading as eras
   assert.equal(citationIsActionable(citation), false);
   // ...but it still knows where the correction went.
   assert.equal(record.citations[0].corrected_to, "mem_new");
+});
+
+test("the trace panel renders the digest and spans, never the prompt preview", () => {
+  /* #626 P18b-4: the route returns prompt_preview. A panel that prints the
+     whole payload would put prompt text on screen under the label "provenance",
+     which is the one thing a trace is supposed to avoid. */
+  const text = formatTrace({
+    status: "ok",
+    trace_id: "t1",
+    prompt_hash: "abc123",
+    prompt_preview: "I prefer jasmine tea",
+    spans: [{ name: "memory.retrieve", status: "ok", duration_ms: 1.25 }],
+  });
+  assert.match(text, /prompt: abc123/);
+  assert.match(text, /memory\.retrieve/);
+  assert.match(text, /1\.3ms|1\.2ms/);
+  assert.ok(!text.includes("jasmine tea"));
+});
+
+test("a turn id keeps its colon encoded in the trace path", () => {
+  assert.equal(tracePath("conv_1:2"), "/v1/turns/conv_1%3A2/trace");
+});
+
+test("a receipt record carries the trace id it was handed", () => {
+  const record = receiptRecord({
+    turn_id: "conv_1:2", trace_id: "t1",
+    candidates: [{ memory_id: "mem_1", text: "x" }],
+  });
+  assert.equal(record.trace_id, "t1");
+  assert.equal(record.turn_id, "conv_1:2");
 });
