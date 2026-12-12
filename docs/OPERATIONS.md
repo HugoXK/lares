@@ -854,6 +854,16 @@ one of `LARES_MODEL_BASE_URL`/`LARES_MODEL_API_KEY`, or only one of the
 `LARES_MODEL_FALLBACK_*` pair, is treated as a typo rather than a request for
 the deterministic path.
 
+### Stream liveness
+
+A provider can think for longer than a proxy's idle timeout. While the native
+stream waits for a frame, the server writes an SSE comment
+(`: keepalive`) every 15 seconds. Comments carry no event or data, so the
+console and every SSE client ignore them, but the socket is never silent long
+enough for an intermediary to close it as dead. The comment is not replayed on
+reconnect and is not a substitute for the `done` frame: a client still needs
+`done` or `error` to know the turn ended.
+
 Semantic retrieval is independent: without `LARES_EMBEDDING_*` the deterministic
 hash embedder keeps vectors offline; with them the service calls
 `POST {base}/embeddings`. Provider failures never break chat or retrieval —
