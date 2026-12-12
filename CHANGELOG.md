@@ -14,6 +14,15 @@ record.
   reason, so a failed rerank can cost latency but never a result. Each
   candidate carries a self-contained receipt with score, rank and batch
   `cost_micros`; leaving `LARES_RERANK` unset keeps the old payload (`null`).
+- **Retrieval can diversify its results (#624)**: `LARES_MMR_LAMBDA` applies
+  greedy maximal marginal relevance to the fused head, balancing relevance
+  against redundancy with what is already picked (cosine when vectors exist,
+  token Jaccard otherwise). `1` is pure relevance and a provable no-op; lower
+  values surface distinct facts instead of paraphrases. On the test fixture
+  `0.7` raises recall@3 `0.0 -> 1.0` and nDCG@3 `0.4307 -> 0.6309` while mean
+  top-3 similarity falls `0.7000 -> 0.4611`. Every candidate carries an
+  explainable `mmr` receipt, unset leaves the payload `null`, and an invalid
+  value refuses to start.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
