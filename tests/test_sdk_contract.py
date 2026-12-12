@@ -293,6 +293,17 @@ class InProcessContractTests(unittest.TestCase):
                     name="webhooks.delivery", body={"enabled": True}
                 )
             ),
+            "post_media": self._media_upload_call(),
+            "get_media_reviews": lambda: c.get_media_reviews(),
+            "post_media_reviews_by_asset_id": (
+                lambda: c.post_media_reviews_by_asset_id(
+                    asset_id=self._media_id,
+                    body={"decision": "approved", "note": "contract"},
+                )
+            ),
+            "get_media_by_asset_id": (
+                lambda: c.get_media_by_asset_id(asset_id=self._media_id)
+            ),
             "get_admin_audit": lambda: c.get_admin_audit(since=0, until=2e9),
             "post_admin_jobs_by_job_id_replay": (
                 lambda: c.post_admin_jobs_by_job_id_replay(
@@ -300,6 +311,19 @@ class InProcessContractTests(unittest.TestCase):
                 )
             ),
         }
+
+    def _media_upload_call(self):
+        def call():
+            payload = self.client.post_media(
+                body={
+                    "content_base64": "cHJldGVuZC1qeXBlZw==",
+                    "mime": "image/jpeg",
+                }
+            )
+            self._media_id = payload["asset_id"]
+            return payload
+
+        return call
 
     def _fresh_memory(self, text: str) -> str:
         payload = self.client.post_characters_by_character_id_memories(

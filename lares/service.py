@@ -495,6 +495,10 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "moderation", "block"),
     ("v1", "moderation", "logs"),
     ("v1", "turns", "{turn_id}", "trace"),
+    ("v1", "media"),
+    ("v1", "media", "{asset_id}"),
+    ("v1", "media", "reviews"),
+    ("v1", "media", "reviews", "{asset_id}"),
     ("v1", "turns", "{turn_id}", "retrieval"),
     ("v1", "webhooks", "{provider}"),
 )

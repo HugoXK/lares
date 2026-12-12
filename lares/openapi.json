@@ -43,6 +43,9 @@
       "name": "moderation"
     },
     {
+      "name": "media"
+    },
+    {
       "name": "admin"
     }
   ],
@@ -320,6 +323,176 @@
         "responses": {
           "200": {
             "description": "Counts per repository section"
+          }
+        }
+      }
+    },
+    "/v1/media": {
+      "post": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Upload media into quarantine",
+        "description": "Stores the asset as quarantined and enqueues a media_scan job; bytes are not served until a scan and, if needed, a reviewer approve them.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "content_base64",
+                  "mime"
+                ],
+                "properties": {
+                  "content_base64": {
+                    "type": "string",
+                    "format": "byte"
+                  },
+                  "mime": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted; the asset is quarantined"
+          },
+          "400": {
+            "description": "Missing or malformed base64"
+          },
+          "413": {
+            "description": "Asset exceeds the media policy size"
+          },
+          "415": {
+            "description": "MIME type is not accepted"
+          },
+          "422": {
+            "description": "Empty asset"
+          }
+        }
+      }
+    },
+    "/v1/media/{assetId}": {
+      "get": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Fetch approved media bytes",
+        "parameters": [
+          {
+            "name": "assetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Approved asset with content_base64"
+          },
+          "404": {
+            "description": "Unknown asset in this tenant"
+          },
+          "409": {
+            "description": "Asset is quarantined or rejected"
+          }
+        }
+      }
+    },
+    "/v1/media/reviews": {
+      "get": {
+        "tags": [
+          "media"
+        ],
+        "summary": "List quarantined assets awaiting review",
+        "parameters": [
+          {
+            "name": "queue",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "default": "media"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "maximum": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Redacted asset metadata; never the bytes"
+          },
+          "403": {
+            "description": "Reviewer role required"
+          }
+        }
+      }
+    },
+    "/v1/media/reviews/{assetId}": {
+      "post": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Approve or reject a quarantined asset",
+        "parameters": [
+          {
+            "name": "assetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "decision"
+                ],
+                "properties": {
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "rejected"
+                    ]
+                  },
+                  "note": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decision recorded with a decision_id"
+          },
+          "403": {
+            "description": "Reviewer role required"
+          },
+          "404": {
+            "description": "Unknown asset in this tenant"
+          },
+          "409": {
+            "description": "Asset is already approved"
           }
         }
       }
