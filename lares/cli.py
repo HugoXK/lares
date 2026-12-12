@@ -1982,6 +1982,34 @@ def _audit_traces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_replay(args: argparse.Namespace) -> int:
+    """Summarise stored turns; ``--verify`` re-derives each prompt."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .replay_report import (
+        build_replay_audit,
+        render_replay_audit,
+        replay_audit_exit,
+    )
+
+    config = Config.from_env()
+    repository = build_repository(config)
+    try:
+        report = build_replay_audit(
+            repository,
+            tenant_id=args.tenant,
+            conversation_id=args.conversation,
+            limit=args.limit,
+            verify=args.verify,
+            budget_tokens=config.context_budget_tokens,
+        )
+    finally:
+        repository.close()
+    print(render_replay_audit(report, as_json=args.json))
+    return replay_audit_exit(report)
+
+
 def _audit_writes(args: argparse.Namespace) -> int:
     """Answer "why was this written / why was it dropped" from the table."""
 
@@ -3563,6 +3591,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_turn_parser.add_argument("--json", action="store_true")
 
+    audit_replay_parser = audit_sub.add_parser(
+        "replay", help="stored turns: integrity, redaction and replayability"
+    )
+    audit_replay_parser.add_argument("--tenant", default=None)
+    audit_replay_parser.add_argument("--conversation", default=None)
+    audit_replay_parser.add_argument("--limit", type=int, default=1000)
+    audit_replay_parser.add_argument(
+        "--verify", action="store_true", help="rebuild each prompt from live state"
+    )
+    audit_replay_parser.add_argument("--json", action="store_true")
+
     audit_memory_parser = audit_sub.add_parser(
         "memory", help="every memory edit, deletion, undo, and actor for a user"
     )
@@ -4265,6 +4304,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_retrieval(args)
         if args.action == "turn":
             return _audit_turn(args)
+        if args.action == "replay":
+            return _audit_replay(args)
 
 
         if args.action == "decisions":

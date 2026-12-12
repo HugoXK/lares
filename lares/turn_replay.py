@@ -318,11 +318,11 @@ class ReplayRunError(ValueError):
     """A replay that cannot run: a missing turn, provider, or permission."""
 
 
-def _prompt_text(messages: Sequence[Mapping[str, Any]]) -> str:
+def serialize_prompt(messages: Sequence[Mapping[str, Any]]) -> str:
     return json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
 
 
-def _reconstruct(
+def reconstruct_turn(
     repository: Any,
     record: Mapping[str, Any],
     *,
@@ -411,14 +411,14 @@ def run_turn_replay(
         raise ReplayRunError("model must be stub or real")
     if model == "real" and not commit:
         raise ReplayRunError("real replay requires --commit")
-    rebuilt = _reconstruct(
+    rebuilt = reconstruct_turn(
         repository,
         record,
         tenant_id=tenant_id,
         max_history_chars=max_history_chars,
         budget_tokens=budget_tokens,
     )
-    prompt_text = _prompt_text(rebuilt["messages"])
+    prompt_text = serialize_prompt(rebuilt["messages"])
     prompt_hash = digest(prompt_text)
     prompt_matches = prompt_hash == record["prompt_hash"]
 
