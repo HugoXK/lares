@@ -1477,6 +1477,49 @@ def _webhooks(args: argparse.Namespace) -> int:
     return 0
 
 
+def _replay_turn(args: argparse.Namespace) -> int:
+    """Read-only ``replay show`` over one stored turn record."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .turn_replay import EXIT_OK, EXIT_UNUSABLE, record_report, render_record
+
+    if getattr(args, "fixtures", None):
+        print(
+            "error: --fixtures cannot be combined with a replay subcommand",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        repository = build_repository(Config.from_env())
+    except Exception as error:  # noqa: BLE001 - CLI reports, never raises
+        print("error: " + str(error), file=sys.stderr)
+        return 2
+    try:
+        record = repository.get_turn_record(
+            args.conversation_id, int(args.turn), tenant_id=args.tenant
+        )
+        if record is None:
+            print(
+                "error: turn not found: {}:{} in tenant {}".format(
+                    args.conversation_id, args.turn, args.tenant
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        report = record_report(record)
+        print(render_record(report, as_json=args.json))
+        if not report["integrity"]["ok"]:
+            print(
+                "error: stored hashes do not match the record",
+                file=sys.stderr,
+            )
+            return EXIT_UNUSABLE
+        return EXIT_OK
+    finally:
+        repository.close()
+
+
 def _audit_jobs(args: argparse.Namespace) -> int:
     """Read the queue: depth, the age of the backlog, and dead letters."""
 
@@ -3607,10 +3650,22 @@ def build_parser() -> argparse.ArgumentParser:
         verb_parser.add_argument("--json", action="store_true")
 
     replay_parser = subparsers.add_parser(
-        "replay", help="replay judge fixtures deterministically"
+        "replay", help="replay judge fixtures or inspect stored turns"
     )
-    replay_parser.add_argument("--fixtures", required=True, help="JSONL case file")
+    replay_parser.add_argument("--fixtures", help="JSONL judge case file")
     replay_parser.add_argument("--strict", action="store_true", help="exit 1 on a mismatch")
+    replay_sub = replay_parser.add_subparsers(dest="action")
+    replay_show_parser = replay_sub.add_parser(
+        "show", help="print one stored turn record and verify its hashes"
+    )
+    replay_show_parser.add_argument("conversation_id")
+    replay_show_parser.add_argument("turn", type=int)
+    replay_show_parser.add_argument(
+        "--tenant",
+        default="default",
+        help="tenant whose turn to read (default: default)",
+    )
+    replay_show_parser.add_argument("--json", action="store_true")
 
     return parser
 
@@ -3625,6 +3680,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _evidence(args)
 
     if args.command == "replay":
+        if getattr(args, "action", None):
+            return _replay_turn(args)
+        if not args.fixtures:
+            print(
+                "error: replay needs --fixtures or the show subcommand",
+                file=sys.stderr,
+            )
+            return 2
         from .replay import replay_fixtures
 
         return replay_fixtures(args.fixtures, strict=args.strict)

@@ -1216,8 +1216,13 @@ is counted as `lares_turn_record_dropped_total{reason="write_failed"}` and never
 fails the reply. Pruning shares the same `LARES_RETENTION_DAYS` pass
 (`records_pruned` in the maintenance report). DSAR erase removes the subject's
 rows; export omits them on purpose, because they derive from the exported
-messages and a prompt can quote a shared relic the subject does not own. The
-replay commands land in a follow-up slice.
+messages and a prompt can quote a shared relic the subject does not own.
+
+`lares replay show <conversation_id> <turn> [--tenant <id>] [--json]` renders
+one row — prompt messages, output, params, usage and retrieved relic ids — and
+recomputes both SHA-256 hashes over the stored text. A mismatch prints
+`MISMATCH` and exits `2`; the command never writes. `replay diff` and replay
+execution land in follow-up slices.
 
 ## Retrieval inspection (P16)
 

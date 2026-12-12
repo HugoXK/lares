@@ -27,8 +27,15 @@ record.
   disabled, covers native streaming, the OpenAI-compatible façade and
   regeneration (an upsert on the turn), and never fails the reply — a write
   error is counted as `lares_turn_record_dropped_total{reason="write_failed"}`.
-  Safety replies call no model and write no record. The replay CLI lands in the
-  follow-up slice.
+  Safety replies call no model and write no record.
+- **Stored turns can be inspected without replaying them (#56)**:
+  `lares replay show <conversation_id> <turn>` renders the recorded prompt
+  messages, output, params, usage and retrieved relic ids, and recomputes the
+  stored SHA-256 hashes over the on-disk text. A mismatch prints `MISMATCH` and
+  exits `2`, so an edited row cannot masquerade as a replay. `--json` returns
+  the record, the hash check and the parsed messages; reads are tenant-scoped
+  (`--tenant`, default `default`). The command is read-only; `replay diff` and
+  stub/real re-runs are the next slices.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,

@@ -1,0 +1,173 @@
+"""#56: read-only ``replay show`` over a stored turn record."""
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from lares import cli
+from lares.repository import SqliteRepository
+from lares.service import App
+from lares.turn_replay import (
+    EXIT_UNUSABLE,
+    integrity,
+    prompt_messages,
+    record_report,
+    render_record,
+)
+
+
+def _record(**overrides):
+    record = {
+        "tenant_id": "default",
+        "conversation_id": "conv_1",
+        "turn": 2,
+        "character_id": "lar_1",
+        "prompt_text": '[{"role":"user","content":"hello"}]',
+        "prompt_hash": "",
+        "output_text": "hi",
+        "output_hash": "",
+        "retrieval": [{"memory_id": "mem_1"}],
+        "params": {"model": "reference"},
+        "usage": {"calls": 1},
+        "redacted": True,
+        "created_at": 1_700_000_000.0,
+    }
+    record.update(overrides)
+    record["prompt_hash"] = record.get("prompt_hash") or hashlib.sha256(
+        record["prompt_text"].encode("utf-8")
+    ).hexdigest()
+    record["output_hash"] = record.get("output_hash") or hashlib.sha256(
+        record["output_text"].encode("utf-8")
+    ).hexdigest()
+    return record
+
+
+class TurnRecordViewTests(unittest.TestCase):
+    def test_integrity_accepts_the_stored_hashes(self):
+        self.assertEqual(
+            integrity(_record()),
+            {"prompt": True, "output": True, "ok": True},
+        )
+
+    def test_integrity_flags_an_edited_prompt(self):
+        record = _record()
+        record["prompt_text"] = '[{"role":"user","content":"changed"}]'
+        check = integrity(record)
+        self.assertFalse(check["prompt"])
+        self.assertTrue(check["output"])
+        self.assertFalse(check["ok"])
+
+    def test_prompt_messages_tolerates_a_non_message_prompt(self):
+        self.assertEqual(prompt_messages(_record(prompt_text="not json")), [])
+        self.assertEqual(prompt_messages(_record(prompt_text='{"a": 1}')), [])
+
+    def test_render_shows_every_message_and_the_output(self):
+        rendered = render_record(record_report(_record()))
+        self.assertIn("turn        conv_1:2", rendered)
+        self.assertIn("integrity   prompt ok  output ok", rendered)
+        self.assertIn("[0] user", rendered)
+        self.assertIn("hello", rendered)
+        self.assertIn("output\n  hi", rendered)
+
+    def test_json_report_carries_the_record_the_check_and_the_messages(self):
+        report = record_report(_record())
+        payload = json.loads(render_record(report, as_json=True))
+        self.assertEqual(payload["record"]["conversation_id"], "conv_1")
+        self.assertTrue(payload["integrity"]["ok"])
+        self.assertEqual(payload["messages"][0]["content"], "hello")
+
+
+class ReplayShowCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        self.env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
+        repository = SqliteRepository(self.path)
+        app = App(repository=repository)
+        character = app.create_character(
+            {"name": "Aurelia", "system_prompt": "You are Aurelia."}
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        app.post_message(conversation["id"], {"text": "I prefer tea."})
+        self.conversation_id = conversation["id"]
+        repository.close()
+
+    def _run(self, argv):
+        buffer = io.StringIO()
+        errors = io.StringIO()
+        with patch.dict(os.environ, self.env, clear=False), contextlib.redirect_stdout(
+            buffer
+        ), contextlib.redirect_stderr(errors):
+            code = cli.main(argv)
+        self.errors = errors.getvalue()
+        return code, buffer.getvalue()
+
+    def _tamper(self, prompt_text):
+        repository = SqliteRepository(self.path)
+        try:
+            repository._execute(
+                "UPDATE turn_records SET prompt_text = ? "
+                "WHERE conversation_id = ? AND turn = ?",
+                (prompt_text, self.conversation_id, 1),
+            )
+        finally:
+            repository.close()
+
+    def test_show_renders_the_recorded_turn(self):
+        code, output = self._run(
+            ["replay", "show", self.conversation_id, "1"]
+        )
+        self.assertEqual(code, 0, self.errors)
+        self.assertIn("turn        {}:1".format(self.conversation_id), output)
+        self.assertIn("integrity   prompt ok  output ok", output)
+        self.assertIn("[1] user", output)
+        self.assertIn("I prefer tea.", output)
+        self.assertIn("output", output)
+
+    def test_show_json_is_machine_readable(self):
+        code, output = self._run(
+            ["replay", "show", self.conversation_id, "1", "--json"]
+        )
+        self.assertEqual(code, 0, self.errors)
+        payload = json.loads(output)
+        self.assertEqual(payload["record"]["conversation_id"], self.conversation_id)
+        self.assertTrue(payload["integrity"]["ok"])
+        self.assertEqual(payload["messages"][-1]["content"], "I prefer tea.")
+
+    def test_show_missing_turn_exits_2(self):
+        code, _output = self._run(
+            ["replay", "show", self.conversation_id, "99"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("turn not found", self.errors)
+
+    def test_show_detects_an_edited_record(self):
+        self._tamper('[{"role":"user","content":"edited"}]')
+        code, output = self._run(
+            ["replay", "show", self.conversation_id, "1"]
+        )
+        self.assertEqual(code, EXIT_UNUSABLE)
+        self.assertIn("prompt MISMATCH", output)
+        self.assertIn("stored hashes do not match", self.errors)
+
+    def test_show_does_not_serve_a_foreign_tenant(self):
+        code, _output = self._run(
+            ["replay", "show", self.conversation_id, "1", "--tenant", "other"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("turn not found", self.errors)
+
+    def test_replay_without_a_target_exits_2(self):
+        code, _output = self._run(["replay"])
+        self.assertEqual(code, 2)
+        self.assertIn("--fixtures", self.errors)
+
+
+if __name__ == "__main__":
+    unittest.main()
