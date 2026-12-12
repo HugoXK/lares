@@ -183,10 +183,13 @@ including stored embeddings — and keeps only the `dsar.erased` audit event.
 ## 5. Branches
 
 - Every conversation has a `branch_id`.
-- `fork(memories, from, to)` copies active relics with copy-on-write and a
-  `parent_id`.
-- `rollback(memories, branch, to_turn)` tombstones relics with
-  `source_turn > to_turn`.
+- `fork(memories, from, to, user_id=...)` copies one owner's active relics with
+  copy-on-write and a `parent_id`; `main` is shared, so the owner filter is what
+  keeps one person's text out of another person's child branch (ADR 0016).
+- `rollback(memories, branch, to_turn, user_id=..., source_ids=...)` tombstones
+  one owner's relics with `source_turn > to_turn`; when `source_ids` is given,
+  only relics read from those messages move, so a rollback of one conversation
+  does not reach the same person's other conversation.
 - The original branch is never mutated by a rollback on a child.
 
 This is a correctness requirement: regeneration and history edits are normal, and

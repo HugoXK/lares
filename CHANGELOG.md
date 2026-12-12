@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A branch belongs to its owner (#621)**: `fork` and `rollback` now filter
+  by `meta.user_id`, so one person's rollback or branch no longer tombstones or
+  copies another person's memories on the shared `main` branch.
+  `rollback_conversation` also scopes `main` to the messages it removes, so a
+  rollback of conversation A leaves conversation B of the same owner intact;
+  a forked child branch keeps the turn-only rule. ADR 0016 records why `main`
+  stays the branch id and what readers see.
+
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check

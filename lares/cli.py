@@ -111,6 +111,7 @@ DEMO_CARD: Dict[str, object] = {
 
 
 def _seed_memories(now: float) -> List[Memory]:
+    owner = {"user_id": "keeper"}
     return [
         new_memory(
             "fact",
@@ -119,6 +120,7 @@ def _seed_memories(now: float) -> List[Memory]:
             confidence=0.9,
             created_at=now - 21 * 24 * 3600,
             source_turn=3,
+            meta=dict(owner),
         ),
         new_memory(
             "preference",
@@ -126,6 +128,7 @@ def _seed_memories(now: float) -> List[Memory]:
             importance=0.7,
             created_at=now - 10 * 24 * 3600,
             source_turn=11,
+            meta=dict(owner),
         ),
         new_memory(
             "promise",
@@ -133,6 +136,7 @@ def _seed_memories(now: float) -> List[Memory]:
             importance=0.8,
             created_at=now - 2 * 24 * 3600,
             source_turn=18,
+            meta=dict(owner),
         ),
         new_memory(
             "event",
@@ -140,6 +144,7 @@ def _seed_memories(now: float) -> List[Memory]:
             importance=0.85,
             created_at=now - 5 * 24 * 3600,
             source_turn=14,
+            meta=dict(owner),
         ),
         new_memory(
             "fact",
@@ -147,6 +152,7 @@ def _seed_memories(now: float) -> List[Memory]:
             importance=0.6,
             created_at=now - 30 * 24 * 3600,
             source_turn=1,
+            meta=dict(owner),
         ),
         new_memory(
             "event",
@@ -154,6 +160,7 @@ def _seed_memories(now: float) -> List[Memory]:
             importance=0.7,
             created_at=now - 8 * 24 * 3600,
             source_turn=6,
+            meta=dict(owner),
         ),
     ]
 
@@ -594,8 +601,8 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
     )
 
     source = [m for m in memories if m.branch_id == "main"]
-    child = fork(source, "main", "alt")
-    rollback(child, "alt", to_turn=12)
+    child = fork(source, "main", "alt", user_id="keeper")
+    rollback(child, "alt", to_turn=12, user_id="keeper")
     active_alt = [m for m in child if m.status == "active"]
     branch_ok = all(m.source_turn <= 12 for m in active_alt) and len(active_alt) < len(child)
 

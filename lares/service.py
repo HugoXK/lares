@@ -3017,7 +3017,12 @@ class App:
             raise ApiError(404, "not_found", "conversation not found")
 
         source = self.repo.list_memories(parent["character_id"], parent["branch_id"])
-        clones = fork(source, parent["branch_id"], child["branch_id"])
+        clones = fork(
+            source,
+            parent["branch_id"],
+            child["branch_id"],
+            user_id=str(parent["user_id"]),
+        )
         for clone in clones:
             self.repo.save_memory(clone)
             self._memories_changed()
@@ -3055,7 +3060,29 @@ class App:
             memory.id: (memory.status, copy.deepcopy(memory.meta))
             for memory in source
         }
-        changed = rollback(source, conversation["branch_id"], to_turn)
+        # A branch is shared by every conversation on the character, including
+        # a second conversation of the same person (#621). The messages this
+        # rollback removes are the only ones whose relics it may tombstone, so
+        # conversation B's turn 3 survives a rollback of A's turn 3.
+        removed_source_ids = {
+            str(message["id"])
+            for message in self.repo.list_messages(conversation_id)
+            if int(message.get("turn", 0)) > to_turn
+        }
+        # Only ``main`` is shared across conversations; a forked child branch
+        # belongs to the child and keeps the turn-only rule, so its clones are
+        # tombstoned even though they kept the parent's ``source_id`` (#621).
+        changed = rollback(
+            source,
+            conversation["branch_id"],
+            to_turn,
+            user_id=str(conversation["user_id"]),
+            source_ids=(
+                removed_source_ids
+                if conversation["branch_id"] == "main"
+                else None
+            ),
+        )
         written = []
         for memory in changed:
             # #606 F1: the tombstone write must not resurrect a row an erase
