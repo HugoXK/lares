@@ -5,6 +5,11 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A Helm chart runs the API, worker, and migration hook (#63)**: the API
+  and worker Deployments, a Service/ServiceAccount/PDB, and a pre-upgrade
+  migration Job with `backoffLimit: 0`; the chart references an existing
+  Secret and never templates one, and a CI job lints and validates it.
+
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
