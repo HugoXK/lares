@@ -2702,6 +2702,61 @@
           }
         }
       }
+    },
+    "/v1/tools/approvals/{id}": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Resolve a memory-tool approval",
+        "description": "Admin only. approved replays the stored write through the extraction pipeline exactly once; the store transition is the claim, so a retry or a second admin answers not_written. denied writes nothing, and an expired approval is never replayed and reports not_written.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "denied"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result: written or not_written"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
     }
   },
   "components": {

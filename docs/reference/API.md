@@ -633,3 +633,15 @@ The extraction write pipeline behind an agent call. source_turn must resolve to 
 
 **Responses**: `200`, `400`, `403`
 
+## POST /v1/tools/approvals/{id}
+
+Resolve a memory-tool approval
+
+Admin only. approved replays the stored write through the extraction pipeline exactly once; the store transition is the claim, so a retry or a second admin answers not_written. denied writes nothing, and an expired approval is never replayed and reports not_written.
+
+**Parameters**
+
+- `id` in `path` (required)
+
+**Responses**: `200`, `400`, `403`, `404`
+

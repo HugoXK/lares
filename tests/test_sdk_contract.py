@@ -126,6 +126,20 @@ class InProcessContractTests(unittest.TestCase):
             {"type": "noop", "payload": {}, "tenant_id": "default"}
         )
         replay_job_id = str(replay_job["id"])
+        approval = self.app.repo.save_memory_approval(
+            {
+                "tenant_id": "default",
+                "character_id": character_id,
+                "tool": "write",
+                "payload": {
+                    "character_id": character_id,
+                    "conversation_id": conversation_id,
+                    "source_turn": 1,
+                    "kind": "fact",
+                    "text": "tea",
+                },
+            }
+        )
         return {
             "get_health": lambda: c.get_health(),
             "get_ready": lambda: c.get_ready(),
@@ -245,6 +259,9 @@ class InProcessContractTests(unittest.TestCase):
             ),
             "post_tools_memory_write": lambda: c.post_tools_memory_write(
                 body={"character_id": character_id, "kind": "fact", "text": "tea"}
+            ),
+            "post_tools_approvals_by_id": lambda: c.post_tools_approvals_by_id(
+                id=approval["id"], body={"status": "denied"}
             ),
             "post_safety_screen": lambda: c.post_safety_screen(
                 body={"text": "hello there"}

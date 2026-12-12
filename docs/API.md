@@ -42,6 +42,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
 | POST | `/v1/tools/memory/search` | agent tool: the same ranked read, in the P52 envelope |
 | POST | `/v1/tools/memory/write` | agent tool: write a relic from a cited turn + evidence span |
+| POST | `/v1/tools/approvals/:id` | admin: resolve a pending tool approval (`approved`/`denied`) |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
 | POST | `/v1/conversations` | start a conversation |
@@ -133,6 +134,12 @@ runs the extraction pipeline, so the caller cannot set `status`, `importance`
 or `branch_id`. Text carrying PII, or a write that would supersede an active
 relic, is `pending_approval` with an `approval_id`; nothing is stored until an
 admin resolves it.
+
+`POST /v1/tools/approvals/:id` is admin-only. `approved` replays the stored
+write through the same pipeline exactly once — the pending→approved store
+transition is the claim, so a retry or a second admin gets `not_written` and
+does not write twice. `denied` writes nothing, and an approval past
+`expires_at` is marked `expired` and answers `not_written` without replay.
 
 `POST /v1/tools/memory/search` is the same read as `/v1/retrieve`, wrapped in
 the envelope every P52 tool shares: `tool`, `call_id` (echoed when supplied),
