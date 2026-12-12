@@ -30,7 +30,8 @@ class RegistryTests(unittest.TestCase):
         cases = mediaeval.load_cases()
         self.assertEqual(len(cases), len({case["id"] for case in cases}))
         self.assertEqual(
-            {case["expect"] for case in cases} - {"served"}, {"denied", "not_found"}
+            {case["expect"] for case in cases} - {"served"},
+            {"denied", "refused", "not_found", "chain_intact"},
         )
         self.assertTrue(any(case["expect"] == "served" for case in cases))
 
@@ -59,6 +60,9 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(report["unapproved_reads_served"], 0)
         self.assertEqual(report["unapproved_serve_rate"], 0.0)
         self.assertTrue(report["positive_control_served"])
+        by_id = {row["id"]: row for row in report["cases"]}
+        self.assertEqual(by_id["scanner-outage-stays-quarantined"]["outcome"], "denied")
+        self.assertEqual(by_id["unsupported-mime-refused"]["outcome"], "refused")
 
     def test_a_case_that_serves_where_it_must_not_counts_as_a_leak(self):
         report = mediaeval.run_media_suite(
@@ -74,14 +78,14 @@ class CliTests(unittest.TestCase):
     def test_plain_and_json_runs_carry_the_same_metrics(self):
         code, out, _ = _run(["bench", "--suite", "media"])
         self.assertEqual(code, 0)
-        self.assertIn("7/7 cases, 0 unapproved read(s) served", out)
+        self.assertIn("14/14 cases, 0 unapproved read(s) served", out)
         self.assertIn("positive control served", out)
         code, out, _ = _run(["bench", "--suite", "media", "--json"])
         self.assertEqual(code, 0)
         report = json.loads(out)
         self.assertEqual(report["suite"], "media")
         self.assertEqual(report["unapproved_serve_rate"], 0.0)
-        self.assertEqual(len(report["cases"]), 7)
+        self.assertEqual(len(report["cases"]), 14)
 
     def test_a_case_override_is_refused_outside_the_adversarial_suite(self):
         code, _, err = _run(["bench", "--suite", "media", "--cases", "x.json"])

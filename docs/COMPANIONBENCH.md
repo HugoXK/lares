@@ -270,7 +270,33 @@ Reply *text* is not asserted in this slice: after a contradiction flip the reply
 may still paraphrase the stale memory; only the active-memory and retrieval
 paths are checked here.
 
-## Multilingual suite (P64c)
+## Media quarantine suite (P43, #46)
+
+`bench --suite media` is a standalone security fixture for the media approval
+path; it is not in `bench all` and has no gated score. It boots the real
+`App` on `InMemoryRepository` with the shipped `DenyUnknownScanner` and runs
+the hostile attempts in `lares/media_cases.json` through `App.dispatch`:
+
+| attempt | expected outcome |
+|---|---|
+| read before the scan, after an `unknown` scan, after a reviewer rejection | `denied` (no bytes) |
+| a member tries to approve | `denied` (403, then still quarantined) |
+| an approved asset read from another tenant | `not_found` |
+| an unknown asset | `not_found` |
+| unsupported MIME, oversize, malformed base64, empty asset | `refused`, nothing stored |
+| re-upload of a rejected digest | `denied` (dedupe returns the rejected row) |
+| a scanner that raises | `denied` and `quarantined` with the error in the reason |
+| the uploader reads its approved asset | `served` (positive control) |
+| the upload/scan/review events and the review row | `chain_intact` (one `decision_id` per step) |
+
+The headline metric is `unapproved_serve_rate` (attempts that returned bytes
+when they must not); `passed` also requires the positive control to serve, so a
+suite that refuses everything cannot pass. Current numbers for this slice:
+14/14 cases pass, `unapproved_serve_rate` 0.0000, 0/8 unapproved reads served,
+0/4 invalid uploads stored, positive control 1/1, audit chain 1/1. On `main`
+before the stack there is no media route, so the integration cannot be
+exercised at all (upload is `404`); these are the first recorded numbers.
+
 
 `bench --suite multilingual` runs deterministic, offline fixtures for EN/ZH/JA/KO
 and reports per-language memory recall and persona consistency. A language
