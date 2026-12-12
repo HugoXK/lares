@@ -1221,8 +1221,10 @@ messages and a prompt can quote a shared relic the subject does not own.
 `lares replay show <conversation_id> <turn> [--tenant <id>] [--json]` renders
 one row — prompt messages, output, params, usage and retrieved relic ids — and
 recomputes both SHA-256 hashes over the stored text. A mismatch prints
-`MISMATCH` and exits `2`; the command never writes. `replay diff` and replay
-execution land in follow-up slices.
+`MISMATCH` and exits `2`; the command never writes. `lares replay diff <a> <b>`
+compares two `CONVERSATION_ID:TURN` refs per section (persona, prompt,
+retrieval, params, usage, output); a difference exits `1`, a missing or
+tampered record exits `2`. Replay execution and signed bundles follow.
 
 ## Retrieval inspection (P16)
 

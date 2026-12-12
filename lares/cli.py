@@ -1478,11 +1478,21 @@ def _webhooks(args: argparse.Namespace) -> int:
 
 
 def _replay_turn(args: argparse.Namespace) -> int:
-    """Read-only ``replay show`` over one stored turn record."""
+    """Read-only ``replay show`` and ``replay diff`` over stored turn records."""
 
     from .config import Config
     from .factory import build_repository
-    from .turn_replay import EXIT_OK, EXIT_UNUSABLE, record_report, render_record
+    from .turn_replay import (
+        EXIT_DIFFERENT,
+        EXIT_OK,
+        EXIT_UNUSABLE,
+        TurnRefError,
+        diff_report,
+        parse_turn_ref,
+        record_report,
+        render_diff,
+        render_record,
+    )
 
     if getattr(args, "fixtures", None):
         print(
@@ -1496,26 +1506,59 @@ def _replay_turn(args: argparse.Namespace) -> int:
         print("error: " + str(error), file=sys.stderr)
         return 2
     try:
-        record = repository.get_turn_record(
-            args.conversation_id, int(args.turn), tenant_id=args.tenant
-        )
-        if record is None:
+        if args.action == "show":
+            record = repository.get_turn_record(
+                args.conversation_id, int(args.turn), tenant_id=args.tenant
+            )
+            if record is None:
+                print(
+                    "error: turn not found: {}:{} in tenant {}".format(
+                        args.conversation_id, args.turn, args.tenant
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+            report = record_report(record)
+            print(render_record(report, as_json=args.json))
+            if not report["integrity"]["ok"]:
+                print(
+                    "error: stored hashes do not match the record",
+                    file=sys.stderr,
+                )
+                return EXIT_UNUSABLE
+            return EXIT_OK
+
+        try:
+            left_ref = parse_turn_ref(args.left)
+            right_ref = parse_turn_ref(args.right)
+        except TurnRefError as error:
+            print("error: " + str(error), file=sys.stderr)
+            return 2
+        left = repository.get_turn_record(*left_ref, tenant_id=args.tenant)
+        right = repository.get_turn_record(*right_ref, tenant_id=args.tenant)
+        missing = [
+            "{}:{}".format(*ref)
+            for ref, record in ((left_ref, left), (right_ref, right))
+            if record is None
+        ]
+        if missing:
             print(
-                "error: turn not found: {}:{} in tenant {}".format(
-                    args.conversation_id, args.turn, args.tenant
+                "error: turn not found: {} in tenant {}".format(
+                    ", ".join(missing), args.tenant
                 ),
                 file=sys.stderr,
             )
             return 2
-        report = record_report(record)
-        print(render_record(report, as_json=args.json))
-        if not report["integrity"]["ok"]:
+        report = diff_report(left, right)
+        print(render_diff(report, as_json=args.json))
+        checked = report["integrity"]
+        if not (checked["left"]["ok"] and checked["right"]["ok"]):
             print(
                 "error: stored hashes do not match the record",
                 file=sys.stderr,
             )
             return EXIT_UNUSABLE
-        return EXIT_OK
+        return EXIT_OK if report["identical"] else EXIT_DIFFERENT
     finally:
         repository.close()
 
@@ -3666,6 +3709,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="tenant whose turn to read (default: default)",
     )
     replay_show_parser.add_argument("--json", action="store_true")
+    replay_diff_parser = replay_sub.add_parser(
+        "diff", help="compare two stored turn records section by section"
+    )
+    replay_diff_parser.add_argument("left", help="CONVERSATION_ID:TURN")
+    replay_diff_parser.add_argument("right", help="CONVERSATION_ID:TURN")
+    replay_diff_parser.add_argument(
+        "--tenant",
+        default="default",
+        help="tenant whose turns to read (default: default)",
+    )
+    replay_diff_parser.add_argument("--json", action="store_true")
 
     return parser
 
@@ -3684,7 +3738,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _replay_turn(args)
         if not args.fixtures:
             print(
-                "error: replay needs --fixtures or the show subcommand",
+                "error: replay needs --fixtures or a subcommand (show, diff)",
                 file=sys.stderr,
             )
             return 2

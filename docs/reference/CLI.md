@@ -542,3 +542,11 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--tenant`: tenant whose turn to read (default: default)
 - `--json`
 
+## lares replay diff
+
+- `-h, --help`: show this help message and exit
+- `left`: CONVERSATION_ID:TURN
+- `right`: CONVERSATION_ID:TURN
+- `--tenant`: tenant whose turns to read (default: default)
+- `--json`
+
