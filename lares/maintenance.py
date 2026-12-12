@@ -51,6 +51,7 @@ class MaintenanceReport:
     events_pruned: int = 0
     jobs_pruned: int = 0
     traces_pruned: int = 0
+    records_pruned: int = 0
     idempotency_pruned: int = 0
     retrievals_pruned: int = 0
     tombstones_purged: int = 0
@@ -298,6 +299,7 @@ def _prune(
     prune_events = getattr(app.repo, "prune_events", None)
     prune_jobs = getattr(app.repo, "prune_jobs", None)
     prune_traces = getattr(app.repo, "prune_turn_traces", None)
+    prune_records = getattr(app.repo, "prune_turn_records", None)
     prune_retrievals = getattr(app.repo, "prune_turn_retrievals", None)
     if prune_events is not None:
         report.events_pruned = int(
@@ -307,6 +309,8 @@ def _prune(
         report.jobs_pruned = int(prune_jobs(cutoff) or 0)
     if prune_traces is not None:
         report.traces_pruned = int(prune_traces(cutoff) or 0)
+    if prune_records is not None:
+        report.records_pruned = int(prune_records(cutoff) or 0)
     if prune_retrievals is not None:
         report.retrievals_pruned = int(prune_retrievals(cutoff) or 0)
 

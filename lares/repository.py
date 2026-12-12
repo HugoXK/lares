@@ -536,6 +536,72 @@ def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
     return value
 
 
+def _optional_text(value: Any) -> Optional[str]:
+    return str(value) if value not in (None, "") else None
+
+
+def _turn_record_json(
+    record: Dict[str, Any], key: str, default: Any, expected: type
+) -> Any:
+    value = record.get(key, default)
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError as error:
+            raise BadRequest(f"turn record {key} must be valid JSON") from error
+    if not isinstance(value, expected):
+        raise BadRequest(f"turn record {key} has the wrong shape")
+    return copy.deepcopy(value)
+
+
+def _normalize_turn_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one replayable turn record and recompute its text hashes."""
+
+    if not isinstance(record, dict):
+        raise BadRequest("turn record must be an object")
+    conversation_id = str(record.get("conversation_id") or "").strip()
+    character_id = str(record.get("character_id") or "").strip()
+    try:
+        turn = int(record.get("turn") or 0)
+    except (TypeError, ValueError) as error:
+        raise BadRequest("turn record turn must be an integer") from error
+    if not conversation_id or not character_id or turn <= 0:
+        raise BadRequest(
+            "turn record requires conversation_id, character_id and a positive turn"
+        )
+    prompt_text = str(record.get("prompt_text") or "")
+    output_text = str(record.get("output_text") or "")
+    tenant_id = str(record.get("tenant_id") or "default")
+    value = {
+        "id": f"{tenant_id}:{conversation_id}:{turn}",
+        "tenant_id": tenant_id,
+        "user_id": _optional_text(record.get("user_id")),
+        "conversation_id": conversation_id,
+        "turn": turn,
+        "character_id": character_id,
+        "persona_version": _optional_text(record.get("persona_version")),
+        "prompt_text": prompt_text,
+        "prompt_hash": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+        "retrieval": _turn_record_json(record, "retrieval", [], list),
+        "params": _turn_record_json(record, "params", {}, dict),
+        "tool_calls": _turn_record_json(record, "tool_calls", [], list),
+        "usage": _turn_record_json(record, "usage", {}, dict),
+        "output_text": output_text,
+        "output_hash": hashlib.sha256(output_text.encode("utf-8")).hexdigest(),
+        "redacted": bool(record.get("redacted")),
+        "created_at": float(
+            record["created_at"]
+            if record.get("created_at") is not None
+            else time.time()
+        ),
+    }
+    try:
+        json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError) as error:
+        raise BadRequest("turn record must be JSON serialisable") from error
+    return value
+
+
 def _normalize_turn_retrieval(record: Dict[str, Any]) -> Dict[str, Any]:
     """Validate one retrieval snapshot.
 
@@ -639,8 +705,8 @@ def _normalize_turn_retrieval(record: Dict[str, Any]) -> Dict[str, Any]:
         "truncated": bool(record.get("truncated")),
         "dense": bool(record.get("dense")),
         "candidates": cleaned,
-        "created_at": (
-            float(record["created_at"])
+        "created_at": float(
+            record["created_at"]
             if record.get("created_at") is not None
             else time.time()
         ),
@@ -1642,6 +1708,16 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]: ...
     def prune_turn_traces(self, before: float) -> int: ...
 
+    def save_turn_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Upsert one replayable record; hashes are recomputed from the text."""
+    def get_turn_record(
+        self,
+        conversation_id: str,
+        turn: int,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]: ...
+    def prune_turn_records(self, before: float) -> int: ...
+
     def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
     def get_turn_retrieval(
         self, turn_id: str, tenant_id: Optional[str] = None
@@ -1957,6 +2033,7 @@ class InMemoryRepository:
         self.model_prices: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.proactive_prefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.turn_traces: Dict[str, Dict[str, Any]] = {}
+        self.turn_records: Dict[str, Dict[str, Any]] = {}
         self.turn_retrievals: Dict[str, Dict[str, Any]] = {}
         # #625: (tenant, turn, seq) -> frame. Every stored seq carries a
         # frame: there is no seq-0 marker row holding a turn open, and a
@@ -2807,6 +2884,39 @@ class InMemoryRepository:
         ]
         for turn_id in doomed:
             del self.turn_traces[turn_id]
+        return len(doomed)
+
+    def save_turn_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_record(record)
+        with self._trace_lock:
+            self.turn_records[value["id"]] = value
+        return copy.deepcopy(value)
+
+    def get_turn_record(
+        self,
+        conversation_id: str,
+        turn: int,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self._trace_lock:
+            for record in self.turn_records.values():
+                if (
+                    record["conversation_id"] == str(conversation_id)
+                    and record["turn"] == int(turn)
+                    and (tenant_id is None or record["tenant_id"] == tenant_id)
+                ):
+                    return copy.deepcopy(record)
+        return None
+
+    def prune_turn_records(self, before: float) -> int:
+        with self._trace_lock:
+            doomed = [
+                record_id
+                for record_id, record in self.turn_records.items()
+                if float(record["created_at"]) < float(before)
+            ]
+            for record_id in doomed:
+                del self.turn_records[record_id]
         return len(doomed)
 
     def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]:
@@ -4057,6 +4167,15 @@ class InMemoryRepository:
             and record.get("conversation_id") not in conversation_ids
         }
         erased["retrievals"] = before_retrievals - len(self.turn_retrievals)
+        before_records = len(self.turn_records)
+        with self._trace_lock:
+            self.turn_records = {
+                record_id: record
+                for record_id, record in self.turn_records.items()
+                if record.get("user_id") != user_id
+                and record.get("conversation_id") not in conversation_ids
+            }
+        erased["turn_records"] = before_records - len(self.turn_records)
 
         with self._list_lock:
             job_ids = [
@@ -6291,6 +6410,24 @@ class SqliteRepository:
             "updated_at": float(row["updated_at"]),
         }
 
+    def _turn_record_row(self, row: Any) -> Dict[str, Any]:
+        record: Dict[str, Any] = {
+            key: row[key]
+            for key in (
+                "id", "tenant_id", "user_id", "conversation_id",
+                "character_id", "persona_version", "prompt_text", "prompt_hash",
+                "output_text", "output_hash",
+            )
+        }
+        for key in ("retrieval", "params", "tool_calls", "usage"):
+            record[key] = json.loads(row[f"{key}_json"])
+        record.update(
+            turn=int(row["turn"]),
+            redacted=bool(row["redacted"]),
+            created_at=float(row["created_at"]),
+        )
+        return record
+
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
         self._execute(
@@ -6455,6 +6592,59 @@ class SqliteRepository:
             )
             self._connection.commit()
             return max(0, cursor.rowcount)
+
+    def save_turn_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_turn_record(record)
+        columns = (
+            "id",
+            "tenant_id",
+            "user_id",
+            "conversation_id",
+            "turn",
+            "character_id",
+            "persona_version",
+            "prompt_text",
+            "prompt_hash",
+            "retrieval_json",
+            "params_json",
+            "tool_calls_json",
+            "usage_json",
+            "output_text",
+            "output_hash",
+            "redacted",
+            "created_at",
+        )
+        stored = {
+            **value,
+            "retrieval_json": json.dumps(value["retrieval"], ensure_ascii=False),
+            "params_json": json.dumps(value["params"], ensure_ascii=False),
+            "tool_calls_json": json.dumps(value["tool_calls"], ensure_ascii=False),
+            "usage_json": json.dumps(value["usage"], ensure_ascii=False),
+            "redacted": int(value["redacted"]),
+        }
+        self._replace_row(
+            "turn_records", columns, tuple(stored[column] for column in columns)
+        )
+        return value
+
+    def get_turn_record(
+        self,
+        conversation_id: str,
+        turn: int,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        clause = " WHERE conversation_id = ? AND turn = ?"
+        params: List[Any] = [str(conversation_id), int(turn)]
+        if tenant_id is not None:
+            clause += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone("SELECT * FROM turn_records" + clause, tuple(params))
+        return self._turn_record_row(row) if row is not None else None
+
+    def prune_turn_records(self, before: float) -> int:
+        return self._execute_count(
+            "DELETE FROM turn_records WHERE created_at < ?", (float(before),)
+        )
 
     def _turn_retrieval_row(self, row: Any) -> Dict[str, Any]:
         return {
@@ -7957,6 +8147,12 @@ class SqliteRepository:
             (
                 "retrievals",
                 "DELETE FROM turn_retrievals WHERE user_id = ? OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = ?)",
+                (user_id, user_id),
+            ),
+            (
+                "turn_records",
+                "DELETE FROM turn_records WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id, user_id),
             ),

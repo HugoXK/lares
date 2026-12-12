@@ -105,8 +105,13 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[24]["checksum"],
             "470b2c7387a167b437842b81558f411cf4b1a9d4b556b66e8b9c6a01b52d0570",
         )
+        # v26 (#56): the replayable turn record.
+        self.assertEqual(
+            rows[25]["checksum"],
+            "554247024aee9555e3f65e2f83b62dd2c3b6f2ccc22abc959deb0eb27b5d5cb2",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 25)
+        self.assertEqual(SCHEMA_VERSION, 26)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):
