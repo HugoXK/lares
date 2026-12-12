@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch
 
 from lares import cli
+from lares.auth import reset_principal, set_principal
 from lares.config import Config
+from lares.errors import ApiError
 from lares.factory import build_repository
 from lares.memory import new_memory
 from lares.repository import SCHEMA_VERSION, SqliteRepository
@@ -782,6 +784,78 @@ class MemoryWhyCliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(output, "")
         self.assertIn("not_found", err)
+
+
+class MemoryShareTests(unittest.TestCase):
+    """``lares memory shares`` creates and withdraws consent (#617)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        self.env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
+        self.repository = SqliteRepository(self.path)
+        self.addCleanup(self.repository.close)
+        self.app = App(repository=self.repository)
+        self.character = self.app.create_character({"name": "Ada"})
+        self.relic = new_memory(
+            "preference",
+            "the user drinks tea",
+            meta={"character_id": self.character["id"], "user_id": "u1"},
+        )
+        self.repository.save_memory(self.relic)
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env, clear=False), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_grant_lists_the_share_for_the_subject(self):
+        result = self.app.grant_memory_share(self.relic.id, self.character["id"])
+        self.assertEqual(result["share"]["grantee_id"], self.character["id"])
+        listed = self.app.list_memory_shares("u1")
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["shares"][0]["memory_id"], self.relic.id)
+        self.assertEqual(self.app.list_memory_shares("u2")["count"], 0)
+
+    def test_revoke_removes_the_share_and_keeps_the_relic(self):
+        self.app.grant_memory_share(self.relic.id, self.character["id"])
+        result = self.app.revoke_memory_share(
+            self.relic.id, self.character["id"]
+        )
+        self.assertTrue(result["revoked"])
+        self.assertEqual(self.app.list_memory_shares("u1")["count"], 0)
+        self.assertIsNotNone(
+            self.repository.get_memory(self.relic.id, tenant_id="default")
+        )
+        self.assertFalse(
+            self.app.revoke_memory_share(
+                self.relic.id, self.character["id"]
+            )["revoked"]
+        )
+
+    def test_grant_over_another_subjects_relic_is_403(self):
+        token = set_principal({"sub": "u2", "mode": "session", "roles": []})
+        try:
+            with self.assertRaises(ApiError) as raised:
+                self.app.grant_memory_share(
+                    self.relic.id, self.character["id"]
+                )
+        finally:
+            reset_principal(token)
+        self.assertEqual(raised.exception.status, 403)
+
+    def test_grant_to_a_foreign_character_is_404(self):
+        token = set_principal({"tenant_id": "beta"})
+        try:
+            foreign = self.app.create_character({"name": "Beta"})
+        finally:
+            reset_principal(token)
+        with self.assertRaises(ApiError) as raised:
+            self.app.grant_memory_share(self.relic.id, foreign["id"])
+        self.assertEqual(raised.exception.status, 404)
 
 
 class MemoryBulkCliTests(unittest.TestCase):
