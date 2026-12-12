@@ -328,6 +328,7 @@ EVENT_CATALOG: Dict[str, str] = {
     "message.user": "A user message was accepted.",
     "residency.rejected": "An explicit cross-region write was refused.",
     "security.critical": "A security invariant, such as canary secrecy, was violated.",
+    "tool_call": "An agent memory tool call was answered.",
 }
 
 DELIVERY_JOB_TYPE = "webhook_delivery"

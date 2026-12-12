@@ -40,6 +40,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
+| POST | `/v1/tools/memory/search` | agent tool: the same ranked read, in the P52 envelope |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
 | POST | `/v1/conversations` | start a conversation |
@@ -121,6 +122,16 @@ curl -s -X POST http://127.0.0.1:8787/v1/retrieve \
   HTTP call has no turn to attribute. The chat path still records its own.
 - `POST /v1/retrieve` and the write route are also the HTTP surface behind the
   MCP tools; see [`MCP.md`](MCP.md).
+
+### Agent memory tools
+
+`POST /v1/tools/memory/search` is the same read as `/v1/retrieve`, wrapped in
+the envelope every P52 tool shares: `tool`, `call_id` (echoed when supplied),
+`decision` (`not_written` for a read), `memory_id`, `provenance` and `reason`,
+plus `memories`, `citations` and `conflicts`. It accepts the `/v1/retrieve`
+body verbatim. Every call appends one `tool_call` event with the SHA-256 of
+the canonical arguments, latency, decision and memory ids — never the query
+or the relic text.
 
 `POST /v1/safety/screen` runs the same baseline policy as the chat path and is
 read-only: it records no moderation log. `action` is `allow`, `support`
@@ -803,6 +814,7 @@ before parsing JSON.
 | `message.user` | A user message was accepted. |
 | `residency.rejected` | An explicit cross-region write was refused. |
 | `security.critical` | A security invariant, such as canary secrecy, was violated. |
+| `tool_call` | An agent memory tool call was answered. |
 
 Subscription patterns are `*`, an exact event name, or a prefix ending in
 `.*` (for example `memory.*`). Endpoints registered before the SSRF guard
