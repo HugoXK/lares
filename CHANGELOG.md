@@ -5,6 +5,12 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A tool approval resolves once, and lapses on time (#55)**: the first
+  `approved`/`denied` decision on a pending row wins; a repeat, another tenant,
+  or a decision after `expires_at` returns `None` (a late one is recorded as
+  `expired`, never applied). Every maintenance pass lapses overdue rows and
+  reports `approvals_expired`.
+
 - **Pending memory-tool approvals are durable (#55)**: schema v26 adds
   `memory_approvals`, erased with its subject; resolution follows in a stacked
   slice.

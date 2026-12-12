@@ -1,10 +1,9 @@
-"""P52 (#55) slice 1: a pending tool decision is a durable row, not a promise.
+"""P52 (#55): a tool decision is a durable row, and only a pending one resolves.
 
-The table is the contract the later slices build on: an approval is written
-before anybody is asked, its payload is bounded and opaque, and only a pending
-row that has not expired can resolve — a second decision or a late one returns
-``None`` instead of rewriting history. The store methods are exercised against
-both local adapters here; Postgres runs the same file when a DSN is set.
+An approval is written before anybody is asked, its payload is bounded and
+opaque, and a second decision or a late one returns ``None`` instead of
+rewriting history. The store methods are exercised against both local adapters
+here; Postgres runs the same file when a DSN is set.
 """
 
 import os
@@ -79,6 +78,51 @@ class ApprovalStoreTests:
         for field, value in cases:
             with self.subTest(field=field), self.assertRaises(BadRequest):
                 self.repo.save_memory_approval(record(**{field: value}))
+
+    def test_a_resolution_is_pending_only_once(self):
+        self.repo.save_memory_approval(record())
+        first = self.repo.resolve_memory_approval("appr-1", "default", "approved", 20.0)
+        self.assertEqual(first["status"], "approved")
+        self.assertEqual(first["resolved_at"], 20.0)
+        self.assertIsNone(
+            self.repo.resolve_memory_approval("appr-1", "default", "denied", 21.0)
+        )
+        self.assertIsNone(
+            self.repo.resolve_memory_approval("appr-1", "t2", "denied", 21.0)
+        )
+        self.assertIsNone(
+            self.repo.resolve_memory_approval("missing", "default", "denied", 21.0)
+        )
+        self.assertEqual(
+            self.repo.get_memory_approval("appr-1")["status"], "approved"
+        )
+
+    def test_a_late_resolution_expires_instead_of_succeeding(self):
+        self.repo.save_memory_approval(record())
+        self.assertIsNone(
+            self.repo.resolve_memory_approval("appr-1", "default", "approved", 101.0)
+        )
+        row = self.repo.get_memory_approval("appr-1")
+        self.assertEqual(row["status"], "expired")
+        self.assertEqual(row["resolved_at"], 100.0)
+
+    def test_expiry_sweeps_only_pending_rows(self):
+        self.repo.save_memory_approval(record(id="old", expires_at=50.0))
+        self.repo.save_memory_approval(record(id="new", expires_at=500.0))
+        self.repo.save_memory_approval(record(id="done", expires_at=50.0))
+        self.repo.resolve_memory_approval("done", "default", "denied", 20.0)
+        self.assertEqual(self.repo.expire_memory_approvals(60.0), 1)
+        self.assertEqual(
+            self.repo.get_memory_approval("old")["status"], "expired"
+        )
+        self.assertEqual(
+            self.repo.get_memory_approval("new")["status"], "pending"
+        )
+
+    def test_only_a_decision_resolves(self):
+        self.repo.save_memory_approval(record())
+        with self.assertRaises(BadRequest):
+            self.repo.resolve_memory_approval("appr-1", "default", "pending", 20.0)
 
     def test_a_subject_erase_removes_only_its_rows(self):
         self.repo.save_memory_approval(record())
