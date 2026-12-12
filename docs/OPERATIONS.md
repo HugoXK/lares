@@ -642,6 +642,8 @@ docker compose --profile postgres --profile worker up
   - `lares_stream_ttft_seconds` — time to first streamed token, labelled by
     engine;
   - `lares_stream_errors_total` — streams that failed before completion;
+  - `lares_stream_finalize_errors_total` — a stream that failed and whose
+    settlement also failed, so the partial turn was not stored;
   - `lares_embedding_failures_total` — embedding provider errors; three
     consecutive failures open a 60s circuit and retrieval falls back to
     keywords.

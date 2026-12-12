@@ -502,6 +502,7 @@ a { color: var(--terracotta-deep); }
 .turn-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 7px; font-family: var(--mono); font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .turn-meta .used { color: var(--sage); }
 .turn-meta .written { color: var(--terracotta-deep); }
+.turn-meta .partial { color: var(--terracotta-deep); font-weight: 600; }
 .critic { display: inline-flex; gap: 6px; align-items: center; }
 .critic-bar { width: 42px; height: 2px; background: var(--rule); }
 .critic-bar span { display: block; height: 2px; background: var(--bronze); }

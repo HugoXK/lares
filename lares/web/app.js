@@ -181,6 +181,13 @@ function screenLabel(action) {
   return tokenLabel("screen", action, "yes");
 }
 
+function errorText(payload) {
+  const code = payload && typeof payload.code === "string" ? payload.code : "";
+  const key = `error.${code}`;
+  const text = code ? t(key) : "";
+  return text && text !== key ? text : t("error.upstream");
+}
+
 const statusNode = $("#lar-note");
 const roomNote = $("#room-note");
 const hearthNote = $("#hearth-note");
@@ -788,6 +795,7 @@ function renderMessages({ stick = false } = {}) {
     if (message.engine) meta.append(el("span", { text: message.engine }));
     if (message.meta && message.meta.copied_from) meta.append(el("span", { text: t("meta.copied") }));
     if (message.meta && message.meta.screened) meta.append(el("span", { text: t("meta.screened", { action: screenLabel(message.meta.screen_action) }) }));
+    if (message.meta && message.meta.partial) meta.append(el("span", { class: "partial", text: t("meta.partial") }));
     if (record) {
       if (record.used) meta.append(el("span", { class: "used", text: t("note.used", { relics: plural(record.used, "relic") }) }));
       if (record.written) meta.append(el("span", { class: "written", text: t("note.written", { n: record.written }) }));
@@ -873,6 +881,7 @@ async function sendTurn(conversationId, text) {
     let streamed = false;
     let sawChunk = false;
     let sawError = false;
+    let streamError = null;
     if (typeof fetch === "function" && typeof ReadableStream === "function") {
       try {
         const headers = { accept: "text/event-stream", "content-type": "application/json" };
@@ -901,11 +910,10 @@ async function sendTurn(conversationId, text) {
             payload = null;
           }
           const error = payload && payload.error;
-          throw new ApiError(
-            (error && (error.message || error.code)) || `Request failed (${response.status})`,
-            response.status,
-            payload,
-          );
+          const message = response.status === 502
+            ? errorText(error)
+            : (error && (error.message || error.code)) || `Request failed (${response.status})`;
+          throw new ApiError(message, response.status, payload);
         }
         if (!response.body || typeof response.body.getReader !== "function") {
           throw new ApiError("Streaming is unavailable in this browser.", 502);
@@ -922,10 +930,11 @@ async function sendTurn(conversationId, text) {
             rememberTurn(conversationId, data);
           } else if (event === "error") {
             sawError = true;
-            throw new ApiError(data.message || "The reply stream failed.", 502, data);
+            streamError = data || {};
           }
         });
-        if (!donePayload) throw new ApiError("The reply stream ended early.", 502);
+        if (streamError) throw new ApiError(errorText(streamError), 502, streamError);
+        if (!donePayload) throw new ApiError(t("error.stream_incomplete"), 502);
         streamed = true;
       } catch (error) {
         if (error.name === "AbortError" || error.status === 401) throw error;
