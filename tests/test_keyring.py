@@ -111,5 +111,64 @@ class KeyringTests(unittest.TestCase):
         self.assertEqual(Keyring(self.dir).list_tenants(), ["t1", "t2"])
 
 
+class RotationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        os.chmod(self.dir, 0o700)
+
+    def test_rotation_makes_a_new_key_current_and_keeps_the_predecessor(self):
+        path, old_key = write_key(self.dir, "t1", key_id="kid-1")
+        rotation = Keyring(self.dir).rotate("t1", key_id="kid-2", now=5.0)
+        self.assertEqual(rotation.old_key_id, "kid-1")
+        self.assertEqual(rotation.material.key_id, "kid-2")
+        keyring = Keyring(self.dir)
+        self.assertEqual(keyring.load("t1").key_id, "kid-2")
+        self.assertNotEqual(keyring.load("t1").key, old_key)
+        self.assertEqual(keyring.load_key("t1", "kid-1").key, old_key)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.listdir(self.dir), ["t1.key"])
+
+    def test_a_second_rotation_keeps_both_predecessors_readable(self):
+        _, first = write_key(self.dir, "t1", key_id="kid-1")
+        keyring = Keyring(self.dir)
+        keyring.rotate("t1", key_id="kid-2", now=2.0)
+        second = keyring.load("t1").key
+        keyring.rotate("t1", key_id="kid-3", now=3.0)
+        self.assertEqual(keyring.load("t1").key_id, "kid-3")
+        self.assertEqual(keyring.load_key("t1", "kid-1").key, first)
+        self.assertEqual(keyring.load_key("t1", "kid-2").key, second)
+
+    def test_an_unknown_key_id_is_refused(self):
+        write_key(self.dir, "t1", key_id="kid-1")
+        with self.assertRaises(KeyringError) as caught:
+            Keyring(self.dir).load_key("t1", "kid-9")
+        self.assertIn("not available", str(caught.exception))
+
+    def test_rotation_rejects_reusing_the_current_id(self):
+        write_key(self.dir, "t1", key_id="kid-1")
+        with self.assertRaises(KeyringError):
+            Keyring(self.dir).rotate("t1", key_id="kid-1")
+
+    def test_a_malformed_retired_entry_fails_closed(self):
+        path, _ = write_key(self.dir, "t1", key_id="kid-1")
+        with open(path, "r", encoding="utf-8") as handle:
+            document = json.load(handle)
+        document["retired"] = [{"key_id": "old", "key": "not base64!"}]
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+        os.chmod(path, 0o600)
+        with self.assertRaises(KeyringError):
+            Keyring(self.dir).load_key("t1", "old")
+
+    def test_rotation_leaves_no_temporary_file(self):
+        write_key(self.dir, "t1", key_id="kid-1")
+        Keyring(self.dir).rotate("t1", key_id="kid-2")
+        self.assertFalse(
+            any(name.endswith(".tmp") for name in os.listdir(self.dir))
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
