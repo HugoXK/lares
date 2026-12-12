@@ -105,8 +105,13 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[24]["checksum"],
             "470b2c7387a167b437842b81558f411cf4b1a9d4b556b66e8b9c6a01b52d0570",
         )
+        # v26 (#46): the media quarantine store.
+        self.assertEqual(
+            rows[25]["checksum"],
+            "e164dacf38d93617bd853bef783d1d836fe86ec918b64ce60c9368ef2442bc1a",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 25)
+        self.assertEqual(SCHEMA_VERSION, 26)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

@@ -697,6 +697,49 @@ ALTER TABLE memory_embeddings_v25 RENAME TO memory_embeddings;
 CREATE INDEX IF NOT EXISTS idx_memory_embeddings_tenant
     ON memory_embeddings(tenant_id, model);
 """
+# #46 (P43): media is unsafe until a scan approves it. The asset row keeps the
+# bytes and the scan evidence in one place so a review, an erase or a retention
+# sweep is one statement. ``sha256`` is unique per tenant, not globally: a
+# dedupe hit must never hand tenant B the id of tenant A's upload. ``user_id``
+# is the DSAR key; ``tenant_id`` is the access-control key, so neither can be
+# derived from the other. ``content`` is BLOB (SQLite) / BYTEA (Postgres).
+MIGRATION_V26_MEDIA = """
+CREATE TABLE IF NOT EXISTS media_assets (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    scan_labels TEXT NOT NULL DEFAULT '[]',
+    decision TEXT NOT NULL DEFAULT '',
+    decision_reason TEXT NOT NULL DEFAULT '',
+    content BLOB NOT NULL,
+    created_at REAL NOT NULL,
+    decided_at REAL,
+    retention_until REAL NOT NULL,
+    UNIQUE (tenant_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state
+    ON media_assets(tenant_id, state);
+CREATE INDEX IF NOT EXISTS idx_media_assets_retention
+    ON media_assets(tenant_id, retention_until);
+"""
+POSTGRES_V26_MEDIA = (
+    "CREATE TABLE IF NOT EXISTS media_assets ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, "
+    "user_id TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, mime TEXT NOT NULL, "
+    "size BIGINT NOT NULL, state TEXT NOT NULL, "
+    "scan_labels TEXT NOT NULL DEFAULT '[]', decision TEXT NOT NULL DEFAULT '', "
+    "decision_reason TEXT NOT NULL DEFAULT '', content BYTEA NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, decided_at DOUBLE PRECISION, "
+    "retention_until DOUBLE PRECISION NOT NULL, UNIQUE (tenant_id, sha256))",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_state "
+    "ON media_assets(tenant_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_retention "
+    "ON media_assets(tenant_id, retention_until)",
+)
 # Postgres can move a primary key in place, so it keeps one table: add the
 # column, derive the tenant with the same join the SQLite script uses, then
 # swap the constraint. Every statement is replay-safe.
@@ -1528,7 +1571,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1679,6 +1722,12 @@ STEPS: Tuple[Migration, ...] = (
         "tenant and model keyed embeddings",
         (MIGRATION_V25_EMBEDDING_KEYS,),
         POSTGRES_V25_EMBEDDING_KEYS,
+    ),
+    Migration(
+        26,
+        "media quarantine store",
+        (MIGRATION_V26_MEDIA,),
+        POSTGRES_V26_MEDIA,
     ),
 )
 

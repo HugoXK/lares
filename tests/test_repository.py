@@ -3154,7 +3154,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
 
         return conn, migrations.SqliteMigrationConnection(conn.execute, run_script)
 
-    def test_the_newest_step_is_the_memory_trust_step_on_both_dialects(self):
+    def test_the_newest_step_ships_on_both_dialects(self):
         # The dialect-parity assertions below were written for v19's ALTERs, so
         # they keep pointing at it by name; the *newest* step is asserted
         # separately, which is what catches a step registered on one ladder only.
@@ -3167,7 +3167,12 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "tenant and model keyed embeddings"),
+            (migrations.SCHEMA_VERSION, "media quarantine store"),
+        )
+        self.assertEqual(
+            len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
+            len(newest.statements[0].strip().split(";")) - 1,
+            "the newest step must register every statement on the Postgres ladder",
         )
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
@@ -3175,7 +3180,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(feature_flags.version, 24)
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 5)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 3)
         self.assertIn(
             "tenant_id",
             migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],

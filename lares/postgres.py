@@ -400,7 +400,7 @@ TRUNCATE_TABLES = (
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
     "queue_tenants, lore_entries, memory_shares, leases, feature_flags, "
-    "stream_frames"
+    "stream_frames, media_assets"
 )
 
 
@@ -2991,6 +2991,11 @@ class PostgresRepository(SqliteRepository):
             return self._hard_delete_scoped(user_id, scopes, marker)
 
         statements = (
+            (
+                "media_assets",
+                "DELETE FROM media_assets WHERE user_id = %s",
+                (user_id,),
+            ),
             (
                 "usage",
                 "DELETE FROM usage_records WHERE user_id = %s OR conversation_id IN "

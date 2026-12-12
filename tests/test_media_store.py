@@ -1,0 +1,124 @@
+"""P43 (#46): the media asset store contract on all three adapters."""
+
+import os
+import sqlite3
+import tempfile
+import unittest
+
+from lares.repository import InMemoryRepository, SqliteRepository
+
+DSN = os.environ.get("LARES_TEST_POSTGRES_DSN")
+
+
+def asset(**overrides):
+    data = b"pretend-jpeg-bytes"
+    row = {
+        "id": "asset-1",
+        "tenant_id": "default",
+        "user_id": "u-1",
+        "sha256": "a" * 64,
+        "mime": "image/jpeg",
+        "size": len(data),
+        "state": "quarantined",
+        "scan_labels": ["unknown"],
+        "decision": "unknown",
+        "decision_reason": "no scanner",
+        "content": data,
+        "created_at": 10.0,
+        "decided_at": None,
+        "retention_until": 10.0 + 30 * 86400,
+    }
+    row.update(overrides)
+    return row
+
+
+class MediaStoreContract:
+    def make(self):
+        raise NotImplementedError
+
+    def setUp(self):
+        self.repo = self.make()
+        self.addCleanup(self.repo.close)
+
+    def test_round_trip_keeps_bytes_labels_and_tenant_scope(self):
+        self.repo.save_media_asset(asset())
+        row = self.repo.get_media_asset("asset-1", tenant_id="default")
+        self.assertEqual(row["content"], b"pretend-jpeg-bytes")
+        self.assertEqual(row["scan_labels"], ["unknown"])
+        self.assertEqual((row["state"], row["decision"]), ("quarantined", "unknown"))
+        self.assertIsNone(self.repo.get_media_asset("asset-1", tenant_id="other"))
+        self.assertIsNone(self.repo.find_media_asset("other", "a" * 64))
+        self.assertEqual(self.repo.find_media_asset("default", "a" * 64)["id"], "asset-1")
+        self.assertIsNone(self.repo.find_media_asset("default", "b" * 64))
+
+    def test_re_saving_updates_the_decision_and_a_digest_is_per_tenant(self):
+        self.repo.save_media_asset(asset())
+        self.repo.save_media_asset(
+            asset(state="approved", decision="approved", decided_at=20.0)
+        )
+        row = self.repo.get_media_asset("asset-1")
+        self.assertEqual((row["state"], row["decision"]), ("approved", "approved"))
+        with self.assertRaises(Exception):
+            self.repo.save_media_asset(asset(id="asset-2"))
+        self.repo.save_media_asset(asset(id="asset-3", tenant_id="other"))
+
+    def test_erase_removes_only_the_uploaders_assets(self):
+        self.repo.save_media_asset(asset())
+        self.repo.save_media_asset(
+            asset(id="asset-2", user_id="u-2", sha256="b" * 64)
+        )
+        erased = self.repo.hard_delete_user_data("u-1")
+        self.assertEqual(erased["media_assets"], 1)
+        self.assertIsNone(self.repo.get_media_asset("asset-1"))
+        self.assertEqual(self.repo.get_media_asset("asset-2")["user_id"], "u-2")
+
+
+class InMemoryMediaStoreTests(MediaStoreContract, unittest.TestCase):
+    def make(self):
+        return InMemoryRepository()
+
+
+class SqliteMediaStoreTests(MediaStoreContract, unittest.TestCase):
+    def make(self):
+        return SqliteRepository(":memory:")
+
+    def test_the_asset_table_has_the_quarantine_columns(self):
+        columns = {
+            row["name"]
+            for row in self.repo._connection.execute("PRAGMA table_info(media_assets)")
+        }
+        self.assertLessEqual(
+            {
+                "tenant_id", "user_id", "sha256", "mime", "size", "state",
+                "scan_labels", "decision", "decision_reason", "content",
+                "created_at", "decided_at", "retention_until",
+            },
+            columns,
+        )
+
+    def test_a_v25_database_gains_the_table_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            SqliteRepository(path).close()
+            connection = sqlite3.connect(path)
+            connection.execute("DROP TABLE media_assets")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 26")
+            connection.commit()
+            connection.close()
+            repo = SqliteRepository(path)
+            self.addCleanup(repo.close)
+            self.assertEqual(repo.schema_version(), 26)
+            repo.save_media_asset(asset())
+            self.assertEqual(repo.get_media_asset("asset-1")["mime"], "image/jpeg")
+
+
+@unittest.skipUnless(DSN, "requires LARES_TEST_POSTGRES_DSN")
+class PostgresMediaStoreTests(MediaStoreContract, unittest.TestCase):
+    def make(self):
+        from lares.postgres import PostgresRepository
+
+        return PostgresRepository(DSN)
+
+
+if __name__ == "__main__":
+    unittest.main()
