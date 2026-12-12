@@ -442,6 +442,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
+    ("v1", "tools", "memory", "correct"),
     ("v1", "tools", "approvals", "{id}"),
     ("v1", "safety", "screen"),
     ("v1", "conversations"),
@@ -655,6 +656,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
     ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
     ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
+    ("POST", ("v1", "tools", "memory", "correct"), "memory:write"),
     ("POST", ("v1", "tools", "approvals", "*"), "approvals:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
@@ -1899,6 +1901,61 @@ class App:
             ):
                 count += 1
         return count
+
+    def memory_tool_correct(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_correct``: a superseding relic, with the old one tombstoned.
+
+        ``correct_memory`` already owns the rule (new relic carries
+        ``corrected_from``, the old one becomes ``superseded``, and the new one
+        inherits the original provenance), so the tool calls it rather than
+        reimplementing a correction path. A missing id is an honest
+        ``rejected`` answer, not a 404 that hides the tool contract.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        arguments = {
+            key: payload[key]
+            for key in ("memory_id", "text", "call_id")
+            if key in payload
+        }
+        try:
+            result = self.correct_memory(
+                require_str(payload, "memory_id", max_length=MAX_USER_ID),
+                {"text": payload.get("text")},
+            )
+        except ApiError as error:
+            self._record_tool_call(
+                "correct", call_id, arguments, "rejected", started,
+                reason=error.code,
+            )
+            if error.status == 404:
+                return memory_tools.envelope(
+                    tool="correct", decision="rejected", call_id=call_id,
+                    reason=error.code,
+                )
+            raise
+        corrected = result["memory"]
+        self._record_tool_call(
+            "correct", call_id, arguments, "written", started,
+            memory_ids=[corrected["id"]], reason="corrected",
+        )
+        return memory_tools.envelope(
+            tool="correct",
+            decision="written",
+            call_id=call_id,
+            reason="corrected",
+            memory_id=corrected["id"],
+            provenance={
+                "source_turn": corrected.get("source_turn"),
+                "source_id": corrected.get("source_id"),
+                "corrected_from": result["superseded"]["id"],
+            },
+            memory=corrected,
+        )
 
     def resolve_tool_approval(
         self, approval_id: str, payload: Dict[str, Any]
@@ -9493,6 +9550,9 @@ class App:
 
             if method == "POST" and parts == ["v1", "tools", "memory", "write"]:
                 return 200, self.memory_tool_write(body)
+
+            if method == "POST" and parts == ["v1", "tools", "memory", "correct"]:
+                return 200, self.memory_tool_correct(body)
 
             if (
                 method == "POST"

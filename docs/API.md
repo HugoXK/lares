@@ -42,6 +42,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
 | POST | `/v1/tools/memory/search` | agent tool: the same ranked read, in the P52 envelope |
 | POST | `/v1/tools/memory/write` | agent tool: write a relic from a cited turn + evidence span |
+| POST | `/v1/tools/memory/correct` | agent tool: supersede a relic, keeping `corrected_from` |
 | POST | `/v1/tools/approvals/:id` | admin: resolve a pending tool approval (`approved`/`denied`) |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
@@ -134,6 +135,11 @@ runs the extraction pipeline, so the caller cannot set `status`, `importance`
 or `branch_id`. Text carrying PII, or a write that would supersede an active
 relic, is `pending_approval` with an `approval_id`; nothing is stored until an
 admin resolves it.
+
+`POST /v1/tools/memory/correct` writes a superseding relic with
+`corrected_from` and marks the old one `superseded`; it calls the same
+correction path as `PATCH /v1/memories/:id`, so the new relic inherits the
+original turn provenance. A missing id is `rejected`.
 
 `POST /v1/tools/approvals/:id` is admin-only. `approved` replays the stored
 write through the same pipeline exactly once — the pending→approved store

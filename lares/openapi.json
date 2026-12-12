@@ -2757,6 +2757,52 @@
           }
         }
       }
+    },
+    "/v1/tools/memory/correct": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Correct a relic as an agent tool",
+        "description": "Writes a superseding relic that carries corrected_from and marks the old one superseded; the new relic inherits the original turn provenance. A missing id is rejected. Audited by argument hash.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "memory_id",
+                  "text"
+                ],
+                "properties": {
+                  "memory_id": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "call_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result: written or rejected"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
     }
   },
   "components": {
