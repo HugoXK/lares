@@ -2010,6 +2010,32 @@ When the resolved map is empty it refuses before claiming anything — exit 1,
 `no handlers registered; refusing to claim outbox events`, no row touched and
 no dead-letter movement — so it can never burn the queue into failures.
 
+## Media quarantine
+
+Media is served only after an explicit approval. `POST /v1/media` accepts
+`{content_base64, mime}`, refuses a MIME or size outside `MediaPolicy` before
+storing, writes the row as `quarantined`, and enqueues a `media_scan` job. The
+worker runs the scanner port and stores its verdict. `GET /v1/media/{id}`
+answers `409 media_not_ready` for anything that is not `approved`.
+
+- The shipped scanner is `DenyUnknownScanner`: every upload is quarantined for
+  a human. A provider exception, a malformed payload, or an `unknown` decision
+  also quarantines; no failure path approves.
+- `GET /v1/media/reviews?queue=media` lists quarantined assets without their
+  bytes. `POST /v1/media/reviews/{asset}` takes `approved` or `rejected` and a
+  note. The `reviewer` role (admins may act) and the `media:review` key scope
+  are required.
+- `LARES_MEDIA_MIME_TYPES`, `LARES_MEDIA_MAX_BYTES`, and
+  `LARES_MEDIA_RETENTION_DAYS` set the policy; `retention_until` is stamped at
+  upload. A retention sweep is a follow-up on #46.
+- Dedupe is per tenant: the same SHA-256 returns the existing asset inside one
+  tenant and creates a separate row for another. A cross-tenant read is `404`.
+- DSAR erase removes the uploader's assets and their review chain. The JSON
+  export does not carry binary payloads; the owner reads the chain instead.
+- Inspect one asset with `python3 -m lares audit media --asset <id>`; the output
+  lists upload, scan, and reviewer events in time order, and `--json` omits the
+  bytes.
+
 ## Outbound webhooks
 
 Schema v14 (#53) adds `webhook_endpoints` and `webhook_deliveries` on SQLite

@@ -364,6 +364,13 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--limit`
 - `--json`
 
+## lares audit media
+
+- `-h, --help`: show this help message and exit
+- `--asset`
+- `--tenant`
+- `--json`
+
 ## lares audit decisions
 
 - `-h, --help`: show this help message and exit

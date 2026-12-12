@@ -5,6 +5,17 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Media is quarantined until a scan and a reviewer approve it (#46)**: new
+  `POST /v1/media` uploads are stored as `quarantined` and a `media_scan` job
+  runs the scanner port. `GET /v1/media/{id}` refuses with `409` until the
+  state is `approved`; a provider failure or `unknown` decision never
+  approves. The default scanner is `DenyUnknownScanner`. Reviewers use
+  `GET /v1/media/reviews` and `POST /v1/media/reviews/{asset}` (the `reviewer`
+  role), every decision appends a `media_reviews` row and a `media.reviewed`
+  event with one `decision_id`, and `lares audit media --asset <id>`
+  reconstructs the chain. Schema v26/v27 add the asset and review tables on all
+  three adapters; DSAR erase removes both, and `LARES_MEDIA_*` bounds MIME,
+  size, and retention.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
