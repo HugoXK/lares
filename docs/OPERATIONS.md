@@ -85,6 +85,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
+| `LARES_TOOL_WRITES_PER_TURN` | `3` | accepted `POST /v1/tools/memory/write` calls per turn before `capped`; `0` disables tool writes |
 | `LARES_AGE_GATE` | `off` | `require` enforces the adult gate on companion chat/regeneration; `off` (default) does not enforce it |
 | `LARES_AGE_REGION` | `US` | ISO country used to pick the age matrix row; an unknown code composes the strictest row |
 | `LARES_AGE_MATRIX` | bundled | path to a versioned age matrix JSON; an invalid file fails startup |
@@ -93,6 +94,12 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_SHED_LATENCY` | `2.5` | turn latency (seconds) at or above which the gate sheds; `0` disables |
 | `LARES_SHED_COOLDOWN` | `60` | seconds the newest sample must stay below the threshold before the cap is restored; entry needs three consecutive at-or-above samples |
 | `LARES_SHED_FRACTION` | `0.5` | fraction of the cap admitted while shedding |
+
+`LARES_TOOL_WRITES_PER_TURN` is enforced inside one service process: the
+count-and-write lock is a `threading.Lock` on the `App`, and the count is read
+from the conversation's own `tool_call` events, so a restart keeps the budget
+but a second worker does not. With Postgres and several API workers the cap is
+advisory per process — it bounds a looping agent, not a distributed client.
 
 When neither `LARES_TOKEN` nor `LARES_AUTH_SECRET` is set, authentication is
 disabled. `lares serve` then refuses to bind any non-loopback host: the DSAR
