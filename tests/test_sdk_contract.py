@@ -243,6 +243,9 @@ class InProcessContractTests(unittest.TestCase):
             "post_tools_memory_search": lambda: c.post_tools_memory_search(
                 body={"character_id": character_id, "query": "tea"}
             ),
+            "post_tools_memory_write": lambda: c.post_tools_memory_write(
+                body={"character_id": character_id, "kind": "fact", "text": "tea"}
+            ),
             "post_safety_screen": lambda: c.post_safety_screen(
                 body={"text": "hello there"}
             ),
