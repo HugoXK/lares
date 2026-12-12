@@ -60,6 +60,7 @@ lares = [
     "py.typed",
     "openapi.json",
     "adversarial_cases.json",
+    "media_cases.json",
     "policies/*.json",
     "web/*.html",
     "web/*.css",
