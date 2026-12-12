@@ -44,6 +44,13 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **Re-seal a tenant after rotation (#622)**: `lares.rekey.rekey` reads each
+  payload row through the normal open path (which resolves the retired key id)
+  and writes it back through the normal seal path (which uses the current key).
+  Messages are re-sealed per conversation, memories one by one, and traces by
+  merge; all use the erase-safe variants, so a row erased during the run is
+  refused instead of resurrected. A dry run counts the rows, and a rekey run is
+  repeatable after an interruption.
 - **Tenant keys can rotate with a dual-read window (#622)**: `Keyring.rotate`
   makes a fresh key current and keeps the predecessor under `retired` in the
   same `0600` file. `AesGcmCipher.open` resolves the frame's `key_id` through
