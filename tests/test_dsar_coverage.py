@@ -140,6 +140,16 @@ def _seed(repo, tag: str):
             "tenant_id": "default",
         }
     )
+    # #33 P30a: a scene and its cast belong to the conversation, so an erase
+    # must drop both through the conversation ids it removes.
+    repo.save_scene(
+        {
+            "id": "scene-" + tag,
+            "conversation_id": conversation,
+            "turn_policy": "round_robin",
+            "created_at": 1.0,
+        }
+    )
     repo.append_message(
         {
             "id": "msg-" + tag,
