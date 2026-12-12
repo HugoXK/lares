@@ -85,6 +85,36 @@ report = run_companion_bench(judge=judge)
 `{"score": 0-100, "reasons": [...]}`; malformed or failed answers fall back to
 `HeuristicJudge` so a flaky model cannot break CI.
 
+## Simulated month and the policy gate (P36a)
+
+`run_proactive_simulation(days=30, policy="baseline", seed=7, now=0.0)`
+advances a fake clock through three decision points a day for a small named
+population. The harness never sleeps and `now` is its only time source, so the
+same seed and policy produce byte-identical JSON. Each send gets a
+deterministic reply/dismiss/mute outcome; fatigue and mute state are written
+to the P35a preference store and read back before the next decision. A missing
+store is reported as `skipped_reason` instead of passing silently.
+
+A single-policy report is `{"policy", "seed", "days", "skipped_reason"}` where
+each day carries `sends`, `replies`, `dismissals` and `mutes`. Passing a
+sequence (or `None`) runs the named policies over one seed and returns the
+per-policy reports plus the candidate-minus-baseline delta, written only to a
+caller-given `report_path`.
+
+```python
+from lares.companionbench import evaluate_simulation_gate, run_proactive_simulation
+
+baseline = run_proactive_simulation(days=30, policy="baseline", seed=7)
+candidate = run_proactive_simulation(days=30, policy="candidate", seed=7)
+gate = evaluate_simulation_gate(baseline, candidate, max_mute_delta=5)
+```
+
+`evaluate_simulation_gate` returns `{"verdict", "reasons", "delta"}` and fails
+when either policy sends nothing, when the candidate's mute delta exceeds the
+budget (a late mute spike counts), or when it does not improve replies. It is a
+function, not a new `lares bench` mode, so the v0/v1 output, checks and exit
+code are unchanged.
+
 ## Judge calibration (P64a)
 
 `bench calibrate` scores a judge against human labels **offline**: the judge output comes from the fixture, so no model is called. Fixture: JSONL, one judged case per line.
