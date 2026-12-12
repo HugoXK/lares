@@ -200,6 +200,27 @@ different fixed heads, and both append the region's resources from
 international default instead of another market's phone number, and the matrix
 is versioned so a reply can be tied to the data that produced it.
 
+### 4.1 Dependency-design guard
+
+`lares.dependency` is a versioned, deterministic rule set for outbound
+proactive copy. It blocks pressure to keep a streak, guilt about attention,
+monetisation of the relationship, and it flags generic engagement bait for
+review. The rules are data (`RULES`) and report a stable `code`, `severity`
+and the matched span — that span is the only fragment of the copy the payload
+keeps — so a reviewer can cite the exact rule and a test can pin it. Input is
+normalised (NFKC, typographic apostrophes folded to `'`, zero-width characters
+dropped) before any pattern runs.
+
+The proactive planner checks a candidate's `copy` before selecting it; a
+blocking violation drops the candidate with reason `dependency` instead of
+rewording it. The decision payload's `guard` array names every violation and
+the `policy_version` it was judged by. A candidate that carries no copy is not
+guessed: the shipped scheduler supplies no copy, so no in-tree proactive text
+is screened yet, and an out-of-tree adapter that writes the final text must
+pass it through the same `review()` before delivery. Ordinary
+affection ("I missed you", "good night") is explicitly allowed, and the tests
+pin that boundary.
+
 ## 5. Data
 
 - Memory is user-visible and user-editable.
