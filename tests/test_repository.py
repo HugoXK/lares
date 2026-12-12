@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -1603,6 +1604,69 @@ class RepositoryContract:
         too_many = self._trace(spans=[{"name": "x", "span_id": "e" * 16}] * 129)
         with self.assertRaises(BadRequest):
             self.repo.save_turn_trace(too_many)
+    def _turn_record(self, **overrides):
+        record = {
+            "tenant_id": "t1", "user_id": "u1", "conversation_id": "conv_1",
+            "turn": 1, "character_id": "chr_1",
+            "prompt_text": "system: be kind\nuser: hello",
+            "retrieval": [{"memory_id": "mem_1"}], "params": {"temperature": 0.2},
+            "output_text": "hello back", "created_at": 1.0,
+        }
+        record.update(overrides)
+        return record
+
+    @staticmethod
+    def _digests(record):
+        return (
+            hashlib.sha256(record["prompt_text"].encode()).hexdigest(),
+            hashlib.sha256(record["output_text"].encode()).hexdigest(),
+        )
+
+    def test_turn_record_roundtrip_recomputes_hashes(self):
+        saved = self.repo.save_turn_record(self._turn_record(prompt_hash="x"))
+        self.assertEqual(
+            (saved["prompt_hash"], saved["output_hash"]), self._digests(saved)
+        )
+        self.assertEqual(
+            self.repo.get_turn_record("conv_1", 1, tenant_id="t1"), saved
+        )
+        self.assertEqual(saved["retrieval"], [{"memory_id": "mem_1"}])
+
+    def test_a_retried_finalisation_replaces_one_tenant_scoped_turn(self):
+        self.repo.save_turn_record(self._turn_record())
+        self.repo.save_turn_record(
+            self._turn_record(output_text="the corrected reply", created_at=2.0)
+        )
+        self.repo.save_turn_record(
+            self._turn_record(tenant_id="t2", conversation_id="conv_2")
+        )
+        loaded = self.repo.get_turn_record("conv_1", 1, tenant_id="t1")
+        self.assertEqual(loaded["output_text"], "the corrected reply")
+        self.assertEqual(loaded["created_at"], 2.0)
+        self.assertIsNone(self.repo.get_turn_record("conv_2", 1, tenant_id="t1"))
+
+    def test_turn_record_rejects_a_missing_identity_or_bad_json(self):
+        for bad in (
+            {"conversation_id": ""}, {"turn": 0}, {"retrieval": {"bad": True}}
+        ):
+            with self.assertRaises(BadRequest):
+                self.repo.save_turn_record(self._turn_record(**bad))
+
+    def test_turn_records_are_pruned_and_erased_with_the_subject(self):
+        self.repo.save_turn_record(self._turn_record(created_at=1.0))
+        self.repo.save_turn_record(
+            self._turn_record(tenant_id="t2", user_id="u2",
+                              conversation_id="conv_2", created_at=10.0)
+        )
+        self.assertEqual(self.repo.prune_turn_records(5.0), 1)
+        self.assertIsNone(self.repo.get_turn_record("conv_1", 1))
+        self.assertIsNotNone(
+            self.repo.get_turn_record("conv_2", 1, tenant_id="t2")
+        )
+        erased = self.repo.hard_delete_user_data("u2")
+        self.assertEqual(erased["turn_records"], 1)
+        self.assertIsNone(self.repo.get_turn_record("conv_2", 1, tenant_id="t2"))
+
     def test_a_failed_reservation_is_retried_not_replayed(self):
         # #235 review F1: a 5xx must not become the cached answer for the key.
         begun = self.repo.begin_idempotency(
@@ -3688,10 +3752,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (
-                migrations.SCHEMA_VERSION,
-                "relationship state and append-only events",
-            ),
+            (migrations.SCHEMA_VERSION, "replayable turn records"),
         )
         # #30 review: one command per element, because ``Migration.up``
         # executes each statement on its own connection call.
@@ -3707,6 +3768,10 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertIn(
             "memory_approvals", migrations.POSTGRES_MIGRATION_STEPS[29][0]
         )
+        # #56: the replay record ships in both dialects, one statement per
+        # element so each runs on its own connection call.
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[34]), 5)
+        self.assertIn("turn_records", migrations.POSTGRES_MIGRATION_STEPS[34][0])
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
         )
@@ -3745,7 +3810,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         )
         self.assertIn(
             "relationship_events",
-            migrations.POSTGRES_MIGRATION_STEPS[newest.version][-1],
+            migrations.POSTGRES_MIGRATION_STEPS[33][-1],
         )
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"

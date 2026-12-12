@@ -462,7 +462,8 @@ TRUNCATE_TABLES = (
     "blocks, idempotency_keys, jobs, webhook_events, webhook_endpoints, "
     "webhook_deliveries, memory_embeddings, "
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
-    "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
+    "turn_records, rate_limit_buckets, concurrency_leases, turn_retrievals, "
+    "memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
     "queue_tenants, lore_entries, memory_shares, proactive_deliveries, scenes, "
     "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
@@ -3161,6 +3162,12 @@ class PostgresRepository(SqliteRepository):
             (
                 "retrievals",
                 "DELETE FROM turn_retrievals WHERE user_id = %s OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id, user_id),
+            ),
+            (
+                "turn_records",
+                "DELETE FROM turn_records WHERE user_id = %s OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = %s)",
                 (user_id, user_id),
             ),

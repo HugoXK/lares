@@ -135,7 +135,14 @@ class ChecksumMigrationTests(unittest.TestCase):
             "adeb44bfdca5b480ad7abe82852d3e79ea3f7964ce01828caa67a1ec7f3f8869",
         )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 33)
+        # v34 (#56): the replayable turn record. Pinned by its own literal so
+        # appending it cannot hide behind the independent registry digest map.
+        self.assertEqual(
+            rows[33]["checksum"],
+            "554247024aee9555e3f65e2f83b62dd2c3b6f2ccc22abc959deb0eb27b5d5cb2",
+        )
+        self.assertEqual(len(rows), SCHEMA_VERSION)
+        self.assertEqual(SCHEMA_VERSION, 34)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):
