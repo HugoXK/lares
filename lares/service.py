@@ -3584,6 +3584,7 @@ class App:
         *,
         engine: Optional[str] = None,
         extraction: Optional[Dict[str, Any]] = None,
+        used: Sequence[Any] = (),
     ) -> Dict[str, Any]:
         """Persist the assistant turn and run the agent path."""
 
@@ -3624,6 +3625,15 @@ class App:
             "message.assistant",
             {"turn": turn, "engine": resolved_engine},
             session_id=context["conversation"]["id"],
+        )
+        self._save_turn_record(
+            conversation_id=context["conversation"]["id"],
+            character_id=context["character"]["id"],
+            user_id=context.get("user_id"),
+            turn=turn,
+            output=delivered,
+            used=used,
+            canary=context.get("canary"),
         )
 
         if extraction is None:
@@ -3757,7 +3767,7 @@ class App:
             )
 
         result = self._finalize_reply(
-            context, reply, context["turn"], extraction=extraction
+            context, reply, context["turn"], extraction=extraction, used=used
         )
         result.update(
             self._attribution(
@@ -4316,6 +4326,7 @@ class App:
                     context["turn"],
                     engine=engine,
                     extraction=extraction,
+                    used=used,
                 )
                 payload["memories_used"] = [memory.to_dict() for memory in used]
                 if payload["extraction"].get("status") == "applied":
@@ -4445,7 +4456,7 @@ class App:
         """Screen, store, extract, and attribute exactly as the native path does."""
 
         payload = self._finalize_reply(
-            context, reply, turn, engine=engine, extraction=extraction
+            context, reply, turn, engine=engine, extraction=extraction, used=used
         )
         payload.update(
             self._attribution(
@@ -4976,6 +4987,15 @@ class App:
                     {"turn": turn},
                     session_id=conversation_id,
                 )
+                self._save_turn_record(
+                    conversation_id=conversation_id,
+                    character_id=character["id"],
+                    user_id=conversation["user_id"],
+                    turn=turn,
+                    output=delivered,
+                    used=used,
+                    canary=getattr(spec, "canary", None),
+                )
             except BaseException:
                 trace.status = "error"
                 raise
@@ -4995,6 +5015,64 @@ class App:
                 conversation["branch_id"],
             ),
         }
+
+    def _save_turn_record(
+        self,
+        *,
+        conversation_id: str,
+        character_id: str,
+        user_id: Optional[str],
+        turn: int,
+        output: str,
+        used: Sequence[Any] = (),
+        canary: Optional[str] = None,
+    ) -> None:
+        """Persist the replayable record for one settled model turn (#56).
+
+        The collector holds the exact message list and request knobs of the
+        leaf call that produced ``output``. A turn with no assembled prompt (a
+        safety reply) writes no record. A failure is counted and logged but
+        never fails the reply: the answer is settled, and a missing replay row
+        is a diagnostic gap, not a lost message.
+        """
+
+        collector = current_collector()
+        messages = getattr(collector, "replay_prompt", None)
+        save = getattr(self.repo, "save_turn_record", None)
+        if not messages or save is None:
+            return
+        prompt_text = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+        redacted = False
+        if canary and canary in prompt_text:
+            # The per-turn system marker is a safety probe, not conversation:
+            # keep it out of the durable record and say so with the flag.
+            prompt_text = prompt_text.replace(canary, "[canary]")
+            redacted = True
+        try:
+            save(
+                {
+                    "tenant_id": getattr(collector, "tenant_id", None)
+                    or current_tenant(),
+                    "user_id": user_id,
+                    "conversation_id": conversation_id,
+                    "turn": turn,
+                    "character_id": character_id,
+                    "prompt_text": prompt_text,
+                    "retrieval": [
+                        {"memory_id": str(memory.id)} for memory in used
+                    ],
+                    "params": dict(getattr(collector, "replay_params", {}) or {}),
+                    "usage": dict(getattr(collector, "replay_usage", {}) or {}),
+                    "output_text": output,
+                    "redacted": redacted,
+                    "created_at": self.now(),
+                }
+            )
+        except Exception as error:  # noqa: BLE001 - replay is diagnostic
+            self.metrics.inc(
+                "lares_turn_record_dropped_total", labels={"reason": "write_failed"}
+            )
+            LOGGER.warning("turn record write failed: %s", type(error).__name__)
 
     def _append_message(
         self,

@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, T
 from .auth import current_tenant
 from .errors import BadRequest
 from .observability import log_event
+from .tracing import current_collector
 
 LOGGER = logging.getLogger("lares.usage")
 
@@ -401,6 +402,12 @@ def publish_leaf_usage(
     # billing reads the context sink below and never these instance fields.
     gateway.last_model = str(model)
     gateway.last_usage = normalized
+    # #56: the replay record keeps the turn's own usage. The collector is bound
+    # for the whole turn, unlike this leaf sink, so a continuation or fallback
+    # adds up instead of overwriting the earlier call.
+    collector = current_collector()
+    if collector is not None:
+        collector.record_usage(str(model), normalized)
     sink = _leaf_usage_var.get()
     if sink is None:
         return

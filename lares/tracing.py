@@ -451,6 +451,14 @@ class TraceCollector:
         self.preview_chars = max(0, int(preview_chars))
         self.prompt_hash: Optional[str] = None
         self.prompt_preview: Optional[str] = None
+        # P53b (#56): the replay store needs the exact message list, not only
+        # its digest. These fields live on the collector in memory and are
+        # never serialised into ``turn_traces``; ``enabled`` only controls the
+        # trace row, so a deployment that turned tracing off still records
+        # replayable turns.
+        self.replay_prompt: Optional[List[Dict[str, str]]] = None
+        self.replay_params: Dict[str, Any] = {}
+        self.replay_usage: Dict[str, Any] = {}
         self.status = "ok"
         self.created_at = float(self._clock())
         self._spans: List[Dict[str, Any]] = []
@@ -517,13 +525,48 @@ class TraceCollector:
             self._stack.pop()
             self._close(span)
 
-    def set_prompt(self, messages: Sequence[Mapping[str, Any]]) -> None:
+    def set_prompt(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        model: Optional[str] = None,
+    ) -> None:
+        """Remember the exact prompt for replay; keep only a digest in the trace.
+
+        Every leaf assembly lands here, so the last call wins: a fallback or a
+        fixture re-assembly describes the prompt that actually produced the
+        reply. The trace keeps the first digest and preview, as before.
+        """
+
+        self.replay_prompt = [
+            {"role": str(item.get("role") or ""), "content": str(item.get("content") or "")}
+            for item in messages
+        ]
+        self.replay_params = dict(params or {})
+        if model:
+            self.replay_params.setdefault("model", str(model))
         if not self.enabled or self.prompt_hash is not None:
             return
         self.prompt_hash = prompt_digest(messages)
         self.prompt_preview = (
             prompt_preview(messages, self.preview_chars) if self.preview_chars else ""
         )
+
+    def record_usage(self, model: str, usage: Optional[Mapping[str, Any]]) -> None:
+        """Accumulate the usage of this turn's successful leaf calls (#56).
+
+        A continuation or a fallback answers from more than one call; the
+        replay record keeps the summed tokens and the model that answered last
+        instead of pretending the turn was one request.
+        """
+
+        self.replay_usage["model"] = str(model)
+        self.replay_usage["calls"] = int(self.replay_usage.get("calls", 0)) + 1
+        for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens"):
+            value = (usage or {}).get(key)
+            if value is not None:
+                self.replay_usage[key] = int(self.replay_usage.get(key, 0)) + int(value)
 
     def _close(self, span: Dict[str, Any]) -> None:
         span["ended_at"] = float(self._clock())
@@ -763,10 +806,15 @@ def start_turn_trace(
     )
 
 
-def record_prompt(messages: Sequence[Mapping[str, Any]]) -> None:
+def record_prompt(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    params: Optional[Mapping[str, Any]] = None,
+    model: Optional[str] = None,
+) -> None:
     collector = current_collector()
     if collector is not None:
-        collector.set_prompt(messages)
+        collector.set_prompt(messages, params=params, model=model)
 
 
 def render_trace(trace: Mapping[str, Any], *, as_json: bool = False) -> str:
