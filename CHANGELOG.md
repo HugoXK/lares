@@ -217,6 +217,33 @@ record.
   custody only: data encryption still needs the AEAD adapter proposed in ADR
   0012, and `DevCipher` remains framing-only.
 
+- **The audit ledger is a schema table with a per-tenant chain in every adapter
+  (#47)**: schema v26 adds `audit_ledger`. `append_audit` validates the
+  caller's half, then allocates the global `seq` and the hash in one serialised
+  step - `BEGIN IMMEDIATE` under SQLite, one global
+  `pg_advisory_xact_lock` constant under Postgres, an `RLock` in memory - so
+  two appends cannot fork a tenant's chain, including the first two rows of a
+  tenant with no tail to lock, and two replicas appending for two tenants
+  cannot claim the same `seq` (a per-tenant key would let them: the sequence is
+  global). The payload is checked before it is stored, because the row is
+  immutable and exempt from subject erase: non-finite numbers and
+  non-serialisable values are `BadRequest`, and caps on field length, payload
+  size and string length keep a row a record of ids and hashes rather than a
+  second copy of user text. `verify_chain(rows, allow_gaps=True)` verifies a
+  tenant-filtered export, whose global sequence has holes by construction,
+  while a global range still reports a hole as a deleted row. `iter_audit`
+  filters by sequence range, tenant and limit. `prune_events` never touches the
+  table, pinned by the shared contract test. The events are not wired to it yet
+  and no CLI exists; those are the next slices.
+
+- **The retention sweep runs on the Postgres adapter too (#47)**:
+  `prune_events` and `prune_jobs` were inherited from the SQLite adapter, whose
+  body reads `self._connection`; on `PostgresRepository` the first
+  `run_maintenance` sweep therefore raised
+  `AttributeError: 'PostgresRepository' object has no attribute '_connection'`.
+  Both now execute the same statement on the pool, and a Postgres test pins
+  that the sweep deletes only expired events and finished jobs.
+
 - **The cipher seam and the loud dev adapter exist before tenant data is
   encrypted (#49)**: `lares/crypto.py` defines the two-method `Cipher` port and
   a `DevCipher` that refuses construction without `LARES_INSECURE_KEYS=1`.

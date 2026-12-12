@@ -5,9 +5,11 @@ import unittest
 
 from lares.audit import (
     GENESIS,
+    MAX_AUDIT_PAYLOAD_BYTES,
     entry_hash,
     make_entry,
     payload_json,
+    payload_problem,
     verify_chain,
 )
 
@@ -202,6 +204,101 @@ class VerifyTests(unittest.TestCase):
             verify_chain(rows[2:], anchors=wrong)["first_divergence"]["reason"],
             "orphan",
         )
+
+
+class TenantExportTests(unittest.TestCase):
+    """A tenant-scoped export has holes by construction (#47 review F2)."""
+
+    def _interleaved(self):
+        first = make_entry(
+            seq=1,
+            tenant_id="t1",
+            event_type="test.event",
+            actor="system",
+            payload={"n": 1},
+            prev_hash=GENESIS,
+            created_at=1.0,
+        )
+        other = make_entry(
+            seq=2,
+            tenant_id="t2",
+            event_type="test.event",
+            actor="system",
+            payload={"n": 2},
+            prev_hash=GENESIS,
+            created_at=2.0,
+        )
+        second = make_entry(
+            seq=3,
+            tenant_id="t1",
+            event_type="test.event",
+            actor="system",
+            payload={"n": 3},
+            prev_hash=first["hash"],
+            created_at=3.0,
+        )
+        return first, other, second
+
+    def test_a_global_range_still_reports_a_hole(self):
+        first, _other, second = self._interleaved()
+        report = verify_chain([first, second])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_divergence"]["reason"], "gap")
+
+    def test_a_tenant_export_verifies_once_gaps_are_allowed(self):
+        first, _other, second = self._interleaved()
+        report = verify_chain([first, second], allow_gaps=True)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["count"], 2)
+
+    def test_a_backwards_or_repeated_seq_is_still_a_gap(self):
+        first, _other, _second = self._interleaved()
+        report = verify_chain([first, first], allow_gaps=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_divergence"]["reason"], "gap")
+
+    def test_a_forged_link_is_still_an_orphan_with_gaps_allowed(self):
+        first, _other, second = self._interleaved()
+        second["prev_hash"] = "f" * 64
+        report = verify_chain([first, second], allow_gaps=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_divergence"]["reason"], "orphan")
+
+    def test_an_edited_payload_is_still_a_hash_mismatch_with_gaps_allowed(self):
+        first, _other, second = self._interleaved()
+        second["payload_json"] = '{"n":"forged"}'
+        report = verify_chain([first, second], allow_gaps=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_divergence"]["reason"], "hash_mismatch")
+
+
+class PayloadContractTests(unittest.TestCase):
+    """The row is immortal, so what may enter it is checked here (#47 F3)."""
+
+    def test_a_plain_identifier_payload_is_accepted(self):
+        self.assertIsNone(
+            payload_problem({"memory_id": "mem_1", "digest": "a" * 64, "count": 2})
+        )
+
+    def test_non_finite_numbers_and_arbitrary_objects_are_refused(self):
+        for payload in ({"x": float("nan")}, {"x": float("inf")}, {"x": object()}):
+            problem = payload_problem(payload)
+            self.assertIsNotNone(problem, repr(payload))
+            self.assertIn("finite numbers", problem)
+
+    def test_a_free_text_value_is_refused(self):
+        problem = payload_problem({"note": "the user told me something private" * 20})
+        self.assertIsNotNone(problem)
+        self.assertIn("ids and hashes", problem)
+
+    def test_an_oversized_payload_is_refused(self):
+        payload = {"id%d" % number: number for number in range(MAX_AUDIT_PAYLOAD_BYTES)}
+        problem = payload_problem(payload)
+        self.assertIsNotNone(problem)
+        self.assertIn("cap is", problem)
+
+    def test_a_non_string_key_is_refused(self):
+        self.assertIn("keys must be strings", payload_problem({1: "a"}))
 
 
 if __name__ == "__main__":

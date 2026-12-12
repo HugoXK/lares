@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    Mapping,
     Optional,
     Protocol,
     Sequence,
@@ -34,6 +35,12 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
+from .audit import (
+    GENESIS,
+    MAX_AUDIT_FIELD_CHARS,
+    make_entry,
+    payload_problem,
+)
 from .controls import MAX_PATTERN_LENGTH, normalize_pattern, pattern_warning
 from .dsar import ERASED_WEBHOOK_PAYLOAD, event_owner_predicate, normalise_scopes
 from .errors import BadRequest, EmbeddingDimensionMismatch
@@ -1386,6 +1393,39 @@ def _assert_share_fields(
         )
 
 
+def _audit_entry_value(
+    entry: Mapping[str, Any],
+) -> Tuple[str, str, str, Mapping[str, Any]]:
+    """Validate the caller-supplied half of a ledger row (#47).
+
+    ``seq``, ``prev_hash`` and ``hash`` are store-owned: accepting them from the
+    caller would let an append choose its own identity and break the chain.
+    """
+
+    tenant_id = entry.get("tenant_id")
+    event_type = entry.get("event_type")
+    actor = entry.get("actor")
+    payload = entry.get("payload")
+    for name, value in (
+        ("tenant_id", tenant_id),
+        ("event_type", event_type),
+        ("actor", actor),
+    ):
+        if not isinstance(value, str) or not value:
+            raise BadRequest("audit entry needs tenant_id, event_type and actor")
+        if len(value) > MAX_AUDIT_FIELD_CHARS:
+            raise BadRequest(
+                "audit entry %s is %d chars, cap is %d"
+                % (name, len(value), MAX_AUDIT_FIELD_CHARS)
+            )
+    if not isinstance(payload, Mapping):
+        raise BadRequest("audit entry payload must be an object")
+    problem = payload_problem(payload)
+    if problem:
+        raise BadRequest("audit entry " + problem)
+    return tenant_id, event_type, actor, payload
+
+
 class Repository(Protocol):
     def save_character(self, character: Dict[str, Any]) -> None: ...
     def get_character(
@@ -1553,6 +1593,17 @@ class Repository(Protocol):
         route is supposed to survive.
         """
         ...
+
+    # #47: the store allocates ``seq`` and the hash, because the hash binds the
+    # sequence. A caller supplies the content, never the identity.
+    def append_audit(self, entry: Dict[str, Any]) -> Dict[str, Any]: ...
+    def iter_audit(
+        self,
+        from_seq: int = 1,
+        to_seq: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]: ...
 
     def append_proactive(self, event: Dict[str, Any]) -> None: ...
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]: ...
@@ -1972,6 +2023,9 @@ class InMemoryRepository:
         self._list_lock = threading.RLock()
         self._trace_lock = threading.RLock()
         self._episode_lock = threading.RLock()
+        # #47: one global sequence, a per-tenant hash chain.
+        self.audit_ledger: List[Dict[str, Any]] = []
+        self._audit_lock = threading.RLock()
 
     def recorded_migrations(self) -> List[Dict[str, Any]]:
         """No migration ledger: this adapter has no schema to repair (#8)."""
@@ -2446,6 +2500,45 @@ class InMemoryRepository:
         with self._list_lock:
             self.events.append(value)
         return copy.deepcopy(value)
+
+    def append_audit(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        tenant_id, event_type, actor, payload = _audit_entry_value(entry)
+        with self._audit_lock:
+            tail = GENESIS
+            for row in reversed(self.audit_ledger):
+                if row["tenant_id"] == tenant_id:
+                    tail = row["hash"]
+                    break
+            seq = self.audit_ledger[-1]["seq"] + 1 if self.audit_ledger else 1
+            row = make_entry(
+                seq=seq,
+                tenant_id=tenant_id,
+                event_type=event_type,
+                actor=actor,
+                payload=payload,
+                prev_hash=tail,
+                created_at=entry.get("created_at"),
+            )
+            self.audit_ledger.append(row)
+        return copy.deepcopy(row)
+
+    def iter_audit(
+        self,
+        from_seq: int = 1,
+        to_seq: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        with self._audit_lock:
+            rows = [
+                copy.deepcopy(row)
+                for row in self.audit_ledger
+                if row["seq"] >= int(from_seq)
+                and (to_seq is None or row["seq"] <= int(to_seq))
+                and (tenant_id is None or row["tenant_id"] == tenant_id)
+            ]
+        rows.sort(key=lambda row: row["seq"])
+        return rows[: int(limit)] if limit is not None else rows
 
     def list_events(
         self,
@@ -5728,6 +5821,76 @@ class SqliteRepository:
             if not self._transaction_depth:
                 self._connection.commit()
         return self.get_event(value["id"])  # type: ignore[return-value]
+
+    def _audit_serialize(self, tenant_id: str) -> None:
+        """Serialise the tail read and insert for ``tenant_id`` (#47).
+
+        SQLite already holds a write lock from ``BEGIN IMMEDIATE`` and Postgres
+        overrides this with an advisory transaction lock: ``FOR UPDATE`` cannot
+        lock a tail row that does not exist yet, so a tenant's first two rows
+        could otherwise both claim :data:`GENESIS`.
+        """
+
+        return None
+
+    def append_audit(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        tenant_id, event_type, actor, payload = _audit_entry_value(entry)
+        with self.transaction():
+            self._audit_serialize(tenant_id)
+            tail = self._fetchone(
+                "SELECT hash FROM audit_ledger WHERE tenant_id = ? "
+                "ORDER BY seq DESC LIMIT 1",
+                (tenant_id,),
+            )
+            next_row = self._fetchone(
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM audit_ledger"
+            )
+            row = make_entry(
+                seq=int(next_row["next_seq"]),
+                tenant_id=tenant_id,
+                event_type=event_type,
+                actor=actor,
+                payload=payload,
+                prev_hash=(str(tail["hash"]) if tail is not None else GENESIS),
+                created_at=entry.get("created_at"),
+            )
+            self._execute(
+                "INSERT INTO audit_ledger "
+                "(seq, tenant_id, event_type, actor, payload_json, prev_hash, "
+                "hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row["seq"],
+                    row["tenant_id"],
+                    row["event_type"],
+                    row["actor"],
+                    row["payload_json"],
+                    row["prev_hash"],
+                    row["hash"],
+                    row["created_at"],
+                ),
+            )
+        return row
+
+    def iter_audit(
+        self,
+        from_seq: int = 1,
+        to_seq: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM audit_ledger WHERE seq >= ?"
+        params: List[Any] = [int(from_seq)]
+        if to_seq is not None:
+            sql += " AND seq <= ?"
+            params.append(int(to_seq))
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        sql += " ORDER BY seq ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [dict(row) for row in self._fetchall(sql, tuple(params))]
 
     def get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
         return _event_from_row(
