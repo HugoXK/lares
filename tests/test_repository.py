@@ -167,6 +167,36 @@ class VoiceStyleTests(unittest.TestCase):
         self.assertLess(style_similarity(left, right), 1.0)
 
 
+_VOICE_BASE_STYLE = {
+    "lexical_diversity": 0.5,
+    "mean_sentence_length": 10.0,
+    "fragment_rate": 0.5,
+    "emoji_rate": 0.0,
+    "punctuation_rate": 0.2,
+    "formality": 0.5,
+    "signature_ngrams": [],
+}
+
+
+class VoiceExemplarSchemaTests(unittest.TestCase):
+    """P24a (#27): v26 is forward-only and both bootstraps carry the bank."""
+
+    def test_v26_builds_the_bank_and_leaves_no_pending_step(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        columns = {row[1] for row in repo._connection.execute(
+            "PRAGMA table_info(voice_exemplars)")}
+        self.assertEqual(columns, {
+            "id", "character_id", "scene_tags", "text", "source", "consent",
+            "style_json", "created_at",
+        })
+        indexes = {row[1] for row in repo._connection.execute(
+            "PRAGMA index_list(voice_exemplars)")}
+        self.assertIn("idx_voice_exemplars_character", indexes)
+        self.assertEqual(repo.pending_migrations(), [])
+        self.assertTrue(any("voice_exemplars" in sql for sql in POSTGRES_SCHEMA))
+
+
 class RepositoryContract:
     def make_repo(self):
         raise NotImplementedError
@@ -2415,6 +2445,97 @@ class PersonaVersionContract:
             self.repo.rollback_persona_version("chr_pv", "pv_missing")
 
 
+    # --------------------------------------------------------- voice exemplars
+    def voice_row(self, exemplar_id, text, tags=("market",), created_at=1.0,
+                  consent=True, style=None):
+        return self.repo.save_exemplar({
+            "id": exemplar_id, "character_id": "lar_voice",
+            "scene_tags": list(tags), "text": text, "source": "approved",
+            "consent": consent,
+            "style_json": compute_style_vector(text) if style is None else style,
+            "created_at": created_at,
+        })
+
+    def test_exemplar_roundtrip_upserts_and_refuses_consent(self):
+        self.voice_row("ex_round", "Keep your voice down.")
+        self.assertEqual(self.repo.get_exemplar("ex_round")["scene_tags"],
+                         ["market"])
+        self.voice_row("ex_round", "Speak lower.", tags=("gate",), created_at=2.0)
+        self.assertEqual(len(self.repo.list_exemplars("lar_voice")), 1)
+        self.assertEqual(self.repo.get_exemplar("ex_round")["text"], "Speak lower.")
+        self.assertIsNone(self.repo.get_exemplar("ex_missing"))
+        self.assertEqual(self.repo.list_exemplars("lar_other"), [])
+        with self.assertRaises(ValueError):
+            self.voice_row("ex_bad", "x", consent="yes")
+
+    def test_unconsented_is_never_selectable_and_budget_stops(self):
+        self.voice_row("ex_no", "No consent here.", consent=False)
+        self.assertEqual(self.repo.select_exemplars("lar_voice", "market"), [])
+        self.assertEqual(self.repo.list_exemplars("lar_voice"), [])
+        self.assertEqual(len(self.repo.list_exemplars(
+            "lar_voice", include_unconsented=True)), 1)
+        self.voice_row("ex_yes", "Keep your voice down.", created_at=2.0)
+        picks = self.repo.select_exemplars("lar_voice", "market", 2, 4)
+        self.assertEqual([pick["id"] for pick in picks], ["ex_yes"])
+        self.assertTrue(picks[0]["reason"])
+        self.assertEqual(picks[0]["tokens"], 4)
+        self.assertEqual(
+            self.repo.select_exemplars("lar_voice", "market", 2, 3), [])
+
+    def test_a_non_binary_consent_is_refused_not_coerced(self):
+        # #27 review: ``bool(7)`` is a "yes" nobody gave, and this is the one
+        # field in the slice that must be exact.
+        for bad in (7, 2, -1, 1.0, "1", None, [1]):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.voice_row("ex_coerced", "Keep your voice down.", consent=bad)
+        self.assertEqual(self.repo.list_exemplars("lar_voice"), [])
+        self.assertIsNone(self.repo.get_exemplar("ex_coerced"))
+        # The documented values still work and still read back as booleans.
+        for good, visible in ((True, 1), (1, 1), (False, 0), (0, 0)):
+            self.voice_row("ex_ok", "Keep your voice down.", consent=good)
+            self.assertEqual(
+                len(self.repo.list_exemplars(
+                    "lar_voice", include_unconsented=True)), 1)
+            self.assertEqual(len(self.repo.list_exemplars("lar_voice")), visible)
+
+    def test_an_over_budget_row_is_skipped_not_a_stop(self):
+        # #27 review: a 61-token row ranked first used to end the walk, so the
+        # cheap row behind it was never considered.
+        self.voice_row("ex_big", " ".join(["word"] * 61), ["market"], 3.0)
+        self.voice_row("ex_small", "A gate sample.", ["gate"], 1.0)
+        picks = self.repo.select_exemplars("lar_voice", "market", 2, 10)
+        self.assertEqual([p["id"] for p in picks], ["ex_small"])
+
+    def test_scene_match_outranks_style(self):
+        self.voice_row("ex_match", "On scene.", ["market"], 1.0,
+                       style=dict(_VOICE_BASE_STYLE, lexical_diversity=1.0))
+        self.voice_row("ex_off", "Off scene.", ["gate"], 2.0,
+                       style=dict(_VOICE_BASE_STYLE, lexical_diversity=0.0))
+        self.assertEqual(
+            [p["id"] for p in self.repo.select_exemplars(
+                "lar_voice", "market", 1, 64)],
+            ["ex_match"])
+
+    def test_style_ranks_and_each_tag_is_spent_once(self):
+        def styled(value):
+            return dict(_VOICE_BASE_STYLE, lexical_diversity=value)
+
+        self.voice_row("ex_far", "Far from bank voice.", ["market"], 4.0,
+                       style=styled(1.0))
+        self.voice_row("ex_near", "Close to bank voice.", ["market"], 3.0,
+                       style=styled(0.5))
+        self.voice_row("ex_gate", "A gate sample.", ["gate"], 2.0,
+                       style=styled(1.0))
+        self.voice_row("ex_road", "A road sample.", ["road"], 1.0,
+                       style=styled(0.0))
+        picks = self.repo.select_exemplars("lar_voice", "market", 4, 64)
+        self.assertEqual([p["id"] for p in picks],
+                         ["ex_near", "ex_gate", "ex_road"])
+        values = [p["style_similarity"] for p in picks]
+        self.assertEqual(values, sorted(values, reverse=True))
+        self.assertTrue(all(p["reason"] for p in picks))
+
+
 class ShareContract:
     """The share API, asserted for every adapter that claims to store it.
 
@@ -4098,7 +4219,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-(migrations.SCHEMA_VERSION, "audit ledger"),
+            (migrations.SCHEMA_VERSION, "voice exemplars"),
         )
         # #30 review: one command per element, because ``Migration.up``
         # executes each statement on its own connection call.
@@ -4163,6 +4284,11 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertIn(
             "audit_ledger",
             migrations.POSTGRES_MIGRATION_STEPS[35][0],
+        )
+        # #27: the exemplar table came with its own tenant arm.
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[36]), 2)
+        self.assertIn(
+            "voice_exemplars", migrations.POSTGRES_MIGRATION_STEPS[36][0]
         )
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"

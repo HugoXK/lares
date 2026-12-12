@@ -149,7 +149,13 @@ class ChecksumMigrationTests(unittest.TestCase):
             "a8eb0f651c8268599189964aa60788ab99e71804389e4f92d1084319852793e1",
         )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 35)
+        # v36 (#27): the voice exemplar bank.
+        self.assertEqual(
+            rows[35]["checksum"],
+            "fc5f8ff8db0e49e9c853467e9a99dfa07941acea49e4a210b8b52012b24b5040",
+        )
+        self.assertEqual(len(rows), SCHEMA_VERSION)
+        self.assertEqual(SCHEMA_VERSION, 36)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

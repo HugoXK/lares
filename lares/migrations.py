@@ -1074,6 +1074,30 @@ POSTGRES_V35_AUDIT = (
     "ON audit_ledger (tenant_id, seq)",
 )
 
+# v36 (#27): the voice exemplar bank. One row is a sanitised, consented text
+# sample tagged with the scenes it fits; ``style_json`` stores
+# ``compute_style_vector`` as a sorted-key JSON object so selection compares
+# vectors without re-reading text. The row carries no user id (the character is
+# the scope), and ``consent`` is INTEGER on both engines so one row shape reads
+# back the same everywhere. Only ``consent = 1`` is selectable.
+_V36_VOICE_EXEMPLAR_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS voice_exemplars ("
+    "id TEXT PRIMARY KEY, "
+    "character_id TEXT NOT NULL, "
+    "scene_tags TEXT NOT NULL, "
+    "text TEXT NOT NULL, "
+    "source TEXT NOT NULL, "
+    "consent INTEGER NOT NULL, "
+    "style_json TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_voice_exemplars_character "
+    "ON voice_exemplars(character_id, scene_tags)",
+)
+MIGRATION_V36_VOICE_EXEMPLARS = (
+    ";\n".join(_V36_VOICE_EXEMPLAR_STATEMENTS) + ";"
+)
+POSTGRES_V36_VOICE_EXEMPLARS = _V36_VOICE_EXEMPLAR_STATEMENTS
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1999,6 +2023,21 @@ def _inbox_items_exist(conn: Any) -> None:
         raise RuntimeError("v28 did not build inbox_items")
 
 
+def _voice_exemplars_exist(conn: Any) -> None:
+    """v26 post-check: the step recorded last really built ``voice_exemplars``."""
+
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        names = {row[0] for row in rows}
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+    if "voice_exemplars" not in names:
+        raise RuntimeError("v26 did not build voice_exemplars")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -2016,7 +2055,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 35
+SCHEMA_VERSION = 36
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2234,6 +2273,13 @@ STEPS: Tuple[Migration, ...] = (
         "audit ledger",
         (MIGRATION_V35_AUDIT,),
         POSTGRES_V35_AUDIT,
+    ),
+    Migration(
+        36,
+        "voice exemplars",
+        (MIGRATION_V36_VOICE_EXEMPLARS,),
+        POSTGRES_V36_VOICE_EXEMPLARS,
+        check_fn=_voice_exemplars_exist,
     ),
 )
 

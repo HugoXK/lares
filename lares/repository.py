@@ -2342,6 +2342,116 @@ def _style_centroid(vectors: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
     }
 
 
+def _normalise_exemplar(exemplar: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate one row and return the adapter-neutral stored shape."""
+
+    for name in ("id", "character_id", "text"):
+        value = exemplar.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a non-empty string")
+    source = exemplar.get("source", "card")
+    if source not in ("card", "approved"):
+        raise ValueError("source must be 'card' or 'approved'")
+    consent = exemplar.get("consent")
+    # ``isinstance`` alone lets any integer through, and ``bool(7)`` is a
+    # "yes" the caller never said: a count or a rowid would become consent.
+    # The documented contract is bool or 0/1, so anything else is refused
+    # here, before it can be stored and read back as consent.
+    if not isinstance(consent, (bool, int)) or consent not in (0, 1):
+        raise ValueError("consent must be a bool or 0/1")
+    style = exemplar.get("style_json") or {}
+    if isinstance(style, str):
+        style = json.loads(style)
+    if not isinstance(style, dict):
+        raise ValueError("style_json must be a mapping or JSON object")
+    tags = exemplar.get("scene_tags") or []
+    if isinstance(tags, str):
+        tags = [tags]
+    clean = [str(tag).strip() for tag in tags if str(tag).strip()]
+    created = exemplar.get("created_at")
+    return {
+        "id": exemplar["id"],
+        "character_id": exemplar["character_id"],
+        "scene_tags": sorted(dict.fromkeys(clean)),
+        "text": exemplar["text"],
+        "source": source,
+        "consent": bool(consent),
+        "style_json": style,
+        "created_at": time.time() if created is None else float(created),
+    }
+
+
+def _rank_exemplars(
+    rows: Sequence[Mapping[str, Any]], scene: str, k: int, token_budget: int
+) -> List[Dict[str, Any]]:
+    """Rank a consented bank: scene match, style, recency; one pick per tag."""
+
+    limit, budget = max(0, int(k)), max(0, int(token_budget))
+    if not limit or not budget or not rows:
+        return []
+    centroid = _style_centroid([row.get("style_json") or {} for row in rows])
+    ranked = sorted(
+        (
+            (
+                [str(tag) for tag in row.get("scene_tags") or []],
+                style_similarity(row.get("style_json") or {}, centroid),
+                float(row.get("created_at") or 0.0),
+                str(row["id"]),
+                len(str(row.get("text") or "").split()),
+                row,
+            )
+            for row in rows
+        ),
+        key=lambda item: (
+            -item[0].count(scene) if scene else 0,
+            -item[1],
+            -item[2],
+            item[3],
+        ),
+    )
+    picks: List[Dict[str, Any]] = []
+    spent: set = set()
+    tokens = 0
+    for tags, similarity, _created, _ident, cost, row in ranked:
+        if tokens + cost > budget:
+            # The budget filters rows, it does not end the walk: an expensive
+            # first pick must not hide the cheap rows behind it.
+            continue
+        if spent.intersection(tags):
+            continue
+        pick = dict(row)
+        pick.update(
+            scene_tags=sorted(tags),
+            style_similarity=similarity,
+            tokens=cost,
+            reason=(
+                f"scene match {tags.count(scene) if scene else 0}; "
+                f"style {similarity:.3f}; {cost} tokens"
+            ),
+        )
+        picks.append(pick)
+        spent.update(tags)
+        tokens += cost
+        if len(picks) >= limit:
+            break
+    return picks
+
+
+def _exemplar_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """A SQL row back into the shape ``save_exemplar`` accepted."""
+
+    return {
+        "id": str(row["id"]),
+        "character_id": str(row["character_id"]),
+        "scene_tags": sorted(json.loads(row["scene_tags"] or "[]")),
+        "text": str(row["text"]),
+        "source": str(row["source"]),
+        "consent": bool(int(row["consent"])),
+        "style_json": json.loads(row["style_json"] or "{}"),
+        "created_at": float(row["created_at"]),
+    }
+
+
 SHARE_GRANTEE_KINDS = ("user", "character")
 
 
@@ -2557,6 +2667,21 @@ class Repository(Protocol):
         ``snoozed_until`` has passed is visible again. An explicit state
         filters exactly and ignores the snooze clock.
         """
+    def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
+        """Store one exemplar by id; ``consent`` gates selection."""
+
+    def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:
+        """One exemplar, or ``None``."""
+
+    def list_exemplars(
+        self, character_id: str, *, include_unconsented: bool = False
+    ) -> List[Dict[str, Any]]:
+        """A character's bank, oldest first; consent is opt-in even here."""
+
+    def select_exemplars(
+        self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
+    ) -> List[Dict[str, Any]]:
+        """Consented picks: scene match, then style; one per scene tag."""
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -3126,6 +3251,9 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         self.memory_shares: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
         self.deliveries: Dict[str, Dict[str, Any]] = {}
         self.inbox_items: Dict[str, Dict[str, Any]] = {}
+        # id -> normalised exemplar row; the bank is keyed by character, and a
+        # row carries no user id, so the selection is the only read path.
+        self.voice_exemplars: Dict[str, Dict[str, Any]] = {}
         self.relationships: Dict[Tuple[str, str], Dict[str, Any]] = {}
         # P27a (#30): worlds are tenant rows; facts carry visibility and a
         # timeline; knowledge is the explicit edge that turns a private/secret
@@ -3603,6 +3731,33 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         visible = _filter_inbox(rows, state, stamp)
         visible.sort(key=lambda row: (-row["created_at"], row["id"]))
         return visible
+    def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
+        row = _normalise_exemplar(exemplar)
+        self.voice_exemplars[row["id"]] = row
+        return dict(row)
+
+    def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:
+        row = self.voice_exemplars.get(str(exemplar_id))
+        return None if row is None else dict(row)
+
+    def list_exemplars(
+        self, character_id: str, *, include_unconsented: bool = False
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            dict(row)
+            for row in self.voice_exemplars.values()
+            if row["character_id"] == character_id
+            and (include_unconsented or row["consent"])
+        ]
+        rows.sort(key=lambda row: (row["created_at"], row["id"]))
+        return rows
+
+    def select_exemplars(
+        self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
+    ) -> List[Dict[str, Any]]:
+        return _rank_exemplars(
+            self.list_exemplars(character_id), scene, k, token_budget
+        )
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -7420,6 +7575,55 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
             )
         ]
         return _filter_inbox(rows, state, stamp)
+    def save_exemplar(self, exemplar: Dict[str, Any]) -> Dict[str, Any]:
+        row = _normalise_exemplar(exemplar)
+        self._execute(
+            "INSERT INTO voice_exemplars (id, character_id, scene_tags, text, "
+            "source, consent, style_json, created_at) VALUES (?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (id) DO UPDATE SET character_id = excluded.character_id, "
+            "scene_tags = excluded.scene_tags, text = excluded.text, "
+            "source = excluded.source, consent = excluded.consent, "
+            "style_json = excluded.style_json, created_at = excluded.created_at",
+            (
+                row["id"],
+                row["character_id"],
+                json.dumps(row["scene_tags"], ensure_ascii=False),
+                row["text"],
+                row["source"],
+                1 if row["consent"] else 0,
+                json.dumps(row["style_json"], sort_keys=True, ensure_ascii=False),
+                row["created_at"],
+            ),
+        )
+        return row
+
+    def get_exemplar(self, exemplar_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM voice_exemplars WHERE id = ?", (exemplar_id,)
+        )
+        return None if row is None else _exemplar_from_row(row)
+
+    def list_exemplars(
+        self, character_id: str, *, include_unconsented: bool = False
+    ) -> List[Dict[str, Any]]:
+        clauses = ["character_id = ?"]
+        params: List[Any] = [character_id]
+        if not include_unconsented:
+            clauses.append("consent = 1")
+        rows = self._fetchall(
+            "SELECT * FROM voice_exemplars WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY created_at, id",
+            tuple(params),
+        )
+        return [_exemplar_from_row(row) for row in rows]
+
+    def select_exemplars(
+        self, character_id: str, scene: str, k: int = 3, token_budget: int = 256
+    ) -> List[Dict[str, Any]]:
+        return _rank_exemplars(
+            self.list_exemplars(character_id), scene, k, token_budget
+        )
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
