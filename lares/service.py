@@ -50,6 +50,7 @@ from .auth import (
     ControlTokenInvalid,
     authenticate,
     current_principal,
+    current_roles,
     current_tenant,
     require_role,
     require_scope,
@@ -111,6 +112,7 @@ from .episodes import (
 from .errors import (
     ApiError,
     BadRequest,
+    Conflict,
     Forbidden,
     LaresError,
     NotFound,
@@ -136,6 +138,7 @@ from .maintenance import (
 )
 from .media import (
     QUARANTINED,
+    REVIEW_QUEUES,
     UNKNOWN,
     MediaPolicy,
     MediaRefused,
@@ -143,6 +146,7 @@ from .media import (
     content_digest,
     retention_deadline,
     scan_asset,
+    state_after_review,
     state_after_scan,
 )
 from .memory import (
@@ -8115,6 +8119,98 @@ class App:
         )
         return {"asset_id": asset_id, "state": state, "decision_id": stored["id"]}
 
+    def list_media_reviews(self, query: Mapping[str, Any]) -> Dict[str, Any]:
+        require_scope("media:review")
+        self._require_reviewer()
+        queue = str((query.get("queue") or ["media"])[0])
+        if queue not in REVIEW_QUEUES:
+            raise BadRequest("unknown review queue %r" % queue)
+        try:
+            limit = min(100, max(1, int((query.get("limit") or ["50"])[0])))
+        except (TypeError, ValueError):
+            raise BadRequest("limit must be an integer")
+        assets = self.repo.list_media_assets(current_tenant(), QUARANTINED)[:limit]
+        return {
+            "queue": queue,
+            "assets": [
+                {
+                    "asset_id": row["id"],
+                    "sha256": row["sha256"],
+                    "mime": row["mime"],
+                    "size": row["size"],
+                    "state": row["state"],
+                    "scan_labels": row["scan_labels"],
+                    "decision_reason": row["decision_reason"],
+                    "created_at": row["created_at"],
+                }
+                for row in assets
+            ],
+        }
+
+    def review_media(self, asset_id: str, body: Mapping[str, Any]) -> Dict[str, Any]:
+        require_scope("media:review")
+        self._require_reviewer()
+        tenant = current_tenant()
+        asset = self.repo.get_media_asset(asset_id, tenant)
+        if asset is None:
+            raise NotFound("media asset not found")
+        note = str(body.get("note") or "")[:2000]
+        try:
+            state = state_after_review(asset["state"], str(body.get("decision") or ""))
+        except MediaRefused as error:
+            if error.code == "invalid_state":
+                raise Conflict(str(error))
+            raise BadRequest(str(error))
+        decision_id = "dec_" + uuid.uuid4().hex
+        review_id = "review_" + uuid.uuid4().hex
+        now = self.now()
+        asset = dict(asset)
+        asset["state"] = state
+        asset["decision"] = state
+        asset["decision_reason"] = note or "reviewed"
+        asset["decided_at"] = now
+        self.repo.save_media_asset(asset)
+        self.repo.save_media_review(
+            {
+                "id": review_id,
+                "tenant_id": tenant,
+                "asset_id": asset_id,
+                "queue": "media",
+                "state": state,
+                "reviewer": str(current_principal().get("sub") or ""),
+                "decision": state,
+                "note": note,
+                "decision_id": decision_id,
+                "created_at": now,
+                "decided_at": now,
+            }
+        )
+        self._append_event(
+            "media.reviewed",
+            {
+                "asset_id": asset_id,
+                "tenant_id": tenant,
+                "decision": state,
+                "state": state,
+                "note": note,
+                "decision_id": decision_id,
+                "review_id": review_id,
+                "sha256": asset["sha256"],
+            },
+        )
+        return {
+            "asset_id": asset_id,
+            "state": state,
+            "decision": state,
+            "decision_id": decision_id,
+            "review_id": review_id,
+        }
+
+    @staticmethod
+    def _require_reviewer() -> None:
+        roles = current_roles()
+        if "reviewer" not in roles and "admin" not in roles:
+            raise Forbidden("role 'reviewer' is required")
 
     def _append_event(
         self,
@@ -9156,6 +9252,19 @@ class App:
 
             if method == "POST" and parts == ["v1", "auth", "session"]:
                 return 201, self.create_session(body)
+
+            if (
+                method == "GET"
+                and parts == ["v1", "media", "reviews"]
+            ):
+                return 200, self.list_media_reviews(query)
+
+            if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:3] == ["v1", "media", "reviews"]
+            ):
+                return 200, self.review_media(parts[3], body)
 
             if method == "POST" and parts == ["v1", "media"]:
                 return 202, self.upload_media(body)
