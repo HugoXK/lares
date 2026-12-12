@@ -7,11 +7,13 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from lares import cli
 from lares.repository import SqliteRepository
 from lares.service import App
+from lares.turn_bundle import TURN_FILE, BundleError, verify_bundle, write_bundle
 from lares.turn_replay import (
     EXIT_DIFFERENT,
     EXIT_UNUSABLE,
@@ -208,12 +210,43 @@ class ReplayRunTests(unittest.TestCase):
         self.assertFalse(report["prompt_matches"])
 
 
+class TurnBundleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.key = b"bundle-key-0123456789"
+        self.record = _record(
+            tenant_id="tenant_secret",
+            user_id="user_secret",
+            prompt_text='[{"role":"system","content":"[canary]"},{"role":"user","content":"hello"}]',
+        )
+
+    def test_bundle_is_allowlisted_signed_and_verifies(self):
+        report = write_bundle(self.record, self.tmp.name, key=self.key)
+        payload = report["payload"]
+        self.assertEqual(report["manifest"]["counts"]["messages"], 2)
+        rendered = json.dumps(payload)
+        self.assertNotIn("user_secret", rendered)
+        self.assertNotIn("tenant_secret", rendered)
+        self.assertEqual(payload["prompt"][0]["content"], "[canary]")
+        with self.assertRaisesRegex(BundleError, "signature"):
+            verify_bundle(self.tmp.name, key=b"different-key-1234")
+        cut = write_bundle(
+            dict(self.record, output_text="x" * 5000),
+            self.tmp.name, key=self.key, force=True,
+        )
+        self.assertTrue(cut["manifest"]["truncated"]["output"])
+
+
 class ReplayShowCliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "lares.db")
-        self.env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
+        self.env = {
+            "LARES_DATABASE_URL": "sqlite:///" + self.path,
+            "LARES_BUNDLE_SIGNING_KEY": "00" * 16,
+        }
         repository = SqliteRepository(self.path)
         app = App(repository=repository)
         character = app.create_character(
@@ -368,6 +401,48 @@ class ReplayShowCliTests(unittest.TestCase):
         finally:
             repository.close()
         self.assertEqual(events[0]["type"], "replay.committed")
+
+    def test_bundle_writes_and_verify_reads_it(self):
+        out = os.path.join(self.tmp.name, "bundle")
+        code, output = self._run(
+            ["replay", "bundle", self.conversation_id, "1", "--out", out]
+        )
+        self.assertEqual(code, 0, self.errors)
+        self.assertIn("signature   ok", output)
+        code, output = self._run(["replay", "verify", out, "--json"])
+        self.assertEqual(code, 0, self.errors)
+        self.assertTrue(json.loads(output)["manifest"]["redacted"])
+        turn = Path(out) / TURN_FILE
+        turn.write_text(turn.read_text().replace("tea", "coffee"))
+        code, _output = self._run(["replay", "verify", out])
+        self.assertEqual(code, 2)
+        self.assertIn("signed hash", self.errors)
+
+    def test_bundle_refuses_a_missing_turn_or_a_missing_key(self):
+        out = os.path.join(self.tmp.name, "bundle")
+        code, _output = self._run(
+            ["replay", "bundle", self.conversation_id, "99", "--out", out]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("turn not found", self.errors)
+        key = self.env.pop("LARES_BUNDLE_SIGNING_KEY")
+        try:
+            code, _output = self._run(
+                ["replay", "bundle", self.conversation_id, "1", "--out", out]
+            )
+        finally:
+            self.env["LARES_BUNDLE_SIGNING_KEY"] = key
+        self.assertEqual(code, 2)
+        self.assertIn("no bundle key", self.errors)
+
+    def test_bundle_refuses_a_tampered_record(self):
+        self._tamper('[{"role":"user","content":"edited"}]')
+        out = os.path.join(self.tmp.name, "bundle")
+        code, _output = self._run(
+            ["replay", "bundle", self.conversation_id, "1", "--out", out]
+        )
+        self.assertEqual(code, EXIT_UNUSABLE)
+        self.assertIn("refusing to sign", self.errors)
 
     def test_replay_without_a_target_exits_2(self):
         code, _output = self._run(["replay"])

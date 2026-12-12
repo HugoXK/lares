@@ -1233,8 +1233,14 @@ gateway. It is read-only by default (messages, relics, events and jobs are
 untouched); `--commit` appends one `replay.committed` event with the turn id
 and both hashes, never text. `--model real` additionally requires `--commit`
 and a configured provider (or fixture replay); it reports the served model and
-captured usage, and any output difference stays visible as a diff. Signed
-bundles follow.
+captured usage, and any output difference stays visible as a diff.
+
+`lares replay bundle <conversation_id> <turn> --out <dir>` writes a signed,
+redacted copy: an allowlisted `turn.json` (no user id, tenant or tool
+arguments), a manifest with the payload SHA-256 and counts, and a detached
+HMAC-SHA256 using `LARES_BUNDLE_SIGNING_KEY`. Long text is marked `truncated`;
+`lares replay verify <dir>` exits `2` on any signature, hash, count or
+field-allowlist drift.
 
 ## Retrieval inspection (P16)
 
