@@ -33,7 +33,7 @@ from lares.repository import (
     _json_references_user,
 )
 from lares.store import create_key_record, revoke_key
-from lares.tracing import current_collector
+from lares.tracing import TraceCollector, current_collector, new_trace_id
 
 DSN = os.getenv("LARES_TEST_POSTGRES_DSN")
 
@@ -860,3 +860,113 @@ class PostgresRepairContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _TraceDropCounter:
+    """Collects counter calls so a test can see *why* a trace was dropped."""
+
+    def __init__(self):
+        self.records = []
+
+    def inc(self, name, labels=None, **kwargs):
+        self.records.append((name, dict(labels or {})))
+
+
+class SubjectLockSqlTests(unittest.TestCase):
+    """#664: the Postgres subject lock is transaction-scoped and keyed by user."""
+
+    class _Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def _fetchone(self, sql, params=()):
+            self.calls.append((sql, tuple(params)))
+            return None
+
+    def test_the_lock_is_transaction_scoped_and_hashes_the_subject(self):
+        recorder = self._Recorder()
+        PostgresRepository._lock_subject(recorder, "u1")
+        self.assertEqual(len(recorder.calls), 1)
+        sql, params = recorder.calls[0]
+        self.assertIn("pg_advisory_xact_lock", sql)
+        self.assertIn("hashtext", sql)
+        self.assertEqual(params, ("u1",))
+
+    def test_no_lock_is_taken_without_a_subject(self):
+        recorder = self._Recorder()
+        PostgresRepository._lock_subject(recorder, None)
+        self.assertEqual(recorder.calls, [])
+
+
+@unittest.skipUnless(
+    DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres integration tests"
+)
+class PostgresEraseWindowTests(unittest.TestCase):
+    """#664: the erase predicate travels with the trace insert, not a prior read."""
+
+    TEXT = "The erased tool argument."
+
+    def setUp(self):
+        repository = PostgresRepository(DSN)
+        repository.reset()
+        self.addCleanup(repository.close)
+        self.repository = repository
+        self.app = App(repository=repository)
+        self.character = self.app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+            }
+        )
+
+    def test_erase_between_guard_and_write_does_not_store_trace(self):
+        repository = self.repository
+        app = self.app
+        metrics = _TraceDropCounter()
+
+        original = repository._user_erased_since
+        self.addCleanup(setattr, repository, "_user_erased_since", original)
+        fired = {"done": False}
+
+        def stale_guard(user_id, created_at):
+            answer = original(user_id, created_at)
+            if not fired["done"]:
+                fired["done"] = True
+                status, _ = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+                self.assertEqual(status, 200)
+            return answer
+
+        repository._user_erased_since = stale_guard
+
+        trace = TraceCollector(
+            repository,
+            turn_id="mcp:" + new_trace_id(),
+            trace_id=new_trace_id(),
+            tenant_id="default",
+            user_id="u1",
+            conversation_id=None,
+            turn=0,
+            metrics=metrics,
+            clock=app.now,
+            root_name="mcp.request",
+        )
+        with trace.span("tool.call", {"tool.argument_preview": self.TEXT}):
+            pass
+
+        record = trace.finish()
+
+        self.assertTrue(fired["done"])
+        # Refused by the sink, not swallowed as ``write_failed``.
+        self.assertIn(
+            ("lares_trace_dropped_total", {"reason": "user_erased"}),
+            metrics.records,
+        )
+        self.assertIsNone(record)
+        self.assertEqual(repository.list_turn_traces(user_id="u1"), [])
+
+        status, export = app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))

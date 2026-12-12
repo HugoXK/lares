@@ -604,6 +604,54 @@ class SqliteEraseCoverageTests(unittest.TestCase):
             repository.close()
 
 
+class SqliteConversationlessTraceGuardTests(unittest.TestCase):
+    """#592: the SQL sink anchors a conversation-less trace to ``user_id``."""
+
+    def _trace(self, repository):
+        from lares.tracing import TraceCollector, new_trace_id
+
+        return TraceCollector(
+            repository,
+            turn_id="mcp:" + new_trace_id(),
+            trace_id=new_trace_id(),
+            tenant_id="default",
+            user_id="u1",
+            conversation_id=None,
+            clock=time.time,
+        )
+
+    def test_a_trace_written_after_the_erase_marker_is_refused(self):
+        repository = SqliteRepository(":memory:")
+        try:
+            trace = self._trace(repository)
+            repository.hard_delete_user_data(
+                "u1",
+                marker={
+                    "type": "dsar.erased",
+                    "payload": {"user_id": "u1"},
+                    "session_id": None,
+                    "created_at": trace.created_at,
+                },
+            )
+            with trace.span("tool.call", {}):
+                pass
+            self.assertIsNone(trace.finish())
+            self.assertEqual(repository.list_turn_traces(user_id="u1"), [])
+        finally:
+            repository.close()
+
+    def test_a_live_conversationless_trace_is_written(self):
+        repository = SqliteRepository(":memory:")
+        try:
+            trace = self._trace(repository)
+            with trace.span("tool.call", {}):
+                pass
+            self.assertIsNotNone(trace.finish())
+            self.assertEqual(len(repository.list_turn_traces(user_id="u1")), 1)
+        finally:
+            repository.close()
+
+
 @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
 class PostgresEraseCoverageTests(unittest.TestCase):
     def test_every_classified_table_is_erased(self):

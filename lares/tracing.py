@@ -624,6 +624,11 @@ class TraceCollector:
         leaving ``prompt_preview`` -- which quotes the erased prompt -- behind
         for ``dsar_export`` to return. A refused trace is counted and neither
         stored nor exported.
+
+        A conversation-less trace (#592) always goes through that same store
+        sink: it has no conversation row to check, so the store anchors it to
+        ``user_id`` and the surviving ``dsar.erased`` marker. That covers MCP
+        tool calls (``conversation_id=None``) without a per-route check.
         """
 
         if not self.enabled:
@@ -659,17 +664,25 @@ class TraceCollector:
                     None,
                 )
                 if require_existing_conversation and guarded is not None:
-                    if self.conversation_id is None:
-                        result = self._write_merged(record)
-                    else:
-                        result = guarded(record)
-                        if result is None:
-                            # The conversation this turn belongs to is gone, so
-                            # the trace is the erased turn's last copy: drop it
-                            # before the store and the exporter see it, exactly
-                            # as ``_append_message`` refuses the settlement.
-                            self._drop("conversation_erased")
-                            return None
+                    result = guarded(record)
+                    if result is None:
+                        # The conversation this turn belongs to is gone, so
+                        # the trace is the erased turn's last copy: drop it
+                        # before the store and the exporter see it, exactly
+                        # as ``_append_message`` refuses the settlement.
+                        self._drop("conversation_erased")
+                        return None
+                elif guarded is not None and self.conversation_id is None:
+                    # #592: a conversation-less trace has no conversation row
+                    # to check, so the store's sink guards it through its
+                    # ``user_id`` and the surviving ``dsar.erased`` marker.
+                    # Going through the sink here (rather than writing
+                    # unguarded and asking each caller to opt in) is what
+                    # makes every conversation-less caller covered.
+                    result = guarded(record)
+                    if result is None:
+                        self._drop("user_erased")
+                        return None
                 else:
                     result = self._write_merged(record)
             else:

@@ -11,7 +11,7 @@ from lares import cli, dsar
 from lares.app import App
 from lares.memory import SCOPES, Memory
 from lares.repository import InMemoryRepository, SqliteRepository
-from lares.tracing import MAX_SPANS, start_turn_trace
+from lares.tracing import MAX_SPANS, TraceCollector, new_trace_id, start_turn_trace
 
 # Every table ``hard_delete_user_data`` touches, for atomicity assertions.
 ERASED_TABLES = (
@@ -1357,6 +1357,130 @@ class _SpanCapExplodingMetrics(_RecordingMetrics):
         ) == "span_cap":
             raise RuntimeError("counter down")
         super().inc(name, value, labels=labels)
+
+
+class DsarConversationlessTraceTests(unittest.TestCase):
+    """#592: a trace with no conversation is guarded through ``user_id``."""
+
+    TEXT = "The erased secret phrase."
+
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"], "user_id": "u1"}
+        )
+
+    def _trace(self, text=None):
+        trace = TraceCollector(
+            self.app.repo,
+            turn_id="mcp:" + new_trace_id(),
+            trace_id=new_trace_id(),
+            tenant_id="default",
+            user_id="u1",
+            conversation_id=None,
+            turn=0,
+            metrics=self.app.metrics,
+            clock=self.app.now,
+            root_name="mcp.request",
+        )
+        with trace.span("tool.call", {"tool.argument_preview": text or self.TEXT}):
+            pass
+        return trace
+
+    def test_a_trace_written_after_an_erase_is_refused_and_not_exported(self):
+        trace = self._trace()
+        status, _ = self.app.dispatch("POST", "/v1/dsar/u1/erase", {})
+        self.assertEqual(status, 200)
+        self.assertIsNone(trace.finish())
+        self.assertEqual(self.app.repo.list_turn_traces(user_id="u1"), [])
+
+        status, export = self.app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))
+
+    def test_a_live_tool_call_still_records_its_trace_and_spans(self):
+        trace = self._trace()
+        record = trace.finish()
+        self.assertIsNotNone(record)
+        stored = self.app.repo.list_turn_traces(user_id="u1")
+        self.assertEqual(len(stored), 1)
+        self.assertIn(
+            "tool.call", [span["name"] for span in stored[0]["spans"]]
+        )
+        self.assertIn(self.TEXT, json.dumps(stored[0]))
+
+
+class _TraceDropCounter:
+    """Collects counter calls so a test can see *why* a trace was dropped."""
+
+    def __init__(self):
+        self.records = []
+
+    def inc(self, name, labels=None, **kwargs):
+        self.records.append((name, dict(labels or {})))
+
+
+class DsarErasureTest(unittest.TestCase):
+    """#664: the erase predicate travels with the insert, not a prior read."""
+
+    TEXT = "The erased tool argument."
+
+    def test_erase_between_guard_and_write_does_not_store_trace(self):
+        repository = SqliteRepository(":memory:")
+        self.addCleanup(repository.close)
+        app, _character = make_app(repository=repository)
+        metrics = _TraceDropCounter()
+
+        # The deterministic interleave: the guard read answers against the
+        # pre-erase state, the real erase commits before the insert statement
+        # runs, and the store must still refuse the row.
+        original = repository._user_erased_since
+        self.addCleanup(setattr, repository, "_user_erased_since", original)
+        fired = {"done": False}
+
+        def stale_guard(user_id, created_at):
+            answer = original(user_id, created_at)
+            if not fired["done"]:
+                fired["done"] = True
+                status, _ = app.dispatch("POST", "/v1/dsar/u1/erase", {})
+                self.assertEqual(status, 200)
+            return answer
+
+        repository._user_erased_since = stale_guard
+
+        trace = TraceCollector(
+            repository,
+            turn_id="mcp:" + new_trace_id(),
+            trace_id=new_trace_id(),
+            tenant_id="default",
+            user_id="u1",
+            conversation_id=None,
+            turn=0,
+            metrics=metrics,
+            clock=app.now,
+            root_name="mcp.request",
+        )
+        with trace.span("tool.call", {"tool.argument_preview": self.TEXT}):
+            pass
+
+        record = trace.finish()
+
+        # The interleave has to have happened, or this test proves nothing.
+        self.assertTrue(fired["done"])
+        # A refusal, not an exception swallowed as ``write_failed``: the sink
+        # has to have answered ``None`` itself.
+        self.assertIn(
+            ("lares_trace_dropped_total", {"reason": "user_erased"}),
+            metrics.records,
+        )
+        self.assertIsNone(record)
+        self.assertEqual(repository.list_turn_traces(user_id="u1"), [])
+
+        status, export = app.dispatch("GET", "/v1/dsar/u1/export", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(export["traces"], [])
+        self.assertNotIn(self.TEXT, json.dumps(export))
 
 
 class TraceGuardFailureTests(unittest.TestCase):
