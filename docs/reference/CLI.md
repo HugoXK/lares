@@ -258,7 +258,7 @@ Preview a bulk patch or delete of explicit ids. The preview writes nothing and p
 
 ## lares memory why
 
-Print the provenance of one memory: its kind and text, the turn that wrote it, the conversation and model that turn belongs to, and the fixture digest when the turn recorded one. A memory with no source turn reports `manual`. The document is the same one the HTTP `/v1/memories/{id}/provenance` route returns, so the two cannot drift. Exit 2 `not_found` when the id does not exist in this tenant.
+Print the provenance of one memory: its kind and text, the turn that wrote it, and the conversation and model that turn belongs to. A memory with no source turn reports `manual`. The document is the same one the HTTP `/v1/memories/{id}/provenance` route returns, so the two cannot drift. Exit 2 `not_found` when the id does not exist in this tenant.
 
 - `-h, --help`: show this help message and exit
 - `memory_id`: the memory id to explain
