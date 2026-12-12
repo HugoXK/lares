@@ -1249,3 +1249,61 @@ class CliOutputEscapingTests(unittest.TestCase):
         expected = json.dumps(document, ensure_ascii=False, sort_keys=True) + "\n"
         self.assertEqual(output, expected)
         self.assertEqual(json.loads(output)["text"], _FORGED_MEMORY_TEXT)
+
+
+class AuditToolsCliTests(unittest.TestCase):
+    """``lares audit tools --turn`` reads the tool_call journal."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "lares.db")
+        repo = SqliteRepository(self.path)
+        for turn, decision in ((1, "written"), (2, "rejected")):
+            repo.append_event(
+                {
+                    "type": "tool_call",
+                    "session_id": "conv_audit",
+                    "payload": {
+                        "tool": "write",
+                        "turn": turn,
+                        "decision": decision,
+                        "call_id": "call_%d" % turn,
+                        "argument_hash": "a" * 64,
+                        "latency_ms": 1.5,
+                        "memory_ids": ["mem_%d" % turn],
+                        "reason": "ok",
+                    },
+                    "created_at": 10.0 + turn,
+                }
+            )
+        repo.close()
+
+    def _run(self, argv):
+        buffer = io.StringIO()
+        with patch.dict(
+            os.environ, {"LARES_DATABASE_URL": "sqlite:///" + self.path}, clear=False
+        ), contextlib.redirect_stdout(buffer):
+            code = cli.main(argv)
+        return code, buffer.getvalue()
+
+    def test_lists_only_the_requested_turn(self):
+        code, output = self._run(["audit", "tools", "--turn", "conv_audit:1"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("call_1", output)
+        self.assertIn("mem_1", output)
+        self.assertIn("a" * 16, output)
+        self.assertNotIn("call_2", output)
+
+    def test_json_reports_the_hash_and_decision(self):
+        code, output = self._run(
+            ["audit", "tools", "--turn", "conv_audit:2", "--json"]
+        )
+        self.assertEqual(code, 0, output)
+        call = json.loads(output)["calls"][0]
+        self.assertEqual((call["decision"], call["call_id"]), ("rejected", "call_2"))
+        self.assertEqual(call["argument_hash"], "a" * 64)
+
+    def test_a_malformed_turn_exits_2(self):
+        code, _ = self._run(["audit", "tools", "--turn", "nope"])
+        self.assertEqual(code, 2)
