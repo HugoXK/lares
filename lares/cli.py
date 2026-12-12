@@ -2712,6 +2712,18 @@ def _subparser(parser: argparse.ArgumentParser, *names: str) -> argparse.Argumen
     return current
 
 
+def _timezone_arg(value: str) -> str:
+    """argparse type: reject an unknown IANA name with exit code 2."""
+
+    from .scheduler import UnknownTimezone, resolve_timezone
+
+    try:
+        resolve_timezone(value)
+    except UnknownTimezone as error:
+        raise argparse.ArgumentTypeError(str(error))
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the real ``lares`` argument parser.
 
@@ -2904,6 +2916,12 @@ def build_parser() -> argparse.ArgumentParser:
     schedule_parser.add_argument("--quiet-start", type=int, default=22)
     schedule_parser.add_argument("--quiet-end", type=int, default=8)
     schedule_parser.add_argument("--tz-offset", type=float, default=0.0)
+    schedule_parser.add_argument(
+        "--timezone",
+        type=_timezone_arg,
+        default=None,
+        help="IANA zone for quiet hours; it wins over --tz-offset",
+    )
     schedule_parser.add_argument(
         "--lease-ttl",
         type=float,
@@ -3669,6 +3687,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_idle=args.min_idle,
             quiet=(args.quiet_start, args.quiet_end),
             tz_offset_hours=args.tz_offset,
+            timezone=args.timezone,
         )
         lease_ttl = (
             args.lease_ttl
