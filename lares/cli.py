@@ -2529,6 +2529,61 @@ def _audit_memory(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_media(args: argparse.Namespace) -> int:
+    """Reconstruct one asset's path: upload -> scan -> reviewer decision."""
+
+    from .config import Config
+    from .factory import build_repository
+
+    repository = build_repository(Config.from_env())
+    try:
+        asset = repository.get_media_asset(args.asset, args.tenant)
+        events = repository.list_events(limit=5000)
+    finally:
+        repository.close()
+    if asset is None:
+        if args.json:
+            print(json.dumps({"asset_id": args.asset, "found": False}))
+        else:
+            print(f"asset       {args.asset}")
+            print("found       no")
+        return 1
+    chain = [
+        event
+        for event in events
+        if str((event.get("payload") or {}).get("asset_id") or "") == args.asset
+    ]
+    chain.sort(key=lambda event: float(event.get("created_at") or 0.0))
+    if args.json:
+        visible = {key: value for key, value in asset.items() if key != "content"}
+        print(json.dumps({"asset": visible, "events": chain}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"asset       {asset['id']}")
+    print(f"tenant      {asset['tenant_id']}")
+    print(f"uploader    {asset['user_id'] or '-'}")
+    print(f"state       {asset['state']}")
+    print(f"mime        {asset['mime']} ({asset['size']} bytes)")
+    print(f"sha256      {asset['sha256']}")
+    print(f"created     {int(asset['created_at'])}")
+    print(f"decided     {int(asset['decided_at']) if asset['decided_at'] else '-'}")
+    print(f"retention   {int(asset['retention_until'])}")
+    print(f"events      {len(chain)}")
+    for event in chain:
+        payload = event.get("payload") or {}
+        print(
+            "{}  {:<16} state={} decision={} decision_id={} reviewer={} note={}".format(
+                int(event.get("created_at") or 0),
+                event.get("type"),
+                payload.get("state") or "-",
+                payload.get("decision") or "-",
+                payload.get("decision_id") or "-",
+                payload.get("reviewer") or "-",
+                payload.get("note") or "-",
+            )
+        )
+    return 0
+
+
 def _backup(args: argparse.Namespace) -> int:
     """Take one consistent snapshot, or prove that one restores."""
 
@@ -3374,6 +3429,13 @@ def build_parser() -> argparse.ArgumentParser:
     audit_memory_parser.add_argument("--limit", type=int, default=200)
     audit_memory_parser.add_argument("--json", action="store_true")
 
+    audit_media_parser = audit_sub.add_parser(
+        "media", help="one asset's upload, scan, and reviewer decision chain"
+    )
+    audit_media_parser.add_argument("--asset", required=True)
+    audit_media_parser.add_argument("--tenant", default="default")
+    audit_media_parser.add_argument("--json", action="store_true")
+
 
 
     audit_decisions_parser = audit_sub.add_parser(
@@ -4021,6 +4083,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "memory":
             return _audit_memory(args)
+
+        if args.action == "media":
+            return _audit_media(args)
 
         _subparser(parser, "audit").print_help()
         return 2
