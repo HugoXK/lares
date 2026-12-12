@@ -159,6 +159,7 @@ from .memory import (
 from .observability import (
     AUDIT_LATENCY_BUCKETS,
     RETRIEVAL_LATENCY_BUCKETS,
+    TTFT_BUCKETS,
     Metrics,
     critical_event,
     new_request_id,
@@ -4417,9 +4418,10 @@ class App:
                 for delta in stream:
                     if first_delta:
                         first_delta = False
-                        self.metrics.observe(
+                        self.metrics.histogram(
                             "lares_stream_ttft_seconds",
                             time.monotonic() - started,
+                            TTFT_BUCKETS,
                             labels={"engine": engine},
                         )
                     parts.append(delta)
