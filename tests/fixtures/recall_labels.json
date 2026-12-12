@@ -1,0 +1,34 @@
+{
+  "version": 1, "k": 4,
+  "thresholds": {"max_candidates_scored_increase": 0, "max_p95_ms": 250.0, "max_recall_drop": 0.02},
+  "memories": [
+    {"id": "tea", "importance": 0.8, "kind": "preference", "text": "The user drinks jasmine tea every evening after dinner.", "why": "the evening drink"},
+    {"id": "coffee", "importance": 0.7, "kind": "preference", "text": "The user dislikes coffee because it makes them jittery.", "why": "the contrast to tea"},
+    {"id": "kettle", "importance": 0.5, "kind": "fact", "text": "The user keeps a cast-iron kettle on the stove.", "why": "the object used to make the drink"},
+    {"id": "miso", "importance": 0.9, "kind": "relationship", "text": "Miso is the user's elderly grey tabby cat, who sleeps by the radiator.", "why": "the cat's identity"},
+    {"id": "miso-food", "importance": 0.6, "kind": "fact", "text": "Miso eats wet salmon food twice a day.", "why": "the cat's routine"},
+    {"id": "gallery", "importance": 0.8, "kind": "promise", "text": "The user promised to visit the new gallery on Saturday with their sister.", "why": "the promise"},
+    {"id": "sister", "importance": 0.7, "kind": "relationship", "text": "The user's sister is named Wen and lives in Hangzhou.", "why": "the person in the promise"},
+    {"id": "sleep", "importance": 0.6, "kind": "fact", "text": "The user goes to bed around eleven and reads before sleeping.", "why": "the normal sleep habit"},
+    {"id": "insomnia", "importance": 0.7, "kind": "event", "text": "Last week the user had trouble sleeping because of a deadline.", "why": "the recent exception"},
+    {"id": "deadline", "importance": 0.8, "kind": "event", "text": "The user's project deadline is on the twenty-eighth.", "why": "the cause of the lost sleep"},
+    {"id": "cake", "importance": 0.6, "kind": "preference", "text": "The user prefers lemon cake over chocolate.", "why": "the cake preference"},
+    {"id": "birthday", "importance": 0.7, "kind": "event", "text": "The user's birthday is in early March.", "why": "when cake would matter"},
+    {"id": "scarf", "importance": 0.6, "kind": "event", "text": "The user is knitting a blue scarf for winter.", "why": "the knitting project"},
+    {"id": "mother", "importance": 0.6, "kind": "relationship", "text": "The user's mother taught them to knit.", "why": "who taught the knitting"},
+    {"id": "library", "importance": 0.5, "kind": "fact", "text": "The user studies at the quiet library on Wednesdays.", "why": "where the user studies"},
+    {"id": "plant", "importance": 0.4, "kind": "fact", "text": "The user keeps a rosemary plant on the kitchen windowsill.", "why": "what is on the windowsill"}
+  ],
+  "queries": [
+    {"expected": ["tea", "kettle"], "id": "evening-drink", "text": "What does the user drink in the evening?", "why": "the drink and the kettle used for it"},
+    {"expected": ["miso", "miso-food"], "id": "miso-identity", "text": "Tell me about Miso.", "why": "the cat and the cat's routine"},
+    {"expected": ["gallery", "sister"], "id": "sister-promise", "text": "What did the user promise their sister?", "why": "the promise and the person it was made to"},
+    {"expected": ["sleep", "insomnia"], "id": "sleep-habit", "text": "How does the user sleep?", "why": "the habit and the recent interruption"},
+    {"expected": ["deadline", "insomnia"], "id": "deadline", "text": "When is the deadline for the user's project?", "why": "the date and the memory that names its cost"},
+    {"expected": ["cake"], "id": "cake", "text": "Which cake does the user like?", "why": "the cake preference"},
+    {"expected": ["scarf", "mother"], "id": "knitting", "text": "What is the user knitting, and who taught them?", "why": "the project and who taught it"},
+    {"expected": ["library"], "id": "study-place", "text": "Where does the user study?", "why": "the quiet place, not the noisy alternative"},
+    {"expected": ["coffee"], "id": "coffee", "text": "Does the user like coffee?", "why": "the dislike on its own; tea is a contrast, not a neighbour of this question"},
+    {"expected": ["plant"], "id": "windowsill", "text": "What is on the kitchen windowsill?", "why": "the rosemary plant"}
+  ]
+}
