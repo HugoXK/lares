@@ -1942,6 +1942,17 @@ transactions, and moderation logs, while erase also clears embeddings, events,
 proactive records, blocks, subscriptions, idempotency keys, and outbox rows;
 #120 (slice G4) converges export and erase onto one inventory.
 
+`lar_state` was audited for the DSAR inventory in #611. The persisted payload
+is exactly `lar_id, mood, energy, affinity, last_interaction_at, last_tick_at,
+pending`; no key names a user. The audit classifies `lar_id`, `mood`, `energy`
+and `last_tick_at` as not user-derived, `affinity` and `last_interaction_at` as
+user-derived (interaction sentiment and timing), and `pending` as unknown
+(free text, today only `life-event:<epoch>` stamps). Seeded rows carry no
+user-id or email shape, and `tests/test_dsar_lar_state_audit.py` fails if
+`LarState` grows an unclassified key or if a positive control goes undetected.
+Whether the table stays exempt or moves into erase is still open in #120 G3;
+this audit changes no behaviour.
+
 On Postgres (#118) the `erased` payload has an `outbox` key (an
 integer) alongside the keys it already returned. Erase deletes the subject's
 `outbox` rows and the matching `outbox_consumers` offsets in the same
