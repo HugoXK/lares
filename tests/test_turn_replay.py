@@ -13,10 +13,15 @@ from lares import cli
 from lares.repository import SqliteRepository
 from lares.service import App
 from lares.turn_replay import (
+    EXIT_DIFFERENT,
     EXIT_UNUSABLE,
+    TurnRefError,
+    diff_report,
     integrity,
+    parse_turn_ref,
     prompt_messages,
     record_report,
+    render_diff,
     render_record,
 )
 
@@ -80,6 +85,39 @@ class TurnRecordViewTests(unittest.TestCase):
         self.assertEqual(payload["record"]["conversation_id"], "conv_1")
         self.assertTrue(payload["integrity"]["ok"])
         self.assertEqual(payload["messages"][0]["content"], "hello")
+
+
+class TurnDiffTests(unittest.TestCase):
+    def test_parse_turn_ref_rejects_a_missing_or_non_positive_turn(self):
+        self.assertEqual(parse_turn_ref("conv:3"), ("conv", 3))
+        for value in ("conv", "conv:0", "conv:x", ":2"):
+            with self.subTest(value=value), self.assertRaises(TurnRefError):
+                parse_turn_ref(value)
+
+    def test_a_changed_prompt_names_the_first_message(self):
+        changed = _record(
+            prompt_text='[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"}]'
+        )
+        report = diff_report(_record(), changed)
+        self.assertEqual(report["changed"], ["prompt"])
+        section = report["sections"][1]
+        self.assertEqual(section["first_difference"], 1)
+        self.assertIn("messages 1 -> 2", render_diff(report))
+
+    def test_a_retrieval_reorder_is_reported_as_reordered(self):
+        changed = _record(retrieval=[{"memory_id": "mem_2"}, {"memory_id": "mem_1"}])
+        report = diff_report(_record(retrieval=[{"memory_id": "mem_1"}, {"memory_id": "mem_2"}]), changed)
+        section = report["sections"][2]
+        self.assertTrue(section["changed"])
+        self.assertTrue(section["reordered"])
+
+    def test_params_and_output_report_their_exact_delta(self):
+        before = _record()
+        after = _record(params={"model": "other"}, output_text="no")
+        report = diff_report(before, after)
+        self.assertEqual(report["changed"], ["params", "output"])
+        self.assertIn("params      changed  keys model", render_diff(report))
+        self.assertIn("first difference at offset 0", render_diff(report))
 
 
 class ReplayShowCliTests(unittest.TestCase):
@@ -162,6 +200,50 @@ class ReplayShowCliTests(unittest.TestCase):
         )
         self.assertEqual(code, 2)
         self.assertIn("turn not found", self.errors)
+
+    def test_diff_reports_an_identical_turn(self):
+        ref = "{}:1".format(self.conversation_id)
+        code, output = self._run(["replay", "diff", ref, ref])
+        self.assertEqual(code, 0, self.errors)
+        self.assertIn("result      identical", output)
+
+    def test_diff_reports_a_persona_only_change(self):
+        repository = SqliteRepository(self.path)
+        try:
+            clone = dict(repository.get_turn_record(self.conversation_id, 1))
+            clone["conversation_id"] = "conv_clone"
+            clone["persona_version"] = "v2"
+            repository.save_turn_record(clone)
+        finally:
+            repository.close()
+        code, output = self._run(
+            [
+                "replay",
+                "diff",
+                "{}:1".format(self.conversation_id),
+                "conv_clone:1",
+            ]
+        )
+        self.assertEqual(code, EXIT_DIFFERENT, self.errors)
+        self.assertIn("result      different (persona)", output)
+
+    def test_diff_missing_and_malformed_refs_exit_2(self):
+        code, _output = self._run(
+            ["replay", "diff", "{}:99".format(self.conversation_id), "{}:1".format(self.conversation_id)]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("turn not found", self.errors)
+        code, _output = self._run(["replay", "diff", "missing", "also-missing"])
+        self.assertEqual(code, 2)
+        self.assertIn("CONVERSATION_ID:TURN", self.errors)
+
+    def test_diff_refuses_a_tampered_record(self):
+        self._tamper('[{"role":"user","content":"edited"}]')
+        ref = "{}:1".format(self.conversation_id)
+        code, output = self._run(["replay", "diff", ref, ref])
+        self.assertEqual(code, EXIT_UNUSABLE)
+        self.assertIn("identical", output)
+        self.assertIn("stored hashes do not match", self.errors)
 
     def test_replay_without_a_target_exits_2(self):
         code, _output = self._run(["replay"])
