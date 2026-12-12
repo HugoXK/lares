@@ -234,6 +234,56 @@ A single request never holds two connections: inside `transaction()` the thread
 pins one connection and every helper reuses it, so `LARES_PG_POOL_SIZE=1` still
 works (it is what the tests use).
 
+## Kubernetes (Helm)
+
+`deploy/helm/lares` runs the API Deployment, a worker Deployment
+(`lares worker --interval`), and a migration Job. It never renders a Secret:
+you create one and pass its name.
+
+```bash
+kubectl create secret generic lares-secrets \
+  --from-literal=database-url='postgresql://lares:...' \
+  --from-literal=auth-secret="$(openssl rand -hex 32)"
+helm upgrade --install lares deploy/helm/lares \
+  --set existingSecret=lares-secrets \
+  --set image.tag=0.1.0
+kubectl rollout status deployment/lares-api
+```
+
+Values that must be set or reviewed:
+
+| Value | Default | Meaning |
+| --- | --- | --- |
+| `existingSecret` | `lares-secrets` | Secret holding the database URL and auth key; blanking it fails the render |
+| `existingSecretKeys.databaseUrl` | `database-url` | key for `LARES_DATABASE_URL` |
+| `existingSecretKeys.authSecret` | `auth-secret` | key for `LARES_AUTH_SECRET` |
+| `existingSecretKeys.modelApiKey` | empty | set to a key name to inject `LARES_MODEL_API_KEY` |
+| `image.repository` / `image.tag` / `image.digest` | `ghcr.io/hugoxk/lares` / chart appVersion / empty | a digest wins over the tag |
+| `api.replicas` / `worker.replicas` | `2` / `1` | workload sizes |
+| `service.port` / `service.targetPort` | `80` / `8787` | Service port and container port |
+| `probes.*.path` | `/health`, `/ready` | liveness/readiness/startup paths; blanking one fails the render |
+
+The liveness probe is `/health`, readiness and startup are `/ready`; the
+startup `failureThreshold` is 60 so a slow first migration does not restart the
+pod. The PDB keeps `podDisruptionBudget.minAvailable` API pods during a drain.
+The migration Job runs before install/upgrade (`helm.sh/hook`), has
+`backoffLimit: 0` and a stable name (`<release>-migrate`), and is deleted on
+success, so a second run is not blocked by a finished job.
+
+Upgrade with the same Secret and a new tag, then roll back the release if the
+workload does not become ready:
+
+```bash
+helm upgrade lares deploy/helm/lares --reuse-values --set image.tag=0.1.1
+helm rollback lares 1
+```
+
+The chart sets `runAsNonRoot`, a read-only root filesystem, and drops all
+capabilities; a `/tmp` emptyDir is mounted for the interpreter. The CI `helm`
+job pins helm and kubeconform, runs `helm lint --strict`, renders defaults and
+an existing secret, validates the output with `kubeconform -strict`, and runs
+`tests/test_helm_chart.py`.
+
 ## Binding
 
 The bind host resolves as **`--host` > `LARES_HOST` > `127.0.0.1`**. `--host`

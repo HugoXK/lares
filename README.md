@@ -826,6 +826,27 @@ Report a vulnerability privately — please do not open a public issue. See
 - **Capacity smoke**: `make load` reports rps and p50/p95/p99 with no third-party
   client. Disable the rate limit for capacity runs.
 
+### Kubernetes (Helm)
+
+The chart runs the API, a worker, and a migration hook against an existing
+Secret; it never templates secret values.
+
+```bash
+kubectl create secret generic lares-secrets \
+  --from-literal=database-url='postgresql://lares:...' \
+  --from-literal=auth-secret="$(openssl rand -hex 32)"
+helm upgrade --install lares deploy/helm/lares \
+  --set image.tag=0.1.0 \
+  --set existingSecret=lares-secrets
+```
+
+`existingSecretKeys` maps `databaseUrl`, `authSecret`, and an optional
+`modelApiKey` to key names in that Secret. The migration Job is a
+`pre-install,pre-upgrade` hook with `backoffLimit: 0`, so a failed migration
+stops the rollout instead of retrying over a half-applied schema. Probes,
+PDB, and upgrade/rollback are documented in
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md#kubernetes-helm).
+
 Full configuration, runbook, and scaling notes:
 [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 
