@@ -16,7 +16,7 @@ name: Merge gate fence
 # A head that does not touch the gate gets one `FENCE OK` line and no status:
 # on every ordinary pull request this workflow is invisible.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
