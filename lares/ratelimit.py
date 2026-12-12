@@ -20,6 +20,53 @@ import threading
 import time
 from collections import OrderedDict
 from typing import Callable, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+PROBE_PATHS = frozenset(
+    {
+        "/health",
+        "/ready",
+        "/metrics",
+        "/v1/health",
+        "/v1/ready",
+        "/v1/metrics",
+    }
+)
+READ_COST = 1.0
+WRITE_COST = 4.0
+STREAM_COST = 6.0
+
+
+def route_cost(method: str, path: str) -> float:
+    """Charge a route for what it costs, not one flat unit per call (#520).
+
+    Probes are free so a liveness check can never be refused for rate. A
+    streaming completion costs more than the buffered call because it holds a
+    worker and a provider stream open. Unmatched paths keep the historical
+    cost of one, so no route becomes accidentally free.
+    """
+
+    parsed = urlparse(path or "")
+    verb = str(method or "").upper()
+    segments = [part for part in parsed.path.split("/") if part]
+    if verb in ("GET", "HEAD"):
+        return 0.0 if parsed.path in PROBE_PATHS else READ_COST
+    if verb == "POST":
+        stream = parse_qs(parsed.query).get("stream", ["0"])[0].lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        is_message = (
+            len(segments) == 4
+            and segments[0] == "v1"
+            and segments[1] == "conversations"
+            and segments[3] == "messages"
+        )
+        is_chat = segments == ["v1", "chat", "completions"]
+        if is_message or is_chat:
+            return STREAM_COST if stream else WRITE_COST
+    return READ_COST
 
 
 def bucket_key(key: str) -> str:
@@ -249,15 +296,20 @@ class RateLimiter:
             else InMemoryRateLimitStore(max_keys=self.max_keys)
         )
 
-    def allow(self, key: str) -> Tuple[bool, float]:
-        """Return ``(allowed, retry_after_seconds)``."""
+    def allow(self, key: str, cost: float = 1.0) -> Tuple[bool, float]:
+        """Return ``(allowed, retry_after_seconds)`` for one route's ``cost``.
 
-        if self.rate_per_minute <= 0:
+        A zero-cost route bypasses the store entirely: probes must never be
+        refused because a background client spent the window.
+        """
+
+        cost = max(0.0, float(cost))
+        if self.rate_per_minute <= 0 or cost == 0.0:
             return True, 0.0
         store = self.store if self.store is not None else self._memory
         return store.take(
             bucket_key(key),
-            1.0,
+            cost,
             self.rate_per_second,
             float(self.burst),
             self.clock(),
