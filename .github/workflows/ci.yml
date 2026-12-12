@@ -42,6 +42,10 @@ jobs:
       # green locally and absent here (or the other way round).
       - name: Judge calibration floor
         run: make bench-calibrate
+      # #623: recall@k, latency, and scan cost against human labels. The run is
+      # deterministic, so a failure is a retrieval regression.
+      - name: Retrieval recall gate
+        run: make bench-recall
 
   lint:
     name: lint

@@ -5,6 +5,13 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Retrieval has a recall gate (#623)**: `make bench-recall` scores the
+  retrieval path against a checked-in world of human-labelled neighbours and
+  reports `recall@k`, p50/p95 latency, and the candidates scanned. A pinned
+  baseline fails the build on a recall drop beyond `0.02`, a p95 above `250ms`,
+  or extra scanning; the fixture digest refuses a stale baseline after a label
+  edit. The fixture is deterministic (hash embedder, frozen instant), so CI
+  measures retrieval, not the machine.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,

@@ -377,6 +377,37 @@ def bench(args: Optional[argparse.Namespace] = None) -> int:
         return 0 if report["passed"] else 1
 
     mode = getattr(args, "mode", None)
+    if mode == "recall":
+        import json
+
+        from .recallbench import (
+            DEFAULT_LABELS,
+            format_recall,
+            run_recall,
+            write_baseline,
+        )
+
+        labels_path = getattr(args, "labels", None) or DEFAULT_LABELS
+        target = getattr(args, "write_baseline", None)
+        try:
+            report = run_recall(
+                labels_path,
+                None if target else getattr(args, "baseline", None),
+                repeats=getattr(args, "repeats", 7),
+            )
+            if target:
+                write_baseline(report, target)
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(format_recall(report))
+            if target:
+                print("baseline  written to " + target)
+        return 0 if report.get("passed") else 1
+
     if mode == "gate":
         import json
 
@@ -2807,7 +2838,15 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument(
         "mode",
         nargs="?",
-        choices=["calibrate", "all", "verify", "leaderboard", "gate", "security"],
+        choices=[
+            "calibrate",
+            "all",
+            "verify",
+            "leaderboard",
+            "gate",
+            "security",
+            "recall",
+        ],
         default=None,
     )
     bench_parser.add_argument(
@@ -2823,6 +2862,23 @@ def build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("report", nargs="?", default=None)
     bench_parser.add_argument("--baseline", default=None)
     bench_parser.add_argument("--current", default=None)
+    bench_parser.add_argument(
+        "--labels",
+        default=None,
+        help="recall: labelled-neighbour fixture (default: tests/fixtures/recall_labels.json)",
+    )
+    bench_parser.add_argument(
+        "--repeats",
+        type=int,
+        default=7,
+        help="recall: timed repetitions per query (default: 7)",
+    )
+    bench_parser.add_argument(
+        "--write-baseline",
+        default=None,
+        metavar="PATH",
+        help="recall: write the current measurement as the pinned baseline",
+    )
     bench_parser.add_argument(
         "--suite",
         choices=["adversarial", "multilingual", "long-horizon", "memory", "controls"],

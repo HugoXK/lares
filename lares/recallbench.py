@@ -254,3 +254,29 @@ def run_recall(
         "passed": not failures,
     }
 
+
+
+def format_recall(report: Dict[str, Any]) -> str:
+    lines = [
+        "recall@%d  %.3f  %d queries  %d memories"
+        % (report["k"], report["recall"], report["queries"], report["memories"]),
+        "latency   p50 %.2fms  p95 %.2fms" % (report["p50_ms"], report["p95_ms"]),
+        "cost      %d candidates, %d embedding calls"
+        % (report["candidates_scored_total"], report["embedding_calls_total"]),
+    ]
+    baseline = report.get("baseline")
+    if baseline:
+        lines.append(
+            "baseline  recall %.3f  p95 %.2fms  %d candidates"
+            % (
+                baseline.get("recall") or 0.0,
+                baseline.get("p95_ms") or 0.0,
+                baseline.get("candidates_scored_total") or 0,
+            )
+        )
+    misses = [row["id"] for row in report["results"] if row["recall"] < 1.0]
+    if baseline and misses:
+        lines.append("misses    " + ", ".join(misses))
+    for failure in report.get("failures") or []:
+        lines.append("FAIL      " + failure)
+    return "\n".join(lines)

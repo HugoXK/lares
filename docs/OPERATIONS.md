@@ -858,6 +858,32 @@ Rollback is the index alone: `DROP INDEX CONCURRENTLY
 idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`) and stop passing `--index`.
 Vectors, reads, and the other model's rows are untouched.
 
+### Retrieval recall gate (P14b-3)
+
+A fast vector store can still be wrong. `make bench-recall` (the same command
+CI runs) scores the retrieval path against `tests/fixtures/recall_labels.json`,
+a small household world whose neighbours were labelled by a person, not by the
+retriever:
+
+```bash
+make bench-recall
+lares bench recall --baseline benchmarks/recall-baseline.json --json
+```
+
+It reports `recall@k`, p50/p95 latency for one query, and the work done
+(`candidates_scored_total`, `embedding_calls_total`), then compares them with
+`benchmarks/recall-baseline.json`. The gate fails when recall drops by more than
+`0.02`, when p95 exceeds `250ms`, or when a query scans more candidates than the
+baseline; the ceilings live in the fixture. The fixture runs the deterministic
+hash embedder at one frozen instant, so a rerun is byte-identical on any
+machine: a failure is a retrieval change, not CI noise.
+
+A label edit changes the fixture digest, and an old baseline is refused instead
+of being compared against a different question. Regenerate deliberately with
+`lares bench recall --write-baseline benchmarks/recall-baseline.json`, and commit
+the fixture, baseline, and code change together so the reviewer can see what
+moved.
+
 The chat path is synchronous in the reference. Production should stream tokens
 from the provider and keep memory extraction asynchronous.
 

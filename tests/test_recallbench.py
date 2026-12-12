@@ -1,10 +1,13 @@
 """#623 P14b-3a: retrieval is measured against human labels, not the clock."""
 
+import contextlib
+import io
 import json
 import os
 import tempfile
 import unittest
 
+from lares import cli
 from lares.recallbench import (
     DEFAULT_LABELS,
     compare,
@@ -94,3 +97,57 @@ class RecallGateTests(unittest.TestCase):
                 json.dump(baseline, handle)
             failed = run_recall(DEFAULT_LABELS, path, repeats=1)
         self.assertIn("candidates scored", failed["failures"][0])
+
+
+class RecallCliTests(unittest.TestCase):
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_bench_recall_passes_against_the_committed_baseline(self):
+        code, output, errors = self._run(
+            ["bench", "recall", "--baseline", "benchmarks/recall-baseline.json", "--json"]
+        )
+        self.assertEqual(code, 0, errors or output)
+        report = json.loads(output)
+        self.assertTrue(report["passed"])
+        self.assertEqual((report["k"], report["queries"]), (4, 10))
+
+    def test_a_written_baseline_is_then_gated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "baseline.json")
+            code, output, errors = self._run(
+                ["bench", "recall", "--write-baseline", path, "--repeats", "1"]
+            )
+            self.assertEqual(code, 0, errors or output)
+            self.assertIn("baseline  written to", output)
+            code, output, errors = self._run(
+                ["bench", "recall", "--baseline", path, "--repeats", "1"]
+            )
+        self.assertEqual(code, 0, errors or output)
+
+    def test_a_regression_exits_one_and_a_missing_fixture_exits_two(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "baseline.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "fixture_sha256": load_labels(DEFAULT_LABELS)["_digest"],
+                        "recall": 1.0,
+                        "p95_ms": 5000.0,
+                        "candidates_scored_total": 0,
+                    },
+                    handle,
+                )
+            code, output, _ = self._run(
+                ["bench", "recall", "--baseline", path, "--repeats", "1"]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL", output)
+        code, _, errors = self._run(
+            ["bench", "recall", "--labels", "/no/such/labels.json"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("No such file", errors)
