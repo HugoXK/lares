@@ -1478,7 +1478,7 @@ def _webhooks(args: argparse.Namespace) -> int:
 
 
 def _replay_turn(args: argparse.Namespace) -> int:
-    """Read-only ``replay show`` and ``replay diff`` over stored turn records."""
+    """Read-only ``replay show``/``diff`` and explicit ``replay run``."""
 
     from .config import Config
     from .factory import build_repository
@@ -1486,14 +1486,18 @@ def _replay_turn(args: argparse.Namespace) -> int:
         EXIT_DIFFERENT,
         EXIT_OK,
         EXIT_UNUSABLE,
+        ReplayRunError,
         TurnRefError,
         diff_report,
         parse_turn_ref,
         record_report,
         render_diff,
         render_record,
+        render_run,
+        run_turn_replay,
     )
 
+    config = Config.from_env()
     if getattr(args, "fixtures", None):
         print(
             "error: --fixtures cannot be combined with a replay subcommand",
@@ -1501,7 +1505,7 @@ def _replay_turn(args: argparse.Namespace) -> int:
         )
         return 2
     try:
-        repository = build_repository(Config.from_env())
+        repository = build_repository(config)
     except Exception as error:  # noqa: BLE001 - CLI reports, never raises
         print("error: " + str(error), file=sys.stderr)
         return 2
@@ -1527,6 +1531,23 @@ def _replay_turn(args: argparse.Namespace) -> int:
                 )
                 return EXIT_UNUSABLE
             return EXIT_OK
+
+        if args.action == "run":
+            try:
+                report = run_turn_replay(
+                    repository,
+                    args.conversation_id,
+                    int(args.turn),
+                    tenant_id=args.tenant,
+                    commit=args.commit,
+                    budget_tokens=config.context_budget_tokens,
+                )
+            except ReplayRunError as error:
+                print("error: " + str(error), file=sys.stderr)
+                return 2
+            print(render_run(report, as_json=args.json))
+            exact = report["prompt_matches"] and report["output_matches"]
+            return EXIT_OK if exact else EXIT_DIFFERENT
 
         try:
             left_ref = parse_turn_ref(args.left)
@@ -3720,6 +3741,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="tenant whose turns to read (default: default)",
     )
     replay_diff_parser.add_argument("--json", action="store_true")
+    replay_run_parser = replay_sub.add_parser(
+        "run", help="re-run one stored turn (stub by default, read-only)"
+    )
+    replay_run_parser.add_argument("conversation_id")
+    replay_run_parser.add_argument("turn", type=int)
+    replay_mode = replay_run_parser.add_mutually_exclusive_group()
+    replay_mode.add_argument("--dry-run", action="store_true")
+    replay_mode.add_argument(
+        "--commit", action="store_true", help="the only path that writes"
+    )
+    replay_run_parser.add_argument(
+        "--tenant",
+        default="default",
+        help="tenant whose turn to read (default: default)",
+    )
+    replay_run_parser.add_argument("--json", action="store_true")
 
     return parser
 
@@ -3738,7 +3775,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _replay_turn(args)
         if not args.fixtures:
             print(
-                "error: replay needs --fixtures or a subcommand (show, diff)",
+                "error: replay needs --fixtures or a subcommand (show, diff, run)",
                 file=sys.stderr,
             )
             return 2

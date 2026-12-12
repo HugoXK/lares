@@ -23,7 +23,9 @@ from lares.turn_replay import (
     record_report,
     render_diff,
     render_record,
+    run_turn_replay,
 )
+from tests.test_app import make_app
 
 
 def _record(**overrides):
@@ -118,6 +120,68 @@ class TurnDiffTests(unittest.TestCase):
         self.assertEqual(report["changed"], ["params", "output"])
         self.assertIn("params      changed  keys model", render_diff(report))
         self.assertIn("first difference at offset 0", render_diff(report))
+
+
+class ReplayRunTests(unittest.TestCase):
+    def setUp(self):
+        self.app, _character, self.conversation = make_app()
+        self.app.post_message(self.conversation["id"], {"text": "I prefer tea."})
+        self.app.post_message(self.conversation["id"], {"text": "What do I drink?"})
+        self.repo = self.app.repo
+
+    def _run(self, **kwargs):
+        return run_turn_replay(
+            self.repo, self.conversation["id"], 2, tenant_id="default", **kwargs
+        )
+
+    def test_stub_replay_reconstructs_the_prompt_and_output(self):
+        report = self._run()
+        self.assertTrue(report["prompt_matches"])
+        self.assertTrue(report["output_matches"])
+        self.assertEqual(report["missing_memories"], [])
+
+    def test_two_stub_replays_produce_identical_output_and_usage(self):
+        first = self._run()
+        second = self._run()
+        self.assertEqual(first["output"], second["output"])
+        self.assertEqual(first["usage"], second["usage"])
+
+    def test_default_replay_writes_nothing(self):
+        before = (
+            len(self.repo.list_messages(self.conversation["id"])),
+            len(self.repo.list_memories(tenant_id="default")),
+            len(self.repo.list_events(limit=1000)),
+            len(self.repo.list_jobs(limit=1000)),
+        )
+        self._run()
+        after = (
+            len(self.repo.list_messages(self.conversation["id"])),
+            len(self.repo.list_memories(tenant_id="default")),
+            len(self.repo.list_events(limit=1000)),
+            len(self.repo.list_jobs(limit=1000)),
+        )
+        self.assertEqual(before, after)
+
+    def test_commit_writes_one_event_with_the_turn_id(self):
+        before = len(self.repo.list_events(limit=1000))
+        report = self._run(commit=True)
+        events = self.repo.list_events(limit=1000)
+        self.assertEqual(len(events), before + 1)
+        self.assertEqual(events[0]["type"], "replay.committed")
+        self.assertEqual(
+            events[0]["payload"]["turn_id"], self.repo.get_turn_record(
+                self.conversation["id"], 2
+            )["id"]
+        )
+        self.assertEqual(report["event_id"], events[0]["id"])
+
+    def test_a_missing_relic_is_named_and_fails_the_prompt_check(self):
+        record = dict(self.repo.get_turn_record(self.conversation["id"], 2))
+        record["retrieval"] = [{"memory_id": "mem_missing"}]
+        self.repo.save_turn_record(record)
+        report = self._run()
+        self.assertEqual(report["missing_memories"], ["mem_missing"])
+        self.assertFalse(report["prompt_matches"])
 
 
 class ReplayShowCliTests(unittest.TestCase):
@@ -244,6 +308,35 @@ class ReplayShowCliTests(unittest.TestCase):
         self.assertEqual(code, EXIT_UNUSABLE)
         self.assertIn("identical", output)
         self.assertIn("stored hashes do not match", self.errors)
+
+    def test_run_stub_replays_the_turn(self):
+        code, output = self._run(["replay", "run", self.conversation_id, "1"])
+        self.assertEqual(code, 0, self.errors)
+        self.assertIn("prompt      match", output)
+        self.assertIn("output      match", output)
+
+    def test_run_json_carries_the_match_flags(self):
+        code, output = self._run(
+            ["replay", "run", self.conversation_id, "1", "--json"]
+        )
+        self.assertEqual(code, 0, self.errors)
+        payload = json.loads(output)
+        self.assertTrue(payload["prompt_matches"])
+        self.assertTrue(payload["output_matches"])
+        self.assertFalse(payload["committed"])
+
+    def test_run_commit_writes_the_event(self):
+        code, output = self._run(
+            ["replay", "run", self.conversation_id, "1", "--commit"]
+        )
+        self.assertEqual(code, 0, self.errors)
+        self.assertIn("event       evt_", output)
+        repository = SqliteRepository(self.path)
+        try:
+            events = repository.list_events(limit=10)
+        finally:
+            repository.close()
+        self.assertEqual(events[0]["type"], "replay.committed")
 
     def test_replay_without_a_target_exits_2(self):
         code, _output = self._run(["replay"])

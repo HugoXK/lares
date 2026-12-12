@@ -41,6 +41,16 @@ record.
   differing message or offset and the added/removed/reordered relics. A changed
   persona version stays in the persona section. Identical exits `0`,
   differences exit `1`, and a missing or tampered record exits `2`.
+- **A stored turn can be re-run in stub mode (#56)**:
+  `lares replay run <conversation_id> <turn>` rebuilds the turn from the live
+  conversation, character card and recalled relic ids, assembles the prompt
+  with the same context budget, and checks the reconstructed SHA-256 against
+  the stored prompt hash before running the deterministic gateway. It prints
+  the replayed output, usage, any missing relics, and prompt/output match
+  flags; an exact reproduction exits `0`, a difference exits `1`. The default
+  is read-only, pinned by a test that leaves messages, relics, events and jobs
+  unchanged. `--commit` is the only write path: it appends one
+  `replay.committed` event carrying the turn id and both hashes, never text.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
