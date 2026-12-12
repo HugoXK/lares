@@ -443,6 +443,9 @@ def encode_stream_frame_payload(payload: Any) -> str:
     return encoded
 
 
+_TRACE_SPANS_KIND = "trace_spans"
+
+
 def _normalize_turn_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
     """Validate one provenance row.
 
@@ -4623,6 +4626,7 @@ class SqliteRepository:
         *,
         apply_migrations: bool = True,
         read_only: Optional[bool] = None,
+        at_rest: Optional[Any] = None,
     ) -> None:
         # ``read_only`` defaults to the ``apply_migrations`` negation so every
         # existing non-migrating caller (``db plan``) keeps its read-only view
@@ -4634,6 +4638,10 @@ class SqliteRepository:
             raise ValueError("a migrating repository cannot be read-only")
         self.path = path
         self._lock = threading.RLock()
+        # ``None`` keeps plaintext spans for a store that never enabled sealing
+        # (and for the read-only admin commands); the factory passes the real
+        # seam when ``LARES_AT_REST=seal`` (P46b-2d).
+        self._at_rest = at_rest
         self._connection = sqlite3.connect(
             path, check_same_thread=False, timeout=5.0
         )
@@ -6307,7 +6315,41 @@ class SqliteRepository:
         return int(row["total"]) if row is not None else 0
 
     # -------------------------------------------------------------- provenance
+    def _trace_spans_json(self, value: Dict[str, Any]) -> str:
+        """Serialise spans, sealing the blob when at-rest mode is on.
+
+        The whole JSON string is sealed rather than one span at a time: the
+        merge reads a fully opened list, so the adapter keeps its by-id merge
+        and the stored column never contains readable attributes.
+        """
+
+        encoded = json.dumps(value["spans"], ensure_ascii=False)
+        if self._at_rest is None:
+            return encoded
+        return self._at_rest.seal(
+            str(value["tenant_id"]), _TRACE_SPANS_KIND, encoded
+        )
+
+    def _open_trace_spans(self, row: Any) -> Any:
+        raw = row["spans_json"]
+        if self._at_rest is not None and isinstance(raw, str):
+            return self._at_rest.open(
+                str(row["tenant_id"]), _TRACE_SPANS_KIND, raw
+            )
+        if (
+            self._at_rest is None
+            and isinstance(raw, str)
+            and not raw.lstrip().startswith(("[", "{"))
+        ):
+            # A sealed row read without the seam is a deployment mistake, not
+            # malformed JSON; say so instead of raising JSONDecodeError.
+            raise BadRequest(
+                "turn trace is sealed; configure LARES_AT_REST and the tenant key"
+            )
+        return raw
+
     def _turn_trace_row(self, row: Any) -> Dict[str, Any]:
+        raw = self._open_trace_spans(row)
         return {
             "turn_id": row["turn_id"],
             "tenant_id": row["tenant_id"],
@@ -6315,7 +6357,7 @@ class SqliteRepository:
             "conversation_id": row["conversation_id"],
             "turn": int(row["turn"]),
             "trace_id": row["trace_id"],
-            "spans": json.loads(row["spans_json"]),
+            "spans": json.loads(raw) if isinstance(raw, str) else raw,
             "prompt_hash": row["prompt_hash"],
             "prompt_preview": row["prompt_preview"],
             "status": row["status"],
@@ -6337,7 +6379,7 @@ class SqliteRepository:
                 value["conversation_id"],
                 value["turn"],
                 value["trace_id"],
-                json.dumps(value["spans"], ensure_ascii=False),
+                self._trace_spans_json(value),
                 value["prompt_hash"],
                 value["prompt_preview"],
                 value["status"],
@@ -6514,7 +6556,7 @@ class SqliteRepository:
                     value["conversation_id"],
                     value["turn"],
                     value["trace_id"],
-                    json.dumps(value["spans"], ensure_ascii=False),
+                    self._trace_spans_json(value),
                     value["prompt_hash"],
                     value["prompt_preview"],
                     value["status"],

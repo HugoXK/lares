@@ -25,6 +25,7 @@ from lares.atrest import (
 )
 from lares.config import Config
 from lares.crypto import AEAD_MAGIC, AesGcmCipher, CryptoError
+from lares.errors import BadRequest
 from lares.keyring import KEY_BYTES, Keyring
 from lares.observability import Metrics
 from lares.repository import InMemoryRepository, SqliteRepository
@@ -484,6 +485,146 @@ class SealedTraceTests(unittest.TestCase):
         self.assertEqual(
             traces.get_turn_trace("turn_1")["prompt_preview"], "durable"
         )
+
+
+class SealedTraceSpansTests(unittest.TestCase):
+    """Span attributes are sealed inside the adapter, so merge stays atomic."""
+
+    def setUp(self):
+        self.seam = AtRest(FakeCipher())
+        self.repo = SqliteRepository(":memory:", at_rest=self.seam)
+        self.addCleanup(self.repo.close)
+        self.repo.save_conversation(
+            {
+                "id": "conv_1",
+                "character_id": "lar_1",
+                "user_id": "u1",
+                "branch_id": "main",
+                "parent_id": None,
+                "turn": 1,
+                "created_at": 1.0,
+                "tenant_id": "acme",
+            }
+        )
+
+    def trace(self, spans=None, **overrides):
+        value = {
+            "turn_id": "turn_1",
+            "tenant_id": "acme",
+            "user_id": "u1",
+            "conversation_id": "conv_1",
+            "turn": 1,
+            "trace_id": "b" * 32,
+            "spans": spans
+            if spans is not None
+            else [
+                {
+                    "name": "retrieve",
+                    "span_id": "s1",
+                    "attributes": {"query.preview": "the secret plan"},
+                }
+            ],
+            "prompt_hash": "digest",
+            "prompt_preview": None,
+            "status": "ok",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        }
+        value.update(overrides)
+        return value
+
+    def raw_spans(self):
+        return self.repo._fetchone(
+            "SELECT spans_json FROM turn_traces WHERE turn_id = ?", ("turn_1",)
+        )["spans_json"]
+
+    def test_spans_are_sealed_in_the_column_and_open_on_read(self):
+        self.repo.save_turn_trace(self.trace())
+        stored = self.raw_spans()
+        self.assertTrue(stored.startswith(PREFIX))
+        self.assertNotIn("secret plan", stored)
+        opened = self.repo.get_turn_trace("turn_1", tenant_id="acme")
+        self.assertEqual(
+            opened["spans"][0]["attributes"]["query.preview"], "the secret plan"
+        )
+
+    def test_a_legacy_plaintext_row_still_opens(self):
+        self.repo.save_turn_trace(self.trace())
+        legacy = json.dumps(self.trace()["spans"])
+        self.repo._execute(
+            "UPDATE turn_traces SET spans_json = ? WHERE turn_id = ?",
+            (legacy, "turn_1"),
+        )
+        opened = self.repo.get_turn_trace("turn_1")
+        self.assertEqual(opened["spans"][0]["name"], "retrieve")
+
+    def test_merge_combines_spans_while_sealed(self):
+        self.repo.save_turn_trace(self.trace())
+        merged = self.repo.merge_turn_trace(
+            self.trace(
+                spans=[{"name": "extract", "span_id": "s2", "attributes": {}}]
+            )
+        )
+        self.assertEqual(
+            [span["name"] for span in merged["spans"]], ["retrieve", "extract"]
+        )
+        self.assertTrue(self.raw_spans().startswith(PREFIX))
+        self.assertEqual(
+            [span["name"] for span in self.repo.get_turn_trace("turn_1")["spans"]],
+            ["retrieve", "extract"],
+        )
+
+    def test_merge_if_conversation_exists_refuses_after_erase(self):
+        self.repo.hard_delete_user_data("u1")
+        self.assertIsNone(
+            self.repo.merge_turn_trace_if_conversation_exists(self.trace())
+        )
+        self.assertIsNone(self.repo.get_turn_trace("turn_1"))
+
+    def test_a_tampered_span_blob_fails_closed(self):
+        self.repo.save_turn_trace(self.trace())
+        stored = self.raw_spans()
+        self.repo._execute(
+            "UPDATE turn_traces SET spans_json = ? WHERE turn_id = ?",
+            (stored[:-2] + "ZZ", "turn_1"),
+        )
+        with self.assertRaises(CryptoError):
+            self.repo.get_turn_trace("turn_1")
+
+    def test_a_row_moved_to_another_tenant_cannot_be_opened(self):
+        self.repo.save_turn_trace(self.trace())
+        self.repo._execute(
+            "UPDATE turn_traces SET tenant_id = ? WHERE turn_id = ?",
+            ("globex", "turn_1"),
+        )
+        with self.assertRaises(CryptoError):
+            self.repo.get_turn_trace("turn_1")
+
+    def test_the_composed_wrappers_seal_preview_and_spans_together(self):
+        wrapped = SealedTraces(self.repo, self.seam)
+        wrapped.save_turn_trace(self.trace(prompt_preview="a quoted preview"))
+        stored = self.repo._fetchone(
+            "SELECT spans_json, prompt_preview FROM turn_traces "
+            "WHERE turn_id = ?",
+            ("turn_1",),
+        )
+        self.assertTrue(stored["spans_json"].startswith(PREFIX))
+        self.assertTrue(stored["prompt_preview"].startswith(PREFIX))
+        opened = wrapped.get_turn_trace("turn_1")
+        self.assertEqual(opened["prompt_preview"], "a quoted preview")
+        self.assertEqual(opened["spans"][0]["name"], "retrieve")
+
+    def test_the_kind_constants_stay_in_sync(self):
+        from lares import atrest, repository
+
+        self.assertEqual(atrest.TRACE_SPANS_KIND, repository._TRACE_SPANS_KIND)
+
+    def test_reading_a_sealed_row_without_the_seam_is_a_clear_error(self):
+        self.repo.save_turn_trace(self.trace())
+        self.repo._at_rest = None
+        with self.assertRaises(BadRequest) as caught:
+            self.repo.get_turn_trace("turn_1")
+        self.assertIn("sealed", str(caught.exception))
 
 
 class CompositionTests(unittest.TestCase):
