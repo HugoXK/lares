@@ -424,6 +424,10 @@ An `error` frame carries `code`, `message`, `partial`, `stored`, and `turn`.
 It is written after settlement, so a client that refreshes on it sees the
 stored turn rather than racing the finalisation; `stored: false` means the
 text could not be persisted. No `done` frame follows an `error`.
+While the provider is silent the server writes an SSE comment
+(`: keepalive`) about every 15 seconds. Comments carry no event or data and
+are ignored by EventSource and by the console; they exist so a proxy does not
+treat a slow first token as a dead connection.
 The reference gateway chunks the deterministic reply; a configured
 OpenAI-compatible provider streams real tokens.
 
