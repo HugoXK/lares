@@ -561,3 +561,19 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `--tenant`: tenant whose turn to read (default: default)
 - `--json`
 
+## lares replay bundle
+
+- `-h, --help`: show this help message and exit
+- `conversation_id`
+- `turn`
+- `--out`: target directory
+- `--tenant`
+- `--force`
+- `--json`
+
+## lares replay verify
+
+- `-h, --help`: show this help message and exit
+- `directory`
+- `--json`
+

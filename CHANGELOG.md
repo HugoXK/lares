@@ -57,6 +57,11 @@ record.
   served model, the captured token usage, and the diff against the stored
   output. Non-determinism is reported, never smoothed over. A provider failure
   exits `2` and writes no event.
+- **A turn can leave the system as a signed, redacted bundle (#56)**:
+  `lares replay bundle <conversation_id> <turn> --out <dir>` writes an
+  allowlisted `turn.json` (no user id, tenant or tool arguments), a manifest
+  with the payload hash and counts, and a detached HMAC-SHA256 signed with
+  `LARES_BUNDLE_SIGNING_KEY`; `lares replay verify <dir>` exits `2` on drift.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,

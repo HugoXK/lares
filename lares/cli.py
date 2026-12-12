@@ -1477,11 +1477,35 @@ def _webhooks(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_bundle(report: Dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    manifest, counts = report["manifest"], report["manifest"]["counts"]
+    print("turn        {}:{}".format(manifest["conversation_id"], manifest["turn"]))
+    print(
+        "payload     {} bytes  sha256 {}  redacted {}  truncated {}".format(
+            manifest["turn_bytes"], manifest["turn_sha256"][:16],
+            "yes" if manifest["redacted"] else "no",
+            ", ".join(name for name, cut in manifest["truncated"].items() if cut)
+            or "none",
+        )
+    )
+    print(
+        "counts      {} messages  {} prompt chars  {} output chars  {} relics".format(
+            counts["messages"], counts["prompt_chars"],
+            counts["output_chars"], counts["retrieval"],
+        )
+    )
+    print("signature   ok")
+
+
 def _replay_turn(args: argparse.Namespace) -> int:
     """Read-only ``replay show``/``diff`` and explicit ``replay run``."""
 
     from .config import Config
     from .factory import build_repository
+    from .turn_bundle import BundleError, load_key, verify_bundle, write_bundle
     from .turn_replay import (
         EXIT_DIFFERENT,
         EXIT_OK,
@@ -1489,6 +1513,7 @@ def _replay_turn(args: argparse.Namespace) -> int:
         ReplayRunError,
         TurnRefError,
         diff_report,
+        integrity,
         parse_turn_ref,
         record_report,
         render_diff,
@@ -1498,6 +1523,14 @@ def _replay_turn(args: argparse.Namespace) -> int:
     )
 
     config = Config.from_env()
+    if args.action == "verify":
+        try:
+            report = verify_bundle(args.directory)
+        except BundleError as error:
+            print("error: " + str(error), file=sys.stderr)
+            return 2
+        _print_bundle(report, args.json)
+        return EXIT_OK
     if getattr(args, "fixtures", None):
         print(
             "error: --fixtures cannot be combined with a replay subcommand",
@@ -1530,6 +1563,34 @@ def _replay_turn(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return EXIT_UNUSABLE
+            return EXIT_OK
+
+        if args.action == "bundle":
+            record = repository.get_turn_record(
+                args.conversation_id, int(args.turn), tenant_id=args.tenant
+            )
+            if record is None:
+                print(
+                    "error: turn not found: {}:{} in tenant {}".format(
+                        args.conversation_id, args.turn, args.tenant
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+            if not integrity(record)["ok"]:
+                print(
+                    "error: stored hashes do not match the record; refusing to sign it",
+                    file=sys.stderr,
+                )
+                return EXIT_UNUSABLE
+            try:
+                report = write_bundle(
+                    record, args.out, key=load_key(), force=args.force
+                )
+            except BundleError as error:
+                print("error: " + str(error), file=sys.stderr)
+                return 2
+            _print_bundle(report, args.json)
             return EXIT_OK
 
         if args.action == "run":
@@ -3788,6 +3849,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="tenant whose turn to read (default: default)",
     )
     replay_run_parser.add_argument("--json", action="store_true")
+    replay_bundle_parser = replay_sub.add_parser(
+        "bundle", help="write a signed, redacted copy of one stored turn"
+    )
+    replay_bundle_parser.add_argument("conversation_id")
+    replay_bundle_parser.add_argument("turn", type=int)
+    replay_bundle_parser.add_argument("--out", required=True, help="target directory")
+    replay_bundle_parser.add_argument("--tenant", default="default")
+    replay_bundle_parser.add_argument("--force", action="store_true")
+    replay_bundle_parser.add_argument("--json", action="store_true")
+    replay_verify_parser = replay_sub.add_parser(
+        "verify", help="verify a signed turn bundle without the database"
+    )
+    replay_verify_parser.add_argument("directory")
+    replay_verify_parser.add_argument("--json", action="store_true")
 
     return parser
 
@@ -3806,7 +3881,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _replay_turn(args)
         if not args.fixtures:
             print(
-                "error: replay needs --fixtures or a subcommand (show, diff, run)",
+                "error: replay needs --fixtures or a subcommand "
+                "(show, diff, run, bundle, verify)",
                 file=sys.stderr,
             )
             return 2
