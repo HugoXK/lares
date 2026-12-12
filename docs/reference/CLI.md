@@ -128,6 +128,19 @@ Lares — agent-native companions that remember.
 - `--index-lists`: with --index-kind ivfflat: the lists hint (default: 100)
 - `--json`: print a single JSON document on stdout (check, plan, reindex)
 
+## lares embeddings
+
+- `-h, --help`: show this help message and exit
+
+## lares embeddings verify
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--sample`
+- `--k`
+- `--min-recall`
+- `--json`
+
 ## lares doctor
 
 - `-h, --help`: show this help message and exit

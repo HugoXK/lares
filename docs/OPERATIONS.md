@@ -878,6 +878,25 @@ Rollback is the index alone: `DROP INDEX CONCURRENTLY
 idx_memory_embeddings_hnsw_<dim>` (or `_ivfflat_`) and stop passing `--index`.
 Vectors, reads, and the other model's rows are untouched.
 
+`lares embeddings verify` proves what the index gave up. It samples stored
+vectors evenly and deterministically, asks the adapter for top-k and compares
+it with the exact scan (cosine over every row of that tenant and model), and
+reports `recall@k`, top-1 agreement and p50/p95 query latency:
+
+```bash
+lares embeddings verify                       # every tenant, sample 100, k 10
+lares embeddings verify --tenant t1 --sample 500 --k 20
+lares embeddings verify --json                # machine-readable report
+lares embeddings verify --min-recall 0.98     # exit 1 below the gate
+```
+
+On SQLite and the in-memory store both paths are the same scan by
+construction, and the report still runs and returns `recall: 1.0`, so parity is
+measured rather than assumed. A tenant with no vectors is reported as
+`no_data` and does not fail the gate; run `lares db reindex` first. A reported
+recall below `--min-recall` exits `1` and names the tenant, so this is usable
+as a pre-cutover or scheduled check. The command never writes.
+
 The chat path is synchronous in the reference. Production should stream tokens
 from the provider and keep memory extraction asynchronous.
 
