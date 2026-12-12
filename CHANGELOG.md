@@ -5,6 +5,11 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A damaged ledger `seq` is a gap, never a crash (#604)**: verification now
+  accepts only an actual integer. A float (`2.7`) is no longer truncated to
+  `2` and misreported as `hash_mismatch`, and `1e400` (JSON `inf`) no longer
+  raises `OverflowError` out of `_seq_or_none`; both report `gap` with
+  `seq: None` and leave the row count unchanged.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
