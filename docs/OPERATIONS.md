@@ -1231,7 +1231,10 @@ reconstructs the turn from the live conversation, character card and recalled
 relic ids, verifies the reconstructed prompt hash, then runs the deterministic
 gateway. It is read-only by default (messages, relics, events and jobs are
 untouched); `--commit` appends one `replay.committed` event with the turn id
-and both hashes, never text. Real-model replay and signed bundles follow.
+and both hashes, never text. `--model real` additionally requires `--commit`
+and a configured provider (or fixture replay); it reports the served model and
+captured usage, and any output difference stays visible as a diff. Signed
+bundles follow.
 
 ## Retrieval inspection (P16)
 

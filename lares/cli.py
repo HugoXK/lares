@@ -1533,17 +1533,45 @@ def _replay_turn(args: argparse.Namespace) -> int:
             return EXIT_OK
 
         if args.action == "run":
+            gateway = None
+            if args.model == "real":
+                if not args.commit:
+                    print(
+                        "error: real replay requires --commit",
+                        file=sys.stderr,
+                    )
+                    return 2
+                if not (config.model_base_url and config.model_api_key) and (
+                    config.fixture_mode != "replay"
+                ):
+                    print(
+                        "error: real replay needs a configured model provider",
+                        file=sys.stderr,
+                    )
+                    return 2
+                from .llm import build_gateway
+
+                try:
+                    gateway = build_gateway(config)
+                except Exception as error:  # noqa: BLE001 - CLI reports
+                    print("error: " + str(error), file=sys.stderr)
+                    return 2
             try:
                 report = run_turn_replay(
                     repository,
                     args.conversation_id,
                     int(args.turn),
                     tenant_id=args.tenant,
+                    model=args.model,
                     commit=args.commit,
+                    gateway=gateway,
                     budget_tokens=config.context_budget_tokens,
                 )
             except ReplayRunError as error:
                 print("error: " + str(error), file=sys.stderr)
+                return 2
+            except Exception as error:  # noqa: BLE001 - provider failures stay CLI errors
+                print("error: replay failed: " + str(error), file=sys.stderr)
                 return 2
             print(render_run(report, as_json=args.json))
             exact = report["prompt_matches"] and report["output_matches"]
@@ -3746,6 +3774,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     replay_run_parser.add_argument("conversation_id")
     replay_run_parser.add_argument("turn", type=int)
+    replay_run_parser.add_argument(
+        "--model", choices=("stub", "real"), default="stub"
+    )
     replay_mode = replay_run_parser.add_mutually_exclusive_group()
     replay_mode.add_argument("--dry-run", action="store_true")
     replay_mode.add_argument(
