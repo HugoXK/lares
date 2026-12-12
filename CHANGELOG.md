@@ -11,6 +11,10 @@ record.
   `expired`, never applied). Every maintenance pass lapses overdue rows and
   reports `approvals_expired`.
 
+- **The agent correct tool reuses the correction path (#55)**: `POST
+  /v1/tools/memory/correct` writes a superseding relic with `corrected_from`
+  and marks the old one superseded; a missing id is `rejected`.
+
 - **An approved tool write executes exactly once (#55)**: admin-only
   `POST /v1/tools/approvals/{id}` approves or denies; the pending→approved
   transition is the claim, so a retry cannot write twice, and an expired

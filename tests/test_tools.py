@@ -282,6 +282,44 @@ class ToolWriteTests(unittest.TestCase):
         )
 
 
+class ToolCorrectTests(unittest.TestCase):
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.addCleanup(self.app.repo.close)
+        add_turn(self.app, self.character)
+
+    def test_correct_supersedes_and_keeps_provenance(self):
+        written = self.app.memory_tool_write(
+            {
+                "character_id": self.character["id"],
+                "kind": "preference",
+                "text": "I like jasmine tea",
+                "source_turn": 1,
+                "evidence": {
+                    "turn": 1, "start": 0, "end": 18, "text": "I like jasmine tea",
+                },
+            }
+        )
+        result = self.app.memory_tool_correct(
+            {"memory_id": written["memory_id"], "text": "I prefer oolong tea"}
+        )
+        self.assertEqual(result["decision"], "written")
+        self.assertNotEqual(result["memory_id"], written["memory_id"])
+        self.assertEqual(result["provenance"]["corrected_from"], written["memory_id"])
+        self.assertEqual(result["provenance"]["source_turn"], 1)
+        old = self.app.repo.get_memory(written["memory_id"], tenant_id="default")
+        self.assertEqual(old.status, "superseded")
+        new = self.app.repo.get_memory(result["memory_id"], tenant_id="default")
+        self.assertEqual(new.meta["corrected_from"], written["memory_id"])
+
+    def test_an_unknown_relic_is_rejected(self):
+        result = self.app.memory_tool_correct(
+            {"memory_id": "mem_missing", "text": "I prefer oolong tea"}
+        )
+        self.assertEqual(result["decision"], "rejected")
+        self.assertEqual(result["reason"], "not_found")
+
+
 class ToolApprovalTests(unittest.TestCase):
     def setUp(self):
         self.app, self.character = make_app()
