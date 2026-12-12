@@ -51,9 +51,9 @@ PINNED_DIGESTS = {
     25: "470b2c7387a167b437842b81558f411cf4b1a9d4b556b66e8b9c6a01b52d0570",
 }
 
-# The Postgres ladder is not a textual clone: v1 and v8 have no counterpart, so
-# a step only runs there when it carries its own text. Pinned for the same
-# reason as the SQLite digests, against the pre-#232 adapter.
+# The Postgres ladder is not a textual clone: v1 has no counterpart, so a step
+# only runs there when it carries its own text. Pinned for the same reason as
+# the SQLite digests, against the pre-#232 adapter.
 PINNED_POSTGRES_DIGESTS = {
     2: "7d40e6cd73c2fda9ed2b5dda0c9a568cfbabf6fedeab85931ff4221d815d9e05",
     3: "f585087c0cd6445c4ea85c3198ac5e6ad714ec45fed79fd619a802187812f81f",
@@ -61,6 +61,7 @@ PINNED_POSTGRES_DIGESTS = {
     5: "60c45caf7d5a43c1a5aa64537c57a9484a14f89ce20c644529bdefeff57f8bd3",
     6: "9c0416375e6603bc0c1465c19509ed86caf5e5974a26ddee13edec3459087458",
     7: "89bcb3f98caeb0c66ef41b3dc6aedd818957056b7039c18ac94d1ec64e9d32f3",
+    8: "a2060702faa34c535f9f2f08fdccf55a17fe0fdf0573c094cacc496afb99e2a6",
     9: "2133797d3ae74b1fc77117f1487e47801e8e2d3c007c5923a8bbeb061b98e732",
     10: "6bd6cdb5cf8555acfbc77ff649ac48b026922350206694d96a1fa9ad08748b00",
     11: "39d3e95ecfd9c243dd4a6fd0f68e03e837855b64ec22ec3709dd4281707e9e64",
@@ -131,8 +132,11 @@ class RegistryShapeTests(unittest.TestCase):
     def test_postgres_ladder_skips_the_sqlite_only_steps(self):
         self.assertEqual(
             [step.version for step in STEPS if step.postgres_statements],
-            [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
-            "v1 (core schema) and v8 (outbox) have no Postgres step",
+            [
+                2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                21, 22, 23, 24, 25,
+            ],
+            "v1 (core schema) has no Postgres step; v8 (outbox) now does",
         )
 
     def test_pending_comes_from_the_registry(self):

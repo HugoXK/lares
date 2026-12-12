@@ -241,22 +241,8 @@ POSTGRES_SCHEMA = [
     POSTGRES_V5_TABLE,
     POSTGRES_V6_TABLE,
     POSTGRES_V7_TABLE,
-    """
-    CREATE TABLE IF NOT EXISTS outbox (
-        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',
-        type TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
-        occurred_at DOUBLE PRECISION NOT NULL, trace_id TEXT NOT NULL DEFAULT '',
-        causation_id TEXT NOT NULL DEFAULT '', payload JSONB NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0, available_at DOUBLE PRECISION NOT NULL,
-        locked_by TEXT, locked_at DOUBLE PRECISION,
-        lease_expires_at DOUBLE PRECISION, published_at DOUBLE PRECISION,
-        last_error TEXT
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(published_at, available_at)",
-    "CREATE TABLE IF NOT EXISTS outbox_consumers (consumer TEXT NOT NULL, "
-    "event_id TEXT NOT NULL, consumed_at DOUBLE PRECISION NOT NULL, "
-    "PRIMARY KEY (consumer, event_id))",
+    # P01b-3 (#3): the outbox objects are created by migration step 8 now, on
+    # the same checksummed ladder as every other table.
     """
     CREATE TABLE IF NOT EXISTS usage_records (
         id TEXT PRIMARY KEY,
@@ -829,8 +815,12 @@ class PostgresRepository(SqliteRepository):
                 )
                 current_row = cursor.fetchone()
                 current = int((current_row or {}).get("version") or 0)
-                # #232: the same one-walk registry as SQLite. A step with no
-                # Postgres text (v8, the outbox split) is skipped; a recorded
+                # P01b-3 (#3): a database built before the outbox had a
+                # Postgres step carries both tables but no v8 row. Adoption is
+                # safe only because the step's own post-check proves the shape
+                # first; a missing table still fails loudly here.
+                self._adopt_legacy_steps(connection, cursor, registry, current)
+                # #232: the same one-walk registry as SQLite. A recorded
                 # version is never re-run, which is why the two index
                 # re-asserts live in POSTGRES_SCHEMA (``#242``), replayed on
                 # every open, instead of relying on a guarded step.
@@ -861,6 +851,31 @@ class PostgresRepository(SqliteRepository):
             cursor.execute(
                 "ALTER TABLE schema_migrations ADD COLUMN checksum TEXT"
             )
+
+    def _adopt_legacy_steps(
+        self, connection: Any, cursor: Any, registry: Any, current: int
+    ) -> None:
+        """Record a step a pre-ladder baseline already built (#3).
+
+        Only a step with a post-check and with Postgres text is adopted, and
+        only below the recorded tip: the check has to prove the objects exist
+        before the row can claim the step ran. A failing check aborts the open
+        inside its transaction, the same loud failure ``db migrate`` gives.
+        """
+
+        cursor.execute("SELECT version FROM schema_migrations")
+        recorded = {int(row["version"]) for row in cursor.fetchall()}
+        for step in registry:
+            if (
+                step.version > current
+                or step.version in recorded
+                or not step.postgres_statements
+                or step.check_fn is None
+            ):
+                continue
+            with connection.transaction():
+                step.post_check(cursor)
+                self._record_postgres_migration(cursor, step.version)
 
     def _record_postgres_migration(self, cursor: Any, version: int) -> None:
         cursor.execute(
@@ -1018,9 +1033,9 @@ class PostgresRepository(SqliteRepository):
         ``SqliteRepository.schema_status`` enumerates ``sqlite_master``, which
         Postgres does not have, and the CLI cannot tell the adapters apart by
         attribute presence — so this adapter answers for itself through the
-        Postgres catalog. Postgres keeps its own forward-only migration list
-        (#105 versioned the SQLite outbox into v8 only), so its latest version
-        is its own tip and it has no pending step to report.
+        Postgres catalog. Postgres keeps its own forward-only migration list,
+        including its own v8 outbox step (#3), so its latest version is its own
+        tip and it has no pending step to report.
         """
         names = {
             row["table_name"]

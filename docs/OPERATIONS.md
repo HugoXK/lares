@@ -469,12 +469,13 @@ step is pending, so a monitoring gate can alert on it. `--apply` is opt-in,
 opens writable without migrating, and never rewrites the schema — only the
 ledger rows.
 
-SQLite is at version 8 (#105 moved the outbox tables into a versioned step).
-Postgres keeps its own forward-only migration list at version 7: its outbox
-tables arrive through idempotent `CREATE TABLE IF NOT EXISTS` DDL replayed on
-connect, not through a versioned step, so `db check` on Postgres reports
-`latest_version` 7 and `pending_steps` 0. Both adapters are forward-only; there
-is no downgrade path.
+SQLite moved the outbox tables into a versioned step in v8 (#105). Postgres
+keeps its own forward-only migration list, and its v8 step now creates the same
+`outbox`, `idx_outbox_pending` and `outbox_consumers` objects with the same
+`CREATE TABLE IF NOT EXISTS` semantics. A database built by the old flat
+baseline already has those tables and no v8 row; the next open records v8 only
+after the step's post-check proves both tables exist. Both adapters are
+forward-only; there is no downgrade path.
 
 ## Doctor
 
