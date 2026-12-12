@@ -400,7 +400,7 @@ TRUNCATE_TABLES = (
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
     "queue_tenants, lore_entries, memory_shares, leases, feature_flags, "
-    "stream_frames"
+    "stream_frames, memory_approvals"
 )
 
 

@@ -7148,8 +7148,12 @@ class App:
             "traces": False,
             "retrievals": False,
             "patterns": False,
+            "approvals": False,
             "shares": False,
         }
+
+        approvals = self.repo.list_memory_approvals(user_id=user_id, limit=cap)
+        truncated["approvals"] = len(approvals) >= cap
 
         transactions = self.repo.list_transactions(user_id, tenant_id=None, limit=cap)
         truncated["transactions"] = len(transactions) >= cap
@@ -7272,6 +7276,7 @@ class App:
             "traces": traces,
             "retrievals": retrievals,
             "patterns": patterns,
+            "approvals": approvals,
             "shares": shares,
             "truncated": truncated,
             "exemptions": dsar.export_exemptions(),
