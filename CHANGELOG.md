@@ -51,6 +51,12 @@ record.
   is read-only, pinned by a test that leaves messages, relics, events and jobs
   unchanged. `--commit` is the only write path: it appends one
   `replay.committed` event carrying the turn id and both hashes, never text.
+- **Real-model replay is explicit (#56)**: `lares replay run ... --model real`
+  refuses to start without `--commit`; with it, the configured provider (or a
+  fixture replay) answers the reconstructed prompt and the report names the
+  served model, the captured token usage, and the diff against the stored
+  output. Non-determinism is reported, never smoothed over. A provider failure
+  exits `2` and writes no event.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,

@@ -15,6 +15,7 @@ from lares.service import App
 from lares.turn_replay import (
     EXIT_DIFFERENT,
     EXIT_UNUSABLE,
+    ReplayRunError,
     TurnRefError,
     diff_report,
     integrity,
@@ -25,6 +26,7 @@ from lares.turn_replay import (
     render_record,
     run_turn_replay,
 )
+from lares.usage import publish_leaf_usage
 from tests.test_app import make_app
 
 
@@ -175,6 +177,28 @@ class ReplayRunTests(unittest.TestCase):
         )
         self.assertEqual(report["event_id"], events[0]["id"])
 
+    def test_real_replay_requires_commit(self):
+        with self.assertRaises(ReplayRunError):
+            self._run(model="real", gateway=object())
+
+    def test_real_commit_records_provider_usage(self):
+        class Gateway:
+            name = "fake"
+            model = "fake-model"
+
+            def reply(self, spec, memories, user_text, history=()):
+                publish_leaf_usage(
+                    self, "fake-model", {"prompt_tokens": 5, "completion_tokens": 2}
+                )
+                return "a different reply"
+
+        report = self._run(model="real", commit=True, gateway=Gateway())
+        self.assertEqual(report["output"], "a different reply")
+        self.assertFalse(report["output_matches"])
+        self.assertEqual(report["usage"]["prompt_tokens"], 5)
+        self.assertEqual(report["usage"]["model"], "fake-model")
+        self.assertTrue(report["event_id"])
+
     def test_a_missing_relic_is_named_and_fails_the_prompt_check(self):
         record = dict(self.repo.get_turn_record(self.conversation["id"], 2))
         record["retrieval"] = [{"memory_id": "mem_missing"}]
@@ -324,6 +348,13 @@ class ReplayShowCliTests(unittest.TestCase):
         self.assertTrue(payload["prompt_matches"])
         self.assertTrue(payload["output_matches"])
         self.assertFalse(payload["committed"])
+
+    def test_run_real_without_commit_exits_2(self):
+        code, _output = self._run(
+            ["replay", "run", self.conversation_id, "1", "--model", "real"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("requires --commit", self.errors)
 
     def test_run_commit_writes_the_event(self):
         code, output = self._run(
