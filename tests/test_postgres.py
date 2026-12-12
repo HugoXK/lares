@@ -862,6 +862,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class _RecordingMetrics:
+    """Collects counter calls so a test can see *why* a trace was dropped."""
+
+    def __init__(self):
+        self.records = []
+
+    def inc(self, name, labels=None, **kwargs):
+        self.records.append((name, dict(labels or {})))
+
+
 class SubjectLockSqlTests(unittest.TestCase):
     """#664: the Postgres subject lock is transaction-scoped and keyed by user."""
 
@@ -914,6 +924,7 @@ class PostgresEraseWindowTests(unittest.TestCase):
     def test_erase_between_guard_and_write_does_not_store_trace(self):
         repository = self.repository
         app = self.app
+        metrics = _RecordingMetrics()
 
         original = repository._user_erased_since
         self.addCleanup(setattr, repository, "_user_erased_since", original)
@@ -937,7 +948,7 @@ class PostgresEraseWindowTests(unittest.TestCase):
             user_id="u1",
             conversation_id=None,
             turn=0,
-            metrics=app.metrics,
+            metrics=metrics,
             clock=app.now,
             root_name="mcp.request",
         )
@@ -947,6 +958,11 @@ class PostgresEraseWindowTests(unittest.TestCase):
         record = trace.finish()
 
         self.assertTrue(fired["done"])
+        # Refused by the sink, not swallowed as ``write_failed``.
+        self.assertIn(
+            ("lares_trace_dropped_total", {"reason": "user_erased"}),
+            metrics.records,
+        )
         self.assertIsNone(record)
         self.assertEqual(repository.list_turn_traces(user_id="u1"), [])
 

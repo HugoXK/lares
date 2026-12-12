@@ -1411,6 +1411,16 @@ class DsarConversationlessTraceTests(unittest.TestCase):
         self.assertIn(self.TEXT, json.dumps(stored[0]))
 
 
+class _RecordingMetrics:
+    """Collects counter calls so a test can see *why* a trace was dropped."""
+
+    def __init__(self):
+        self.records = []
+
+    def inc(self, name, labels=None, **kwargs):
+        self.records.append((name, dict(labels or {})))
+
+
 class DsarErasureTest(unittest.TestCase):
     """#664: the erase predicate travels with the insert, not a prior read."""
 
@@ -1420,6 +1430,7 @@ class DsarErasureTest(unittest.TestCase):
         repository = SqliteRepository(":memory:")
         self.addCleanup(repository.close)
         app, _character = make_app(repository=repository)
+        metrics = _RecordingMetrics()
 
         # The deterministic interleave: the guard read answers against the
         # pre-erase state, the real erase commits before the insert statement
@@ -1446,7 +1457,7 @@ class DsarErasureTest(unittest.TestCase):
             user_id="u1",
             conversation_id=None,
             turn=0,
-            metrics=app.metrics,
+            metrics=metrics,
             clock=app.now,
             root_name="mcp.request",
         )
@@ -1457,6 +1468,12 @@ class DsarErasureTest(unittest.TestCase):
 
         # The interleave has to have happened, or this test proves nothing.
         self.assertTrue(fired["done"])
+        # A refusal, not an exception swallowed as ``write_failed``: the sink
+        # has to have answered ``None`` itself.
+        self.assertIn(
+            ("lares_trace_dropped_total", {"reason": "user_erased"}),
+            metrics.records,
+        )
         self.assertIsNone(record)
         self.assertEqual(repository.list_turn_traces(user_id="u1"), [])
 
