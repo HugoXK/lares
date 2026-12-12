@@ -404,14 +404,18 @@ unlinked — the manifest is read again and the file measured again — so a blo
 concurrent snapshot re-promoted after the stat pass is kept.
 ## Chaos drills
 
-`lares chaos` injects a seeded model fault and proves the engine's invariants
-hold under it. A fault cannot be installed unless `LARES_CHAOS=1` is set, so a
-drill cannot run against a deployment by accident.
+`lares chaos` injects seeded model and repository faults and proves the engine's
+invariants hold under them. The outbox drill fails the claim or the commit, then
+asserts the event is still pending and the retry delivers it exactly once; a row
+marked published without a handler is a lost event. A fault cannot be installed
+unless `LARES_CHAOS=1` is set, so a drill cannot run against a deployment by
+accident.
 
 ```bash
 LARES_CHAOS=1 lares chaos run --seed 4
 LARES_CHAOS=1 lares chaos run --scenario model_timeout_no_duplicate_turn \
     --seed 13 --json --report chaos.json
+LARES_CHAOS=1 lares chaos run --scenario db_failure_no_lost_event --seed 1
 ```
 
 `--report PATH` also writes the JSON document to `PATH`. An existing file is
@@ -421,8 +425,9 @@ because the drill never creates directories.
 
 A drill exits `0` only when every scenario passed *and* the fault was actually
 exercised: the report carries counters (`model_calls`, `model_errors`,
-`assistant_rows`, ...) and a run that never failed a call is a violation, not a
-pass. With a fixed seed the parameters and counters, and therefore the report
+`assistant_rows`, `db_calls`, `db_errors`, `pending_after_failure`, ...) and a
+run that never failed a call is a violation, not a pass. With a fixed seed the
+parameters and counters, and therefore the report
 fingerprint, are identical between runs; wall-clock durations are the only part
 allowed to move.
 
