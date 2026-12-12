@@ -115,6 +115,10 @@ record.
   row shows the window closed instead of a request that silently vanished.
   Every maintenance pass lapses overdue rows and reports `approvals_expired`.
 
+- **A retried tool write replays instead of writing twice (#55)**: the
+  HTTP `Idempotency-Key` path covers `POST /v1/tools/memory/write`, pinned by
+  an end-to-end test that sends the request twice and counts one relic.
+
 - **`lares audit tools --turn` reads the tool journal (#55)**: every
   `tool_call` for a turn is listed by tool, decision, call id, session,
   argument hash, latency, memory ids and reason — never the argument text. The

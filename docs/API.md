@@ -133,7 +133,9 @@ curl -s -X POST http://127.0.0.1:8787/v1/retrieve \
 `source_turn` and an `evidence` span (`turn`, `start`, `end`, `text`) of that
 turn. A missing or unknown turn, a bad span, or blocked text is `rejected` and
 writes nothing. It runs the extraction pipeline, so the caller cannot set
-`status`, `importance` or `branch_id`. Text carrying PII, or a write that would
+`status`, `importance` or `branch_id`. Like every non-streaming `POST`, it honors
+`Idempotency-Key`: a retried call returns the first result instead of writing
+twice. Text carrying PII, or a write that would
 supersede an active relic, is `pending_approval` with an `approval_id`: nothing
 is stored until an admin resolves it, and the pending payload -- the request
 text the detector just flagged -- is sealed at rest when
