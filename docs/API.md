@@ -43,6 +43,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/tools/memory/search` | agent tool: the same ranked read, in the P52 envelope |
 | POST | `/v1/tools/memory/write` | agent tool: write a relic from a cited turn + evidence span |
 | POST | `/v1/tools/memory/correct` | agent tool: supersede a relic, keeping `corrected_from` |
+| POST | `/v1/tools/memory/forget` | agent tool: destructive; needs `confirm=true` + admin, else `pending_approval` |
 | POST | `/v1/tools/approvals/:id` | admin: resolve a pending tool approval (`approved`/`denied`) |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
@@ -151,6 +152,15 @@ PII, it is approval-gated like the write tool: the call answers
 `pending_approval` with a durable row, the turn's write cap is charged, and an
 approval replays the correction through the same path. A missing id is
 `rejected`.
+
+`POST /v1/tools/memory/forget` is destructive and needs `confirm=true` **and**
+the admin role. Without `confirm=true` it returns `pending_approval` and leaves
+the relic untouched; a caller that passes `confirm=true` without the admin role
+gets `403`. An admin can resolve the pending request, which runs the same
+tombstone path. A deletion spends the same per-turn budget as a write: at the
+cap the tool answers `capped` and deletes nothing, and the tombstone it did
+perform is charged to the turn of the relic, so a loop that is capped for
+writes cannot keep deleting.
 
 `POST /v1/tools/approvals/:id` is admin-only. `approved` replays the stored
 write through the same pipeline exactly once — the pending→approved store

@@ -266,6 +266,9 @@ class InProcessContractTests(unittest.TestCase):
             "post_tools_memory_correct": lambda: c.post_tools_memory_correct(
                 body={"memory_id": memory_id, "text": "I prefer oolong tea."}
             ),
+            "post_tools_memory_forget": lambda: c.post_tools_memory_forget(
+                body={"memory_id": memory_id}
+            ),
             "post_safety_screen": lambda: c.post_safety_screen(
                 body={"text": "hello there"}
             ),
