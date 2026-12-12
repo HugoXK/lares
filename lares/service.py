@@ -129,6 +129,7 @@ from .memory import (
     DEFAULT_HALF_LIFE,
     KINDS,
     MAX_CANDIDATE_TEXT,
+    MMR_ENV,
     RERANK_ENV,
     SCOPE_WEIGHTS_ENV,
     SCOPES,
@@ -144,6 +145,7 @@ from .memory import (
     new_memory,
     plan_writes,
     resolve_candidate_text,
+    resolve_mmr_lambda,
     resolve_scope_weights,
     retrieve_with_candidates,
     rollback,
@@ -856,6 +858,9 @@ class App:
         # silently retrieving with a different quality than the operator asked
         # for. Default off keeps the fusion baseline byte-for-byte.
         self.reranker = build_reranker(os.environ.get(RERANK_ENV))
+        # P15a-3 (#624): the diversity balance is fixed for the process, like
+        # the other retrieval knobs, and a bad value refuses to start.
+        self.mmr_lambda = resolve_mmr_lambda(os.environ.get(MMR_ENV))
         self.scope_weights = resolve_scope_weights(scope_weights)
         self._scope_weights_fixed = scope_weights is not None
         self._scope_weights_raw = (
@@ -1439,6 +1444,7 @@ class App:
                 # P15a-2: only when the operator configured a reranker; the
                 # port falls back to fusion order on any failure.
                 rerank=self.reranker,
+                mmr_lambda=self.mmr_lambda,
             )
             for memory in used:
                 self.repo.save_memory(memory)
@@ -2535,6 +2541,7 @@ class App:
             fusion=True,
             scope_weights=self._retrieval_scope_weights(),
             rerank=self.reranker,
+            mmr_lambda=self.mmr_lambda,
         )
         return {
             "as_of": instant,
