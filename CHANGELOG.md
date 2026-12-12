@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Retrieval can rerank its fused head (#624)**: `LARES_RERANK=lexical` adds
+  a bounded second pass over the top 20 fused candidates with a 0.25s budget.
+  The shipped reranker is deterministic and zero-cost (term coverage, CJK
+  bigrams, exact phrase), and the port is the same one an LLM reranker plugs
+  into. A provider error, timeout, wrong-length answer or non-finite score
+  restores the fusion order and records `rerank.status: fallback` with the
+  reason, so a failed rerank can cost latency but never a result. Each
+  candidate carries a self-contained receipt with score, rank and batch
+  `cost_micros`; leaving `LARES_RERANK` unset keeps the old payload (`null`).
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
