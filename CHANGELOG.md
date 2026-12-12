@@ -11,6 +11,11 @@ record.
   `expired`, never applied). Every maintenance pass lapses overdue rows and
   reports `approvals_expired`.
 
+- **The first agent memory tool is a read (#55)**: `POST
+  /v1/tools/memory/search` returns the chat ranking inside the shared tool
+  envelope (`tool`, `call_id`, `decision`, `memory_id`, `provenance`,
+  `reason`) and audits each call by argument hash, never by query text.
+
 - **Pending memory-tool approvals are durable (#55)**: schema v26 adds
   `memory_approvals`, erased with its subject; resolution follows in a stacked
   slice.

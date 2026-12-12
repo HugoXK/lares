@@ -11,6 +11,14 @@ Ranks the character's active relics for a query and returns scored items plus a 
 
 **Responses**: `200`, `400`, `404`
 
+## POST /v1/tools/memory/search
+
+Search relics as an agent tool
+
+The same ranked read as POST /v1/retrieve, wrapped in the P52 tool envelope (tool, call_id, decision, memory_id, provenance, reason). Read-only: decision is always not_written and the call is audited by argument hash, never by query text.
+
+**Responses**: `200`, `400`, `404`
+
 ## POST /v1/safety/screen
 
 Screen text against the active policy

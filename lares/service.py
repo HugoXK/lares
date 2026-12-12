@@ -41,6 +41,7 @@ from typing import (
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, apikeys, dsar, flags, openai_compat
+from . import tools as memory_tools
 from .age import AgeGateRefused
 from .auth import (
     ROLES,
@@ -438,6 +439,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
     ("v1", "retrieve"),
+    ("v1", "tools", "memory", "search"),
     ("v1", "safety", "screen"),
     ("v1", "conversations"),
     ("v1", "conversations", "{conversation_id}"),
@@ -648,6 +650,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     # on the one route that exists to serve memory provenance.
     ("GET", ("v1", "memories", "*", "provenance"), "memory:read"),
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
+    ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
     # Reading your own principal needs no scope: it is how a caller checks
@@ -1633,6 +1636,79 @@ class App:
             # its slot to ``top_k`` or to the character budget.
             "conflicts": memory_conflicts(considered),
         }
+
+    def memory_tool_search(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_search``: the chat read, wrapped in the tool envelope.
+
+        Delegating to ``self.retrieve`` is the point, not a shortcut: a tool
+        that ranked its own pool would drift from chat, and the diff test that
+        pins both to the same ids would stop meaning anything. The call is
+        audited by argument hash, never by query text.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        arguments = {
+            key: payload[key]
+            for key in ("character_id", "query", "top_k", "budget_tokens",
+                        "branch", "conversation_id", "user_id")
+            if key in payload
+        }
+        try:
+            result = self.retrieve(payload)
+        except ApiError as error:
+            self._record_tool_call(
+                "search", call_id, arguments, "rejected", started,
+                reason=error.code,
+            )
+            raise
+        ids = [str(item["id"]) for item in result["items"]]
+        self._record_tool_call(
+            "search", call_id, arguments, "not_written", started, memory_ids=ids
+        )
+        return memory_tools.envelope(
+            tool="search",
+            decision="not_written",
+            call_id=call_id,
+            reason="returned %d relics" % len(ids),
+            memories=result["items"],
+            citations=result["citations"],
+            branch=result["branch"],
+            conflicts=result["conflicts"],
+        )
+
+    def _record_tool_call(
+        self,
+        tool: str,
+        call_id: str,
+        arguments: Dict[str, Any],
+        decision: str,
+        started: float,
+        *,
+        memory_ids: Sequence[str] = (),
+        reason: Optional[str] = None,
+    ) -> None:
+        """Append the audit event; the argument itself never enters the row."""
+
+        self.repo.append_event(
+            {
+                "type": memory_tools.TOOL_EVENT_TYPE,
+                "payload": memory_tools.event_payload(
+                    tool=tool,
+                    call_id=call_id,
+                    decision=decision,
+                    arguments=arguments,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    memory_ids=memory_ids,
+                    reason=reason,
+                ),
+                "session_id": None,
+                "created_at": self.now(),
+            }
+        )
 
     def _attribution(
         self,
@@ -9071,6 +9147,9 @@ class App:
 
             if method == "POST" and parts == ["v1", "retrieve"]:
                 return 200, self.retrieve(body)
+
+            if method == "POST" and parts == ["v1", "tools", "memory", "search"]:
+                return 200, self.memory_tool_search(body)
 
             if method == "POST" and parts == ["v1", "safety", "screen"]:
                 return 200, self.screen_text(body)
