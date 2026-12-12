@@ -221,6 +221,16 @@ class ToolWriteTests(unittest.TestCase):
         self.assertEqual(result["memory"]["importance"], 0.5)
         self.assertEqual(result["memory"]["meta"]["source"], "tool")
 
+    def test_the_per_turn_cap_returns_capped(self):
+        for text in ("Miso is a cat", "Ada is my sister", "April is my birthday"):
+            self.assertEqual(
+                self.app.memory_tool_write(self._body(text=text))["decision"],
+                "written",
+            )
+        result = self.app.memory_tool_write(self._body(text="The sky is blue"))
+        self.assertEqual(result["decision"], "capped")
+        self.assertEqual(len(self._tool_memories()), 3)
+
     def test_the_event_has_the_turn_and_hash_but_no_argument_text(self):
         self.app.memory_tool_write(self._body(call_id="call_write"))
         events = [

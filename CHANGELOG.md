@@ -11,6 +11,11 @@ record.
   `expired`, never applied). Every maintenance pass lapses overdue rows and
   reports `approvals_expired`.
 
+- **A tool write stops at the per-turn cap (#55)**: accepted
+  `POST /v1/tools/memory/write` calls are counted from `tool_call` events, and
+  the next one answers `capped` until the turn changes; default 3,
+  `LARES_TOOL_WRITES_PER_TURN=0` disables tool writes.
+
 - **The agent write tool goes through extraction (#55)**: `POST
   /v1/tools/memory/write` requires a cited turn and evidence span and hands
   kind/text/provenance to `plan_writes`, not a second write path.

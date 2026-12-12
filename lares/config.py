@@ -203,6 +203,9 @@ class Config:
     maintenance_interval: float = 6 * 3600
     consolidation_min_age_days: float = 14.0
     retention_days: float = 90.0
+    #: #55: accepted write-tool calls per turn before the tool answers
+    #: ``capped``. The cap stops an agent loop; ``0`` disables tool writes.
+    tool_writes_per_turn: int = 3
     #: #628: adult gate for companion features. ``off`` keeps the historical
     #: behaviour; ``require`` fails closed unless a stored vendor verification
     #: says the subject is an unexpired adult for the active regional matrix.
@@ -343,6 +346,9 @@ class Config:
             embedding_dim=max(16, _env_int("LARES_EMBEDDING_DIM", 256)),
             embedding_timeout=max(0.1, _env_float("LARES_EMBEDDING_TIMEOUT", 5.0)),
             retention_days=max(0.0, _env_float("LARES_RETENTION_DAYS", 90.0)),
+            tool_writes_per_turn=max(
+                0, _env_int("LARES_TOOL_WRITES_PER_TURN", 3)
+            ),
             age_gate_mode=age_gate_mode,
             age_region=age_region,
             age_matrix_path=os.getenv("LARES_AGE_MATRIX") or None,
