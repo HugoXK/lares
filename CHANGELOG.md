@@ -44,6 +44,10 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **`lares crypto backfill` (#622)**: the CLI wrapper for the forward-only
+  migration. `--dry-run` counts, `--tenant` narrows the scope, and `--batch`
+  bounds each page. It refuses to run unless `LARES_AT_REST=seal`, so it cannot
+  rewrite payloads as plaintext by accident.
 - **Forward-only payload backfill (#622)**: `lares.backfill.backfill` pages
   the raw rows that still lack the sealed prefix in `messages`, `memories`,
   `turn_traces.spans_json`, and `turn_traces.prompt_preview`, and rewrites each
