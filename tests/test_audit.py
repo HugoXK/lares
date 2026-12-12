@@ -120,6 +120,25 @@ class VerifyTests(unittest.TestCase):
                 self.assertIsNone(report["first_divergence"]["seq"])
                 self.assertEqual(report["count"], 3)
 
+    def test_a_float_seq_is_a_gap_not_a_truncated_int(self):
+        rows = build(count=3)
+        rows[1]["seq"] = 2.7
+        report = verify_chain(rows)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_divergence"]["reason"], "gap")
+        self.assertIsNone(report["first_divergence"]["seq"])
+        self.assertEqual(report["count"], 3)
+
+    def test_an_infinite_seq_is_a_gap_not_an_overflow(self):
+        # ``json.loads("1e400")`` is ``inf``; ``int(inf)`` raises.
+        rows = build(count=3)
+        rows[1]["seq"] = json.loads("1e400")
+        report = verify_chain(rows)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["first_divergence"]["reason"], "gap")
+        self.assertIsNone(report["first_divergence"]["seq"])
+        self.assertEqual(report["count"], 3)
+
     def test_an_edited_payload_is_a_hash_mismatch_at_that_seq(self):
         rows = build(count=3)
         rows[1]["payload_json"] = '{"n":"forged"}'
