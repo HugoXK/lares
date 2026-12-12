@@ -11,6 +11,11 @@ record.
   `expired`, never applied). Every maintenance pass lapses overdue rows and
   reports `approvals_expired`.
 
+- **A sensitive tool write waits for approval (#55)**: a write carrying PII,
+  or one that would supersede an active relic, answers `pending_approval` with
+  a durable `memory_approvals` row and stores nothing; the per-turn cap counts
+  a pending write because it can still land.
+
 - **A tool write stops at the per-turn cap (#55)**: accepted
   `POST /v1/tools/memory/write` calls are counted from `tool_call` events, and
   the next one answers `capped` until the turn changes; default 3,

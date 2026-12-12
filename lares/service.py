@@ -162,6 +162,7 @@ from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import PersonaSpec, score_reply
+from .pii import detect as detect_pii
 from .planner import plan as plan_proactive
 from .proactive import Candidate
 from .proactive import decide as decide_candidates
@@ -1809,6 +1810,45 @@ class App:
                     "not_written",
                     skipped.reason_code if skipped is not None else "no_change",
                     memory_id=skipped.memory_id if skipped is not None else None,
+                    **novel_turn,
+                )
+            sensitive = sorted(
+                {"pii:" + str(row["pii_class"]) for row in detect_pii(text)}
+            )
+            if plan.superseded:
+                sensitive.append("supersedes:%d" % len(plan.superseded))
+            if sensitive:
+                # Nothing is written and the plan is discarded: a person must
+                # approve storing PII or replacing a relic, and the approval
+                # replays the request rather than a stale in-memory plan.
+                approval = self.repo.save_memory_approval(
+                    {
+                        "tenant_id": tenant_id,
+                        "user_id": user_id,
+                        "character_id": character["id"],
+                        "tool": "write",
+                        "payload": {
+                            "character_id": character["id"],
+                            "user_id": user_id,
+                            "conversation_id": conversation_id,
+                            "branch_id": branch,
+                            "source_turn": turn,
+                            "source_id": source_id,
+                            "kind": kind,
+                            "text": text,
+                            "evidence": dict(evidence),
+                        },
+                    }
+                )
+                return answered(
+                    "pending_approval",
+                    "; ".join(sensitive),
+                    approval_id=approval["id"],
+                    provenance={
+                        "source_turn": turn,
+                        "source_id": source_id,
+                        "conversation_id": conversation_id,
+                    },
                     **novel_turn,
                 )
             record = ExtractionRecord(
