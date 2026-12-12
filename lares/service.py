@@ -832,6 +832,7 @@ class App:
         residency: Optional[ResidencyPolicy] = None,
         age_gate: Optional[Any] = None,
         scope_weights: Optional[Mapping[str, float]] = None,
+        tool_writes_per_turn: int = memory_tools.DEFAULT_WRITES_PER_TURN,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -900,6 +901,12 @@ class App:
         self.history_max_chars = max(0, int(history_max_chars))
         self.consolidation_min_age_days = max(0.0, float(consolidation_min_age_days))
         self.retention_days = max(0.0, float(retention_days))
+        #: #55: how many write-tool calls one turn may land. The lock makes the
+        #: count-then-write step atomic inside this process; the SQLite
+        #: deployment is a single writer, so that is the deployment boundary
+        #: the cap protects. ``0`` disables tool writes.
+        self.tool_writes_per_turn = max(0, int(tool_writes_per_turn))
+        self._tool_write_lock = threading.Lock()
         self.embedding_provider: EmbeddingProvider = (
             embedding_provider or build_provider()
         )
@@ -1768,46 +1775,55 @@ class App:
         branch = str(conversation.get("branch_id") or "main")
         tenant_id = current_tenant()
         novel_turn = {"turn": turn, "conversation_id": conversation_id}
-        plan = plan_writes(
-            self.repo.list_memories(
-                character["id"], branch=branch, tenant_id=tenant_id
-            ),
-            [{"kind": kind, "text": text, "evidence": dict(evidence)}],
-            branch_id=branch,
-            source_turn=turn,
-            source_id=source_id,
-            created_at=self.now(),
-            meta={
-                "character_id": character["id"],
-                "user_id": user_id,
-                "conversation_id": conversation_id,
-                "source": "tool",
-            },
-        )
-        rejected = next((row for row in plan.decisions if row.action == "rejected"), None)
-        if rejected is not None:
-            return answered("rejected", rejected.reason_code)
-        if not plan.writes and not plan.superseded:
-            skipped = plan.decisions[0] if plan.decisions else None
-            return answered(
-                "not_written",
-                skipped.reason_code if skipped is not None else "no_change",
-                memory_id=skipped.memory_id if skipped is not None else None,
-                **novel_turn,
+        with self._tool_write_lock:
+            if self._tool_writes_this_turn(conversation_id, turn) >= self.tool_writes_per_turn:
+                return answered(
+                    "capped",
+                    "per-turn write cap of %d reached" % self.tool_writes_per_turn,
+                    **novel_turn,
+                )
+            plan = plan_writes(
+                self.repo.list_memories(
+                    character["id"], branch=branch, tenant_id=tenant_id
+                ),
+                [{"kind": kind, "text": text, "evidence": dict(evidence)}],
+                branch_id=branch,
+                source_turn=turn,
+                source_id=source_id,
+                created_at=self.now(),
+                meta={
+                    "character_id": character["id"],
+                    "user_id": user_id,
+                    "conversation_id": conversation_id,
+                    "source": "tool",
+                },
             )
-        record = ExtractionRecord(
-            conversation_id=conversation_id,
-            character_id=character["id"],
-            user_id=user_id,
-            branch_id=branch,
-            turn=turn,
-            text=text,
-            source_id=source_id,
-            tenant_id=tenant_id,
-            created_at=self.now(),
-        )
-        self._apply_plan(plan, record)
-        memory = plan.writes[0] if plan.writes else None
+            rejected = next(
+                (row for row in plan.decisions if row.action == "rejected"), None
+            )
+            if rejected is not None:
+                return answered("rejected", rejected.reason_code)
+            if not plan.writes and not plan.superseded:
+                skipped = plan.decisions[0] if plan.decisions else None
+                return answered(
+                    "not_written",
+                    skipped.reason_code if skipped is not None else "no_change",
+                    memory_id=skipped.memory_id if skipped is not None else None,
+                    **novel_turn,
+                )
+            record = ExtractionRecord(
+                conversation_id=conversation_id,
+                character_id=character["id"],
+                user_id=user_id,
+                branch_id=branch,
+                turn=turn,
+                text=text,
+                source_id=source_id,
+                tenant_id=tenant_id,
+                created_at=self.now(),
+            )
+            self._apply_plan(plan, record)
+            memory = plan.writes[0] if plan.writes else None
         if memory is None:
             return answered("not_written", "no_change", **novel_turn)
         return answered(
@@ -1822,6 +1838,24 @@ class App:
             memory=memory.to_dict(),
             **novel_turn,
         )
+
+    def _tool_writes_this_turn(self, conversation_id: str, turn: int) -> int:
+        """Accepted write-tool calls for this turn, counted from the audit log."""
+
+        count = 0
+        for event in self.repo.list_events(
+            session_id=conversation_id,
+            event_type=memory_tools.TOOL_EVENT_TYPE,
+            limit=500,
+        ):
+            payload = event.get("payload") or {}
+            if (
+                payload.get("tool") == "write"
+                and payload.get("turn") == int(turn)
+                and payload.get("decision") in memory_tools.WRITE_DECISIONS
+            ):
+                count += 1
+        return count
 
     def _record_tool_call(
         self,

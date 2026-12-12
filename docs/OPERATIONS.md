@@ -80,6 +80,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MAINTENANCE_INTERVAL` | `21600` | recurring maintenance interval, seconds |
 | `LARES_CONSOLIDATION_MIN_AGE_DAYS` | `14` | minimum relic age before consolidation |
 | `LARES_RETENTION_DAYS` | `90` | prune events/finished jobs older than this; `0` disables |
+| `LARES_TOOL_WRITES_PER_TURN` | `3` | accepted `POST /v1/tools/memory/write` calls per turn before `capped`; `0` disables tool writes |
 | `LARES_AGE_GATE` | `off` | `require` enforces the adult gate on companion chat/regeneration; `off` (default) does not enforce it |
 | `LARES_AGE_REGION` | `US` | ISO country used to pick the age matrix row; an unknown code composes the strictest row |
 | `LARES_AGE_MATRIX` | bundled | path to a versioned age matrix JSON; an invalid file fails startup |

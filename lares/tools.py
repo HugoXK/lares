@@ -23,6 +23,12 @@ MAX_CALL_ID = 128
 CALL_ID_PREFIX = "call_"
 #: An event keeps ids, never the memory body: the argument can be the secret.
 MAX_EVENT_MEMORY_IDS = 50
+#: A runaway agent stops at N accepted writes for one turn. The service reads
+#: the cap from config; this is the documented default.
+DEFAULT_WRITES_PER_TURN = 3
+#: Decisions that consume a per-turn write slot. A rejected or capped call
+#: wrote nothing, so it must not count against the next attempt.
+WRITE_DECISIONS = ("written", "pending_approval")
 
 
 def new_call_id() -> str:

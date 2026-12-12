@@ -143,6 +143,7 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         openai_models=dict(config.openai_models),
         consolidation_min_age_days=config.consolidation_min_age_days,
         retention_days=config.retention_days,
+        tool_writes_per_turn=config.tool_writes_per_turn,
         embedding_provider=build_provider(config),
         policy_version=config.policy_version,
         model_version=config.model_name,
