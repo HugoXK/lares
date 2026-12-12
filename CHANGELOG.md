@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **An interrupted reply is kept as partial, not as a finished turn (#681)**:
+  a mid-stream provider failure, a cut reply, or a client disconnect now
+  persists the text it produced with `meta.partial = true`. The native `error`
+  frame is written after settlement and carries `partial`, `stored`, and
+  `turn`, so the console can refresh without racing the write and offer
+  regenerate. A settlement failure is counted as
+  `lares_stream_finalize_errors_total` and reported as an error frame instead
+  of escaping the generator and dropping the socket.
+
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check

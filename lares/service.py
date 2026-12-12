@@ -3584,8 +3584,15 @@ class App:
         *,
         engine: Optional[str] = None,
         extraction: Optional[Dict[str, Any]] = None,
+        partial: bool = False,
     ) -> Dict[str, Any]:
-        """Persist the assistant turn and run the agent path."""
+        """Persist the assistant turn and run the agent path.
+
+        ``partial`` marks a turn the model did not finish (an upstream failure,
+        a cut reply, or a client disconnect). The text is kept so the user does
+        not lose what arrived, but the row says it is not a complete answer and
+        the console can offer a regenerate instead of presenting it as final.
+        """
 
         resolved_engine = engine or self._engine_name()
         if self._canary_in_reply(context, reply, "reply"):
@@ -3594,6 +3601,8 @@ class App:
         critic = score_reply(context["spec"], delivered)
 
         meta: Dict[str, Any] = {}
+        if partial:
+            meta["partial"] = True
         if screen_verdict["action"] != "allow":
             meta["screened"] = True
             meta["screen_action"] = screen_verdict.get("action")
@@ -4240,8 +4249,11 @@ class App:
     ) -> Iterator[Dict[str, Any]]:
         parts: List[str] = []
         stream_error: Optional[LaresError] = None
+        finalize_error: Optional[LaresError] = None
+        partial = False
         started = time.monotonic()
         first_delta = True
+        stream_finished = False
         with usage_context(
             tenant_id=current_tenant(),
             user_id=context["user_id"],
@@ -4289,17 +4301,15 @@ class App:
                         chunk = pending[: len(pending) - keep]
                         pending = pending[len(pending) - keep :] if keep else ""
                         yield {"event": "chunk", "text": chunk}
+                stream_finished = True
                 if canary and not leaked and pending:
                     yield {"event": "chunk", "text": pending}
             except LaresError as error:
                 stream_error = error
+                partial = bool("".join(parts).strip())
                 self.metrics.inc(
                     "lares_stream_errors_total", labels={"engine": engine}
                 )
-                yield {
-                    "event": "error",
-                    "payload": {"code": error.code, "message": error.message},
-                }
             finally:
                 # Close the leaf while the usage context is still installed:
                 # a disconnect must bill the partial attempt with this turn's
@@ -4310,36 +4320,81 @@ class App:
                 reply = "".join(parts)
                 if not reply.strip():
                     reply = STREAM_ERROR_REPLY
-                payload = self._finalize_reply(
-                    context,
-                    reply,
-                    context["turn"],
-                    engine=engine,
-                    extraction=extraction,
-                )
-                payload["memories_used"] = [memory.to_dict() for memory in used]
-                if payload["extraction"].get("status") == "applied":
-                    payload["memory_written"] = [
-                        memory.to_dict()
-                        for memory in self.repo.list_memories(
-                            context["character"]["id"], context["branch"]
-                        )
-                        if memory.source_turn == context["turn"]
-                        and memory.source_id == context["user_message"]["id"]
-                    ]
-                else:
-                    payload["memory_written"] = []
-                payload.update(
-                    self._attribution(
-                        payload["reply"],
-                        candidates,
-                        {str(memory.id) for memory in used},
-                        context["branch"],
+                    partial = False
+                elif not stream_finished and stream_error is None:
+                    # The generator was closed (the peer left) before the
+                    # provider stream ended. The text on screen is partial
+                    # even though no LaresError was raised.
+                    partial = True
+                try:
+                    payload = self._finalize_reply(
+                        context,
+                        reply,
+                        context["turn"],
+                        engine=engine,
+                        extraction=extraction,
+                        partial=partial,
                     )
-                )
+                    payload["memories_used"] = [
+                        memory.to_dict() for memory in used
+                    ]
+                    if payload["extraction"].get("status") == "applied":
+                        payload["memory_written"] = [
+                            memory.to_dict()
+                            for memory in self.repo.list_memories(
+                                context["character"]["id"], context["branch"]
+                            )
+                            if memory.source_turn == context["turn"]
+                            and memory.source_id == context["user_message"]["id"]
+                        ]
+                    else:
+                        payload["memory_written"] = []
+                    payload.update(
+                        self._attribution(
+                            payload["reply"],
+                            candidates,
+                            {str(memory.id) for memory in used},
+                            context["branch"],
+                        )
+                    )
+                except LaresError as error:
+                    # A settlement failure must not escape a generator that has
+                    # already written frames: the server would drop the socket
+                    # and the client would see "ended early" with no reason.
+                    # The client already has the stream error (if any); record
+                    # the settlement failure for the operator instead.
+                    finalize_error = error
+                    self.metrics.inc("lares_stream_finalize_errors_total")
+                    LOGGER.warning("stream finalisation failed: %s", error)
 
-        if stream_error is None:
-            yield {"event": "done", "payload": payload}
+        if stream_error is not None:
+            yield {
+                "event": "error",
+                "payload": {
+                    "code": stream_error.code,
+                    "message": stream_error.message,
+                    "partial": partial,
+                    # The frame is written after settlement, so a client that
+                    # refreshes on it sees the stored turn, never a race with
+                    # the finalisation that is still running.
+                    "stored": finalize_error is None,
+                    "turn": int(context["turn"]),
+                },
+            }
+            return
+        if finalize_error is not None:
+            yield {
+                "event": "error",
+                "payload": {
+                    "code": finalize_error.code,
+                    "message": finalize_error.message,
+                    "partial": False,
+                    "stored": False,
+                    "turn": int(context["turn"]),
+                },
+            }
+            return
+        yield {"event": "done", "payload": payload}
 
     # ------------------------------------------------------------------
     # OpenAI-compatible chat completions (#52)
@@ -4441,11 +4496,18 @@ class App:
         extraction: Optional[Dict[str, Any]],
         candidates: List[Dict[str, Any]],
         used: Sequence[Any],
+        *,
+        partial: bool = False,
     ) -> Dict[str, Any]:
         """Screen, store, extract, and attribute exactly as the native path does."""
 
         payload = self._finalize_reply(
-            context, reply, turn, engine=engine, extraction=extraction
+            context,
+            reply,
+            turn,
+            engine=engine,
+            extraction=extraction,
+            partial=partial,
         )
         payload.update(
             self._attribution(
@@ -4718,6 +4780,7 @@ class App:
                         close()
 
         raw = "".join(parts)
+        partial = bool(raw.strip())
         if not raw.strip():
             raw = STREAM_ERROR_REPLY
         if self._canary_in_reply(context, raw, "reply"):
@@ -4729,7 +4792,14 @@ class App:
             # and return no frames: the server drops the connection.
             with capture_trace(trace):
                 self._compat_finalize(
-                    context, raw, turn, engine, extraction, candidates, used
+                    context,
+                    raw,
+                    turn,
+                    engine,
+                    extraction,
+                    candidates,
+                    used,
+                    partial=partial,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -4739,11 +4809,21 @@ class App:
         if stream_error is not None:
             with capture_trace(trace):
                 self._compat_finalize(
-                    context, raw, turn, engine, extraction, candidates, used
+                    context,
+                    raw,
+                    turn,
+                    engine,
+                    extraction,
+                    candidates,
+                    used,
+                    partial=partial,
                 )
             trace.status = "error"
             self._finish_trace(trace)
-            raise openai_compat.adapt_error(stream_error)
+            error = openai_compat.adapt_error(stream_error)
+            error.extra.setdefault("partial", partial)
+            error.extra.setdefault("turn", turn)
+            raise error
 
         delivered, verdict = self._screen_reply(raw)
         if verdict["action"] == "block":
