@@ -1403,7 +1403,8 @@ def _postgres_erase_tables() -> set:
 class PostgresEraseStatementsTests(unittest.TestCase):
     """A classified table must be deleted by the Postgres adapter too.
 
-    #712 pinned ``proactive_deliveries``; #714 pins ``scenes``.
+    #712 pinned ``proactive_deliveries``; #714 pins ``scenes``; #710 pins
+    ``inbox_items``.
     """
 
     def test_delivery_receipts_are_named_by_a_delete(self):
@@ -1411,3 +1412,6 @@ class PostgresEraseStatementsTests(unittest.TestCase):
 
     def test_scenes_are_named_by_a_delete(self):
         self.assertIn("scenes", _postgres_erase_tables())
+
+    def test_inbox_items_are_named_by_a_delete(self):
+        self.assertIn("inbox_items", _postgres_erase_tables())
