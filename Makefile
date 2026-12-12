@@ -1,4 +1,4 @@
-.PHONY: help test test-warnings web-test demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
+.PHONY: help test test-warnings web-test demo ask bench bench-adversarial bench-multilingual bench-longhorizon bench-controls grounding serve bench-gate bench-calibrate bench-recall coverage load db-check db-migrate worker maintain lint fmt docker docker-run sdk-check ci clean dist release-dry-run
 
 help:
 	@echo "Lares — agent-native companions that remember."
@@ -8,6 +8,7 @@ help:
 	@echo "  make web-test  run the console fixture under node --test"
 	@echo "  make bench-gate  compare a live bench run against the pinned baseline"
 	@echo "  make bench-calibrate  fail when judge agreement drops below the kappa floor"
+	@echo "  make bench-recall  fail when retrieval recall or cost regresses"
 	@echo "  make demo      run the end-to-end reference demo"
 	@echo "  make ask       retrieve memories for a sample query"
 	@echo "  make bench     run CompanionBench v0 + v1"
@@ -146,7 +147,7 @@ docs-check:
 	python3 scripts/gen_docs_reference.py --home --check
 	python3 scripts/check_docs_links.py
 
-ci: lint sdk-check test test-warnings web-test bench bench-adversarial bench-security bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate coverage
+ci: lint sdk-check test test-warnings web-test bench bench-adversarial bench-security bench-multilingual bench-longhorizon bench-controls bench-gate bench-calibrate bench-recall coverage
 
 # #271: both release artifacts from the tree, with no network and no `build`
 # package — setuptools' PEP 517 hooks are called directly. `DIST_DIR` is
@@ -189,3 +190,9 @@ CALIBRATION_MIN_KAPPA := 0.6
 bench-calibrate:
 	python3 -m lares bench calibrate --fixtures $(CALIBRATION_FIXTURES) \
 		--min-kappa $(CALIBRATION_MIN_KAPPA)
+
+# P14b-3: recall@k, latency, and scan cost against human-labelled neighbours.
+# The fixture is deterministic (hash embedder, fixed instant), so a regression
+# here is a retrieval change, not machine noise.
+bench-recall:
+	python3 -m lares bench recall --baseline benchmarks/recall-baseline.json
