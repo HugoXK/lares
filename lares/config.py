@@ -159,6 +159,10 @@ class Config:
     model_api_key: Optional[str] = None
     model_name: str = "deepseek-chat"
     model_timeout: float = 30.0
+    #: Upper bound on one reply. A companion answer is routinely longer than
+    #: the old hard-coded 512 tokens, and a cut reply is indistinguishable from
+    #: a finished one unless the provider's ``finish_reason`` is checked.
+    model_max_tokens: int = 2048
     model_retries: int = 2
     model_retry_backoff: float = 0.2
     model_fallback_base_url: Optional[str] = None
@@ -287,6 +291,7 @@ class Config:
             model_api_key=os.getenv("LARES_MODEL_API_KEY") or None,
             model_name=os.getenv("LARES_MODEL_NAME", "deepseek-chat"),
             model_timeout=_env_float("LARES_MODEL_TIMEOUT", 30.0),
+            model_max_tokens=max(1, _env_int("LARES_MODEL_MAX_TOKENS", 2048)),
             model_retries=max(0, _env_int("LARES_MODEL_RETRIES", 2)),
             model_retry_backoff=max(0.0, _env_float("LARES_MODEL_RETRY_BACKOFF", 0.2)),
             model_fallback_base_url=os.getenv("LARES_MODEL_FALLBACK_BASE_URL") or None,

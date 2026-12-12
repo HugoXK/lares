@@ -5,7 +5,7 @@ import urllib.error
 from unittest.mock import patch
 
 from lares.config import Config
-from lares.errors import UpstreamError
+from lares.errors import ModelTruncated, StreamIncomplete, UpstreamError
 from lares.llm import (
     DEFAULT_MAX_HISTORY_CHARS,
     DeterministicGateway,
@@ -342,6 +342,130 @@ class LLMTests(unittest.TestCase):
             OpenAICompatibleGateway("", "key", "model")
         with self.assertRaises(ValueError):
             OpenAICompatibleGateway("https://x", "", "model")
+
+
+class OutputBudgetTests(unittest.TestCase):
+    """A reply that stops early is an error, never a finished turn (#681)."""
+
+    def _gateway(self, **kwargs):
+        return OpenAICompatibleGateway(
+            "https://example.test/v1", "key", "model", **kwargs
+        )
+
+    def _stream(self, lines):
+        return patch(
+            "lares.llm.urllib.request.urlopen",
+            return_value=FakeStreamResponse(lines),
+        )
+
+    def test_stream_requires_a_terminator(self):
+        lines = ['data: {"choices":[{"delta":{"content":"half"}}]}\n\n']
+        with self._stream(lines):
+            stream = self._gateway().stream_reply(SPEC, [MEMORY], "hello")
+            self.assertEqual(next(stream), "half")
+            with self.assertRaises(StreamIncomplete):
+                next(stream)
+
+    def test_stream_accepts_finish_reason_without_done(self):
+        lines = [
+            'data: {"choices":[{"delta":{"content":"fine"}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        ]
+        with self._stream(lines):
+            deltas = list(self._gateway().stream_reply(SPEC, [MEMORY], "hello"))
+        self.assertEqual("".join(deltas), "fine")
+
+    def test_stream_reports_a_length_cut(self):
+        lines = [
+            'data: {"choices":[{"delta":{"content":"half"}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+            "data: [DONE]\n\n",
+        ]
+        with self._stream(lines):
+            stream = self._gateway(max_tokens=16).stream_reply(
+                SPEC, [MEMORY], "hello"
+            )
+            self.assertEqual(next(stream), "half")
+            with self.assertRaises(ModelTruncated) as context:
+                next(stream)
+        self.assertEqual(context.exception.code, "model_truncated")
+        self.assertEqual(context.exception.extra["max_tokens"], 16)
+        self.assertFalse(context.exception.retryable)
+
+    def test_reply_reports_a_length_cut(self):
+        response = FakeResponse(
+            {
+                "choices": [
+                    {"message": {"content": "half"}, "finish_reason": "length"}
+                ]
+            }
+        )
+        with patch("lares.llm.urllib.request.urlopen", return_value=response):
+            with self.assertRaises(ModelTruncated):
+                self._gateway().reply(SPEC, [MEMORY], "hello")
+
+    def test_reply_without_finish_reason_still_works(self):
+        response = FakeResponse({"choices": [{"message": {"content": "hi"}}]})
+        with patch("lares.llm.urllib.request.urlopen", return_value=response):
+            self.assertEqual(
+                self._gateway().reply(SPEC, [MEMORY], "hello"), "hi"
+            )
+
+    def test_the_configured_budget_reaches_both_gateways(self):
+        config = Config(
+            model_base_url="https://primary.test/v1",
+            model_api_key="key",
+            model_name="model",
+            model_retries=0,
+            model_max_tokens=4096,
+            model_fallback_base_url="https://secondary.test/v1",
+            model_fallback_api_key="key2",
+            model_fallback_name="fallback",
+        )
+        gateway = build_gateway(config)
+        self.assertIsInstance(gateway, FallbackGateway)
+        self.assertEqual(gateway.primary.max_tokens, 4096)
+        self.assertEqual(gateway.secondary.max_tokens, 4096)
+
+    def test_an_explicit_budget_overrides_the_config(self):
+        config = Config(
+            model_base_url="https://example.test/v1",
+            model_api_key="key",
+            model_name="model",
+            model_retries=0,
+            model_max_tokens=4096,
+        )
+        self.assertEqual(build_gateway(config, max_tokens=64).max_tokens, 64)
+
+    def test_an_impossible_budget_is_refused(self):
+        for value in (0, -1, 131073):
+            with self.assertRaises(ValueError):
+                self._gateway(max_tokens=value)
+
+    def test_a_deterministic_cut_is_not_retried(self):
+        class Truncating:
+            name = "truncating"
+            attempts = 1
+
+            def __init__(self):
+                self.calls = 0
+
+            def reply(self, spec, memories, user_text, history=()):
+                self.calls += 1
+                raise ModelTruncated("cut")
+
+            def stream_reply(self, spec, memories, user_text, history=()):
+                self.calls += 1
+                raise ModelTruncated("cut")
+                yield  # pragma: no cover
+
+        inner = Truncating()
+        gateway = RetryingGateway(
+            inner, retries=3, backoff=0.0, sleep=lambda _s: None
+        )
+        with self.assertRaises(ModelTruncated):
+            gateway.reply(SPEC, [MEMORY], "hello")
+        self.assertEqual(inner.calls, 1)
 
 
 class FlakyGateway:

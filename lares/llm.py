@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Seque
 from .config import Config
 from .context_budget import Section as BudgetSection
 from .context_budget import plan as plan_sections
-from .errors import UpstreamError
+from .errors import ModelFiltered, ModelTruncated, StreamIncomplete, UpstreamError
 from .fixtures import ChatRequest, FixtureStore
 from .memory import Memory
 from .persona import PersonaSpec
@@ -35,6 +35,9 @@ from .untrusted import UNTRUSTED_RULE
 from .usage import ObservedGateway, attempt_context, estimate_tokens, publish_leaf_usage
 
 DEFAULT_MAX_HISTORY_CHARS = 2400
+#: A provider will refuse a larger completion budget; validating here keeps a
+#: typo in ``LARES_MODEL_MAX_TOKENS`` from reaching the wire as a provider 400.
+MAX_OUTPUT_TOKENS = 131072
 # A recalled relic is worth more than a raw turn: the history band tops out at
 # 1.0 in ``context_budget.sections_from_turn``, so ranking relics above it keeps
 # overflow on the oldest conversation turns first.
@@ -447,18 +450,24 @@ def _normalize_usage(raw: Any) -> Optional[Dict[str, int]]:
 
 def _consume_sse_frames(
     buffer: bytes,
-) -> "tuple[List[str], bytes, bool, Optional[Dict[str, Any]], Optional[str]]":
+) -> "tuple[List[str], bytes, bool, Optional[Dict[str, Any]], Optional[str], Optional[str]]":
     """Parse complete SSE frames from ``buffer``.
 
-    Returns ``(deltas, remaining, done, usage, model)``: the content deltas
-    found, the unconsumed tail, whether the stream terminator was seen, the
-    latest provider ``usage`` object (the include-usage final chunk), and the
-    served model when the provider reports one.
+    Returns ``(deltas, remaining, done, usage, model, finish_reason)``: the
+    content deltas found, the unconsumed tail, whether the stream terminator
+    was seen, the latest provider ``usage`` object (the include-usage final
+    chunk), the served model when the provider reports one, and the terminal
+    ``finish_reason`` when the provider reports one.
+
+    ``finish_reason`` is what makes truncation visible: ``length`` means the
+    provider stopped at the output budget, while a missing terminator means the
+    stream itself ended early. Neither may be treated as a finished reply.
     """
 
     deltas: List[str] = []
     usage: Optional[Dict[str, Any]] = None
     served_model: Optional[str] = None
+    finish_reason: Optional[str] = None
     while b"\n" in buffer:
         raw, _, buffer = buffer.partition(b"\n")
         line = raw.strip(b"\r").strip()
@@ -466,7 +475,7 @@ def _consume_sse_frames(
             continue
         data = line[5:].strip()
         if data == b"[DONE]":
-            return deltas, buffer, True, usage, served_model
+            return deltas, buffer, True, usage, served_model, finish_reason
         try:
             payload = json.loads(data.decode("utf-8"))
         except ValueError:
@@ -479,13 +488,19 @@ def _consume_sse_frames(
         reported_model = payload.get("model")
         if reported_model:
             served_model = str(reported_model)
-        try:
-            delta = payload["choices"][0]["delta"].get("content")
-        except (KeyError, IndexError, TypeError):
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices:
             continue
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            continue
+        reason = choice.get("finish_reason")
+        if reason:
+            finish_reason = str(reason)
+        delta = (choice.get("delta") or {}).get("content")
         if delta:
             deltas.append(str(delta))
-    return deltas, buffer, False, usage, served_model
+    return deltas, buffer, False, usage, served_model, finish_reason
 
 
 class OpenAICompatibleGateway:
@@ -502,7 +517,7 @@ class OpenAICompatibleGateway:
         *,
         timeout: float = 30.0,
         temperature: float = 0.85,
-        max_tokens: int = 512,
+        max_tokens: int = 2048,
         max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
         budget_tokens: Optional[int] = None,
         stream_include_usage: bool = True,
@@ -511,6 +526,10 @@ class OpenAICompatibleGateway:
             raise ValueError("base_url is required")
         if not api_key:
             raise ValueError("api_key is required")
+        if not 1 <= int(max_tokens) <= MAX_OUTPUT_TOKENS:
+            raise ValueError(
+                f"max_tokens must be between 1 and {MAX_OUTPUT_TOKENS}"
+            )
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
@@ -574,6 +593,27 @@ class OpenAICompatibleGateway:
             f"model provider returned HTTP {error.code}",
             extra={"provider_status": error.code, "detail": detail},
         )
+
+    def _raise_if_cut(self, finish_reason: Optional[str]) -> None:
+        """Turn a provider's terminal reason into an honest failure.
+
+        ``length`` is not a provider error: the call succeeded, but the answer
+        is incomplete. Rendering it as a finished turn is the silent
+        truncation this slice removes. ``content_filter`` is the same problem
+        with a safety cause. Other reasons (``stop``, ``tool_calls``, or a
+        provider that reports none) keep the historical behaviour.
+        """
+
+        if finish_reason == "length":
+            raise ModelTruncated(
+                f"model reply reached the {self.max_tokens}-token output budget",
+                extra={"finish_reason": "length", "max_tokens": self.max_tokens},
+            )
+        if finish_reason == "content_filter":
+            raise ModelFiltered(
+                "model reply was stopped by the provider's content filter",
+                extra={"finish_reason": "content_filter"},
+            )
 
     def _open_stream(self, body: Dict[str, Any]) -> Any:
         """Open a stream, falling back once if the provider rejects usage.
@@ -663,7 +703,8 @@ class OpenAICompatibleGateway:
                 raise UpstreamError(f"model call failed: {error}")
 
             try:
-                content = payload["choices"][0]["message"]["content"]
+                choice = payload["choices"][0]
+                content = choice["message"]["content"]
             except (KeyError, IndexError, TypeError):
                 raise UpstreamError("invalid model response")
 
@@ -683,6 +724,9 @@ class OpenAICompatibleGateway:
                         self.provider,
                     )
                 )
+            self._raise_if_cut(
+                choice.get("finish_reason") if isinstance(choice, dict) else None
+            )
             return text
 
     def stream_reply(
@@ -737,6 +781,8 @@ class OpenAICompatibleGateway:
             produced = False
             observed_usage: Optional[Dict[str, Any]] = None
             served_model: Optional[str] = None
+            finish_reason: Optional[str] = None
+            terminated = False
             parts: List[str] = []
             started = time.monotonic()
             first_token_ms: Optional[float] = None
@@ -748,11 +794,15 @@ class OpenAICompatibleGateway:
                         if not chunk:
                             break
                         buffer += chunk
-                        deltas, buffer, done, usage, model = _consume_sse_frames(buffer)
+                        deltas, buffer, done, usage, model, reason = (
+                            _consume_sse_frames(buffer)
+                        )
                         if usage is not None:
                             observed_usage = usage
                         if model:
                             served_model = model
+                        if reason:
+                            finish_reason = reason
                         for delta in deltas:
                             produced = True
                             if first_token_ms is None:
@@ -762,6 +812,7 @@ class OpenAICompatibleGateway:
                             parts.append(str(delta))
                             yield str(delta)
                         if done:
+                            terminated = True
                             break
             except UpstreamError:
                 raise
@@ -772,6 +823,8 @@ class OpenAICompatibleGateway:
                 raise UpstreamError("model returned an empty stream")
             # The include-usage chunk carries exact tokens when the provider
             # supports it; otherwise ``None`` leaves the ledger row estimated.
+            # Publish before the completeness check: a cut or interrupted
+            # stream still cost the tokens it produced.
             usage = _normalize_usage(observed_usage)
             resolved_model = served_model or self.model
             publish_leaf_usage(self, resolved_model, usage)
@@ -789,6 +842,16 @@ class OpenAICompatibleGateway:
                     first_token_ms or 0.0, 3
                 )
                 span["attributes"]["streamed_chars"] = len("".join(parts))
+            # A provider that reports a terminal reason is complete even when
+            # it omits the ``[DONE]`` sentinel; some OpenAI-compatible servers
+            # do. Without either signal this is an interrupted stream, not a
+            # finished reply, and must not be stored as one.
+            if not terminated and finish_reason is None:
+                raise StreamIncomplete(
+                    "model stream ended before completion",
+                    extra={"streamed_chars": len("".join(parts))},
+                )
+            self._raise_if_cut(finish_reason)
 
 
 
@@ -891,6 +954,7 @@ def build_gateway(
     api_key: Optional[str] = None,
     model: Optional[str] = None,
     timeout: Optional[float] = None,
+    max_tokens: Optional[int] = None,
     usage_recorder: Optional[Any] = None,
     fixture_store: Optional[FixtureStore] = None,
     budget_tokens: Optional[int] = None,
@@ -914,6 +978,11 @@ def build_gateway(
     resolved_key = api_key or (config.model_api_key if config else None)
     resolved_model = model or (config.model_name if config else "deepseek-chat")
     resolved_timeout = timeout or (config.model_timeout if config else 30.0)
+    resolved_max_tokens = (
+        max_tokens
+        if max_tokens is not None
+        else (config.model_max_tokens if config is not None else 2048)
+    )
     resolved_include_usage = (
         config.stream_include_usage if config is not None else True
     )
@@ -938,6 +1007,7 @@ def build_gateway(
                 resolved_key,
                 resolved_model,
                 timeout=resolved_timeout,
+                max_tokens=resolved_max_tokens,
                 budget_tokens=resolved_budget,
                 stream_include_usage=resolved_include_usage,
             )
@@ -960,6 +1030,7 @@ def build_gateway(
                 fallback_key,
                 fallback_model or resolved_model,
                 timeout=resolved_timeout,
+                max_tokens=resolved_max_tokens,
                 budget_tokens=resolved_budget,
                 stream_include_usage=resolved_include_usage,
             )
@@ -1049,6 +1120,11 @@ class RetryingGateway:
             except UpstreamError as error:
                 last_error = error
                 self._count("lares_model_failures_total")
+                # A deterministic cut (the output budget) is not a transport
+                # failure: the same call produces the same cut, so retrying it
+                # only doubles the bill and the latency.
+                if not getattr(error, "retryable", True):
+                    raise
                 if attempt + 1 < self.attempts:
                     self._count("lares_model_retries_total")
                     self._pause(attempt)
@@ -1070,6 +1146,8 @@ class RetryingGateway:
                 except UpstreamError as error:
                     last_error = error
                     self._count("lares_model_failures_total")
+                    if not getattr(error, "retryable", True):
+                        raise
                     if attempt + 1 < self.attempts:
                         self._count("lares_model_retries_total")
                         self._pause(attempt)
