@@ -163,6 +163,10 @@ class Config:
     #: the old hard-coded 512 tokens, and a cut reply is indistinguishable from
     #: a finished one unless the provider's ``finish_reason`` is checked.
     model_max_tokens: int = 2048
+    #: Optional bounded continuation when a provider stops at the output
+    #: budget. ``0`` keeps the honest failure (the default); each unit is one
+    #: extra provider call, and the whole assembled reply is screened once.
+    model_continuations: int = 0
     model_retries: int = 2
     model_retry_backoff: float = 0.2
     model_fallback_base_url: Optional[str] = None
@@ -296,6 +300,9 @@ class Config:
             model_name=os.getenv("LARES_MODEL_NAME", "deepseek-chat"),
             model_timeout=_env_float("LARES_MODEL_TIMEOUT", 30.0),
             model_max_tokens=max(1, _env_int("LARES_MODEL_MAX_TOKENS", 2048)),
+            model_continuations=max(
+                0, min(8, _env_int("LARES_MODEL_CONTINUATIONS", 0))
+            ),
             model_retries=max(0, _env_int("LARES_MODEL_RETRIES", 2)),
             model_retry_backoff=max(0.0, _env_float("LARES_MODEL_RETRY_BACKOFF", 0.2)),
             model_fallback_base_url=os.getenv("LARES_MODEL_FALLBACK_BASE_URL") or None,

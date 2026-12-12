@@ -7,7 +7,9 @@ from unittest.mock import patch
 from lares.config import Config
 from lares.errors import ModelTruncated, StreamIncomplete, UpstreamError
 from lares.llm import (
+    CONTINUE_PROMPT,
     DEFAULT_MAX_HISTORY_CHARS,
+    ContinuingGateway,
     DeterministicGateway,
     FallbackGateway,
     OpenAICompatibleGateway,
@@ -19,6 +21,8 @@ from lares.llm import (
 from lares.memory import new_memory
 from lares.observability import Metrics
 from lares.persona import PersonaSpec
+from lares.repository import InMemoryRepository
+from lares.tracing import capture_trace, record_prompt, start_turn_trace
 from lares.usage import leaf_usage
 
 SPEC = PersonaSpec.from_card(
@@ -546,6 +550,203 @@ class ProviderRequirementTests(unittest.TestCase):
         with self.assertRaises(ValueError) as context:
             build_gateway(config)
         self.assertIn("FALLBACK", str(context.exception))
+
+
+class ContinuationTests(unittest.TestCase):
+    """A bounded second call finishes a cut reply instead of shipping it."""
+
+    class TruncatingOnce:
+        name = "truncating"
+
+        def __init__(self):
+            self.calls = []
+
+        def reply(self, spec, memories, user_text, history=()):
+            self.calls.append((user_text, list(history)))
+            if len(self.calls) == 1:
+                raise ModelTruncated("cut", extra={"partial": "half"})
+            return " rest"
+
+        def stream_reply(self, spec, memories, user_text, history=()):
+            self.calls.append((user_text, list(history)))
+            if len(self.calls) == 1:
+                yield "half"
+                raise ModelTruncated("cut")
+            yield " rest"
+
+    def test_a_cut_reply_is_finished_by_one_more_call(self):
+        inner = self.TruncatingOnce()
+        gateway = ContinuingGateway(inner, continuations=1)
+        self.assertEqual(gateway.reply(SPEC, [MEMORY], "hello"), "half rest")
+        self.assertEqual(inner.calls[1][0], CONTINUE_PROMPT)
+        roles = [item["role"] for item in inner.calls[1][1]]
+        self.assertEqual(roles, ["user", "assistant"])
+        self.assertEqual(inner.calls[1][1][0]["text"], "hello")
+        self.assertEqual(inner.calls[1][1][1]["text"], "half")
+
+    def test_a_cut_stream_is_finished_without_duplicating_the_prefix(self):
+        inner = self.TruncatingOnce()
+        gateway = ContinuingGateway(inner, continuations=1)
+        deltas = list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+        self.assertEqual(deltas, ["half", " rest"])
+
+    def test_zero_continuations_keeps_the_honest_failure(self):
+        gateway = ContinuingGateway(self.TruncatingOnce(), continuations=0)
+        with self.assertRaises(ModelTruncated) as context:
+            gateway.reply(SPEC, [MEMORY], "hello")
+        self.assertEqual(context.exception.extra["partial"], "half")
+
+    def test_an_exhausted_budget_reports_the_whole_partial(self):
+        # Distinct segments, so accumulation is distinguishable from a
+        # duplicated prefix: "abc" can only come from appending three calls.
+        class AlwaysCut:
+            name = "always"
+
+            def __init__(self):
+                self.segments = ["a", "b", "c"]
+                self.calls = []
+
+            def reply(self, spec, memories, user_text, history=()):
+                self.calls.append((user_text, list(history)))
+                segment = self.segments[len(self.calls) - 1]
+                raise ModelTruncated("cut", extra={"partial": segment})
+
+            def stream_reply(self, spec, memories, user_text, history=()):
+                self.calls.append((user_text, list(history)))
+                yield self.segments[len(self.calls) - 1]
+                raise ModelTruncated("cut")
+
+        inner = AlwaysCut()
+        gateway = ContinuingGateway(inner, continuations=2)
+        with self.assertRaises(ModelTruncated) as context:
+            gateway.reply(SPEC, [MEMORY], "hello")
+        self.assertEqual(context.exception.extra["partial"], "abc")
+        self.assertEqual([len(history) for _text, history in inner.calls], [0, 2, 4])
+        self.assertEqual(
+            [item["text"] for item in inner.calls[1][1]], ["hello", "a"]
+        )
+        self.assertEqual(
+            [item["text"] for item in inner.calls[2][1]],
+            ["hello", "a", CONTINUE_PROMPT, "b"],
+        )
+        streamed = AlwaysCut()
+        gateway = ContinuingGateway(streamed, continuations=2)
+        with self.assertRaises(ModelTruncated) as streamed_error:
+            list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+        self.assertEqual(streamed_error.exception.extra["partial"], "abc")
+
+    def test_a_continued_turn_keeps_the_turn_prompt_for_replay(self):
+        class RecordingCut:
+            """A leaf that publishes its prompt, the way a real one does."""
+
+            name = "recording"
+            model = "cut-model"
+
+            def __init__(self):
+                self.calls = 0
+
+            def reply(self, spec, memories, user_text, history=()):
+                record_prompt(
+                    [{"role": "user", "content": user_text}], model=self.model
+                )
+                self.calls += 1
+                if self.calls == 1:
+                    raise ModelTruncated("cut", extra={"partial": "half "})
+                return "finished."
+
+        trace = start_turn_trace(
+            InMemoryRepository(),
+            conversation_id="conv_1",
+            turn=1,
+            tenant_id="t1",
+            enabled=False,
+        )
+        gateway = ContinuingGateway(RecordingCut(), continuations=1)
+        with capture_trace(trace):
+            reply = gateway.reply(SPEC, [MEMORY], "hello")
+        self.assertEqual(reply, "half finished.")
+        # The durable record describes the turn, not the helper call: replay
+        # re-asking "Continue the previous reply…" would explain nothing.
+        self.assertEqual(
+            trace.replay_prompt, [{"role": "user", "content": "hello"}]
+        )
+        self.assertEqual(trace.replay_params.get("model"), "cut-model")
+
+    def test_the_wrapper_forwards_the_leaf_model_and_its_metrics(self):
+        class Leaf:
+            name = "leaf"
+            model = "leaf-model"
+
+            def __init__(self):
+                self.metrics = None
+
+            def attach_metrics(self, metrics):
+                self.metrics = metrics
+
+        inner = Leaf()
+        gateway = ContinuingGateway(inner, continuations=1)
+        self.assertEqual(gateway.model, "leaf-model")
+        metrics = Metrics()
+        gateway.attach_metrics(metrics)
+        self.assertIs(inner.metrics, metrics)
+
+    def test_an_empty_cut_is_not_continued(self):
+        class EmptyCut:
+            name = "empty"
+
+            def reply(self, spec, memories, user_text, history=()):
+                raise ModelTruncated("cut", extra={"partial": ""})
+
+            def stream_reply(self, spec, memories, user_text, history=()):
+                raise ModelTruncated("cut")
+                yield  # pragma: no cover
+
+        gateway = ContinuingGateway(EmptyCut(), continuations=2)
+        with self.assertRaises(ModelTruncated):
+            gateway.reply(SPEC, [MEMORY], "hello")
+
+    def test_the_configured_continuations_reach_the_gateway(self):
+        config = Config(
+            model_base_url="https://provider.test/v1",
+            model_api_key="key",
+            model_retries=0,
+            model_continuations=2,
+        )
+        gateway = build_gateway(config)
+        self.assertIsInstance(gateway, ContinuingGateway)
+        self.assertEqual(gateway.continuations, 2)
+
+    def test_a_continuation_survives_the_context_budget(self):
+        # The re-ask carries the partial as the last history turn. Under a
+        # budget that turn used to be auctioned away, so the model read
+        # "continue from where you stopped" with nothing to continue, restarted,
+        # and the caller got partial + a whole new answer - worse than the
+        # truncation it replaced (CR at a82b17dd).
+        partial = "half of a long answer " * 150
+        history = [
+            {"role": "user", "text": "question"},
+            {"role": "assistant", "text": partial},
+        ]
+        gateway = OpenAICompatibleGateway(
+            "https://provider.invalid/v1", "key", "model", budget_tokens=300
+        )
+        messages = gateway._messages(SPEC, [MEMORY], CONTINUE_PROMPT, history)
+        self.assertEqual(messages[-1]["content"], CONTINUE_PROMPT)
+        self.assertTrue(
+            any(partial.strip() in message["content"] for message in messages),
+            [message["role"] for message in messages],
+        )
+        # Without a budget the same history already kept the partial, so the
+        # budgeted path is the only one that could regress here.
+        plain = OpenAICompatibleGateway("https://provider.invalid/v1", "key", "model")
+        self.assertTrue(
+            any(
+                partial.strip() in message["content"]
+                for message in plain._messages(
+                    SPEC, [MEMORY], CONTINUE_PROMPT, history
+                )
+            )
+        )
 
 
 class ResilienceTests(unittest.TestCase):
