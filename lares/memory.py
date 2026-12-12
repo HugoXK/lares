@@ -1460,15 +1460,29 @@ def fork(
     memories: Iterable[Memory],
     from_branch: str,
     to_branch: str,
+    *,
+    user_id: str,
 ) -> List[Memory]:
-    """Copy active memories into a new branch (copy-on-write)."""
+    """Copy one owner's active memories into a new branch (copy-on-write).
+
+    ``main`` is shared by every conversation on a character, so a branch filter
+    alone would copy another owner's private text into the caller's child
+    branch (#621). A branch is a per-user history, not a per-character bucket.
+    """
 
     if not from_branch or not to_branch or from_branch == to_branch:
         raise ValueError("fork requires two distinct branch ids")
+    owner = str(user_id or "")
+    if not owner:
+        raise ValueError("fork requires an owner")
 
     clones: List[Memory] = []
     for memory in memories:
-        if memory.branch_id != from_branch or memory.status != "active":
+        if (
+            memory.branch_id != from_branch
+            or memory.status != "active"
+            or str(memory.meta.get("user_id") or "") != owner
+        ):
             continue
         clones.append(
             Memory(
@@ -1497,16 +1511,40 @@ def rollback(
     branch: str,
     to_turn: int,
     *,
+    user_id: str,
+    source_ids: Optional[Iterable[str]] = None,
     reason: str = "branch rollback",
 ) -> List[Memory]:
-    """Tombstone memories on ``branch`` written after ``to_turn``."""
+    """Tombstone one owner's memories on ``branch`` written after ``to_turn``.
 
+    ``source_ids`` names the messages this rollback removes. A branch is shared
+    by every conversation on the character, and one person may hold several
+    conversations there, so the turn number alone cannot separate them: two
+    conversations both have a turn 3. When the caller passes the removed
+    message ids, a relic that names a different source is kept, which stops a
+    rollback to conversation A from undoing conversation B (#621). A relic
+    without a source id (legacy or manually seeded) has no conversation to
+    distinguish, so the turn-only rule still applies to it. ``None`` keeps the
+    turn-only rule for callers that are not scoped to one conversation, such as
+    a child branch that only one conversation can hold.
+    """
+
+    owner = str(user_id or "")
+    if not owner:
+        raise ValueError("rollback requires an owner")
+    removed = None if source_ids is None else {str(value) for value in source_ids}
     changed: List[Memory] = []
     for memory in memories:
         if (
             memory.branch_id == branch
             and memory.status == "active"
+            and str(memory.meta.get("user_id") or "") == owner
             and memory.source_turn > to_turn
+            and (
+                removed is None
+                or not memory.source_id
+                or str(memory.source_id) in removed
+            )
         ):
             memory.status = "tombstoned"
             memory.meta["tombstone_reason"] = reason
