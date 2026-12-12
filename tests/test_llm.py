@@ -7,7 +7,9 @@ from unittest.mock import patch
 from lares.config import Config
 from lares.errors import ModelTruncated, StreamIncomplete, UpstreamError
 from lares.llm import (
+    CONTINUE_PROMPT,
     DEFAULT_MAX_HISTORY_CHARS,
+    ContinuingGateway,
     DeterministicGateway,
     FallbackGateway,
     OpenAICompatibleGateway,
@@ -546,6 +548,96 @@ class ProviderRequirementTests(unittest.TestCase):
         with self.assertRaises(ValueError) as context:
             build_gateway(config)
         self.assertIn("FALLBACK", str(context.exception))
+
+
+class ContinuationTests(unittest.TestCase):
+    """A bounded second call finishes a cut reply instead of shipping it."""
+
+    class TruncatingOnce:
+        name = "truncating"
+
+        def __init__(self):
+            self.calls = []
+
+        def reply(self, spec, memories, user_text, history=()):
+            self.calls.append((user_text, list(history)))
+            if len(self.calls) == 1:
+                raise ModelTruncated("cut", extra={"partial": "half"})
+            return " rest"
+
+        def stream_reply(self, spec, memories, user_text, history=()):
+            self.calls.append((user_text, list(history)))
+            if len(self.calls) == 1:
+                yield "half"
+                raise ModelTruncated("cut")
+            yield " rest"
+
+    def test_a_cut_reply_is_finished_by_one_more_call(self):
+        inner = self.TruncatingOnce()
+        gateway = ContinuingGateway(inner, continuations=1)
+        self.assertEqual(gateway.reply(SPEC, [MEMORY], "hello"), "half rest")
+        self.assertEqual(inner.calls[1][0], CONTINUE_PROMPT)
+        roles = [item["role"] for item in inner.calls[1][1]]
+        self.assertEqual(roles, ["user", "assistant"])
+        self.assertEqual(inner.calls[1][1][0]["text"], "hello")
+        self.assertEqual(inner.calls[1][1][1]["text"], "half")
+
+    def test_a_cut_stream_is_finished_without_duplicating_the_prefix(self):
+        inner = self.TruncatingOnce()
+        gateway = ContinuingGateway(inner, continuations=1)
+        deltas = list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+        self.assertEqual(deltas, ["half", " rest"])
+
+    def test_zero_continuations_keeps_the_honest_failure(self):
+        gateway = ContinuingGateway(self.TruncatingOnce(), continuations=0)
+        with self.assertRaises(ModelTruncated) as context:
+            gateway.reply(SPEC, [MEMORY], "hello")
+        self.assertEqual(context.exception.extra["partial"], "half")
+
+    def test_an_exhausted_budget_reports_the_whole_partial(self):
+        class AlwaysCut:
+            name = "always"
+
+            def reply(self, spec, memories, user_text, history=()):
+                raise ModelTruncated("cut", extra={"partial": "half"})
+
+            def stream_reply(self, spec, memories, user_text, history=()):
+                yield "half"
+                raise ModelTruncated("cut")
+
+        gateway = ContinuingGateway(AlwaysCut(), continuations=2)
+        with self.assertRaises(ModelTruncated) as context:
+            gateway.reply(SPEC, [MEMORY], "hello")
+        self.assertEqual(context.exception.extra["partial"], "halfhalfhalf")
+        with self.assertRaises(ModelTruncated) as streamed:
+            list(gateway.stream_reply(SPEC, [MEMORY], "hello"))
+        self.assertEqual(streamed.exception.extra["partial"], "halfhalfhalf")
+
+    def test_an_empty_cut_is_not_continued(self):
+        class EmptyCut:
+            name = "empty"
+
+            def reply(self, spec, memories, user_text, history=()):
+                raise ModelTruncated("cut", extra={"partial": ""})
+
+            def stream_reply(self, spec, memories, user_text, history=()):
+                raise ModelTruncated("cut")
+                yield  # pragma: no cover
+
+        gateway = ContinuingGateway(EmptyCut(), continuations=2)
+        with self.assertRaises(ModelTruncated):
+            gateway.reply(SPEC, [MEMORY], "hello")
+
+    def test_the_configured_continuations_reach_the_gateway(self):
+        config = Config(
+            model_base_url="https://provider.test/v1",
+            model_api_key="key",
+            model_retries=0,
+            model_continuations=2,
+        )
+        gateway = build_gateway(config)
+        self.assertIsInstance(gateway, ContinuingGateway)
+        self.assertEqual(gateway.continuations, 2)
 
 
 class ResilienceTests(unittest.TestCase):

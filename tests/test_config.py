@@ -75,6 +75,21 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {"LARES_MODEL_REQUIRED": "0"}, clear=False):
             self.assertFalse(Config.from_env().model_required)
 
+    def test_model_continuations_are_bounded(self):
+        self.assertEqual(Config().model_continuations, 0)
+        with patch.dict(
+            os.environ, {"LARES_MODEL_CONTINUATIONS": "2"}, clear=False
+        ):
+            self.assertEqual(Config.from_env().model_continuations, 2)
+        with patch.dict(
+            os.environ, {"LARES_MODEL_CONTINUATIONS": "-3"}, clear=False
+        ):
+            self.assertEqual(Config.from_env().model_continuations, 0)
+        with patch.dict(
+            os.environ, {"LARES_MODEL_CONTINUATIONS": "99"}, clear=False
+        ):
+            self.assertEqual(Config.from_env().model_continuations, 8)
+
     def test_embedding_and_retention_config(self):
         env = {
             "LARES_EMBEDDING_BASE_URL": "https://api.test/v1",
