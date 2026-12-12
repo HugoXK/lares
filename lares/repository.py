@@ -1360,6 +1360,70 @@ def _lore_row(row: Any) -> Dict[str, Any]:
     }
 
 
+# P32a (#35): one receipt per (decision, channel, dedupe key); a replay never
+# bumps ``attempts``, and ``state`` is the lifecycle the card fixes.
+DELIVERY_STATES = ("pending", "delivered", "suppressed", "failed")
+
+
+class DeliveryConflict(RuntimeError):
+    """A dedupe key already belongs to another decision or channel."""
+
+
+def _delivery_row(
+    decision_id: str,
+    channel: str,
+    dedupe_key: str,
+    now: Optional[float],
+    tenant_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    character_id: Optional[str] = None,
+    *,
+    state: str = "pending",
+    attempts: int = 1,
+    last_error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate one receipt and return the adapter-neutral stored shape."""
+    for name, value in (
+        ("decision_id", decision_id),
+        ("channel", channel),
+        ("dedupe_key", dedupe_key),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a non-empty string")
+    if state not in DELIVERY_STATES:
+        raise ValueError(f"state must be one of {DELIVERY_STATES}")
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
+        raise ValueError("attempts must be a non-negative integer")
+    return {
+        "id": "dlv_" + uuid.uuid4().hex[:16], "decision_id": decision_id,
+        "tenant_id": str(tenant_id or ""), "user_id": str(user_id or ""),
+        "character_id": str(character_id or ""), "channel": channel,
+        "dedupe_key": dedupe_key, "state": state, "attempts": attempts,
+        "last_error": last_error, "delivered_at": None,
+        "created_at": time.time() if now is None else float(now),
+    }
+
+
+def _delivery_from_row(row: Any) -> Dict[str, Any]:
+    """A SQL row back into the shape ``record_delivery`` returns."""
+    receipt = dict(row)
+    receipt["attempts"] = int(receipt["attempts"])
+    receipt["created_at"] = float(receipt["created_at"])
+    receipt["delivered_at"] = (
+        None if receipt["delivered_at"] is None else float(receipt["delivered_at"])
+    )
+    return receipt
+
+
+def _replayed_delivery(
+    existing: Dict[str, Any], decision_id: str, channel: str, dedupe_key: str
+) -> Dict[str, Any]:
+    """Return the stored receipt; a different owner of the key raises."""
+    if existing["decision_id"] != decision_id or existing["channel"] != channel:
+        raise DeliveryConflict(dedupe_key)
+    return existing
+
+
 SHARE_GRANTEE_KINDS = ("user", "character")
 
 
@@ -1453,6 +1517,23 @@ class Repository(Protocol):
         include_revoked: bool = False,
     ) -> List[Dict[str, Any]]:
         """Shares of a tenant, narrowed by relic or by grantee."""
+
+    def record_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """One receipt per dedupe key; a replay keeps ``attempts``."""
+
+    def get_delivery(
+        self, delivery_id: str, *, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """One receipt by id, or ``None``; a foreign tenant reads ``None``."""
+
+    def list_deliveries(
+        self, state: Optional[str] = None, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Receipts newest first, optionally by state and tenant."""
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -1930,6 +2011,7 @@ class InMemoryRepository:
         # here with ``revoked_at`` set, because the grant's history is the
         # record of what a citation saw, not the relic itself.
         self.memory_shares: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+        self.deliveries: Dict[str, Dict[str, Any]] = {}
         self.relationships: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.states: Dict[str, LarState] = {}
         self.events: List[Dict[str, Any]] = []
@@ -2227,6 +2309,46 @@ class InMemoryRepository:
                 continue
             rows.append(dict(row))
         rows.sort(key=lambda row: (row["granted_at"], row["id"]))
+        return rows
+
+    def record_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id, character_id
+        )
+        existing = next(
+            (dict(item) for item in self.deliveries.values()
+             if item["dedupe_key"] == dedupe_key),
+            None,
+        )
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self.deliveries[row["id"]] = row
+        return dict(row)
+
+    def get_delivery(
+        self, delivery_id: str, *, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self.deliveries.get(str(delivery_id))
+        if row is None or (tenant_id is not None and row["tenant_id"] != tenant_id):
+            return None
+        return dict(row)
+
+    def list_deliveries(
+        self, state: Optional[str] = None, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if state is not None and state not in DELIVERY_STATES:
+            raise ValueError(f"state must be one of {DELIVERY_STATES}")
+        rows = [
+            dict(row)
+            for row in self.deliveries.values()
+            if (state is None or row["state"] == state)
+            and (tenant_id is None or row["tenant_id"] == tenant_id)
+        ]
+        rows.sort(key=lambda row: (-row["created_at"], row["id"]))
         return rows
 
     def get_memory(
@@ -4154,6 +4276,16 @@ class InMemoryRepository:
             del self.proactive_prefs[key]
         erased["proactive_prefs"] = len(prefs_keys)
 
+        # P32a (#35): receipts name the subject; an unattributed row stays.
+        delivery_ids = [
+            delivery_id
+            for delivery_id, row in self.deliveries.items()
+            if user_id and row.get("user_id") == user_id
+        ]
+        for delivery_id in delivery_ids:
+            del self.deliveries[delivery_id]
+        erased["proactive_deliveries"] = len(delivery_ids)
+
         with self._list_lock:
             removed = [
                 index
@@ -5382,6 +5514,75 @@ class SqliteRepository:
             tuple(params),
         )
         return [dict(row) for row in rows]
+
+    def _delivery_by_key(self, dedupe_key: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM proactive_deliveries WHERE dedupe_key = ?",
+            (dedupe_key,),
+        )
+        return None if row is None else _delivery_from_row(row)
+
+    def record_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id, character_id
+        )
+        existing = self._delivery_by_key(dedupe_key)
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self._execute(
+            "INSERT INTO proactive_deliveries (id, decision_id, tenant_id, "
+            "user_id, character_id, channel, dedupe_key, state, attempts, "
+            "last_error, created_at, delivered_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (dedupe_key) DO NOTHING",
+            tuple(row[key] for key in (
+                "id", "decision_id", "tenant_id", "user_id", "character_id",
+                "channel", "dedupe_key", "state", "attempts", "last_error",
+                "created_at", "delivered_at",
+            )),
+        )
+        stored = self._delivery_by_key(dedupe_key)
+        if stored is None:  # the unique key or our insert guarantees a row
+            raise RuntimeError("delivery receipt vanished after insert")
+        return stored
+
+    def get_delivery(
+        self, delivery_id: str, *, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM proactive_deliveries WHERE id = ?", (delivery_id,)
+        )
+        if row is None:
+            return None
+        receipt = _delivery_from_row(row)
+        if tenant_id is not None and receipt["tenant_id"] != tenant_id:
+            return None
+        return receipt
+
+    def list_deliveries(
+        self, state: Optional[str] = None, *, tenant_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if state is not None and state not in DELIVERY_STATES:
+            raise ValueError(f"state must be one of {DELIVERY_STATES}")
+        clauses: List[str] = []
+        params: List[Any] = []
+        if state is not None:
+            clauses.append("state = ?")
+            params.append(state)
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._fetchall(
+            "SELECT * FROM proactive_deliveries"
+            + where
+            + " ORDER BY created_at DESC, id",
+            tuple(params),
+        )
+        return [_delivery_from_row(row) for row in rows]
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -8193,6 +8394,11 @@ class SqliteRepository:
             (
                 "proactive",
                 "DELETE FROM proactive_events WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "proactive_deliveries",
+                "DELETE FROM proactive_deliveries WHERE user_id = ?",
                 (user_id,),
             ),
         )

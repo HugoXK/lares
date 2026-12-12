@@ -13,9 +13,10 @@ from lares import migrations, repository
 from lares.errors import BadRequest, EmbeddingDimensionMismatch
 from lares.lore import entries_from_card
 from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_scope
-from lares.postgres import PostgresRepository
+from lares.postgres import POSTGRES_SCHEMA, PostgresRepository
 from lares.repository import (
     SCHEMA_VERSION,
+    DeliveryConflict,
     InMemoryRepository,
     SqliteRepository,
     aging_sql_params,
@@ -2277,7 +2278,68 @@ class ShareContract:
         self.assertEqual(self.repo.list_shares(tenant_id=tenant), [])
 
 
-class InMemoryRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
+class DeliveryContract:
+    """P32a (#35): the delivery ledger, asserted for every adapter."""
+
+    def delivery(self, decision_id="dec_1", channel="inbox", dedupe_key="dk_1",
+                 now=1000.0, **fields):
+        return self.repo.record_delivery(
+            decision_id, channel, dedupe_key, now, **fields
+        )
+
+    def test_delivery_replay_is_idempotent(self):
+        first = self.delivery()
+        again = self.delivery(now=1010.0)
+        self.assertEqual((first["id"], again["attempts"]), (again["id"], 1))
+        self.assertEqual((again["state"], again["created_at"]), ("pending", 1000.0))
+        self.assertEqual(self.repo.get_delivery(first["id"])["dedupe_key"], "dk_1")
+
+    def test_dedupe_key_cannot_be_stolen(self):
+        self.delivery()
+        for decision_id, channel in (("dec_3", "inbox"), ("dec_1", "email")):
+            with self.assertRaises(DeliveryConflict):
+                self.repo.record_delivery(decision_id, channel, "dk_1", 1030.0)
+        self.assertEqual(len(self.repo.list_deliveries()), 1)
+
+    def test_delivery_reads_are_tenant_scoped_and_newest_first(self):
+        t1 = self.delivery("dec_1", "inbox", "dk_1", 1000.0, tenant_id="t1",
+                           user_id="u1", character_id="c1")
+        self.delivery("dec_2", "email", "dk_2", 1001.0, tenant_id="t1",
+                      user_id="u1", character_id="c1")
+        self.delivery("dec_3", "inbox", "dk_3", 1002.0, tenant_id="t2",
+                      user_id="u2", character_id="c2")
+        self.assertEqual(
+            [r["decision_id"] for r in self.repo.list_deliveries(tenant_id="t1")],
+            ["dec_2", "dec_1"])
+        self.assertIsNone(self.repo.get_delivery(t1["id"], tenant_id="t2"))
+        self.assertEqual(self.repo.list_deliveries(tenant_id="t9"), [])
+        with self.assertRaises(ValueError):
+            self.repo.list_deliveries(state="archived")
+
+
+class DeliverySchemaTests(unittest.TestCase):
+    """P32a (#35): v26 is forward-only and both bootstraps carry the ledger."""
+
+    def test_v26_builds_the_ledger_and_leaves_no_pending_step(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        columns = {
+            row[1]
+            for row in repo._connection.execute(
+                "PRAGMA table_info(proactive_deliveries)"
+            )
+        }
+        self.assertEqual(columns, {
+            "id", "decision_id", "tenant_id", "user_id", "character_id",
+            "channel", "dedupe_key", "state", "attempts", "last_error",
+            "created_at", "delivered_at"})
+        self.assertEqual(repo.pending_migrations(), [])
+        self.assertTrue(
+            any("proactive_deliveries" in sql for sql in POSTGRES_SCHEMA)
+        )
+
+
+class InMemoryRepositoryTests(RepositoryContract, DeliveryContract, ShareContract, unittest.TestCase):
     def make_repo(self):
         return InMemoryRepository()
 
@@ -2326,7 +2388,7 @@ class InMemoryListMemoriesRaceTests(unittest.TestCase):
         self.assertTrue(any(text.startswith("live ") for text in texts))
 
 
-class SqliteRepositoryTests(RepositoryContract, ShareContract, unittest.TestCase):
+class SqliteRepositoryTests(RepositoryContract, DeliveryContract, ShareContract, unittest.TestCase):
     def make_repo(self):
         return SqliteRepository(":memory:")
 
@@ -3167,7 +3229,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "tenant and model keyed embeddings"),
+            (migrations.SCHEMA_VERSION, "proactive delivery ledger"),
         )
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
@@ -3175,10 +3237,20 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(feature_flags.version, 24)
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 5)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[26]), 2)
         self.assertIn(
-            "tenant_id",
-            migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],
+            "proactive_deliveries",
+            migrations.POSTGRES_MIGRATION_STEPS[26][0],
+        )
+        embeddings = next(
+            item
+            for item in migrations.STEPS
+            if item.name == "tenant and model keyed embeddings"
+        )
+        self.assertEqual(embeddings.version, 25)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[25]), 5)
+        self.assertIn(
+            "tenant_id", migrations.POSTGRES_MIGRATION_STEPS[25][0]
         )
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"

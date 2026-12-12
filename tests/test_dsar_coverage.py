@@ -318,6 +318,16 @@ def _seed(repo, tag: str):
         }
     )
     repo.add_block(user, "target-" + tag, tenant_id="default")
+    # P32a (#35): a receipt names the subject, so an erase must drop it too.
+    repo.record_delivery(
+        "dec-" + tag,
+        "inbox",
+        "dk-" + tag,
+        now=1.0,
+        tenant_id="default",
+        user_id=user,
+        character_id=character,
+    )
     repo.save_proactive_prefs(
         {
             "user_id": user,
