@@ -2144,6 +2144,34 @@ def _audit_traces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_replay(args: argparse.Namespace) -> int:
+    """Summarise stored turns; ``--verify`` re-derives each prompt."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .replay_report import (
+        build_replay_audit,
+        render_replay_audit,
+        replay_audit_exit,
+    )
+
+    config = Config.from_env()
+    repository = build_repository(config)
+    try:
+        report = build_replay_audit(
+            repository,
+            tenant_id=args.tenant,
+            conversation_id=args.conversation,
+            limit=args.limit,
+            verify=args.verify,
+            budget_tokens=config.context_budget_tokens,
+        )
+    finally:
+        repository.close()
+    print(render_replay_audit(report, as_json=args.json))
+    return replay_audit_exit(report)
+
+
 def _audit_writes(args: argparse.Namespace) -> int:
     """Answer "why was this written / why was it dropped" from the table."""
 
@@ -3312,6 +3340,31 @@ def _timezone_arg(value: str) -> str:
     return value
 
 
+AUDIT_REPLAY_LIMIT = 1000
+AUDIT_REPLAY_MAX_LIMIT = 10_000
+
+
+def _audit_replay_limit(value: str) -> int:
+    """A page size that cannot become a self-inflicted outage.
+
+    ``--verify`` reconstructs one prompt per row, so an unbounded ``--limit``
+    turns a typo into a million reconstructions. The ceiling is enforced here,
+    where the error message can name the flag and both bounds.
+    """
+
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            "invalid int value: {!r}".format(value)
+        ) from None
+    if limit < 1 or limit > AUDIT_REPLAY_MAX_LIMIT:
+        raise argparse.ArgumentTypeError(
+            "must be between 1 and {} (got {})".format(AUDIT_REPLAY_MAX_LIMIT, limit)
+        )
+    return limit
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the real ``lares`` argument parser.
 
@@ -4102,6 +4155,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_cache_parser.add_argument("--tenant", default="default")
     audit_cache_parser.add_argument("--json", action="store_true")
+
+    audit_replay_parser = audit_sub.add_parser(
+        "replay", help="stored turns: integrity, redaction and replayability"
+    )
+    audit_replay_parser.add_argument(
+        "--tenant", default=None, help="tenant to audit (default: all tenants)"
+    )
+    audit_replay_parser.add_argument(
+        "--conversation", default=None, help="limit the audit to one conversation"
+    )
+    audit_replay_parser.add_argument(
+        "--limit",
+        type=_audit_replay_limit,
+        default=AUDIT_REPLAY_LIMIT,
+        help=(
+            "page size (default {}, max {}".format(AUDIT_REPLAY_LIMIT, AUDIT_REPLAY_MAX_LIMIT)
+            + "); --verify costs one reconstruction per row"
+        ),
+    )
+    audit_replay_parser.add_argument(
+        "--verify", action="store_true", help="rebuild each prompt from live state"
+    )
+    audit_replay_parser.add_argument("--json", action="store_true")
 
     audit_memory_parser = audit_sub.add_parser(
         "memory", help="every memory edit, deletion, undo, and actor for a user"
@@ -4961,6 +5037,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_turn(args)
         if args.action == "cache":
             return _audit_cache(args)
+
+        if args.action == "replay":
+            return _audit_replay(args)
 
 
         if args.action == "decisions":

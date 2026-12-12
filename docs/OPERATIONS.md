@@ -1523,6 +1523,25 @@ HMAC-SHA256 using `LARES_BUNDLE_SIGNING_KEY`. Long text is marked `truncated`;
 `lares replay verify <dir>` exits `2` on any signature, hash, count or
 field-allowlist drift.
 
+`lares audit replay [--tenant <id>] [--conversation <id>] [--limit N]
+[--verify]` summarises retained turn records: hash integrity, canary
+redaction, prompt and relic counts and serving models. `--verify` rebuilds each
+prompt from the live conversation, character card and relics, separating
+reproducible, drifted and unavailable rows. A failing integrity check exits
+`2`; `--verify` drift exits `1`.
+
+The read is one page, so the report has to say when it is not the whole table:
+with more rows than `--limit` it prints `truncated at N (more exist)`, reports
+`status partial` and exits `3`. `--limit` defaults to `1000` and is capped at
+`10000`, because `--verify` reconstructs one prompt per row. `--tenant` defaults
+to all tenants, unlike the sibling `audit` subcommands.
+
+`--verify` buys reproducibility by rebuilding each prompt under the budget the
+turn was assembled with, read from the record's own `params.budget_tokens`, and
+falls back to `LARES_CONTEXT_BUDGET_TOKENS` only for records that predate that
+field. Without it, a routine budget change would surface as replay drift that no
+data change explains.
+
 ## Retrieval inspection (P16)
 
 Every chat turn also writes one bounded `turn_retrievals` row: the ranked

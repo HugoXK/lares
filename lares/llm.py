@@ -291,6 +291,11 @@ def _record_prompt(
             spec, memories, user_text, history, max_history_chars
         )
     knobs = dict(params or {})
+    if allocation is not None:
+        # The audit replays a stored turn with the budget it was assembled
+        # under; recording it here is what lets ``audit replay --verify`` tell
+        # a data change from a LARES_CONTEXT_BUDGET_TOKENS change.
+        knobs.setdefault("budget_tokens", int(allocation.budget))
     if collector is None:
         return messages
     attributes: Dict[str, Any] = {
