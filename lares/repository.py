@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    Mapping,
     Optional,
     Protocol,
     Sequence,
@@ -1360,6 +1361,79 @@ def _lore_row(row: Any) -> Dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------- inbox
+# P37a (#40): the proactive inbox store. ``state`` is the lifecycle the card
+# fixes; transitions record a first timestamp and never delete the row. The
+# row holds no message text -- title/body, pagination and the five routes are
+# the follow-up slice -- so an item is ids and timing only.
+INBOX_STATES = ("unread", "read", "dismissed", "snoozed", "started")
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    return None if value is None else float(value)
+
+
+def _normalise_inbox_item(item: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate one inbox row and return the adapter-neutral stored shape."""
+
+    for name in ("decision_id", "tenant_id", "user_id", "character_id"):
+        value = item.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a non-empty string")
+    state = item.get("state", "unread")
+    if state not in INBOX_STATES:
+        raise ValueError(f"state must be one of {INBOX_STATES}, got {state!r}")
+    created = item.get("created_at")
+    return {
+        "id": str(item.get("id") or ("inb_" + uuid.uuid4().hex[:16])),
+        "decision_id": item["decision_id"],
+        "tenant_id": item["tenant_id"],
+        "user_id": item["user_id"],
+        "character_id": item["character_id"],
+        "created_at": time.time() if created is None else float(created),
+        "read_at": _optional_float(item.get("read_at")),
+        "dismissed_at": _optional_float(item.get("dismissed_at")),
+        "snoozed_until": _optional_float(item.get("snoozed_until")),
+        "state": state,
+    }
+
+
+def _filter_inbox(
+    rows: Sequence[Mapping[str, Any]], state: Optional[str], now: float
+) -> List[Dict[str, Any]]:
+    """Visible rows: dismissed hidden unless asked for, live snoozes hidden."""
+
+    visible = []
+    for row in rows:
+        if state is None:
+            if row["state"] == "dismissed":
+                continue
+            until = row["snoozed_until"]
+            if row["state"] == "snoozed" and until is not None and until > now:
+                continue
+        elif row["state"] != state:
+            continue
+        visible.append(dict(row))
+    return visible
+
+
+def _inbox_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """A SQL row back into the shape ``save_inbox_item`` accepted."""
+
+    return {
+        "id": str(row["id"]),
+        "decision_id": str(row["decision_id"]),
+        "tenant_id": str(row["tenant_id"]),
+        "user_id": str(row["user_id"]),
+        "character_id": str(row["character_id"]),
+        "created_at": float(row["created_at"]),
+        "read_at": _optional_float(row["read_at"]),
+        "dismissed_at": _optional_float(row["dismissed_at"]),
+        "snoozed_until": _optional_float(row["snoozed_until"]),
+        "state": str(row["state"]),
+    }
+
+
 SHARE_GRANTEE_KINDS = ("user", "character")
 
 
@@ -1453,6 +1527,39 @@ class Repository(Protocol):
         include_revoked: bool = False,
     ) -> List[Dict[str, Any]]:
         """Shares of a tenant, narrowed by relic or by grantee."""
+
+    def save_inbox_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Store one proactive inbox item and return the stored shape.
+
+        P32a's ``record_delivery`` will call this once both cards merge; this
+        slice seeds items directly and does not depend on it. A redelivery for
+        the same (tenant, user, decision) updates the existing row instead of
+        writing a second one, and ``state`` defaults to ``unread``.
+        """
+
+    def get_inbox_item(
+        self,
+        inbox_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """One item by id; the optional owner filters fail closed."""
+
+    def list_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """The user's items, newest first.
+
+        ``state=None`` hides dismissed rows and live snoozes; a snooze whose
+        ``snoozed_until`` has passed is visible again. An explicit state
+        filters exactly and ignores the snooze clock.
+        """
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -1930,6 +2037,7 @@ class InMemoryRepository:
         # here with ``revoked_at`` set, because the grant's history is the
         # record of what a citation saw, not the relic itself.
         self.memory_shares: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+        self.inbox_items: Dict[str, Dict[str, Any]] = {}
         self.relationships: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.states: Dict[str, LarState] = {}
         self.events: List[Dict[str, Any]] = []
@@ -2228,6 +2336,53 @@ class InMemoryRepository:
             rows.append(dict(row))
         rows.sort(key=lambda row: (row["granted_at"], row["id"]))
         return rows
+
+    def save_inbox_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        row = _normalise_inbox_item(item)
+        for existing in self.inbox_items.values():
+            if (
+                existing["tenant_id"] == row["tenant_id"]
+                and existing["user_id"] == row["user_id"]
+                and existing["decision_id"] == row["decision_id"]
+            ):
+                existing["character_id"] = row["character_id"]
+                return dict(existing)
+        self.inbox_items[row["id"]] = row
+        return dict(row)
+
+    def get_inbox_item(
+        self,
+        inbox_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None:
+            return None
+        if tenant_id is not None and row["tenant_id"] != tenant_id:
+            return None
+        if user_id is not None and row["user_id"] != user_id:
+            return None
+        return dict(row)
+
+    def list_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        stamp = time.time() if now is None else float(now)
+        rows = [
+            dict(row)
+            for row in self.inbox_items.values()
+            if row["tenant_id"] == tenant_id and row["user_id"] == user_id
+        ]
+        visible = _filter_inbox(rows, state, stamp)
+        visible.sort(key=lambda row: (-row["created_at"], row["id"]))
+        return visible
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -5382,6 +5537,90 @@ class SqliteRepository:
             tuple(params),
         )
         return [dict(row) for row in rows]
+
+    def save_inbox_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        row = _normalise_inbox_item(item)
+        existing = self._fetchone(
+            "SELECT * FROM inbox_items WHERE tenant_id = ? AND user_id = ? "
+            "AND decision_id = ?",
+            (row["tenant_id"], row["user_id"], row["decision_id"]),
+        )
+        if existing is not None:
+            self._execute(
+                "UPDATE inbox_items SET character_id = ? WHERE id = ?",
+                (row["character_id"], existing["id"]),
+            )
+            return _inbox_from_row(
+                self._fetchone(
+                    "SELECT * FROM inbox_items WHERE id = ?", (existing["id"],)
+                )
+            )
+        self._execute(
+            "INSERT INTO inbox_items (id, decision_id, tenant_id, user_id, "
+            "character_id, created_at, read_at, dismissed_at, snoozed_until, "
+            "state) VALUES (?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (id) DO UPDATE SET decision_id = excluded.decision_id, "
+            "tenant_id = excluded.tenant_id, user_id = excluded.user_id, "
+            "character_id = excluded.character_id, "
+            "created_at = excluded.created_at, read_at = excluded.read_at, "
+            "dismissed_at = excluded.dismissed_at, "
+            "snoozed_until = excluded.snoozed_until, state = excluded.state",
+            (
+                row["id"],
+                row["decision_id"],
+                row["tenant_id"],
+                row["user_id"],
+                row["character_id"],
+                row["created_at"],
+                row["read_at"],
+                row["dismissed_at"],
+                row["snoozed_until"],
+                row["state"],
+            ),
+        )
+        return _inbox_from_row(
+            self._fetchone(
+                "SELECT * FROM inbox_items WHERE id = ?", (row["id"],)
+            )
+        )
+
+    def get_inbox_item(
+        self,
+        inbox_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM inbox_items WHERE id = ?", (inbox_id,)
+        )
+        if row is None:
+            return None
+        item = _inbox_from_row(row)
+        if tenant_id is not None and item["tenant_id"] != tenant_id:
+            return None
+        if user_id is not None and item["user_id"] != user_id:
+            return None
+        return item
+
+    def list_inbox_items(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        state: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        stamp = time.time() if now is None else float(now)
+        rows = [
+            _inbox_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM inbox_items WHERE tenant_id = ? AND user_id = ? "
+                "ORDER BY created_at DESC, id",
+                (tenant_id, user_id),
+            )
+        ]
+        return _filter_inbox(rows, state, stamp)
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
