@@ -5,6 +5,9 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Pending memory-tool approvals are durable (#55)**: schema v26 adds
+  `memory_approvals`, erased with its subject; resolution follows in a stacked
+  slice.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check

@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    Mapping,
     Optional,
     Protocol,
     Sequence,
@@ -749,6 +750,66 @@ def _normalize_memory_pattern(record: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": float(created) if created is not None else time.time(),
         "meta": copy.deepcopy(meta),
     }
+
+
+APPROVAL_TOOLS = ("search", "write", "correct", "forget")
+MAX_APPROVAL_PAYLOAD_BYTES = 65536
+
+
+def _normalize_memory_approval(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one new tool decision; create is always ``pending``.
+
+    Accepting an ``approved`` row here would let any caller forge a decision
+    without a resolution, so the transition is not a create concern at all.
+    """
+
+    if not isinstance(record, dict):
+        raise BadRequest("memory approval must be an object")
+    tool = str(record.get("tool") or "").strip().lower()
+    if tool not in APPROVAL_TOOLS:
+        raise BadRequest("memory approval tool must be one of %s" % (APPROVAL_TOOLS,))
+    payload = record.get("payload")
+    payload = {} if payload is None else payload
+    if not isinstance(payload, dict):
+        raise BadRequest("memory approval payload must be an object")
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    if len(encoded.encode("utf-8")) > MAX_APPROVAL_PAYLOAD_BYTES:
+        raise BadRequest("memory approval payload is too large")
+    created = float(record.get("created_at") or time.time())
+    expires = float(record.get("expires_at") or created + 86400.0)
+    if expires <= created:
+        raise BadRequest("memory approval must expire after it was created")
+    return {
+        "id": str(record.get("id") or "appr_" + uuid.uuid4().hex),
+        "tenant_id": str(record.get("tenant_id") or "default"),
+        "user_id": str(record["user_id"]) if record.get("user_id") else None,
+        "character_id": str(record.get("character_id") or ""),
+        "tool": tool,
+        "payload": copy.deepcopy(payload),
+        "status": "pending",
+        "created_at": created,
+        "expires_at": expires,
+        "resolved_at": None,
+    }
+
+
+def _memory_approval_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    try:
+        payload = json.loads(row["payload_json"] or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    value = {key: row[key] for key in (
+        "id", "tenant_id", "user_id", "character_id", "tool", "status"
+    )}
+    value.update(
+        payload=payload if isinstance(payload, dict) else {},
+        created_at=float(row["created_at"]),
+        expires_at=float(row["expires_at"]),
+        resolved_at=(
+            float(row["resolved_at"]) if row["resolved_at"] is not None else None
+        ),
+    )
+    return value
 
 
 def _outbox_payload_has_foreign_tenant(value: Any, tenant_id: str) -> bool:
@@ -1526,6 +1587,22 @@ class Repository(Protocol):
         limit: int = 1000,
     ) -> List[Dict[str, Any]]: ...
     def delete_memory_pattern(self, pattern_id: str) -> bool: ...
+    def save_memory_approval(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_memory_approval(
+        self, approval_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_memory_approvals(
+        self,
+        tenant_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]: ...
+
+
+
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None: ...
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
@@ -1964,6 +2041,7 @@ class InMemoryRepository:
         # ``list_stream_frames`` returns strictly greater seqs.
         self.stream_frames: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
         self.memory_patterns: Dict[str, Dict[str, Any]] = {}
+        self.memory_approvals: Dict[str, Dict[str, Any]] = {}
         self.write_decisions: List[Dict[str, Any]] = []
         self.episodes: Dict[str, Dict[str, Any]] = {}
         self.episode_memories: Dict[str, set] = {}
@@ -2701,6 +2779,52 @@ class InMemoryRepository:
     def delete_memory_pattern(self, pattern_id: str) -> bool:
         with self._list_lock:
             return self.memory_patterns.pop(str(pattern_id), None) is not None
+
+    def save_memory_approval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_approval(record)
+        with self._list_lock:
+            return copy.deepcopy(
+                self.memory_approvals.setdefault(value["id"], value)
+            )
+
+    def get_memory_approval(
+        self, approval_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        with self._list_lock:
+            row = self.memory_approvals.get(str(approval_id))
+            if row is None:
+                return None
+            if tenant_id is not None and row["tenant_id"] != tenant_id:
+                return None
+            return copy.deepcopy(row)
+
+    def list_memory_approvals(
+        self,
+        tenant_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        wanted = (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("character_id", character_id),
+            ("status", status),
+        )
+        with self._list_lock:
+            rows = [
+                copy.deepcopy(row)
+                for row in self.memory_approvals.values()
+                if all(value is None or row[key] == value for key, value in wanted)
+            ]
+        rows.sort(key=lambda row: (row["created_at"], row["id"]))
+        return rows[: int(limit)]
+
+
 
     def save_turn_trace(self, trace: Dict[str, Any]) -> Dict[str, Any]:
         value = _normalize_turn_trace(trace)
@@ -4172,7 +4296,15 @@ class InMemoryRepository:
             ]
             for pattern_id in pattern_ids:
                 del self.memory_patterns[pattern_id]
+            approval_ids = [
+                approval_id
+                for approval_id, row in self.memory_approvals.items()
+                if row.get("user_id") == user_id
+            ]
+            for approval_id in approval_ids:
+                del self.memory_approvals[approval_id]
         erased["patterns"] = len(pattern_ids)
+        erased["approvals"] = len(approval_ids)
 
         surviving_ids = set(self.memories.copy())
         embedding_ids = [
@@ -6277,6 +6409,70 @@ class SqliteRepository:
             self._execute("DELETE FROM memory_patterns WHERE id = ?", (str(pattern_id),))
             return True
 
+    def save_memory_approval(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        value = _normalize_memory_approval(record)
+        with self._lock:
+            existing = self._fetchone(
+                "SELECT * FROM memory_approvals WHERE id = ?", (value["id"],)
+            )
+            if existing is not None:
+                return _memory_approval_row(existing)
+            self._execute(
+                "INSERT INTO memory_approvals "
+                "(id, tenant_id, user_id, character_id, tool, payload_json, "
+                "status, created_at, expires_at, resolved_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    value["id"], value["tenant_id"], value["user_id"],
+                    value["character_id"], value["tool"],
+                    json.dumps(value["payload"], ensure_ascii=False, sort_keys=True),
+                    value["status"], value["created_at"], value["expires_at"],
+                    value["resolved_at"],
+                ),
+            )
+        return copy.deepcopy(value)
+
+    def get_memory_approval(
+        self, approval_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        sql = "SELECT * FROM memory_approvals WHERE id = ?"
+        params: List[Any] = [str(approval_id)]
+        if tenant_id is not None:
+            sql += " AND tenant_id = ?"
+            params.append(tenant_id)
+        row = self._fetchone(sql, tuple(params))
+        return _memory_approval_row(row) if row is not None else None
+
+    def list_memory_approvals(
+        self,
+        tenant_id: Optional[str] = None,
+        *,
+        user_id: Optional[str] = None,
+        character_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        sql = "SELECT * FROM memory_approvals WHERE 1=1"
+        params: List[Any] = []
+        for column, value in (
+            ("tenant_id", tenant_id),
+            ("user_id", user_id),
+            ("character_id", character_id),
+            ("status", status),
+        ):
+            if value is not None:
+                sql += " AND " + column + " = ?"
+                params.append(value)
+        sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
+        params.append(int(limit))
+        return [
+            _memory_approval_row(row) for row in self._fetchall(sql, tuple(params))
+        ]
+
+
+
     def usage_spend(
         self,
         tenant_id: str,
@@ -8057,6 +8253,11 @@ class SqliteRepository:
             return self._hard_delete_scoped(user_id, scopes, marker)
 
         statements = (
+            (
+                "approvals",
+                "DELETE FROM memory_approvals WHERE user_id = ?",
+                (user_id,),
+            ),
             (
                 "usage",
                 "DELETE FROM usage_records WHERE user_id = ? OR conversation_id IN "

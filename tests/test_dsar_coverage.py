@@ -426,6 +426,18 @@ def _seed(repo, tag: str):
             "meta": {"source": "coverage"},
         }
     )
+    # #55: a pending decision can quote the words before any relic exists.
+    repo.save_memory_approval(
+        {
+            "tenant_id": "default",
+            "user_id": user,
+            "character_id": character,
+            "tool": "write",
+            "payload": {"text": "subject approval"},
+            "created_at": 1.0,
+            "expires_at": 10.0,
+        }
+    )
     return user, character, conversation, memory
 
 
@@ -454,6 +466,7 @@ def _assert_erased(test, repo, ids) -> None:
 
     test.assertEqual(repo.get_embeddings([memory]), {})
     test.assertEqual(repo.list_memory_patterns(user_id=user), [])
+    test.assertEqual(repo.list_memory_approvals(user_id=user), [])
     test.assertEqual(repo.list_messages(conversation), [])
     test.assertEqual(
         [item for item in repo.list_conversations() if item["user_id"] == user],
@@ -1075,6 +1088,7 @@ TRUNCATED_SECTIONS = {
     "traces": False,
     "retrievals": False,
     "patterns": False,
+    "approvals": False,
     # #464
     "shares": False,
 }

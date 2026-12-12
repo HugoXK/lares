@@ -45,6 +45,9 @@ ERASE_COVERED: Dict[str, str] = {
     "episodes": "episodes",
     "episode_memories": "episode_memories",
     "memory_patterns": "patterns",
+    # P52 (#55): a pending tool approval can quote the memory it proposes, so
+    # it carries the subject's words even before any relic exists.
+    "memory_approvals": "approvals",
     # #462: the erase statement removes the subject's own grants and every
     # grant pointing at a relic it deletes, before the relic goes.
     # #464: export lists them too, as ids and directions rather than text: a
@@ -137,6 +140,7 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",
     "memory_patterns": "patterns",
+    "memory_approvals": "approvals",
     # #464: grants over relics are listed as ids and directions, never as text;
     # the relic each one points at is already under ``memories``.
     "memory_shares": "shares",

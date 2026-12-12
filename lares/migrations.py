@@ -716,6 +716,44 @@ POSTGRES_V25_EMBEDDING_KEYS = (
     "ON memory_embeddings(tenant_id, model)",
 )
 
+# P52 (#55): a tool decision is stored before anybody is asked, so a crash
+# cannot turn "pending" into a silent write.
+MIGRATION_V26_APPROVALS = """
+CREATE TABLE IF NOT EXISTS memory_approvals (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    user_id TEXT,
+    character_id TEXT NOT NULL DEFAULT '',
+    tool TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    resolved_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_approvals_pending
+    ON memory_approvals(tenant_id, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_memory_approvals_user
+    ON memory_approvals(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_approvals_character
+    ON memory_approvals(tenant_id, character_id, created_at);
+"""
+POSTGRES_V26_APPROVALS = (
+    "CREATE TABLE IF NOT EXISTS memory_approvals ("
+    " id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " user_id TEXT, character_id TEXT NOT NULL DEFAULT '',"
+    " tool TEXT NOT NULL, payload_json TEXT NOT NULL,"
+    " status TEXT NOT NULL DEFAULT 'pending',"
+    " created_at DOUBLE PRECISION NOT NULL,"
+    " expires_at DOUBLE PRECISION NOT NULL, resolved_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_approvals_pending "
+    "ON memory_approvals(tenant_id, status, expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_approvals_user "
+    "ON memory_approvals(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_approvals_character "
+    "ON memory_approvals(tenant_id, character_id, created_at)",
+)
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1528,7 +1566,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1679,6 +1717,12 @@ STEPS: Tuple[Migration, ...] = (
         "tenant and model keyed embeddings",
         (MIGRATION_V25_EMBEDDING_KEYS,),
         POSTGRES_V25_EMBEDDING_KEYS,
+    ),
+    Migration(
+        26,
+        "memory write approvals",
+        (MIGRATION_V26_APPROVALS,),
+        POSTGRES_V26_APPROVALS,
     ),
 )
 
