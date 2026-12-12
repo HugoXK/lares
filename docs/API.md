@@ -130,7 +130,9 @@ curl -s -X POST http://127.0.0.1:8787/v1/retrieve \
 `evidence` span (`turn`, `start`, `end`, `text`) of that turn. A missing or
 unknown turn, a bad span, or blocked text is `rejected` and writes nothing. It
 runs the extraction pipeline, so the caller cannot set `status`, `importance`
-or `branch_id`.
+or `branch_id`. Text carrying PII, or a write that would supersede an active
+relic, is `pending_approval` with an `approval_id`; nothing is stored until an
+admin resolves it.
 
 `POST /v1/tools/memory/search` is the same read as `/v1/retrieve`, wrapped in
 the envelope every P52 tool shares: `tool`, `call_id` (echoed when supplied),

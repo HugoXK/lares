@@ -221,6 +221,35 @@ class ToolWriteTests(unittest.TestCase):
         self.assertEqual(result["memory"]["importance"], 0.5)
         self.assertEqual(result["memory"]["meta"]["source"], "tool")
 
+    def test_a_pii_write_waits_for_approval_and_stores_nothing(self):
+        text = "My card is 4111 1111 1111 1111."
+        result = self.app.memory_tool_write(self._body(text=text))
+        self.assertEqual(result["decision"], "pending_approval")
+        self.assertIn("pii:card", result["reason"])
+        approval = self.app.repo.get_memory_approval(result["approval_id"])
+        self.assertEqual((approval["tool"], approval["status"]), ("write", "pending"))
+        self.assertEqual(approval["payload"]["text"], text)
+        self.assertEqual(self._tool_memories(), [])
+
+    def test_a_superseding_write_waits_for_approval(self):
+        first = self.app.memory_tool_write(self._body(text="I like jasmine tea"))
+        self.assertEqual(first["decision"], "written")
+        add_turn(self.app, self.character, turn=2, text="I dislike jasmine tea")
+        text = "I dislike jasmine tea"
+        result = self.app.memory_tool_write(
+            {
+                "character_id": self.character["id"],
+                "kind": "preference",
+                "text": text,
+                "source_turn": 2,
+                "evidence": {"turn": 2, "start": 0, "end": len(text), "text": text},
+            }
+        )
+        self.assertEqual(result["decision"], "pending_approval")
+        self.assertIn("supersedes:1", result["reason"])
+        old = self.app.repo.get_memory(first["memory_id"], tenant_id="default")
+        self.assertEqual(old.status, "active")
+
     def test_the_per_turn_cap_returns_capped(self):
         for text in ("Miso is a cat", "Ada is my sister", "April is my birthday"):
             self.assertEqual(
