@@ -5,6 +5,12 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **ANN recall is measured, not assumed (#623)**: `lares embeddings verify`
+  samples stored vectors deterministically and compares the adapter's top-k
+  with the exact cosine scan, reporting `recall@k`, top-1 agreement and p50/p95
+  latency per tenant. SQLite and the in-memory store still run the check and
+  report `1.0`; a tenant with no vectors is `no_data`; `--min-recall` gates a
+  cutover or a scheduled job with exit `1`. The command never writes.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check

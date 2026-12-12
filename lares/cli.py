@@ -2968,6 +2968,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print a single JSON document on stdout (check, plan, reindex)",
     )
+    embeddings_parser = subparsers.add_parser(
+        "embeddings", help="verify ANN recall against the exact vector scan"
+    )
+    embeddings_sub = embeddings_parser.add_subparsers(dest="action")
+    embeddings_verify = embeddings_sub.add_parser(
+        "verify",
+        help="sample stored vectors and compare ANN top-k with the exact scan",
+    )
+    embeddings_verify.add_argument("--tenant", default=None)
+    embeddings_verify.add_argument("--sample", type=int, default=100)
+    embeddings_verify.add_argument("--k", type=int, default=10)
+    embeddings_verify.add_argument("--min-recall", type=float, default=0.95)
+    embeddings_verify.add_argument("--json", action="store_true")
     doctor_parser = subparsers.add_parser(
         "doctor", help="run the nine isolated health checks and exit 1 on any fail"
     )
@@ -3692,6 +3705,67 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except KeyboardInterrupt:
             print("\nstopping")
         return 0
+    if args.command == "embeddings":
+        import json
+
+        from .config import Config
+        from .embedding_verify import verify_embeddings
+        from .factory import build_app
+
+        if args.action != "verify":
+            print("usage: lares embeddings {verify}", file=sys.stderr)
+            return 2
+        if args.sample < 0:
+            print("error: --sample must not be negative", file=sys.stderr)
+            return 2
+        if args.k <= 0:
+            print("error: --k must be positive", file=sys.stderr)
+            return 2
+        app = build_app(Config.from_env())
+        try:
+            report = verify_embeddings(
+                app, tenant_id=args.tenant, sample=args.sample, k=args.k
+            )
+        finally:
+            app.repo.close()
+        failed = [
+            row for row in report["tenants"]
+            if row["recall"] is not None and row["recall"] < args.min_recall
+        ]
+        if args.json:
+            print(json.dumps(report, sort_keys=True))
+        elif report["status"] == "no_data":
+            print(
+                "no embeddings for model %s; run `lares db reindex` first"
+                % report["model"]
+            )
+        else:
+            print(
+                "%-17s %-7s %-5s %-6s %-8s %-10s %-7s %-8s"
+                % ("tenant", "mode", "dim", "rows", "recall@k", "top1", "p50ms", "p95ms")
+            )
+            for row in report["tenants"]:
+                print(
+                    "%-17s %-7s %-5s %-6d %-8s %-10s %-7s %-8s"
+                    % (
+                        row["tenant_id"],
+                        row["index_mode"],
+                        row["dim"] if row["dim"] is not None else "-",
+                        row["rows"],
+                        "n/a" if row["recall"] is None else "%.4f" % row["recall"],
+                        "n/a" if row["top1"] is None else "%.4f" % row["top1"],
+                        row["p50_ms"],
+                        row["p95_ms"],
+                    )
+                )
+        for row in failed:
+            print(
+                "problem: tenant %s recall@%d %.4f < %.4f"
+                % (row["tenant_id"], report["k"], row["recall"], args.min_recall),
+                file=sys.stderr,
+            )
+        return 1 if failed else 0
+
     if args.command == "db":
         import json
 
