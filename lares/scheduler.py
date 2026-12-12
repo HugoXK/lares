@@ -7,11 +7,16 @@ proactive policy. Delivery (push/websocket) is a separate adapter.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import socket
 import time
+import uuid
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from datetime import time as wall_time
 from typing import Callable, Optional, Sequence
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from .proactive import Candidate
 from .service import App
@@ -20,6 +25,38 @@ from .service import App
 # the same row. It names the schedule, never a subject: the lease table is
 # process bookkeeping only, which is the premise of its DSAR exemption (#509).
 TICK_LEASE_NAME = "worker.tick"
+
+# Deterministic anti-herd jitter inside the first five minutes of a window.
+JITTER_SPAN_SECONDS = 300.0
+
+
+class UnknownTimezone(ValueError):
+    """An IANA name this process cannot resolve and does not have to guess."""
+
+
+def resolve_timezone(name: Optional[str]) -> tuple[Optional[ZoneInfo], str]:
+    """Resolve an IANA name, or report that only the legacy offset is available.
+
+    ``available_timezones()`` is the authority when the platform ships tzdata.
+    A host with none cannot validate any name, so it falls back to the fixed
+    offset instead of rejecting every zone, and the result says so.
+    """
+
+    text = str(name or "").strip()
+    if not text:
+        return None, "offset"
+    try:
+        known = available_timezones()
+    except Exception:
+        known = set()
+    if known and text not in known:
+        raise UnknownTimezone(f"unknown timezone: {text}")
+    try:
+        return ZoneInfo(text), "iana"
+    except ZoneInfoNotFoundError:
+        if not known:
+            return None, "offset-fallback"
+        raise UnknownTimezone(f"unknown timezone: {text}")
 
 
 def process_owner() -> str:
@@ -35,6 +72,10 @@ class SchedulerResult:
     eligible: int = 0
     selected: int = 0
     recorded: int = 0
+    decisions: int = 0
+    now: float = 0.0
+    timezone: Optional[str] = None
+    timezone_source: str = "offset"
 
 
 @dataclass
@@ -64,6 +105,8 @@ class ProactiveScheduler:
         max_per_day: int = 1,
         quiet: Sequence[int] = (22, 8),
         tz_offset_hours: float = 0.0,
+        timezone: Optional[str] = None,
+        jitter_seconds: float = JITTER_SPAN_SECONDS,
         lease_owner: Optional[str] = None,
     ) -> None:
         self.app = app
@@ -71,13 +114,116 @@ class ProactiveScheduler:
         self.max_per_day = max(0, int(max_per_day))
         self.quiet = (int(quiet[0]), int(quiet[1]))
         self.tz_offset_hours = float(tz_offset_hours)
+        self.timezone_name = str(timezone).strip() if timezone else None
+        self.zone, self.timezone_source = resolve_timezone(self.timezone_name)
+        self.jitter_seconds = max(0.0, float(jitter_seconds))
         # Opaque by construction (#509, Security): host and pid, so the lease
         # row can never carry a subject id.
         self.lease_owner = lease_owner or process_owner()
 
+    def _offset_hours(self, now: float) -> float:
+        """The local UTC offset at ``now``; an IANA zone owns DST here."""
+
+        if self.zone is None:
+            return self.tz_offset_hours
+        offset = datetime.fromtimestamp(now, tz=self.zone).utcoffset()
+        return 0.0 if offset is None else offset.total_seconds() / 3600.0
+
+    @staticmethod
+    def _jitter_fraction(conversation_id: str, window_key: str) -> float:
+        """A stable fraction in ``[0, 1)`` from the conversation and window."""
+
+        digest = hashlib.sha256(
+            f"{conversation_id}:{window_key}".encode("utf-8")
+        ).digest()
+        return int.from_bytes(digest[:8], "big") / float(1 << 64)
+
+    def _window(self, conversation_id: str, now: float) -> tuple[Optional[str], float]:
+        """The allowed local window containing ``now`` and this user's send instant.
+
+        The key is the local window start. Two replicas, and both occurrences of
+        a repeated DST hour, land on the same key; a window that has not begun
+        yet returns ``(None, 0.0)`` so a tick before the allowed hours sends
+        nothing.
+        """
+
+        assert self.zone is not None
+        local = datetime.fromtimestamp(now, tz=self.zone)
+        start_hour, end_hour = self.quiet[0] % 24, self.quiet[1] % 24
+        for delta in (-1, 0, 1):
+            day = local.date() + timedelta(days=delta)
+            if start_hour == end_hour:
+                start = datetime.combine(day, wall_time(0), tzinfo=self.zone)
+                end = datetime.combine(
+                    day + timedelta(days=1), wall_time(0), tzinfo=self.zone
+                )
+            else:
+                quiet_start = datetime.combine(
+                    day, wall_time(start_hour), tzinfo=self.zone
+                )
+                quiet_end = datetime.combine(
+                    day, wall_time(end_hour), tzinfo=self.zone
+                )
+                if quiet_start < quiet_end:
+                    start = quiet_end
+                    end = datetime.combine(
+                        day + timedelta(days=1),
+                        wall_time(start_hour),
+                        tzinfo=self.zone,
+                    )
+                else:
+                    start, end = quiet_end, quiet_start
+            if start <= local < end:
+                span = min(self.jitter_seconds, (end - start).total_seconds())
+                key = start.isoformat()
+                return key, start.timestamp() + span * self._jitter_fraction(
+                    conversation_id, key
+                )
+        return None, 0.0
+
+    def _window_recorded(
+        self, character_id: str, conversation_id: str, window_key: str
+    ) -> bool:
+        """Whether this conversation already recorded a send for the window."""
+
+        for row in self.app.repo.list_proactive(character_id, 1000):
+            if row.get("kind") != "scheduler.tick":
+                continue
+            payload = row.get("payload") or {}
+            if (
+                payload.get("conversation_id") == conversation_id
+                and payload.get("window_key") == window_key
+            ):
+                return True
+        return False
+
+    def _record_window(
+        self, conversation: dict, window_key: str, now: float
+    ) -> None:
+        self.app.repo.append_proactive(
+            {
+                "id": "pro_" + uuid.uuid4().hex[:16],
+                "character_id": conversation["character_id"],
+                "user_id": conversation["user_id"],
+                "kind": "scheduler.tick",
+                "payload": {
+                    "conversation_id": conversation["id"],
+                    "window_key": window_key,
+                    "timezone": self.timezone_name,
+                },
+                "decision": {},
+                "created_at": now,
+            }
+        )
+
     def tick(self, now: Optional[float] = None) -> SchedulerResult:
         now = self.app.now() if now is None else now
-        result = SchedulerResult()
+        result = SchedulerResult(
+            now=now,
+            timezone=self.timezone_name,
+            timezone_source=self.timezone_source,
+        )
+        offset_hours = self._offset_hours(now)
 
         for conversation in self.app.repo.list_conversations():
             result.scanned += 1
@@ -89,6 +235,18 @@ class ProactiveScheduler:
             if now - last < self.min_idle:
                 continue
             result.eligible += 1
+
+            window_key = None
+            if self.zone is not None:
+                window_key, send_at = self._window(str(conversation["id"]), now)
+                if window_key is None or now < send_at:
+                    continue
+                if self._window_recorded(
+                    str(conversation["character_id"]),
+                    str(conversation["id"]),
+                    window_key,
+                ):
+                    continue
 
             relationship = self.app.repo.get_relationship(
                 conversation["character_id"], conversation["user_id"]
@@ -109,7 +267,7 @@ class ProactiveScheduler:
                         "quiet": list(self.quiet),
                         "max_per_day": self.max_per_day,
                         "sent_today": 0,
-                        "tz_offset_hours": self.tz_offset_hours,
+                        "tz_offset_hours": offset_hours,
                     },
                     "character_id": conversation["character_id"],
                     "user_id": conversation["user_id"],
@@ -119,6 +277,9 @@ class ProactiveScheduler:
             if decision["selected"]:
                 result.selected += 1
                 result.recorded += 1
+                result.decisions += 1
+                if window_key is not None:
+                    self._record_window(conversation, window_key, now)
 
         return result
 

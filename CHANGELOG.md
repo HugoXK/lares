@@ -5,6 +5,15 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Proactive scheduling is timezone- and DST-correct (#36)**: `lares schedule
+  --timezone America/New_York` resolves quiet hours with `zoneinfo`, and an IANA
+  zone wins over the legacy `--tz-offset`. A host without system tzdata falls
+  back to the fixed offset and reports `timezone_source="offset-fallback"`
+  instead of raising. In timezone mode a tick is idempotent per conversation
+  and local window, and a SHA-256 jitter inside the first five minutes of the
+  window keeps two replicas on one send instant. Without a timezone the
+  existing fixed-offset path is unchanged.
+
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
