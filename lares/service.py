@@ -12,6 +12,8 @@ latency never depends on them.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import copy
 import functools
@@ -106,7 +108,14 @@ from .episodes import (
     episodes_enabled,
     summarize_episode,
 )
-from .errors import ApiError, BadRequest, Forbidden, LaresError, Unauthorized
+from .errors import (
+    ApiError,
+    BadRequest,
+    Forbidden,
+    LaresError,
+    NotFound,
+    Unauthorized,
+)
 from .extractor import Extractor, HeuristicExtractor, evidence_error
 from .grounding import (
     AMBIGUOUS_FLOOR,
@@ -124,6 +133,17 @@ from .maintenance import (
 )
 from .maintenance import (
     run_maintenance as run_maintenance_pass,
+)
+from .media import (
+    QUARANTINED,
+    UNKNOWN,
+    MediaPolicy,
+    MediaRefused,
+    can_serve,
+    content_digest,
+    retention_deadline,
+    scan_asset,
+    state_after_scan,
 )
 from .memory import (
     DEFAULT_HALF_LIFE,
@@ -647,6 +667,10 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     # missing from this table, so the scope that should serve it was refused
     # on the one route that exists to serve memory provenance.
     ("GET", ("v1", "memories", "*", "provenance"), "memory:read"),
+    ("GET", ("v1", "media", "reviews"), "media:review"),
+    ("POST", ("v1", "media", "reviews", "*"), "media:review"),
+    ("POST", ("v1", "media"), "media:write"),
+    ("GET", ("v1", "media", "*"), "media:read"),
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
@@ -827,6 +851,8 @@ class App:
         residency: Optional[ResidencyPolicy] = None,
         age_gate: Optional[Any] = None,
         scope_weights: Optional[Mapping[str, float]] = None,
+        media_scanner: Optional[Any] = None,
+        media_policy: Optional[MediaPolicy] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -850,6 +876,10 @@ class App:
         # contract is that LARES_SCOPE_WEIGHTS takes effect for readers that do
         # not pin it, and a process that never re-reads would contradict it.
         self.scope_weights = resolve_scope_weights(scope_weights)
+        # #46: the scanner port stays optional; ``None`` is the deny-unknown
+        # adapter, so a deployment that configures nothing quarantines.
+        self.media_scanner = media_scanner
+        self._media_policy = media_policy
         self._scope_weights_fixed = scope_weights is not None
         self._scope_weights_raw = (
             None if self._scope_weights_fixed else os.environ.get(SCOPE_WEIGHTS_ENV)
@@ -7934,6 +7964,158 @@ class App:
     ) -> List[Dict[str, Any]]:
         return self.repo.list_events(session_id, limit, event_type=event_type)
 
+    # ------------------------------------------------------------------ media
+    def media_policy(self) -> MediaPolicy:
+        if self._media_policy is None:
+            self._media_policy = MediaPolicy.from_env()
+        return self._media_policy
+
+    @staticmethod
+    def _media_refused(error: MediaRefused) -> ApiError:
+        status = {
+            "unsupported_mime": 415,
+            "empty_asset": 422,
+            "too_large": 413,
+            "invalid_policy": 500,
+        }.get(error.code, 422)
+        return ApiError(status, error.code, str(error))
+
+    @staticmethod
+    def _decode_media(body: Mapping[str, Any]) -> bytes:
+        encoded = body.get("content_base64")
+        if not isinstance(encoded, str):
+            raise BadRequest("content_base64 is required")
+        try:
+            return base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            raise BadRequest("content_base64 is not valid base64")
+
+    def upload_media(self, body: Mapping[str, Any]) -> Dict[str, Any]:
+        """Store bytes in quarantine and queue a scan; never serve them yet."""
+
+        require_scope("media:write")
+        tenant = current_tenant()
+        user_id = str(current_principal().get("sub") or "")
+        data = self._decode_media(body)
+        policy = self.media_policy()
+        try:
+            mime = policy.check_upload(str(body.get("mime") or ""), len(data))
+        except MediaRefused as error:
+            raise self._media_refused(error)
+        digest = content_digest(data)
+        existing = self.repo.find_media_asset(tenant, digest)
+        if existing is not None:
+            return {
+                "asset_id": existing["id"],
+                "state": existing["state"],
+                "sha256": digest,
+                "mime": existing["mime"],
+                "size": existing["size"],
+                "deduplicated": True,
+            }
+        now = self.now()
+        asset_id = "asset_" + uuid.uuid4().hex
+        self.repo.save_media_asset(
+            {
+                "id": asset_id,
+                "tenant_id": tenant,
+                "user_id": user_id,
+                "sha256": digest,
+                "mime": mime,
+                "size": len(data),
+                "state": QUARANTINED,
+                "scan_labels": [],
+                "decision": UNKNOWN,
+                "decision_reason": "scan pending",
+                "content": data,
+                "created_at": now,
+                "decided_at": None,
+                "retention_until": retention_deadline(now, policy),
+            }
+        )
+        job = self.repo.enqueue_job(
+            {
+                "type": "media_scan",
+                "tenant_id": tenant,
+                "payload": {"asset_id": asset_id},
+            }
+        )
+        self._append_event(
+            "media.uploaded",
+            {
+                "asset_id": asset_id,
+                "tenant_id": tenant,
+                "sha256": digest,
+                "mime": mime,
+                "size": len(data),
+                "decision_id": job["id"],
+            },
+        )
+        return {
+            "asset_id": asset_id,
+            "state": QUARANTINED,
+            "sha256": digest,
+            "mime": mime,
+            "size": len(data),
+            "job_id": job["id"],
+            "deduplicated": False,
+        }
+
+    def get_media(self, asset_id: str) -> Dict[str, Any]:
+        """Return bytes only for an approved asset; quarantine is a 409."""
+
+        require_scope("media:read")
+        asset = self.repo.get_media_asset(asset_id, current_tenant())
+        if asset is None:
+            raise NotFound("media asset not found")
+        if not can_serve(asset["state"]):
+            raise ApiError(
+                409,
+                "media_not_ready",
+                "asset is %s; bytes are served only after approval" % asset["state"],
+                extra={"state": asset["state"]},
+            )
+        return {
+            "asset_id": asset["id"],
+            "state": asset["state"],
+            "mime": asset["mime"],
+            "size": asset["size"],
+            "sha256": asset["sha256"],
+            "created_at": asset["created_at"],
+            "decided_at": asset["decided_at"],
+            "content_base64": base64.b64encode(asset["content"]).decode("ascii"),
+        }
+
+    def scan_media_asset(self, asset_id: str, tenant_id: str) -> Dict[str, Any]:
+        """Run the scanner port once and persist its verdict."""
+
+        asset = self.repo.get_media_asset(asset_id, tenant_id)
+        if asset is None:
+            return {"asset_id": asset_id, "skipped": "asset not found"}
+        outcome = scan_asset(self.media_scanner, asset["content"], asset["mime"])
+        state = state_after_scan(outcome)
+        asset = dict(asset)
+        asset["state"] = state
+        asset["scan_labels"] = list(outcome.labels)
+        asset["decision"] = outcome.decision
+        asset["decision_reason"] = outcome.reason
+        asset["decided_at"] = self.now()
+        self.repo.save_media_asset(asset)
+        stored = self._append_event(
+            "media.scanned",
+            {
+                "asset_id": asset_id,
+                "tenant_id": tenant_id,
+                "state": state,
+                "decision": outcome.decision,
+                "labels": list(outcome.labels),
+                "scores": dict(outcome.scores),
+                "sha256": asset["sha256"],
+            },
+        )
+        return {"asset_id": asset_id, "state": state, "decision_id": stored["id"]}
+
+
     def _append_event(
         self,
         event_type: str,
@@ -8974,6 +9156,16 @@ class App:
 
             if method == "POST" and parts == ["v1", "auth", "session"]:
                 return 201, self.create_session(body)
+
+            if method == "POST" and parts == ["v1", "media"]:
+                return 202, self.upload_media(body)
+
+            if (
+                method == "GET"
+                and len(parts) == 3
+                and parts[:2] == ["v1", "media"]
+            ):
+                return 200, self.get_media(parts[2])
 
             if method == "GET" and parts == ["v1", "auth", "me"]:
                 return 200, dict(current_principal())

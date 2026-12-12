@@ -782,6 +782,8 @@ before parsing JSON.
 | `extraction.applied` | An extraction plan was applied to memory. |
 | `maintenance.applied` | A scheduled maintenance run completed. |
 | `mcp.tool.called` | An MCP tool call was served. |
+| `media.scanned` | A scanner verdict was stored for a media asset. |
+| `media.uploaded` | Media bytes were stored in quarantine. |
 | `memory.bulk_deleted` | A confirmed bulk delete tombstoned (or purged) memories. |
 | `memory.bulk_updated` | A signed bulk token updated memories. |
 | `memory.forget_topic_previewed` | A forget-topic preview issued a confirmation token. |
