@@ -200,6 +200,16 @@ different fixed heads, and both append the region's resources from
 international default instead of another market's phone number, and the matrix
 is versioned so a reply can be tied to the data that produced it.
 
+Every escalation appends one `crisis.escalated` event: `user_id`, severity,
+region, policy and matrix versions, the ids of the resources shown, and a
+SHA-256 of the normalised text. The message text is not copied into the record;
+it stays in the conversation the DSAR erase already removes. An `imminent`
+record sets `handoff_required`, so a webhook subscribed to `crisis.escalated`
+is the operator page. `lares crisis list` shows open rows and
+`lares crisis acknowledge <id> --actor <name>` appends the closure; the record
+is never edited. Acknowledging twice returns the first acknowledgement rather
+than writing a second one. Erasing the subject removes both events.
+
 ## 5. Data
 
 - Memory is user-visible and user-editable.

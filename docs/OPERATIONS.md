@@ -662,6 +662,12 @@ docker compose --profile postgres --profile worker up
   - `lares_stream_gaps_total` — resumes answered with `stream_gap` because the
     frames were evicted or trimmed; the reply itself is still fetchable from
     the conversation messages route, so this is a UX counter, not data loss.
+- Crisis series (`#628`):
+  - `lares_crisis_escalations_total{severity="support|imminent"}` — self-harm
+    turns routed to the fixed crisis reply. A sustained rise is a product and
+    staffing signal, not an error. Page on `handoff_required` via the
+    `crisis.escalated` webhook, not on this counter: the counter has no
+    per-incident identity and is not durable across restarts.
 - Usage ledger series (only with `LARES_USAGE_LEDGER=1`):
   - `lares_tokens_total` — prompt/completion tokens, labelled `kind` and
     `model`; `model` is bounded to the price book's keys and any unpriced

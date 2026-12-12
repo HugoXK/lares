@@ -777,6 +777,8 @@ before parsing JSON.
 | `budget.rejected` | A turn was rejected by a budget policy. |
 | `conversation.branched` | A conversation was branched. |
 | `conversation.rolled_back` | A conversation was rolled back to an earlier turn. |
+| `crisis.acknowledged` | An operator marked a crisis escalation handled. |
+| `crisis.escalated` | A self-harm turn was routed to crisis resources. |
 | `decision.recorded` | An explicit decision was recorded. |
 | `dsar.erased` | A data-subject erasure request completed. |
 | `extraction.applied` | An extraction plan was applied to memory. |
