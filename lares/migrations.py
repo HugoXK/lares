@@ -715,6 +715,17 @@ POSTGRES_V25_EMBEDDING_KEYS = (
     "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_tenant "
     "ON memory_embeddings(tenant_id, model)",
 )
+# P30a (#33): a scene is a shared transcript; tenant ownership is the
+# conversation's, so the scene row carries no duplicate tenant column.
+_V26_SCENE_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS scenes ("
+    "id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, world_id TEXT, "
+    "turn_policy TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_scenes_conversation "
+    "ON scenes(conversation_id)",
+)
+MIGRATION_V26_SCENES = ";\n".join(_V26_SCENE_STATEMENTS) + ";"
+POSTGRES_V26_SCENES = _V26_SCENE_STATEMENTS
 
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
@@ -1507,6 +1518,21 @@ def _memory_shares_exist(conn: Any) -> None:
         raise RuntimeError("v20 did not build memory_shares")
 
 
+def _scenes_exist(conn: Any) -> None:
+    """v26 post-check: the step recorded last really built ``scenes``."""
+
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        names = {row[0] for row in rows}
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+    if "scenes" not in names:
+        raise RuntimeError("v26 did not build scenes")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -1528,7 +1554,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1679,6 +1705,13 @@ STEPS: Tuple[Migration, ...] = (
         "tenant and model keyed embeddings",
         (MIGRATION_V25_EMBEDDING_KEYS,),
         POSTGRES_V25_EMBEDDING_KEYS,
+    ),
+    Migration(
+        26,
+        "multi-character scenes",
+        (MIGRATION_V26_SCENES,),
+        POSTGRES_V26_SCENES,
+        check_fn=_scenes_exist,
     ),
 )
 

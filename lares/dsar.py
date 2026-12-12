@@ -22,6 +22,9 @@ ERASE_COVERED: Dict[str, str] = {
     "memory_embeddings": "embeddings",
     "conversations": "conversations",
     "messages": "messages",
+    # #33 P30a: a scene belongs to its conversation; erase selects it through
+    # the conversation ids it removes.
+    "scenes": "scenes",
     "relationships": "relationships",
     "transactions": "transactions",
     "moderation_logs": "moderation",
@@ -150,6 +153,12 @@ EXPORT_SECTION_CAP = 1000
 # table -> one-line reason it is not in the export envelope.
 EXPORT_EXEMPTIONS: Dict[str, str] = {
     "messages": "nested under conversations: each conversation carries its own messages",
+    # #33 P30a: a scene groups a conversation's transcript; exporting it would
+    # duplicate rows the conversation section already carries.
+    "scenes": (
+        "scene bookkeeping (conversation, world, turn policy); its transcript is "
+        "already exported under conversations (#33 P30a)"
+    ),
     # #625: a replay frame duplicates a message the same envelope already
     # carries; exporting it again would publish the same text twice.
     "stream_frames": (
@@ -279,6 +288,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     ),
     "embeddings": "carried by memory_embeddings: derived from the exported memories themselves",
     "messages": "carried by conversations: every conversation embeds its messages",
+    "scenes": (
+        "scenes: erase clears them with the conversation they belong to; the "
+        "transcript is already in the conversations section (#33 P30a)"
+    ),
     "idempotency": "idempotency_keys: server-side cache, not part of the subject record",
     "blocks": "blocks: erase clears them, but no repository list API exists yet (#120 follow-up)",
     "jobs": "jobs: erase clears them; a queued job is internal work, not part of the subject record",
