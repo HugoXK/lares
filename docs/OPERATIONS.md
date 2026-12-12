@@ -2033,6 +2033,8 @@ answers `409 media_not_ready` for anything that is not `approved`.
 - DSAR erase removes the uploader's assets and their review chain. The JSON
   export does not carry binary payloads; the owner reads the chain instead.
 - Inspect one asset with `python3 -m lares audit media --asset <id>`; the output
+- Run the refusal drill with `python3 -m lares bench --suite media`; a clean run
+  ends `14/14 cases, 0 unapproved read(s) served, positive control served`.
   lists upload, scan, and reviewer events in time order, and `--json` omits the
   bytes.
 

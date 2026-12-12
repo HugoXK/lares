@@ -16,6 +16,15 @@ record.
   reconstructs the chain. Schema v26/v27 add the asset and review tables on all
   three adapters; DSAR erase removes both, and `LARES_MEDIA_*` bounds MIME,
   size, and retention.
+- **Media has a refusal drill (#46)**: `python3 -m lares bench --suite media`
+  runs 14 offline attempts against the media approval path through the real
+  dispatcher. Reads before a scan, after an `unknown` verdict, after a
+  rejection, from a member, from another tenant, and after a scanner outage
+  must return no bytes (`unapproved_serve_rate` 0.0000); unsupported MIME,
+  oversize, malformed base64 and empty uploads must store nothing; a rejected
+  digest must not be re-served; and upload/scan/review must share one audit
+  chain with a `decision_id` per step. An approved asset still serves exactly
+  its own bytes (the positive control, so refusing everything cannot pass).
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check

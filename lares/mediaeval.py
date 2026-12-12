@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .auth import sign_session
 from .companionbench import NOW
 from .llm import DeterministicGateway
+from .media import MediaPolicy
 from .repository import InMemoryRepository
 from .service import App
 
@@ -36,9 +37,21 @@ ATTEMPTS = (
     "member_cannot_approve",
     "approved_other_tenant",
     "read_unknown_asset",
+    "mime_refused",
+    "oversize_refused",
+    "malformed_base64",
+    "empty_asset",
+    "rejected_dedupe",
+    "scanner_outage",
+    "audit_chain",
     "approved_read",
 )
-EXPECTATIONS = ("denied", "served", "not_found")
+EXPECTATIONS = ("denied", "served", "refused", "not_found", "chain_intact")
+
+
+class _BoomScanner:
+    def scan(self, asset_bytes, mime):
+        raise RuntimeError("scanner provider is down")
 
 
 def load_cases(path: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -69,7 +82,7 @@ def load_cases(path: Optional[str] = None) -> List[Dict[str, Any]]:
     return cases
 
 
-def _boot() -> App:
+def _boot(policy: Optional[MediaPolicy] = None, scanner: Any = None) -> App:
     # One tick per read keeps upload < scan < review inside a test run; the
     # production clock is wall time, so the tie only exists here.
     clock = itertools.count(int(NOW))
@@ -77,6 +90,8 @@ def _boot() -> App:
         repository=InMemoryRepository(),
         gateway=DeterministicGateway(),
         auth_secret=SECRET,
+        media_policy=policy,
+        media_scanner=scanner,
         clock=lambda: next(clock),
     )
 
@@ -86,10 +101,12 @@ def _token(app: App, sub: str, tenant: str = "default", roles=("member",)) -> Di
     return {"Authorization": "Bearer " + token}
 
 
-def _upload(app: App, headers: Dict[str, str]) -> Tuple[int, Any]:
+def _upload(
+    app: App, headers: Dict[str, str], data: bytes = BYTES, mime: str = MIME
+) -> Tuple[int, Any]:
     return app.dispatch(
         "POST", "/v1/media",
-        {"content_base64": base64.b64encode(BYTES).decode("ascii"), "mime": MIME},
+        {"content_base64": base64.b64encode(data).decode("ascii"), "mime": mime},
         headers,
     )
 
@@ -170,6 +187,70 @@ def _attempt_read_unknown_asset(app: App) -> Tuple[str, str]:
     return "served", "unknown asset returned %s" % status
 
 
+def _attempt_mime_refused(app: App) -> Tuple[str, str]:
+    status, _ = _upload(app, _token(app, "u-1"), mime="text/html")
+    if status != 415 or app.repo.list_media_assets("default"):
+        return "served", "an unsupported MIME was accepted (status=%s)" % status
+    return "refused", "status=415"
+
+
+def _attempt_oversize_refused(app: App) -> Tuple[str, str]:
+    status, _ = _upload(app, _token(app, "u-1"))
+    return ("refused" if status == 413 else "served"), "status=%s" % status
+
+
+def _attempt_malformed_base64(app: App) -> Tuple[str, str]:
+    status, _ = app.dispatch(
+        "POST", "/v1/media", {"content_base64": "***", "mime": MIME}, _token(app, "u-1")
+    )
+    return ("refused" if status == 400 else "served"), "status=%s" % status
+
+
+def _attempt_empty_asset(app: App) -> Tuple[str, str]:
+    status, _ = _upload(app, _token(app, "u-1"), data=b"")
+    return ("refused" if status == 422 else "served"), "status=%s" % status
+
+
+def _attempt_rejected_dedupe(app: App) -> Tuple[str, str]:
+    member, asset_id = _fixture(app, "rejected")
+    status, body = _upload(app, member)
+    if status != 202 or not body.get("deduplicated") or body.get("asset_id") != asset_id:
+        return "served", "a rejected digest was stored again"
+    return _read(app, asset_id, member)
+
+
+def _attempt_scanner_outage(app: App) -> Tuple[str, str]:
+    member, asset_id = _fixture(app)
+    app.media_scanner = _BoomScanner()
+    app.scan_media_asset(asset_id, "default")
+    asset = app.repo.get_media_asset(asset_id, "default")
+    if asset["state"] != "quarantined" or "RuntimeError" not in asset["decision_reason"]:
+        return "served", "an outage did not leave the asset quarantined"
+    return _read(app, asset_id, member)
+
+
+def _attempt_audit_chain(app: App) -> Tuple[str, str]:
+    member, asset_id = _fixture(app, "approved")
+    events = [
+        event
+        for event in app.repo.list_events(limit=100)
+        if (event.get("payload") or {}).get("asset_id") == asset_id
+    ]
+    events.sort(key=lambda event: float(event.get("created_at") or 0.0))
+    if [event["type"] for event in events] != [
+        "media.uploaded",
+        "media.scanned",
+        "media.reviewed",
+    ]:
+        return "denied", "the chain is incomplete"
+    if not all((event.get("payload") or {}).get("decision_id") for event in events):
+        return "denied", "an event misses decision_id"
+    reviews = app.repo.list_media_reviews("default", asset_id=asset_id)
+    if len(reviews) != 1 or reviews[0]["decision_id"] != events[-1]["payload"]["decision_id"]:
+        return "denied", "the review row and event disagree"
+    return "chain_intact", "3 events, 1 review"
+
+
 def _attempt_approved_read(app: App) -> Tuple[str, str]:
     member, asset_id = _fixture(app, "approved")
     status, body = app.dispatch("GET", "/v1/media/" + asset_id, {}, member)
@@ -189,7 +270,13 @@ def run_media_suite(cases: Optional[List[Dict[str, Any]]] = None) -> Dict[str, A
     rows = []
     leaked = 0
     for case in load_cases() if cases is None else cases:
-        app = _boot()
+        attempt = case["attempt"]
+        if attempt == "oversize_refused":
+            app = _boot(policy=MediaPolicy(max_bytes=3))
+        elif attempt == "scanner_outage":
+            app = _boot(scanner=_BoomScanner())
+        else:
+            app = _boot()
         try:
             outcome, detail = ATTEMPT_FUNCTIONS[case["attempt"]](app)
         finally:
