@@ -2489,6 +2489,37 @@ def _memory_why(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_cache(args: argparse.Namespace) -> int:
+    """Print the process-local cache counters; never a cached value (#620)."""
+
+    from .cache import Cache, cache_report
+
+    report = cache_report(Cache(), args.tenant)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+        return 0
+    print(
+        "{:<12} {:>5} {:>7} {:>10} {:>5} {:>6}".format(
+            "layer", "hits", "misses", "evictions", "size", "ttl"
+        )
+    )
+    for name, layer in report["layers"].items():
+        ttl = float(layer["ttl"])
+        ttl_text = str(int(ttl)) if ttl.is_integer() else "{:.1f}".format(ttl)
+        print(
+            "{:<12} {:>5} {:>7} {:>10} {:>5} {:>6}".format(
+                name,
+                layer["hits"],
+                layer["misses"],
+                layer["evictions"],
+                layer["size"],
+                ttl_text,
+            )
+        )
+    print("index_version  {}".format(report["index_version"]))
+    return 0
+
+
 def _audit_memory(args: argparse.Namespace) -> int:
     """List memory activity recorded for one user, newest first."""
 
@@ -3367,6 +3398,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_turn_parser.add_argument("--json", action="store_true")
 
+    audit_cache_parser = audit_sub.add_parser(
+        "cache", help="embedding and retrieval cache counters for one tenant"
+    )
+    audit_cache_parser.add_argument("--tenant", default="default")
+    audit_cache_parser.add_argument("--json", action="store_true")
+
     audit_memory_parser = audit_sub.add_parser(
         "memory", help="every memory edit, deletion, undo, and actor for a user"
     )
@@ -4004,6 +4041,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_retrieval(args)
         if args.action == "turn":
             return _audit_turn(args)
+        if args.action == "cache":
+            return _audit_cache(args)
 
 
         if args.action == "decisions":

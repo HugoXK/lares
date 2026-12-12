@@ -1288,6 +1288,21 @@ lares audit turn conv_abc:3
 lares audit turn conv_abc:3 --tenant acme --json
 ```
 
+### Cache
+
+`lares audit cache [--tenant T] [--json]` prints the embedding and retrieval
+counter table: hits, misses, evictions, current size and the configured TTL,
+followed by the tenant's retrieval epoch (`index_version`). It is read-only and
+text-free — no cached value, key digest or memory body is printed. Counters are
+process-local to the `Cache` the command builds from `LARES_CACHE_*`, so a
+fresh CLI process honestly reports zeros; use the Prometheus counters for a
+running server's live numbers. An empty cache is exit `0`.
+
+```bash
+lares audit cache
+lares audit cache --tenant acme --json
+```
+
 ### Decisions
 
 `decision.recorded` events are the audit trail the application logs are not: one

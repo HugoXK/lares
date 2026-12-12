@@ -5,6 +5,11 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Cache counters are an audit command (#620)**: `lares audit cache
+  [--tenant T] [--json]` prints each layer's hits, misses, evictions, size and
+  TTL plus the tenant's retrieval epoch. `cache_report` is text-free and reads
+  only counters; an empty cache is exit `0`. Counters are process-local, so the
+  CLI reports its own fresh cache rather than another process's.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
