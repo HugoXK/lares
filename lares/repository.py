@@ -1600,6 +1600,10 @@ class Repository(Protocol):
         status: Optional[str] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]: ...
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]: ...
+    def expire_memory_approvals(self, now: float) -> int: ...
 
 
 
@@ -2823,6 +2827,35 @@ class InMemoryRepository:
             ]
         rows.sort(key=lambda row: (row["created_at"], row["id"]))
         return rows[: int(limit)]
+
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]:
+        if status not in ("approved", "denied"):
+            raise BadRequest("an approval resolves to approved or denied")
+        with self._list_lock:
+            row = self.memory_approvals.get(str(approval_id))
+            if row is None or row["tenant_id"] != tenant_id:
+                return None
+            if row["status"] != "pending":
+                return None
+            if row["expires_at"] <= float(now):
+                row["status"] = "expired"
+                row["resolved_at"] = row["expires_at"]
+                return None
+            row["status"] = status
+            row["resolved_at"] = float(now)
+            return copy.deepcopy(row)
+
+    def expire_memory_approvals(self, now: float) -> int:
+        changed = 0
+        with self._list_lock:
+            for row in self.memory_approvals.values():
+                if row["status"] == "pending" and row["expires_at"] <= float(now):
+                    row["status"] = "expired"
+                    row["resolved_at"] = row["expires_at"]
+                    changed += 1
+        return changed
 
 
 
@@ -6470,6 +6503,41 @@ class SqliteRepository:
         return [
             _memory_approval_row(row) for row in self._fetchall(sql, tuple(params))
         ]
+
+    def resolve_memory_approval(
+        self, approval_id: str, tenant_id: str, status: str, now: float
+    ) -> Optional[Dict[str, Any]]:
+        if status not in ("approved", "denied"):
+            raise BadRequest("an approval resolves to approved or denied")
+        with self._lock:
+            # A late decision is recorded as ``expired``, never applied: the
+            # window is the promise the person was shown.
+            self._execute_count(
+                "UPDATE memory_approvals SET status = 'expired', "
+                "resolved_at = expires_at WHERE id = ? AND tenant_id = ? "
+                "AND status = 'pending' AND expires_at <= ?",
+                (str(approval_id), tenant_id, float(now)),
+            )
+            changed = self._execute_count(
+                "UPDATE memory_approvals SET status = ?, resolved_at = ? "
+                "WHERE id = ? AND tenant_id = ? AND status = 'pending'",
+                (status, float(now), str(approval_id), tenant_id),
+            )
+            if changed != 1:
+                return None
+            row = self._fetchone(
+                "SELECT * FROM memory_approvals WHERE id = ? AND tenant_id = ?",
+                (str(approval_id), tenant_id),
+            )
+        return _memory_approval_row(row)
+
+    def expire_memory_approvals(self, now: float) -> int:
+        return self._execute_count(
+            "UPDATE memory_approvals SET status = 'expired', "
+            "resolved_at = expires_at "
+            "WHERE status = 'pending' AND expires_at <= ?",
+            (float(now),),
+        )
 
 
 

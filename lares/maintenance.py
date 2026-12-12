@@ -53,6 +53,7 @@ class MaintenanceReport:
     traces_pruned: int = 0
     idempotency_pruned: int = 0
     retrievals_pruned: int = 0
+    approvals_expired: int = 0
     tombstones_purged: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -283,8 +284,13 @@ def _prune(
     report: MaintenanceReport,
     idempotency_ttl: float,
 ) -> None:
-    """Drop old events, finished jobs and expired idempotency rows."""
+    """Drop old events, finished jobs, expired idempotency rows and approvals."""
 
+    # #55: an approval window is the promise the person saw, so it lapses on
+    # time rather than waiting for a request to notice it is late.
+    expire_approvals = getattr(app.repo, "expire_memory_approvals", None)
+    if expire_approvals is not None:
+        report.approvals_expired = int(expire_approvals(now) or 0)
     # #235: the idempotency window is its own TTL, so it is pruned even when
     # the event-retention window is switched off.
     prune_idempotency = getattr(app.repo, "prune_idempotency", None)
@@ -425,6 +431,7 @@ def run_maintenance(
         or report.jobs_pruned
         or report.tombstones_purged
         or report.idempotency_pruned
+        or report.approvals_expired
     ):
         app.repo.append_event(
             {

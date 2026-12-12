@@ -299,6 +299,38 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn(job["id"], remaining)
         self.assertIn(pending["id"], remaining)
 
+    def test_maintenance_expires_lapsed_tool_approvals(self):
+        self.app.repo.save_memory_approval(
+            {
+                "id": "appr-old",
+                "tenant_id": "default",
+                "user_id": "u1",
+                "tool": "write",
+                "payload": {"text": "old"},
+                "created_at": 1.0,
+                "expires_at": 2.0,
+            }
+        )
+        self.app.repo.save_memory_approval(
+            {
+                "id": "appr-live",
+                "tenant_id": "default",
+                "user_id": "u1",
+                "tool": "write",
+                "payload": {"text": "live"},
+                "created_at": 1.0,
+                "expires_at": time.time() + 3600,
+            }
+        )
+        report = self.app.run_maintenance(consolidate=False, now=time.time())
+        self.assertEqual(report["approvals_expired"], 1)
+        self.assertEqual(
+            self.app.repo.get_memory_approval("appr-old")["status"], "expired"
+        )
+        self.assertEqual(
+            self.app.repo.get_memory_approval("appr-live")["status"], "pending"
+        )
+
     def test_retention_can_be_disabled(self):
         self.app.repo.append_event(
             {
