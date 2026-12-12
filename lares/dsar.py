@@ -97,6 +97,12 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "class as characters; a subject erase has no row to select (#31)"
     ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
+    # #27 P24a: exemplar text is keyed by character_id and carries no user_id,
+    # the same class as characters/lore; a subject erase has no row to select.
+    "voice_exemplars": (
+        "character-owned voice examples keyed by character_id; the row carries "
+        "no user column, so a subject erase has no row to select (#27 P24a)"
+    ),
     "model_prices": (
         "global effective-dated rate card keyed by model and version; no "
         "tenant, user, or subject content"
@@ -210,6 +216,10 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "to return for one subject"
     ),
     "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
+    "voice_exemplars": (
+        "character-owned voice examples keyed by character_id; there is no user "
+        "linkage to export for one subject (#27 P24a)"
+    ),
     # #58 / #397: derived scheduling state; nothing to return for a subject.
     "queue_tenants": (
         "per-tenant deficit counters that only order claims; they hold no "

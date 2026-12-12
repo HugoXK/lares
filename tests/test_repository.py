@@ -14,7 +14,7 @@ from lares import migrations, repository
 from lares.errors import BadRequest, EmbeddingDimensionMismatch
 from lares.lore import entries_from_card
 from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_scope
-from lares.postgres import PostgresRepository
+from lares.postgres import POSTGRES_SCHEMA, PostgresRepository
 from lares.repository import (
     SCHEMA_VERSION,
     STYLE_FEATURES,
@@ -91,6 +91,36 @@ class VoiceStyleTests(unittest.TestCase):
             style_similarity(left, right), style_similarity(right, left)
         )
         self.assertLess(style_similarity(left, right), 1.0)
+
+
+_VOICE_BASE_STYLE = {
+    "lexical_diversity": 0.5,
+    "mean_sentence_length": 10.0,
+    "fragment_rate": 0.5,
+    "emoji_rate": 0.0,
+    "punctuation_rate": 0.2,
+    "formality": 0.5,
+    "signature_ngrams": [],
+}
+
+
+class VoiceExemplarSchemaTests(unittest.TestCase):
+    """P24a (#27): v26 is forward-only and both bootstraps carry the bank."""
+
+    def test_v26_builds_the_bank_and_leaves_no_pending_step(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        columns = {row[1] for row in repo._connection.execute(
+            "PRAGMA table_info(voice_exemplars)")}
+        self.assertEqual(columns, {
+            "id", "character_id", "scene_tags", "text", "source", "consent",
+            "style_json", "created_at",
+        })
+        indexes = {row[1] for row in repo._connection.execute(
+            "PRAGMA index_list(voice_exemplars)")}
+        self.assertIn("idx_voice_exemplars_character", indexes)
+        self.assertEqual(repo.pending_migrations(), [])
+        self.assertTrue(any("voice_exemplars" in sql for sql in POSTGRES_SCHEMA))
 
 
 class RepositoryContract:
@@ -1858,6 +1888,73 @@ class RepositoryContract:
         self.assertTrue(self.repo.acquire_lease("tick", "dev-2", 10.0, now=115.0))
 
 
+    # --------------------------------------------------------- voice exemplars
+    def voice_row(self, exemplar_id, text, tags=("market",), created_at=1.0,
+                  consent=True, style=None):
+        return self.repo.save_exemplar({
+            "id": exemplar_id, "character_id": "lar_voice",
+            "scene_tags": list(tags), "text": text, "source": "approved",
+            "consent": consent,
+            "style_json": compute_style_vector(text) if style is None else style,
+            "created_at": created_at,
+        })
+
+    def test_exemplar_roundtrip_upserts_and_refuses_consent(self):
+        self.voice_row("ex_round", "Keep your voice down.")
+        self.assertEqual(self.repo.get_exemplar("ex_round")["scene_tags"],
+                         ["market"])
+        self.voice_row("ex_round", "Speak lower.", tags=("gate",), created_at=2.0)
+        self.assertEqual(len(self.repo.list_exemplars("lar_voice")), 1)
+        self.assertEqual(self.repo.get_exemplar("ex_round")["text"], "Speak lower.")
+        self.assertIsNone(self.repo.get_exemplar("ex_missing"))
+        self.assertEqual(self.repo.list_exemplars("lar_other"), [])
+        with self.assertRaises(ValueError):
+            self.voice_row("ex_bad", "x", consent="yes")
+
+    def test_unconsented_is_never_selectable_and_budget_stops(self):
+        self.voice_row("ex_no", "No consent here.", consent=False)
+        self.assertEqual(self.repo.select_exemplars("lar_voice", "market"), [])
+        self.assertEqual(self.repo.list_exemplars("lar_voice"), [])
+        self.assertEqual(len(self.repo.list_exemplars(
+            "lar_voice", include_unconsented=True)), 1)
+        self.voice_row("ex_yes", "Keep your voice down.", created_at=2.0)
+        picks = self.repo.select_exemplars("lar_voice", "market", 2, 4)
+        self.assertEqual([pick["id"] for pick in picks], ["ex_yes"])
+        self.assertTrue(picks[0]["reason"])
+        self.assertEqual(picks[0]["tokens"], 4)
+        self.assertEqual(
+            self.repo.select_exemplars("lar_voice", "market", 2, 3), [])
+
+    def test_scene_match_outranks_style(self):
+        self.voice_row("ex_match", "On scene.", ["market"], 1.0,
+                       style=dict(_VOICE_BASE_STYLE, lexical_diversity=1.0))
+        self.voice_row("ex_off", "Off scene.", ["gate"], 2.0,
+                       style=dict(_VOICE_BASE_STYLE, lexical_diversity=0.0))
+        self.assertEqual(
+            [p["id"] for p in self.repo.select_exemplars(
+                "lar_voice", "market", 1, 64)],
+            ["ex_match"])
+
+    def test_style_ranks_and_each_tag_is_spent_once(self):
+        def styled(value):
+            return dict(_VOICE_BASE_STYLE, lexical_diversity=value)
+
+        self.voice_row("ex_far", "Far from bank voice.", ["market"], 4.0,
+                       style=styled(1.0))
+        self.voice_row("ex_near", "Close to bank voice.", ["market"], 3.0,
+                       style=styled(0.5))
+        self.voice_row("ex_gate", "A gate sample.", ["gate"], 2.0,
+                       style=styled(1.0))
+        self.voice_row("ex_road", "A road sample.", ["road"], 1.0,
+                       style=styled(0.0))
+        picks = self.repo.select_exemplars("lar_voice", "market", 4, 64)
+        self.assertEqual([p["id"] for p in picks],
+                         ["ex_near", "ex_gate", "ex_road"])
+        values = [p["style_similarity"] for p in picks]
+        self.assertEqual(values, sorted(values, reverse=True))
+        self.assertTrue(all(p["reason"] for p in picks))
+
+
 class ShareContract:
     """The share API, asserted for every adapter that claims to store it.
 
@@ -3220,7 +3317,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "tenant and model keyed embeddings"),
+            (migrations.SCHEMA_VERSION, "voice exemplars"),
         )
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
@@ -3228,10 +3325,19 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(feature_flags.version, 24)
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 5)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[26]), 2)
         self.assertIn(
-            "tenant_id",
-            migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],
+            "voice_exemplars", migrations.POSTGRES_MIGRATION_STEPS[26][0]
+        )
+        embeddings = next(
+            item
+            for item in migrations.STEPS
+            if item.name == "tenant and model keyed embeddings"
+        )
+        self.assertEqual(embeddings.version, 25)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[25]), 5)
+        self.assertIn(
+            "tenant_id", migrations.POSTGRES_MIGRATION_STEPS[25][0]
         )
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"
