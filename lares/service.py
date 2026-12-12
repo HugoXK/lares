@@ -5765,6 +5765,137 @@ class App:
         )
         return {"memory": memory.to_dict()}
 
+    # --------------------------------------------------------- memory shares
+    # #617: consent is written by the subject who owns the relic, not by
+    # whoever can reach the store. ``memory_shares`` already drives the read
+    # path; these three methods are its only writers outside the repository.
+    # A share is a permission, never a copy, so none of them touch the relic.
+    @staticmethod
+    def _share_view(row: Mapping[str, Any]) -> Dict[str, Any]:
+        # No relic text and no tenant in the view: the caller already named
+        # the memory, and a share carries no content of its own.
+        return {
+            "memory_id": row["memory_id"],
+            "grantee_kind": row["grantee_kind"],
+            "grantee_id": row["grantee_id"],
+            "granted_by": row["granted_by"],
+            "granted_at": row["granted_at"],
+            "revoked_at": row.get("revoked_at"),
+        }
+
+    def _assert_share_owner(self, memory: Memory) -> None:
+        caller = self._member_scope()
+        owner = str(memory.meta.get("user_id") or "")
+        if caller is not None and owner and owner != caller:
+            raise ApiError(403, "forbidden", "memory belongs to another subject")
+
+    def grant_memory_share(
+        self, memory_id: str, character_id: str
+    ) -> Dict[str, Any]:
+        """Let one character of this tenant read one relic, until revoked."""
+
+        tenant = current_tenant()
+        memory = self.repo.get_memory(memory_id, tenant_id=tenant)
+        if memory is None:
+            raise ApiError(404, "not_found", "memory not found")
+        self._assert_share_owner(memory)
+        character = self.repo.get_character(character_id, tenant_id=tenant)
+        if character is None:
+            raise ApiError(404, "not_found", "character not found")
+        granted_by = str(current_principal().get("sub") or "operator")
+        self.repo.grant_share(
+            tenant_id=tenant,
+            memory_id=memory.id,
+            grantee_kind="character",
+            grantee_id=str(character["id"]),
+            granted_by=granted_by,
+        )
+        rows = self.repo.list_shares(
+            tenant_id=tenant,
+            memory_id=memory.id,
+            grantee_kind="character",
+            grantee_id=str(character["id"]),
+        )
+        return {
+            "memory_id": memory.id,
+            "character_id": str(character["id"]),
+            "share": self._share_view(rows[0]) if rows else None,
+        }
+
+    def revoke_memory_share(
+        self, memory_id: str, character_id: str
+    ) -> Dict[str, Any]:
+        """Withdraw a grant. Idempotent, and it never deletes the relic."""
+
+        tenant = current_tenant()
+        memory = self.repo.get_memory(memory_id, tenant_id=tenant)
+        if memory is None:
+            # #702 F3: a missing relic is a 404 here too. Returning
+            # ``revoked: False`` for an id that never existed let a caller
+            # read "the permission was already gone" into a typo, and the
+            # grant path already draws that line at the same lookup.
+            raise ApiError(404, "not_found", "memory not found")
+        self._assert_share_owner(memory)
+        revoked = self.repo.revoke_share(
+            tenant_id=tenant,
+            memory_id=memory_id,
+            grantee_kind="character",
+            grantee_id=character_id,
+        )
+        return {
+            "memory_id": memory_id,
+            "character_id": character_id,
+            "revoked": revoked,
+        }
+
+    def list_memory_shares(self, user_id: Optional[str] = None) -> Dict[str, Any]:
+        """Live shares over one subject's relics, or every share for an operator.
+
+        A member may only ask for its own subject; an operator with
+        ``may_read_all_subjects`` (or a deployment with auth disabled) may name
+        anybody or omit the subject and see the whole tenant.
+        """
+
+        tenant = current_tenant()
+        principal = current_principal()
+        caller = self._member_scope()
+        # #702 F1: "omit the subject" means the tenant, not the credential's own
+        # subject. A service principal always carries a ``sub`` (``service`` for
+        # a static token), so defaulting to it made the documented operator call
+        # list only that credential's own relics -- normally none -- while
+        # ``may_read_all_subjects`` was consulted on the named-subject path only.
+        if user_id is None and may_read_all_subjects(principal):
+            subject = None
+        else:
+            subject = str(user_id or principal.get("sub") or "") or None
+        if (
+            user_id is not None
+            and caller is not None
+            and subject != caller
+            and not may_read_all_subjects(principal)
+        ):
+            raise ApiError(403, "forbidden", "cannot list another subject's shares")
+        rows = self.repo.list_shares(tenant_id=tenant)
+        if subject is None:
+            selected = rows
+        else:
+            # #702 F4: one bounded batch, not one full relic read per share.
+            memories = self.repo.get_memories(
+                [row["memory_id"] for row in rows], tenant_id=tenant
+            )
+            selected = []
+            for row in rows:
+                memory = memories.get(row["memory_id"])
+                if memory is None:
+                    continue
+                if str(memory.meta.get("user_id") or "") == subject:
+                    selected.append(row)
+        return {
+            "user_id": subject,
+            "count": len(selected),
+            "shares": [self._share_view(row) for row in selected],
+        }
+
     # ----------------------------------------------------------- bulk controls
     # #358: preview an explicit id list, then execute it with a token that pins
     # what the preview showed. Every id passes the same character guard as the
