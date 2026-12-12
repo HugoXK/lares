@@ -1844,6 +1844,31 @@ class RepositoryContract:
         row.update(fields)
         return self.repo.save_inbox_item(row)
 
+    def test_inbox_read_is_idempotent_and_dismiss_hides(self):
+        first = self.inbox_row("dec_1")
+        second = self.inbox_row("dec_2", created_at=1001.0)
+        self.assertEqual(first["state"], "unread")
+        self.assertTrue(self.repo.mark_inbox_read(first["id"], now=1010.0))
+        self.assertFalse(self.repo.mark_inbox_read(first["id"], now=1020.0))
+        self.assertEqual(self.repo.get_inbox_item(first["id"])["read_at"], 1010.0)
+        with self.assertRaises(ValueError):
+            self.repo.snooze_inbox_item(second["id"], until=900.0, now=1030.0)
+        self.assertTrue(self.repo.dismiss_inbox_item(second["id"], now=1040.0))
+        self.assertFalse(self.repo.dismiss_inbox_item(second["id"], now=1050.0))
+        self.assertEqual(
+            self.repo.get_inbox_item(second["id"])["dismissed_at"], 1040.0
+        )
+        visible = self.repo.list_inbox_items(tenant_id="t1", user_id="u1")
+        self.assertEqual([item["id"] for item in visible], [first["id"]])
+        self.assertEqual(
+            len(
+                self.repo.list_inbox_items(
+                    tenant_id="t1", user_id="u1", state="dismissed"
+                )
+            ),
+            1,
+        )
+
     def test_inbox_is_tenant_and_user_scoped(self):
         item = self.inbox_row("dec_1")
         self.assertEqual(
@@ -1867,6 +1892,21 @@ class RepositoryContract:
         self.assertEqual(
             len(self.repo.list_inbox_items(tenant_id="t1", user_id="u1")), 1
         )
+
+    def test_inbox_snooze_hides_until_expiry_then_returns(self):
+        item = self.inbox_row("dec_1")
+        self.assertTrue(
+            self.repo.snooze_inbox_item(item["id"], until=1100.0, now=1000.0)
+        )
+        self.assertEqual(
+            self.repo.list_inbox_items(tenant_id="t1", user_id="u1", now=1050.0),
+            [],
+        )
+        later = self.repo.list_inbox_items(
+            tenant_id="t1", user_id="u1", now=1101.0
+        )
+        self.assertEqual([row["id"] for row in later], [item["id"]])
+        self.assertEqual(later[0]["state"], "snoozed")
 
     def test_inbox_rejects_an_unknown_state(self):
         with self.assertRaises(ValueError):

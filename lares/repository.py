@@ -1561,6 +1561,21 @@ class Repository(Protocol):
         filters exactly and ignores the snooze clock.
         """
 
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Mark unread/snoozed read; a repeat leaves ``read_at`` untouched."""
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        """Dismiss without deleting; a repeat keeps the first timestamp."""
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        """Hide until ``until``; a past/equal instant raises ``ValueError``."""
+
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
     ) -> Optional[Memory]: ...
@@ -2383,6 +2398,44 @@ class InMemoryRepository:
         visible = _filter_inbox(rows, state, stamp)
         visible.sort(key=lambda row: (-row["created_at"], row["id"]))
         return visible
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] in ("read", "dismissed", "started"):
+            return False
+        stamp = time.time() if now is None else float(now)
+        if row["read_at"] is None:
+            row["read_at"] = stamp
+        row["state"] = "read"
+        return True
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None or row["state"] == "dismissed":
+            return False
+        stamp = time.time() if now is None else float(now)
+        if row["dismissed_at"] is None:
+            row["dismissed_at"] = stamp
+        row["state"] = "dismissed"
+        return True
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        until = float(until)
+        if until <= stamp:
+            raise ValueError("until must be after now")
+        row = self.inbox_items.get(str(inbox_id))
+        if row is None:
+            return False
+        row["snoozed_until"] = until
+        row["state"] = "snoozed"
+        return True
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
@@ -5621,6 +5674,50 @@ class SqliteRepository:
             )
         ]
         return _filter_inbox(rows, state, stamp)
+
+    def mark_inbox_read(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'read', "
+                "read_at = COALESCE(read_at, ?) "
+                "WHERE id = ? AND state NOT IN ('read', 'dismissed', 'started')",
+                (stamp, inbox_id),
+            )
+            > 0
+        )
+
+    def dismiss_inbox_item(
+        self, inbox_id: str, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'dismissed', "
+                "dismissed_at = COALESCE(dismissed_at, ?) "
+                "WHERE id = ? AND state != 'dismissed'",
+                (stamp, inbox_id),
+            )
+            > 0
+        )
+
+    def snooze_inbox_item(
+        self, inbox_id: str, until: float, *, now: Optional[float] = None
+    ) -> bool:
+        stamp = time.time() if now is None else float(now)
+        until = float(until)
+        if until <= stamp:
+            raise ValueError("until must be after now")
+        return (
+            self._execute_count(
+                "UPDATE inbox_items SET state = 'snoozed', snoozed_until = ? "
+                "WHERE id = ?",
+                (until, inbox_id),
+            )
+            > 0
+        )
 
     def get_memory(
         self, memory_id: str, *, tenant_id: Optional[str]
