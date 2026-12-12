@@ -3,7 +3,9 @@ import io
 import os
 import tempfile
 import unittest
+from datetime import datetime
 from unittest import mock
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from lares.cli import main as cli_main
 from lares.repository import InMemoryRepository, SqliteRepository
@@ -172,6 +174,109 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(
             ProactiveScheduler(self.app, quiet=(0, 0)).lease_owner, owner
         )
+
+    def _decisions(self):
+        return [
+            row for row in self.app.list_proactive(self.character["id"], 1000)
+            if row.get("kind") == "decision"
+        ]
+
+    def test_fixed_offset_quiet_hours_are_unchanged_without_timezone(self):
+        scheduler = ProactiveScheduler(
+            self.app, min_idle=0, quiet=(22, 23), tz_offset_hours=5.0
+        )
+        # 17:00 UTC + 5h is 22:00 local, so the legacy fixed offset is quiet.
+        result = scheduler.tick(now=17 * 3600)
+        self.assertEqual(result.selected, 0)
+        self.assertEqual(result.timezone_source, "offset")
+
+    def test_dst_spring_forward_sends_once(self):
+        zone = ZoneInfo("America/New_York")
+        scheduler = ProactiveScheduler(
+            self.app, min_idle=0, quiet=(22, 8), timezone="America/New_York"
+        )
+        now = datetime(2026, 3, 8, 12, 0, tzinfo=zone).timestamp()
+        window_key, send_at = scheduler._window(self.conversation["id"], now)
+        self.assertIsNotNone(window_key)
+        self.assertLessEqual(send_at, now)
+        result = scheduler.tick(now=send_at + 60)
+        self.assertEqual(result.decisions, 1)
+        self.assertEqual(len(self._decisions()), 1)
+        sent = self._decisions()[0]["created_at"]
+        self.assertEqual(
+            datetime.fromtimestamp(sent, tz=zone).strftime("%Y-%m-%d"),
+            "2026-03-08",
+        )
+
+    def test_dst_fall_back_never_sends_twice(self):
+        zone = ZoneInfo("America/New_York")
+        scheduler = ProactiveScheduler(
+            self.app, min_idle=0, quiet=(0, 0), timezone="America/New_York"
+        )
+        first = datetime(2026, 11, 1, 1, 30, fold=0, tzinfo=zone).timestamp()
+        second = datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=zone).timestamp()
+        self.assertNotEqual(first, second)
+        window_key, send_at = scheduler._window(self.conversation["id"], first)
+        self.assertIsNotNone(window_key)
+        self.assertLessEqual(send_at, first)
+        self.assertEqual(scheduler.tick(now=first).decisions, 1)
+        self.assertEqual(scheduler.tick(now=second).decisions, 0)
+        self.assertEqual(len(self._decisions()), 1)
+
+    def test_tick_is_idempotent_per_window(self):
+        zone = ZoneInfo("America/New_York")
+        scheduler = ProactiveScheduler(
+            self.app, min_idle=0, quiet=(0, 0), timezone="America/New_York"
+        )
+        now = datetime(2026, 7, 1, 12, 0, tzinfo=zone).timestamp()
+        window_key, send_at = scheduler._window(self.conversation["id"], now)
+        self.assertIsNotNone(window_key)
+        self.assertEqual(scheduler.tick(now=send_at + 60).decisions, 1)
+        self.assertEqual(scheduler.tick(now=send_at + 60).decisions, 0)
+        self.assertEqual(len(self._decisions()), 1)
+
+    def test_jitter_is_deterministic_per_window(self):
+        zone = ZoneInfo("America/New_York")
+        now = datetime(2026, 7, 1, 12, 0, tzinfo=zone).timestamp()
+        first = ProactiveScheduler(
+            self.app, min_idle=0, quiet=(0, 0), timezone="America/New_York"
+        )
+        second = ProactiveScheduler(
+            self.app, min_idle=0, quiet=(0, 0), timezone="America/New_York"
+        )
+        key_a, at_a = first._window(self.conversation["id"], now)
+        key_b, at_b = second._window(self.conversation["id"], now)
+        self.assertEqual((key_a, at_a), (key_b, at_b))
+        key_c, at_c = first._window("another-conversation", now)
+        self.assertEqual(key_a, key_c)
+        self.assertNotEqual(at_a, at_c)
+
+    def test_unknown_zone_exits_nonzero(self):
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error):
+            with self.assertRaises(SystemExit) as raised:
+                cli_main(["schedule", "--once", "--timezone", "Not/AZone"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("Not/AZone", error.getvalue().strip().splitlines()[-1])
+
+    def test_missing_tzdata_falls_back_to_offset(self):
+        with mock.patch(
+            "lares.scheduler.available_timezones", return_value=set()
+        ), mock.patch(
+            "lares.scheduler.ZoneInfo",
+            side_effect=ZoneInfoNotFoundError("no system tzdata"),
+        ):
+            scheduler = ProactiveScheduler(
+                self.app,
+                min_idle=0,
+                quiet=(0, 0),
+                timezone="America/New_York",
+            )
+        self.assertIsNone(scheduler.zone)
+        self.assertEqual(scheduler.timezone_source, "offset-fallback")
+        result = scheduler.tick(now=self.clock["t"] + 7200)
+        self.assertEqual(result.timezone_source, "offset-fallback")
+        self.assertEqual(result.decisions, 1)
 
     def test_run_forever_reports_a_skip_and_keeps_going(self):
         self.assertTrue(

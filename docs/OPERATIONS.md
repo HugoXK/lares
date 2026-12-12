@@ -526,6 +526,14 @@ It scans conversations, finds ones idle longer than `--min-idle`, evaluates a
 `check_in` candidate through the normal policy, and records the decision in
 `proactive_events`. Delivery is a separate adapter.
 
+Pass `--timezone America/New_York` (or any IANA name) to evaluate quiet hours in
+the user's local time; it wins over `--tz-offset`. A host without system tzdata
+falls back to the fixed offset and the tick reports
+`timezone_source="offset-fallback"` rather than failing. In timezone mode a tick
+is idempotent per `(conversation, local window)` and jitters within the first
+five minutes of the allowed window, so a restart or a second replica does not
+double-send. An unknown zone exits `2` and names the rejected zone.
+
 ## Worker
 
 The durable worker processes the `jobs` table:
