@@ -390,6 +390,23 @@ POSTGRES_SCHEMA = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_stream_frames_created "
     "ON stream_frames(created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS inbox_items (
+        id TEXT PRIMARY KEY,
+        decision_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        character_id TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        read_at DOUBLE PRECISION,
+        dismissed_at DOUBLE PRECISION,
+        snoozed_until DOUBLE PRECISION,
+        state TEXT NOT NULL,
+        UNIQUE (tenant_id, user_id, decision_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_inbox_items_user "
+    "ON inbox_items(tenant_id, user_id, created_at)",
 ]
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
@@ -399,8 +416,8 @@ TRUNCATE_TABLES = (
     "outbox, outbox_consumers, usage_records, model_prices, turn_traces, "
     "rate_limit_buckets, concurrency_leases, turn_retrievals, memory_patterns, "
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
-    "queue_tenants, lore_entries, memory_shares, leases, feature_flags, "
-    "stream_frames"
+    "queue_tenants, lore_entries, memory_shares, inbox_items, leases, "
+    "feature_flags, stream_frames"
 )
 
 
