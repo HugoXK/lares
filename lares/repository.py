@@ -2955,6 +2955,13 @@ class Repository(Protocol):
         turn: int,
         tenant_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]: ...
+    def list_turn_records(
+        self,
+        tenant_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        """Newest-first records, scoped before the limit is applied."""
     def prune_turn_records(self, before: float) -> int: ...
 
     def save_turn_retrieval(self, record: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -4669,6 +4676,30 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
                 ):
                     return copy.deepcopy(record)
         return None
+
+    def list_turn_records(
+        self,
+        tenant_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        with self._trace_lock:
+            values = [
+                record
+                for record in self.turn_records.values()
+                if (tenant_id is None or record["tenant_id"] == tenant_id)
+                and (
+                    conversation_id is None
+                    or record["conversation_id"] == conversation_id
+                )
+            ]
+        values.sort(
+            key=lambda record: (float(record["created_at"]), record["id"]),
+            reverse=True,
+        )
+        return [copy.deepcopy(record) for record in values[: int(limit)]]
 
     def prune_turn_records(self, before: float) -> int:
         with self._trace_lock:
@@ -9325,6 +9356,31 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
             params.append(tenant_id)
         row = self._fetchone("SELECT * FROM turn_records" + clause, tuple(params))
         return self._turn_record_row(row) if row is not None else None
+
+    def list_turn_records(
+        self,
+        tenant_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        if limit <= 0:
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if conversation_id is not None:
+            clauses.append("conversation_id = ?")
+            params.append(conversation_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        rows = self._fetchall(
+            "SELECT * FROM turn_records" + where +
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        )
+        return [self._turn_record_row(row) for row in rows]
 
     def prune_turn_records(self, before: float) -> int:
         return self._execute_count(
