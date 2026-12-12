@@ -862,7 +862,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class _RecordingMetrics:
+class _TraceDropCounter:
     """Collects counter calls so a test can see *why* a trace was dropped."""
 
     def __init__(self):
@@ -924,7 +924,7 @@ class PostgresEraseWindowTests(unittest.TestCase):
     def test_erase_between_guard_and_write_does_not_store_trace(self):
         repository = self.repository
         app = self.app
-        metrics = _RecordingMetrics()
+        metrics = _TraceDropCounter()
 
         original = repository._user_erased_since
         self.addCleanup(setattr, repository, "_user_erased_since", original)

@@ -1411,7 +1411,7 @@ class DsarConversationlessTraceTests(unittest.TestCase):
         self.assertIn(self.TEXT, json.dumps(stored[0]))
 
 
-class _RecordingMetrics:
+class _TraceDropCounter:
     """Collects counter calls so a test can see *why* a trace was dropped."""
 
     def __init__(self):
@@ -1430,7 +1430,7 @@ class DsarErasureTest(unittest.TestCase):
         repository = SqliteRepository(":memory:")
         self.addCleanup(repository.close)
         app, _character = make_app(repository=repository)
-        metrics = _RecordingMetrics()
+        metrics = _TraceDropCounter()
 
         # The deterministic interleave: the guard read answers against the
         # pre-erase state, the real erase commits before the insert statement
