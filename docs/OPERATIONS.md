@@ -1242,6 +1242,13 @@ HMAC-SHA256 using `LARES_BUNDLE_SIGNING_KEY`. Long text is marked `truncated`;
 `lares replay verify <dir>` exits `2` on any signature, hash, count or
 field-allowlist drift.
 
+`lares audit replay [--tenant <id>] [--conversation <id>] [--limit N]
+[--verify]` summarises retained turn records: hash integrity, canary
+redaction, prompt and relic counts and serving models. `--verify` rebuilds each
+prompt from the live conversation, character card and relics, separating
+reproducible, drifted and unavailable rows. A failing integrity check exits
+`2`; `--verify` drift exits `1`.
+
 ## Retrieval inspection (P16)
 
 Every chat turn also writes one bounded `turn_retrievals` row: the ranked

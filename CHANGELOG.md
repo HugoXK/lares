@@ -62,6 +62,12 @@ record.
   allowlisted `turn.json` (no user id, tenant or tool arguments), a manifest
   with the payload hash and counts, and a detached HMAC-SHA256 signed with
   `LARES_BUNDLE_SIGNING_KEY`; `lares replay verify <dir>` exits `2` on drift.
+- **Stored turns have a replay audit (#56)**: `lares audit replay` summarises
+  retained records by tenant or conversation: hash integrity, canary
+  redaction, prompt and relic counts, and the serving models. `--verify`
+  rebuilds each prompt from the live conversation, card and relics, reporting
+  reproducible, drifted or unavailable rows. A tampered row exits `2`, replay
+  drift exits `1`.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
