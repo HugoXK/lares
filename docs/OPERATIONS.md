@@ -1342,6 +1342,43 @@ visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
 
+## Multi-character scenes (P30a, #33)
+
+A scene is a conversation with a cast. `scenes` holds the conversation, an
+optional world id and a `round_robin` or `user_directed` policy; `scene_members`
+holds the cast in join order. Both tables arrive through the forward-only
+migration and are mirrored by the SQLite, Postgres and in-memory adapters.
+
+`POST /v1/scenes/{sceneId}/turns` takes `text` and, for a `user_directed` scene,
+an explicit `character_id`:
+
+```
+$ curl -s -X POST localhost:8787/v1/scenes/scene_1/turns \
+    -H 'authorization: Bearer ...' -H 'content-type: application/json' \
+    -d '{"text": "Good evening."}' | jq '{speaker, participants, turn_policy}'
+{
+  "speaker": {"character_id": "lar_a", "name": "Aurelia", "role": "lead"},
+  "participants": [
+    {"character_id": "lar_a", "name": "Aurelia", "role": "lead"},
+    {"character_id": "lar_b", "name": "Bram", "role": "cast"}
+  ],
+  "turn_policy": "round_robin"
+}
+```
+
+`round_robin` starts after the most recent assistant message whose
+`meta.speaker` names a current member, so a removed member is skipped and a
+later joiner is appended. `user_directed` requires `character_id` and refuses an
+outsider with 400. Every stored message carries `meta.speaker`, so attribution
+survives a restart and the next deterministic turn is unchanged.
+
+Only the speaker's persona and memory scope are retrieved and written; another
+cast member's retrieval does not see the private relic, which the contract test
+asserts by running two characters through retrieve. The scene's
+`conversation_id` is the shared transcript, so the existing conversation export
+still carries it and the DSAR erase drops scenes and cast rows with the
+conversation.
+
 ## Evidence bundles
 
 A claim about a finished feature is only checkable if it pins what was measured

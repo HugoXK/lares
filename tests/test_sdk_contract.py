@@ -114,6 +114,17 @@ class InProcessContractTests(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(self.memory_ids), 3)
         self.turn_id = f"{self.conversation['id']}:2"
+        # #33 P30a: a scene turn is a generated operation, so the contract
+        # needs a scene with one cast member.
+        self.app.repo.save_scene(
+            {
+                "id": "scene_sdk",
+                "conversation_id": self.conversation["id"],
+                "turn_policy": "round_robin",
+                "created_at": 1.0,
+            }
+        )
+        self.app.repo.join_scene("scene_sdk", self.character["id"], "lead", 2.0)
 
     def _calls(self) -> Dict[str, Any]:
         c = self.client
@@ -143,6 +154,11 @@ class InProcessContractTests(unittest.TestCase):
             "get_characters_by_character_id_memories": (
                 lambda: c.get_characters_by_character_id_memories(
                     character_id=character_id
+                )
+            ),
+            "post_scenes_by_scene_id_turns": (
+                lambda: c.post_scenes_by_scene_id_turns(
+                    scene_id="scene_sdk", body={"text": "Good evening."}
                 )
             ),
             "get_conversations": lambda: c.get_conversations(),
