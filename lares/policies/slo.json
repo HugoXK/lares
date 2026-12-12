@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "window_days": 30,
+  "tiers": ["standard", "enterprise"],
+  "slis": [
+    {"name": "availability", "kind": "ratio", "bad_numerator": true,
+     "numerator": {"metric": "lares_request_errors_total",
+                   "labels": {"status_class": "5xx"}},
+     "denominator": {"metric": "lares_requests_total"},
+     "objectives": {"standard": 0.999, "enterprise": 0.9995}},
+    {"name": "ttft_p95", "kind": "histogram",
+     "metric": "lares_stream_ttft_seconds",
+     "threshold_seconds": {"standard": 1.5, "enterprise": 1.0},
+     "objectives": {"standard": 0.95, "enterprise": 0.95}},
+    {"name": "retrieval_p95", "kind": "histogram",
+     "metric": "lares_retrieval_latency_seconds",
+     "threshold_seconds": {"standard": 0.5, "enterprise": 0.35},
+     "objectives": {"standard": 0.95, "enterprise": 0.95}},
+    {"name": "extraction_freshness_p95", "kind": "histogram",
+     "metric": "lares_extraction_lag_seconds",
+     "threshold_seconds": {"standard": 60.0, "enterprise": 30.0},
+     "objectives": {"standard": 0.99, "enterprise": 0.99}},
+    {"name": "proactive_delivery", "kind": "ratio", "bad_numerator": false,
+     "numerator": {"metric": "lares_proactive_delivery_total",
+                   "labels": {"result": "delivered"}},
+     "denominator": {"metric": "lares_proactive_delivery_total"},
+     "objectives": {"standard": 0.98, "enterprise": 0.99}}
+  ]
+}
