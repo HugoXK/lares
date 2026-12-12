@@ -1,8 +1,14 @@
 """P45: deterministic PII detection and per-surface redaction (#48)."""
 
+import io
+import json
+import logging
 import unittest
 
+from lares.observability import JsonFormatter, log_event
 from lares.pii import _valid_cn_id, detect, redact
+from lares.repository import InMemoryRepository
+from lares.tracing import TraceCollector
 
 CANARIES = {
     "email": "canary@example.com",
@@ -91,6 +97,64 @@ class DetectorTests(unittest.TestCase):
             redact(text, "no-such-surface")
 
 
+class LogRedactionTests(unittest.TestCase):
+    def _logger(self, stream):
+        logger = logging.getLogger("lares.test.pii")
+        logger.handlers[:] = []
+        logger.propagate = False
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(JsonFormatter())
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        return logger
+
+    def test_formatter_redacts_the_message_fields_and_exception(self):
+        stream = io.StringIO()
+        logger = self._logger(stream)
+        log_event(
+            logger,
+            "mail " + CANARIES["email"] + " card " + CANARIES["card"],
+            nested={"phone": CANARIES["phone"], "rows": [CANARIES["gov_id"]]},
+        )
+        try:
+            raise RuntimeError("leaked " + CANARIES["iban"])
+        except RuntimeError:
+            logger.exception("failed for %s", CANARIES["email"])
+        raw = stream.getvalue()
+        for value in CANARIES.values():
+            self.assertNotIn(value, raw)
+        self.assertIn("[redacted:email]", raw)
+        self.assertIn("[redacted:card]", raw)
+
+    def test_every_log_event_is_covered_without_touching_the_call_site(self):
+        stream = io.StringIO()
+        logger = self._logger(stream)
+        for value in CANARIES.values():
+            log_event(logger, "value %s", contact=value)
+        raw = stream.getvalue()
+        for value in CANARIES.values():
+            self.assertNotIn(value, raw)
+
+
+class TraceRedactionTests(unittest.TestCase):
+    def test_span_attributes_never_store_the_canaries(self):
+        collector = TraceCollector(
+            InMemoryRepository(),
+            turn_id="conv_1:0",
+            trace_id="a" * 32,
+            tenant_id="default",
+            user_id="u1",
+            conversation_id="conv_1",
+        )
+        with collector.span("chat.turn", {"note": " ".join(CANARIES.values())}):
+            collector.set({"contact": CANARIES["email"]})
+        record = collector.finish()
+        raw = json.dumps(record)
+        for value in CANARIES.values():
+            self.assertNotIn(value, raw)
+        self.assertIn("[redacted:iban:5432]", raw)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
@@ -166,3 +230,34 @@ class WrittenFormTests(unittest.TestCase):
         self.assertEqual([item["pii_class"] for item in found], ["email"])
         start, end = found[0]["span"]
         self.assertEqual(text[start:end], "u\ufb01x@example.com")
+
+
+class GroupedIbanTailTests(unittest.TestCase):
+    """N1 (#48): a word printed after a full final group is not the value."""
+
+    def test_a_short_word_after_a_full_group_is_not_swallowed(self):
+        # The grouped pattern allows a 1-3 character tail so that an IBAN whose
+        # length is not a multiple of four (NL, 18 characters) is still caught.
+        # A full final group plus a following word matched that tail instead,
+        # the mod-97 check then failed on the longer span, and the scanner
+        # never retried the shorter one: the IBAN was not detected at all.
+        text = "x BE68 5390 0754 7034 EUR"
+        found = detect(text)
+        self.assertEqual([item["pii_class"] for item in found], ["iban"])
+        start, end = found[0]["span"]
+        self.assertEqual(text[start:end], "BE68 5390 0754 7034")
+
+    def test_the_swallowed_word_survives_a_log_redaction(self):
+        redacted, classes = redact("pay BE68 5390 0754 7034 EUR now", "logs")
+        self.assertEqual(classes, ["iban"])
+        self.assertIn("EUR now", redacted)
+        self.assertNotIn("BE68", redacted)
+
+    def test_a_short_final_group_is_still_part_of_the_value(self):
+        # NL 18 characters print as four full groups and a two-character tail;
+        # shrinking a failed candidate must not drop a real tail.
+        text = "iban NL91 ABNA 0417 1643 00"
+        found = detect(text)
+        self.assertEqual([item["pii_class"] for item in found], ["iban"])
+        start, end = found[0]["span"]
+        self.assertEqual(text[start:end], "NL91 ABNA 0417 1643 00")

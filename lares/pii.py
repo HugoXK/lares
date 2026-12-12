@@ -139,6 +139,33 @@ def _valid_iban(value: str) -> bool:
     return int(numeric) % 97 == 1
 
 
+def _grouped_iban_spans(text: str) -> List[Tuple[int, int]]:
+    """Return the span of every valid grouped IBAN in ``text``.
+
+    A grouped IBAN may be printed with a short final group (``NL91 ABNA 0417
+    1643 00``), so the pattern allows a 1-3 character tail. When the line
+    continues with a word (``BE68 5390 0754 7034 EUR``), that word matches the
+    tail instead, mod-97 then fails on the longer span, and ``finditer`` has
+    already walked past the value, so the shorter span is never tried (#48
+    N1). Validate the longest candidate, then give the tail back one group at
+    a time; an IBAN whose real last group is short still validates in full.
+    """
+
+    spans: List[Tuple[int, int]] = []
+    for match in _IBAN_GROUPED.finditer(text):
+        start = match.start()
+        candidate = match.group()
+        while candidate:
+            if _valid_iban(candidate):
+                spans.append((start, start + len(candidate)))
+                break
+            cut = candidate.rfind(" ")
+            if cut <= 0:
+                break
+            candidate = candidate[:cut]
+    return spans
+
+
 def _overlaps(left: Tuple[int, int], right: Tuple[int, int]) -> bool:
     return left[0] < right[1] and right[0] < left[1]
 
@@ -174,10 +201,11 @@ def detect(text: str, min_confidence: float = 0.0) -> List[Dict[str, Any]]:
     for match in _CN_ID.finditer(normalized):
         if _valid_cn_id(match.group()):
             add("gov_id", match.start(), match.end(), 0.99)
-    for pattern in (_IBAN, _IBAN_GROUPED):
-        for match in pattern.finditer(normalized):
-            if _valid_iban(match.group()):
-                add("iban", match.start(), match.end(), 0.98)
+    for match in _IBAN.finditer(normalized):
+        if _valid_iban(match.group()):
+            add("iban", match.start(), match.end(), 0.98)
+    for start, end in _grouped_iban_spans(normalized):
+        add("iban", start, end, 0.98)
     for match in _CARD.finditer(normalized):
         digits = re.sub(r"\D", "", match.group())
         # An all-zero run is a placeholder (``0000 0000 0000 0000``), not a
