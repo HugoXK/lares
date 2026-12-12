@@ -150,6 +150,7 @@ def _seed(repo, tag: str):
             "created_at": 1.0,
         }
     )
+    repo.join_scene("scene-" + tag, character, "lead", 1.0)
     repo.append_message(
         {
             "id": "msg-" + tag,
