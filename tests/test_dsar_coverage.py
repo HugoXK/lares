@@ -14,9 +14,11 @@ truth (``sqlite_master`` after the adapter applies the DDL), and the Postgres
 inventory is compared against it when ``LARES_TEST_POSTGRES_DSN`` is set.
 """
 
+import functools
 import json
 import os
 import re
+import sys
 import time
 import unittest
 from unittest import mock
@@ -27,6 +29,48 @@ from lares.repository import InMemoryRepository, SqliteRepository
 from lares.service import App
 
 DSN = os.environ.get("LARES_TEST_POSTGRES_DSN")
+
+# How many arm cases actually executed. The Postgres job sets the DSN, so the
+# arm is mandatory there and a skip must be a red rather than a green.
+_POSTGRES_ARM_CASES = 0
+
+
+def _required_postgres_case(test):
+    """Run ``test``, turning a skip in a DSN-required arm into a failure."""
+
+    @functools.wraps(test)
+    def required(self, *args, **kwargs):
+        global _POSTGRES_ARM_CASES
+        _POSTGRES_ARM_CASES += 1
+        try:
+            return test(self, *args, **kwargs)
+        except unittest.SkipTest as error:
+            raise AssertionError(
+                "Postgres arm skipped although LARES_TEST_POSTGRES_DSN is set: %s"
+                % (error,)
+            ) from error
+
+    return required
+
+
+def postgres_arm(target):
+    """Gate a case on a live Postgres; a configured DSN makes the arm required.
+
+    Without ``LARES_TEST_POSTGRES_DSN`` the case is skipped as before. With it,
+    the case must run: a skip would report green while proving nothing, so it
+    becomes a failure instead (the #304 failure mode).
+    """
+    if not DSN:
+        return unittest.skip("set LARES_TEST_POSTGRES_DSN to run Postgres tests")(
+            target
+        )
+    if isinstance(target, type):
+        for name, value in list(vars(target).items()):
+            if name.startswith("test") and callable(value):
+                setattr(target, name, _required_postgres_case(value))
+        return target
+    return _required_postgres_case(target)
+
 
 # table -> key in ``hard_delete_user_data``'s ``erased`` result. The data
 # lives in :mod:`lares.dsar` so the export side reads the same inventory.
@@ -605,7 +649,7 @@ class InventoryGuardTests(unittest.TestCase):
             self.assertTrue(reason.strip(), key)
             self.assertIsNone(TEMPORARY_WORDING.search(reason), key)
 
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_schema_matches_sqlite_inventory(self):
         from lares.postgres import PostgresRepository
 
@@ -685,7 +729,7 @@ class SqliteConversationlessTraceGuardTests(unittest.TestCase):
             repository.close()
 
 
-@unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+@postgres_arm
 class PostgresEraseCoverageTests(unittest.TestCase):
     def test_every_classified_table_is_erased(self):
         from lares.postgres import PostgresRepository
@@ -782,7 +826,7 @@ class JobsEraseTests(unittest.TestCase):
         finally:
             repository.close()
 
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_sweeps_the_subject_job(self):
         from lares.postgres import PostgresRepository
 
@@ -982,7 +1026,7 @@ class WebhookPayloadEraseTests(unittest.TestCase):
     # a first erase over a freshly seeded row, so chaining it after
     # ``_assert_stubbed`` on the same database read a legitimate 0 as a failure
     # (postgres integration job 143568451251, 2026-12-02).
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_stubs_the_subject_payload(self):
         repository = self._fresh_postgres()
         try:
@@ -990,7 +1034,7 @@ class WebhookPayloadEraseTests(unittest.TestCase):
         finally:
             repository.close()
 
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_erases_a_client_reference_id_delivery(self):
         repository = self._fresh_postgres(seed=False)
         try:
@@ -998,7 +1042,7 @@ class WebhookPayloadEraseTests(unittest.TestCase):
         finally:
             repository.close()
 
-    @unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+    @postgres_arm
     def test_postgres_erase_is_idempotent(self):
         repository = self._fresh_postgres()
         try:
@@ -1337,7 +1381,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-@unittest.skipUnless(DSN, "set LARES_TEST_POSTGRES_DSN to run Postgres tests")
+@postgres_arm
 class PostgresOutboxEraseTests(unittest.TestCase):
     """#105: PG DSAR erase sweeps the subject's outbox rows in one transaction."""
 
@@ -1478,3 +1522,69 @@ class AdapterEraseStatementConsistencyTests(unittest.TestCase):
         named = _adapter_erase_named_tables("postgres.py") - {"memories"}
         self.assertEqual(sorted(set(COVERED) - named), ["memories"])
 
+
+class PostgresArmGuardTests(unittest.TestCase):
+    """A skipped arm in a DSN job is a red, not a green (#304 failure mode)."""
+
+    def _run(self, case_class):
+        # The probe arm below increments the counter exactly as a real arm
+        # would. Snapshot and restore it so a probe can never satisfy the
+        # empty-arm backstop in ``tearDownModule``.
+        module = sys.modules[__name__]
+        saved = module._POSTGRES_ARM_CASES
+        module._POSTGRES_ARM_CASES = 0
+        try:
+            suite = unittest.TestLoader().loadTestsFromTestCase(case_class)
+            result = unittest.TestResult()
+            suite.run(result)
+        finally:
+            module._POSTGRES_ARM_CASES = saved
+        return result
+
+    def test_the_empty_arm_backstop_still_fires(self):
+        module = sys.modules[__name__]
+        saved = module._POSTGRES_ARM_CASES
+        module._POSTGRES_ARM_CASES = 0
+        try:
+            with mock.patch.object(module, "DSN", "postgresql://probe/lares"):
+                with self.assertRaises(AssertionError):
+                    module.tearDownModule()
+        finally:
+            module._POSTGRES_ARM_CASES = saved
+
+    def test_a_required_arm_that_skips_fails(self):
+        with mock.patch.object(
+            sys.modules[__name__], "DSN", "postgresql://probe/lares"
+        ):
+
+            class SkippingArm(unittest.TestCase):
+                @postgres_arm
+                def test_arm(self):
+                    self.skipTest("postgres vanished mid-run")
+
+            result = self._run(SkippingArm)
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn(
+            "Postgres arm skipped although LARES_TEST_POSTGRES_DSN is set",
+            result.failures[0][1],
+        )
+
+    def test_the_same_case_is_still_a_skip_without_a_dsn(self):
+        with mock.patch.object(sys.modules[__name__], "DSN", None):
+
+            class SkippingArm(unittest.TestCase):
+                @postgres_arm
+                def test_arm(self):
+                    self.skipTest("postgres vanished mid-run")
+
+            result = self._run(SkippingArm)
+        self.assertEqual(len(result.skipped), 1)
+        self.assertEqual(result.failures, [])
+
+
+def tearDownModule():
+    if DSN and not _POSTGRES_ARM_CASES:
+        raise AssertionError(
+            "LARES_TEST_POSTGRES_DSN is set but no Postgres arm case ran"
+        )
