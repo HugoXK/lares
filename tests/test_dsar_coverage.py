@@ -1367,3 +1367,31 @@ class PostgresOutboxEraseTests(unittest.TestCase):
             row["id"] for row in self.repository.list_outbox_events(limit=100)
         }
         self.assertIn(removed["id"], remaining)
+
+
+# The Postgres coverage test above needs a DSN, so without one a missing DELETE
+# in that adapter's statements tuple would pass unnoticed. This reads the
+# adapter's own source instead: every table the classification promises must be
+# named by a DELETE in ``PostgresRepository.hard_delete_user_data``.
+def _postgres_erase_tables() -> set:
+    import ast
+    import pathlib
+    import re
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "lares" / "postgres.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "hard_delete_user_data":
+            tables = set()
+            for child in ast.walk(node):
+                if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    tables.update(re.findall(r"DELETE FROM ([a-z_]+)", child.value))
+            return tables
+    return set()
+
+
+class PostgresEraseStatementsTests(unittest.TestCase):
+    """#712: a classified table must be deleted by the Postgres adapter too."""
+
+    def test_delivery_receipts_are_named_by_a_delete(self):
+        self.assertIn("proactive_deliveries", _postgres_erase_tables())

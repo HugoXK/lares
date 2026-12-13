@@ -3121,6 +3121,11 @@ class PostgresRepository(SqliteRepository):
                 "DELETE FROM proactive_events WHERE user_id = %s",
                 (user_id,),
             ),
+            (
+                "proactive_deliveries",
+                "DELETE FROM proactive_deliveries WHERE user_id = %s",
+                (user_id,),
+            ),
         )
 
         erased: Dict[str, int] = {}
