@@ -328,6 +328,72 @@ def validate_reply(
             for found in [_check_rule(rule, text)] if found is not None]
 
 
+class CanonStreamGuard:
+    """Block a hard, prefix-decidable canon violation while text streams (#25).
+
+    Only ``must_not_contain`` is decided while streaming: it is monotone, so a
+    term that appears in a prefix can never become allowed, and a whole term is
+    a violation the moment its last character arrives - no sentence boundary has
+    to come first (CR at 30afe14e: waiting for one let the term reach the wire
+    whenever the full stop arrived in a later delta). ``custom`` regexes may be
+    anchored, so they wait for :meth:`finish`; the remaining types compare
+    entities or ordering across the whole reply. Each check reads the new text
+    plus one term-length of overlap, so a term split across deltas is still
+    caught without rescanning the reply.
+    """
+
+    def __init__(self, rules: Sequence[CanonRule]) -> None:
+        self.rules = [
+            rule
+            for rule in rules
+            if rule.severity == "hard"
+            and rule.type in ("must_not_contain", "custom")
+        ]
+        self.prefix_rules = [
+            rule for rule in self.rules if rule.type == "must_not_contain"
+        ]
+        # A newly completed term can start at most (longest term - 1) chars
+        # before the text seen so far, so each check reads only that window.
+        self.overlap = max(
+            (len(rule.term) for rule in self.prefix_rules), default=1
+        ) - 1
+        self.seen = ""
+        self.checked = 0
+        self.violation: Optional[Dict[str, Any]] = None
+
+    def feed(self, delta: str) -> Optional[Dict[str, Any]]:
+        """Return the first hard violation in the text seen so far."""
+
+        if self.violation is not None:
+            return self.violation
+        self.seen += str(delta or "")
+        if not self.prefix_rules:
+            return None
+        # The window is measured from the last offset that was *checked*, not
+        # from the end of the previous delta: measuring from the previous delta
+        # skipped the text in between (#25 review, CR at 30afe14e - a gateway
+        # emits sub-sentence pieces, so a term and its full stop arrive apart).
+        start = max(0, self.checked - self.overlap)
+        self.checked = len(self.seen)
+        found = validate_reply(self.seen[start:], {}, self.prefix_rules)
+        if found:
+            span = found[0].get("evidence_span")
+            if span is not None:
+                span["start"] += start
+                span["end"] += start
+            self.violation = found[0]
+        return self.violation
+
+    def finish(self) -> Optional[Dict[str, Any]]:
+        """Check the trailing text that never reached a terminator."""
+
+        if self.violation is not None or not self.rules:
+            return self.violation
+        found = validate_reply(self.seen, {}, self.rules)
+        self.violation = found[0] if found else None
+        return self.violation
+
+
 def parse_min_age(value: Any) -> Optional[int]:
     """Return ``value`` as an age, or ``None`` when it is not an integer.
 

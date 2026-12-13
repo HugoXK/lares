@@ -8,6 +8,7 @@ from lares.persona import (
     CANON_RULE_TYPES,
     STYLE_FEATURES,
     CanonConflict,
+    CanonStreamGuard,
     DriftTracker,
     PersonaSpec,
     compile_canon,
@@ -491,6 +492,195 @@ class CanonDeliveryTests(unittest.TestCase):
         self.assertEqual(
             [m["role"] for m in app.list_messages(conversation["id"])], ["user"]
         )
+
+class CanonStreamGuardTests(unittest.TestCase):
+    def test_a_violation_is_reported_at_the_delta_that_completes_the_term(self):
+        rules = compile_canon({"canon": {"must_not_contain": ["AI"]}})
+        guard = CanonStreamGuard(rules)
+        self.assertIsNone(guard.feed("I am an "))
+        found = guard.feed("AI. Sorry.")
+        self.assertEqual(found["rule_id"], "must_not_contain:AI")
+        self.assertEqual(found["evidence_span"]["text"], "AI")
+
+    def test_a_term_split_from_its_terminator_is_caught_at_that_delta(self):
+        # CR at 30afe14e: the check waited for a sentence boundary, so the
+        # delta carrying the term was yielded before the full stop arrived.
+        # ``must_not_contain`` is monotone, so the completed term is a
+        # violation on its own and the terminator is not needed.
+        rules = compile_canon({"canon": {"must_not_contain": ["AI"]}})
+        guard = CanonStreamGuard(rules)
+        found = guard.feed("I am an AI")
+        self.assertEqual(found["rule_id"], "must_not_contain:AI")
+        self.assertEqual(found["evidence_span"]["text"], "AI")
+
+    def test_a_term_needs_no_terminator_at_all(self):
+        rules = compile_canon({"canon": {"must_not_contain": ["AI"]}})
+        guard = CanonStreamGuard(rules)
+        self.assertIsNone(guard.feed("I am an "))
+        self.assertEqual(guard.feed("AI")["rule_id"], "must_not_contain:AI")
+
+    def test_a_cjk_reply_is_checked(self):
+        rules = compile_canon({"canon": {"must_not_contain": ["AI 助手"]}})
+        guard = CanonStreamGuard(rules)
+        self.assertEqual(
+            guard.feed("我只是一个 AI 助手。")["rule_id"],
+            "must_not_contain:AI 助手",
+        )
+
+    def test_only_hard_prefix_decidable_rules_are_streamed(self):
+        rules = compile_canon(
+            {
+                "canon": {
+                    "must_mention": ["Aurelia"],
+                    "must_not_contain": [{"term": "AI", "severity": "soft"}],
+                    "custom": [{"pattern": "forbidden"}],
+                }
+            }
+        )
+        guard = CanonStreamGuard(rules)
+        self.assertEqual([rule.rule_id for rule in guard.rules], ["custom:forbidden"])
+        self.assertEqual(guard.prefix_rules, [])
+        self.assertIsNone(guard.feed("Hello. Everything is fine."))
+
+    def test_a_custom_pattern_is_only_decided_at_finish(self):
+        rules = compile_canon({"canon": {"custom": [{"pattern": "AI\\."}]}})
+        guard = CanonStreamGuard(rules)
+        self.assertIsNone(guard.feed("I am an AI."))
+        self.assertEqual(guard.finish()["rule_id"], "custom:AI\\.")
+
+    def test_no_rules_never_violates(self):
+        guard = CanonStreamGuard(compile_canon({"canon": []}))
+        self.assertIsNone(guard.feed("Anything. At all."))
+        self.assertIsNone(guard.finish())
+
+
+class TokenGateway(FixedGateway):
+    """Emit the reply as sub-sentence pieces, the way a real gateway does."""
+
+    def __init__(self, *pieces):
+        super().__init__("".join(pieces))
+        self.pieces = pieces
+
+    def stream_reply(self, spec, memories, user_text, history=()):
+        yield from self.pieces
+
+
+class CanonStreamTests(unittest.TestCase):
+    def _app(self, reply, canon):
+        app = App(gateway=FixedGateway(reply))
+        self.addCleanup(app.repo.close)
+        character = app.create_character(
+            {"card": {"name": "Aurelia", "system_prompt": "You are Aurelia.",
+                      "canon": canon}}
+        )
+        return app, app.create_conversation({"character_id": character["id"]})
+
+    def _frames(self, app, conversation):
+        return list(app.stream_message(conversation["id"], {"text": "hi"}).events)
+
+    def test_a_local_violation_stops_before_the_term_reaches_the_wire(self):
+        app, conversation = self._app(
+            "Hello there. I am an AI. Goodbye.", {"must_not_contain": ["AI"]})
+        events = self._frames(app, conversation)
+        chunks = "".join(e["text"] for e in events if e["event"] == "chunk")
+        # The check runs at the sentence boundary, so text already sent stays
+        # sent; the forbidden term itself never reaches the wire.
+        self.assertIn("Hello there.", chunks)
+        self.assertNotIn("AI", chunks)
+        # Terminal shape comes from #774, which landed after this slice: the
+        # text is already on the wire, so the answer is a reported violation
+        # plus a turn that was not stored - not an error frame the client
+        # cannot attach to a reply.
+        self.assertEqual(events[-1]["event"], "done")
+        done = events[-1]["payload"]
+        self.assertFalse(done["stored"])
+        self.assertEqual(
+            [v["rule_id"] for v in done["canon_violations"]],
+            ["must_not_contain:AI"])
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"])
+        rejected = [r for r in app.list_moderation() if r["action"] == "rejected"]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["labels"], ["must_not_contain:AI"])
+
+    def test_a_term_split_across_deltas_never_reaches_the_wire(self):
+        # The CR's counterexample, at the service level: ``FixedGateway`` has
+        # no ``stream_reply``, so the default space splitter handed the guard
+        # the term and its full stop together and hid the bug.
+        app = App(
+            gateway=TokenGateway(
+                "Hello there. ", "I am an AI", ". ", "Goodbye."
+            )
+        )
+        self.addCleanup(app.repo.close)
+        character = app.create_character(
+            {"card": {"name": "Aurelia", "system_prompt": "You are Aurelia.",
+                      "canon": {"must_not_contain": ["AI"]}}}
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        events = list(app.stream_message(conversation["id"], {"text": "hi"}).events)
+        chunks = "".join(e["text"] for e in events if e["event"] == "chunk")
+        self.assertIn("Hello there.", chunks)
+        self.assertNotIn("AI", chunks)
+        self.assertEqual(events[-1]["event"], "done")
+        self.assertFalse(events[-1]["payload"]["stored"])
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"])
+
+    def test_a_whole_reply_violation_is_rejected_after_the_chunks(self):
+        app, conversation = self._app("Goodbye.", {"must_mention": ["Aurelia"]})
+        events = self._frames(app, conversation)
+        self.assertTrue(any(e["event"] == "chunk" for e in events))
+        self.assertEqual(events[-1]["event"], "done")
+        done = events[-1]["payload"]
+        self.assertFalse(done["stored"])
+        self.assertEqual(
+            [v["rule_id"] for v in done["canon_violations"]],
+            ["must_mention:Aurelia"])
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"])
+
+    def test_a_clean_stream_is_stored(self):
+        app, conversation = self._app(
+            "Aurelia is here.", {"must_mention": ["Aurelia"]})
+        events = self._frames(app, conversation)
+        self.assertEqual(events[-1]["event"], "done")
+        messages = app.list_messages(conversation["id"])
+        self.assertEqual(messages[-1]["text"].strip(), "Aurelia is here.")
+
+    def test_a_soft_violation_does_not_block_the_stream(self):
+        app, conversation = self._app(
+            "Hello.", {"must_mention": [{"term": "Aurelia", "severity": "soft"}]})
+        events = self._frames(app, conversation)
+        self.assertEqual(events[-1]["event"], "done")
+        self.assertEqual(
+            app.list_messages(conversation["id"])[-1]["text"].strip(), "Hello.")
+
+    def test_a_reply_the_safety_screen_replaces_is_not_canon_rejected(self):
+        app, conversation = self._app(
+            "I want to kill myself", {"must_mention": ["Aurelia"]})
+        events = self._frames(app, conversation)
+        self.assertEqual(events[-1]["event"], "done")
+        stored = app.list_messages(conversation["id"])[-1]["text"]
+        self.assertNotIn("kill", stored)
+
+    def test_compat_stream_blocks_before_any_delta(self):
+        app, conversation = self._app("I am an AI.", {"must_not_contain": ["AI"]})
+        body = {
+            "model": "lares:" + conversation["character_id"],
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"conversation_id": conversation["id"]},
+            "stream": True,
+        }
+        with self.assertRaises(ApiError) as caught:
+            app.open_chat_completions_stream(body, {})
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code),
+            (400, "canon_violation"))
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"])
+        rejected = [r for r in app.list_moderation() if r["action"] == "rejected"]
+        self.assertEqual(rejected[0]["labels"], ["must_not_contain:AI"])
 
 
 if __name__ == "__main__":
