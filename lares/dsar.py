@@ -44,6 +44,13 @@ ERASE_COVERED: Dict[str, str] = {
     # #710: an inbox row is the subject's own delivery state over a proactive
     # decision, selected by user_id, so the erase removes it like the prefs.
     "inbox_items": "inbox_items",
+    # #34 / P31a: a ledger row records a judgement about one subject, so it
+    # belongs to the proactive erase class. ``proactive_outcomes`` carries no
+    # user column of its own: it is keyed by ``decision_id`` and is erased
+    # through the decision that owns it (see the erase subquery in
+    # ``repository.erase_user_data``).
+    "proactive_decisions": "proactive",
+    "proactive_outcomes": "proactive",
     "webhook_events": "webhook_events",
     # #53: deliveries made for the subject's events are selected by the same
     # event ownership predicate and deleted with those events.
@@ -143,6 +150,11 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "outbox": "outbox",
     "subscriptions": "subscriptions",
     "proactive_events": "proactive",
+    # #34 / P31a: the judgement about the subject and its outcome are the
+    # subject's own data, so both ride in the same ``proactive`` section that
+    # already carries the events; the outcome is returned under its decision.
+    "proactive_decisions": "proactive",
+    "proactive_outcomes": "proactive",
     "usage_records": "usage",
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",

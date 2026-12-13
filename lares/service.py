@@ -7356,6 +7356,21 @@ class App:
             truncated["proactive"] = truncated["proactive"] or len(rows) >= cap
             proactive.extend(row for row in rows if row.get("user_id") == user_id)
 
+        # #34 / P31a: the ledger row is written only from ``append_proactive``,
+        # so every judgement in this section already has its event here. The
+        # ledger contributes what the event cannot carry — the outcome and the
+        # propensity the decision was logged with — by id, never a second row.
+        outcomes = {
+            str(row["id"]): row
+            for row in self.repo.list_proactive_decisions(
+                user_id, limit=dsar.EXPORT_SECTION_CAP
+            )
+        }
+        for row in proactive:
+            ledger_row = outcomes.get(str(row.get("id")))
+            if ledger_row is not None:
+                row["outcome"] = ledger_row.get("outcome")
+
         # Like moderation and outbox, the usage window is taken before the
         # owner filter so a cut window reports itself in ``truncated`` rather
         # than masquerading as an empty ledger (#149).
