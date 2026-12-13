@@ -605,6 +605,12 @@ a { color: var(--terracotta-deep); }
 .relic-edit input { flex: 1; min-width: 0; border: 1px solid var(--rule-strong); background: var(--plaster-high); padding: 5px 7px; font-size: 12.5px; }
 .relic-edit button { border: 1px solid var(--ink); background: var(--ink); color: var(--plaster-high); padding: 5px 9px; font-size: 11px; }
 
+/* The receipt's inline correction mirrors the relic panel's editor, because it
+   is the same act performed from the row where the reader noticed it (#626). */
+.citation-edit { display: inline-flex; gap: 5px; margin-left: 6px; vertical-align: middle; }
+.citation-edit input { flex: 1; min-width: 0; border: 1px solid var(--rule-strong); background: var(--plaster-high); padding: 4px 6px; font-size: 12.5px; }
+.citation-edit button { border: 1px solid var(--ink); background: var(--ink); color: var(--plaster-high); padding: 4px 8px; font-size: 11px; }
+
 .relic-tombstone .relic-text { color: var(--ink-soft); text-decoration: line-through; text-decoration-thickness: 1px; }
 .relic-tombstone::before { border-color: var(--muted); background: transparent; }
 .relic-tombstone-line {
