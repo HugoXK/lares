@@ -1686,6 +1686,32 @@ class PostgresRepository(SqliteRepository):
             ),
         )
 
+    def reserve_proactive(self, event: Dict[str, Any]) -> bool:
+        # ``ON CONFLICT DO NOTHING`` makes the reservation one statement; the
+        # rowcount says whether this caller created the marker.
+        return (
+            self._execute_count(
+                "INSERT INTO proactive_events "
+                "(id, character_id, user_id, kind, payload, decision, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+                (
+                    event.get("id") or ("pro_" + uuid.uuid4().hex[:16]),
+                    event["character_id"],
+                    event["user_id"],
+                    event["kind"],
+                    json.dumps(event.get("payload", {}), ensure_ascii=False),
+                    json.dumps(event.get("decision", {}), ensure_ascii=False),
+                    float(event.get("created_at", time.time())),
+                ),
+            )
+            > 0
+        )
+
+    def release_proactive(self, event_id: str) -> None:
+        self._execute(
+            "DELETE FROM proactive_events WHERE id = ?", (str(event_id),)
+        )
+
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         if limit <= 0:
             return []

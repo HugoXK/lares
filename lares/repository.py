@@ -1804,6 +1804,8 @@ class Repository(Protocol):
         ...
 
     def append_proactive(self, event: Dict[str, Any]) -> None: ...
+    def reserve_proactive(self, event: Dict[str, Any]) -> bool: ...
+    def release_proactive(self, event_id: str) -> None: ...
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]: ...
 
     def save_subscription(self, subscription: Dict[str, Any]) -> None: ...
@@ -2884,6 +2886,20 @@ class InMemoryRepository:
     def append_proactive(self, event: Dict[str, Any]) -> None:
         with self._list_lock:
             self.proactive.append(_identified(event, "pro_"))
+
+    def reserve_proactive(self, event: Dict[str, Any]) -> bool:
+        value = _identified(event, "pro_")
+        with self._list_lock:
+            if any(row.get("id") == value["id"] for row in self.proactive):
+                return False
+            self.proactive.append(copy.deepcopy(value))
+            return True
+
+    def release_proactive(self, event_id: str) -> None:
+        with self._list_lock:
+            self.proactive[:] = [
+                row for row in self.proactive if row.get("id") != event_id
+            ]
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         if limit <= 0:
@@ -6453,6 +6469,33 @@ class SqliteRepository:
                 json.dumps(event.get("decision", {}), ensure_ascii=False),
                 float(event.get("created_at", time.time())),
             ),
+        )
+
+    def reserve_proactive(self, event: Dict[str, Any]) -> bool:
+        # ``INSERT OR IGNORE`` on the primary key is the reservation itself:
+        # the check and the write are one statement, so two ticks (or two
+        # processes) cannot both believe they won the window.
+        return (
+            self._execute_count(
+                "INSERT OR IGNORE INTO proactive_events "
+                "(id, character_id, user_id, kind, payload, decision, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event.get("id") or ("pro_" + uuid.uuid4().hex[:16]),
+                    event["character_id"],
+                    event["user_id"],
+                    event["kind"],
+                    json.dumps(event.get("payload", {}), ensure_ascii=False),
+                    json.dumps(event.get("decision", {}), ensure_ascii=False),
+                    float(event.get("created_at", time.time())),
+                ),
+            )
+            > 0
+        )
+
+    def release_proactive(self, event_id: str) -> None:
+        self._execute(
+            "DELETE FROM proactive_events WHERE id = ?", (str(event_id),)
         )
 
     def list_proactive(self, character_id: str, limit: int = 50) -> List[Dict[str, Any]]:
