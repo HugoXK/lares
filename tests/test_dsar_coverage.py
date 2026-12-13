@@ -140,6 +140,16 @@ def _seed(repo, tag: str):
             "tenant_id": "default",
         }
     )
+    # #33 P30a: a scene and its cast belong to the conversation, so an erase
+    # must drop both through the conversation ids it removes.
+    repo.save_scene(
+        {
+            "id": "scene-" + tag,
+            "conversation_id": conversation,
+            "turn_policy": "round_robin",
+            "created_at": 1.0,
+        }
+    )
     repo.append_message(
         {
             "id": "msg-" + tag,
@@ -1391,7 +1401,13 @@ def _postgres_erase_tables() -> set:
 
 
 class PostgresEraseStatementsTests(unittest.TestCase):
-    """#712: a classified table must be deleted by the Postgres adapter too."""
+    """A classified table must be deleted by the Postgres adapter too.
+
+    #712 pinned ``proactive_deliveries``; #714 pins ``scenes``.
+    """
 
     def test_delivery_receipts_are_named_by_a_delete(self):
         self.assertIn("proactive_deliveries", _postgres_erase_tables())
+
+    def test_scenes_are_named_by_a_delete(self):
+        self.assertIn("scenes", _postgres_erase_tables())
