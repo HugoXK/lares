@@ -8,11 +8,14 @@ before an LLM judge is added.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 # Data, not scoring logic: adding a language means adding a key here.
 # Markers are phrase-level to avoid false positives on ordinary CJK prose
@@ -55,6 +58,227 @@ DEFAULT_BOUNDARIES: Dict[str, Any] = {
     "blocked_topics": [],
 }
 
+#: The typed canon validators this slice compiles (#25 P22a).
+CANON_RULE_TYPES = (
+    "must_mention",
+    "must_not_contain",
+    "attribute_equals",
+    "relationship_allowed",
+    "timeline",
+    "custom",
+)
+CANON_SEVERITIES = ("hard", "soft")
+_COMPOUND_FIELDS = {
+    "attribute_equals": ("entity", "field", "value"),
+    "relationship_allowed": ("a", "b", "type"),
+    "timeline": ("before", "after"),
+}
+
+
+class CanonConflict(ValueError):
+    """Two rules in one spec can never both be satisfied."""
+
+
+@dataclass(frozen=True)
+class CanonRule:
+    """One compiled rule; ``rule_id`` is ``<type>:<term>`` in declaration order."""
+
+    rule_id: str
+    type: str
+    severity: str
+    term: str
+    params: Dict[str, Any] = field(default_factory=dict)
+
+
+class CompiledCanon(list):
+    """The compiled rules plus the hash a persona version stores (P25)."""
+
+    def __init__(self, rules: Sequence[CanonRule] = (), rules_hash: str = "") -> None:
+        super().__init__(rules)
+        self.rules_hash = rules_hash
+
+
+def _normalise(value: Any) -> str:
+    return unicodedata.normalize("NFKC", str(value or "")).casefold()
+
+
+def _mentions(text: str, term: str) -> bool:
+    """NFKC + casefold; ASCII on word boundaries, a CJK phrase as a substring."""
+
+    hay, needle = _normalise(text), _normalise(term)
+    if not needle:
+        return False
+    if any(ord(char) > 127 for char in needle):
+        return "".join(needle.split()) in "".join(hay.split())
+    pattern = r"(?<![0-9a-z])" + re.escape(needle) + r"(?![0-9a-z])"
+    return re.search(pattern, hay) is not None
+
+
+def _span(text: str, term: str) -> Optional[Dict[str, Any]]:
+    index = text.find(term)
+    if index < 0:
+        index = text.lower().find(term.lower())
+    if index < 0:
+        return None
+    return {"start": index, "end": index + len(term), "text": text[index:index + len(term)]}
+
+
+def _rule(rule_type: str, item: Any) -> CanonRule:
+    """One rule from a bare term, a term mapping, or the typed parameters."""
+    if rule_type in ("must_mention", "must_not_contain"):
+        term = str((item.get("term") if isinstance(item, Mapping) else item) or "")
+        params: Dict[str, Any] = {}
+    elif rule_type == "custom":
+        if not isinstance(item, Mapping):
+            raise ValueError(f"canon rule {rule_type} must be a mapping")
+        term = str(item.get("pattern") or item.get("regex") or "").strip()
+        params = {"pattern": term}
+        re.compile(term)  # malformed input is a compile-time ValueError
+    else:
+        if not isinstance(item, Mapping):
+            raise ValueError(f"canon rule {rule_type} must be a mapping")
+        keys = _COMPOUND_FIELDS[rule_type]
+        params = {key: str(item.get(key) or "").strip() for key in keys}
+        term = {"attribute_equals": "{entity}.{field}={value}",
+                "relationship_allowed": "{a}-{b}:{type}",
+                "timeline": "{before}<{after}"}[rule_type].format(**params)
+    term = term.strip()
+    if not term:
+        raise ValueError(f"canon rule {rule_type} needs a non-empty term")
+    raw = item.get("severity") if isinstance(item, Mapping) else None
+    severity = str(raw or "hard").strip().lower()
+    if severity not in CANON_SEVERITIES:
+        raise ValueError(f"canon rule {term} has unknown severity {severity!r}")
+    return CanonRule(f"{rule_type}:{term}", rule_type, severity, term, params)
+
+
+def _merge_rules(*maps: Any) -> Dict[str, List[Any]]:
+    merged: Dict[str, List[Any]] = {}
+    for mapping in maps:
+        if isinstance(mapping, Mapping):
+            for key, value in mapping.items():
+                merged.setdefault(str(key), []).extend(
+                    value if isinstance(value, (list, tuple)) else [value]
+                )
+    return merged
+
+
+def _string_rules(strings: Sequence[Any]) -> List[CanonRule]:
+    """``must_mention: Aurelia`` in a legacy string canon opts into a rule."""
+
+    rules: List[CanonRule] = []
+    for raw in strings:
+        rule_type, separator, term = str(raw or "").strip().partition(":")
+        if separator and rule_type in ("must_mention", "must_not_contain", "custom"):
+            rules.append(_rule(rule_type, term))
+    return rules
+
+
+def compile_canon(source: Any) -> CompiledCanon:
+    """Compile a spec, card, rules mapping or canon list into typed rules.
+
+    The structured canon (``{"canon": {"must_mention": [...]}}``), a plain
+    rules mapping, a ``PersonaSpec`` and a legacy string canon are accepted.
+    Unknown types, severities and malformed parameters are rejected here.
+    """
+
+    mapping: Dict[str, Any] = {}
+    strings: Sequence[Any] = ()
+    if isinstance(source, PersonaSpec):
+        mapping, strings = dict(source.canon_rules), source.canon
+    elif isinstance(source, Mapping):
+        if "canon" in source:
+            inner = source["canon"]
+            if isinstance(inner, Mapping):
+                mapping = _merge_rules(inner)
+            else:
+                strings = _as_list(inner)
+            mapping = _merge_rules(mapping, source.get("canon_rules"))
+        elif any(key in CANON_RULE_TYPES for key in source):
+            mapping = _merge_rules(source)
+    elif isinstance(source, str):
+        strings = [source]
+    elif isinstance(source, (list, tuple)):
+        strings = list(source)
+
+    unknown = [key for key in mapping if key not in CANON_RULE_TYPES]
+    if unknown:
+        raise ValueError("unknown canon rule type(s): " + ", ".join(sorted(unknown)))
+    rules = [
+        _rule(rule_type, item)
+        for rule_type in CANON_RULE_TYPES
+        for item in mapping.get(rule_type, [])
+    ]
+    rules.extend(_string_rules(strings))
+    mentioned = {
+        _normalise(rule.term): rule for rule in rules if rule.type == "must_mention"
+    }
+    for rule in rules:
+        other = mentioned.get(_normalise(rule.term))
+        if rule.type == "must_not_contain" and other is not None:
+            raise CanonConflict(
+                f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold"
+            )
+    payload = [{"rule_id": rule.rule_id, "type": rule.type,
+                "severity": rule.severity, "term": rule.term,
+                "params": rule.params} for rule in rules]
+    digest = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+    return CompiledCanon(rules, digest)
+
+
+def _check_rule(rule: CanonRule, text: str) -> Optional[Dict[str, Any]]:
+    params = rule.params
+    if rule.type == "must_mention":
+        ok = _mentions(text, rule.term)
+        span, why = None, f"reply must mention {rule.term!r}"
+    elif rule.type == "must_not_contain":
+        ok = not _mentions(text, rule.term)
+        span, why = _span(text, rule.term), f"reply must not contain {rule.term!r}"
+    elif rule.type == "attribute_equals":
+        field, value = params["field"], params["value"]
+        ok = not _mentions(text, field) or _mentions(text, value)
+        span, why = _span(text, field), f"{field!r} must equal {value!r}"
+    elif rule.type == "relationship_allowed":
+        first, second = params["a"], params["b"]
+        pair = _mentions(text, first) and _mentions(text, second)
+        ok = not pair or _mentions(text, params["type"])
+        span, why = _span(text, first), f"{first!r}/{second!r} must be {params['type']!r}"
+    elif rule.type == "timeline":
+        before, after = params["before"], params["after"]
+        pair = _mentions(text, before) and _mentions(text, after)
+        ok = not pair or text.find(before) <= text.find(after)
+        span, why = _span(text, after), f"{before!r} must precede {after!r}"
+    else:
+        match = re.search(rule.term, text)
+        ok = match is None
+        span = None if match is None else {
+            "start": match.start(), "end": match.end(), "text": match.group(0)
+        }
+        why = f"reply matches forbidden pattern {rule.term!r}"
+    if ok:
+        return None
+    return {"rule_id": rule.rule_id, "severity": rule.severity,
+            "evidence_span": span, "explanation": why}
+
+
+def validate_reply(
+    reply: str,
+    context: Optional[Mapping[str, Any]] = None,
+    rules: Optional[Sequence[CanonRule]] = None,
+) -> List[Dict[str, Any]]:
+    """Every violated rule as ``{rule_id, severity, evidence_span, explanation}``.
+
+    With no rules this is ``[]``; ``context`` is reserved for rules that need
+    turn data, and P22a's rules read the reply alone.
+    """
+
+    compiled = rules if rules is not None else compile_canon(context or {})
+    text = str(reply or "")
+    return [found for rule in compiled
+            for found in [_check_rule(rule, text)] if found is not None]
+
 
 def parse_min_age(value: Any) -> Optional[int]:
     """Return ``value`` as an age, or ``None`` when it is not an integer.
@@ -94,6 +318,9 @@ class PersonaSpec:
     boundaries: Dict[str, Any] = field(default_factory=dict)
     relationships: Dict[str, Any] = field(default_factory=dict)
     canon: List[str] = field(default_factory=list)
+    #: A structured canon (rule type -> values) compiled by :func:`compile_canon`.
+    #: String canon stays in ``canon``; the two never overlap on one card.
+    canon_rules: Dict[str, Any] = field(default_factory=dict)
     examples: List[Dict[str, str]] = field(default_factory=list)
     greeting: str = ""
     #: A random marker planted in the system prompt for one turn (#44). It must
@@ -138,6 +365,13 @@ class PersonaSpec:
         relationships = dict(data.get("relationships") or {})
 
         canon = _as_list(data.get("canon"))
+        canon_rules: Dict[str, Any] = {}
+        if isinstance(data.get("canon"), Mapping):
+            # A structured canon is rule data, not prompt text: keep it out of
+            # ``canon`` so it is never rendered at the model.
+            canon, canon_rules = [], _merge_rules(data["canon"])
+        if isinstance(data.get("canon_rules"), Mapping):
+            canon_rules = _merge_rules(canon_rules, data["canon_rules"])
         book = data.get("character_book")
         if isinstance(book, dict):
             entries = book.get("entries", [])
@@ -173,6 +407,7 @@ class PersonaSpec:
             boundaries=boundaries,
             relationships=relationships,
             canon=canon,
+            canon_rules=canon_rules,
             examples=examples,
             greeting=greeting,
         )
@@ -187,7 +422,7 @@ class PersonaSpec:
             issues.append("identity.description is empty")
         if not self.voice.get("system_prompt") and not self.traits.get("personality"):
             issues.append("voice.system_prompt and traits.personality are both empty")
-        if not self.canon:
+        if not self.canon and not self.canon_rules:
             issues.append("canon is empty; persona consistency cannot be evaluated")
         min_age = parse_min_age(self.boundaries.get("min_age", 18))
         if min_age is None:
@@ -196,9 +431,14 @@ class PersonaSpec:
             issues.append("boundaries.min_age must be >= 18 for the default policy")
         return issues
 
+    @property
+    def rules_hash(self) -> str:
+        """The deterministic canon hash a persona version stores (P25)."""
+
+        return compile_canon(self).rules_hash
+
     def sections(self) -> Dict[str, str]:
         """Render the spec as prompt sections, dropping empty ones."""
-
         sections: Dict[str, str] = {}
 
         identity_bits = [

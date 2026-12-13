@@ -162,7 +162,7 @@ from .observability import (
 from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
-from .persona import PersonaSpec, score_reply
+from .persona import PersonaSpec, compile_canon, score_reply, validate_reply
 from .planner import plan as plan_proactive
 from .proactive import Candidate
 from .proactive import decide as decide_candidates
@@ -3614,6 +3614,31 @@ class App:
         summary["status"] = "applied"
         return summary
 
+    def _enforce_canon(
+        self, spec: PersonaSpec, reply: str, user_message_id: Optional[str]
+    ) -> List[Dict[str, Any]]:
+        """Validate a reply; a hard violation is typed and recorded, never stored.
+
+        Only rule ids reach moderation, so blocked text cannot leak into a
+        later prompt.
+        """
+
+        rules = compile_canon(spec)
+        if not rules:
+            return []
+        violations = validate_reply(reply, {}, rules)
+        hard = [item for item in violations if item["severity"] == "hard"]
+        if not hard:
+            return violations
+        self.repo.append_moderation({
+            "content_type": "message", "content_id": user_message_id,
+            "action": "rejected", "labels": [item["rule_id"] for item in hard],
+            "reporter_id": "system:canon", "reason": "canon violation",
+            "created_at": self.now(),
+        })
+        raise ApiError(422, "canon_violation", "reply violates a hard canon rule",
+                       extra={"violations": hard, "rules_hash": rules.rules_hash})
+
     def _finalize_reply(
         self,
         context: Dict[str, Any],
@@ -3622,6 +3647,7 @@ class App:
         *,
         engine: Optional[str] = None,
         extraction: Optional[Dict[str, Any]] = None,
+        enforce_canon: bool = True,
     ) -> Dict[str, Any]:
         """Persist the assistant turn and run the agent path."""
 
@@ -3629,6 +3655,11 @@ class App:
         if self._canary_in_reply(context, reply, "reply"):
             reply = CANARY_FALLBACK_REPLY
         delivered, screen_verdict = self._screen_reply(reply)
+        canon_violations: List[Dict[str, Any]] = []
+        if enforce_canon and screen_verdict["action"] == "allow":
+            canon_violations = self._enforce_canon(
+                context["spec"], delivered, context["user_message"]["id"]
+            )
         critic = score_reply(context["spec"], delivered)
 
         meta: Dict[str, Any] = {}
@@ -3685,6 +3716,7 @@ class App:
             "memory_written": [],
             "relationship": relationship,
             "turn": turn,
+            **({"canon_violations": canon_violations} if canon_violations else {}),
         }
 
     def post_message(
@@ -4354,6 +4386,7 @@ class App:
                     context["turn"],
                     engine=engine,
                     extraction=extraction,
+                    enforce_canon=False,
                 )
                 payload["memories_used"] = [memory.to_dict() for memory in used]
                 if payload["extraction"].get("status") == "applied":
@@ -4483,7 +4516,8 @@ class App:
         """Screen, store, extract, and attribute exactly as the native path does."""
 
         payload = self._finalize_reply(
-            context, reply, turn, engine=engine, extraction=extraction
+            context, reply, turn, engine=engine, extraction=extraction,
+            enforce_canon=False,
         )
         payload.update(
             self._attribution(
@@ -4980,6 +5014,11 @@ class App:
                         spec, used, user_text, history=history
                     )
                 delivered, screen_verdict = self._screen_reply(reply)
+                canon_violations: List[Dict[str, Any]] = []
+                if screen_verdict["action"] == "allow":
+                    canon_violations = self._enforce_canon(
+                        spec, delivered, messages[user_index]["id"]
+                    )
                 critic = score_reply(spec, delivered)
 
                 messages[assistant_index]["text"] = delivered
@@ -5026,6 +5065,7 @@ class App:
             "memories_used": [memory.to_dict() for memory in used],
             "turn": turn,
             "message_id": messages[assistant_index]["id"],
+            **({"canon_violations": canon_violations} if canon_violations else {}),
             **self._attribution(
                 delivered,
                 candidates,
