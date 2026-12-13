@@ -113,6 +113,30 @@ on the legacy path. `score()` and `retrieve()` keep the legacy arithmetic: that
 is what a replay of an older snapshot must reproduce.
 `tests/test_memory_fusion.py` reports recall@1 and nDCG@3 for both paths.
 
+### 2.2 Rerank (P15a-2)
+
+`LARES_RERANK=lexical` adds a bounded second pass over the fused head. The
+reranker sees only the top `RERANK_TOP_N = 20` candidates, so the work is
+bounded by count as well as by `RERANK_TIMEOUT = 0.25s`. The shipped
+`LexicalReranker` is a deterministic, zero-cost cross-encoder stand-in: query
+term coverage, CJK bigram presence and an exact-phrase bonus. It is the local
+baseline the port was built against, not a model call.
+
+The contract is that a reranker can cost latency but never a result. A provider
+error, a deadline overrun, a wrong-length score list or a non-finite score all
+leave the fused order exactly as it was. Every candidate then carries a
+`rerank` receipt:
+
+`{"version": 1, "model": "lexical-overlap", "top_n": 20, "status": "reranked",
+"score": 1.5, "rank": 1, "cost_micros": 0}`
+
+`status` is `reranked`, `fallback` (with a `reason`), `outside_window` or
+`empty`; `cost_micros` is the whole batch's cost, repeated per candidate so a
+receipt is self-contained. Without `LARES_RERANK` the field is `null` and the
+fusion order is untouched, so a replay of an older snapshot still reproduces;
+an unknown value raises at startup instead of silently retrieving with the
+default quality.
+
 ## 3. Write pipeline
 
 1. A turn settles.
