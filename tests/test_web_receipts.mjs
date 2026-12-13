@@ -225,6 +225,36 @@ test("a live candidate stays a button that opens its relic", () => {
   assert.equal(typeof forget.handlers.get("click")?.[0], "function");
 });
 
+test("the edit control opens an editor instead of opening the relic", () => {
+  /* #626 review F1: the second control shipped as a copy of the chip's own
+     handler, so a button labelled "edit" only navigated. The click path is
+     asserted here, because the label without the act is exactly what was
+     wrong. */
+  const record = receiptRecord({
+    candidates: [{ memory_id: "mem_live", text: "Miso by the hearth" }],
+  });
+  const [row] = groundingBlock(record).children;
+  const [chip, edit] = row.children;
+  assert.notEqual(
+    edit.handlers.get("click")[0],
+    chip.handlers.get("click")[0],
+    "edit must not be the chip's handler under a second label",
+  );
+
+  edit.handlers.get("click")[0]();
+  const editor = row.children[3];
+  assert.match(editor.className, /citation-edit/);
+  const [input, save] = editor.children;
+  assert.equal(input.tagName, "INPUT");
+  assert.equal(input.value, "Miso by the hearth", "the editor starts from the cited text");
+  assert.equal(save.children.map((child) => child.textContent).join(""), "citation.save");
+  assert.equal(typeof save.handlers.get("click")?.[0], "function");
+
+  const opened = row.children.length;
+  edit.handlers.get("click")[0]();
+  assert.equal(row.children.length, opened, "a second click does not stack a second editor");
+});
+
 test("the receipt actions write to the relic the chip names", () => {
   assert.equal(receiptActionUrl("mem_live"), "/v1/memories/mem_live");
   assert.equal(receiptActionUrl("mem/with space"), "/v1/memories/mem%2Fwith%20space");
@@ -295,7 +325,7 @@ test("the two receipt actions exist in both languages", async () => {
      a missing translation would ship as a raw key on a Chinese page. */
   await import("../lares/web/locale.js");
   const dict = globalThis.LaresI18nData?.DICT || {};
-  for (const key of ["citation.edit", "citation.forget"]) {
+  for (const key of ["citation.edit", "citation.forget", "citation.save"]) {
     const entry = dict[key];
     assert.ok(Array.isArray(entry), `${key} is missing from the dictionary`);
     assert.equal(entry.length, 2, `${key} must carry English and Chinese`);

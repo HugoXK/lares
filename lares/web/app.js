@@ -747,17 +747,17 @@ export function groundingBlock(record) {
       onclick: () => focusRelic(citation.memory_id),
     }, `“${citation.text}”`);
     /* The receipt is where a reader notices a relic is wrong or unwanted, so
-       the correction has to start here. Both actions write through the same
-       endpoints the relic panel uses, and neither trusts its own success: the
-       chip is only redrawn from the receipt the service returns afterwards
-       (#626 P18b-3). */
-    box.append(el("span", { class: "citation-row" },
+       both corrections start here. Edit opens an inline editor that PATCHes
+       the relic the chip names; forget DELETEs it. Neither trusts its own
+       success: the chip is only redrawn from the receipt the service returns
+       afterwards (#626 P18b-3). */
+    const row = el("span", { class: "citation-row" },
       chip,
       el("button", {
         type: "button", class: "citation-action",
         title: t("citation.edit"),
         "aria-label": t("citation.edit"),
-        onclick: () => focusRelic(citation.memory_id),
+        onclick: () => correctCitation(citation, row),
       }, t("citation.edit")),
       el("button", {
         type: "button", class: "citation-action danger",
@@ -765,7 +765,8 @@ export function groundingBlock(record) {
         "aria-label": t("citation.forget"),
         onclick: (event) => forgetCitation(citation, event.currentTarget),
       }, t("citation.forget")),
-    ));
+    );
+    box.append(row);
   }
   if (record.trace_id) box.append(tracePanel(record));
   return box;
@@ -788,11 +789,69 @@ export function receiptActionOutcome(status) {
   return "error";
 }
 
-/* The trace is the only place that says *how* a reply was assembled, and the
-   receipt already carries its id -- the console used to drop it. The panel
-   deliberately renders status, the prompt digest and the span names only:
-   ``prompt_preview`` is a redacted preview, but a preview is still prompt text,
-   and a provenance panel is exactly where that turns into a leak (#626 P18b-4). */
+/* Correcting a cited relic is the half the receipt was missing: the chip's
+   own click opens the relic, and an "edit" button that only did that shipped
+   the label without the act (#626 review F1). The editor is the relic panel's
+   own shape -- a prefilled text field and one save -- writing through the same
+   PATCH endpoint, so this row cannot invent a second correction path. */
+const RECEIPT_EDITING = "data-receipt-editing";
+
+async function submitCitationCorrection(citation, input, save) {
+  const text = input.value.trim();
+  if (!text) {
+    input.focus();
+    return;
+  }
+  if (state.receiptBusy) return;
+  state.receiptBusy = true;
+  save.disabled = true;
+  let refetch = true;
+  try {
+    await api(receiptActionUrl(citation.memory_id), {
+      method: "PATCH",
+      body: { text },
+    });
+    say(roomNote, t("note.corrected"));
+  } catch (error) {
+    const outcome = receiptActionOutcome(error && error.status);
+    if (outcome !== "terminal") {
+      say(roomNote, error.message, { error: true });
+      if (save.isConnected) save.disabled = false;
+      refetch = false;
+    }
+  } finally {
+    state.receiptBusy = false;
+  }
+  if (!refetch || !state.conversationId) return;
+  await selectConversation(state.conversationId, { silent: true });
+}
+
+function correctCitation(citation, row) {
+  const memoryId = citation && citation.memory_id;
+  if (!memoryId || !row || state.receiptBusy) return;
+  if (row.getAttribute(RECEIPT_EDITING) === "1") return;
+  row.setAttribute(RECEIPT_EDITING, "1");
+  const input = el("input", {
+    type: "text",
+    value: citation.text || "",
+    "aria-label": t("citation.edit"),
+  });
+  const save = el("button", {
+    type: "button", class: "citation-action",
+    onclick: () => submitCitationCorrection(citation, input, save),
+  }, t("citation.save"));
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") save.click();
+    if (event.key === "Escape") {
+      row.removeAttribute(RECEIPT_EDITING);
+      if (editor.remove) editor.remove();
+    }
+  });
+  const editor = el("span", { class: "citation-edit" }, input, save);
+  row.append(editor);
+  input.focus();
+}
+
 async function forgetCitation(citation, button) {
   const memoryId = citation && citation.memory_id;
   if (!memoryId || state.receiptBusy) return;
@@ -837,6 +896,11 @@ export function formatTrace(trace) {
   return lines.join("\n");
 }
 
+/* The trace is the only place that says *how* a reply was assembled, and the
+   receipt already carries its id -- the console used to drop it. The panel
+   deliberately renders status, the prompt digest and the span names only:
+   ``prompt_preview`` is a redacted preview, but a preview is still prompt text,
+   and a provenance panel is exactly where that turns into a leak (#626 P18b-4). */
 function tracePanel(record) {
   const body = el("pre", { class: "trace-body", hidden: true });
   const note = el("span", { class: "trace-note" });
