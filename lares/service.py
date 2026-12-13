@@ -160,7 +160,7 @@ from .observability import (
 from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
-from .persona import PersonaSpec, score_reply
+from .persona import PersonaSpec, load_drift, record_drift_reply, score_reply
 from .planner import plan as plan_proactive
 from .proactive import Candidate
 from .proactive import decide as decide_candidates
@@ -3385,6 +3385,13 @@ class App:
         # memory writes, and the stored trace; a hit is a critical event.
         canary = new_canary()
         spec.canary = canary
+        # P23b: an alarm from the persisted tracker adds one corrective
+        # instruction to this turn's prompt. The tracker is read from the card,
+        # so the correction clears on the first turn after the EWMA leaves the
+        # hysteresis band; no extra table, model call or process memory.
+        drift = load_drift(character["card"])
+        if drift.alarm:
+            spec.correction = drift.correction_text()
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
 
@@ -3611,14 +3618,19 @@ class App:
         *,
         engine: Optional[str] = None,
         extraction: Optional[Dict[str, Any]] = None,
+        sample: bool = True,
     ) -> Dict[str, Any]:
         """Persist the assistant turn and run the agent path."""
 
         resolved_engine = engine or self._engine_name()
-        if self._canary_in_reply(context, reply, "reply"):
+        leaked = self._canary_in_reply(context, reply, "reply")
+        if leaked:
             reply = CANARY_FALLBACK_REPLY
         delivered, screen_verdict = self._screen_reply(reply)
         critic = score_reply(context["spec"], delivered)
+        # Only model-authored text is a style sample; a canary or policy
+        # fallback would otherwise poison the baseline after one blocked turn.
+        sample = sample and not leaked and delivered == reply
 
         meta: Dict[str, Any] = {}
         if screen_verdict["action"] != "allow":
@@ -3652,6 +3664,7 @@ class App:
             {"turn": turn, "engine": resolved_engine},
             session_id=context["conversation"]["id"],
         )
+        self._record_persona_drift(context, delivered, sample=sample)
 
         if extraction is None:
             extraction = self._extract_and_write(context, turn)
@@ -3675,6 +3688,54 @@ class App:
             "relationship": relationship,
             "turn": turn,
         }
+
+    def _record_persona_drift(
+        self, context: Dict[str, Any], reply: str, *, sample: bool = True
+    ) -> None:
+        """Fold one delivered reply into the character's drift baseline.
+
+        The read, the card write and the ``persona.drift`` event share one
+        transaction, so concurrent turns cannot lose a sample or persist an
+        alarm without its audit record. The event carries aggregate scores
+        only, never reply text or a user identifier.
+        """
+
+        if not sample:
+            return
+        character_id = str(context["character"]["id"])
+        tenant = current_tenant()
+        with self.repo.transaction():
+            character = self.repo.get_character(
+                character_id, tenant_id=tenant
+            )
+            # A turn that raced an erase must not resurrect the row. The reply
+            # is still delivered; it simply contributes no sample.
+            if character is None:
+                return
+            card = character.get("card")
+            if not isinstance(card, dict):
+                return
+            was_alarm = load_drift(card).alarm
+            if not record_drift_reply(card, reply):
+                return
+            self.repo.save_character(character)
+            context["character"]["card"] = card
+            tracker = load_drift(card)
+            if tracker.alarm and not was_alarm:
+                self._append_event(
+                    "persona.drift",
+                    {
+                        "character_id": character_id,
+                        "ewma": round(float(tracker.ewma), 6),
+                        "threshold": float(tracker.threshold),
+                        "features": [
+                            {"name": name, "z": round(z, 3)}
+                            for name, z in tracker.top_features(3)
+                        ],
+                    },
+                    session_id=context["conversation"]["id"],
+                    atomic=False,
+                )
 
     def post_message(
         self,
@@ -4343,6 +4404,7 @@ class App:
                     context["turn"],
                     engine=engine,
                     extraction=extraction,
+                    sample=not leaked,
                 )
                 payload["memories_used"] = [memory.to_dict() for memory in used]
                 if payload["extraction"].get("status") == "applied":
@@ -4890,6 +4952,9 @@ class App:
         conversation = self._require_conversation(conversation_id)
         character = self._require_character(conversation["character_id"])
         spec = PersonaSpec.from_card(character["card"])
+        drift = load_drift(character["card"])
+        if drift.alarm:
+            spec.correction = drift.correction_text()
 
         messages = self.repo.list_messages(conversation_id)
         assistant_index = None
@@ -7967,6 +8032,7 @@ class App:
         payload: Dict[str, Any],
         *,
         session_id: Optional[str] = None,
+        atomic: bool = True,
     ) -> Dict[str, Any]:
         """Append the audit event and route its webhook fan-out exactly once.
 
@@ -8012,7 +8078,10 @@ class App:
                 )
             return stored
         tenant_id = current_tenant()
-        with self.repo.transaction():
+        # A caller that already owns a transaction (P23b's drift write) passes
+        # atomic=False; SQLite and Postgres refuse a nested one.
+        scope = self.repo.transaction() if atomic else contextlib.nullcontext()
+        with scope:
             stored = self.repo.append_event(record)
             # #67: a traced event takes the outbox path, so the switch has to be
             # consulted here too -- resolving it before the transaction is what

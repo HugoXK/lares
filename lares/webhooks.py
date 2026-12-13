@@ -326,6 +326,7 @@ EVENT_CATALOG: Dict[str, str] = {
     "message.assistant": "An assistant message was produced.",
     "message.regenerated": "An assistant message was regenerated.",
     "message.user": "A user message was accepted.",
+    "persona.drift": "A character's reply style crossed the drift alarm threshold.",
     "residency.rejected": "An explicit cross-region write was refused.",
     "security.critical": "A security invariant, such as canary secrecy, was violated.",
 }

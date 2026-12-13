@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A drifting Lar is corrected on the next turn (#26)**: every delivered
+  reply now updates the persisted `persona_drift` baseline inside one
+  repository transaction, and the first reply to cross the alarm appends one
+  `persona.drift` event. The next prompt carries a bounded
+  `## Style correction` built from aggregate scores only, cleared by the same
+  hysteresis rule; regeneration applies it too, and a hand-edited card falls
+  back to defaults.
+
 - **A branch belongs to its owner (#621)**: `fork` and `rollback` now filter
   by `meta.user_id`, so one person's rollback or branch no longer tombstones or
   copies another person's memories on the shared `main` branch.

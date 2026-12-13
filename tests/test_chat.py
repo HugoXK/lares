@@ -7,6 +7,8 @@ from test_app import make_app
 from lares.companionbench import _contradiction_rate
 from lares.errors import ApiError
 from lares.memory import new_memory
+from lares.persona import BASELINE_REPLIES
+from lares.repository import SqliteRepository
 from lares.service import PUBLIC_CITATION_FIELDS, App
 
 
@@ -623,6 +625,134 @@ class ConversationScopeTests(unittest.TestCase):
             for memory in call["memories"]
         ]
         self.assertIn(mine.id, seen)
+
+
+class _DriftGateway:
+    """Replies with whichever text the test set last, and keeps each spec."""
+
+    name = "drift"
+
+    def __init__(self):
+        self.reply_text = ""
+        self.specs = []
+
+    def reply(self, spec, memories, user_text, history=()):
+        self.specs.append(spec)
+        return self.reply_text
+
+
+class DriftLoopTests(unittest.TestCase):
+    TERSE = "Yes. Fine. Okay."
+    FORMAL = (
+        "Furthermore, I believe that the proposal requires careful consideration. "
+        "Therefore, we should proceed deliberately. Regarding the schedule, "
+        "please confirm."
+    )
+
+    def setUp(self):
+        self.gateway = _DriftGateway()
+        self.app = App(gateway=self.gateway)
+        self.character = self.app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+            }
+        )
+        self.conversation = self.app.create_conversation(
+            {"character_id": self.character["id"]}
+        )
+
+    def _say(self, reply):
+        self.gateway.reply_text = reply
+        self.app.post_message(self.conversation["id"], {"text": "hello"})
+
+    def test_an_alarm_corrects_the_next_prompt(self):
+        for _ in range(BASELINE_REPLIES):
+            self._say(self.TERSE)
+        self._say(self.FORMAL)
+        # The alarm is raised by this reply, so its own prompt predates it.
+        self.assertNotIn(
+            "## Style correction",
+            self.gateway.specs[-1].render_system_prompt(),
+        )
+
+        self._say(self.TERSE)
+        prompt = self.gateway.specs[-1].render_system_prompt()
+        self.assertIn("## Style correction", prompt)
+        self.assertIn("sentence length is far above the baseline", prompt)
+
+        card = self.app.repo.get_character(
+            self.character["id"], tenant_id="default"
+        )["card"]
+        self.assertTrue(card["persona_drift"]["alarm"])
+
+        # Regeneration rebuilds the spec outside ``_chat_prelude``; it must
+        # carry the same correction or a retry would silently drop it.
+        self.app.regenerate(self.conversation["id"], {})
+        self.assertIn(
+            "## Style correction",
+            self.gateway.specs[-1].render_system_prompt(),
+        )
+
+    def test_the_transition_emits_one_audited_event(self):
+        for _ in range(BASELINE_REPLIES):
+            self._say(self.TERSE)
+        self._say(self.FORMAL)
+        self._say(self.TERSE)
+
+        events = self.app.repo.list_events(
+            event_type="persona.drift", limit=100
+        )
+        self.assertEqual(len(events), 1)
+        payload = events[0]["payload"]
+        self.assertEqual(payload["character_id"], self.character["id"])
+        self.assertEqual(payload["features"][0]["name"], "sentence_length")
+        self.assertNotIn("reply", payload)
+
+    def test_the_drift_event_rolls_back_with_its_card_write(self):
+        repo = SqliteRepository()
+        app = App(repository=repo, gateway=self.gateway)
+        with self.assertRaisesRegex(RuntimeError, "card write failed"):
+            with repo.transaction():
+                app._append_event(
+                    "persona.drift", {"character_id": "x"}, atomic=False
+                )
+                raise RuntimeError("card write failed")
+        self.assertEqual(
+            repo.list_events(event_type="persona.drift", limit=10), []
+        )
+        repo.close()
+
+    def test_a_screened_reply_is_not_a_style_sample(self):
+        self._say("Here is some explicit sexual content for you.")
+        card = self.app.repo.get_character(
+            self.character["id"], tenant_id="default"
+        )["card"]
+        self.assertNotIn("persona_drift", card)
+        self.assertEqual(
+            self.app.repo.list_events(event_type="persona.drift", limit=10), []
+        )
+
+    def test_a_malformed_card_state_does_not_break_the_turn(self):
+        row = self.app.repo.get_character(
+            self.character["id"], tenant_id="default"
+        )
+        row["card"]["persona_drift"] = {
+            "ewma": "not-a-number",
+            "alpha": 9,
+            "threshold": "x",
+        }
+        self.app.repo.save_character(row)
+
+        self._say(self.TERSE)
+        card = self.app.repo.get_character(
+            self.character["id"], tenant_id="default"
+        )["card"]
+        self.assertIsInstance(card["persona_drift"]["ewma"], float)
+        self.assertEqual(card["persona_drift"]["baseline_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

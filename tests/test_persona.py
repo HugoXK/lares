@@ -248,5 +248,67 @@ class DriftTests(unittest.TestCase):
         self.assertFalse(stable.alarm)
 
 
+class DriftCorrectionTests(unittest.TestCase):
+    TERSE = DriftTests.TERSE
+    FORMAL = DriftTests.FORMAL
+
+    def _alarmed(self):
+        tracker = DriftTracker()
+        for _ in range(BASELINE_REPLIES):
+            tracker.observe(self.TERSE)
+        tracker.observe(self.FORMAL)
+        self.assertTrue(tracker.alarm)
+        return tracker
+
+    def test_no_alarm_means_no_correction(self):
+        self.assertEqual(DriftTracker().correction_text(), "")
+
+    def test_correction_is_deterministic_and_names_the_leader(self):
+        tracker = self._alarmed()
+        text = tracker.correction_text()
+        self.assertEqual(text, self._alarmed().correction_text())
+        self.assertEqual(tracker.top_features(1)[0][0], "sentence_length")
+        self.assertIn("sentence length is far above the baseline", text)
+        self.assertIn("Return to the persona's voice and examples", text)
+
+    def test_correction_survives_prompt_truncation(self):
+        spec = PersonaSpec.from_card(
+            {"name": "Aurelia", "description": "x" * 5000}
+        )
+        spec.correction = "Stay in the baseline voice."
+        prompt = spec.render_system_prompt(max_chars=120)
+        self.assertTrue(
+            prompt.startswith("## Style correction\nStay in the baseline voice.")
+        )
+        self.assertLessEqual(len(prompt), 120)
+
+    def test_a_contraction_is_named_as_below_the_baseline(self):
+        tracker = DriftTracker()
+        for _ in range(BASELINE_REPLIES):
+            tracker.observe(self.FORMAL)
+        tracker.observe(self.TERSE)
+        self.assertTrue(tracker.alarm)
+        self.assertIn(
+            "sentence length is far below the baseline",
+            tracker.correction_text(),
+        )
+
+    def test_malformed_persisted_state_falls_back_to_defaults(self):
+        tracker = DriftTracker.from_dict(
+            {
+                "ewma": "not-a-number",
+                "alpha": 9,
+                "threshold": -2,
+                "baseline_size": "x",
+                "last_z": {"formality": "bad"},
+            }
+        )
+        self.assertEqual(tracker.ewma, 0.0)
+        self.assertEqual(tracker.alpha, 1.0)
+        self.assertEqual(tracker.threshold, 0.1)
+        self.assertEqual(tracker.baseline_size, BASELINE_REPLIES)
+        self.assertEqual(tracker.last_z["formality"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
