@@ -32,6 +32,7 @@ from .migrations import (
     POSTGRES_V6_TABLE,
     POSTGRES_V7_TABLE,
     pending_migrations,
+    persona_spec_from_card,
     steps,
 )
 from .repository import (
@@ -1236,6 +1237,11 @@ class PostgresRepository(SqliteRepository):
                 character.get("tenant_id", "default"),
             ),
         )
+        self.save_persona_version(
+            character_id=character["id"],
+            spec=persona_spec_from_card(character.get("card")),
+            notes="character saved",
+        )
 
     # ------------------------------------------------------------ conversations
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
@@ -1262,7 +1268,7 @@ class PostgresRepository(SqliteRepository):
                 int(conversation["turn"]),
                 float(conversation["created_at"]),
                 conversation.get("tenant_id", "default"),
-                conversation.get("persona_version_id"),
+                self._resolve_conversation_pin(conversation),
             ),
         )
 

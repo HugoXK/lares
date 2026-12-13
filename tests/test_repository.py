@@ -2205,9 +2205,61 @@ class PersonaVersionContract:
         self.assertEqual(self.repo.get_persona_version(second["id"])["spec"],
                          {"voice": "warm"})
 
+    def test_persona_diff_reports_changed_fields_and_equal_versions(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry", "tone": "calm"})
+        second = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "warm", "tone": "calm"})
+        self.assertEqual(self.repo.diff_persona_versions(first["id"], second["id"]),
+                         [("voice", "dry", "warm")])
+        self.assertEqual(self.repo.diff_persona_versions(first["id"], first["id"]), [])
+
+    def test_conversation_keeps_its_pin_and_a_new_one_takes_the_current_version(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry"})
+        conversation = self.repo.create_conversation({
+            "tenant_id": "t-pv", "character_id": "chr_pv",
+            "persona_version_id": first["id"]})
+        second = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "warm"})
+        self.assertEqual(
+            self.repo.get_conversation(conversation["id"], tenant_id="t-pv")
+            ["persona_version_id"], first["id"])
+        newer = self.repo.create_conversation(
+            {"tenant_id": "t-pv", "character_id": "chr_pv"})
+        self.assertEqual(newer["persona_version_id"], second["id"])
+
+    def test_rollback_copies_the_spec_into_a_new_row_and_keeps_history(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry"})
+        second = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "warm"})
+        rolled = self.repo.rollback_persona_version("chr_pv", first["id"])
+        self.assertNotEqual(rolled["id"], first["id"])
+        self.assertEqual(rolled["spec"], first["spec"])
+        self.assertEqual(self.repo.get_persona_version(first["id"])["spec"],
+                         {"voice": "dry"})
+        self.assertEqual(self.repo.get_persona_version(second["id"])["spec"],
+                         {"voice": "warm"})
+        self.assertEqual(self.repo.diff_persona_versions(first["id"], rolled["id"]), [])
+
+    def test_a_character_save_versions_the_card(self):
+        character = {"id": "chr_pv_card", "name": "Aurelia",
+                     "card": {"name": "Aurelia", "description": "dry"},
+                     "created_at": 1.0, "tenant_id": "t-pv"}
+        self.repo.save_character(character)
+        character["card"] = {"name": "Aurelia", "description": "warm"}
+        self.repo.save_character(character)
+        rows = self.repo.list_persona_versions("chr_pv_card")
+        self.assertEqual([row["semver"] for row in rows], ["1.0.0", "1.0.1"])
+        self.assertEqual([row["spec"]["description"] for row in rows],
+                         ["dry", "warm"])
+
     def test_missing_persona_version_raises_the_typed_error(self):
         with self.assertRaises(PersonaVersionNotFound):
             self.repo.get_persona_version("pv_missing")
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.rollback_persona_version("chr_pv", "pv_missing")
 
 
 class ShareContract:

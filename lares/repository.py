@@ -67,6 +67,7 @@ from .migrations import (
     migration_checksum_verdict,
     next_persona_semver,
     pending_migrations,
+    persona_spec_from_card,
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
@@ -1321,6 +1322,23 @@ def _identified(record: Dict[str, Any], prefix: str) -> Dict[str, Any]:
     return value
 
 
+def _conversation_record(payload: Dict[str, Any]) -> Dict[str, Any]:
+    character_id = str(payload.get("character_id") or "")
+    if not character_id:
+        raise ValueError("character_id must be a non-empty string")
+    return {
+        "id": str(payload.get("id") or "conv_" + uuid.uuid4().hex[:12]),
+        "character_id": character_id,
+        "user_id": str(payload.get("user_id") or "user"),
+        "branch_id": str(payload.get("branch_id") or "main"),
+        "parent_id": payload.get("parent_id"),
+        "turn": int(payload.get("turn") or 0),
+        "created_at": float(payload.get("created_at") or time.time()),
+        "tenant_id": str(payload.get("tenant_id") or "default"),
+        "persona_version_id": payload.get("persona_version_id"),
+    }
+
+
 def _persona_version_record(
     character_id: str,
     spec: Dict[str, Any],
@@ -1367,6 +1385,15 @@ class _PersonaVersionStore:
 
     def _persona_insert(self, record: Dict[str, Any]) -> None:
         raise NotImplementedError
+
+    def create_conversation(
+        self, payload: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        conversation = _conversation_record(payload)
+        self.save_conversation(conversation)
+        return self.get_conversation(
+            conversation["id"], tenant_id=conversation["tenant_id"]
+        )
 
     def save_persona_version(
         self, *, character_id: str, spec: Dict[str, Any],
@@ -1586,6 +1613,35 @@ class _RelationshipStore:
     ) -> List[Dict[str, Any]]:
         rows = self._relationship_event_rows(character_id, user_id)
         return sorted(rows, key=lambda row: (row["created_at"], row["id"]))
+
+    def diff_persona_versions(
+        self, old_id: str, new_id: str
+    ) -> List[Tuple[str, Any, Any]]:
+        old = self.get_persona_version(old_id)["spec"]
+        new = self.get_persona_version(new_id)["spec"]
+        left = old if isinstance(old, dict) else {"": old}
+        right = new if isinstance(new, dict) else {"": new}
+        return [(key, left.get(key), right.get(key))
+                for key in sorted(set(left) | set(right))
+                if left.get(key) != right.get(key)]
+
+    def rollback_persona_version(
+        self, character_id: str, version_id: str, *,
+        created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]:
+        target = self.get_persona_version(version_id)
+        if target["character_id"] != character_id:
+            raise PersonaVersionNotFound(version_id)
+        semver = next_persona_semver(
+            row["semver"] for row in self._persona_rows(character_id)
+        )
+        record = _persona_version_record(
+            character_id, target["spec"], semver=semver,
+            created_by=created_by,
+            notes="rollback:" + version_id + (":" + notes if notes else ""),
+        )
+        self._persona_insert(record)
+        return self.get_persona_version(record["id"])
 
 
 def _validate_webhook_url(url: str) -> str:
@@ -2180,6 +2236,9 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]:
         """Scenes oldest first, optionally by conversation and tenant."""
 
+    def create_conversation(
+        self, payload: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]: ...
     def save_persona_version(
         self, *, character_id: str, spec: Dict[str, Any],
         created_by: str = "system", notes: str = "",
@@ -2187,6 +2246,13 @@ class Repository(Protocol):
     ) -> Dict[str, Any]: ...
     def get_persona_version(self, version_id: str) -> Dict[str, Any]: ...
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def diff_persona_versions(
+        self, old_id: str, new_id: str
+    ) -> List[Tuple[str, Any, Any]]: ...
+    def rollback_persona_version(
+        self, character_id: str, version_id: str, *,
+        created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]: ...
     def append_message(self, message: Dict[str, Any]) -> None: ...
     def append_message_if_conversation_exists(
         self, message: Dict[str, Any]
@@ -2934,6 +3000,11 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         value = copy.deepcopy(character)
         value.setdefault("tenant_id", "default")
         self.characters[value["id"]] = value
+        self.save_persona_version(
+            character_id=value["id"],
+            spec=persona_spec_from_card(value.get("card")),
+            notes="character saved",
+        )
 
     def get_character(
         self, character_id: str, tenant_id: Optional[str] = None
@@ -2966,7 +3037,13 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
         value = copy.deepcopy(conversation)
         value.setdefault("tenant_id", "default")
-        value.setdefault("persona_version_id", None)
+        if not value.get("persona_version_id"):
+            existing = self.conversations.get(value["id"]) or {}
+            pin = existing.get("persona_version_id")
+            if not pin:
+                versions = self.list_persona_versions(value["character_id"])
+                pin = versions[-1]["id"] if versions else None
+            value["persona_version_id"] = pin
         self.conversations[value["id"]] = value
 
     def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
@@ -6447,6 +6524,11 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 character.get("tenant_id", "default"),
             ),
         )
+        self.save_persona_version(
+            character_id=character["id"],
+            spec=persona_spec_from_card(character.get("card")),
+            notes="character saved",
+        )
 
     @staticmethod
     def _character_from_row(row: sqlite3.Row) -> Dict[str, Any]:
@@ -6485,6 +6567,19 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         return [self._character_from_row(row) for row in rows]
 
     # ------------------------------------------------------------ conversations
+    def _resolve_conversation_pin(
+        self, conversation: Dict[str, Any]
+    ) -> Optional[str]:
+        if conversation.get("persona_version_id"):
+            return str(conversation["persona_version_id"])
+        existing = self.get_conversation(
+            conversation["id"], tenant_id=conversation.get("tenant_id")
+        )
+        if existing and existing.get("persona_version_id"):
+            return str(existing["persona_version_id"])
+        versions = self.list_persona_versions(conversation["character_id"])
+        return versions[-1]["id"] if versions else None
+
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
         self._execute(
             "INSERT OR REPLACE INTO conversations "
@@ -6499,7 +6594,7 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 int(conversation["turn"]),
                 float(conversation["created_at"]),
                 conversation.get("tenant_id", "default"),
-                conversation.get("persona_version_id"),
+                self._resolve_conversation_pin(conversation),
             ),
         )
 
