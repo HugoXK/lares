@@ -1857,8 +1857,16 @@ be mistaken for encryption. `lares_at_rest_writes_total{kind}` and
 `lares_at_rest_opens_total{kind,state="sealed|legacy"}` show coverage; a
 sustained `legacy` series means rows still predate the switch.
 
-Trace payload columns are the next slice (P46b-2c). Rotation, backfill,
-`keys check`, and the residency matrix remain follow-ups tracked by ADR 0012.
+`turn_traces.prompt_preview` is sealed the same way, under the trace row's own
+tenant. It is a redacted summary rather than the prompt, but it still quotes the
+caller, so it is treated as payload: the wrapper seals it on write, keeps the
+adapter's merge inside the transaction, and opens it for `get`/`list` and the
+DSAR export. Span attributes stay redacted structural data; encrypting the
+`spans_json` blob needs a merge-aware seam inside each adapter and is tracked as
+a follow-up rather than half-done here.
+
+Backfill of rows written before the switch, rotation, `keys check`, and the
+residency matrix remain follow-ups tracked by ADR 0012.
 
 Crypto-shredding is the one destructive key action that is implemented:
 `shred_tenant` stages `<tenant>.key` as `<tenant>.key.shredding`, appends one
