@@ -1428,3 +1428,53 @@ class PostgresEraseStatementsTests(unittest.TestCase):
 
     def test_inbox_items_are_named_by_a_delete(self):
         self.assertIn("inbox_items", _postgres_erase_tables())
+
+def _adapter_erase_named_tables(module: str) -> set:
+    """Tables named by a write in the adapter module's erase method.
+
+    ``hard_delete_user_data`` is written in SQL, so its statements are readable
+    as constants: every ``DELETE FROM <table>`` removes rows and every
+    ``UPDATE <table>`` overwrites subject payload with a stub (``webhook_events``
+    is erased that way). Reading the source is what makes this guard work
+    without a DSN: the DSN-gated coverage test cannot see a statement list that
+    never runs, which is how the same drift landed three times.
+    """
+    import ast
+    import pathlib
+    import re
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "lares" / module
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "hard_delete_user_data":
+            for child in ast.walk(node):
+                if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    names.update(
+                        re.findall(r"(?:DELETE FROM|UPDATE) ([a-z_]+)", child.value)
+                    )
+    return names
+
+
+class AdapterEraseStatementConsistencyTests(unittest.TestCase):
+    """Every classified table is erased by every adapter, not just by one.
+
+    #710, #712 and #714 were each a table that the DSAR inventory classified
+    while one adapter's erase method never named it: the subject erase then
+    reported the table as cleared while its rows stayed behind. Patching a
+    fourth table the same way is not the fix; this holds both statement lists
+    to the one inventory.
+    """
+
+    def test_postgres_statement_list_names_every_classified_table(self):
+        named = _adapter_erase_named_tables("postgres.py")
+        self.assertEqual(sorted(set(COVERED) - named), [])
+
+    def test_sqlite_statement_list_names_every_classified_table(self):
+        named = _adapter_erase_named_tables("repository.py")
+        self.assertEqual(sorted(set(COVERED) - named), [])
+
+    def test_a_missing_statement_turns_the_guard_red(self):
+        named = _adapter_erase_named_tables("postgres.py") - {"memories"}
+        self.assertEqual(sorted(set(COVERED) - named), ["memories"])
+
