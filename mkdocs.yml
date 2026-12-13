@@ -74,7 +74,7 @@ nav:
       - "0014 Embedding identity key": adr/0014-embedding-identity-key.md
       - "0015 No runtime third-party translation": adr/0015-no-runtime-third-party-translation.md
       - "0016 Branch owner scoping": adr/0016-branch-owner-scoping.md
-      - "0016 Cascading turn traces": adr/0016-turn-trace-cascade.md
+      - "0017 Cascading turn traces": adr/0017-turn-trace-cascade.md
 
 markdown_extensions:
   - admonition

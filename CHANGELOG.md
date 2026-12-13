@@ -61,7 +61,7 @@ record.
   TTL plus the tenant's retrieval epoch. `cache_report` is text-free and reads
   only counters; an empty cache is exit `0`. Counters are process-local, so the
   CLI reports its own fresh cache rather than another process's.
-- **Turn traces cascade on conversation delete (ADR 0016, #603)**: the decision
+- **Turn traces cascade on conversation delete (ADR 0017, #603)**: the decision
   is recorded, not implemented yet. A `turn_traces.conversation_id` foreign key
   with `ON DELETE CASCADE` makes the erase's conversation delete the single
   cascade point, closing the cross-connection residue that could commit a trace

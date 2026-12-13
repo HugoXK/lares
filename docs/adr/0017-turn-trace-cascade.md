@@ -1,7 +1,7 @@
-# ADR 0016: cascading turn traces on conversation delete
+# ADR 0017: cascading turn traces on conversation delete
 
-Status: proposed (option A signed on #603, 2026-12-08). Numbered 0016 because
-0013–0015 were taken on `main` while this card waited; the card's original
+Status: proposed (option A signed on #603, 2026-12-08). Numbered 0017 because
+0013–0016 were taken on `main` while this card waited; the card's original
 0013 path is stale.
 
 ## Context
@@ -11,9 +11,9 @@ by `list_turn_traces(user_id=...)` and `dsar_export`. The row describes a turn
 of a conversation the erase removed.
 
 The erase runs every sweep inside one transaction, but it deletes traces before
-conversations: `lares/postgres.py:2541` sweeps `turn_traces`, and
-`lares/postgres.py:2628` deletes `conversations`. `turn_traces` carries no
-foreign key (`lares/postgres.py:317`), so nothing couples the statements. Under
+conversations: `lares/postgres.py:3065` sweeps `turn_traces`, and
+`lares/postgres.py:3140` deletes `conversations`. `turn_traces` carries no
+foreign key (`lares/postgres.py:318`), so nothing couples the statements. Under
 `READ COMMITTED`, a second connection can commit a guarded trace insert between
 the sweep and the conversation delete: its `INSERT ... SELECT ... WHERE EXISTS
 (conversation)` still sees the pre-erase conversation row, and the already-run
