@@ -112,8 +112,13 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[27]["checksum"],
             "dc37bc77afe9752490f8f90a79d9e281a9856295279af1b87ca9e15810710ea6",
         )
+        # v29 (#55): pending memory-tool approvals.
+        self.assertEqual(
+            rows[28]["checksum"],
+            "6494fc54ab8f8ad5fc0a25c1b51da79619e02ba50027bdff9d5dd4bed753e93f",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 28)
+        self.assertEqual(SCHEMA_VERSION, 29)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

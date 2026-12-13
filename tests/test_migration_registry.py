@@ -52,6 +52,7 @@ PINNED_DIGESTS = {
     26: "cf9e262982530d50daeb5209b8944cd6e5e8eaa37896f237b59d3c5801b04a17",
     27: "362190b1451243bcf6c71c8560244bbe5c3d392fc1317c138dceee4406c17ac9",
     28: "dc37bc77afe9752490f8f90a79d9e281a9856295279af1b87ca9e15810710ea6",
+    29: "6494fc54ab8f8ad5fc0a25c1b51da79619e02ba50027bdff9d5dd4bed753e93f",
 }
 
 # The Postgres ladder is not a textual clone: v1 has no counterpart, so a step
@@ -85,6 +86,7 @@ PINNED_POSTGRES_DIGESTS = {
     26: "40850ece40800a873ea9c68b5dd416708eb7ce228cc2ff8856545239f9fc5051",
     27: "f4c8da23269cc7f22bf0f4d0a13c7cd4c4d5eebb59268bd6bec90a7acadd9c15",
     28: "81eeca519f84308aa3285de82fa7c631f93511cde88a2a04a6d62c6d8c4a9d6e",
+    29: "f21a4ecdd33495fb9dcf758019d9fe87db8d5798b9392d17a9f9c145aaacc387",
 }
 
 
@@ -140,7 +142,7 @@ class RegistryShapeTests(unittest.TestCase):
             [step.version for step in STEPS if step.postgres_statements],
             [
                 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-                21, 22, 23, 24, 25, 26, 27, 28,
+                21, 22, 23, 24, 25, 26, 27, 28, 29,
             ],
             "v1 (core schema) has no Postgres step",
         )
@@ -169,6 +171,7 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 26, "name": "proactive delivery ledger"},
                 {"version": 27, "name": "multi-character scenes"},
                 {"version": 28, "name": "proactive inbox items"},
+                {"version": 29, "name": "memory write approvals"},
             ],
         )
         self.assertEqual(pending_migrations(()), [

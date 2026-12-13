@@ -3391,7 +3391,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "proactive inbox items"),
+            (migrations.SCHEMA_VERSION, "memory write approvals"),
         )
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
@@ -3418,7 +3418,10 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertIn(
             "tenant_id", migrations.POSTGRES_MIGRATION_STEPS[25][0]
         )
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 2)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 4)
+        self.assertIn(
+            "memory_approvals", migrations.POSTGRES_MIGRATION_STEPS[newest.version][0]
+        )
         self.assertIn("scenes", migrations.POSTGRES_MIGRATION_STEPS[27][1])
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"
