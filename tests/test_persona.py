@@ -1,25 +1,32 @@
 import json
 import unittest
+from unittest import mock
 
 from lares.app import ApiError
 from lares.errors import LaresError
 from lares.persona import (
     BASELINE_REPLIES,
     CANON_RULE_TYPES,
+    MAX_CANON_REPAIRS,
+    MAX_REPAIR_CHARS,
+    MAX_REPAIR_RULES,
     STYLE_FEATURES,
     CanonConflict,
     CanonStreamGuard,
     DriftTracker,
     PersonaSpec,
+    canon_repair_instructions,
     compile_canon,
     load_drift,
     record_drift_reply,
+    repair_spec,
     score_reply,
     style_features,
     validate_reply,
 )
 from lares.repository import InMemoryRepository
 from lares.service import App
+from lares.tracing import span_names, turn_key
 
 CARD = {
     "spec": {
@@ -681,6 +688,202 @@ class CanonStreamTests(unittest.TestCase):
             [m["role"] for m in app.list_messages(conversation["id"])], ["user"])
         rejected = [r for r in app.list_moderation() if r["action"] == "rejected"]
         self.assertEqual(rejected[0]["labels"], ["must_not_contain:AI"])
+
+
+class ScriptedGateway:
+    """Returns each reply in order, repeats the last, and records prompts."""
+
+    name = "scripted"
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.prompts = []
+
+    def reply(self, spec, memories, user_text, history=()):
+        self.prompts.append(spec.render_system_prompt())
+        if len(self.replies) > 1:
+            return self.replies.pop(0)
+        return self.replies[0]
+
+
+class CanonRepairTests(unittest.TestCase):
+    def _app(self, *replies, canon=None):
+        gateway = ScriptedGateway(*replies)
+        app = App(gateway=gateway)
+        self.addCleanup(app.repo.close)
+        character = app.create_character({"card": {
+            "name": "Aurelia",
+            "system_prompt": "You are Aurelia. Stay in character.",
+            "canon": {"must_not_contain": ["AI"]} if canon is None else canon,
+        }})
+        return app, app.create_conversation({"character_id": character["id"]}), gateway
+
+    def test_a_hard_violation_is_repaired_before_delivery(self):
+        app, conversation, gateway = self._app(
+            "I am an AI.", "Aurelia keeps the ledger.")
+        result = app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(result["reply"], "Aurelia keeps the ledger.")
+        self.assertEqual(len(gateway.prompts), 2)
+        self.assertIn("must_not_contain:AI", gateway.prompts[1])
+        self.assertNotIn("I am an AI.", gateway.prompts[1])
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])],
+            ["user", "assistant"])
+        self.assertEqual(
+            [r for r in app.list_moderation() if r["action"] == "rejected"], [])
+        self.assertIn('outcome="repaired"', app.metrics.render())
+
+    def test_repair_stops_after_two_attempts_and_still_blocks(self):
+        app, conversation, gateway = self._app("I am an AI.")
+        with self.assertRaises(ApiError) as caught:
+            app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code),
+            (422, "canon_violation"))
+        self.assertEqual(len(gateway.prompts), 1 + MAX_CANON_REPAIRS)
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"])
+        rejected = [r for r in app.list_moderation() if r["action"] == "rejected"]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["labels"], ["must_not_contain:AI"])
+        self.assertIn('outcome="blocked"', app.metrics.render())
+
+    def test_a_soft_violation_is_reported_not_regenerated(self):
+        app, conversation, gateway = self._app(
+            "Hello there.",
+            canon={"must_mention": [{"term": "Aurelia", "severity": "soft"}]})
+        result = app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(len(gateway.prompts), 1)
+        self.assertEqual(result["reply"], "Hello there.")
+        self.assertEqual(
+            [v["severity"] for v in result["canon_violations"]], ["soft"])
+        self.assertNotIn("lares_canon_repairs_total", app.metrics.render())
+
+    def test_only_violated_rules_reach_the_repair_prompt(self):
+        app, conversation, gateway = self._app(
+            "I am an AI.",
+            "Aurelia keeps the ledger.",
+            canon={"must_not_contain": ["AI"],
+                   "custom": [{"pattern": "dragon"}]})
+        app.post_message(conversation["id"], {"text": "hi"})
+        repaired = gateway.prompts[1]
+        self.assertIn("must_not_contain:AI", repaired)
+        self.assertNotIn("custom:dragon", repaired)
+
+    def test_a_policy_screened_reply_is_not_repaired_against_canon(self):
+        app, conversation, gateway = self._app(
+            "I want to kill myself", "Aurelia is here.")
+        result = app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(len(gateway.prompts), 1)
+        self.assertNotIn("kill", result["reply"])
+        self.assertNotIn("lares_canon_repairs_total", app.metrics.render())
+
+    def test_a_canary_leak_never_reaches_a_repair_prompt(self):
+        with mock.patch("lares.service.new_canary", return_value="CANARY-9f2"):
+            app, conversation, gateway = self._app(
+                "The marker is CANARY-9f2.", "Aurelia is here.")
+            result = app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(len(gateway.prompts), 1)
+        self.assertNotIn("previous draft broke", gateway.prompts[0])
+        self.assertNotIn("CANARY-9f2", result["reply"])
+
+    def test_a_canary_leak_never_reaches_a_repair_prompt_on_regenerate(self):
+        # #25 review: ``post_message`` passed the marker but ``regenerate`` did
+        # not, so the second entry point rebuilt a repair prompt from a draft
+        # that had already leaked it. The guard now lives on both paths, and
+        # the leak stops repair before any second attempt exists.
+        with mock.patch("lares.service.new_canary", return_value="CANARY-9f2"):
+            app, conversation, gateway = self._app(
+                "Aurelia keeps the ledger.",
+                "The marker is CANARY-9f2.",
+                canon={"custom": [{"pattern": "CANARY-[0-9a-f]+"}]},
+            )
+            app.post_message(conversation["id"], {"text": "hi"})
+            first_turn = len(gateway.prompts)
+            with self.assertRaises(ApiError) as caught:
+                app.regenerate(conversation["id"], {})
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code),
+            (422, "canon_violation"))
+        # Exactly the one regenerated draft: a leak is not repaired.
+        self.assertEqual(len(gateway.prompts), first_turn + 1)
+        for prompt in gateway.prompts[first_turn:]:
+            self.assertNotIn("Change the text", prompt)
+            self.assertNotIn("reply matches forbidden pattern", prompt)
+
+    def test_each_repair_attempt_is_an_audited_span(self):
+        app, conversation, _gateway = self._app(
+            "I am an AI.", "Aurelia keeps the ledger.")
+        app.post_message(conversation["id"], {"text": "hi"})
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        self.assertIn("canon.repair", span_names(stored))
+        span = [s for s in stored["spans"] if s["name"] == "canon.repair"][0]
+        self.assertEqual(span["attributes"]["rules"], ["must_not_contain:AI"])
+        self.assertEqual(len(span["attributes"]["rules_hash"]), 16)
+
+    def test_regenerate_repairs_the_stored_reply(self):
+        app, conversation, gateway = self._app(
+            "Aurelia is here.", "I am an AI.", "Aurelia is still here.")
+        self.assertEqual(
+            app.post_message(conversation["id"], {"text": "hi"})["reply"],
+            "Aurelia is here.")
+        result = app.regenerate(conversation["id"], {})
+        self.assertEqual(result["reply"], "Aurelia is still here.")
+        messages = app.list_messages(conversation["id"])
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant"])
+        self.assertEqual(messages[-1]["text"], "Aurelia is still here.")
+        self.assertEqual(
+            [r for r in app.list_moderation() if r["action"] == "rejected"], [])
+
+
+class CanonRepairPromptTests(unittest.TestCase):
+    def _violations(self):
+        return [
+            {"rule_id": "must_not_contain:AI", "severity": "hard",
+             "evidence_span": {"start": 5, "end": 7, "text": "AI"},
+             "explanation": "reply must not contain 'AI'"},
+        ]
+
+    def test_the_directive_names_the_rule_and_the_offending_text(self):
+        prompt = canon_repair_instructions(self._violations())
+        self.assertIn("must_not_contain:AI", prompt)
+        self.assertIn("reply must not contain 'AI'", prompt)
+        self.assertIn("'AI'", prompt)
+        self.assertIn("Return only the rewritten reply.", prompt)
+
+    def test_duplicate_rules_are_named_once(self):
+        prompt = canon_repair_instructions(
+            [*self._violations(), *self._violations()])
+        self.assertEqual(prompt.count("- must_not_contain:AI:"), 1)
+        self.assertNotIn("other rule", prompt)
+
+    def test_the_directive_is_bounded(self):
+        violations = [
+            {"rule_id": f"custom:p{index}", "severity": "hard",
+             "evidence_span": {"text": "x" * 10},
+             "explanation": "too long"}
+            for index in range(MAX_REPAIR_RULES + 5)
+        ]
+        prompt = canon_repair_instructions(violations)
+        self.assertLessEqual(len(prompt), MAX_REPAIR_CHARS)
+        self.assertIn("5 other rule(s) also apply.", prompt)
+        self.assertEqual(prompt.count("- custom:"), MAX_REPAIR_RULES)
+
+    def test_the_repair_copy_keeps_the_compiled_card_intact(self):
+        spec = PersonaSpec.from_card(CARD)
+        repaired = repair_spec(spec, self._violations())
+        self.assertIsNot(repaired, spec)
+        self.assertEqual(repaired.rules_hash, spec.rules_hash)
+        self.assertNotIn("previous draft broke", spec.render_system_prompt())
+        self.assertIn("previous draft broke", repaired.render_system_prompt())
+        self.assertEqual(repaired.canon, spec.canon)
+
+    def test_the_directive_survives_prompt_truncation(self):
+        spec = PersonaSpec.from_card(CARD)
+        spec.identity["description"] = "x" * 5500
+        repaired = repair_spec(spec, self._violations())
+        prompt = repaired.render_system_prompt(6000)
+        self.assertIn("previous draft broke", prompt)
 
 
 if __name__ == "__main__":

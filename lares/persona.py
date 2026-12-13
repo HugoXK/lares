@@ -8,6 +8,7 @@ before an LLM judge is added.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -326,6 +327,79 @@ def validate_reply(
     text = str(reply or "")
     return [found for rule in compiled
             for found in [_check_rule(rule, text)] if found is not None]
+
+
+#: Repairs after a canon-rejected reply. The card caps regeneration at two
+#: attempts; the third failure keeps the typed hard block (#25 P22c).
+MAX_CANON_REPAIRS = 2
+#: A repair directive names at most this many violations and stays this long.
+MAX_REPAIR_RULES = 8
+MAX_REPAIR_CHARS = 1200
+#: Evidence text is model output; keep one line of it at most.
+MAX_REPAIR_SPAN = 120
+
+
+def canon_repair_instructions(
+    violations: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = MAX_REPAIR_RULES,
+    max_chars: int = MAX_REPAIR_CHARS,
+) -> str:
+    """A bounded directive naming only violated rules and offending spans.
+
+    The rejected draft is deliberately absent: the next attempt regenerates
+    from the same history plus this directive, so rejected text is not fed
+    back into the prompt. ``max_chars`` is a hard cap, not a suggestion.
+    """
+
+    items = list(violations)
+    ordered: List[str] = []
+    first: Dict[str, Mapping[str, Any]] = {}
+    for item in items:
+        rule_id = str(item.get("rule_id") or "")
+        if not rule_id or rule_id in first:
+            continue
+        ordered.append(rule_id)
+        first[rule_id] = item
+    lines = [
+        "The previous draft broke this character's canon. Rewrite the reply "
+        "so every rule below holds, keep the same conversation, and stay in "
+        "character. Return only the rewritten reply."
+    ]
+    if len(ordered) > limit:
+        # The summary is reserved before the rules so a hard character cap
+        # cannot truncate the only signal that more rules exist.
+        lines.append(f"- {len(ordered) - limit} other rule(s) also apply.")
+    for rule_id in ordered[:limit]:
+        item = first[rule_id]
+        explanation = str(item.get("explanation") or "rule violated")
+        lines.append(f"- {rule_id}: {explanation}")
+        span = item.get("evidence_span") or {}
+        text = str(span.get("text") or "") if isinstance(span, Mapping) else ""
+        if text:
+            lines.append(f"  Change the text {text[:MAX_REPAIR_SPAN]!r}.")
+    return "\n".join(lines)[:max_chars]
+
+
+def repair_spec(
+    spec: PersonaSpec, violations: Sequence[Mapping[str, Any]]
+) -> PersonaSpec:
+    """A copy whose prompt carries the repair directive for one attempt.
+
+    The card, its canon, and ``rules_hash`` are unchanged: only the rendered
+    voice text gains the directive, so a repaired turn cannot alter the
+    persona version or store a rejected draft as canon.
+    """
+
+    repaired = copy.deepcopy(spec)
+    directive = canon_repair_instructions(violations)
+    voice = dict(repaired.voice or {})
+    system_prompt = str(voice.get("system_prompt") or "")
+    voice["system_prompt"] = (
+        f"{directive}\n\n{system_prompt}" if system_prompt else directive
+    )
+    repaired.voice = voice
+    return repaired
 
 
 class CanonStreamGuard:
