@@ -37,6 +37,7 @@ ERASE_COVERED: Dict[str, str] = {
     "turn_traces": "traces",
     "turn_retrievals": "retrievals",
     "proactive_prefs": "proactive_prefs",
+    "proactive_deliveries": "proactive_deliveries",
     "webhook_events": "webhook_events",
     # #53: deliveries made for the subject's events are selected by the same
     # event ownership predicate and deleted with those events.
@@ -205,6 +206,10 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "are control state rather than conversation content, so export omits "
         "them until `/v1/proactive/why` can name them (#38 P35a-3)"
     ),
+    "proactive_deliveries": (
+        "delivery bookkeeping (decision, channel, state, timing), not content; "
+        "the envelope already returns the decision it points at (#35 P32a)"
+    ),
     "characters": (
         "tenant-owned persona definition; no user linkage, so there is nothing "
         "to return for one subject"
@@ -285,6 +290,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "proactive_prefs": (
         "proactive_prefs: erase clears the per-user controls; no list or export "
         "API exists yet, so there is no section to return (#38 P35a-3)"
+    ),
+    "proactive_deliveries": (
+        "proactive_deliveries: erase clears the subject's receipts; the visible "
+        "content and its decision are carried by their own sections (#35 P32a)"
     ),
     "webhook_deliveries": (
         "webhook_deliveries: erase deletes the subject's deliveries with their "

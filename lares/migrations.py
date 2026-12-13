@@ -715,6 +715,19 @@ POSTGRES_V25_EMBEDDING_KEYS = (
     "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_tenant "
     "ON memory_embeddings(tenant_id, model)",
 )
+_V26_DELIVERY_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS proactive_deliveries ("
+    "id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, "
+    "tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, "
+    "character_id TEXT NOT NULL, channel TEXT NOT NULL, "
+    "dedupe_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL, "
+    "attempts INTEGER NOT NULL, last_error TEXT, created_at DOUBLE PRECISION NOT NULL, "
+    "delivered_at DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_proactive_deliveries_tenant "
+    "ON proactive_deliveries(tenant_id, created_at)",
+)
+MIGRATION_V26_DELIVERIES = ";\n".join(_V26_DELIVERY_STATEMENTS) + ";"
+POSTGRES_V26_DELIVERIES = _V26_DELIVERY_STATEMENTS
 
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
@@ -1492,33 +1505,38 @@ def _queue_tenants_exists(conn: Any) -> None:
         )
 
 
+def _table_exists(conn: Any, name: str) -> bool:
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        return name in {row[0] for row in rows}
+    conn.execute(
+        "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+    )
+    return name in {row["tablename"] for row in conn.fetchall()}
+
+
 def _memory_shares_exist(conn: Any) -> None:
     """v20 post-check: the step recorded last really built ``memory_shares``."""
 
-    if hasattr(conn, "executescript"):
-        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        names = {row[0] for row in rows}
-    else:
-        conn.execute(
-            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
-        )
-        names = {row["tablename"] for row in conn.fetchall()}
-    if "memory_shares" not in names:
+    if not _table_exists(conn, "memory_shares"):
         raise RuntimeError("v20 did not build memory_shares")
+
+
+def _proactive_deliveries_exist(conn: Any) -> None:
+    """v26 post-check: the step recorded last really built the ledger."""
+
+    if not _table_exists(conn, "proactive_deliveries"):
+        raise RuntimeError("v26 did not build proactive_deliveries")
 
 
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
-    if hasattr(conn, "executescript"):
-        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        names = {row[0] for row in rows}
-    else:
-        conn.execute(
-            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
-        )
-        names = {row["tablename"] for row in conn.fetchall()}
-    missing = [name for name in ("outbox", "outbox_consumers") if name not in names]
+    missing = [
+        name
+        for name in ("outbox", "outbox_consumers")
+        if not _table_exists(conn, name)
+    ]
     if missing:
         raise RuntimeError(f"migration 8 post-check: missing table(s) {missing}")
 
@@ -1528,7 +1546,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1679,6 +1697,13 @@ STEPS: Tuple[Migration, ...] = (
         "tenant and model keyed embeddings",
         (MIGRATION_V25_EMBEDDING_KEYS,),
         POSTGRES_V25_EMBEDDING_KEYS,
+    ),
+    Migration(
+        26,
+        "proactive delivery ledger",
+        (MIGRATION_V26_DELIVERIES,),
+        POSTGRES_V26_DELIVERIES,
+        check_fn=_proactive_deliveries_exist,
     ),
 )
 
