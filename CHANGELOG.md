@@ -68,6 +68,11 @@ record.
   TTL plus the tenant's retrieval epoch. `cache_report` is text-free and reads
   only counters; an empty cache is exit `0`. Counters are process-local, so the
   CLI reports its own fresh cache rather than another process's.
+- **Turn traces cascade on conversation delete (ADR 0017, #603)**: the decision
+  is recorded, not implemented yet. A `turn_traces.conversation_id` foreign key
+  with `ON DELETE CASCADE` makes the erase's conversation delete the single
+  cascade point, closing the cross-connection residue that could commit a trace
+  between the sweep and the delete.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
