@@ -342,6 +342,20 @@ class SealedMemoryTests(unittest.TestCase):
         self.assertEqual([row.text for row in rows], ["first", "second"])
         self.assertEqual(lookup.call_count, 1)
 
+    def test_a_batch_read_opens_every_row(self):
+        self.memories.save_memory(self.memory("first", "mem_1"))
+        self.memories.save_memory(self.memory("second", "mem_2"))
+        rows = self.memories.get_memories(
+            ["mem_1", "mem_2"], tenant_id="acme"
+        )
+        self.assertEqual(
+            {memory_id: row.text for memory_id, row in rows.items()},
+            {"mem_1": "first", "mem_2": "second"},
+        )
+        # The batch is a read path of its own: the bare adapter still holds frames.
+        raw = self.repo.get_memories(["mem_1"], tenant_id="acme")
+        self.assertTrue(raw["mem_1"].text.startswith(PREFIX))
+
     def test_save_memory_if_present_seals_before_the_existence_check(self):
         self.memories.save_memory(self.memory("before"))
         self.assertTrue(self.memories.save_memory_if_present(self.memory("kept")))
@@ -408,6 +422,19 @@ class SealedTraceTests(unittest.TestCase):
         opened = self.traces.get_turn_trace("turn_1", tenant_id="acme")
         self.assertEqual(opened["prompt_preview"], "user: the secret plan")
         self.assertEqual(opened["spans"][0]["name"], "chat.turn")
+
+    def test_a_batch_read_opens_every_preview(self):
+        self.traces.save_turn_trace(self.trace("first"))
+        self.traces.save_turn_trace(self.trace("second", turn_id="turn_2"))
+        rows = self.traces.get_turn_traces(
+            ["turn_1", "turn_2"], tenant_id="acme"
+        )
+        self.assertEqual(
+            {turn_id: row["prompt_preview"] for turn_id, row in rows.items()},
+            {"turn_1": "first", "turn_2": "second"},
+        )
+        raw = self.repo.get_turn_traces(["turn_1"], tenant_id="acme")
+        self.assertTrue(raw["turn_1"]["prompt_preview"].startswith(PREFIX))
 
     def test_a_list_opens_every_preview(self):
         self.traces.save_turn_trace(self.trace("first"))
