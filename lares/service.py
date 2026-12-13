@@ -117,7 +117,12 @@ from .grounding import (
 )
 from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
 from .keyring import KEY_DIR_ENV, Keyring
-from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
+from .llm import (
+    DEFAULT_MAX_HISTORY_CHARS,
+    DeterministicGateway,
+    ModelGateway,
+    capture_lore,
+)
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
@@ -2681,6 +2686,10 @@ class App:
 
     # -------------------------------------------------------------- characters
     def create_character(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        # ``lore`` imports ``multilingual``, which imports the demo card, which
+        # imports this module: the mapping is loaded here, at call time.
+        from .lore import entries_from_card
+
         payload = payload or {}
         card = payload.get("card")
         if card is not None:
@@ -2714,6 +2723,11 @@ class App:
             "tenant_id": current_tenant(),
         }
         self.repo.save_character(character)
+        # The card's character_book is stored alongside the character so the
+        # turn path can select per user text (#31); the persona still flattens
+        # the same entries into canon exactly as it did before. A card without
+        # a book writes nothing.
+        self.repo.save_lore_entries(character["id"], entries_from_card(card))
         self.repo.save_state(LarState(lar_id=character["id"]))
         return self._character_summary(character)
 
@@ -3741,6 +3755,28 @@ class App:
             conversation_id=conversation_id,
             user_id=context["user_id"],
         )
+        lore_entries = self.repo.list_lore_entries(context["character"]["id"])
+        selected_lore: List[Dict[str, Any]] = []
+        lore_trace = None
+        if lore_entries:
+            # Lazy, like ``create_character``: the module cycle is real.
+            from .lore import select
+
+            selected_lore, lore_trace = select(lore_entries, context["text"])
+        span = contextlib.nullcontext()
+        collector = current_collector()
+        if lore_trace is not None and collector is not None:
+            span = collector.span(
+                "lore.activate",
+                {
+                    "text_hash": lore_trace.text_hash,
+                    "selected_ids": [
+                        row.get("id") or row.get("entry_id") for row in selected_lore
+                    ],
+                    "dropped": len(lore_trace) - len(selected_lore),
+                    "trace": list(lore_trace),
+                },
+            )
         with usage_context(
             tenant_id=current_tenant(),
             user_id=context["user_id"],
@@ -3749,12 +3785,13 @@ class App:
             turn_id=str(context["turn"]),
             trace_id=current_trace_id(),
         ):
-            reply = self.gateway.reply(
-                context["spec"],
-                used,
-                context["text"],
-                history=context["history"],
-            )
+            with capture_lore(selected_lore), span:
+                reply = self.gateway.reply(
+                    context["spec"],
+                    used,
+                    context["text"],
+                    history=context["history"],
+                )
 
         result = self._finalize_reply(
             context, reply, context["turn"], extraction=extraction
