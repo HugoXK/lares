@@ -477,7 +477,7 @@ OpenAI-compatible chat completion
 
 A facade over the native chat turn: persona, history, memory retrieval, safety screening, citations and persistence are the same. The conversation named by metadata.conversation_id is the history source; earlier messages entries are accepted for client compatibility but are not replayed. `model` must resolve through LARES_OPENAI_MODELS or the `lares:<character_id>` form.
 
-**Responses**: `200`, `400`, `401`, `404`
+**Responses**: `200`, `400`, `401`, `404`, `422`
 
 ## GET /v1/admin/tenants
 

@@ -2044,6 +2044,16 @@
           },
           "404": {
             "description": "Conversation not found in this tenant"
+          },
+          "422": {
+            "description": "Hard canon violation after the constrained repair budget (canon_violation)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
