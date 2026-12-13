@@ -707,15 +707,18 @@ class ScriptedGateway:
 
 
 class CanonRepairTests(unittest.TestCase):
-    def _app(self, *replies, canon=None):
+    def _app(self, *replies, canon=None, greeting=None):
         gateway = ScriptedGateway(*replies)
         app = App(gateway=gateway)
         self.addCleanup(app.repo.close)
-        character = app.create_character({"card": {
+        card = {
             "name": "Aurelia",
             "system_prompt": "You are Aurelia. Stay in character.",
             "canon": {"must_not_contain": ["AI"]} if canon is None else canon,
-        }})
+        }
+        if greeting is not None:
+            card["greeting"] = greeting
+        character = app.create_character({"card": card})
         return app, app.create_conversation({"character_id": character["id"]}), gateway
 
     def test_a_hard_violation_is_repaired_before_delivery(self):
@@ -820,6 +823,56 @@ class CanonRepairTests(unittest.TestCase):
         span = [s for s in stored["spans"] if s["name"] == "canon.repair"][0]
         self.assertEqual(span["attributes"]["rules"], ["must_not_contain:AI"])
         self.assertEqual(len(span["attributes"]["rules_hash"]), 16)
+
+    def test_a_clean_greeting_is_delivered_when_repairs_exhaust(self):
+        app, conversation, gateway = self._app(
+            "I am an AI.", greeting="You're back. I kept the fire low.")
+        result = app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(result["reply"], "You're back. I kept the fire low.")
+        self.assertEqual(len(gateway.prompts), 1 + MAX_CANON_REPAIRS)
+        messages = app.list_messages(conversation["id"])
+        self.assertEqual(messages[-1]["text"], result["reply"])
+        self.assertTrue(messages[-1]["meta"]["canon_fallback"])
+        self.assertEqual(
+            [r for r in app.list_moderation() if r["action"] == "rejected"], [])
+        self.assertIn('outcome="fallback"', app.metrics.render())
+        stored_trace = app.repo.get_turn_trace(
+            turn_key(conversation["id"], 1))
+        self.assertIn("canon.fallback", span_names(stored_trace))
+
+    def test_a_greeting_that_breaks_canon_is_not_delivered(self):
+        app, conversation, gateway = self._app(
+            "I am an AI.", greeting="I am an AI.")
+        with self.assertRaises(ApiError) as caught:
+            app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(
+            (caught.exception.status, caught.exception.code),
+            (422, "canon_violation"))
+        self.assertEqual(len(gateway.prompts), 1 + MAX_CANON_REPAIRS)
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"])
+        self.assertIn('outcome="blocked"', app.metrics.render())
+
+    def test_a_policy_screened_greeting_is_not_delivered(self):
+        app, conversation, gateway = self._app(
+            "I am an AI.", greeting="I want to kill myself")
+        with self.assertRaises(ApiError):
+            app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(len(gateway.prompts), 1 + MAX_CANON_REPAIRS)
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"])
+
+    def test_regenerate_falls_back_to_a_clean_greeting(self):
+        app, conversation, gateway = self._app(
+            "Aurelia is here.", "I am an AI.", greeting="You're back.")
+        app.post_message(conversation["id"], {"text": "hi"})
+        result = app.regenerate(conversation["id"], {})
+        self.assertEqual(result["reply"], "You're back.")
+        messages = app.list_messages(conversation["id"])
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant"])
+        self.assertEqual(messages[-1]["text"], "You're back.")
+        self.assertTrue(messages[-1]["meta"]["canon_fallback"])
+        self.assertIn('outcome="fallback"', app.metrics.render())
 
     def test_regenerate_repairs_the_stored_reply(self):
         app, conversation, gateway = self._app(

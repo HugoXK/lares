@@ -569,8 +569,8 @@ Every response includes `X-Request-Id` (incoming or generated). Errors use:
 ```
 
 Status codes: `400` bad request, `401` unauthenticated, `403` policy blocked,
-`404` not found, `409` conflict, `413` body too large, `429` rate limited,
-`500` internal, `502` model provider error.
+`404` not found, `409` conflict, `413` body too large, `422` canon violation,
+`429` rate limited, `500` internal, `502` model provider error.
 
 A `429` with `code: "overloaded"` comes from admission control, not the rate
 limiter: `reason` names the bound (`global`, `tenant`, or `saturated` when the
@@ -579,6 +579,16 @@ on the `Retry-After` header. It covers every route that spends a model turn —
 `POST /v1/conversations/{id}/messages`, `.../regenerate`, the native stream
 (`?stream=1`) and both arms of `POST /v1/chat/completions` — while read routes
 stay available.
+
+A `422` with `code: "canon_violation"` means the reply broke a hard canon
+rule after the constrained regeneration budget was spent (`docs/PERSONA.md`
+section 6). `violations` lists each `rule_id`, `severity`, and a bounded
+`evidence_span`; no assistant message is stored. A reply delivered from the
+validated card greeting after a failed repair is stored with
+`meta.canon_fallback: true`. A native stream ends with an `error` frame carrying the same code, and
+`POST /v1/chat/completions` returns `400 canon_violation` before its first
+delta when the verdict is known. Soft-rule violations are delivered and listed
+in `canon_violations`; they never raise.
 
 Successful message and completion responses also carry `X-Lares-Turn-Id`
 (`<conversation_id>:<turn>`) and `X-Lares-Trace-Id`. Errors on the
