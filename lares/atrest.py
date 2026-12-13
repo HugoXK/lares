@@ -250,6 +250,20 @@ class SealedMemories:
             for memory in self._inner.list_memories(*args, **kwargs)
         ]
 
+    def get_memories(
+        self, memory_ids: Sequence[str], *, tenant_id: Optional[str] = None
+    ) -> Dict[str, Memory]:
+        # The batch read is a read like any other: without this override the
+        # wrapper falls through ``__getattr__`` to the bare adapter and a caller
+        # (message receipts) sees ``LAR1:`` frames instead of text.
+        tenant_for = self._resolver()
+        return {
+            memory_id: self._open(memory, tenant_for)
+            for memory_id, memory in self._inner.get_memories(
+                memory_ids, tenant_id=tenant_id
+            ).items()
+        }
+
 
 class SealedTraces:
     """A repository that seals the quoted prompt preview of a turn trace.
@@ -321,6 +335,19 @@ class SealedTraces:
 
     def list_turn_traces(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
         return [self._open(trace) for trace in self._inner.list_turn_traces(*args, **kwargs)]
+
+    def get_turn_traces(
+        self, turn_ids: Sequence[str], tenant_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        # Same shape as ``list_turn_traces``: every preview in the batch is
+        # opened. ``__getattr__`` would otherwise hand back sealed rows to the
+        # receipts path, which reads several traces per message page.
+        return {
+            turn_id: self._open(trace)
+            for turn_id, trace in self._inner.get_turn_traces(
+                turn_ids, tenant_id
+            ).items()
+        }
 
 
 def build_at_rest(config: Any, *, metrics: Optional[Any] = None) -> AtRest:
