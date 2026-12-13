@@ -18,9 +18,9 @@ record.
   `must_not_contain` on every delta and ends with the terminal `done` frame
   carrying `canon_violations`; the compatible stream returns typed `400` before its first
   delta. Soft rules report without blocking, and a canary hit or policy screen
-  keeps precedence over the canon gate. `canon.repair`/`canon.fallback` spans
-  carry hashes only, and `lares_canon_repairs_total{outcome}` counts the
-  outcome.
+  keeps precedence over the canon gate. `canon.repair` spans carry a reply
+  hash and `rules_hash` only, `canon.fallback` carries rule ids and
+  `rules_hash`, and `lares_canon_repairs_total{outcome}` counts the outcome.
 
 - **A Helm chart runs the API, worker, and migration hook (#63)**: the API
   and worker Deployments, a Service/ServiceAccount/PDB, and a pre-upgrade

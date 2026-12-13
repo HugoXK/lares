@@ -136,8 +136,9 @@ message. The OpenAI-compatible stream returns `400 canon_violation` before its
 first delta when the verdict is known. A canary hit or a reply the output policy
 replaces is not judged against canon on either path.
 
-Each attempt emits a `canon.repair` (or `canon.fallback`) span with the rule ids,
-`rules_hash`, and a reply hash — never reply text — and
+Each repair attempt emits a `canon.repair` span with the rule ids, `rules_hash`,
+and a reply hash; the fallback emits `canon.fallback` with the rule ids and
+`rules_hash`. Neither carries reply text, and
 `lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
 outcome.
 
