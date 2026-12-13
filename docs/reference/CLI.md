@@ -457,6 +457,17 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, t
 - `-h, --help`: show this help message and exit
 - `--json`
 
+## lares drift
+
+- `-h, --help`: show this help message and exit
+
+## lares drift report
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--tenant`
+- `--json`
+
 ## lares character
 
 - `-h, --help`: show this help message and exit

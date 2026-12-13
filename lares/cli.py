@@ -1832,6 +1832,44 @@ def _audit_writes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _drift(args: argparse.Namespace) -> int:
+    """Print the persisted style baseline, z-scores and drift alarm."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .persona import STYLE_FEATURES, load_drift
+
+    if args.action != "report":
+        print("usage: lares drift report --character <id>", file=sys.stderr)
+        return 2
+    repository = build_repository(Config.from_env())
+    try:
+        character = repository.get_character(args.character, tenant_id=args.tenant)
+    finally:
+        repository.close()
+    tracker = load_drift((character or {}).get("card") or {})
+    if not character or tracker.baseline_count == 0:
+        print(f"no baseline for {args.character}", file=sys.stderr)
+        return 2
+    report = tracker.report()
+    report["character_id"] = args.character
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    print(f"character: {args.character}")
+    print(f"samples: {report['samples']}")
+    print(f"baseline: {report['baseline_count']}")
+    print(f"ewma: {report['ewma']}")
+    print(f"alarm: {report['alarm']}")
+    print(f"{'feature':<22}{'current':>12}{'baseline':>12}{'z':>12}")
+    for name in STYLE_FEATURES:
+        print(
+            f"{name:<22}{report['features'][name]:>12.6f}"
+            f"{report['baseline'][name]:>12.6f}{report['z'][name]:>12.6f}"
+        )
+    return 0
+
+
 def _episodes(args: argparse.Namespace) -> int:
     """Print boundaries read back from ``episodes``, or rebuild them."""
 
@@ -3518,6 +3556,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_registry_parser.add_argument("--json", action="store_true")
 
+    drift_parser = subparsers.add_parser(
+        "drift", help="report the persisted persona style baseline and alarm"
+    )
+    drift_sub = drift_parser.add_subparsers(dest="action")
+    drift_report_parser = drift_sub.add_parser(
+        "report", help="current features, baseline, z-scores, EWMA and alarm"
+    )
+    drift_report_parser.add_argument("--character", required=True)
+    drift_report_parser.add_argument("--tenant", default=None)
+    drift_report_parser.add_argument("--json", action="store_true")
+
     character_parser = subparsers.add_parser(
         "character", help="lint, diff, or import a character card offline"
     )
@@ -3627,6 +3676,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "keys":
         return _keys(args)
+    if args.command == "drift":
+        return _drift(args)
 
     if args.command == "evidence":
         return _evidence(args)
