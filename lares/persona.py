@@ -340,7 +340,8 @@ def _tokens(text: str) -> List[str]:
 
 def _count_any(text: str, needles: Sequence[str]) -> int:
     lowered = text.lower()
-    return sum(lowered.count(needle) for needle in needles)
+    words = Counter(_WORD_RE.findall(lowered))
+    return sum(lowered.count(n) if _CJK_RE.search(n) else words.get(n, 0) for n in needles)
 
 
 def style_features(text: str) -> Dict[str, float]:
@@ -358,7 +359,7 @@ def style_features(text: str) -> Dict[str, float]:
     sentences = sentences or [text.strip()] if text.strip() else []
 
     diversity = len(set(tokens)) / count if count else 0.0
-    emoji_tics = _count_any(text, _TICS) + len(_EMOJI_RE.findall(text))
+    emoji_tics = sum(text.count(t) for t in _TICS) + len(_EMOJI_RE.findall(text))
     formal = _count_any(text, _FORMAL)
     informal = _count_any(text, _INFORMAL)
     first = _count_any(text, _FIRST_PERSON)
@@ -429,7 +430,6 @@ class DriftTracker:
             return True
 
         if not any(self.std.values()):
-            # A legacy state may have a full baseline but no spread.
             for name in STYLE_FEATURES:
                 self.std[name] = DRIFT_MIN_STD
         self.last_z = {
