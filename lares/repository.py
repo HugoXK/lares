@@ -6081,7 +6081,7 @@ class SqliteRepository(_PersonaVersionStore):
     ) -> Optional[Dict[str, Any]]:
         row = self._fetchone(
             "SELECT * FROM persona_versions WHERE character_id = ? "
-            "AND spec_hash = ? AND notes NOT LIKE 'rollback:%' "
+            "AND spec_hash = ? AND substr(notes, 1, 9) != 'rollback:' "
             "ORDER BY created_at ASC LIMIT 1",
             (character_id, spec_hash),
         )
