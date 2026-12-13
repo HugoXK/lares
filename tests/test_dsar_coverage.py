@@ -346,6 +346,19 @@ def _seed(repo, tag: str):
             "fatigue_updated_at": 1.0,
         }
     )
+    # #710: an inbox row is the subject's delivery state over a proactive
+    # decision, so the erase has to remove it by user_id as well.
+    repo.save_inbox_item(
+        {
+            "id": "inb-" + tag,
+            "decision_id": "pd-" + tag,
+            "tenant_id": "default",
+            "user_id": user,
+            "character_id": character,
+            "created_at": 1.0,
+            "state": "unread",
+        }
+    )
     repo.save_idempotency(
         "idem-" + tag, "POST", "/v1/messages", 200, {"user_id": user}
     )

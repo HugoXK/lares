@@ -4561,6 +4561,17 @@ class InMemoryRepository:
                 del self.proactive[index]
             erased["proactive"] = len(removed)
 
+        # #710: the inbox rows are subject-scoped delivery state over those
+        # decisions, so they go with them rather than outliving the erase.
+        inbox_keys = [
+            key
+            for key, row in list(self.inbox_items.items())
+            if row.get("user_id") == user_id
+        ]
+        for key in inbox_keys:
+            del self.inbox_items[key]
+        erased["inbox_items"] = len(inbox_keys)
+
         with self._list_lock:
             pattern_ids = [
                 pattern_id
@@ -8813,6 +8824,11 @@ class SqliteRepository:
             (
                 "proactive_deliveries",
                 "DELETE FROM proactive_deliveries WHERE user_id = ?",
+                (user_id,),
+            ),
+            (
+                "inbox_items",
+                "DELETE FROM inbox_items WHERE user_id = ?",
                 (user_id,),
             ),
         )
