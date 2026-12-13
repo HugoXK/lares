@@ -862,6 +862,21 @@ class CanonRepairTests(unittest.TestCase):
         self.assertEqual(
             [m["role"] for m in app.list_messages(conversation["id"])], ["user"])
 
+    def test_non_streaming_compat_inherits_the_greeting_fallback(self):
+        app, conversation, gateway = self._app(
+            "I am an AI.", greeting="You're back. I kept the fire low.")
+        body = {
+            "model": "lares:" + conversation["character_id"],
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"conversation_id": conversation["id"]},
+        }
+        result = app.chat_completions(body)
+        self.assertEqual(result["choices"][0]["message"]["content"],
+                         "You're back. I kept the fire low.")
+        self.assertEqual(len(gateway.prompts), 1 + MAX_CANON_REPAIRS)
+        stored = app.list_messages(conversation["id"])[-1]
+        self.assertTrue(stored["meta"]["canon_fallback"])
+
     def test_regenerate_falls_back_to_a_clean_greeting(self):
         app, conversation, gateway = self._app(
             "Aurelia is here.", "I am an AI.", greeting="You're back.")
