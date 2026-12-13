@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import (
@@ -854,6 +855,37 @@ POSTGRES_V30_PROACTIVE_LEDGER = (
     "outcome TEXT NOT NULL, latency DOUBLE PRECISION, created_at DOUBLE PRECISION NOT NULL)",
 )
 
+MIGRATION_V31_PERSONA = """
+CREATE TABLE IF NOT EXISTS persona_versions (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    semver TEXT NOT NULL,
+    spec_hash TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    rules_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    created_by TEXT NOT NULL,
+    notes TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_persona_versions_spec
+    ON persona_versions(character_id, spec_hash)
+    WHERE notes NOT LIKE 'rollback:%';
+"""
+MIGRATION_V31_CONVERSATION = (
+    "ALTER TABLE conversations ADD COLUMN persona_version_id TEXT",
+)
+POSTGRES_V31_PERSONA = (
+    "CREATE TABLE IF NOT EXISTS persona_versions ("
+    "id TEXT PRIMARY KEY, character_id TEXT NOT NULL, semver TEXT NOT NULL, "
+    "spec_hash TEXT NOT NULL, spec_json TEXT NOT NULL, rules_hash TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, created_by TEXT NOT NULL, "
+    "notes TEXT NOT NULL)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_persona_versions_spec "
+    "ON persona_versions(character_id, spec_hash) "
+    "WHERE notes NOT LIKE 'rollback:%'",
+    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS persona_version_id TEXT",
+)
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1177,6 +1209,100 @@ def _sqlite_columns(conn: SqliteMigrationConnection, table: str) -> set:
     # index 1 is the column name. Index 0 is the cid, which never matches a
     # name and would make every partial-column guard try the ALTER again.
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _canonical_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _canonical_value(value[k]) for k in sorted(value, key=str)}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_value(item) for item in value]
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("spec contains a non-finite float")
+        return 0.0 if value == 0.0 else (int(value) if value.is_integer() else value)
+    return value
+
+
+def canonical_spec_json(spec: Any) -> str:
+    return json.dumps(
+        _canonical_value(spec), sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def canonical_spec_hash(spec: Any) -> str:
+    return hashlib.sha256(canonical_spec_json(spec).encode("utf-8")).hexdigest()
+
+
+def persona_spec_from_card(card: Any) -> Dict[str, Any]:
+    if not isinstance(card, dict):
+        return {}
+    spec = card.get("spec") if isinstance(card.get("spec"), dict) else card
+    return spec.get("data") if isinstance(spec.get("data"), dict) else spec
+
+
+def next_persona_semver(semvers: Iterable[str]) -> str:
+    best = (0, 0, 0)
+    for semver in semvers:
+        try:
+            parts = tuple(int(part) for part in str(semver).split(".")[:3])
+        except (TypeError, ValueError):
+            continue
+        if len(parts) == 3 and parts > best:
+            best = parts
+    return "1.0.0" if best == (0, 0, 0) else "%d.%d.%d" % (
+        best[0], best[1], best[2] + 1
+    )
+
+
+def persona_version_id(character_id: str, spec_hash: str) -> str:
+    return "pv_" + hashlib.sha256(f"{character_id}:{spec_hash}".encode()).hexdigest()[:16]
+
+
+def _v26_backfill_rows(rows: Iterable[Any], get: Any) -> Iterable[Tuple[Any, ...]]:
+    for row in rows:
+        raw = get(row, "card", 1)
+        try:
+            card = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            card = {}
+        spec = persona_spec_from_card(card)
+        spec_hash = canonical_spec_hash(spec)
+        yield (
+            persona_version_id(get(row, "id", 0), spec_hash),
+            get(row, "id", 0),
+            spec_hash,
+            canonical_spec_json(spec),
+            canonical_spec_hash({"canon": spec.get("canon", []),
+                                 "canon_rules": spec.get("canon_rules", {})}),
+            float(get(row, "created_at", 2) or 0.0),
+        )
+
+
+def _sqlite_up_v31(conn: SqliteMigrationConnection) -> None:
+    conn.executescript(MIGRATION_V31_PERSONA)
+    if "persona_version_id" not in _sqlite_columns(conn, "conversations"):
+        conn.execute(MIGRATION_V31_CONVERSATION[0])
+    rows = conn.execute("SELECT id, card, created_at FROM characters").fetchall()
+    for values in _v26_backfill_rows(rows, lambda row, key, index: row[index]):
+        conn.execute(
+            "INSERT OR IGNORE INTO persona_versions (id, character_id, semver, "
+            "spec_hash, spec_json, rules_hash, created_at, created_by, notes) "
+            "VALUES (?, ?, '1.0.0', ?, ?, ?, ?, 'migration', 'backfilled')",
+            values,
+        )
+
+
+def _backfill_v31_postgres(conn: Any) -> None:
+    conn.execute("SELECT id, card, created_at FROM characters")
+    for values in _v26_backfill_rows(conn.fetchall(), _v19_row):
+        conn.execute(
+            "INSERT INTO persona_versions (id, character_id, semver, spec_hash, "
+            "spec_json, rules_hash, created_at, created_by, notes) "
+            "VALUES (%s, %s, '1.0.0', %s, %s, %s, %s, 'migration', 'backfilled') "
+            "ON CONFLICT DO NOTHING",
+            values,
+        )
 
 
 def _sqlite_up_v2(conn: SqliteMigrationConnection) -> None:
@@ -1702,7 +1828,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1887,6 +2013,14 @@ STEPS: Tuple[Migration, ...] = (
         "proactive decision and outcome ledger",
         (MIGRATION_V30_PROACTIVE_LEDGER,),
         POSTGRES_V30_PROACTIVE_LEDGER,
+    ),
+    Migration(
+        31,
+        "immutable persona versions and conversation pinning",
+        (MIGRATION_V31_PERSONA,) + MIGRATION_V31_CONVERSATION,
+        POSTGRES_V31_PERSONA,
+        sqlite_up=_sqlite_up_v31,
+        postgres_up=_backfill_v31_postgres,
     ),
 )
 

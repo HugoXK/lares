@@ -18,6 +18,7 @@ from lares.repository import (
     SCHEMA_VERSION,
     DeliveryConflict,
     InMemoryRepository,
+    PersonaVersionNotFound,
     SqliteRepository,
     aging_sql_params,
 )
@@ -1920,6 +1921,34 @@ class RepositoryContract:
         self.assertIsNone(self.repo.get_proactive_decision("pro-ledger"))
         self.assertEqual(self.repo.proactive_ips_report(since=0.0, tenant_id="t1")["decisions"], 0)
 
+class PersonaVersionContract:
+    """#28: immutable versions and canonical reuse across all adapters."""
+
+    def test_persona_version_is_reused_by_canonical_spec_hash(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry", "temperature": 0.7})
+        again = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"temperature": 0.7, "voice": "dry"})
+        self.assertEqual((first["id"], first["semver"]), (again["id"], "1.0.0"))
+        self.assertEqual(len(self.repo.list_persona_versions("chr_pv")), 1)
+
+    def test_persona_edit_appends_and_leaves_the_old_row_intact(self):
+        first = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "dry"})
+        second = self.repo.save_persona_version(
+            character_id="chr_pv", spec={"voice": "warm"})
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(second["semver"], "1.0.1")
+        self.assertEqual(self.repo.get_persona_version(first["id"])["spec"],
+                         {"voice": "dry"})
+        self.assertEqual(self.repo.get_persona_version(second["id"])["spec"],
+                         {"voice": "warm"})
+
+    def test_missing_persona_version_raises_the_typed_error(self):
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.get_persona_version("pv_missing")
+
+
 class ShareContract:
     """The share API, asserted for every adapter that claims to store it.
 
@@ -2539,7 +2568,7 @@ class SceneSchemaTests(unittest.TestCase):
 
 
 class InMemoryRepositoryTests(
-    RepositoryContract, DeliveryContract, ShareContract, SceneContract, unittest.TestCase
+    RepositoryContract, DeliveryContract, ShareContract, SceneContract, PersonaVersionContract, unittest.TestCase
 ):
     def make_repo(self):
         return InMemoryRepository()
@@ -2590,7 +2619,7 @@ class InMemoryListMemoriesRaceTests(unittest.TestCase):
 
 
 class SqliteRepositoryTests(
-    RepositoryContract, DeliveryContract, ShareContract, SceneContract, unittest.TestCase
+    RepositoryContract, DeliveryContract, ShareContract, SceneContract, PersonaVersionContract, unittest.TestCase
 ):
     def make_repo(self):
         return SqliteRepository(":memory:")
@@ -3432,7 +3461,10 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "proactive decision and outcome ledger"),
+            (
+                migrations.SCHEMA_VERSION,
+                "immutable persona versions and conversation pinning",
+            ),
         )
         approvals = next(
             item for item in migrations.STEPS if item.name == "memory write approvals"
@@ -3454,9 +3486,14 @@ class LoreEntriesMigrationTests(unittest.TestCase):
             migrations.POSTGRES_MIGRATION_STEPS[26][0],
         )
 
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 4)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[30]), 4)
         self.assertIn(
             "proactive_decisions",
+            migrations.POSTGRES_MIGRATION_STEPS[30][0],
+        )
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 3)
+        self.assertIn(
+            "persona_versions",
             migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],
         )
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[27]), 2)

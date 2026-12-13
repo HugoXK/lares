@@ -55,8 +55,11 @@ from .migrations import (
     OUTBOX_SCHEMA,
     SCHEMA_VERSION,
     SqliteMigrationConnection,
+    canonical_spec_hash,
+    canonical_spec_json,
     migration_checksum,
     migration_checksum_verdict,
+    next_persona_semver,
     pending_migrations,
     steps,
 )
@@ -287,6 +290,14 @@ def aging_sql_params(now: float) -> tuple[float, float, float, float]:
 
 class MigrationLockBusy(RuntimeError):
     """Another process holds the migration lock beyond the wait (#226)."""
+
+
+class PersonaVersionNotFound(LookupError):
+    """No persona version has the requested id (#28)."""
+
+    def __init__(self, version_id: str) -> None:
+        super().__init__(f"persona version not found: {version_id}")
+        self.version_id = version_id
 
 
 def migration_lock_wait(default: float = 30.0) -> float:
@@ -1219,6 +1230,91 @@ def _identified(record: Dict[str, Any], prefix: str) -> Dict[str, Any]:
     return value
 
 
+def _persona_version_record(
+    character_id: str,
+    spec: Dict[str, Any],
+    *,
+    semver: str,
+    created_by: str,
+    notes: str,
+) -> Dict[str, Any]:
+    return {
+        "id": "pv_" + uuid.uuid4().hex[:16],
+        "character_id": character_id,
+        "semver": semver,
+        "spec_hash": canonical_spec_hash(spec),
+        "spec": copy.deepcopy(spec),
+        "spec_json": canonical_spec_json(spec),
+        "rules_hash": canonical_spec_hash(
+            {"canon": spec.get("canon", []), "canon_rules": spec.get("canon_rules", {})}
+        ),
+        "created_at": time.time(),
+        "created_by": created_by,
+        "notes": notes,
+    }
+
+
+_PERSONA_FIELDS = (
+    "id", "character_id", "semver", "spec_hash", "spec_json", "rules_hash",
+    "created_at", "created_by", "notes",
+)
+
+
+class _PersonaVersionStore:
+    """The contract both adapters share; subclasses supply four row operations."""
+
+    def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _persona_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _persona_find(
+        self, character_id: str, spec_hash: str
+    ) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _persona_insert(self, record: Dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def save_persona_version(
+        self, *, character_id: str, spec: Dict[str, Any],
+        created_by: str = "system", notes: str = "",
+        semver: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        character_id = str(character_id or "")
+        if not character_id or not isinstance(spec, dict):
+            raise ValueError("character_id must be set, spec an object")
+        existing = self._persona_find(character_id, canonical_spec_hash(spec))
+        if existing is not None:
+            return existing
+        semver = semver or next_persona_semver(
+            row["semver"] for row in self._persona_rows(character_id)
+        )
+        record = _persona_version_record(
+            character_id,
+            spec,
+            semver=semver,
+            created_by=created_by,
+            notes=notes,
+        )
+        self._persona_insert(record)
+        stored = self._persona_find(character_id, record["spec_hash"])
+        if stored is None:
+            raise RuntimeError("persona version insert was ignored without a row")
+        return stored
+
+    def get_persona_version(self, version_id: str) -> Dict[str, Any]:
+        row = self._persona_get(version_id)
+        if row is None:
+            raise PersonaVersionNotFound(version_id)
+        return row
+
+    def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]:
+        return sorted(self._persona_rows(character_id),
+                      key=lambda row: (row["created_at"], row["id"]))
+
+
 def _validate_webhook_url(url: str) -> str:
     parsed = urlsplit(url or "")
     if parsed.scheme != "https":
@@ -1778,6 +1874,13 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]:
         """Scenes oldest first, optionally by conversation and tenant."""
 
+    def save_persona_version(
+        self, *, character_id: str, spec: Dict[str, Any],
+        created_by: str = "system", notes: str = "",
+        semver: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+    def get_persona_version(self, version_id: str) -> Dict[str, Any]: ...
+    def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]: ...
     def append_message(self, message: Dict[str, Any]) -> None: ...
     def append_message_if_conversation_exists(
         self, message: Dict[str, Any]
@@ -2371,7 +2474,7 @@ class Repository(Protocol):
     def close(self) -> None: ...
 
 
-class InMemoryRepository:
+class InMemoryRepository(_PersonaVersionStore):
     """Thread-unsafe in-memory adapter for tests and single-process demos."""
 
     # Its transaction journal covers the outbox only, not domain collections,
@@ -2384,6 +2487,7 @@ class InMemoryRepository:
         self.characters: Dict[str, Dict[str, Any]] = {}
         self.conversations: Dict[str, Dict[str, Any]] = {}
         self.scenes: Dict[str, Dict[str, Any]] = {}
+        self.persona_versions: Dict[str, Dict[str, Any]] = {}
         self.messages: Dict[str, List[Dict[str, Any]]] = {}
         self.memories: Dict[str, Memory] = {}
         # (tenant, memory, kind, grantee) -> share row; a revoked row stays
@@ -2494,7 +2598,27 @@ class InMemoryRepository:
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
         value = copy.deepcopy(conversation)
         value.setdefault("tenant_id", "default")
+        value.setdefault("persona_version_id", None)
         self.conversations[value["id"]] = value
+
+    def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
+        return copy.deepcopy(self.persona_versions.get(version_id))
+
+    def _persona_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [copy.deepcopy(row) for row in self.persona_versions.values()
+                if row["character_id"] == character_id]
+
+    def _persona_find(
+        self, character_id: str, spec_hash: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.persona_versions.values():
+            if (row["character_id"] == character_id and row["spec_hash"] == spec_hash
+                    and not row["notes"].startswith("rollback:")):
+                return copy.deepcopy(row)
+        return None
+
+    def _persona_insert(self, record: Dict[str, Any]) -> None:
+        self.persona_versions[record["id"]] = copy.deepcopy(record)
 
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
@@ -5385,7 +5509,7 @@ class InMemoryRepository:
                 }
             )
 
-class SqliteRepository:
+class SqliteRepository(_PersonaVersionStore):
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
 
     # BEGIN IMMEDIATE covers domain writes and outbox writes together, which is
@@ -5744,6 +5868,12 @@ class SqliteRepository:
             return self._connection.execute(sql, params).fetchall()
 
     # -------------------------------------------------------------- characters
+    _PERSONA_INSERT_IGNORE = (
+        "INSERT OR IGNORE INTO persona_versions "
+        "(id, character_id, semver, spec_hash, spec_json, rules_hash, "
+        "created_at, created_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
     def save_character(self, character: Dict[str, Any]) -> None:
         self._execute(
             "INSERT OR REPLACE INTO characters "
@@ -5797,8 +5927,8 @@ class SqliteRepository:
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
         self._execute(
             "INSERT OR REPLACE INTO conversations "
-            "(id, character_id, user_id, branch_id, parent_id, turn, created_at, tenant_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "(id, character_id, user_id, branch_id, parent_id, turn, created_at, "
+            "tenant_id, persona_version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 conversation["id"],
                 conversation["character_id"],
@@ -5808,6 +5938,7 @@ class SqliteRepository:
                 int(conversation["turn"]),
                 float(conversation["created_at"]),
                 conversation.get("tenant_id", "default"),
+                conversation.get("persona_version_id"),
             ),
         )
 
@@ -5822,6 +5953,7 @@ class SqliteRepository:
             "turn": int(row["turn"]),
             "created_at": row["created_at"],
             "tenant_id": row["tenant_id"],
+            "persona_version_id": row["persona_version_id"],
         }
 
     def get_conversation(
@@ -5914,6 +6046,52 @@ class SqliteRepository:
             params,
         )
         return [_scene_from_row(row) for row in rows]
+    # ------------------------------------------------------- persona versions
+    @staticmethod
+    def _persona_version_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "character_id": row["character_id"],
+            "semver": row["semver"],
+            "spec_hash": row["spec_hash"],
+            "spec": json.loads(row["spec_json"]),
+            "rules_hash": row["rules_hash"],
+            "created_at": row["created_at"],
+            "created_by": row["created_by"],
+            "notes": row["notes"],
+        }
+
+    def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone("SELECT * FROM persona_versions WHERE id = ?",
+                             (version_id,))
+        return self._persona_version_from_row(row) if row else None
+
+    def _persona_rows(self, character_id: str) -> List[Dict[str, Any]]:
+        return [
+            self._persona_version_from_row(row)
+            for row in self._fetchall(
+                "SELECT * FROM persona_versions WHERE character_id = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (character_id,),
+            )
+        ]
+
+    def _persona_find(
+        self, character_id: str, spec_hash: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM persona_versions WHERE character_id = ? "
+            "AND spec_hash = ? AND notes NOT LIKE 'rollback:%' "
+            "ORDER BY created_at ASC LIMIT 1",
+            (character_id, spec_hash),
+        )
+        return self._persona_version_from_row(row) if row else None
+
+    def _persona_insert(self, record: Dict[str, Any]) -> None:
+        self._execute(
+            self._PERSONA_INSERT_IGNORE,
+            tuple(record[field] for field in _PERSONA_FIELDS),
+        )
 
     def append_message(self, message: Dict[str, Any]) -> None:
         self._execute(
