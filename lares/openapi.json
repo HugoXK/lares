@@ -764,6 +764,9 @@
           },
           "402": {
             "description": "Budget exhausted (quota_exceeded)"
+          },
+          "422": {
+            "description": "Hard canon violation after the constrained repair budget (canon_violation); no assistant message is stored"
           }
         }
       }
@@ -797,6 +800,9 @@
           },
           "402": {
             "description": "Budget exhausted (quota_exceeded)"
+          },
+          "422": {
+            "description": "Hard canon violation after the constrained repair budget (canon_violation); the previous stored reply is left unchanged"
           }
         }
       }
@@ -2024,7 +2030,7 @@
             }
           },
           "400": {
-            "description": "Invalid request, unknown model, missing conversation, mismatch, or blocked input",
+            "description": "Invalid request, unknown model, missing conversation, mismatch, blocked input, or canon_violation before the first stream delta",
             "content": {
               "application/json": {
                 "schema": {
