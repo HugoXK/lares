@@ -2198,6 +2198,46 @@ def _character(args: argparse.Namespace) -> int:
     return 3 if args.action == "import" else exit_code(findings)
 
 
+def _lore_test(args: argparse.Namespace) -> int:
+    """Print stored lore activation for one text; never builds a prompt (#31)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .lore import select
+
+    repository = build_repository(Config.from_env())
+    try:
+        if repository.get_character(args.character) is None:
+            print("error: character not found", file=sys.stderr)
+            return 2
+        entries = repository.list_lore_entries(args.character)
+    finally:
+        repository.close()
+    if not entries:
+        print("lore: no character_book", file=sys.stderr)
+        return 3
+    selected, trace = select(entries, args.text)
+    rows = list(trace)
+    if args.json:
+        print(json.dumps({"text_hash": trace.text_hash, "trace": rows},
+                         sort_keys=True))
+        return 0
+    ordered = [row for row in rows if row["selected"]]
+    ordered += [row for row in rows if not row["selected"]]
+    for row in ordered:
+        print("{} {}: {} key={} priority={} position={} tokens={}".format(
+            "selected" if row["selected"] else "dropped ",
+            row["entry_id"],
+            row["reason"],
+            row["matched_key"] or "-",
+            row["priority"],
+            row["position"],
+            row["tokens"],
+        ))
+    print("text-hash: " + trace.text_hash)
+    return 0
+
+
 def _memory_undo(args: argparse.Namespace) -> int:
     """Undo the most recent memory write inside the 24h window (#300)."""
 
@@ -3533,6 +3573,17 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser.add_argument("--out", default="characters")
     import_parser.add_argument("--json", action="store_true")
 
+    lore_parser = subparsers.add_parser(
+        "lore", help="inspect lorebook activation offline (no prompt, no model)"
+    )
+    lore_sub = lore_parser.add_subparsers(dest="action")
+    lore_test_parser = lore_sub.add_parser(
+        "test", help="print the activation trace for one turn"
+    )
+    lore_test_parser.add_argument("--character", required=True)
+    lore_test_parser.add_argument("--text", required=True)
+    lore_test_parser.add_argument("--json", action="store_true")
+
     keys_parser = subparsers.add_parser(
         "keys",
         help="mint scoped API keys, or check and shred tenant encryption keys",
@@ -3985,6 +4036,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "character":
         return _character(args)
+
+    if args.command == "lore":
+        if args.action == "test":
+            return _lore_test(args)
+        _subparser(parser, "lore").print_help()
+        return 2
 
     if args.command == "trace":
         if args.action == "show":
