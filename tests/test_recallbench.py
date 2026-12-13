@@ -49,11 +49,63 @@ class RecallGateTests(unittest.TestCase):
         self.assertEqual((first["queries"], first["memories"]), (10, 16))
         self.assertGreater(first["p95_ms"], 0.0)
         self.assertEqual(first["candidates_scored_total"], 160)
-        self.assertEqual(first["embedding_calls_total"], 10)
+        self.assertEqual(first["embedding_calls_total"], 21)
         for row in first["results"]:
             self.assertEqual(
                 row["missing"], sorted(set(row["expected"]) - set(row["top"]))
             )
+
+    def test_cost_counts_the_work_the_run_performed(self):
+        labels = load_labels(DEFAULT_LABELS)
+        one = measure(labels, repeats=1)
+        seven = measure(labels, repeats=7)
+        # One pool batch, one embedding per warm-up query, one per timed query.
+        self.assertEqual(one["embedding_calls_total"], 1 + 10 + 10)
+        self.assertEqual(seven["embedding_calls_total"], 1 + 10 + 70)
+        # Only the timed passes scan the pool.
+        self.assertEqual(one["candidates_scored_total"], 10 * 16)
+        self.assertEqual(seven["candidates_scored_total"], 70 * 16)
+        self.assertEqual((one["repeats"], seven["repeats"]), (1, 7))
+
+    def test_a_malformed_baseline_is_refused(self):
+        report = measure(load_labels(DEFAULT_LABELS), repeats=1)
+        report["fixture"] = DEFAULT_LABELS
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "baseline.json")
+            write_baseline(report, path)
+            with open(path, "r", encoding="utf-8") as handle:
+                good = json.load(handle)
+            for key in ("version", "k", "recall", "p95_ms", "fixture_sha256"):
+                broken = dict(good)
+                broken.pop(key)
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(broken, handle)
+                with self.subTest(missing=key):
+                    with self.assertRaises(ValueError) as context:
+                        read_baseline(path)
+                    self.assertIn(key, str(context.exception))
+            broken = dict(good, version=99)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(broken, handle)
+            with self.assertRaises(ValueError) as context:
+                read_baseline(path)
+            self.assertIn("version", str(context.exception))
+
+    def test_compare_refuses_a_baseline_missing_a_field(self):
+        current = measure(load_labels(DEFAULT_LABELS), repeats=1)
+        self.assertIn(
+            "missing recall", compare(current, {"fixture_sha256": current["fixture_sha256"]}, {})[0]
+        )
+
+    def test_a_baseline_from_other_repeats_is_refused(self):
+        report = measure(load_labels(DEFAULT_LABELS), repeats=1)
+        report["fixture"] = DEFAULT_LABELS
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "baseline.json")
+            write_baseline(report, path)
+            result = run_recall(DEFAULT_LABELS, path, repeats=2)
+        self.assertFalse(result["passed"])
+        self.assertIn("repetitions", result["failures"][0])
 
     def test_compare_names_each_regression(self):
         base = {
