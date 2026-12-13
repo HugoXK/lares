@@ -11,7 +11,6 @@ import hashlib
 import os
 import socket
 import time
-import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from datetime import time as wall_time
@@ -181,28 +180,35 @@ class ProactiveScheduler:
                 )
         return None, 0.0
 
-    def _window_recorded(
-        self, character_id: str, conversation_id: str, window_key: str
-    ) -> bool:
-        """Whether this conversation already recorded a send for the window."""
+    @staticmethod
+    def _window_marker(conversation_id: str, window_key: str) -> str:
+        """The marker id for one conversation's window; stable across restarts.
 
-        for row in self.app.repo.list_proactive(character_id, 1000):
-            if row.get("kind") != "scheduler.tick":
-                continue
-            payload = row.get("payload") or {}
-            if (
-                payload.get("conversation_id") == conversation_id
-                and payload.get("window_key") == window_key
-            ):
-                return True
-        return False
+        The id is derived, not random, because the uniqueness that makes the
+        reservation atomic is the primary key: every process, and every retry
+        after a crash, computes the same id for the same window (#764).
+        """
 
-    def _record_window(
+        digest = hashlib.sha256(
+            f"{conversation_id}:{window_key}".encode("utf-8")
+        ).hexdigest()
+        return "pro_sched_" + digest[:24]
+
+    def _reserve_window(
         self, conversation: dict, window_key: str, now: float
-    ) -> None:
-        self.app.repo.append_proactive(
+    ) -> bool:
+        """Claim this conversation's window before deciding, one statement.
+
+        The old order wrote the marker after ``decide_proactive`` had already
+        stored the decision, so a process that died in between re-sent the
+        next tick. Reserving first means a crash costs at most one unsent
+        window, never a duplicate. ``False`` means another tick already owns
+        the window.
+        """
+
+        return self.app.repo.reserve_proactive(
             {
-                "id": "pro_" + uuid.uuid4().hex[:16],
+                "id": self._window_marker(str(conversation["id"]), window_key),
                 "character_id": conversation["character_id"],
                 "user_id": conversation["user_id"],
                 "kind": "scheduler.tick",
@@ -241,11 +247,7 @@ class ProactiveScheduler:
                 window_key, send_at = self._window(str(conversation["id"]), now)
                 if window_key is None or now < send_at:
                     continue
-                if self._window_recorded(
-                    str(conversation["character_id"]),
-                    str(conversation["id"]),
-                    window_key,
-                ):
+                if not self._reserve_window(conversation, window_key, now):
                     continue
 
             relationship = self.app.repo.get_relationship(
@@ -278,8 +280,13 @@ class ProactiveScheduler:
                 result.selected += 1
                 result.recorded += 1
                 result.decisions += 1
-                if window_key is not None:
-                    self._record_window(conversation, window_key, now)
+            elif window_key is not None:
+                # The reservation must not burn a window the policy declined:
+                # release it so a later tick in the same window can try again,
+                # which is what the pre-reservation code did by retrying.
+                self.app.repo.release_proactive(
+                    self._window_marker(str(conversation["id"]), window_key)
+                )
 
         return result
 
