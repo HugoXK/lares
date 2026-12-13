@@ -2,4 +2,4 @@
 #
 # These are pinned so the site is reproducible, and they are deliberately kept
 # out of pyproject.toml: the shipped package stays dependency-free.
-mkdocs-material==9.7.7
+mkdocs-material==9.8.2
