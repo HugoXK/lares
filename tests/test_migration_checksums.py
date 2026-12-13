@@ -105,8 +105,15 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[24]["checksum"],
             "470b2c7387a167b437842b81558f411cf4b1a9d4b556b66e8b9c6a01b52d0570",
         )
+        # v28 (#40/#710): the proactive inbox. The newest step is pinned by its
+        # own literal so appending it cannot hide behind the independent
+        # registry-only digest map.
+        self.assertEqual(
+            rows[27]["checksum"],
+            "dc37bc77afe9752490f8f90a79d9e281a9856295279af1b87ca9e15810710ea6",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 27)
+        self.assertEqual(SCHEMA_VERSION, 28)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

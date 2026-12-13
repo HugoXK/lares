@@ -742,6 +742,30 @@ _V27_SCENE_STATEMENTS = (
 MIGRATION_V27_SCENES = ";\n".join(_V27_SCENE_STATEMENTS) + ";"
 POSTGRES_V27_SCENES = _V27_SCENE_STATEMENTS
 
+# v28 (#40): the proactive inbox. One row per delivered decision; ``state`` is
+# the lifecycle ("unread", "read", "dismissed", "snoozed", "started") and the
+# timestamps record the first transition, never a delete. The unique key is
+# (tenant, user, decision) so a redelivery updates the existing item instead of
+# stacking a second one. No message text: title/body arrive with the API slice.
+_V28_INBOX_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS inbox_items ("
+    "id TEXT PRIMARY KEY, "
+    "decision_id TEXT NOT NULL, "
+    "tenant_id TEXT NOT NULL, "
+    "user_id TEXT NOT NULL, "
+    "character_id TEXT NOT NULL, "
+    "created_at DOUBLE PRECISION NOT NULL, "
+    "read_at DOUBLE PRECISION, "
+    "dismissed_at DOUBLE PRECISION, "
+    "snoozed_until DOUBLE PRECISION, "
+    "state TEXT NOT NULL, "
+    "UNIQUE (tenant_id, user_id, decision_id))",
+    "CREATE INDEX IF NOT EXISTS idx_inbox_items_user "
+    "ON inbox_items(tenant_id, user_id, created_at)",
+)
+MIGRATION_V28_INBOX = ";\n".join(_V28_INBOX_STATEMENTS) + ";"
+POSTGRES_V28_INBOX = _V28_INBOX_STATEMENTS
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1557,6 +1581,21 @@ def _scenes_exist(conn: Any) -> None:
         raise RuntimeError("v27 did not build scenes")
 
 
+def _inbox_items_exist(conn: Any) -> None:
+    """v28 post-check: the step recorded last really built ``inbox_items``."""
+
+    if hasattr(conn, "executescript"):
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        names = {row[0] for row in rows}
+    else:
+        conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        )
+        names = {row["tablename"] for row in conn.fetchall()}
+    if "inbox_items" not in names:
+        raise RuntimeError("v28 did not build inbox_items")
+
+
 def _outbox_tables_exist(conn: Any) -> None:
     """v8 post-check: the outbox step recorded last really built both tables."""
 
@@ -1574,7 +1613,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -1739,6 +1778,13 @@ STEPS: Tuple[Migration, ...] = (
         (MIGRATION_V27_SCENES,),
         POSTGRES_V27_SCENES,
         check_fn=_scenes_exist,
+    ),
+    Migration(
+        28,
+        "proactive inbox items",
+        (MIGRATION_V28_INBOX,),
+        POSTGRES_V28_INBOX,
+        check_fn=_inbox_items_exist,
     ),
 )
 

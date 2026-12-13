@@ -41,6 +41,9 @@ ERASE_COVERED: Dict[str, str] = {
     "turn_retrievals": "retrievals",
     "proactive_prefs": "proactive_prefs",
     "proactive_deliveries": "proactive_deliveries",
+    # #710: an inbox row is the subject's own delivery state over a proactive
+    # decision, selected by user_id, so the erase removes it like the prefs.
+    "inbox_items": "inbox_items",
     "webhook_events": "webhook_events",
     # #53: deliveries made for the subject's events are selected by the same
     # event ownership predicate and deleted with those events.
@@ -219,6 +222,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "delivery bookkeeping (decision, channel, state, timing), not content; "
         "the envelope already returns the decision it points at (#35 P32a)"
     ),
+    "inbox_items": (
+        "read/dismissed/snoozed state over a proactive decision: erase clears "
+        "the subject's rows, and the row carries no text of its own, so export "
+        "omits it until the decision itself has a section (#710)"
+    ),
     "characters": (
         "tenant-owned persona definition; no user linkage, so there is nothing "
         "to return for one subject"
@@ -307,6 +315,11 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "proactive_deliveries": (
         "proactive_deliveries: erase clears the subject's receipts; the visible "
         "content and its decision are carried by their own sections (#35 P32a)"
+    ),
+    "inbox_items": (
+        "inbox_items: erase clears the subject's rows by user_id; a row is "
+        "read/dismissed/snoozed state over a proactive decision, and no export "
+        "section returns inbox bookkeeping (#710)"
     ),
     "webhook_deliveries": (
         "webhook_deliveries: erase deletes the subject's deliveries with their "

@@ -41,6 +41,33 @@ class AgingSqlParamsTests(unittest.TestCase):
                 mock.patch.object(repository, "QUEUE_AGING_CAP", 10.0):
             self.assertEqual(aging_sql_params(now), (now, 10.0, now, 300.0))
 
+class InboxSchemaTests(unittest.TestCase):
+    """P37a (#40): v28 is forward-only and both bootstraps carry the inbox."""
+
+    def test_v28_builds_the_inbox_and_leaves_no_pending_step(self):
+        repo = SqliteRepository(":memory:")
+        self.addCleanup(repo.close)
+        columns = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA table_info(inbox_items)")
+        }
+        self.assertEqual(
+            columns,
+            {
+                "id", "decision_id", "tenant_id", "user_id", "character_id",
+                "created_at", "read_at", "dismissed_at", "snoozed_until",
+                "state",
+            },
+        )
+        indexes = {
+            row[1]
+            for row in repo._connection.execute("PRAGMA index_list(inbox_items)")
+        }
+        self.assertIn("idx_inbox_items_user", indexes)
+        self.assertEqual(repo.pending_migrations(), [])
+        self.assertTrue(any("inbox_items" in sql for sql in POSTGRES_SCHEMA))
+
+
 class RepositoryContract:
     def make_repo(self):
         raise NotImplementedError
@@ -1806,6 +1833,52 @@ class RepositoryContract:
         self.assertTrue(self.repo.acquire_lease("tick", "dev-2", 10.0, now=115.0))
 
 
+    # ------------------------------------------------------------------ inbox
+    def inbox_row(self, decision_id, **fields):
+        row = {
+            "decision_id": decision_id,
+            "tenant_id": "t1",
+            "user_id": "u1",
+            "character_id": "c1",
+            "created_at": 1000.0,
+        }
+        row.update(fields)
+        return self.repo.save_inbox_item(row)
+
+    def test_inbox_is_tenant_and_user_scoped(self):
+        item = self.inbox_row("dec_1")
+        self.assertEqual(
+            self.repo.list_inbox_items(tenant_id="t2", user_id="u1"), []
+        )
+        self.assertEqual(
+            self.repo.list_inbox_items(tenant_id="t1", user_id="u2"), []
+        )
+        self.assertIsNone(self.repo.get_inbox_item(item["id"], tenant_id="t2"))
+        self.assertIsNone(self.repo.get_inbox_item(item["id"], user_id="u2"))
+        self.assertIsNotNone(
+            self.repo.get_inbox_item(item["id"], tenant_id="t1", user_id="u1")
+        )
+
+    def test_inbox_dedupes_a_redelivered_decision(self):
+        first = self.inbox_row("dec_1")
+        again = self.inbox_row("dec_1", character_id="c2", created_at=2000.0)
+        self.assertEqual(again["id"], first["id"])
+        self.assertEqual(again["character_id"], "c2")
+        self.assertEqual(again["created_at"], 1000.0)
+        self.assertEqual(
+            len(self.repo.list_inbox_items(tenant_id="t1", user_id="u1")), 1
+        )
+
+    def test_inbox_rejects_an_unknown_state(self):
+        with self.assertRaises(ValueError):
+            self.inbox_row("dec_bad", state="archived")
+        with self.assertRaises(ValueError):
+            self.inbox_row("dec_missing", user_id="")
+        self.assertEqual(
+            self.repo.list_inbox_items(tenant_id="t1", user_id="u1"), []
+        )
+
+
 class ShareContract:
     """The share API, asserted for every adapter that claims to store it.
 
@@ -3318,7 +3391,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "multi-character scenes"),
+            (migrations.SCHEMA_VERSION, "proactive inbox items"),
         )
         feature_flags = next(
             item for item in migrations.STEPS if item.name == "feature flag overrides"
@@ -3331,6 +3404,10 @@ class LoreEntriesMigrationTests(unittest.TestCase):
             "proactive_deliveries",
             migrations.POSTGRES_MIGRATION_STEPS[26][0],
         )
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[27]), 2)
+        self.assertIn("scenes", migrations.POSTGRES_MIGRATION_STEPS[27][1])
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[28]), 2)
+        self.assertIn("inbox_items", migrations.POSTGRES_MIGRATION_STEPS[28][0])
         embeddings = next(
             item
             for item in migrations.STEPS
