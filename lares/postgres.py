@@ -3088,6 +3088,12 @@ class PostgresRepository(SqliteRepository):
                 "left(stream_frames.turn_id, length(c.id) + 1) = c.id || ':')",
                 (user_id,),
             ),
+            (
+                "scenes",
+                "DELETE FROM scenes WHERE conversation_id IN "
+                "(SELECT id FROM conversations WHERE user_id = %s)",
+                (user_id,),
+            ),
             ("conversations", "DELETE FROM conversations WHERE user_id = %s", (user_id,)),
             (
                 "shares",
