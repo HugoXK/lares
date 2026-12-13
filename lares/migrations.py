@@ -937,6 +937,73 @@ POSTGRES_V31_PERSONA = (
     "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS persona_version_id TEXT",
 )
 
+# P26a (#29): the three relationship dimensions are bounded floats with a
+# neutral value at 0.0. The event log is append-only and unique per
+# (character, user, source turn), so a replayed turn cannot double-apply.
+MIGRATION_V33_RELATIONSHIP = """
+CREATE TABLE IF NOT EXISTS relationship_events (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    delta_json TEXT NOT NULL,
+    source_turn INTEGER NOT NULL,
+    conversation_id TEXT,
+    created_at REAL NOT NULL
+);
+DROP INDEX IF EXISTS idx_relationship_events_turn;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relationship_events_turn
+    ON relationship_events(character_id, user_id, conversation_id, source_turn);
+"""
+POSTGRES_V33_RELATIONSHIP = (
+    "ALTER TABLE relationships ADD COLUMN IF NOT EXISTS trust "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+    "ALTER TABLE relationships ADD COLUMN IF NOT EXISTS intimacy "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+    "ALTER TABLE relationships ADD COLUMN IF NOT EXISTS tension "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+    "ALTER TABLE relationships ADD COLUMN IF NOT EXISTS updated_at "
+    "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+    "UPDATE relationships SET updated_at = COALESCE(last_interaction_at, 0.0) "
+    "WHERE updated_at = 0.0",
+    "ALTER TABLE relationship_events ADD COLUMN IF NOT EXISTS conversation_id TEXT",
+    "CREATE TABLE IF NOT EXISTS relationship_events ("
+    "id TEXT PRIMARY KEY, character_id TEXT NOT NULL, user_id TEXT NOT NULL, "
+    "type TEXT NOT NULL, delta_json TEXT NOT NULL, "
+    "source_turn INTEGER NOT NULL, conversation_id TEXT, "
+    "created_at DOUBLE PRECISION NOT NULL)",
+    "DROP INDEX IF EXISTS idx_relationship_events_turn",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_relationship_events_turn "
+    "ON relationship_events(character_id, user_id, conversation_id, source_turn)",
+)
+
+
+def _sqlite_up_v33(conn: SqliteMigrationConnection) -> None:
+    columns = _sqlite_columns(conn, "relationships")
+    for column in ("trust", "intimacy", "tension", "updated_at"):
+        if column not in columns:
+            conn.execute(
+                f"ALTER TABLE relationships ADD COLUMN {column} "
+                "REAL NOT NULL DEFAULT 0.0"
+            )
+    # The backfill only touches rows the upgrade has not stamped: a row whose
+    # last_interaction_at is NULL keeps 0.0, and an already-written updated_at
+    # is left alone (#29 review).
+    conn.execute(
+        "UPDATE relationships SET updated_at = COALESCE(last_interaction_at, 0.0) "
+        "WHERE updated_at = 0.0"
+    )
+    # A database created from a baseline that predates #29 already has
+    # ``relationship_events`` without ``conversation_id``; SQLite has no
+    # ``ADD COLUMN IF NOT EXISTS``, so the column is added only when it is
+    # missing. The step then drops the old three-column index and rebuilds the
+    # four-column one, which would otherwise fail on the missing column.
+    events = _sqlite_columns(conn, "relationship_events")
+    if events and "conversation_id" not in events:
+        conn.execute("ALTER TABLE relationship_events ADD COLUMN conversation_id TEXT")
+    conn.executescript(MIGRATION_V33_RELATIONSHIP)
+
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1879,7 +1946,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2078,6 +2145,13 @@ STEPS: Tuple[Migration, ...] = (
         "world facts and character knowledge",
         (MIGRATION_V32_WORLD,),
         POSTGRES_V32_WORLD,
+    ),
+    Migration(
+        33,
+        "relationship state and append-only events",
+        (MIGRATION_V33_RELATIONSHIP,),
+        POSTGRES_V33_RELATIONSHIP,
+        sqlite_up=_sqlite_up_v33,
     ),
 )
 

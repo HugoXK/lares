@@ -205,10 +205,10 @@ class SchemaVersionTests(unittest.TestCase):
             # #235 bumped the ladder to v10, #20 to v12, #7 P05a-2 to v13,
             # #397 to v17, #31 to v18, #3 to v21, #7 P05a-4 to v22, #508 to
             # v23, #67 to v24, #623 to v25, #712 to v26, #714 to v27,
-            # #710 to v28 and #55 to v29, #34 to v30, #28 to v31 and #30 to
-            # v32; keep the pin exact so a later step must extend it
-            # deliberately, and keep checked.
-            self.assertEqual(SCHEMA_VERSION, 32)
+            # #710 to v28 and #55 to v29, #34 to v30, #28 to v31, #30 to
+            # v32 and #29 to v33; keep the pin exact so a later step must
+            # extend it deliberately, and keep this checked.
+            self.assertEqual(SCHEMA_VERSION, 33)
             self.assertEqual(repo.schema_version(), SCHEMA_VERSION)
             names = {
                 row["name"]

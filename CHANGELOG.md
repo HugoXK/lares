@@ -5,6 +5,13 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Relationships remember how they move (#715)**: the relationship row carries
+  `trust`, `intimacy`, `tension`, `updated_at`, and an event log keyed by
+  `(character, user, conversation, source_turn)`. `apply_event` clamps each
+  dimension to `[0, 1]`, stamps `updated_at` on the same commit that writes the
+  event, and treats a replayed turn as a replay *inside its conversation* - two
+  conversations of one pair no longer collide at turn 3. The DSAR export hands
+  `delta` as an object instead of one JSON document nested in another.
 - **A database failure cannot lose an outbox event (#65)**: `FaultyRepository`
   injects a seeded failure into `claim_outbox_events` or
   `complete_outbox_event`, and `db_failure_no_lost_event` asserts the row is

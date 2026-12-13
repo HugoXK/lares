@@ -129,8 +129,13 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[31]["checksum"],
             "6146b277bec84904f21f888cd0beffd0096a202189eaf392eb94ed94aa363e9f",
         )
+        # v33 (#29): relationship dimensions and the append-only event log.
+        self.assertEqual(
+            rows[32]["checksum"],
+            "adeb44bfdca5b480ad7abe82852d3e79ea3f7964ce01828caa67a1ec7f3f8869",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 32)
+        self.assertEqual(SCHEMA_VERSION, 33)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

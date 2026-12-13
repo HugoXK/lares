@@ -26,6 +26,8 @@ ERASE_COVERED: Dict[str, str] = {
     # the conversation ids it removes.
     "scenes": "scenes",
     "relationships": "relationships",
+    # #29: one erase counter covers the state row and its deltas.
+    "relationship_events": "relationships",
     "transactions": "transactions",
     "moderation_logs": "moderation",
     "blocks": "blocks",
@@ -157,6 +159,8 @@ EXPORT_SECTIONS: Dict[str, str] = {
     "memories": "memories",
     "conversations": "conversations",
     "relationships": "relationships",
+    # #29: events are returned inside the relationship they belong to.
+    "relationship_events": "relationships",
     "transactions": "transactions",
     "moderation_logs": "moderation",
     "events": "events",
