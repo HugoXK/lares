@@ -165,7 +165,7 @@ Send a message
 
 - `conversationId` in `path` (required)
 
-**Responses**: `200`, `403`, `402`
+**Responses**: `200`, `403`, `402`, `422`
 
 ## POST /v1/conversations/{conversationId}/regenerate
 
@@ -175,7 +175,7 @@ Regenerate the last assistant reply
 
 - `conversationId` in `path` (required)
 
-**Responses**: `200`, `402`
+**Responses**: `200`, `402`, `422`
 
 ## POST /v1/conversations/{conversationId}/branch
 
