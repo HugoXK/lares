@@ -1,6 +1,16 @@
 import unittest
 
-from lares.persona import PersonaSpec, score_reply
+from lares.persona import (
+    BASELINE_REPLIES,
+    STYLE_FEATURES,
+    DriftTracker,
+    PersonaSpec,
+    load_drift,
+    record_drift_reply,
+    score_reply,
+    style_features,
+)
+from lares.repository import InMemoryRepository
 
 CARD = {
     "spec": {
@@ -142,6 +152,100 @@ class PersonaTests(unittest.TestCase):
                     ),
                     result["reasons"],
                 )
+
+
+class DriftTests(unittest.TestCase):
+    TERSE = "Yes. Fine. Okay."
+    FORMAL = (
+        "Furthermore, I believe that the proposal requires careful consideration. "
+        "Therefore, we should proceed deliberately. Regarding the schedule, "
+        "please confirm."
+    )
+    STABLE = "Aurelia smiles. Short. Warm."
+
+    @staticmethod
+    def _observe(tracker, text, times=1):
+        for _ in range(times):
+            tracker.observe(text)
+
+    def test_style_features_are_deterministic(self):
+        text = "Aurelia smiles. Short. Warm."
+        self.assertEqual(style_features(text), style_features(text))
+        self.assertEqual(tuple(style_features(text)), STYLE_FEATURES)
+        self.assertEqual(len(style_features(text)), 6)
+
+    def test_cjk_reply_yields_features(self):
+        text = "\u6211\u53ea\u662f\u4e00\u4e2a AI \u52a9\u624b\u3002\u4eca\u5929\u5f88\u5b89\u9759\u3002"
+        features = style_features(text)
+        self.assertEqual(len(features), 6)
+        self.assertGreater(features["sentence_length"], 1.0)
+        self.assertEqual(features, style_features(text))
+
+    def test_baseline_is_persisted_per_character(self):
+        repo = InMemoryRepository()
+        self.addCleanup(repo.close)
+        for cid, created in (("chr_demo", 1.0), ("chr_other", 2.0)):
+            repo.save_character({"id": cid, "name": cid, "card": {"name": cid},
+                                 "created_at": created, "tenant_id": "t"})
+        character = repo.get_character("chr_demo", tenant_id="t")
+        for _ in range(BASELINE_REPLIES):
+            self.assertTrue(record_drift_reply(character["card"], self.TERSE))
+        repo.save_character(character)
+        tracker = load_drift(repo.get_character("chr_demo", tenant_id="t")["card"])
+        self.assertEqual(tracker.baseline_count, BASELINE_REPLIES)
+        self.assertEqual(tracker.mean["sentence_length"], 1.0)
+        other = repo.get_character("chr_other", tenant_id="t")
+        self.assertEqual(load_drift(other["card"]).baseline_count, 0)
+
+    def test_ewma_alarm_fires_past_threshold(self):
+        tracker = DriftTracker()
+        self._observe(tracker, self.TERSE, BASELINE_REPLIES)
+        self.assertFalse(tracker.alarm)
+        tracker.observe(self.FORMAL)
+        self.assertTrue(tracker.alarm)
+        self.assertGreaterEqual(abs(tracker.ewma), tracker.threshold)
+
+        stable = DriftTracker()
+        self._observe(stable, self.STABLE, 30)
+        self.assertFalse(stable.alarm)
+        self.assertEqual(stable.ewma, 0.0)
+
+    def test_alarm_clears_by_hysteresis(self):
+        tracker = DriftTracker(threshold=1.0)
+        self._observe(tracker, self.TERSE, BASELINE_REPLIES)
+        tracker.observe(self.FORMAL)
+        self.assertTrue(tracker.alarm)
+
+        self._observe(tracker, self.TERSE, 5)
+        self.assertTrue(tracker.alarm)
+        self.assertGreater(abs(tracker.ewma), tracker.threshold * tracker.clear_ratio)
+
+        tracker.observe(self.TERSE)
+        self.assertFalse(tracker.alarm)
+        self.assertLessEqual(abs(tracker.ewma), tracker.threshold * tracker.clear_ratio)
+
+    def test_empty_reply_records_no_sample(self):
+        card = {}
+        self.assertFalse(record_drift_reply(card, "   "))
+        self.assertNotIn("persona_drift", card)
+
+        tracker = DriftTracker()
+        self._observe(tracker, self.TERSE, BASELINE_REPLIES)
+        before = tracker.to_dict()
+        self.assertFalse(tracker.observe(""))
+        self.assertEqual(tracker.to_dict(), before)
+
+    def test_drifting_fixture_raises_alarm_and_stable_fixture_does_not(self):
+        drifting = DriftTracker()
+        for reply in [self.TERSE] * BASELINE_REPLIES + [self.FORMAL] * 25:
+            drifting.observe(reply)
+        self.assertTrue(drifting.alarm)
+        self.assertGreater(drifting.ewma, drifting.threshold)
+
+        stable = DriftTracker()
+        for reply in [self.STABLE] * 30:
+            stable.observe(reply)
+        self.assertFalse(stable.alarm)
 
 
 if __name__ == "__main__":

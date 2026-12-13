@@ -8,6 +8,9 @@ before an LLM judge is added.
 
 from __future__ import annotations
 
+import math
+import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -291,3 +294,232 @@ def score_reply(
 
     score = max(0, min(100, score))
     return {"score": score, "reasons": reasons, "pass": score >= 70}
+
+
+# --------------------------------------------------------------------- drift
+#
+# P23a (#26): deterministic reply-style features plus a per-character baseline
+# and an EWMA drift alarm. No model call is made on this path, so an operator
+# can run it on every reply and compare two runs byte for byte.
+
+STYLE_FEATURES: Tuple[str, ...] = (
+    "sentence_length",
+    "lexical_diversity",
+    "emoji_tics_rate",
+    "formality",
+    "pronoun_style",
+    "signature_ngram",
+)
+BASELINE_REPLIES = 5
+DRIFT_ALPHA = 0.4
+DRIFT_THRESHOLD = 2.0
+DRIFT_CLEAR_RATIO = 0.5
+DRIFT_MIN_STD = 0.05
+
+_WORD_RE = re.compile(r"[a-z0-9']+")
+_CJK_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_SENTENCE_RE = re.compile(r"[.!?\u3002\uff01\uff1f\u2026\n]+")
+_EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]")
+_FORMAL = (
+    "therefore", "however", "furthermore", "regarding", "please", "sincerely",
+    "\u60a8", "\u8bf7", "\u5c0a\u656c", "\u611f\u8c22", "\u56e0\u6b64", "\u800c\u4e14",
+)
+_INFORMAL = (
+    "gonna", "wanna", "yeah", "lol", "omg", "haha",
+    "\u54c8\u54c8", "\u5566", "\u5440", "\u54b1", "\u4ffa",
+)
+_FIRST_PERSON = ("i", "me", "my", "mine", "myself", "\u6211", "\u4ffa", "\u54b1")
+_SECOND_PERSON = ("you", "your", "yours", "yourself", "\u4f60", "\u60a8")
+_TICS = ("...", "~", "!!", "\u54c8\u54c8", "haha")
+
+
+def _tokens(text: str) -> List[str]:
+    lowered = text.lower()
+    return _WORD_RE.findall(lowered) + _CJK_RE.findall(text)
+
+
+def _count_any(text: str, needles: Sequence[str]) -> int:
+    lowered = text.lower()
+    words = Counter(_WORD_RE.findall(lowered))
+    return sum(lowered.count(n) if _CJK_RE.search(n) else words.get(n, 0) for n in needles)
+
+
+def style_features(text: str) -> Dict[str, float]:
+    """Return the six deterministic style scalars for one reply.
+
+    CJK has no spaces, so each CJK character is a token and CJK punctuation
+    splits sentences. The same keys and the same count are returned for every
+    language; an empty reply yields zeros rather than a partial map.
+    """
+
+    text = text or ""
+    tokens = _tokens(text)
+    sentences = [part.strip() for part in _SENTENCE_RE.split(text) if part.strip()]
+    count = len(tokens)
+    sentences = sentences or [text.strip()] if text.strip() else []
+
+    diversity = len(set(tokens)) / count if count else 0.0
+    emoji_tics = sum(text.count(t) for t in _TICS) + len(_EMOJI_RE.findall(text))
+    formal = _count_any(text, _FORMAL)
+    informal = _count_any(text, _INFORMAL)
+    first = _count_any(text, _FIRST_PERSON)
+    second = _count_any(text, _SECOND_PERSON)
+    trigrams = [tuple(tokens[index:index + 3]) for index in range(count - 2)]
+    repeated = Counter(trigrams)
+    ngram = sum(
+        value for value in repeated.values() if value > 1
+    ) / len(trigrams) if trigrams else 0.0
+
+    values = {
+        "sentence_length": count / len(sentences) if sentences else 0.0,
+        "lexical_diversity": diversity,
+        "emoji_tics_rate": emoji_tics / count if count else 0.0,
+        "formality": (formal + 1.0) / (formal + informal + 2.0),
+        "pronoun_style": (first + 1.0) / (first + second + 2.0),
+        "signature_ngram": ngram,
+    }
+    return {name: round(float(values[name]), 6) for name in STYLE_FEATURES}
+
+
+def _zero_map(default: float = 0.0) -> Dict[str, float]:
+    return {name: default for name in STYLE_FEATURES}
+
+
+def _equal_weights() -> Dict[str, float]:
+    return {name: 1.0 / len(STYLE_FEATURES) for name in STYLE_FEATURES}
+
+
+@dataclass
+class DriftTracker:
+    """A per-character baseline and the EWMA of per-feature z-scores."""
+
+    baseline_size: int = BASELINE_REPLIES
+    baseline_count: int = 0
+    mean: Dict[str, float] = field(default_factory=_zero_map)
+    m2: Dict[str, float] = field(default_factory=_zero_map)
+    std: Dict[str, float] = field(default_factory=_zero_map)
+    weights: Dict[str, float] = field(default_factory=_equal_weights)
+    alpha: float = DRIFT_ALPHA
+    threshold: float = DRIFT_THRESHOLD
+    clear_ratio: float = DRIFT_CLEAR_RATIO
+    samples: int = 0
+    ewma: float = 0.0
+    alarm: bool = False
+    last: Dict[str, float] = field(default_factory=_zero_map)
+    last_z: Dict[str, float] = field(default_factory=_zero_map)
+
+    def observe(self, text: str) -> bool:
+        """Update once for one reply; return ``False`` when nothing was stored."""
+
+        if not (text or "").strip():
+            return False
+        features = style_features(text)
+        self.last = features
+
+        if self.baseline_count < self.baseline_size:
+            self.baseline_count += 1
+            for name in STYLE_FEATURES:
+                delta = features[name] - self.mean[name]
+                self.mean[name] += delta / self.baseline_count
+                self.m2[name] += delta * (features[name] - self.mean[name])
+            if self.baseline_count == self.baseline_size:
+                for name in STYLE_FEATURES:
+                    variance = self.m2[name] / self.baseline_count
+                    self.std[name] = max(DRIFT_MIN_STD, math.sqrt(max(0.0, variance)))
+            self.last_z = _zero_map()
+            return True
+
+        if not any(self.std.values()):
+            for name in STYLE_FEATURES:
+                self.std[name] = DRIFT_MIN_STD
+        self.last_z = {
+            name: (features[name] - self.mean[name])
+            / max(self.std[name], DRIFT_MIN_STD)
+            for name in STYLE_FEATURES
+        }
+        score = sum(self.weights[name] * self.last_z[name] for name in STYLE_FEATURES)
+        self.ewma = self.alpha * score + (1.0 - self.alpha) * self.ewma
+        self.samples += 1
+        if abs(self.ewma) >= self.threshold:
+            self.alarm = True
+        elif self.alarm and abs(self.ewma) <= self.threshold * self.clear_ratio:
+            self.alarm = False
+        return True
+
+    def report(self) -> Dict[str, Any]:
+        return {
+            "samples": self.samples,
+            "baseline_count": self.baseline_count,
+            "baseline": dict(self.mean),
+            "features": dict(self.last),
+            "z": dict(self.last_z),
+            "ewma": round(self.ewma, 6),
+            "alarm": self.alarm,
+            "threshold": self.threshold,
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "version": 1,
+            "baseline_size": int(self.baseline_size),
+            "baseline_count": int(self.baseline_count),
+            "mean": dict(self.mean),
+            "m2": dict(self.m2),
+            "std": dict(self.std),
+            "weights": dict(self.weights),
+            "alpha": float(self.alpha),
+            "threshold": float(self.threshold),
+            "clear_ratio": float(self.clear_ratio),
+            "samples": int(self.samples),
+            "ewma": float(self.ewma),
+            "alarm": bool(self.alarm),
+            "last": dict(self.last),
+            "last_z": dict(self.last_z),
+        }
+
+    @classmethod
+    def from_dict(cls, state: Dict[str, Any]) -> "DriftTracker":
+        tracker = cls()
+        if not isinstance(state, dict):
+            return tracker
+        tracker.baseline_size = max(1, int(state.get("baseline_size") or BASELINE_REPLIES))
+        tracker.baseline_count = max(0, int(state.get("baseline_count") or 0))
+        tracker.samples = max(0, int(state.get("samples") or 0))
+        tracker.ewma = float(state.get("ewma") or 0.0)
+        tracker.alarm = bool(state.get("alarm"))
+        tracker.alpha = float(state.get("alpha") or DRIFT_ALPHA)
+        tracker.threshold = float(state.get("threshold") or DRIFT_THRESHOLD)
+        tracker.clear_ratio = float(state.get("clear_ratio") or DRIFT_CLEAR_RATIO)
+        for name, target in (
+            ("mean", tracker.mean), ("m2", tracker.m2), ("std", tracker.std),
+            ("weights", tracker.weights), ("last", tracker.last),
+            ("last_z", tracker.last_z),
+        ):
+            source = state.get(name)
+            if isinstance(source, dict):
+                for feature in STYLE_FEATURES:
+                    if feature in source:
+                        target[feature] = float(source[feature])
+        return tracker
+
+
+def load_drift(card: Dict[str, Any]) -> DriftTracker:
+    """Read the tracker a character card persists under ``persona_drift``."""
+
+    state = card.get("persona_drift") if isinstance(card, dict) else None
+    return DriftTracker.from_dict(state if isinstance(state, dict) else {})
+
+
+def record_drift_reply(card: Dict[str, Any], reply: str) -> bool:
+    """Observe one reply and persist the tracker back into the card.
+
+    ``False`` means the reply was empty or unparsable: no sample is recorded
+    and the previous state is left untouched, so one bad turn cannot poison
+    the baseline or the alarm.
+    """
+
+    tracker = load_drift(card)
+    if not tracker.observe(reply):
+        return False
+    card["persona_drift"] = tracker.to_dict()
+    return True
