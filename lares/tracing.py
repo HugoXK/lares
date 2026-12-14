@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .otlp import should_export, should_sample
+from .pii import redact as redact_pii
 from .promptguard import redact_canaries
 
 TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -196,6 +197,11 @@ def redact_text(value: str) -> str:
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
     text = _EMAIL_RE.sub("[email]", text)
     text = _PHONE_RE.sub("[number]", text)
+    # The ad-hoc rules above predate the policy. Keep their tokens for
+    # compatibility, then run the versioned detector for the classes they do
+    # not cover (card, government id, IBAN) and let the trace surface keep the
+    # last four characters.
+    text = redact_pii(text, "traces")[0]
     for pattern in _EXTRA_REDACTIONS:
         text = pattern.sub("[redacted]", text)
     return text
@@ -230,6 +236,11 @@ def redact_identifier(value: str) -> str:
     text = _API_KEY_RE.sub("[redacted-key]", text)
     text = _AWS_KEY_RE.sub("[redacted-key]", text)
     text = _EMAIL_RE.sub("[email]", text)
+    # The new classes are not phone-shaped: a gov id, a card and an IBAN all
+    # match their own rules, so running the policy here costs an opaque handle
+    # nothing and stops ``{"card_id": "4111 1111 1111 1111"}`` from being
+    # stored raw under the natural key spelling (#48, CR at 9701b989).
+    text = redact_pii(text, "traces", exclude=("phone",))[0]
     # Operator/tenant patterns apply to identifiers too: an id can carry a
     # national id or card fragment, and skipping the configured rules here
     # silently exported it. The one rule still skipped is the phone matcher,
