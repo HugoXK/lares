@@ -5,6 +5,101 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A database failure cannot lose an outbox event (#65)**: `FaultyRepository`
+  injects a seeded failure into `claim_outbox_events` or
+  `complete_outbox_event`, and `db_failure_no_lost_event` asserts the row is
+  still pending after the failure and the retry delivers it exactly once. The
+  broken twin marks the leased row published without running the handler, so the
+  drill goes red on a lost event instead of passing vacuously. Like the model
+  drill, it refuses to build without `LARES_CHAOS=1`.
+
+- **A branch belongs to its owner (#621)**: `fork` and `rollback` now filter
+  by `meta.user_id`, so one person's rollback or branch no longer tombstones or
+  copies another person's memories on the shared `main` branch.
+  `rollback_conversation` also scopes `main` to the messages it removes, so a
+  rollback of conversation A leaves conversation B of the same owner intact;
+  a forked child branch keeps the turn-only rule. ADR 0016 records why `main`
+  stays the branch id and what readers see.
+- **Memory provenance stops publishing a field it cannot fill (#536)**:
+  `GET /v1/memories/{id}/provenance` and `lares memory why` no longer carry
+  `fixture_digest`; no writer ever stamped it, so it was always null. The
+  OpenAPI description and generated references now match the response.
+- **Proactive scheduling is timezone- and DST-correct (#36)**: `lares schedule
+  --timezone America/New_York` resolves quiet hours with `zoneinfo`, and an IANA
+  zone wins over the legacy `--tz-offset`. A host without system tzdata falls
+  back to the fixed offset and reports `timezone_source="offset-fallback"`
+  instead of raising. In timezone mode a tick is idempotent per conversation
+  and local window, and a SHA-256 jitter inside the first five minutes of the
+  window keeps two replicas on one send instant. Without a timezone the
+  existing fixed-offset path is unchanged.
+
+- **Single-writer mode is explicit, and the counters admit it (#625)**: `/ready`
+  now reports `LARES_MODE` honestly. `single-writer` stays the default and is
+  `ok`; `distributed` is `ok` only on an adapter another process can reach
+  (SQLite with a file path, or Postgres) and stays `degraded` on the in-memory
+  adapter instead of claiming replay and leases are unimplemented. Prometheus
+  gains `lares_idempotency_replays_total` and
+  `lares_idempotency_conflicts_total`, so a reused key answered from cache is
+  distinguishable from a `409`.
+- **Retrieval can rerank its fused head (#624)**: `LARES_RERANK=lexical` adds
+  a bounded second pass over the top 20 fused candidates with a 0.25s budget.
+  The shipped reranker is deterministic and zero-cost (term coverage, CJK
+  bigrams, exact phrase), and the port is the same one an LLM reranker plugs
+  into. A provider error, timeout, wrong-length answer or non-finite score
+  restores the fusion order and records `rerank.status: fallback` with the
+  reason, so a failed rerank can cost latency but never a result. Each
+  candidate carries a self-contained receipt with score, rank and batch
+  `cost_micros`; leaving `LARES_RERANK` unset keeps the old payload (`null`).
+- **The Postgres outbox is on the checksummed ladder (#3)**: the `outbox`,
+  `idx_outbox_pending` and `outbox_consumers` objects are created by Postgres
+  migration v8 instead of the flat v1 baseline, so `schema_migrations` records
+  the step and `lares db check` reports its checksum. The SQL is the same
+  idempotent `CREATE TABLE IF NOT EXISTS` text; a database built by the old
+  baseline adopts v8 on the next open only after the step's post-check proves
+  both tables exist, and no data is rewritten.
+- **Pending memory-tool approvals are durable (#55)**: schema v29 adds
+  `memory_approvals`, erased with its subject; resolution follows in a stacked
+  slice.
+- **A reply cannot be silently truncated any more (#681)**: the output budget
+  is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
+  and is passed to the primary and fallback providers. Both call paths check
+  the provider's terminal `finish_reason`: `length` raises `model_truncated`,
+  a stream that ends without `[DONE]`/a terminal reason raises
+  `stream_incomplete`, and a provider `content_filter` raises `model_filtered`.
+  The partial text is still streamed and billed, but the turn is no longer
+  stored as complete. A deterministic cut is not retried.
+
+- **A damaged ledger `seq` is a gap, never a crash (#604)**: verification now
+  accepts only an actual integer. A float (`2.7`) is no longer truncated to
+  `2` and misreported as `hash_mismatch`, and `1e400` (JSON `inf`) no longer
+  raises `OverflowError` out of `_seq_or_none`; both report `gap` with
+  `seq: None` and leave the row count unchanged.
+- **Cache counters are an audit command (#620)**: `lares audit cache
+  [--tenant T] [--json]` prints each layer's hits, misses, evictions, size and
+  TTL plus the tenant's retrieval epoch. `cache_report` is text-free and reads
+  only counters; an empty cache is exit `0`. Counters are process-local, so the
+  CLI reports its own fresh cache rather than another process's.
+- **Turn traces cascade on conversation delete (ADR 0017, #603)**: the decision
+  is recorded, not implemented yet. A `turn_traces.conversation_id` foreign key
+  with `ON DELETE CASCADE` makes the erase's conversation delete the single
+  cascade point, closing the cross-connection residue that could commit a trace
+  between the sweep and the delete.
+- **Retrieval has a recall gate (#623)**: `make bench-recall` scores the
+  retrieval path against a checked-in world of human-labelled neighbours and
+  reports `recall@k`, p50/p95 latency, and the candidates scanned. The target
+  exits non-zero on a recall drop beyond `0.02`, a p95 above `250ms`, or extra
+  scanning; the fixture digest refuses a stale baseline after a label edit. The
+  fixture is deterministic (hash embedder, frozen instant), so the score
+  measures retrieval, not the machine. **The gate is not wired into
+  `.github/workflows/ci.yml` or `nightly.yml` yet** — adding a check that can
+  turn every pull request red is an Owner-side direct commit, so nothing on
+  `main` runs it automatically today; run it by hand or through `make ci`.
+- **Consent can be granted and withdrawn from the CLI (#617)**: `lares memory
+  shares {list,grant,revoke}` creates and removes a `memory_shares` grant for a
+  character in the caller's tenant. The service methods refuse to grant over
+  another subject's relic (403) and a foreign character (404); revoke is
+  idempotent and never deletes the source relic. A member only lists its own
+  subject; an operator may name another.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
@@ -35,6 +130,40 @@ record.
   row read, so a page cites at most 32 relics per assistant turn. The console
   does not request receipts yet, so a reload there shows no chips until the
   read path is wired.
+- **Trace prompt previews are sealed at rest (#622)**: `SealedTraces` seals
+  `turn_traces.prompt_preview` under the trace row's tenant on save and merge,
+  and opens it for `get`/`list` and the DSAR export. Merge stays inside the
+  adapter, so the sealed preview is copied whole and spans still merge by id.
+  Span attributes remain redacted structural data; encrypting `spans_json`
+  needs a merge-aware adapter seam and is tracked as a follow-up.
+
+- **Memory text is sealed at rest too (#622)**: `SealedMemories` seals
+  `memories.text` on save and update, and opens it in `get_memory` and
+  `list_memories`, under the tenant of the memory's character path (the rule
+  the adapters already use to attribute a row). It composes with the message
+  wrapper, so a turn round-trips through both and the stored column is a frame.
+- **Message text is sealed at rest (#622)**: with `LARES_AT_REST=seal` and
+  `LARES_CIPHER=aead`, `SealedMessages` wraps the repository, writes
+  `messages.text` through the AEAD adapter, and opens it on read for every
+  route including branch copies, rollback, and DSAR export. The field name is
+  bound inside the authenticated plaintext, pre-switch rows stay readable, a
+  tampered frame raises `CryptoError`, and `seal` refuses the framing adapter.
+  Coverage is visible in `lares_at_rest_writes_total` and
+  `lares_at_rest_opens_total{state="sealed|legacy"}`.
+
+- **AES-256-GCM behind the cipher port (#49/#622)**: `AesGcmCipher` seals with
+  the per-tenant key from `LARES_KEY_DIR`, a 96-bit random nonce, and
+  `tenant_id\0key_id` as associated data; the blob is self-describing
+  (`magic|version|key_id_len|key_id|nonce|ciphertext`). A copied (even under
+  identical key bytes and key id), re-keyed, or tampered blob raises
+  `CryptoError` rather than returning bytes, and each authentication failure
+  logs `security.cipher_auth_failed` and increments
+  `lares_cipher_auth_failed_total{operation="open"}`. It is selected explicitly
+  with `LARES_CIPHER=aead` and the optional `crypto` extra; a missing extra, or
+  `aead` without an existing `LARES_KEY_DIR`, fails at construction rather than
+  on the first `seal()`, and never downgrades to `DevCipher`. No `lares/`
+  module constructs the cipher yet, so at-rest wiring, rotation and
+  `keys check` remain follow-ups (P46b-2..4).
 - **Readiness names its dependencies (#61/#627)**: `/ready` now returns
   `ready`, `degraded`, or `not_ready` with per-check detail for the repository,
   tenant keyring, cipher mode, extraction queue, outbox backlog and deployment
@@ -47,6 +176,22 @@ record.
   `lares outbox --max-attempts`; an unparseable threshold degrades the row
   instead of returning a 500. Adds payload-free `outbox_backlog(now,
   max_attempts)` to the in-memory and SQL adapters.
+- **pgvector ANN indexes are built and rebuilt explicitly (#16/#623)**:
+  `lares db reindex --index` creates a per-dimension partial HNSW index
+  (`--index-kind ivfflat --index-lists N` selects IVFFlat) on Postgres when the
+  `vector` extension is installed. Creation is `CONCURRENTLY` and runs outside
+  the adapter lock; an invalid leftover index is dropped and rebuilt. The reader
+  casts to the same `vector(<dim>)`, so the planner can use it. SQLite and the
+  in-memory store keep the exact scan and report `mode: json`.
+
+- **A model swap invalidates reads and re-embeds on reindex (#16/#623)**:
+  retrieval, topic matching, and fork copy now read
+  `get_embeddings(..., model=<active provider>)`, and the maintenance backfill
+  treats a relic as missing until it has a row for the active model. The new
+  `lares db reindex [--tenant] [--batch] [--dry-run]` rebuilds exactly those
+  rows in bounded batches, keeps the previous model's rows for rollback, and
+  fails on a provider error rather than reporting a partial success.
+
 - **Embedding vectors are keyed by tenant and model (#16/#623)**: migration
   v25 rebuilds `memory_embeddings` under `(tenant_id, memory_id, model)`,
   deriving the tenant from the relic's character path. Every production reader passes the active model
@@ -54,6 +199,19 @@ record.
   the fork copy refuses to relabel, so two models neither overwrite nor silently
   compare. The Postgres adapter adds the tenant
   column and moves the primary key in place.
+- **An erase during `tools/call` leaves no exported trace (#592)**: a trace
+  with no `conversation_id` has no conversation row to hang the #582 guard on,
+  so the store sink now anchors it to `user_id`: it is refused when a
+  `dsar.erased` marker for that subject exists at or after the trace began.
+  The predicate travels inside the INSERT (`WHERE NOT EXISTS`), not in a read
+  taken beforehand, so an erase that commits between the check and the write
+  still refuses the row (#664); on Postgres the sink and the erase also hold
+  the same transaction-scoped advisory lock on the subject (see docs/OPERATIONS.md).
+  The collector always routes a conversation-less trace through that sink, so
+  MCP tool calls — and any future conversation-less caller — are covered
+  without a per-route check. A refused trace is counted as
+  `lares_trace_dropped_total{reason="user_erased"}`; a live tool call still
+  records its root and `tool.call` spans.
 - **A failing trace collector cannot mask the settle error (#593)**: the trace
   used to be finished in a `finally:` block whose own exception replaced the
   error the turn was reporting; `_finish_trace` now catches it and the turn
@@ -82,6 +240,7 @@ record.
   tenant id is typed twice. The data-tenant set comes from a new
   `Repository.list_data_tenants()` implemented in all adapters.
 - **SLO alerts are checked in and gated (#627)**: `ops/prometheus/lares.rules.yml` carries alerts for request latency/errors, retrieval, audit, queue age, dead letters, insecure cipher, and embedding failures. `tests/test_observability_assets.py` (and `scripts/check_observability.py`) fail when an expression references a metric the code never emits, when a histogram suffix is mistyped, when an alert lacks severity/`for`, or when its runbook section is missing from `docs/OPERATIONS.md`.
+- **SLO alerts and a dashboard are checked in and gated (#627)**: `ops/prometheus/lares.rules.yml` carries alerts for request latency/errors, retrieval, audit, queue age, dead letters, insecure cipher, and embedding failures. `ops/grafana/lares-overview.json` carries the matching request, error, retrieval, audit, TTFT, queue-age, and cipher panels. `tests/test_observability_assets.py` (and `scripts/check_observability.py`) fail when a panel target or expression references a metric the code never emits, when a histogram suffix is mistyped, when an alert lacks severity/`for`, or when its runbook section is missing from `docs/OPERATIONS.md`.
 
 - **Request, retrieval, and audit latency expose real p95s (#627)**: `Metrics.histogram` keeps cumulative buckets and renders `_bucket`/`_sum`/`_count`, so Prometheus can compute a quantile. `/v1/admin/audit` and memory retrieval are timed, requests carry a bounded route template plus a 4xx/5xx error counter, and the HTTP verb label is bounded to known verbs. The exposition also places `_sum`/`_count` before the label block for labeled summaries, which is the form Prometheus parses.
 - **Companion features get an opt-in adult gate and a regional child-safe
@@ -96,12 +255,32 @@ record.
   never opens another tenant's gate and the refusal is on that tenant's
   operator page. The versioned matrix now carries a per-region `teen_quiet`
   night window that `policy_for` hands to `Policy`, so a stricter market cannot
-  be narrowed by a request.
+  be narrowed by a request. The console renders an explicit AI-character notice
+  with a remembered acknowledgement and an `AI companion` badge; the server
+  gate never trusts that local acknowledgement.
 - **Crisis replies carry regional resources (#628)**: a self-harm turn is
   routed once to `support` or `imminent`; the fixed reply appends the region's
   helplines from `lares/policies/crisis_matrix.json` and falls back to the
   international directory rather than another market's number. The matrix is
   versioned, so a reply can be tied to the data that produced it.
+
+- **SSE replay frames persist in the store (#625)**: `stream_frames` stores
+  `<turn>-<seq>` frames keyed by `(tenant_id, turn_id, seq)`. This slice is
+  storage only: nothing writes or serves frames over HTTP yet, the read path
+  arrives with the replay window in P07c-1b, and there is no seq-0 marker row
+  holding a turn open after its frames age out. SQLite and Postgres run one
+  implementation; both clones inherit `prune_stream_frames`, which applies the
+  TTL and keeps the newest `keep` frames per `(tenant, turn)` regardless of gaps
+  in `seq`, and `drop_stream_frames` removes a conversation's rows on erase. A
+  frame's payload is capped at 256 KiB of UTF-8 bytes rather than characters,
+  and `seq` must be non-negative.
+
+- **SSE resume works across replicas (#625)**: `StreamReplay` writes every
+  frame to `stream_frames` and reads a local miss from it, so a client moved by
+  a load balancer gets the same frames or the same `stream_gap` from a replica
+  that never streamed the turn. A journal failure degrades to the local window
+  instead of failing a live stream. `lares_stream_resumes_total` and
+  `lares_stream_gaps_total` count both outcomes; erase drops the shared rows.
 
 - **Crypto-shredding deletes the key and records exactly one event (#49)**:
   `lares.tenant_keys.shred_tenant` stages `<tenant>.key` as
@@ -169,8 +348,11 @@ record.
   model call, and recorded as a `prompt_injection` decision with the score,
   labels, scorer version, and `decision_id`; the blocked user message is kept
   for the user's record but excluded from later history. Quoted fiction is
-  answered and logged as `quoted_exempt`. The canary critical event is the
-  remaining slice of the card.
+  answered and logged as `quoted_exempt`. Each turn also plants a
+  `new_canary()` marker in the system prompt; a marker found in a reply, a
+  streamed delta, a memory write, or a stored trace is replaced/dropped and
+  raises a `security.critical` event with a `canary_leak` decision, while logs
+  and trace previews redact markers as `[canary]`.
 - **Recalled memories are labelled untrusted data in the prompt (#44)**:
   `lares.promptguard.wrap_retrieved(kind, text)` puts each memory, lore, tool,
   web, or recall payload inside a typed
