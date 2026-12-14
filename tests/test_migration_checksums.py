@@ -142,7 +142,14 @@ class ChecksumMigrationTests(unittest.TestCase):
             "554247024aee9555e3f65e2f83b62dd2c3b6f2ccc22abc959deb0eb27b5d5cb2",
         )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 34)
+        # v35 (#47): the audit ledger chain, pinned by its own literal so
+        # appending it cannot hide behind the registry digest map.
+        self.assertEqual(
+            rows[34]["checksum"],
+            "a8eb0f651c8268599189964aa60788ab99e71804389e4f92d1084319852793e1",
+        )
+        self.assertEqual(len(rows), SCHEMA_VERSION)
+        self.assertEqual(SCHEMA_VERSION, 35)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

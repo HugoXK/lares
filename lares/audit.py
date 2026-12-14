@@ -21,8 +21,10 @@ in-memory repository cannot drift.
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import time
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from .decision import canonical_json
 
@@ -42,6 +44,21 @@ HASHED_FIELDS = (
     "created_at",
 )
 
+#: Caps that keep a row a record of identifiers instead of a second copy of user
+#: text. The table is immutable and exempt from subject erase
+#: (``lares/dsar.py``), so the exemption is only honest while the stored payload
+#: is ids and hashes: a free-text value could never be erased, and rewriting it
+#: would break every later hash.
+MAX_AUDIT_FIELD_CHARS = 200
+MAX_AUDIT_PAYLOAD_BYTES = 4096
+MAX_AUDIT_PAYLOAD_STRING = 256
+#: A stored string is a token, not a sentence: identifier-shaped means one run
+#: of id characters starting with a letter or digit. Digests, UUIDs, ISO
+#: timestamps and ``conv_<hex>`` ids all fit; prose (whitespace, commas, quotes,
+#: sentence punctuation) does not, which is what keeps a card number someone
+#: typed into a note out of a table that can never be erased.
+_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+@/=-]{0,199}\Z")
+
 REASON_HASH = "hash_mismatch"
 REASON_GAP = "gap"
 REASON_ORPHAN = "orphan"
@@ -51,6 +68,54 @@ def payload_json(payload: Mapping[str, Any]) -> str:
     """The stored form of a payload: canonical, so equal payloads hash equal."""
 
     return canonical_json(payload)
+
+
+def payload_problem(payload: Mapping[str, Any]) -> Optional[str]:
+    """Why ``payload`` cannot become a ledger row, or ``None`` when it can.
+
+    ``allow_nan=False`` rejects ``NaN``/``Infinity`` (bare tokens no non-Python
+    reader parses) and a non-serialisable value (an arbitrary object) instead of
+    storing ``NaN`` or a ``repr``. The walk that follows is the payload's
+    contract, not a style rule: the audit table is exempt from subject erase, so
+    a stored string is permanent, and only identifier- and hash-shaped values
+    belong there (#47 review F3).
+    """
+
+    if not all(isinstance(key, str) for key in payload):
+        return "payload keys must be strings"
+    try:
+        text = json.dumps(
+            dict(payload),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as error:
+        return "payload must be JSON with finite numbers (%s)" % error
+    size = len(text.encode("utf-8"))
+    if size > MAX_AUDIT_PAYLOAD_BYTES:
+        return "payload is %d bytes, cap is %d" % (size, MAX_AUDIT_PAYLOAD_BYTES)
+    pending: List[Any] = [payload]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            if len(value) > MAX_AUDIT_PAYLOAD_STRING:
+                return (
+                    "payload string of %d chars exceeds %d; a ledger row stores "
+                    "ids and hashes, not text"
+                    % (len(value), MAX_AUDIT_PAYLOAD_STRING)
+                )
+            if value and not _IDENTIFIER_SHAPE.match(value):
+                return (
+                    "payload string %r is prose, not an identifier or hash; a "
+                    "ledger row stores ids and hashes, not text" % value[:40]
+                )
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return None
 
 
 def hashed_document(entry: Mapping[str, Any]) -> Dict[str, Any]:
@@ -127,6 +192,7 @@ def verify_chain(
     *,
     anchors: Optional[Mapping[str, str]] = None,
     allow_truncated_head: bool = False,
+    allow_gaps: bool = False,
 ) -> Dict[str, Any]:
     """Verify a ledger range and name the first divergence.
 
@@ -135,6 +201,13 @@ def verify_chain(
     full history. ``allow_truncated_head`` is the looser form for the first row
     of a tenant in the range: trust its ``prev_hash`` as the anchor instead.
     Without either, a tenant's first row must point at :data:`GENESIS`.
+
+    ``seq`` is global, so a tenant-filtered export (``iter_audit(tenant_id=...)``)
+    always has holes where the other tenants' rows sit. ``allow_gaps=True``
+    permits those forward holes while still rejecting a ``seq`` that goes
+    backwards or repeats, and the tenant's own ``prev_hash`` links are checked
+    exactly as they are in a global range. A global export must leave it off:
+    there a hole is a deleted row.
 
     Divergences are checked in this order at each row: a missing, null, or
     non-integer ``seq`` is a ``gap``; a ``prev_hash`` that does not name the previous row is
@@ -179,7 +252,11 @@ def verify_chain(
 
         # A global sequence means a deleted row is a hole in every export that
         # spans it; check it before the per-tenant link so the reason is `gap`.
-        if previous_seq is not None and seq != previous_seq + 1:
+        # A tenant-filtered export has holes by construction, so `allow_gaps`
+        # admits a forward hole but never a repeated or backwards `seq`.
+        if previous_seq is not None and seq != previous_seq + 1 and (
+            not allow_gaps or seq <= previous_seq
+        ):
             result["ok"] = False
             result["first_divergence"] = _divergence(
                 seq, REASON_GAP, tenant_id,
