@@ -1,16 +1,24 @@
+import json
 import unittest
 
+from lares.app import ApiError
+from lares.errors import LaresError
 from lares.persona import (
     BASELINE_REPLIES,
+    CANON_RULE_TYPES,
     STYLE_FEATURES,
+    CanonConflict,
     DriftTracker,
     PersonaSpec,
+    compile_canon,
     load_drift,
     record_drift_reply,
     score_reply,
     style_features,
+    validate_reply,
 )
 from lares.repository import InMemoryRepository
+from lares.service import App
 
 CARD = {
     "spec": {
@@ -246,6 +254,243 @@ class DriftTests(unittest.TestCase):
         for reply in [self.STABLE] * 30:
             stable.observe(reply)
         self.assertFalse(stable.alarm)
+class CanonRuleTests(unittest.TestCase):
+    SPEC = {"canon": {
+        "must_mention": ["Aurelia"],
+        "must_not_contain": ["AI 助手"],
+        "attribute_equals": {"entity": "Aurelia", "field": "eyes", "value": "green"},
+        "relationship_allowed": {"a": "Aurelia", "b": "Bram", "type": "sibling"},
+        "timeline": {"before": "the duke dies", "after": "the siege begins"},
+        "custom": {"pattern": r"\bAI\b"},
+    }}
+
+    def test_each_rule_type_compiles(self):
+        rules = compile_canon(self.SPEC)
+        self.assertEqual([rule.type for rule in rules], list(CANON_RULE_TYPES))
+        cases = {"must_mention": "Hello there.",
+                 "must_not_contain": "I am an AI 助手.",
+                 # #25: the rule is gated on its entity, so the claim has to
+                 # name Aurelia before it can be judged.
+                 "attribute_equals": "Aurelia's eyes are blue.",
+                 "relationship_allowed": "Aurelia and Bram are enemies.",
+                 "timeline": "The siege begins after the duke dies.",
+                 "custom": "I am an AI."}
+        for rule_type, reply in cases.items():
+            with self.subTest(rule_type=rule_type):
+                found = [v for v in validate_reply(reply, {}, rules)
+                         if v["rule_id"].startswith(rule_type + ":")]
+                self.assertEqual(len(found), 1, (rule_type, found))
+                self.assertEqual(found[0]["severity"], "hard")
+                self.assertIn("explanation", found[0])
+
+    def test_compile_is_deterministic_per_spec(self):
+        first = compile_canon(self.SPEC)
+        self.assertEqual(first, compile_canon(self.SPEC))
+        self.assertEqual((first.rules_hash, len(first.rules_hash)),
+                         (compile_canon(self.SPEC).rules_hash, 16))
+        spec = PersonaSpec.from_card({"name": "A", "canon": self.SPEC["canon"]})
+        self.assertEqual(spec.rules_hash, first.rules_hash)
+
+    def test_validate_reports_every_violation(self):
+        rules = compile_canon({"canon": {"must_mention": ["Aurelia"],
+                                         "must_not_contain": ["AI"]}})
+        violations = validate_reply("I am an AI.", {}, rules)
+        self.assertEqual([v["rule_id"] for v in violations],
+                         ["must_mention:Aurelia", "must_not_contain:AI"])
+        self.assertEqual({v["severity"] for v in violations}, {"hard"})
+        self.assertEqual(violations[1]["evidence_span"]["text"], "AI")
+        self.assertEqual(validate_reply("Aurelia is here.", {}, rules), [])
+
+    def test_cjk_reply_is_validated(self):
+        rules = compile_canon({"canon": {"must_mention": ["Aurelia"],
+                                         "must_not_contain": ["AI 助手"]}})
+        violations = validate_reply("我只是一个 AI 助手。", {}, rules)
+        self.assertEqual([(v["rule_id"], v["severity"]) for v in violations],
+                         [("must_mention:Aurelia", "hard"),
+                          ("must_not_contain:AI 助手", "hard")])
+
+    def test_timeline_orders_a_capitalised_pair(self):
+        rules = compile_canon({"canon": {"timeline": {
+            "before": "the duke dies", "after": "the siege begins"}}})
+        # #25: presence is casefolded, so the order test has to be too; the
+        # raw `str.find` returned -1 and let a reversed order through.
+        reversed_reply = "The siege begins before the Duke dies."
+        found = validate_reply(reversed_reply, {}, rules)
+        self.assertEqual([v["rule_id"] for v in found],
+                         ["timeline:the duke dies<the siege begins"])
+        self.assertEqual(
+            validate_reply("The Duke dies before the siege begins.", {}, rules), []
+        )
+
+    def test_custom_accepts_a_bare_legacy_string(self):
+        rules = compile_canon({"canon": [r"custom: \bAI\b"]})
+        self.assertEqual([rule.rule_id for rule in rules], [r"custom:\bAI\b"])
+        self.assertEqual(len(validate_reply("I am an AI.", {}, rules)), 1)
+
+    def test_attribute_equals_only_judges_its_own_entity(self):
+        rules = compile_canon({"canon": {"attribute_equals":
+            {"entity": "Aurelia", "field": "eyes", "value": "green"}}})
+        self.assertEqual(validate_reply("Bram's eyes are blue.", {}, rules), [])
+        self.assertEqual(
+            len(validate_reply("Aurelia's eyes are blue.", {}, rules)), 1
+        )
+
+    def test_a_spec_that_cannot_compile_says_so_in_its_issues(self):
+        spec = PersonaSpec.from_card({"name": "Aurelia", "canon": {
+            "must_mention": ["Aurelia"], "must_not_contain": ["aurelia"]}})
+        issues = spec.validate()
+        self.assertTrue(
+            any("canon does not compile" in issue for issue in issues), issues
+        )
+
+    def test_conflicting_rules_are_rejected(self):
+        with self.assertRaises(CanonConflict) as caught:
+            compile_canon({"canon": {"must_mention": ["Aurelia"],
+                                     "must_not_contain": ["aurelia"]}})
+        self.assertIn("must_mention:Aurelia", str(caught.exception))
+        self.assertIn("must_not_contain:aurelia", str(caught.exception))
+
+
+class FixedGateway:
+    name = "fixed"
+
+    def __init__(self, reply):
+        self.reply_text = reply
+
+    def reply(self, spec, memories, user_text, history=()):
+        return self.reply_text
+
+
+class CanonDeliveryTests(unittest.TestCase):
+    def _app(self, reply, canon):
+        app = App(gateway=FixedGateway(reply))
+        self.addCleanup(app.repo.close)
+        character = app.create_character({"card": {
+            "name": "Aurelia", "system_prompt": "You are Aurelia.", "canon": canon}})
+        return app, app.create_conversation({"character_id": character["id"]})
+
+    def test_hard_violation_blocks_delivery(self):
+        app, conversation = self._app("Hello there.", {"must_mention": ["Aurelia"]})
+        with self.assertRaises(ApiError) as caught:
+            app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (422, "canon_violation"))
+        messages = app.list_messages(conversation["id"])
+        self.assertEqual([m["role"] for m in messages], ["user"])
+        rejected = [r for r in app.list_moderation() if r["action"] == "rejected"]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["labels"], ["must_mention:Aurelia"])
+        self.assertEqual(rejected[0]["content_id"], messages[0]["id"])
+        self.assertNotIn("Hello there.", json.dumps(rejected))
+
+    def test_soft_violation_does_not_block(self):
+        app, conversation = self._app(
+            "Hello there.", {"must_mention": [{"term": "Aurelia", "severity": "soft"}]})
+        result = app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual(result["reply"], "Hello there.")
+        self.assertEqual([v["severity"] for v in result["canon_violations"]], ["soft"])
+        self.assertEqual([m["role"] for m in app.list_messages(conversation["id"])],
+                         ["user", "assistant"])
+
+
+    def test_a_card_that_cannot_compile_answers_422_not_500(self):
+        app = App(gateway=FixedGateway("Hello there."))
+        self.addCleanup(app.repo.close)
+        character = app.create_character({"card": {
+            "name": "Aurelia", "system_prompt": "You are Aurelia.",
+            "canon": {"must_mention": ["Aurelia"],
+                      "must_not_contain": ["aurelia"]}}})
+        # #25: the card says so at creation, so the operator sees it before a
+        # turn is ever taken.
+        self.assertTrue(
+            any("canon does not compile" in issue
+                for issue in character["spec_issues"]),
+            character["spec_issues"],
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        with self.assertRaises(ApiError) as caught:
+            app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (422, "canon_invalid"))
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"]
+        )
+
+    def test_a_malformed_custom_pattern_is_a_422_not_a_500(self):
+        # #25 review: ``re.error`` is not a ``ValueError``, so it escaped the
+        # card's ``validate`` and the service's 422 and became a 500 after the
+        # spec had already been stored.
+        app = App(gateway=FixedGateway("Hello there."))
+        self.addCleanup(app.repo.close)
+        character = app.create_character({"card": {
+            "name": "Aurelia", "system_prompt": "You are Aurelia.",
+            "canon": {"custom": ["([a-z"]}}})
+        self.assertTrue(
+            any("canon does not compile" in issue
+                for issue in character["spec_issues"]),
+            character["spec_issues"],
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        with self.assertRaises(ApiError) as caught:
+            app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (422, "canon_invalid"))
+        self.assertIn("custom",
+                      caught.exception.extra["canon_error"])
+
+    def test_a_multiword_phrase_survives_a_line_break(self):
+        # #25 review: ``_mentions`` searched the raw text while ``_ordered``
+        # collapsed whitespace, so a phrase wrapped across a newline vanished
+        # from ``must_not_contain`` and let a reversed ``timeline`` pass.
+        rules = compile_canon({"canon": {
+            "must_not_contain": ["do not swear"],
+            "timeline": {"before": "the duke dies",
+                         "after": "the siege begins"}}})
+        found = validate_reply("I do not\nswear.", {}, rules)
+        self.assertEqual([v["rule_id"] for v in found],
+                         ["must_not_contain:do not swear"])
+        reversed_reply = "The siege\nbegins.\nThe duke\ndies."
+        self.assertIn(
+            "timeline:the duke dies<the siege begins",
+            [v["rule_id"] for v in validate_reply(reversed_reply, {}, rules)],
+        )
+        self.assertEqual(
+            validate_reply("The duke\ndies. The siege\nbegins.", {}, rules), []
+        )
+
+    def test_the_stream_reports_a_hard_violation_and_stores_nothing(self):
+        app, conversation = self._app("Hello there.", {"must_mention": ["Aurelia"]})
+        events = list(app.stream_message(conversation["id"], {"text": "hi"}).events)
+        done = events[-1]["payload"]
+        # The text is already on the wire, so the answer is a reported
+        # violation plus a refused turn, not a 422 (the native path agrees on
+        # what ends up stored).
+        self.assertFalse(done["stored"])
+        self.assertEqual([v["rule_id"] for v in done["canon_violations"]],
+                         ["must_mention:Aurelia"])
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"]
+        )
+        rejected = [r for r in app.list_moderation() if r["action"] == "rejected"]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["content_type"], "reply")
+
+    def test_the_compat_path_refuses_a_hard_violation(self):
+        app, conversation = self._app("Hello there.", {"must_mention": ["Aurelia"]})
+        app.openai_models["companion"] = conversation["character_id"]
+        # The compat surface keeps its own error shape, so the 422 arrives as
+        # the OpenAI-flavoured LaresError carrying the same status and code.
+        with self.assertRaises(LaresError) as caught:
+            app.chat_completions({
+                "model": "companion",
+                "messages": [{"role": "user", "content": "hi"}],
+                "metadata": {"conversation_id": conversation["id"]},
+            })
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (422, "canon_violation"))
+        self.assertEqual(
+            [m["role"] for m in app.list_messages(conversation["id"])], ["user"]
+        )
 
 
 if __name__ == "__main__":
