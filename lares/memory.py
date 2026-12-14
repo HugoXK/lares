@@ -731,6 +731,13 @@ RERANK_VERSION = 1
 RERANK_TOP_N = 20
 RERANK_TIMEOUT = 0.25
 
+# P15a-3 (#624): maximal marginal relevance reorders the head so the prompt is
+# not five paraphrases of one fact. ``lambda=1`` is pure relevance (a no-op),
+# ``lambda=0`` is pure diversity. Off by default; the operator opts in.
+MMR_ENV = "LARES_MMR_LAMBDA"
+MMR_VERSION = 1
+MMR_TOP_N = 32
+
 RRF_K = 60
 # ``quality`` carries the non-lexical signals (importance, recency, trust and
 # scope); lexical and dense carry the two relevance views. Weighting quality
@@ -1011,6 +1018,112 @@ def _apply_rerank(
     return receipt
 
 
+def resolve_mmr_lambda(value: Optional[str]) -> Optional[float]:
+    """The configured MMR balance, or ``None``; out-of-range refuses to start."""
+
+    text = str(value).strip().lower() if value is not None else ""
+    if text in ("", "off"):
+        return None
+    try:
+        weight = float(text)
+    except ValueError as error:
+        raise ValueError(f"{MMR_ENV} must be a number in [0, 1]") from error
+    if not math.isfinite(weight) or weight < 0.0 or weight > 1.0:
+        raise ValueError(f"{MMR_ENV} must be a number in [0, 1]")
+    return weight
+
+
+def _mmr_similarity(
+    left: Set[str],
+    right: Set[str],
+    left_vector: Optional[Sequence[float]],
+    right_vector: Optional[Sequence[float]],
+) -> float:
+    """Cosine when both vectors exist, token Jaccard otherwise."""
+
+    if left_vector is not None and right_vector is not None:
+        try:
+            dot = sum(float(a) * float(b) for a, b in zip(left_vector, right_vector))
+            norm_left = math.sqrt(sum(float(a) * float(a) for a in left_vector))
+            norm_right = math.sqrt(sum(float(b) * float(b) for b in right_vector))
+        except (TypeError, ValueError):
+            return 0.0
+        if norm_left <= 0.0 or norm_right <= 0.0:
+            return 0.0
+        return max(0.0, min(1.0, dot / (norm_left * norm_right)))
+    if not left and not right:
+        return 1.0
+    union = left | right
+    return len(left & right) / len(union) if union else 0.0
+
+
+def _apply_mmr(
+    rows: List[Dict[str, Any]],
+    *,
+    weight: float,
+    top_n: int,
+    embeddings: Optional[Mapping[str, Sequence[float]]],
+) -> Optional[Dict[str, Any]]:
+    """Greedy maximal marginal relevance over the head, in place.
+
+    Relevance is the fused RRF score normalised to the head's maximum; a
+    candidate with no fusion score falls back to its position. Redundancy is
+    the highest similarity to anything already chosen. Every pick records its
+    own relevance, redundancy and combined score, so the order is explainable
+    without re-running the algorithm.
+    """
+
+    limit = max(0, min(int(top_n), len(rows)))
+    if limit == 0:
+        return None
+    head = rows[:limit]
+    ceiling = max((max(0.0, float(row.get("rrf") or 0.0)) for row in head), default=0.0)
+    relevance = [
+        (max(0.0, float(row.get("rrf") or 0.0)) / ceiling)
+        if ceiling > 0.0
+        else 1.0 - index / max(1, limit)
+        for index, row in enumerate(head)
+    ]
+    terms = [_token_set(row["memory"].text or "") for row in head]
+    vectors: List[Optional[Sequence[float]]] = []
+    for row in head:
+        vector = None
+        if embeddings is not None:
+            vector = embeddings.get(row["memory"].id)
+        vectors.append(vector)
+    remaining = list(range(limit))
+    ordered: List[int] = []
+    receipt = {"version": MMR_VERSION, "lambda": round(weight, 6), "top_n": limit}
+    while remaining:
+        best_index: Optional[int] = None
+        best_score = 0.0
+        best_redundancy = 0.0
+        for index in remaining:
+            redundancy = max(
+                (
+                    _mmr_similarity(
+                        terms[index], terms[chosen], vectors[index], vectors[chosen]
+                    )
+                    for chosen in ordered
+                ),
+                default=0.0,
+            )
+            score = weight * relevance[index] - (1.0 - weight) * redundancy
+            if best_index is None or score > best_score:
+                best_index, best_score, best_redundancy = index, score, redundancy
+        ordered.append(best_index)
+        remaining.remove(best_index)
+        head[best_index]["mmr"] = dict(
+            receipt,
+            relevance=round(relevance[best_index], 6),
+            redundancy=round(best_redundancy, 6),
+            score=round(best_score, 6),
+            rank=len(ordered),
+        )
+    rows[:limit] = [head[index] for index in ordered]
+    return receipt
+
+
 def _citation_reason(components: Mapping[str, Any], matched: Sequence[str]) -> str:
     parts: List[str] = []
     if matched:
@@ -1056,6 +1169,8 @@ def rank_candidates(
     rerank: Optional[Any] = None,
     rerank_top_n: int = RERANK_TOP_N,
     rerank_timeout: float = RERANK_TIMEOUT,
+    mmr_lambda: Optional[float] = None,
+    mmr_top_n: int = MMR_TOP_N,
 ) -> List[Dict[str, Any]]:
     """Rank the pool and record why each candidate was selected or dropped.
 
@@ -1070,6 +1185,11 @@ def rank_candidates(
     keeps the reference arithmetic, so ``score()``, the parity tests and a
     replay of an older snapshot keep their exact order. The service turns it
     on for prompt retrieval, where hybrid evidence matters.
+
+    ``mmr_lambda`` opts into P15a-3: greedy maximal marginal relevance over the
+    head, balancing fused relevance against redundancy with everything already
+    chosen. ``1.0`` is a no-op (pure relevance); ``None`` leaves the order and
+    the payload untouched.
 
     ``rerank`` opts into P15a-2: a bounded reranker scores only the fused head
     (``rerank_top_n``), and a provider error, a timeout or a malformed answer
@@ -1207,6 +1327,13 @@ def rank_candidates(
             top_n=rerank_top_n,
             timeout=rerank_timeout,
         )
+    if mmr_lambda is not None:
+        _apply_mmr(
+            rows,
+            weight=float(mmr_lambda),
+            top_n=mmr_top_n,
+            embeddings=embeddings,
+        )
 
     window = rows[: max(0, int(k) * 4)]
     for row in rows[len(window):]:
@@ -1283,6 +1410,8 @@ def rank_candidates(
                 "reason": _citation_reason(row["components"], matched),
                 # P15a-1: per-signal receipt; ``None`` on the legacy path so an
                 # old snapshot keeps its shape.
+                # P15a-3: the diversity receipt; ``None`` when MMR is off.
+                "mmr": None if mmr_lambda is None else dict(row.get("mmr") or {}),
                 # P15a-2: the rerank receipt, including the fallback reason
                 # and the batch cost. ``None`` when no reranker was supplied.
                 "rerank": (
@@ -1334,6 +1463,8 @@ def retrieve_with_candidates(
     rerank: Optional[Any] = None,
     rerank_top_n: int = RERANK_TOP_N,
     rerank_timeout: float = RERANK_TIMEOUT,
+    mmr_lambda: Optional[float] = None,
+    mmr_top_n: int = MMR_TOP_N,
 ) -> tuple[List[Memory], List[Dict[str, Any]]]:
     """Retrieve memories and return the full inspection payload with them.
 
@@ -1383,6 +1514,8 @@ def retrieve_with_candidates(
         rerank=rerank,
         rerank_top_n=rerank_top_n,
         rerank_timeout=rerank_timeout,
+        mmr_lambda=mmr_lambda,
+        mmr_top_n=mmr_top_n,
     )
     by_id = {memory.id: memory for memory in pool}
     selected = [

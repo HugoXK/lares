@@ -137,6 +137,26 @@ fusion order is untouched, so a replay of an older snapshot still reproduces;
 an unknown value raises at startup instead of silently retrieving with the
 default quality.
 
+### 2.3 Diversity (P15a-3)
+
+`LARES_MMR_LAMBDA` opts into greedy maximal marginal relevance over the fused
+head (top 32). Relevance is the fused RRF score normalised to the head maximum;
+redundancy is the highest similarity to anything already picked — cosine when
+both relics have vectors, token Jaccard otherwise. Each pick maximises
+`lambda * relevance - (1 - lambda) * redundancy`. `lambda=1` is pure relevance
+and provably a no-op (the fused order survives); lower values trade relevance
+for coverage. The MMR pass runs after rerank, so the two compose and `k` and the
+`max_chars` budget still apply to the final order.
+
+On the fixture in `tests/test_memory_mmr.py` (three paraphrases of the same
+tram fact plus one gold relic), `lambda=0.7` moves the gold relic into the top
+three: recall@3 rises `0.0 -> 1.0`, nDCG@3 `0.4307 -> 0.6309`, and mean top-3
+token Jaccard falls `0.7000 -> 0.4611`. Every candidate carries an explainable
+`mmr` receipt — `version`, `lambda`, `top_n`, `relevance`, `redundancy`,
+`score`, `rank` — so a reviewer can see why a relic was or was not surfaced
+without replaying the greedy loop. The field is `null` when the switch is unset;
+an out-of-range or non-numeric value raises at startup.
+
 ## 3. Write pipeline
 
 1. A turn settles.
