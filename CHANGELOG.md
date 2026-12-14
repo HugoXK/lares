@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A database failure cannot lose an outbox event (#65)**: `FaultyRepository`
+  injects a seeded failure into `claim_outbox_events` or
+  `complete_outbox_event`, and `db_failure_no_lost_event` asserts the row is
+  still pending after the failure and the retry delivers it exactly once. The
+  broken twin marks the leased row published without running the handler, so the
+  drill goes red on a lost event instead of passing vacuously. Like the model
+  drill, it refuses to build without `LARES_CHAOS=1`.
+
 - **A branch belongs to its owner (#621)**: `fork` and `rollback` now filter
   by `meta.user_id`, so one person's rollback or branch no longer tombstones or
   copies another person's memories on the shared `main` branch.

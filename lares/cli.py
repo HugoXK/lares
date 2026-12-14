@@ -2753,7 +2753,9 @@ def _chaos(args: argparse.Namespace) -> int:
     else:
         for report in reports:
             outcome = "ok" if report.ok else "VIOLATION"
-            calls = report.exercised.get("model_calls", 0)
+            calls = report.exercised.get("model_calls")
+            if calls is None:
+                calls = report.exercised.get("db_calls", 0)
             print(
                 f"{report.scenario:<40} {outcome:<9} seed={report.seed} "
                 f"recovery={report.recovery_seconds:.3f}s calls={calls}"
@@ -3753,6 +3755,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     if args.command == "serve":
+        # A fault adapter is a test seam, never a deployment mode: serving with
+        # the injector armed would turn every request into an incident.
+        if str(os.environ.get("LARES_CHAOS", "")).strip() == "1":
+            print(
+                "error: LARES_CHAOS=1 installs fault adapters; "
+                "unset it before serving",
+                file=sys.stderr,
+            )
+            return 2
         from .config import Config
         from .server import serve
 
