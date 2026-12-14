@@ -783,9 +783,11 @@ export function groundingBlock(record) {
     }, `“${citation.text}”`);
     /* The receipt is where a reader notices a relic is wrong or unwanted, so
        both corrections start here. Edit opens an inline editor that PATCHes
-       the relic the chip names; forget DELETEs it. Neither trusts its own
-       success: the chip is only redrawn from the receipt the service returns
-       afterwards (#626 P18b-3). */
+       the relic the chip names; forget asks once more and then DELETEs it,
+       because the relic panel already treats forgetting as two clicks and the
+       receipt must not be the cheaper way to destroy something (#626 F4).
+       Neither trusts its own success: the chip is only redrawn from the
+       receipt the service returns afterwards (#626 P18b-3). */
     const row = el("span", { class: "citation-row" },
       chip,
       el("button", {
@@ -798,7 +800,7 @@ export function groundingBlock(record) {
         type: "button", class: "citation-action danger",
         title: t("citation.forget"),
         "aria-label": t("citation.forget"),
-        onclick: (event) => forgetCitation(citation, event.currentTarget),
+        onclick: (event) => requestCitationForget(citation, row, event.currentTarget),
       }, t("citation.forget")),
     );
     box.append(row);
@@ -807,9 +809,14 @@ export function groundingBlock(record) {
   return box;
 }
 
-/* One write path for a cited relic, so the chip cannot invent its own. */
+/* One write path for a cited relic, so the chip cannot invent its own. A
+   missing id is refused here rather than encoded into the collection URL: a
+   caller that lost the id must not be able to turn a PATCH or a DELETE into a
+   write against /v1/memories/ (#626 F2). */
 export function receiptActionUrl(memoryId) {
-  return `/v1/memories/${encodeURIComponent(String(memoryId || ""))}`;
+  const id = memoryId === null || memoryId === undefined ? "" : String(memoryId).trim();
+  if (!id) throw new Error("a receipt action needs a memory id");
+  return `/v1/memories/${encodeURIComponent(id)}`;
 }
 
 /* A write against a cited relic has three honest outcomes and one dishonest
@@ -849,7 +856,12 @@ async function submitCitationCorrection(citation, input, save) {
     say(roomNote, t("note.corrected"));
   } catch (error) {
     const outcome = receiptActionOutcome(error && error.status);
-    if (outcome !== "terminal") {
+    if (outcome === "terminal") {
+      /* The relic was already gone or already replaced. Staying silent left
+         the button disabled with no words, which reads as a broken control;
+         the chip is refetched, so say what the refetch will show (#626 F4). */
+      say(roomNote, t("citation.terminal"));
+    } else {
       say(roomNote, error.message, { error: true });
       if (save.isConnected) save.disabled = false;
       refetch = false;
@@ -857,13 +869,19 @@ async function submitCitationCorrection(citation, input, save) {
   } finally {
     state.receiptBusy = false;
   }
-  if (!refetch || !state.conversationId) return;
-  await selectConversation(state.conversationId, { silent: true });
+  if (!refetch) return;
+  await refreshReceipts();
 }
 
 function correctCitation(citation, row) {
   const memoryId = citation && citation.memory_id;
-  if (!memoryId || !row || state.receiptBusy) return;
+  if (!memoryId || !row) return;
+  if (state.receiptBusy) {
+    /* A silent return looked like a dead button while the previous write was
+       still refetching; the receipt explains why nothing happened (#626 F3). */
+    say(roomNote, t("citation.busy"));
+    return;
+  }
   if (row.getAttribute(RECEIPT_EDITING) === "1") return;
   row.setAttribute(RECEIPT_EDITING, "1");
   const input = el("input", {
@@ -887,25 +905,100 @@ function correctCitation(citation, row) {
   input.focus();
 }
 
-async function forgetCitation(citation, button) {
+/* One confirm shape for the two places a relic can be forgotten from: the relic
+   panel already asked twice, and the receipt must not be the cheaper door. The
+   caller supplies where the row goes, so each surface keeps its own placement
+   and focus target. */
+function confirmRow({ label, className, onConfirm, onCancel }) {
+  const row = el("div", { class: className, role: "group", "aria-label": label },
+    el("span", { text: label }));
+  const forget = el("button", {
+    type: "button", class: "danger", text: t("relic.forget"),
+    onclick: () => onConfirm(forget),
+  });
+  const keep = el("button", {
+    type: "button", text: t("relic.keep"),
+    onclick: () => {
+      row.remove();
+      if (onCancel) onCancel();
+    },
+  });
+  row.append(forget, keep);
+  forget.focus();
+  return row;
+}
+
+function requestCitationForget(citation, row, trigger) {
+  const memoryId = citation && citation.memory_id;
+  if (!memoryId || !row) return;
+  if (state.receiptBusy) {
+    say(roomNote, t("citation.busy"));
+    return;
+  }
+  if (row.querySelector(".citation-confirm")) return;
+  const confirm = confirmRow({
+    label: t("citation.forget.confirm"),
+    className: "citation-confirm",
+    onConfirm: (button) => forgetCitation(citation, button, confirm),
+    onCancel: () => {
+      if (trigger && trigger.isConnected) trigger.focus();
+    },
+  });
+  row.append(confirm);
+}
+
+async function forgetCitation(citation, button, confirm) {
   const memoryId = citation && citation.memory_id;
   if (!memoryId || state.receiptBusy) return;
+  if (confirm && confirm.isConnected) confirm.remove();
   state.receiptBusy = true;
   if (button) button.disabled = true;
+  say(roomNote, t("note.forgetting"));
   try {
     await api(receiptActionUrl(memoryId), { method: "DELETE" });
+    /* The relic panel announces a successful forget; the receipt used to
+       succeed silently, which left the reader unsure whether the click landed
+       (#626 F4). */
+    say(roomNote, t("note.citation_forgotten"));
   } catch (error) {
     const outcome = receiptActionOutcome(error && error.status);
-    if (outcome !== "terminal") {
+    if (outcome === "terminal") {
+      say(roomNote, t("citation.terminal"));
+    } else {
       say(roomNote, error.message, { error: true });
       if (button && button.isConnected) button.disabled = false;
     }
+  } finally {
+    state.receiptBusy = false;
   }
-  state.receiptBusy = false;
   /* Exactly one refetch per action: the chip, the relic list and the ground
      coverage all come back from that single read, so a wrong write cannot be
      papered over by a locally patched chip. */
-  if (state.conversationId) await selectConversation(state.conversationId, { silent: true });
+  await refreshReceipts();
+}
+
+/* A receipt write must not disturb the turn it is read in. A full
+   selectConversation() starts with abortStream(), so correcting an old
+   citation while a reply was streaming cancelled that reply (#626 F1).
+   Refresh only the message receipts; the live list, including its pending
+   bubble, is left to the stream's own render. */
+async function refreshReceipts() {
+  if (!state.conversationId) return;
+  const conversationId = state.conversationId;
+  let messages;
+  try {
+    messages = await apiAll(
+      `/v1/conversations/${encodeURIComponent(conversationId)}/messages?receipts=1`,
+    );
+  } catch (error) {
+    say(roomNote, error.message, { error: true });
+    return;
+  }
+  if (state.conversationId !== conversationId) return;
+  hydrateReceipts(conversationId, messages);
+  if (state.streamBusy) return;
+  state.messages = messages;
+  renderMessages({ stick: true });
 }
 
 export function tracePath(turnId) {
@@ -1344,31 +1437,16 @@ function requestForget(memory, item) {
   if (state.relicBusy || item.querySelector(".relic-confirm")) return;
   const existing = $("#relic-list .relic-confirm");
   if (existing) existing.remove();
-  const confirm = el("div", {
-    class: "relic-confirm",
-    role: "group",
-    "aria-label": `Forget relic: ${memory.text}`,
-  },
-    el("span", { text: "Forget this relic?" }),
-  );
-  const keep = el("button", {
-    type: "button",
-    text: "keep",
-    onclick: () => {
-      confirm.remove();
-      const trigger = item.querySelector(".relic-actions .danger");
+  const trigger = item.querySelector(".relic-actions .danger");
+  const confirm = confirmRow({
+    label: t("relic.forget.confirm"),
+    className: "relic-confirm",
+    onConfirm: (button) => deleteMemory(memory, button),
+    onCancel: () => {
       if (trigger) trigger.focus();
     },
   });
-  const forget = el("button", {
-    type: "button",
-    class: "danger",
-    text: "forget",
-    onclick: () => deleteMemory(memory, forget),
-  });
-  confirm.append(forget, keep);
   item.append(confirm);
-  forget.focus();
 }
 
 async function deleteMemory(memory, button) {
