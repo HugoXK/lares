@@ -569,6 +569,18 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--out`
 - `--json`
 
+## lares crypto
+
+- `-h, --help`: show this help message and exit
+
+## lares crypto check
+
+- `-h, --help`: show this help message and exit
+- `--tenant`
+- `--json`
+- `--require-sealed`: exit 1 if any payload row is still plaintext
+- `--require-shredded`: exit 1 unless the key is absent and no plaintext row remains
+
 ## lares keys
 
 - `-h, --help`: show this help message and exit
