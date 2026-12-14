@@ -168,9 +168,12 @@ from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import (
+    MAX_CANON_REPAIRS,
+    MAX_REPAIR_RULES,
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
+    repair_spec,
     score_reply,
     validate_reply,
 )
@@ -3630,6 +3633,106 @@ class App:
         summary["status"] = "applied"
         return summary
 
+    def _canon_rules(self, spec: PersonaSpec) -> Any:
+        """Compile a spec's canon, or answer ``422 canon_invalid`` (#25).
+
+        A spec whose canon cannot compile is a character bug, not a reply bug;
+        both the repair loop and the terminal gate go through here so neither
+        path can turn ``compile_canon``'s ``ValueError`` into a raw 500, and the
+        repair loop cannot start on rules it could not compile either.
+        """
+
+        try:
+            return compile_canon(spec)
+        except ValueError as error:
+            raise ApiError(
+                422,
+                "canon_invalid",
+                f"character canon does not compile: {error}",
+                extra={"canon_error": str(error)},
+            ) from error
+
+    def _repair_canon(
+        self,
+        spec: PersonaSpec,
+        reply: str,
+        generate: Callable[[PersonaSpec], str],
+        *,
+        canary: str = "",
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """Regenerate a hard-rejected reply, capped at ``MAX_CANON_REPAIRS``.
+
+        Each attempt is screened and validated in memory. The loop itself never
+        calls :meth:`_enforce_canon`: when no attempt comes back clean it
+        returns the last candidate and the caller's terminal gate records the
+        single moderation row and raises the typed 422. ``canary`` is the
+        context's marker, so a hit stops repair before evidence text can reach a
+        prompt; a reply the output policy replaces is not judged against canon
+        (the same precedence as the streaming path).
+        """
+
+        rules = self._canon_rules(spec)
+        if not rules:
+            return reply, []
+        attempts: List[Dict[str, Any]] = []
+        candidate = reply
+        repaired_to_clean = False
+        screened = False
+        leaked = False
+        collector = current_collector()
+        for index in range(MAX_CANON_REPAIRS + 1):
+            if canary and scan_output(candidate, [canary]):
+                leaked = True
+                break
+            delivered, verdict = self._screen_reply(candidate)
+            if verdict["action"] != "allow":
+                screened = True
+                break
+            hard = [
+                item
+                for item in validate_reply(delivered, {}, rules)
+                if item["severity"] == "hard"
+            ]
+            if not hard:
+                repaired_to_clean = True
+                break
+            attempts.append(
+                {
+                    "attempt": index + 1,
+                    "rules": [item["rule_id"] for item in hard],
+                }
+            )
+            if index >= MAX_CANON_REPAIRS:
+                break
+            target = repair_spec(spec, hard)
+            if collector is None:
+                candidate = generate(target)
+                continue
+            with collector.span(
+                "canon.repair",
+                {
+                    "attempt": index + 1,
+                    "rules": [item["rule_id"] for item in hard][
+                        :MAX_REPAIR_RULES
+                    ],
+                    "rules_hash": rules.rules_hash,
+                    "reply_hash": hashlib.sha256(
+                        candidate.encode("utf-8")
+                    ).hexdigest()[:16],
+                },
+            ):
+                candidate = generate(target)
+        if attempts and not screened and not leaked:
+            # A policy-screened reply is not a canon outcome; that path has
+            # its own moderation label and must not be counted as a block.
+            self.metrics.inc(
+                "lares_canon_repairs_total",
+                labels={
+                    "outcome": "repaired" if repaired_to_clean else "blocked"
+                },
+            )
+        return candidate, attempts
+
     def _enforce_canon(
         self, spec: PersonaSpec, reply: str, user_message_id: Optional[str]
     ) -> List[Dict[str, Any]]:
@@ -3641,13 +3744,7 @@ class App:
         of raising whatever ``compile_canon`` raised as a raw 500.
         """
 
-        try:
-            rules = compile_canon(spec)
-        except ValueError as error:
-            raise ApiError(
-                422, "canon_invalid", f"character canon does not compile: {error}",
-                extra={"canon_error": str(error)},
-            ) from error
+        rules = self._canon_rules(spec)
         if not rules:
             return []
         violations = validate_reply(reply, {}, rules)
@@ -3893,21 +3990,28 @@ class App:
             conversation_id=conversation_id,
             user_id=context["user_id"],
         )
-        with usage_context(
-            tenant_id=current_tenant(),
-            user_id=context["user_id"],
-            character_id=context["character"]["id"],
-            conversation_id=conversation_id,
-            turn_id=str(context["turn"]),
-            trace_id=current_trace_id(),
-        ):
-            reply = self.gateway.reply(
-                context["spec"],
-                used,
-                context["text"],
-                history=context["history"],
-            )
+        def generate(target: PersonaSpec) -> str:
+            with usage_context(
+                tenant_id=current_tenant(),
+                user_id=context["user_id"],
+                character_id=context["character"]["id"],
+                conversation_id=conversation_id,
+                turn_id=str(context["turn"]),
+                trace_id=current_trace_id(),
+            ):
+                return self.gateway.reply(
+                    target,
+                    used,
+                    context["text"],
+                    history=context["history"],
+                )
 
+        reply, _repairs = self._repair_canon(
+            context["spec"],
+            generate(context["spec"]),
+            generate,
+            canary=str(context.get("canary") or ""),
+        )
         result = self._finalize_reply(
             context, reply, context["turn"], extraction=extraction, used=used
         )
@@ -5226,6 +5330,11 @@ class App:
         conversation = self._require_conversation(conversation_id)
         character = self._require_character(conversation["character_id"])
         spec = PersonaSpec.from_card(character["card"])
+        # Regenerate takes its own turn, so it mints the same system-only
+        # marker the chat prelude does: the prompt carries it, the reply and
+        # the turn record are scanned for it, and the repair loop must stop
+        # before the rejected draft can quote it back into a prompt.
+        spec.canary = new_canary()
 
         messages = self.repo.list_messages(conversation_id)
         assistant_index = None
@@ -5293,17 +5402,25 @@ class App:
                     conversation_id=conversation_id,
                     user_id=conversation["user_id"],
                 )
-                with usage_context(
-                    tenant_id=current_tenant(),
-                    user_id=conversation["user_id"],
-                    character_id=character["id"],
-                    conversation_id=conversation_id,
-                    turn_id=str(turn),
-                    trace_id=current_trace_id(),
-                ):
-                    reply = self.gateway.reply(
-                        spec, used, user_text, history=history
-                    )
+                def generate(target: PersonaSpec) -> str:
+                    with usage_context(
+                        tenant_id=current_tenant(),
+                        user_id=conversation["user_id"],
+                        character_id=character["id"],
+                        conversation_id=conversation_id,
+                        turn_id=str(turn),
+                        trace_id=current_trace_id(),
+                    ):
+                        return self.gateway.reply(
+                            target, used, user_text, history=history
+                        )
+
+                reply, _repairs = self._repair_canon(
+                    spec,
+                    generate(spec),
+                    generate,
+                    canary=spec.canary,
+                )
                 delivered, screen_verdict = self._screen_reply(reply)
                 canon_violations: List[Dict[str, Any]] = []
                 if screen_verdict["action"] == "allow":
