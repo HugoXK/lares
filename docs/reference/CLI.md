@@ -45,6 +45,14 @@ Lares — agent-native companions that remember.
 - `--report`: path the drill artifact is written to (JSON)
 - `--json`
 
+## lares probe
+
+- `-h, --help`: show this help message and exit
+- `--base-url`
+- `--token`: probe-tenant bearer token; prefer LARES_PROBE_TOKEN
+- `--timeout`
+- `--json`
+
 ## lares slo
 
 - `-h, --help`: show this help message and exit

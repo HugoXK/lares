@@ -817,6 +817,20 @@ docker compose --profile postgres --profile worker up
 is burning or has no data, so a release job cannot pass on a blank scrape. The
 tier objectives and the PromQL are in `docs/SLO.md`.
 
+`lares probe [--base-url URL] [--json]` runs a scripted readiness, character,
+conversation, chat, memory write/read and proactive decision against the served
+deployment, timing each step. It uses `LARES_PROBE_TOKEN` (or `--token`) from a
+dedicated probe tenant and never prints the token. Every request is bounded by
+`--timeout` (default 5s), so a dead host fails at the first step and names it
+instead of hanging a release job. A 2xx whose body is missing an expected key
+fails the step that read it (`character`, `conversation`, `chat`,
+`memory-write`, `memory-read`) with the exception and the missing key in the
+detail, so a version-skewed deployment reports a name, not a traceback. Any
+userinfo in `--base-url` is stripped before the URL is echoed, in text and in
+`--json`. The probe does not clean up: every run leaves one character, one
+conversation, one memory and one proactive decision in the probe tenant, so
+that tenant is expected to grow.
+
 The burn alerts are `ops/prometheus/slo.rules.yml`: a fast 1h burn at 14.4x the
 standard budget and a slow 6h burn at 6x, the latter reported only while the
 1h rate is below the fast threshold. The enterprise objective overrides the
