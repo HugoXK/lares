@@ -721,6 +721,57 @@ ALTER TABLE memory_embeddings_v25 RENAME TO memory_embeddings;
 CREATE INDEX IF NOT EXISTS idx_memory_embeddings_tenant
     ON memory_embeddings(tenant_id, model);
 """
+# P27a (#30): a shared world, the facts it holds, and who may know each fact.
+# Visibility is checked in SQL, not by a Python-side filter that a second
+# caller can forget: only ``public`` is free; every other level is absent
+# unless an explicit ``knows = 1`` edge names the reading character.
+# ``valid_from`` and ``valid_to`` are nullable epoch seconds; a fact with no
+# end is still true.
+MIGRATION_V32_WORLD = """
+CREATE TABLE IF NOT EXISTS worlds (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS world_facts (
+    id TEXT PRIMARY KEY,
+    world_id TEXT NOT NULL,
+    fact TEXT NOT NULL,
+    visibility TEXT NOT NULL
+        CHECK (visibility IN ('public', 'faction', 'private', 'secret')),
+    valid_from REAL,
+    valid_to REAL
+);
+CREATE INDEX IF NOT EXISTS idx_world_facts_world ON world_facts(world_id);
+CREATE TABLE IF NOT EXISTS character_knowledge (
+    character_id TEXT NOT NULL,
+    fact_id TEXT NOT NULL,
+    knows INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (character_id, fact_id)
+);
+"""
+# Postgres keeps the same shape with a double-precision timeline so a future
+# ``valid_from`` cannot round down into the present on a float4 column. One
+# statement per element: ``Migration.up`` executes each on its own, and a
+# multi-command string only survives today because psycopg3 falls back to the
+# simple protocol when nothing is bound - the first parameterised change to
+# this step would fail with "cannot insert multiple commands into a prepared
+# statement".
+_V32_WORLD_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS worlds ("
+    "id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS world_facts ("
+    "id TEXT PRIMARY KEY, world_id TEXT NOT NULL, fact TEXT NOT NULL, "
+    "visibility TEXT NOT NULL "
+    "CHECK (visibility IN ('public', 'faction', 'private', 'secret')), "
+    "valid_from DOUBLE PRECISION, valid_to DOUBLE PRECISION)",
+    "CREATE INDEX IF NOT EXISTS idx_world_facts_world ON world_facts(world_id)",
+    "CREATE TABLE IF NOT EXISTS character_knowledge ("
+    "character_id TEXT NOT NULL, fact_id TEXT NOT NULL, knows INTEGER NOT NULL, "
+    "source TEXT NOT NULL, PRIMARY KEY (character_id, fact_id))",
+)
+POSTGRES_V32_WORLD = _V32_WORLD_STATEMENTS
 # Postgres can move a primary key in place, so it keeps one table: add the
 # column, derive the tenant with the same join the SQLite script uses, then
 # swap the constraint. Every statement is replay-safe.
@@ -1828,7 +1879,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2021,6 +2072,12 @@ STEPS: Tuple[Migration, ...] = (
         POSTGRES_V31_PERSONA,
         sqlite_up=_sqlite_up_v31,
         postgres_up=_backfill_v31_postgres,
+    ),
+    Migration(
+        32,
+        "world facts and character knowledge",
+        (MIGRATION_V32_WORLD,),
+        POSTGRES_V32_WORLD,
     ),
 )
 

@@ -121,6 +121,12 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "subject erase has no row to select (#28)"
     ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
+    # #30: a world is tenant content shared by every character in a scene, and
+    # a knowledge edge is keyed by character, not by a subject; neither has a
+    # user_id, so an erase has no row to select (a world section is follow-up).
+    "worlds": "tenant-owned world name; no user column to erase (#30)",
+    "world_facts": "world truth keyed by world_id, not by a subject (#30)",
+    "character_knowledge": "per-character knows edge; no user_id to select (#30)",
     "model_prices": (
         "global effective-dated rate card keyed by model and version; no "
         "tenant, user, or subject content"
@@ -259,6 +265,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
         "immutable character-owned spec history; it has no user linkage, so "
         "there is nothing to return for one subject (#28)"
     ),
+    # #30: world data is shared scene material, not one subject's record. No
+    # world export API exists yet; `lares world show` is the follow-up.
+    "worlds": "tenant-owned world name; belongs to no single subject (#30)",
+    "world_facts": "world truth read by a whole scene, not one subject (#30)",
+    "character_knowledge": "a character's secret edges; exporting them would leak scene secrets (#30)",
     "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
     # #58 / #397: derived scheduling state; nothing to return for a subject.
     "queue_tenants": (
