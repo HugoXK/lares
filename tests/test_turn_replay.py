@@ -7,11 +7,22 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 from lares import cli
 from lares.repository import SqliteRepository
 from lares.service import App
+from lares.turn_bundle import (
+    MANIFEST_FILE,
+    SIGNATURE_FILE,
+    TURN_FILE,
+    BundleError,
+    load_key,
+    verify_bundle,
+    write_bundle,
+)
 from lares.turn_replay import (
     EXIT_DIFFERENT,
     EXIT_UNUSABLE,
@@ -208,12 +219,81 @@ class ReplayRunTests(unittest.TestCase):
         self.assertFalse(report["prompt_matches"])
 
 
+class TurnBundleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.key = b"bundle-key-0123456789"
+        self.record = _record(
+            tenant_id="tenant_secret",
+            user_id="user_secret",
+            prompt_text='[{"role":"system","content":"[canary]"},{"role":"user","content":"hello"}]',
+        )
+
+    def test_bundle_is_allowlisted_signed_and_verifies(self):
+        report = write_bundle(self.record, self.tmp.name, key=self.key)
+        payload = report["payload"]
+        self.assertEqual(report["manifest"]["counts"]["messages"], 2)
+        rendered = json.dumps(payload)
+        self.assertNotIn("user_secret", rendered)
+        self.assertNotIn("tenant_secret", rendered)
+        self.assertEqual(payload["prompt"][0]["content"], "[canary]")
+        with self.assertRaisesRegex(BundleError, "signature"):
+            verify_bundle(self.tmp.name, key=b"different-key-1234")
+        cut = write_bundle(
+            dict(self.record, output_text="x" * 5000),
+            self.tmp.name, key=self.key, force=True,
+        )
+        self.assertTrue(cut["manifest"]["truncated"]["output"])
+
+    def test_a_non_ascii_signature_file_is_a_mismatch_not_a_crash(self):
+        write_bundle(self.record, self.tmp.name, key=self.key)
+        with open(os.path.join(self.tmp.name, SIGNATURE_FILE), "wb") as handle:
+            handle.write("hmac-sha256:\u00e9-not-hex\n".encode("utf-8"))
+        with self.assertRaisesRegex(BundleError, "signature"):
+            verify_bundle(self.tmp.name, key=self.key)
+
+    def test_a_mangled_hex_key_is_refused_instead_of_silently_reinterpreted(self):
+        with mock.patch.dict(
+            os.environ, {"LARES_BUNDLE_SIGNING_KEY": "deadbee"}, clear=False
+        ):
+            with self.assertRaisesRegex(BundleError, "hex"):
+                load_key()
+
+    def test_force_clears_the_target_instead_of_leaving_stale_files(self):
+        stale = os.path.join(self.tmp.name, "stale.txt")
+        with open(stale, "w", encoding="utf-8") as handle:
+            handle.write("left over")
+        write_bundle(self.record, self.tmp.name, key=self.key, force=True)
+        self.assertFalse(os.path.exists(stale))
+        self.assertEqual(
+            sorted(os.listdir(self.tmp.name)),
+            sorted([MANIFEST_FILE, SIGNATURE_FILE, TURN_FILE]),
+        )
+
+    def test_writing_does_not_follow_a_symlink_planted_in_the_target(self):
+        outside = os.path.join(self.tmp.name, "..", "outside.txt")
+        outside = os.path.abspath(outside)
+        self.addCleanup(lambda: os.path.exists(outside) and os.unlink(outside))
+        with open(outside, "w", encoding="utf-8") as handle:
+            handle.write("do not touch")
+        bundle = os.path.join(self.tmp.name, "bundle")
+        os.mkdir(bundle)
+        os.symlink(outside, os.path.join(bundle, MANIFEST_FILE))
+        write_bundle(self.record, bundle, key=self.key, force=True)
+        with open(outside, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "do not touch")
+
+
 class ReplayShowCliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "lares.db")
-        self.env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
+        self.env = {
+            "LARES_DATABASE_URL": "sqlite:///" + self.path,
+            "LARES_BUNDLE_SIGNING_KEY": "00" * 16,
+        }
         repository = SqliteRepository(self.path)
         app = App(repository=repository)
         character = app.create_character(
@@ -368,6 +448,61 @@ class ReplayShowCliTests(unittest.TestCase):
         finally:
             repository.close()
         self.assertEqual(events[0]["type"], "replay.committed")
+
+    def test_bundle_writes_and_verify_reads_it(self):
+        out = os.path.join(self.tmp.name, "bundle")
+        code, output = self._run(
+            ["replay", "bundle", self.conversation_id, "1", "--out", out]
+        )
+        self.assertEqual(code, 0, self.errors)
+        self.assertIn("signature   ok", output)
+        code, output = self._run(["replay", "verify", out, "--json"])
+        self.assertEqual(code, 0, self.errors)
+        self.assertTrue(json.loads(output)["manifest"]["redacted"])
+        turn = Path(out) / TURN_FILE
+        turn.write_text(turn.read_text().replace("tea", "coffee"))
+        code, _output = self._run(["replay", "verify", out])
+        self.assertEqual(code, 2)
+        self.assertIn("signed hash", self.errors)
+
+    def test_a_non_ascii_signature_is_a_clean_mismatch_at_the_cli(self):
+        out = os.path.join(self.tmp.name, "bundle")
+        code, _output = self._run(
+            ["replay", "bundle", self.conversation_id, "1", "--out", out]
+        )
+        self.assertEqual(code, 0, self.errors)
+        with open(os.path.join(out, SIGNATURE_FILE), "wb") as handle:
+            handle.write("hmac-sha256:\u00e9\n".encode("utf-8"))
+        code, _output = self._run(["replay", "verify", out])
+        self.assertEqual(code, 2)
+        self.assertIn("signature", self.errors)
+        self.assertNotIn("Traceback", self.errors)
+
+    def test_bundle_refuses_a_missing_turn_or_a_missing_key(self):
+        out = os.path.join(self.tmp.name, "bundle")
+        code, _output = self._run(
+            ["replay", "bundle", self.conversation_id, "99", "--out", out]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("turn not found", self.errors)
+        key = self.env.pop("LARES_BUNDLE_SIGNING_KEY")
+        try:
+            code, _output = self._run(
+                ["replay", "bundle", self.conversation_id, "1", "--out", out]
+            )
+        finally:
+            self.env["LARES_BUNDLE_SIGNING_KEY"] = key
+        self.assertEqual(code, 2)
+        self.assertIn("no bundle key", self.errors)
+
+    def test_bundle_refuses_a_tampered_record(self):
+        self._tamper('[{"role":"user","content":"edited"}]')
+        out = os.path.join(self.tmp.name, "bundle")
+        code, _output = self._run(
+            ["replay", "bundle", self.conversation_id, "1", "--out", out]
+        )
+        self.assertEqual(code, EXIT_UNUSABLE)
+        self.assertIn("refusing to sign", self.errors)
 
     def test_replay_without_a_target_exits_2(self):
         code, _output = self._run(["replay"])
