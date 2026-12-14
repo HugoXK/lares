@@ -1,0 +1,74 @@
+# The chart never templates a Secret: create it out of band and point here.
+# Blanking this value fails the render with a message naming it.
+existingSecret: lares-secrets
+existingSecretKeys:
+  databaseUrl: database-url
+  authSecret: auth-secret
+  modelApiKey: ""
+image:
+  repository: ghcr.io/hugoxk/lares
+  tag: ""     # defaults to .Chart.AppVersion
+  digest: ""  # when set it wins over the tag
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+api:
+  replicas: 2
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8787
+
+# Extra plain environment; a list of {name, value} pairs.
+env: []
+
+podAnnotations: {}
+podLabels: {}
+resources: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+topologySpreadConstraints: []
+
+probes:
+  liveness:
+    path: /health
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 6
+  readiness:
+    path: /ready
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 6
+  startup:
+    path: /ready
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 60
+    successThreshold: 1
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
