@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from typing import (
@@ -2170,6 +2171,157 @@ def _inbox_from_row(row: Mapping[str, Any]) -> Dict[str, Any]:
         "dismissed_at": _optional_float(row["dismissed_at"]),
         "snoozed_until": _optional_float(row["snoozed_until"]),
         "state": str(row["state"]),
+    }
+
+# --------------------------------------------------------------- voice style
+# P24a (#27): a deterministic, dependency-free description of how a character
+# sounds. The feature set is fixed at seven: the card counts them, and a bank
+# row stores the vector as JSON so two rows compare without re-reading text.
+# Tokenising is a Unicode word regex, so a CJK run is one token: coarse, but
+# stable and offline. Two consequences are deliberate and stored as-is: every
+# CJK sentence is under four tokens, so ``fragment_rate`` is 1.0 for CJK text,
+# and ``signature_ngrams`` treats a whole run as a single item.
+_STYLE_SCALARS = (
+    "lexical_diversity",
+    "mean_sentence_length",
+    "fragment_rate",
+    "emoji_rate",
+    "punctuation_rate",
+    "formality",
+)
+STYLE_FEATURES = _STYLE_SCALARS + ("signature_ngrams",)
+
+_INFORMAL = frozenset(
+    "yeah yep nah gonna wanna gotta kinda sorta lol omg dude hey hi ok okay "
+    "ain't can't don't i'm it's that's we're you're they're isn't won't "
+    "didn't doesn't couldn't wouldn't shouldn't haven't hasn't hadn't".split()
+)
+_WORD = re.compile(r"[^\W_]+(?:['\u2019][^\W_]+)*", re.UNICODE)
+# A sentence ends at ASCII punctuation only when whitespace follows it, so
+# "3.14" and "Dr. Smith" stay one sentence; a CJK ender ends it directly,
+# because those scripts do not put a space before the next sentence (#27).
+_SENTENCE = re.compile(r"(?<=[.!?])\s+|(?<=[\u3002\uff01\uff1f])")
+
+
+def _is_emoji(char: str) -> bool:
+    code = ord(char)
+    return (
+        0x1F000 <= code <= 0x1FAFF
+        or 0x2600 <= code <= 0x27BF
+        or 0xFE00 <= code <= 0xFE0F
+    )
+
+
+def compute_style_vector(text: str) -> Dict[str, Any]:
+    """The seven-feature voice vector for ``text`` (P24a, #27).
+
+    Six features are plain numbers in ``[0, 1]`` except
+    ``mean_sentence_length``; ``signature_ngrams`` is the three most frequent
+    bigrams, tie-broken alphabetically. Nothing here reads the clock, draws a
+    random number or iterates a set into output, so the same string returns the
+    same dict — in this process and in a fresh one.
+    """
+
+    source = str(text or "")
+    # Fold U+2019 to the ASCII apostrophe before matching: "_WORD" keeps the
+    # typographic form inside a token, so without this "Don\u2019t" is a token
+    # that "_INFORMAL" does not list and the same sentence scores 0.5 more
+    # formal than "Don't" on a ranked axis (CR at f101a03c, F2).
+    tokens = [
+        token.lower().replace("\u2019", "'") for token in _WORD.findall(source)
+    ]
+    sentences = [
+        part.strip() for part in _SENTENCE.split(source.strip()) if part.strip()
+    ]
+    characters = len(source)
+
+    def ratio(count: int, total: int) -> float:
+        return round(count / total, 4) if total else 0.0
+
+    fragments = sum(
+        1 for sentence in sentences if len(_WORD.findall(sentence)) < 4
+    )
+    informal = sum(1 for token in tokens if token in _INFORMAL)
+    bigrams: Dict[str, int] = {}
+    for first, second in zip(tokens, tokens[1:]):
+        key = f"{first} {second}"
+        bigrams[key] = bigrams.get(key, 0) + 1
+    return {
+        "lexical_diversity": ratio(len(set(tokens)), len(tokens)),
+        "mean_sentence_length": (
+            ratio(len(tokens), len(sentences)) if sentences else 0.0
+        ),
+        "fragment_rate": ratio(fragments, len(sentences)),
+        "emoji_rate": ratio(
+            sum(1 for char in source if _is_emoji(char)), characters
+        ),
+        "punctuation_rate": ratio(
+            sum(
+                1
+                for char in source
+                if unicodedata.category(char).startswith("P")
+            ),
+            characters,
+        ),
+        "formality": (
+            round(1.0 - ratio(informal, len(tokens)), 4) if tokens else 0.0
+        ),
+        "signature_ngrams": [
+            key
+            for key, _count in sorted(
+                bigrams.items(), key=lambda item: (-item[1], item[0])
+            )[:3]
+        ],
+    }
+
+
+# Sentence length is the only feature on a different scale; dividing by twenty
+# makes one feature's distance comparable to the others.
+_STYLE_SCALES = {"mean_sentence_length": 20.0}
+
+
+def _style_numbers(vector: Mapping[str, Any]) -> List[float]:
+    numbers: List[float] = []
+    for key in _STYLE_SCALARS:
+        try:
+            value = float((vector or {}).get(key, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        numbers.append(value / _STYLE_SCALES.get(key, 1.0))
+    return numbers
+
+
+def style_similarity(left: Mapping[str, Any], right: Mapping[str, Any]) -> float:
+    """``1 / (1 + distance)`` over the six scalars; 1.0 means identical.
+
+    ``signature_ngrams`` is descriptive, not ranked: n-gram overlap would make
+    two rows that share a stock phrase look alike even when their rhythm
+    differs, which is the failure mode exemplars exist to avoid.
+    """
+
+    pairs = zip(_style_numbers(left), _style_numbers(right))
+    distance = math.sqrt(sum((a - b) ** 2 for a, b in pairs))
+    return round(1.0 / (1.0 + distance), 4)
+
+
+def _style_centroid(vectors: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
+    """Average the six scalars and return them in vector units.
+
+    ``_style_numbers`` divides by ``_STYLE_SCALES`` for ranking, so the mean
+    has to be multiplied back before it is handed out: a centroid returned in
+    scaled units is scaled twice once ``style_similarity`` sees it, and the
+    centroid of a group then scores ~0.5128 against its own members instead of
+    1.0 (CR at 7e0652f2, F4).
+    """
+
+    rows = [_style_numbers(vector) for vector in vectors]
+    if not rows:
+        return {}
+    return {
+        key: sum(row[index] for row in rows)
+        / len(rows)
+        * _STYLE_SCALES.get(key, 1.0)
+        for index, key in enumerate(_STYLE_SCALARS)
     }
 
 

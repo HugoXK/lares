@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -18,11 +19,15 @@ from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_s
 from lares.postgres import POSTGRES_SCHEMA, PostgresRepository
 from lares.repository import (
     SCHEMA_VERSION,
+    STYLE_FEATURES,
     DeliveryConflict,
     InMemoryRepository,
     PersonaVersionNotFound,
     SqliteRepository,
+    _style_centroid,
     aging_sql_params,
+    compute_style_vector,
+    style_similarity,
 )
 from lares.runtime import LarState
 
@@ -69,6 +74,97 @@ class InboxSchemaTests(unittest.TestCase):
         self.assertIn("idx_inbox_items_user", indexes)
         self.assertEqual(repo.pending_migrations(), [])
         self.assertTrue(any("inbox_items" in sql for sql in POSTGRES_SCHEMA))
+
+class VoiceStyleTests(unittest.TestCase):
+    """P24a (#27): the seven-feature vector is deterministic and text-free."""
+
+    TEXT = "I never said that. You heard me. Fine."
+
+    def test_the_vector_has_exactly_seven_features_and_is_stable(self):
+        first = compute_style_vector(self.TEXT)
+        self.assertEqual(len(STYLE_FEATURES), 7)
+        self.assertEqual(set(first), set(STYLE_FEATURES))
+        self.assertEqual(first, compute_style_vector(self.TEXT))
+
+    def test_a_fresh_process_prints_the_same_json(self):
+        code = (
+            "import json; from lares.repository import compute_style_vector; "
+            f"print(json.dumps(compute_style_vector({self.TEXT!r}), "
+            "sort_keys=True))"
+        )
+        fresh = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(
+            fresh, json.dumps(compute_style_vector(self.TEXT), sort_keys=True)
+        )
+
+    def test_features_describe_the_text_and_stay_bounded(self):
+        vector = compute_style_vector("yes!! 😀😀 Don't go. okay?")
+        self.assertEqual(
+            vector["signature_ngrams"], ["don't go", "go okay", "yes don't"]
+        )
+        self.assertGreater(vector["emoji_rate"], 0.0)
+        self.assertLess(vector["formality"], 1.0)
+        for key in ("lexical_diversity", "fragment_rate", "formality"):
+            self.assertGreaterEqual(vector[key], 0.0)
+            self.assertLessEqual(vector[key], 1.0)
+
+    def test_a_decimal_or_an_abbreviation_does_not_end_a_sentence(self):
+        # A zero-width split after any "." made "3.14" and "Dr." end sentences:
+        # two of the six axes similarity ranks (fragment_rate and
+        # mean_sentence_length) then carried the defect, and the bank slice
+        # stores whatever this returns, so the fix has to be definitional.
+        plain = compute_style_vector("It costs 3 dollars. Fine.")
+        decimal = compute_style_vector("It costs 3.14 dollars. Fine.")
+        self.assertEqual(decimal["fragment_rate"], plain["fragment_rate"])
+        self.assertGreater(decimal["mean_sentence_length"], 2.0)
+
+    def test_a_cjk_ender_still_ends_a_sentence_without_a_space(self):
+        # The ASCII enders now need whitespace after them; CJK punctuation ends
+        # a sentence directly, so that branch has to keep splitting.
+        self.assertEqual(
+            compute_style_vector("\u4f60\u597d\u3002\u518d\u89c1\uff01")[
+                "mean_sentence_length"
+            ],
+            1.0,
+        )
+
+    def test_a_typographic_apostrophe_scores_like_the_ascii_one(self):
+        # F2 at f101a03c: "_WORD" keeps U+2019 inside the token, so "Don\u2019t"
+        # was not the "don't" that _INFORMAL lists and the same sentence read
+        # 1.0 formal instead of 0.5. That apostrophe is what every IME and word
+        # processor produce, and formality is one of the six ranked axes.
+        ascii_vector = compute_style_vector("Don't go.")
+        typographic = compute_style_vector("Don\u2019t go.")
+        self.assertEqual(typographic["formality"], ascii_vector["formality"])
+        self.assertEqual(typographic, ascii_vector)
+        self.assertLess(typographic["formality"], 1.0)
+
+    def test_a_centroid_scores_one_against_its_own_members(self):
+        # F4 at 7e0652f2: the centroid averaged the already-scaled numbers and
+        # returned them raw, so style_similarity scaled a second time and the
+        # centroid of a group read ~0.5128 against its own members.
+        vector = compute_style_vector("Don't go. I told you twice about the car.")
+        self.assertEqual(style_similarity(_style_centroid([vector, vector]), vector), 1.0)
+        mixed = [vector, compute_style_vector("Fine. Thanks. Ok.")]
+        centroid = _style_centroid(mixed)
+        self.assertGreater(style_similarity(centroid, vector), 0.5)
+        self.assertLessEqual(style_similarity(centroid, vector), 1.0)
+        self.assertLess(style_similarity(centroid, vector), 1.0)
+
+    def test_similarity_is_one_for_identical_and_symmetric_otherwise(self):
+        left = compute_style_vector("I never said that. You heard me.")
+        right = compute_style_vector("Sure. Fine. Whatever!")
+        self.assertEqual(style_similarity(left, left), 1.0)
+        self.assertEqual(
+            style_similarity(left, right), style_similarity(right, left)
+        )
+        self.assertLess(style_similarity(left, right), 1.0)
 
 
 class RepositoryContract:
