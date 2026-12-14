@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A bad provider is found before a user finds it (#681)**: `lares model check`
+  sends one 32-token completion and reports the result with exit `0`/`1`/`2`
+  (answered / provider error / not configured). It never prints the key. The
+  same categorized hints (`401` → `LARES_MODEL_API_KEY`, `404` →
+  `LARES_MODEL_NAME`, `402` → quota, connection failure → base URL/egress) are
+  attached to upstream errors, so the CLI and the runtime message agree. The
+  gateway also records the served model id for the preflight and for traces.
+
 - **A database failure cannot lose an outbox event (#65)**: `FaultyRepository`
   injects a seeded failure into `claim_outbox_events` or
   `complete_outbox_event`, and `db_failure_no_lost_event` asserts the row is
