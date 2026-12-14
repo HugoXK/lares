@@ -794,6 +794,48 @@ def _print_coverage(report: Dict[str, Any]) -> None:
         )
 
 
+def _crypto_backfill(args: argparse.Namespace) -> int:
+    """Rewrite pre-switch plaintext payloads through the sealing wrappers.
+
+    Two repositories on purpose: the raw one reads the columns that still lack
+    the prefix (it is the only one that can see them), and the sealed one does
+    the writing, so the migration and the traffic path share one wrapper stack
+    (#622 P46b-2e).
+    """
+
+    from .backfill import DEFAULT_BATCH, backfill
+    from .config import Config
+    from .factory import build_raw_repository, build_repository
+
+    config = Config.from_env()
+    batch = int(getattr(args, "batch", None) or DEFAULT_BATCH)
+    raw = build_raw_repository(config)
+    sealed = None
+    try:
+        sealed = build_repository(config)
+        report = backfill(
+            raw,
+            sealed,
+            tenant_id=args.tenant,
+            batch=batch,
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+    finally:
+        if sealed is not None:
+            sealed.close()
+        raw.close()
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+        return 0
+    label = "would rewrite" if report["dry_run"] else "rewrote"
+    for table in ("messages", "memories", "traces"):
+        print(
+            "%s %-9s %6d (skipped %d)"
+            % (label, table, int(report[table]), int(report["skipped"][table]))
+        )
+    return 0
+
+
 def _crypto(args: argparse.Namespace) -> int:
     """Inspect at-rest coverage without decrypting anything (#622 P46b-4a).
 
@@ -807,8 +849,11 @@ def _crypto(args: argparse.Namespace) -> int:
     from .factory import build_raw_repository
     from .keyring import KEY_DIR_ENV, Keyring
 
+    if getattr(args, "action", None) == "backfill":
+        return _crypto_backfill(args)
+
     if not getattr(args, "action", None):
-        print("usage: lares crypto {check}", file=sys.stderr)
+        print("usage: lares crypto {check|backfill}", file=sys.stderr)
         return 2
     config = Config.from_env()
     if args.require_shredded and not args.tenant:
@@ -4014,6 +4059,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exit 1 unless the key is absent and no plaintext row remains",
     )
+
+    crypto_backfill_parser = crypto_sub.add_parser(
+        "backfill",
+        help="rewrite legacy plaintext payloads through the sealing wrappers",
+    )
+    crypto_backfill_parser.add_argument("--tenant", default=None)
+    crypto_backfill_parser.add_argument("--batch", type=int, default=None)
+    crypto_backfill_parser.add_argument("--dry-run", action="store_true")
+    crypto_backfill_parser.add_argument("--json", action="store_true")
 
     keys_parser = subparsers.add_parser(
         "keys",
