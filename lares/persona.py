@@ -102,14 +102,26 @@ def _normalise(value: Any) -> str:
     return unicodedata.normalize("NFKC", str(value or "")).casefold()
 
 
+def _phrase(value: Any) -> str:
+    """NFKC + casefold with runs of whitespace folded to one space.
+
+    A multi-word term split across a newline is the same phrase; without the
+    fold ``_mentions`` searched the raw text and missed it while ``_ordered``
+    collapsed it, so a two-line reply could evade ``must_not_contain`` and
+    ``timeline`` on exactly the terms most likely to wrap.
+    """
+
+    return " ".join(_normalise(value).split())
+
+
 def _mentions(text: str, term: str) -> bool:
     """NFKC + casefold; ASCII on word boundaries, a CJK phrase as a substring."""
 
-    hay, needle = _normalise(text), _normalise(term)
+    hay, needle = _phrase(text), _phrase(term)
     if not needle:
         return False
     if any(ord(char) > 127 for char in needle):
-        return "".join(needle.split()) in "".join(hay.split())
+        return needle.replace(" ", "") in hay.replace(" ", "")
     pattern = r"(?<![0-9a-z])" + re.escape(needle) + r"(?![0-9a-z])"
     return re.search(pattern, hay) is not None
 
@@ -132,9 +144,9 @@ def _ordered(text: str, before: str, after: str) -> bool:
     is collapsed so a phrase split across a newline still orders.
     """
 
-    hay = "".join(_normalise(text).split())
-    first = hay.find("".join(_normalise(before).split()))
-    second = hay.find("".join(_normalise(after).split()))
+    hay = _phrase(text).replace(" ", "")
+    first = hay.find(_phrase(before).replace(" ", ""))
+    second = hay.find(_phrase(after).replace(" ", ""))
     if first < 0 or second < 0:
         return True  # nothing to order: the pairing test already decided
     return first <= second
@@ -154,7 +166,13 @@ def _rule(rule_type: str, item: Any) -> CanonRule:
         else:
             term = str(item or "").strip()
         params = {"pattern": term}
-        re.compile(term)  # malformed input is a compile-time error
+        # ``re.error`` is not a ``ValueError``, so letting it through skipped
+        # both guards (the card's ``validate`` and the service's 422) and
+        # surfaced as a 500 after the spec had already been stored.
+        try:
+            re.compile(term)
+        except re.error as error:
+            raise ValueError(f"canon rule custom has an invalid pattern: {error}") from None
     else:
         if not isinstance(item, Mapping):
             raise ValueError(f"canon rule {rule_type} must be a mapping")
@@ -232,10 +250,10 @@ def compile_canon(source: Any) -> CompiledCanon:
     ]
     rules.extend(_string_rules(strings))
     mentioned = {
-        _normalise(rule.term): rule for rule in rules if rule.type == "must_mention"
+        _phrase(rule.term): rule for rule in rules if rule.type == "must_mention"
     }
     for rule in rules:
-        other = mentioned.get(_normalise(rule.term))
+        other = mentioned.get(_phrase(rule.term))
         if rule.type == "must_not_contain" and other is not None:
             raise CanonConflict(
                 f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold"

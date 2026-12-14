@@ -416,6 +416,48 @@ class CanonDeliveryTests(unittest.TestCase):
             [m["role"] for m in app.list_messages(conversation["id"])], ["user"]
         )
 
+    def test_a_malformed_custom_pattern_is_a_422_not_a_500(self):
+        # #25 review: ``re.error`` is not a ``ValueError``, so it escaped the
+        # card's ``validate`` and the service's 422 and became a 500 after the
+        # spec had already been stored.
+        app = App(gateway=FixedGateway("Hello there."))
+        self.addCleanup(app.repo.close)
+        character = app.create_character({"card": {
+            "name": "Aurelia", "system_prompt": "You are Aurelia.",
+            "canon": {"custom": ["([a-z"]}}})
+        self.assertTrue(
+            any("canon does not compile" in issue
+                for issue in character["spec_issues"]),
+            character["spec_issues"],
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        with self.assertRaises(ApiError) as caught:
+            app.post_message(conversation["id"], {"text": "hi"})
+        self.assertEqual((caught.exception.status, caught.exception.code),
+                         (422, "canon_invalid"))
+        self.assertIn("custom",
+                      caught.exception.extra["canon_error"])
+
+    def test_a_multiword_phrase_survives_a_line_break(self):
+        # #25 review: ``_mentions`` searched the raw text while ``_ordered``
+        # collapsed whitespace, so a phrase wrapped across a newline vanished
+        # from ``must_not_contain`` and let a reversed ``timeline`` pass.
+        rules = compile_canon({"canon": {
+            "must_not_contain": ["do not swear"],
+            "timeline": {"before": "the duke dies",
+                         "after": "the siege begins"}}})
+        found = validate_reply("I do not\nswear.", {}, rules)
+        self.assertEqual([v["rule_id"] for v in found],
+                         ["must_not_contain:do not swear"])
+        reversed_reply = "The siege\nbegins.\nThe duke\ndies."
+        self.assertIn(
+            "timeline:the duke dies<the siege begins",
+            [v["rule_id"] for v in validate_reply(reversed_reply, {}, rules)],
+        )
+        self.assertEqual(
+            validate_reply("The duke\ndies. The siege\nbegins.", {}, rules), []
+        )
+
     def test_the_stream_reports_a_hard_violation_and_stores_nothing(self):
         app, conversation = self._app("Hello there.", {"must_mention": ["Aurelia"]})
         events = list(app.stream_message(conversation["id"], {"text": "hi"}).events)
