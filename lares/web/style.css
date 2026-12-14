@@ -198,6 +198,13 @@ a { color: var(--terracotta-deep); }
   background: var(--wash-top);
 }
 
+/* #628: the author `display: flex` above outranks the user-agent
+   `[hidden] { display: none }`, so the acknowledged notice would keep
+   painting. Keep the attribute as the JS switch and make it win here. */
+.ai-notice[hidden] {
+  display: none;
+}
+
 .ai-mark {
   display: grid;
   place-items: center;
