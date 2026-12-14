@@ -53,6 +53,7 @@ from .repository import (
     _outbox_since,
     _outbox_tenant,
     _proactive_ledger_record,
+    _relationship_record,
     _usage_bucket,
     aging_sql_params,
     encode_stream_frame_payload,
@@ -143,9 +144,33 @@ POSTGRES_SCHEMA = [
         level INTEGER NOT NULL,
         interactions INTEGER NOT NULL,
         last_interaction_at DOUBLE PRECISION,
+        trust DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        intimacy DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        tension DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        updated_at DOUBLE PRECISION NOT NULL DEFAULT 0.0,
         PRIMARY KEY (character_id, user_id)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS relationship_events (
+        id TEXT PRIMARY KEY,
+        character_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        delta_json TEXT NOT NULL,
+        source_turn INTEGER NOT NULL,
+        conversation_id TEXT,
+        created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    # #29: a database opened before the migration step added the column still
+    # has the three-column table, and Postgres resolves the index columns before
+    # it consults ``IF NOT EXISTS`` -- so the add must come first or every open
+    # of such a database dies in ``__init__`` before ``_migrate()`` can run.
+    "ALTER TABLE relationship_events "
+    "ADD COLUMN IF NOT EXISTS conversation_id TEXT",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_relationship_events_turn "
+    "ON relationship_events(character_id, user_id, conversation_id, source_turn)",
     """
     CREATE TABLE IF NOT EXISTS lar_state (
         lar_id TEXT PRIMARY KEY,
@@ -442,7 +467,7 @@ TRUNCATE_TABLES = (
     "queue_tenants, lore_entries, memory_shares, proactive_deliveries, scenes, "
     "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
     "proactive_decisions, proactive_outcomes, persona_versions, worlds, "
-    "world_facts, character_knowledge"
+    "world_facts, character_knowledge, relationship_events"
 )
 
 
@@ -1452,16 +1477,29 @@ class PostgresRepository(SqliteRepository):
                 "level",
                 "interactions",
                 "last_interaction_at",
+                "trust",
+                "intimacy",
+                "tension",
+                "updated_at",
             ),
             ("character_id", "user_id"),
-            (
-                relationship["character_id"],
-                relationship["user_id"],
-                float(relationship["affinity"]),
-                int(relationship["level"]),
-                int(relationship["interactions"]),
-                relationship.get("last_interaction_at"),
-            ),
+            tuple(_relationship_record(relationship)[field] for field in (
+                "character_id", "user_id", "affinity", "level", "interactions",
+                "last_interaction_at", "trust", "intimacy", "tension", "updated_at",
+            )),
+        )
+
+    def _lock_relationship(self, character_id: str, user_id: str) -> None:
+        self._execute(
+            "INSERT INTO relationships "
+            "(character_id, user_id, affinity, level, interactions) "
+            "VALUES (?, ?, 0.0, 0, 0) ON CONFLICT DO NOTHING",
+            (character_id, user_id),
+        )
+        self._fetchone(
+            "SELECT character_id FROM relationships "
+            "WHERE character_id = ? AND user_id = ? FOR UPDATE",
+            (character_id, user_id),
         )
 
     # ------------------------------------------------------------------- state
@@ -3206,6 +3244,7 @@ class PostgresRepository(SqliteRepository):
                 "DELETE FROM memories WHERE (meta::jsonb ->> 'user_id') = %s",
                 (user_id,),
             ),
+            ("relationships", "DELETE FROM relationship_events WHERE user_id = %s", (user_id,)),
             ("relationships", "DELETE FROM relationships WHERE user_id = %s", (user_id,)),
             ("transactions", "DELETE FROM transactions WHERE user_id = %s", (user_id,)),
             (

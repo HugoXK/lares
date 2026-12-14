@@ -552,6 +552,62 @@ class RepositoryContract:
         self.assertAlmostEqual(restored.affinity, 0.4)
         self.assertEqual(restored.pending, ["event"])
 
+    def test_relationship_dimensions_have_bounds(self):
+        self.repo.save_relationship(
+            {"character_id": "c1", "user_id": "u1", "trust": 2.0,
+             "intimacy": -1.0, "tension": 0.5}
+        )
+        state = self.repo.get_relationship("c1", "u1")
+        self.assertEqual((state["trust"], state["intimacy"], state["tension"]),
+                         (1.0, 0.0, 0.5))
+        state = self.repo.apply_event("c1", "u1", "milestone",
+                                      {"trust": 9.0, "tension": -9.0}, source_turn=1)
+        self.assertEqual((state["trust"], state["tension"]), (1.0, 0.0))
+
+    def test_apply_event_writes_state_and_event_together(self):
+        self.repo.save_relationship(
+            {"character_id": "c1", "user_id": "u1", "trust": 0.5,
+             "intimacy": 0.2, "tension": 0.1, "updated_at": 1000.0}
+        )
+        state = self.repo.apply_event("c1", "u1", "repair",
+                                      {"trust": 0.2, "tension": -0.3}, source_turn=7)
+        self.assertEqual((state["trust"], state["tension"]), (0.7, 0.0))
+        self.assertEqual(self.repo.get_relationship("c1", "u1"), state)
+        # #777: the seeded 1000.0 is the defect detector. ``updated_at`` used
+        # to ride through unchanged, so this row looked frozen even though the
+        # dimensions beneath it moved.
+        self.assertGreater(state["updated_at"], 1000.0)
+        events = self.repo.list_relationship_events("c1", "u1")
+        self.assertEqual([(e["type"], e["source_turn"]) for e in events],
+                         [("repair", 7)])
+        self.assertIn("trust", events[0]["delta_json"])
+
+    def test_apply_event_is_idempotent_per_source_turn(self):
+        first = self.repo.apply_event("c1", "u1", "promise_kept",
+                                      {"trust": 0.3}, source_turn=4)
+        replay = self.repo.apply_event("c1", "u1", "promise_kept",
+                                       {"trust": 0.3}, source_turn=4)
+        self.assertEqual(first, replay)
+        self.assertAlmostEqual(self.repo.get_relationship("c1", "u1")["trust"], 0.3)
+        self.assertEqual(len(self.repo.list_relationship_events("c1", "u1")), 1)
+
+    def test_apply_event_keys_the_replay_by_conversation(self):
+        # #777: ``source_turn`` restarts at 1 in every conversation, so a key
+        # without ``conversation_id`` dropped the second conversation's turn 3
+        # as a replay of the first one's.
+        self.repo.apply_event("c1", "u1", "promise_kept", {"trust": 0.2},
+                              source_turn=3, conversation_id="conv_a")
+        state = self.repo.apply_event("c1", "u1", "conflict", {"tension": 0.4},
+                                      source_turn=3, conversation_id="conv_b")
+        self.assertAlmostEqual(state["trust"], 0.2)
+        self.assertAlmostEqual(state["tension"], 0.4)
+        events = self.repo.list_relationship_events("c1", "u1")
+        self.assertEqual(
+            sorted((e["type"], e["source_turn"], e["conversation_id"])
+                   for e in events),
+            [("conflict", 3, "conv_b"), ("promise_kept", 3, "conv_a")],
+        )
+
     def test_events_proactive_and_billing(self):
         self.repo.append_event({"type": "message.user", "session_id": "conv_1", "payload": {}})
         self.repo.append_event({"type": "message.assistant", "session_id": "conv_1", "payload": {}})
@@ -3632,7 +3688,10 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "world facts and character knowledge"),
+            (
+                migrations.SCHEMA_VERSION,
+                "relationship state and append-only events",
+            ),
         )
         # #30 review: one command per element, because ``Migration.up``
         # executes each statement on its own connection call.
@@ -3683,6 +3742,10 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[25]), 5)
         self.assertIn(
             "tenant_id", migrations.POSTGRES_MIGRATION_STEPS[25][0]
+        )
+        self.assertIn(
+            "relationship_events",
+            migrations.POSTGRES_MIGRATION_STEPS[newest.version][-1],
         )
         leases = next(
             item for item in migrations.STEPS if item.name == "named leases"

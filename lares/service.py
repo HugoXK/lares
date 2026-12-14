@@ -7364,6 +7364,14 @@ class App:
         for character in self.repo.list_characters():
             relationship = self.repo.get_relationship(character["id"], user_id)
             if relationship is not None:
+                events = self.repo.list_relationship_events(
+                    character["id"], user_id)
+                for event in events:
+                    # #777: ``delta_json`` is the storage shape. Exporting it
+                    # verbatim nests one JSON document inside another, so the
+                    # subject has to decode twice to read one delta.
+                    event["delta"] = json.loads(event.pop("delta_json"))
+                relationship["events"] = events
                 relationships.append(relationship)
 
         # Every capped section reports itself in ``truncated``: the section is
@@ -7602,6 +7610,10 @@ class App:
         relationship["interactions"] = int(relationship["interactions"]) + 1
         relationship["level"] = min(5, int(relationship["affinity"] * 5))
         relationship["last_interaction_at"] = now
+        # #777: mirror the timestamp into the column the migration added; the
+        # two are distinct on purpose (``last_interaction_at`` is the clock of
+        # the conversation, ``updated_at`` of the stored state).
+        relationship["updated_at"] = now
         self.repo.save_relationship(relationship)
         return relationship
 

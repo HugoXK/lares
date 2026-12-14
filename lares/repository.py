@@ -1390,6 +1390,113 @@ def _timeline_order(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return rows
 
 
+RELATIONSHIP_DIMENSIONS = ("trust", "intimacy", "tension")
+RELATIONSHIP_NEUTRAL = 0.0
+RELATIONSHIP_EVENT_TYPES = frozenset(
+    {"promise_kept", "promise_broken", "vulnerability", "conflict", "repair",
+     "boundary_violation", "milestone"}
+)
+
+
+def _relationship_bound(value: Any) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("relationship dimensions must be finite")
+    return min(1.0, max(RELATIONSHIP_NEUTRAL, number))
+
+
+def _relationship_record(payload: Dict[str, Any]) -> Dict[str, Any]:
+    record = {
+        "character_id": str(payload["character_id"]),
+        "user_id": str(payload["user_id"]),
+        "affinity": float(payload.get("affinity") or 0.0),
+        "level": int(payload.get("level") or 0),
+        "interactions": int(payload.get("interactions") or 0),
+        "last_interaction_at": payload.get("last_interaction_at"),
+        "updated_at": float(payload.get("updated_at") or 0.0),
+    }
+    for dimension in RELATIONSHIP_DIMENSIONS:
+        record[dimension] = _relationship_bound(payload.get(dimension) or 0.0)
+    return record
+
+
+class _RelationshipStore:
+    """The three-dimension state machine shared by the durable adapters."""
+
+    def _relationship_event_rows(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def _relationship_event_seen(
+        self, character_id: str, user_id: str, source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> bool:
+        raise NotImplementedError
+
+    def _insert_relationship_event(self, event: Dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def _lock_relationship(self, character_id: str, user_id: str) -> None:
+        """Serialise concurrent applies; ``BEGIN IMMEDIATE`` covers SQLite."""
+
+    def apply_event(
+        self,
+        character_id: str,
+        user_id: str,
+        type: str,
+        delta: Dict[str, Any],
+        source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if type not in RELATIONSHIP_EVENT_TYPES:
+            raise ValueError(f"unknown relationship event type: {type}")
+        turn = int(source_turn)
+        with self.transaction():
+            self._lock_relationship(character_id, user_id)
+            if self._relationship_event_seen(
+                character_id, user_id, turn, conversation_id
+            ):
+                state = self.get_relationship(character_id, user_id)
+                return copy.deepcopy(state) if state else _relationship_record(
+                    {"character_id": character_id, "user_id": user_id}
+                )
+            state = self.get_relationship(character_id, user_id) or _relationship_record(
+                {"character_id": character_id, "user_id": user_id}
+            )
+            for dimension in RELATIONSHIP_DIMENSIONS:
+                state[dimension] = _relationship_bound(
+                    state[dimension] + float(delta.get(dimension) or 0.0)
+                )
+            # #777: the column exists so a reader can tell when the state last
+            # moved. Every writer has to stamp it, or a probe that seeds an old
+            # value sees the row frozen while trust and interactions advance.
+            now = time.time()
+            state["updated_at"] = now
+            self.save_relationship(state)
+            self._insert_relationship_event(
+                {
+                    "id": "rev_" + uuid.uuid4().hex[:16],
+                    "character_id": character_id,
+                    "user_id": user_id,
+                    "type": type,
+                    "delta_json": json.dumps(
+                        delta, sort_keys=True, separators=(",", ":")
+                    ),
+                    "source_turn": turn,
+                    "conversation_id": conversation_id,
+                    "created_at": now,
+                }
+            )
+        return copy.deepcopy(state)
+
+    def list_relationship_events(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]:
+        rows = self._relationship_event_rows(character_id, user_id)
+        return sorted(rows, key=lambda row: (row["created_at"], row["id"]))
+
+
 def _validate_webhook_url(url: str) -> str:
     parsed = urlsplit(url or "")
     if parsed.scheme != "https":
@@ -2149,6 +2256,14 @@ class Repository(Protocol):
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None: ...
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
+    def apply_event(
+        self, character_id: str, user_id: str, type: str,
+        delta: Dict[str, Any], source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+    def list_relationship_events(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]: ...
 
     def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]: ...
     def get_world(self, world_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]: ...
@@ -2571,7 +2686,7 @@ class Repository(Protocol):
     def close(self) -> None: ...
 
 
-class InMemoryRepository(_PersonaVersionStore):
+class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
     """Thread-unsafe in-memory adapter for tests and single-process demos."""
 
     # Its transaction journal covers the outbox only, not domain collections,
@@ -2600,6 +2715,7 @@ class InMemoryRepository(_PersonaVersionStore):
         self.worlds: Dict[str, Dict[str, Any]] = {}
         self.world_facts: Dict[str, Dict[str, Any]] = {}
         self.character_knowledge: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.relationship_events: Dict[str, Dict[str, Any]] = {}
         self.states: Dict[str, LarState] = {}
         self.events: List[Dict[str, Any]] = []
         self.proactive: List[Dict[str, Any]] = []
@@ -3250,12 +3366,33 @@ class InMemoryRepository(_PersonaVersionStore):
             return removed
 
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
-        key = (relationship["character_id"], relationship["user_id"])
-        self.relationships[key] = copy.deepcopy(relationship)
+        record = _relationship_record(relationship)
+        self.relationships[(record["character_id"], record["user_id"])] = record
 
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]:
         relationship = self.relationships.get((character_id, user_id))
-        return copy.deepcopy(relationship) if relationship else None
+        return _relationship_record(relationship) if relationship else None
+
+    def _relationship_event_rows(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]:
+        return [copy.deepcopy(row) for row in self.relationship_events.values()
+                if row["character_id"] == character_id and row["user_id"] == user_id]
+
+    def _relationship_event_seen(
+        self, character_id: str, user_id: str, source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> bool:
+        return any(
+            row["character_id"] == character_id
+            and row["user_id"] == user_id
+            and row["source_turn"] == source_turn
+            and row.get("conversation_id") == conversation_id
+            for row in self.relationship_events.values()
+        )
+
+    def _insert_relationship_event(self, event: Dict[str, Any]) -> None:
+        self.relationship_events[event["id"]] = copy.deepcopy(event)
 
     # ------------------------------------------------------- world knowledge
     def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]:
@@ -5168,7 +5305,11 @@ class InMemoryRepository(_PersonaVersionStore):
         ]
         for key in relationship_keys:
             del self.relationships[key]
-        erased["relationships"] = len(relationship_keys)
+        event_ids = [key for key, row in self.relationship_events.items()
+                     if row["user_id"] == user_id]
+        for key in event_ids:
+            del self.relationship_events[key]
+        erased["relationships"] = len(relationship_keys) + len(event_ids)
 
         with self._list_lock:
             removed = [
@@ -5694,7 +5835,7 @@ class InMemoryRepository(_PersonaVersionStore):
                 }
             )
 
-class SqliteRepository(_PersonaVersionStore):
+class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
     """Durable local adapter. One connection, guarded by a re-entrant lock."""
 
     # BEGIN IMMEDIATE covers domain writes and outbox writes together, which is
@@ -7017,16 +7158,13 @@ class SqliteRepository(_PersonaVersionStore):
     def save_relationship(self, relationship: Dict[str, Any]) -> None:
         self._execute(
             "INSERT OR REPLACE INTO relationships "
-            "(character_id, user_id, affinity, level, interactions, last_interaction_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                relationship["character_id"],
-                relationship["user_id"],
-                float(relationship["affinity"]),
-                int(relationship["level"]),
-                int(relationship["interactions"]),
-                relationship.get("last_interaction_at"),
-            ),
+            "(character_id, user_id, affinity, level, interactions, "
+            "last_interaction_at, trust, intimacy, tension, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(_relationship_record(relationship)[field] for field in (
+                "character_id", "user_id", "affinity", "level", "interactions",
+                "last_interaction_at", "trust", "intimacy", "tension", "updated_at",
+            )),
         )
 
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]:
@@ -7036,14 +7174,58 @@ class SqliteRepository(_PersonaVersionStore):
         )
         if row is None:
             return None
-        return {
-            "character_id": row["character_id"],
-            "user_id": row["user_id"],
-            "affinity": row["affinity"],
-            "level": int(row["level"]),
-            "interactions": int(row["interactions"]),
-            "last_interaction_at": row["last_interaction_at"],
-        }
+        return _relationship_record(
+            {
+                "character_id": row["character_id"],
+                "user_id": row["user_id"],
+                "affinity": row["affinity"],
+                "level": row["level"],
+                "interactions": row["interactions"],
+                "last_interaction_at": row["last_interaction_at"],
+                "trust": row["trust"],
+                "intimacy": row["intimacy"],
+                "tension": row["tension"],
+                "updated_at": row["updated_at"],
+            }
+        )
+
+    def _relationship_event_rows(
+        self, character_id: str, user_id: str
+    ) -> List[Dict[str, Any]]:
+        return [dict(row) for row in self._fetchall(
+            "SELECT * FROM relationship_events WHERE character_id = ? "
+            "AND user_id = ?", (character_id, user_id))]
+
+    def _relationship_event_seen(
+        self, character_id: str, user_id: str, source_turn: int,
+        conversation_id: Optional[str] = None,
+    ) -> bool:
+        sql = (
+            "SELECT 1 FROM relationship_events WHERE character_id = ? "
+            "AND user_id = ? AND source_turn = ?"
+        )
+        params: List[Any] = [character_id, user_id, source_turn]
+        # #777: ``source_turn`` is the ordinal *inside a conversation*, so two
+        # conversations of the same pair both reach turn 3. The replay key is
+        # (character, user, conversation, turn); a NULL conversation id is its
+        # own bucket rather than "any conversation".
+        if conversation_id is None:
+            sql += " AND conversation_id IS NULL"
+        else:
+            sql += " AND conversation_id = ?"
+            params.append(conversation_id)
+        return self._fetchone(sql, tuple(params)) is not None
+
+    def _insert_relationship_event(self, event: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT INTO relationship_events "
+            "(id, character_id, user_id, type, delta_json, source_turn, "
+            "conversation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(event[field] for field in (
+                "id", "character_id", "user_id", "type", "delta_json",
+                "source_turn", "conversation_id", "created_at",
+            )),
+        )
 
     # ------------------------------------------------------- world knowledge
     def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]:
@@ -9831,6 +10013,11 @@ class SqliteRepository(_PersonaVersionStore):
             (
                 "memories",
                 "DELETE FROM memories WHERE json_extract(meta, '$.user_id') = ?",
+                (user_id,),
+            ),
+            (
+                "relationships",
+                "DELETE FROM relationship_events WHERE user_id = ?",
                 (user_id,),
             ),
             (
