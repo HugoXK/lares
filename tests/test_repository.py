@@ -1652,6 +1652,24 @@ class RepositoryContract:
             with self.assertRaises(BadRequest):
                 self.repo.save_turn_record(self._turn_record(**bad))
 
+    def test_a_fractional_or_boolean_turn_is_refused_not_truncated(self):
+        # #56 review F3: int(1.9) and int(True) both used to become turn 1,
+        # silently overwriting the real turn 1.
+        for bad in (1.9, True, "2"):
+            with self.assertRaises(BadRequest):
+                self.repo.save_turn_record(self._turn_record(turn=bad))
+
+    def test_a_colon_in_a_component_cannot_merge_two_turn_keys(self):
+        # #56 review F2: the id is the upsert key, so the triple must survive
+        # a conversation id that itself contains the separator.
+        first = self.repo.save_turn_record(self._turn_record(conversation_id="conv:a"))
+        second = self.repo.save_turn_record(
+            self._turn_record(conversation_id="conv", turn=2)
+        )
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertIsNotNone(self.repo.get_turn_record("conv:a", 1, tenant_id="t1"))
+        self.assertIsNotNone(self.repo.get_turn_record("conv", 2, tenant_id="t1"))
+
     def test_turn_records_are_pruned_and_erased_with_the_subject(self):
         self.repo.save_turn_record(self._turn_record(created_at=1.0))
         self.repo.save_turn_record(

@@ -566,6 +566,21 @@ def _turn_record_json(
     return copy.deepcopy(value)
 
 
+def _turn_record_id(tenant_id: str, conversation_id: str, turn: int) -> str:
+    """The row key for one turn, with the separator escaped.
+
+    The uniqueness contract is the ``(tenant, conversation, turn)`` triple, so a
+    component that itself contains ``:`` must not be able to produce the same
+    key as a different triple (#56 review F2): ``conv:a`` + turn 1 and ``conv``
+    + turn ``a:1`` are different rows.
+    """
+
+    parts = (tenant_id, conversation_id, str(turn))
+    return ":".join(
+        part.replace("%", "%25").replace(":", "%3A") for part in parts
+    )
+
+
 def _normalize_turn_record(record: Dict[str, Any]) -> Dict[str, Any]:
     """Validate one replayable turn record and recompute its text hashes."""
 
@@ -573,10 +588,11 @@ def _normalize_turn_record(record: Dict[str, Any]) -> Dict[str, Any]:
         raise BadRequest("turn record must be an object")
     conversation_id = str(record.get("conversation_id") or "").strip()
     character_id = str(record.get("character_id") or "").strip()
-    try:
-        turn = int(record.get("turn") or 0)
-    except (TypeError, ValueError) as error:
-        raise BadRequest("turn record turn must be an integer") from error
+    # #56 review F3: 1.9 and True used to become turn 1, so a caller could
+    # overwrite the real turn 1 instead of being told the number is wrong.
+    turn = record.get("turn")
+    if isinstance(turn, bool) or not isinstance(turn, int):
+        raise BadRequest("turn record turn must be an integer")
     if not conversation_id or not character_id or turn <= 0:
         raise BadRequest(
             "turn record requires conversation_id, character_id and a positive turn"
@@ -585,7 +601,7 @@ def _normalize_turn_record(record: Dict[str, Any]) -> Dict[str, Any]:
     output_text = str(record.get("output_text") or "")
     tenant_id = str(record.get("tenant_id") or "default")
     value = {
-        "id": f"{tenant_id}:{conversation_id}:{turn}",
+        "id": _turn_record_id(tenant_id, conversation_id, turn),
         "tenant_id": tenant_id,
         "user_id": _optional_text(record.get("user_id")),
         "conversation_id": conversation_id,
