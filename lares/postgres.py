@@ -1245,6 +1245,7 @@ class PostgresRepository(SqliteRepository):
 
     # ------------------------------------------------------------ conversations
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
+        pin = self._resolve_conversation_pin(conversation)
         self._upsert(
             "conversations",
             (
@@ -1268,7 +1269,7 @@ class PostgresRepository(SqliteRepository):
                 int(conversation["turn"]),
                 float(conversation["created_at"]),
                 conversation.get("tenant_id", "default"),
-                self._resolve_conversation_pin(conversation),
+                pin,
             ),
         )
 

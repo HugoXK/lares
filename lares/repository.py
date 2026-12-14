@@ -1386,6 +1386,40 @@ class _PersonaVersionStore:
     def _persona_insert(self, record: Dict[str, Any]) -> None:
         raise NotImplementedError
 
+    def _validated_persona_pin(
+        self, conversation: Dict[str, Any], pin: Any
+    ) -> Optional[str]:
+        """A supplied pin must name a version this character actually has."""
+
+        if not pin:
+            return None
+        row = self._persona_get(str(pin))
+        if row is None or row["character_id"] != conversation["character_id"]:
+            raise PersonaVersionNotFound(str(pin))
+        return str(pin)
+
+    def _resolve_conversation_pin(
+        self, conversation: Dict[str, Any]
+    ) -> Optional[str]:
+        """Keep an existing pin; a supplied or new one must be a real version."""
+
+        character_id = str(conversation.get("character_id") or "")
+        if not character_id:
+            raise ValueError("character_id must be a non-empty string")
+        supplied = self._validated_persona_pin(
+            conversation, conversation.get("persona_version_id")
+        )
+        if supplied is not None:
+            return supplied
+        stored = self._stored_conversation_pin(
+            conversation["id"], conversation.get("tenant_id")
+        )
+        if stored:
+            return str(stored)
+        versions = self.list_persona_versions(character_id)
+        return versions[-1]["id"] if versions else None
+
+
     def create_conversation(
         self, payload: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
@@ -3034,16 +3068,18 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
             for character in sorted(values, key=lambda item: item["created_at"])
         ]
 
+    def _stored_conversation_pin(
+        self, conversation_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[str]:
+        row = self.conversations.get(conversation_id) or {}
+        if tenant_id is not None and str(row.get("tenant_id") or "default") != str(tenant_id):
+            return None
+        return row.get("persona_version_id")
+
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
         value = copy.deepcopy(conversation)
         value.setdefault("tenant_id", "default")
-        if not value.get("persona_version_id"):
-            existing = self.conversations.get(value["id"]) or {}
-            pin = existing.get("persona_version_id")
-            if not pin:
-                versions = self.list_persona_versions(value["character_id"])
-                pin = versions[-1]["id"] if versions else None
-            value["persona_version_id"] = pin
+        value["persona_version_id"] = self._resolve_conversation_pin(value)
         self.conversations[value["id"]] = value
 
     def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
@@ -6567,20 +6603,17 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         return [self._character_from_row(row) for row in rows]
 
     # ------------------------------------------------------------ conversations
-    def _resolve_conversation_pin(
-        self, conversation: Dict[str, Any]
+    def _stored_conversation_pin(
+        self, conversation_id: str, tenant_id: Optional[str] = None
     ) -> Optional[str]:
-        if conversation.get("persona_version_id"):
-            return str(conversation["persona_version_id"])
-        existing = self.get_conversation(
-            conversation["id"], tenant_id=conversation.get("tenant_id")
+        row = self._fetchone(
+            "SELECT persona_version_id FROM conversations WHERE id = ? AND tenant_id = ?",
+            (conversation_id, str(tenant_id or "default")),
         )
-        if existing and existing.get("persona_version_id"):
-            return str(existing["persona_version_id"])
-        versions = self.list_persona_versions(conversation["character_id"])
-        return versions[-1]["id"] if versions else None
+        return row["persona_version_id"] if row else None
 
     def save_conversation(self, conversation: Dict[str, Any]) -> None:
+        pin = self._resolve_conversation_pin(conversation)
         self._execute(
             "INSERT OR REPLACE INTO conversations "
             "(id, character_id, user_id, branch_id, parent_id, turn, created_at, "
@@ -6594,7 +6627,7 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 int(conversation["turn"]),
                 float(conversation["created_at"]),
                 conversation.get("tenant_id", "default"),
-                self._resolve_conversation_pin(conversation),
+                pin,
             ),
         )
 

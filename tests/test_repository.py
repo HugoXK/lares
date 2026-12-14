@@ -2229,6 +2229,28 @@ class PersonaVersionContract:
             {"tenant_id": "t-pv", "character_id": "chr_pv"})
         self.assertEqual(newer["persona_version_id"], second["id"])
 
+    def test_a_pin_must_name_a_version_of_this_very_character(self):
+        mine = self.repo.save_persona_version(
+            character_id="chr_pin", spec={"voice": "dry"})
+        foreign = self.repo.save_persona_version(
+            character_id="chr_other", spec={"voice": "warm"})
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.create_conversation({
+                "id": "conv_foreign", "character_id": "chr_pin",
+                "persona_version_id": foreign["id"]})
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.create_conversation({
+                "id": "conv_dangling", "character_id": "chr_pin",
+                "persona_version_id": "pv_nope"})
+        stored = self.repo.create_conversation({
+            "id": "conv_ok", "character_id": "chr_pin",
+            "persona_version_id": mine["id"]})
+        self.assertEqual(stored["persona_version_id"], mine["id"])
+
+    def test_saving_a_conversation_without_a_character_is_a_value_error(self):
+        with self.assertRaises(ValueError):
+            self.repo.save_conversation({"id": "conv_x", "turn": 1})
+
     def test_rollback_copies_the_spec_into_a_new_row_and_keeps_history(self):
         first = self.repo.save_persona_version(
             character_id="chr_pv", spec={"voice": "dry"})
