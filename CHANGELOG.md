@@ -60,22 +60,6 @@ record.
 - **Pending memory-tool approvals are durable (#55)**: schema v29 adds
   `memory_approvals`, erased with its subject; resolution follows in a stacked
   slice.
-- **A world fact is only visible to a character who may know it (#30)**:
-  `worlds`, `world_facts` (visibility `public|faction|private|secret`, a
-  `valid_from`/`valid_to` timeline) and `character_knowledge` land as schema
-  v31 on SQLite and Postgres through the forward-only registry.
-  `Repository.world_facts_for(character, as_of, tenant_id=..., world_id=...)`
-  filters tenant, world, visibility **and** time in the query: only `public`
-  needs no edge — `faction`, `private` and `secret` all need `knows=True`
-  until a membership table exists — a future fact is excluded, and `valid_to`
-  is exclusive. The tenant is required and joined through `worlds`, so a
-  foreign or missing world is invisible, and `save_world_fact`,
-  `list_world_facts` and `can_know` take the same `tenant_id` (a fact cannot
-  be attached to another tenant's world, and an inverted `valid_from`/
-  `valid_to` window is refused at write time). Writing a fact never grants
-  knowledge; only an explicit edge does, and a `knows=False` row revokes it
-  without deleting the history.
-
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
@@ -100,6 +84,22 @@ record.
   with `ON DELETE CASCADE` makes the erase's conversation delete the single
   cascade point, closing the cross-connection residue that could commit a trace
   between the sweep and the delete.
+- **Retrieval has a recall gate (#623)**: `make bench-recall` scores the
+  retrieval path against a checked-in world of human-labelled neighbours and
+  reports `recall@k`, p50/p95 latency, and the candidates scanned. The target
+  exits non-zero on a recall drop beyond `0.02`, a p95 above `250ms`, or extra
+  scanning; the fixture digest refuses a stale baseline after a label edit. The
+  fixture is deterministic (hash embedder, frozen instant), so the score
+  measures retrieval, not the machine. **The gate is not wired into
+  `.github/workflows/ci.yml` or `nightly.yml` yet** — adding a check that can
+  turn every pull request red is an Owner-side direct commit, so nothing on
+  `main` runs it automatically today; run it by hand or through `make ci`.
+- **Consent can be granted and withdrawn from the CLI (#617)**: `lares memory
+  shares {list,grant,revoke}` creates and removes a `memory_shares` grant for a
+  character in the caller's tenant. The service methods refuse to grant over
+  another subject's relic (403) and a foreign character (404); revoke is
+  idempotent and never deletes the source relic. A member only lists its own
+  subject; an operator may name another.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
