@@ -124,6 +124,12 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "subject erase has no row to select (#28)"
     ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
+    # #27 P24a: exemplar text is keyed by character_id and carries no user_id,
+    # the same class as characters/lore; a subject erase has no row to select.
+    "voice_exemplars": (
+        "character-owned voice examples keyed by character_id; the row carries "
+        "no user column, so a subject erase has no row to select (#27 P24a)"
+    ),
     # #30: a world is tenant content shared by every character in a scene, and
     # a knowledge edge is keyed by character, not by a subject; neither has a
     # user_id, so an erase has no row to select (a world section is follow-up).
@@ -299,6 +305,10 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "world_facts": "world truth read by a whole scene, not one subject (#30)",
     "character_knowledge": "a character's secret edges; exporting them would leak scene secrets (#30)",
     "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
+    "voice_exemplars": (
+        "character-owned voice examples keyed by character_id; there is no user "
+        "linkage to export for one subject (#27 P24a)"
+    ),
     # #58 / #397: derived scheduling state; nothing to return for a subject.
     "queue_tenants": (
         "per-tenant deficit counters that only order claims; they hold no "

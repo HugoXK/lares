@@ -456,6 +456,20 @@ POSTGRES_SCHEMA = [
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_persona_versions_spec "
     "ON persona_versions(character_id, spec_hash) "
     "WHERE notes NOT LIKE 'rollback:%'",
+    """
+    CREATE TABLE IF NOT EXISTS voice_exemplars (
+        id TEXT PRIMARY KEY,
+        character_id TEXT NOT NULL,
+        scene_tags TEXT NOT NULL,
+        text TEXT NOT NULL,
+        source TEXT NOT NULL,
+        consent INTEGER NOT NULL,
+        style_json TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_voice_exemplars_character "
+    "ON voice_exemplars(character_id, scene_tags)",
 ]
 #: The advisory key that serialises every ledger append (#47). ``seq`` is
 #: allocated globally (``MAX(seq) + 1`` over the whole table), so the lock must
@@ -477,7 +491,7 @@ TRUNCATE_TABLES = (
     "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
     "proactive_decisions, proactive_outcomes, persona_versions, worlds, "
     "world_facts, character_knowledge, relationship_events, "
-    "audit_ledger"
+    "audit_ledger, voice_exemplars"
 )
 
 
