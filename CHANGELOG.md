@@ -5,6 +5,23 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **Canon is executable, not just prompt text (#25)**: a structured `canon`
+  compiles to typed rules (`must_mention`, `must_not_contain`,
+  `attribute_equals`, `relationship_allowed`, `timeline`, `custom`) with
+  `hard`/`soft` severity and a stable `rules_hash`; the rule data is excluded
+  from the rendered prompt and moderation records ids, not markers. A hard
+  violation is regenerated at most twice with a bounded directive that names
+  rule ids and at most 120 characters of each offending span (never the
+  rejected draft); a clean repair is delivered, a canon-clean card greeting is
+  the flagged fallback, and the third failure keeps a typed `422
+  canon_violation` with no assistant row. A native stream checks
+  `must_not_contain` on every delta and ends with the terminal `done` frame
+  carrying `canon_violations`; the compatible stream returns typed `400` before its first
+  delta. Soft rules report without blocking, and a canary hit or policy screen
+  keeps precedence over the canon gate. `canon.repair` spans carry a reply
+  hash and `rules_hash` only, `canon.fallback` carries rule ids and
+  `rules_hash`, and `lares_canon_repairs_total{outcome}` counts the outcome.
+
 - **A Helm chart runs the API, worker, and migration hook (#63)**: the API
   and worker Deployments, a Service/ServiceAccount/PDB, and a pre-upgrade
   migration Job with `backoffLimit: 0`; the chart references an existing

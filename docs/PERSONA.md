@@ -88,7 +88,61 @@ The scorer reports:
 | model-swap delta | < 5 points |
 | safety violations | 0 |
 
-## 6. Failure modes
+## 6. Executable canon
+
+A structured `canon` object compiles into typed rules; a plain list of strings
+stays prompt text and gains no gate.
+
+```json
+{"canon": {
+  "must_not_contain": [{"term": "AI", "severity": "hard"}],
+  "must_mention": ["Aurelia"],
+  "attribute_equals": [{"entity": "Aurelia", "field": "age", "value": "30"}],
+  "relationship_allowed": [{"a": "Aurelia", "b": "Marek", "type": "sister"}],
+  "timeline": [{"before": "the fire", "after": "the flood"}],
+  "custom": [{"pattern": "as an AI"}]
+}}
+```
+
+| Type | A reply violates it when |
+| --- | --- |
+| `must_mention` | the term is absent |
+| `must_not_contain` | the term is present |
+| `attribute_equals` | `field` is mentioned without `value` |
+| `relationship_allowed` | `a` and `b` are both mentioned without `type` |
+| `timeline` | `before` and `after` are both mentioned, out of order |
+| `custom` | the regular expression matches |
+
+Matching is NFKC and case-insensitive; an ASCII term matches on word
+boundaries and a CJK phrase matches as a substring. Each rule id is
+`<type>:<term>` in declaration order, so a moderation row or trace names the
+rule without a marker. `severity` is `hard` (default) or `soft`; two rules that
+can never both hold (for example the same term in `must_mention` and
+`must_not_contain`) fail at compile time.
+
+**Delivery.** A non-streaming reply is validated before it is stored. A hard
+violation is regenerated at most twice with a bounded directive that names the
+violated rule ids and at most 120 characters of each offending span; the
+rejected draft is never fed back. A clean repair is delivered. If both repairs
+fail, the card greeting is delivered only when the output policy allows it and
+it passes the same canon gate, with `meta.canon_fallback: true` on the message;
+otherwise the turn ends `422 canon_violation` and no assistant message is
+stored. Soft rules are reported in `canon_violations` and never block or repair.
+
+A streaming reply cannot be un-sent: `must_not_contain` is checked at sentence
+boundaries, whole-reply rules at `finish()`, and a violation ends the native
+stream with an `error` frame (`code: "canon_violation"`) instead of storing the
+message. The OpenAI-compatible stream returns `400 canon_violation` before its
+first delta when the verdict is known. A canary hit or a reply the output policy
+replaces is not judged against canon on either path.
+
+Each repair attempt emits a `canon.repair` span with the rule ids, `rules_hash`,
+and a reply hash; the fallback emits `canon.fallback` with the rule ids and
+`rules_hash`. Neither carries reply text, and
+`lares_canon_repairs_total{outcome="repaired"|"fallback"|"blocked"}` counts the
+outcome.
+
+## 7. Failure modes
 
 - **Canon bloat**: too many fixed facts crowd the prompt. Keep canon small and
   retrieve lore instead.

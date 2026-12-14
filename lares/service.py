@@ -3659,21 +3659,26 @@ class App:
         generate: Callable[[PersonaSpec], str],
         *,
         canary: str = "",
-    ) -> Tuple[str, List[Dict[str, Any]]]:
+    ) -> Tuple[str, List[Dict[str, Any]], bool]:
         """Regenerate a hard-rejected reply, capped at ``MAX_CANON_REPAIRS``.
 
-        Each attempt is screened and validated in memory. The loop itself never
-        calls :meth:`_enforce_canon`: when no attempt comes back clean it
-        returns the last candidate and the caller's terminal gate records the
-        single moderation row and raises the typed 422. ``canary`` is the
-        context's marker, so a hit stops repair before evidence text can reach a
-        prompt; a reply the output policy replaces is not judged against canon
-        (the same precedence as the streaming path).
+        Each attempt is screened and validated in memory. A clean repair is
+        delivered; when every attempt fails, a card greeting that itself passes
+        canon is the safe in-character fallback. Without one the loop itself
+        still never calls :meth:`_enforce_canon`: it returns the last candidate
+        and the caller's terminal gate records the single moderation row and
+        raises the typed 422. ``canary`` is the caller's marker, so a hit stops
+        repair before evidence text can reach a prompt; a reply the output
+        policy replaces is not judged against canon (the same precedence as the
+        streaming path).
+
+        Returns the candidate, the failed attempts, and whether the greeting
+        fallback was used.
         """
 
         rules = self._canon_rules(spec)
         if not rules:
-            return reply, []
+            return reply, [], False
         attempts: List[Dict[str, Any]] = []
         candidate = reply
         repaired_to_clean = False
@@ -3722,16 +3727,45 @@ class App:
                 },
             ):
                 candidate = generate(target)
+        used_fallback = False
+        if attempts and not repaired_to_clean and not screened and not leaked:
+            # The card asks for a safe in-character line after the last failed
+            # regeneration. A card greeting is the only candidate that is not
+            # invented at runtime, so it is delivered only if it passes canon.
+            greeting = str(spec.greeting or "").strip()
+            if greeting:
+                delivered, verdict = self._screen_reply(greeting)
+                fallback_hard = [
+                    item
+                    for item in validate_reply(delivered, {}, rules)
+                    if item["severity"] == "hard"
+                ]
+                if verdict["action"] == "allow" and not fallback_hard:
+                    used_fallback = True
+                    candidate = delivered
+                    if collector is not None:
+                        with collector.span(
+                            "canon.fallback",
+                            {
+                                "rules": attempts[-1]["rules"][:MAX_REPAIR_RULES],
+                                "rules_hash": rules.rules_hash,
+                            },
+                        ):
+                            pass
         if attempts and not screened and not leaked:
             # A policy-screened reply is not a canon outcome; that path has
             # its own moderation label and must not be counted as a block.
+            if repaired_to_clean:
+                outcome = "repaired"
+            elif used_fallback:
+                outcome = "fallback"
+            else:
+                outcome = "blocked"
             self.metrics.inc(
                 "lares_canon_repairs_total",
-                labels={
-                    "outcome": "repaired" if repaired_to_clean else "blocked"
-                },
+                labels={"outcome": outcome},
             )
-        return candidate, attempts
+        return candidate, attempts, used_fallback
 
     def _enforce_canon(
         self, spec: PersonaSpec, reply: str, user_message_id: Optional[str]
@@ -3833,6 +3867,8 @@ class App:
         meta: Dict[str, Any] = {}
         if partial:
             meta["partial"] = True
+        if context.get("canon_fallback"):
+            meta["canon_fallback"] = True
         if screen_verdict["action"] != "allow":
             meta["screened"] = True
             meta["screen_action"] = screen_verdict.get("action")
@@ -4006,12 +4042,14 @@ class App:
                     history=context["history"],
                 )
 
-        reply, _repairs = self._repair_canon(
+        reply, _repairs, fallback = self._repair_canon(
             context["spec"],
             generate(context["spec"]),
             generate,
             canary=str(context.get("canary") or ""),
         )
+        if fallback:
+            context["canon_fallback"] = True
         result = self._finalize_reply(
             context, reply, context["turn"], extraction=extraction, used=used
         )
@@ -5415,7 +5453,7 @@ class App:
                             target, used, user_text, history=history
                         )
 
-                reply, _repairs = self._repair_canon(
+                reply, _repairs, fallback = self._repair_canon(
                     spec,
                     generate(spec),
                     generate,
@@ -5431,6 +5469,10 @@ class App:
 
                 messages[assistant_index]["text"] = delivered
                 messages[assistant_index]["engine"] = self._engine_name()
+                if fallback:
+                    messages[assistant_index].setdefault("meta", {})[
+                        "canon_fallback"
+                    ] = True
                 if screen_verdict["action"] != "allow":
                     messages[assistant_index]["meta"]["screened"] = True
                     messages[assistant_index]["meta"]["screen_action"] = (
