@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
@@ -51,6 +52,12 @@ HASHED_FIELDS = (
 MAX_AUDIT_FIELD_CHARS = 200
 MAX_AUDIT_PAYLOAD_BYTES = 4096
 MAX_AUDIT_PAYLOAD_STRING = 256
+#: A stored string is a token, not a sentence: identifier-shaped means one run
+#: of id characters starting with a letter or digit. Digests, UUIDs, ISO
+#: timestamps and ``conv_<hex>`` ids all fit; prose (whitespace, commas, quotes,
+#: sentence punctuation) does not, which is what keeps a card number someone
+#: typed into a note out of a table that can never be erased.
+_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+@/=-]{0,199}\Z")
 
 REASON_HASH = "hash_mismatch"
 REASON_GAP = "gap"
@@ -98,6 +105,11 @@ def payload_problem(payload: Mapping[str, Any]) -> Optional[str]:
                     "payload string of %d chars exceeds %d; a ledger row stores "
                     "ids and hashes, not text"
                     % (len(value), MAX_AUDIT_PAYLOAD_STRING)
+                )
+            if value and not _IDENTIFIER_SHAPE.match(value):
+                return (
+                    "payload string %r is prose, not an identifier or hash; a "
+                    "ledger row stores ids and hashes, not text" % value[:40]
                 )
         elif isinstance(value, Mapping):
             pending.extend(value.values())

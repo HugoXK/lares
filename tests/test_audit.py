@@ -310,6 +310,36 @@ class PayloadContractTests(unittest.TestCase):
         self.assertIsNotNone(problem)
         self.assertIn("ids and hashes", problem)
 
+    def test_the_review_counterexample_is_refused_by_shape_not_size(self):
+        # #47 F3: 88 bytes, under every cap, and still a sentence carrying a
+        # card number into a table no erase can reach.
+        payload = {
+            "note": "He said his card 4111 1111 1111 1111 and we talked about "
+            "the divorce at 14:05"
+        }
+        problem = payload_problem(payload)
+        self.assertIsNotNone(problem)
+        self.assertIn("prose", problem)
+        self.assertIn("ids and hashes", problem)
+
+    def test_identifier_timestamps_uuids_and_digests_pass_the_shape(self):
+        self.assertIsNone(
+            payload_problem(
+                {
+                    "memory_id": "mem_1",
+                    "conversation": "conv_ab12:3",
+                    "at": "2026-12-14T06:08:58Z",
+                    "uuid": "3f2b8c1e-9d4a-4c7b-8e21-5a6f7c9d0e1f",
+                    "digest": "b" * 64,
+                    "count": 2,
+                    "ok": True,
+                }
+            )
+        )
+
+    def test_prose_between_identifiers_is_still_refused(self):
+        self.assertIsNotNone(payload_problem({"a": "mem_1", "b": "two words"}))
+
     def test_an_oversized_payload_is_refused(self):
         payload = {"id%d" % number: number for number in range(MAX_AUDIT_PAYLOAD_BYTES)}
         problem = payload_problem(payload)
