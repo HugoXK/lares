@@ -1354,8 +1354,10 @@ main().catch((error) => {
         self.assertIn("status=all", script)
         self.assertIn('!== "superseded"', script)
         # A first click only opens a confirmation; DELETE is sent from the
-        # confirmation button.
-        self.assertIn("Forget this relic?", script)
+        # confirmation button. The copy lives in the dictionary because the
+        # receipt uses the same two-click row now (#626).
+        self.assertIn('t("relic.forget.confirm")', script)
+        self.assertIn("function confirmRow(", script)
         self.assertIn('method: "DELETE"', script)
         # The tombstone shows when and why it was forgotten and can be undone
         # until the service's window closes.

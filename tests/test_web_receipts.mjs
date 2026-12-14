@@ -258,7 +258,15 @@ test("the edit control opens an editor instead of opening the relic", () => {
 test("the receipt actions write to the relic the chip names", () => {
   assert.equal(receiptActionUrl("mem_live"), "/v1/memories/mem_live");
   assert.equal(receiptActionUrl("mem/with space"), "/v1/memories/mem%2Fwith%20space");
-  assert.equal(receiptActionUrl(""), "/v1/memories/");
+});
+
+test("a missing memory id cannot become a collection write", () => {
+  /* #626 F2: `String(memoryId || "")` turned a lost id into `/v1/memories/`,
+     the collection URL, so a PATCH or DELETE would aim at the collection
+     instead of one relic. The helper now refuses instead of encoding it. */
+  for (const missing of ["", "   ", null, undefined]) {
+    assert.throws(() => receiptActionUrl(missing), /memory id/, String(missing));
+  }
 });
 
 test("a write never lets the chip claim an outcome the service did not give", () => {
@@ -325,7 +333,7 @@ test("the two receipt actions exist in both languages", async () => {
      a missing translation would ship as a raw key on a Chinese page. */
   await import("../lares/web/locale.js");
   const dict = globalThis.LaresI18nData?.DICT || {};
-  for (const key of ["citation.edit", "citation.forget", "citation.save"]) {
+  for (const key of ["citation.edit", "citation.forget", "citation.save", "citation.busy", "citation.terminal", "citation.forget.confirm", "note.citation_forgotten"]) {
     const entry = dict[key];
     assert.ok(Array.isArray(entry), `${key} is missing from the dictionary`);
     assert.equal(entry.length, 2, `${key} must carry English and Chinese`);
