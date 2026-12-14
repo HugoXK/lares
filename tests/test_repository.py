@@ -706,6 +706,41 @@ class RepositoryContract:
             [("conflict", 3, "conv_b"), ("promise_kept", 3, "conv_a")],
         )
 
+    def test_decay_is_deterministic_and_never_crosses_neutral(self):
+        self.repo.save_relationship(
+            {"character_id": "c1", "user_id": "u1", "trust": 0.8,
+             "intimacy": 0.2, "tension": 0.4, "updated_at": 1000.0}
+        )
+        week = self.repo.decayed_relationship("c1", "u1", now=1000.0 + 604800.0)
+        self.assertEqual((round(week["trust"], 6), round(week["intimacy"], 6),
+                          round(week["tension"], 6)), (0.4, 0.1, 0.2))
+        self.assertEqual(week, self.repo.decayed_relationship(
+            "c1", "u1", now=1000.0 + 604800.0))
+        self.assertAlmostEqual(
+            self.repo.decayed_relationship("c1", "u1", now=999.0)["trust"], 0.8)
+        far = self.repo.decayed_relationship("c1", "u1", now=1000.0 + 604800.0 * 40)
+        self.assertTrue(all(0.0 <= far[dim] < 1e-9
+                            for dim in ("trust", "intimacy", "tension")))
+
+    def test_concurrent_apply_loses_no_update(self):
+        errors = []
+
+        def worker(turn):
+            try:
+                self.repo.apply_event("c1", "u1", "milestone",
+                                      {"trust": 0.05}, source_turn=turn)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(turn,)) for turn in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertAlmostEqual(self.repo.get_relationship("c1", "u1")["trust"], 0.4)
+        self.assertEqual(len(self.repo.list_relationship_events("c1", "u1")), 8)
+
     def test_events_proactive_and_billing(self):
         self.repo.append_event({"type": "message.user", "session_id": "conv_1", "payload": {}})
         self.repo.append_event({"type": "message.assistant", "session_id": "conv_1", "payload": {}})

@@ -13,6 +13,18 @@ record.
   drill goes red on a lost event instead of passing vacuously. Like the model
   drill, it refuses to build without `LARES_CHAOS=1`.
 
+- **Relationship state decays and applies each turn once (#29)**: schema v33
+  adds `relationship_events`, an append-only log unique per
+  `(character_id, user_id, source_turn)`, and bounded `trust`, `intimacy` and
+  `tension` dimensions on the relationship row, clamped to `0..1` with a
+  neutral value of `0.0`. `apply_event` validates the seven event types and
+  applies one delta plus one log row in a single transaction; replaying a turn
+  returns the stored state without a second delta. `decayed_relationship`
+  returns the dimensions scaled by `0.5 ** (elapsed / half_life)` without
+  writing (the default half-life is one week). InMemory holds an `RLock`,
+  SQLite uses `BEGIN IMMEDIATE`, and Postgres locks the row, so concurrent
+  applies cannot lose an update. No CLI or HTTP route in this slice.
+
 - **A branch belongs to its owner (#621)**: `fork` and `rollback` now filter
   by `meta.user_id`, so one person's rollback or branch no longer tombstones or
   copies another person's memories on the shared `main` branch.

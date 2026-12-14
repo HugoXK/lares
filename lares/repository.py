@@ -1545,6 +1545,7 @@ def _timeline_order(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 RELATIONSHIP_DIMENSIONS = ("trust", "intimacy", "tension")
 RELATIONSHIP_NEUTRAL = 0.0
+RELATIONSHIP_HALF_LIFE = 604800.0
 RELATIONSHIP_EVENT_TYPES = frozenset(
     {"promise_kept", "promise_broken", "vulnerability", "conflict", "repair",
      "boundary_violation", "milestone"}
@@ -1677,6 +1678,22 @@ class _RelationshipStore:
         )
         self._persona_insert(record)
         return self.get_persona_version(record["id"])
+
+    def decayed_relationship(
+        self, character_id: str, user_id: str, now: float,
+        half_life: float = RELATIONSHIP_HALF_LIFE,
+    ) -> Dict[str, Any]:
+        if float(half_life) <= 0.0:
+            raise ValueError("half_life must be positive")
+        state = self.get_relationship(character_id, user_id) or _relationship_record(
+            {"character_id": character_id, "user_id": user_id}
+        )
+        elapsed = max(0.0, float(now) - float(state.get("updated_at") or 0.0))
+        factor = 0.5 ** (elapsed / float(half_life))
+        decayed = copy.deepcopy(state)
+        for dimension in RELATIONSHIP_DIMENSIONS:
+            decayed[dimension] = _relationship_bound(state[dimension] * factor)
+        return decayed
 
 
 def _validate_webhook_url(url: str) -> str:
@@ -2640,6 +2657,10 @@ class Repository(Protocol):
     def list_relationship_events(
         self, character_id: str, user_id: str
     ) -> List[Dict[str, Any]]: ...
+    def decayed_relationship(
+        self, character_id: str, user_id: str, now: float,
+        half_life: float = RELATIONSHIP_HALF_LIFE,
+    ) -> Dict[str, Any]: ...
 
     def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]: ...
     def get_world(self, world_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]: ...
@@ -3113,6 +3134,7 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         self.world_facts: Dict[str, Dict[str, Any]] = {}
         self.character_knowledge: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.relationship_events: Dict[str, Dict[str, Any]] = {}
+        self._relationship_lock = threading.RLock()
         self.states: Dict[str, LarState] = {}
         self.events: List[Dict[str, Any]] = []
         self.proactive: List[Dict[str, Any]] = []
