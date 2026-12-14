@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import unittest
 from types import SimpleNamespace
 
@@ -444,6 +445,80 @@ class PartialStreamTests(unittest.TestCase):
         self.assertEqual(error["event"], "error")
         self.assertEqual(error["payload"]["code"], "settle_failed")
         self.assertFalse(error["payload"]["stored"])
+
+    def test_a_store_level_settlement_failure_is_reported_not_raised(self):
+        # The guard used to catch ``LaresError`` only, so a disk-level failure
+        # escaped a generator that had already written frames: the socket died
+        # and the client saw "ended early" with no reason (#681 review).
+        class LockedStoreApp(App):
+            def _append_message(self, conversation_id, role, *args, **kwargs):
+                if role != "assistant":
+                    return super()._append_message(
+                        conversation_id, role, *args, **kwargs
+                    )
+                raise sqlite3.OperationalError("database is locked")
+
+        app = LockedStoreApp(gateway=SpyGateway())
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"]}
+        )
+        events = list(
+            app.stream_message(conversation["id"], {"text": "Hello."}).events
+        )
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertEqual(error["payload"]["code"], "settle_failed")
+        self.assertFalse(error["payload"]["stored"])
+        self.assertFalse(error["payload"]["partial"])
+
+    def test_a_failure_after_the_row_landed_still_reports_it_stored(self):
+        # A settlement can raise after the assistant row is written (the
+        # moderation row, the audit event, extraction). "stored" is the row on
+        # disk, not "finalisation raised nothing": reporting it as absent
+        # offers a retry for a partial the store already holds.
+        class BrokenEventApp(App):
+            def _append_event(self, event_type, *args, **kwargs):
+                if event_type != "message.assistant":
+                    return super()._append_event(event_type, *args, **kwargs)
+                raise sqlite3.OperationalError("database is locked")
+
+        app = BrokenEventApp(gateway=SpyGateway())
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation(
+            {"character_id": character["id"]}
+        )
+        events = list(
+            app.stream_message(conversation["id"], {"text": "Hello."}).events
+        )
+        error = events[-1]
+        self.assertEqual(error["event"], "error")
+        self.assertEqual(error["payload"]["code"], "settle_failed")
+        self.assertTrue(error["payload"]["stored"])
+        self.assertFalse(error["payload"]["partial"])
+        stored = [
+            message
+            for message in app.list_messages(conversation["id"])
+            if message.get("role") == "assistant"
+        ]
+        self.assertEqual(len(stored), 1)
+        self.assertTrue(stored[0]["text"].strip())
 
 
 class ContradictionReplyTests(unittest.TestCase):

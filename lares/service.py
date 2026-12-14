@@ -4346,6 +4346,36 @@ class App:
             finally:
                 self._finish_trace(trace)
 
+    def _stored_stream_turn(
+        self, context: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """The assistant row this stream settled, read back from the store.
+
+        The error frame tells the client whether it may retry, so the answer
+        has to come from the store rather than from "finalisation raised
+        nothing". The read is scoped by conversation id and matched on the
+        turn, and a read that itself fails yields ``None``: the client then
+        refreshes and sees the truth, which is the safe side of the question.
+        """
+
+        conversation_id = context.get("conversation", {}).get("id")
+        if not conversation_id:
+            return None
+        try:
+            rows = self.repo.list_messages(conversation_id)
+        except Exception:
+            LOGGER.warning(
+                "could not read back the settled turn of %s", conversation_id
+            )
+            return None
+        for row in reversed(rows):
+            if row.get("role") != "assistant":
+                continue
+            if int(row.get("turn") or 0) != int(context.get("turn") or 0):
+                continue
+            return row
+        return None
+
     def _stream_events_inner(
         self,
         context: Dict[str, Any],
@@ -4468,15 +4498,48 @@ class App:
                             context["branch"],
                         )
                     )
-                except LaresError as error:
+                except Exception as error:
                     # A settlement failure must not escape a generator that has
                     # already written frames: the server would drop the socket
                     # and the client would see "ended early" with no reason.
-                    # The client already has the stream error (if any); record
-                    # the settlement failure for the operator instead.
-                    finalize_error = error
+                    # Every ``Exception`` is caught, not only a ``LaresError``:
+                    # the store can fail below that seam too (``sqlite3``
+                    # "database is locked", a dropped psycopg connection, the
+                    # at-rest cipher's ``OSError``), and those are exactly the
+                    # failures that used to take the socket down after the
+                    # client already had half a reply. The ``BaseException``
+                    # ones that are not ``Exception`` (``KeyboardInterrupt``,
+                    # ``SystemExit``, ``GeneratorExit``) still propagate: those
+                    # are the server stopping, not the turn failing to settle.
+                    finalize_error = (
+                        error
+                        if isinstance(error, LaresError)
+                        else ApiError(
+                            500,
+                            "settle_failed",
+                            "the reply could not be stored",
+                        )
+                    )
                     self.metrics.inc("lares_stream_finalize_errors_total")
-                    LOGGER.warning("stream finalisation failed: %s", error)
+                    LOGGER.error(
+                        "stream finalisation failed: %s",
+                        error,
+                        exc_info=not isinstance(error, LaresError),
+                    )
+
+        stored_row = (
+            self._stored_stream_turn(context)
+            if stream_error is not None or finalize_error is not None
+            else None
+        )
+        # "stored" answers one question - may the client retry? - and only the
+        # row on disk can answer it. A settlement that raised *after* the
+        # insert (a moderation row, an event, extraction) has stored the turn;
+        # reporting that as "not stored" would offer a retry for a partial the
+        # store already holds. "partial" follows the same row when it exists.
+        stored = stored_row is not None
+        if stored:
+            partial = bool((stored_row.get("meta") or {}).get("partial"))
 
         if stream_error is not None:
             yield {
@@ -4488,7 +4551,7 @@ class App:
                     # The frame is written after settlement, so a client that
                     # refreshes on it sees the stored turn, never a race with
                     # the finalisation that is still running.
-                    "stored": finalize_error is None,
+                    "stored": stored,
                     "turn": int(context["turn"]),
                 },
             }
@@ -4499,8 +4562,8 @@ class App:
                 "payload": {
                     "code": finalize_error.code,
                     "message": finalize_error.message,
-                    "partial": False,
-                    "stored": False,
+                    "partial": partial,
+                    "stored": stored,
                     "turn": int(context["turn"]),
                 },
             }
