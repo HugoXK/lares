@@ -608,6 +608,26 @@ class SealedTraceSpansTests(unittest.TestCase):
         )
         self.assertIsNone(self.repo.get_turn_trace("turn_1"))
 
+    def test_a_conversationless_merge_is_sealed_too(self):
+        self.repo.save_turn_trace(
+            self.trace(conversation_id=None, spans=[], trace_id="c" * 32)
+        )
+        merged = self.repo.merge_turn_trace_if_conversation_exists(
+            self.trace(conversation_id=None)
+        )
+        self.assertEqual(
+            [span["name"] for span in merged["spans"]], ["retrieve"]
+        )
+        stored = self.raw_spans()
+        self.assertTrue(stored.startswith(PREFIX))
+        self.assertNotIn("secret plan", stored)
+        self.assertEqual(
+            self.repo.get_turn_trace("turn_1")["spans"][0]["attributes"][
+                "query.preview"
+            ],
+            "the secret plan",
+        )
+
     def test_a_tampered_span_blob_fails_closed(self):
         self.repo.save_turn_trace(self.trace())
         stored = self.raw_spans()

@@ -8341,7 +8341,7 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                     None,
                     value["turn"],
                     value["trace_id"],
-                    json.dumps(value["spans"], ensure_ascii=False),
+                    self._trace_spans_json(value),
                     value["prompt_hash"],
                     value["prompt_preview"],
                     value["status"],
