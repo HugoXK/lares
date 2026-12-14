@@ -84,6 +84,16 @@ record.
   with `ON DELETE CASCADE` makes the erase's conversation delete the single
   cascade point, closing the cross-connection residue that could commit a trace
   between the sweep and the delete.
+- **Retrieval has a recall gate (#623)**: `make bench-recall` scores the
+  retrieval path against a checked-in world of human-labelled neighbours and
+  reports `recall@k`, p50/p95 latency, and the candidates scanned. The target
+  exits non-zero on a recall drop beyond `0.02`, a p95 above `250ms`, or extra
+  scanning; the fixture digest refuses a stale baseline after a label edit. The
+  fixture is deterministic (hash embedder, frozen instant), so the score
+  measures retrieval, not the machine. **The gate is not wired into
+  `.github/workflows/ci.yml` or `nightly.yml` yet** — adding a check that can
+  turn every pull request red is an Owner-side direct commit, so nothing on
+  `main` runs it automatically today; run it by hand or through `make ci`.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
