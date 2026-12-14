@@ -1,6 +1,6 @@
 apiVersion: v2
 name: lares
-description: Lares companion engine API only; the worker and migration hook are not charted yet
+description: Lares companion engine API, worker, and migration hook
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

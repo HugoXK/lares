@@ -5,6 +5,11 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A Helm chart runs the API, worker, and migration hook (#63)**: the API
+  and worker Deployments, a Service/ServiceAccount/PDB, and a pre-upgrade
+  migration Job with `backoffLimit: 0`; the chart references an existing
+  Secret and never templates one, and a CI job lints and validates it.
+
 - **A bad provider is found before a user finds it (#681)**: `lares model check`
   sends one 32-token completion and reports the result with exit `0`/`1`/`2`
   (answered / provider error / not configured). It never prints the key. The

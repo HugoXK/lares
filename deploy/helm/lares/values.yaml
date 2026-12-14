@@ -22,6 +22,9 @@ serviceAccount:
 
 api:
   replicas: 2
+worker:
+  replicas: 1
+  intervalSeconds: 5
 
 service:
   type: ClusterIP
@@ -68,6 +71,12 @@ probes:
     timeoutSeconds: 3
     failureThreshold: 60
     successThreshold: 1
+
+migrations:
+  # A failed migration must not be retried over a half-applied schema.
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  resources: {}
 
 podDisruptionBudget:
   enabled: true

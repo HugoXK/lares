@@ -1,12 +1,9 @@
 """P59 (#63): the Helm chart renders, fails loudly, and never holds a secret.
 
 The chart is the deployment contract, so these tests render it with the same
-binary an operator runs instead of re-implementing template rules in Python.
+binary the CI job runs instead of re-implementing template rules in Python.
 ``helm`` is an external tool: without it the class skips rather than pretending
-the chart was checked. No CI job installs ``helm`` yet, so this module skips
-everywhere until a workflow PR adds one; run it locally with ``helm`` and
-``kubeconform`` on PATH. That gap is deliberate and tracked, not hidden: the
-chart ships with local render evidence only.
+the chart was checked. The CI `helm` job installs it and runs this module.
 """
 
 import shutil
@@ -41,12 +38,25 @@ class HelmChartTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_default_render_has_the_api_workloads(self):
+    def test_default_render_has_api_worker_and_migration_hook(self):
         output = render().stdout
-        self.assertEqual(output.count("kind: Deployment"), 1)
-        for kind in ("Service", "PodDisruptionBudget", "ServiceAccount"):
+        self.assertEqual(output.count("kind: Deployment"), 2)
+        for kind in ("Job", "Service", "PodDisruptionBudget", "ServiceAccount"):
             self.assertIn("kind: " + kind, output)
-        self.assertNotIn("kind: Job", output)
+        self.assertIn('"helm.sh/hook": pre-install,pre-upgrade', output)
+        self.assertIn(
+            '"helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded',
+            output,
+        )
+        self.assertIn("backoffLimit: 0", output)
+
+    def test_a_second_render_keeps_the_hook_job_name_and_annotations(self):
+        def job(text):
+            return text.split("kind: Job", 1)[1].split("---", 1)[0]
+
+        first, second = job(render().stdout), job(render().stdout)
+        self.assertEqual(first, second)
+        self.assertIn("name: lares-migrate", first)
 
     def test_missing_secret_fails_with_a_message_that_names_it(self):
         result = render("--set", "existingSecret=", check=False)
