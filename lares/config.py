@@ -168,6 +168,10 @@ class Config:
     model_fallback_base_url: Optional[str] = None
     model_fallback_api_key: Optional[str] = None
     model_fallback_name: Optional[str] = None
+    #: Production contract: refuse to serve the deterministic demo when no
+    #: provider is configured. Off by default so local play and tests keep
+    #: working; a partial provider config (one of base/key) always fails closed.
+    model_required: bool = False
     stream_include_usage: bool = True
     fixture_dir: str = "tests/fixtures/chat"
     fixture_mode: str = "off"
@@ -297,6 +301,7 @@ class Config:
             model_fallback_base_url=os.getenv("LARES_MODEL_FALLBACK_BASE_URL") or None,
             model_fallback_api_key=os.getenv("LARES_MODEL_FALLBACK_API_KEY") or None,
             model_fallback_name=os.getenv("LARES_MODEL_FALLBACK_NAME") or None,
+            model_required=_env_bool("LARES_MODEL_REQUIRED", False),
             stream_include_usage=_env_bool("LARES_STREAM_INCLUDE_USAGE", True),
             fixture_dir=os.getenv("LARES_FIXTURE_DIR") or "tests/fixtures/chat",
             fixture_mode=fixture_mode,
