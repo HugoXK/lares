@@ -1315,6 +1315,15 @@ the same transaction-scoped advisory lock on the subject id. The rule is
 enforced in the shared store sink, so every conversation-less caller is
 covered, not just the MCP route.
 
+`turn_records` (schema v34) is the replay store behind #56: one row per settled
+turn holding the exact prompt and output, hashes over the stored (possibly
+redacted) text, and the retrieval, parameter, tool-call and usage snapshots.
+Pruning shares the same `LARES_RETENTION_DAYS` pass (`records_pruned` in the
+maintenance report). DSAR erase removes the subject's rows; export omits them
+on purpose, because they derive from the exported messages and a prompt can
+quote a shared relic the subject does not own. The replay commands land in a
+follow-up slice.
+
 ## Retrieval inspection (P16)
 
 Every chat turn also writes one bounded `turn_retrievals` row: the ranked

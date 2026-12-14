@@ -57,6 +57,7 @@ PINNED_DIGESTS = {
     31: "edaac9fa5ff697dda3b0669c9ea29fc714fcea5db4e7c5ee46d8032f803053aa",
     32: "6146b277bec84904f21f888cd0beffd0096a202189eaf392eb94ed94aa363e9f",
     33: "adeb44bfdca5b480ad7abe82852d3e79ea3f7964ce01828caa67a1ec7f3f8869",
+    34: "554247024aee9555e3f65e2f83b62dd2c3b6f2ccc22abc959deb0eb27b5d5cb2",
 }
 
 # The Postgres ladder is not a textual clone: v1 has no counterpart, so a step
@@ -95,6 +96,7 @@ PINNED_POSTGRES_DIGESTS = {
     31: "178d0bf2a594dcb439b0be74d6d4965d0e7285e8869bd3cefb953171b5d439d7",
     32: "96fd4d8028079e3b2cd53c1b061bc77936d2d22a381a20c1906519edc64a710e",
     33: "19a41736871e1ac97ee56beeceb838890289dd9875ba3bef68eaa70b9f2de075",
+    34: "4075f6142ccd2ecd6b4cc69b3a77aee22d48e94b163da42c4726e8e9c77fbf6e",
 }
 
 
@@ -150,7 +152,7 @@ class RegistryShapeTests(unittest.TestCase):
             [step.version for step in STEPS if step.postgres_statements],
             [
                 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-                21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+                21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
             ],
             "v1 (core schema) has no Postgres step",
         )
@@ -184,6 +186,7 @@ class RegistryShapeTests(unittest.TestCase):
                 {"version": 31, "name": "immutable persona versions and conversation pinning"},
                 {"version": 32, "name": "world facts and character knowledge"},
                 {"version": 33, "name": "relationship state and append-only events"},
+                {"version": 34, "name": "replayable turn records"},
             ],
         )
         self.assertEqual(pending_migrations(()), [

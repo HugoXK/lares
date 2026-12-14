@@ -1004,6 +1004,43 @@ def _sqlite_up_v33(conn: SqliteMigrationConnection) -> None:
     conn.executescript(MIGRATION_V33_RELATIONSHIP)
 
 
+# P53a (#56): one replayable record per settled turn. The hashes cover the
+# stored (redacted) text, and the unique key is the turn identity, so a retried
+# finalisation updates the record instead of leaving two answers. JSON payloads
+# are text so a direct adapter read cannot depend on a driver's decoder. SQLite
+# gives ``DOUBLE PRECISION`` REAL affinity, so one statement list serves both
+# dialects; the SQLite script is its joined form.
+_TURN_RECORD_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS turn_records ("
+    " id TEXT PRIMARY KEY,"
+    " tenant_id TEXT NOT NULL DEFAULT 'default',"
+    " user_id TEXT,"
+    " conversation_id TEXT NOT NULL,"
+    " turn INTEGER NOT NULL,"
+    " character_id TEXT NOT NULL,"
+    " persona_version TEXT,"
+    " prompt_text TEXT NOT NULL,"
+    " prompt_hash TEXT NOT NULL,"
+    " retrieval_json TEXT NOT NULL DEFAULT '[]',"
+    " params_json TEXT NOT NULL DEFAULT '{}',"
+    " tool_calls_json TEXT NOT NULL DEFAULT '[]',"
+    " usage_json TEXT NOT NULL DEFAULT '{}',"
+    " output_text TEXT NOT NULL,"
+    " output_hash TEXT NOT NULL,"
+    " redacted INTEGER NOT NULL DEFAULT 0,"
+    " created_at DOUBLE PRECISION NOT NULL)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_turn_records_turn"
+    " ON turn_records(tenant_id, conversation_id, turn)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_records_tenant_created"
+    " ON turn_records(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_records_user_created"
+    " ON turn_records(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_turn_records_conversation"
+    " ON turn_records(conversation_id, turn)",
+)
+MIGRATION_V34_TURN_RECORDS = ";\n".join(_TURN_RECORD_STATEMENTS)
+POSTGRES_V34_TURN_RECORDS = _TURN_RECORD_STATEMENTS
+
 POSTGRES_V19_MEMORY_TRUST = (
     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL "
     "DEFAULT 'character'",
@@ -1946,7 +1983,7 @@ def _outbox_tables_exist(conn: Any) -> None:
 # migrate a database that is quietly one version short (#232 pin 5). Bumping the
 # schema means adding the step *and* moving this number; one edit alone fails
 # loudly on every use.
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 34
 
 STEPS: Tuple[Migration, ...] = (
     Migration(1, "core schema", (SCHEMA_V1,)),
@@ -2152,6 +2189,12 @@ STEPS: Tuple[Migration, ...] = (
         (MIGRATION_V33_RELATIONSHIP,),
         POSTGRES_V33_RELATIONSHIP,
         sqlite_up=_sqlite_up_v33,
+    ),
+    Migration(
+        34,
+        "replayable turn records",
+        (MIGRATION_V34_TURN_RECORDS,),
+        POSTGRES_V34_TURN_RECORDS,
     ),
 )
 
