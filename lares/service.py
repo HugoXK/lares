@@ -167,7 +167,13 @@ from .observability import (
 from .otlp import should_sample
 from .pagination import paginate
 from .payments import handle_stripe_event, verify_stripe_signature
-from .persona import PersonaSpec, compile_canon, score_reply, validate_reply
+from .persona import (
+    CanonStreamGuard,
+    PersonaSpec,
+    compile_canon,
+    score_reply,
+    validate_reply,
+)
 from .planner import plan as plan_proactive
 from .proactive import Candidate
 from .proactive import decide as decide_candidates
@@ -3657,6 +3663,23 @@ class App:
         raise ApiError(422, "canon_violation", "reply violates a hard canon rule",
                        extra={"violations": hard, "rules_hash": rules.rules_hash})
 
+    def _record_stream_canon(
+        self, context: Dict[str, Any], violations: Sequence[Dict[str, Any]]
+    ) -> None:
+        """Record a streamed hard violation; only rule ids are stored (#25)."""
+
+        self.repo.append_moderation(
+            {
+                "content_type": "reply",
+                "content_id": context["user_message"]["id"],
+                "action": "rejected",
+                "labels": [item["rule_id"] for item in violations],
+                "reporter_id": "system:canon",
+                "reason": "canon violation (streamed)",
+                "created_at": self.now(),
+            }
+        )
+
     def _finalize_reply(
         self,
         context: Dict[str, Any],
@@ -4418,6 +4441,9 @@ class App:
             canary = str(context.get("canary") or "")
             pending = ""
             leaked = False
+            rules = compile_canon(context["spec"])
+            guard = CanonStreamGuard(rules)
+            canon_blocked: Optional[List[Dict[str, Any]]] = None
             try:
                 stream = streamer(
                     context["spec"],
@@ -4435,6 +4461,10 @@ class App:
                             labels={"engine": engine},
                         )
                     parts.append(delta)
+                    violation = guard.feed(delta)
+                    if violation is not None:
+                        canon_blocked = [violation]
+                        break
                     if not canary:
                         yield {"event": "chunk", "text": delta}
                         continue
@@ -4455,6 +4485,44 @@ class App:
                 stream_finished = True
                 if canary and not leaked and pending:
                     yield {"event": "chunk", "text": pending}
+                if canon_blocked is None and not leaked:
+                    violation = guard.finish()
+                    if violation is not None:
+                        canon_blocked = [violation]
+                if canon_blocked is None and not leaked and rules:
+                    # Whole-reply rules (must_mention, timeline, ...) can only
+                    # be decided once the reply is complete. Like the
+                    # non-streaming gate, a reply the safety screen replaces
+                    # is not judged against canon.
+                    screened, screen_verdict = self._screen_reply(
+                        "".join(parts)
+                    )
+                    if screen_verdict["action"] == "allow":
+                        canon_blocked = [
+                            item
+                            for item in validate_reply(screened, {}, rules)
+                            if item["severity"] == "hard"
+                        ] or None
+                if canon_blocked is not None:
+                    # Same terminal shape as the rest of the streaming paths
+                    # (#774): the text is already on the wire, so the answer is
+                    # a reported violation plus a turn that was not stored, not
+                    # an error frame the client cannot attach to a reply.
+                    yield {
+                        "event": "done",
+                        "payload": {
+                            "reply": "".join(parts),
+                            "engine": engine,
+                            "stored": False,
+                            "canon_violations": canon_blocked,
+                            "extraction": {"status": "skipped"},
+                            "memories_used": [],
+                            "memory_written": [],
+                            "relationship": None,
+                            "turn": context["turn"],
+                        },
+                    }
+                    return
             except LaresError as error:
                 stream_error = error
                 partial = bool("".join(parts).strip())
@@ -4468,6 +4536,12 @@ class App:
                 close = getattr(stream, "close", None)
                 if close is not None:
                     close()
+                if canon_blocked is not None and stream_error is None:
+                    # The partial text is already on the wire; the turn is
+                    # rejected and no assistant message is stored, exactly as
+                    # the non-streaming hard gate would do.
+                    self._record_stream_canon(context, canon_blocked)
+                    return
                 reply = "".join(parts)
                 if not reply.strip():
                     reply = STREAM_ERROR_REPLY
@@ -5032,6 +5106,27 @@ class App:
                 "policy_blocked",
                 "reply blocked by policy",
                 extra={"labels": verdict["labels"]},
+            )
+
+        rules = compile_canon(context["spec"])
+        hard = (
+            [
+                item
+                for item in validate_reply(delivered, {}, rules)
+                if item["severity"] == "hard"
+            ]
+            if verdict["action"] == "allow"
+            else []
+        )
+        if hard:
+            self._record_stream_canon(context, hard)
+            trace.status = "error"
+            self._finish_trace(trace)
+            raise openai_compat.compat_error(
+                400,
+                "canon_violation",
+                "reply violates a hard canon rule",
+                extra={"violations": hard, "rules_hash": rules.rules_hash},
             )
 
         deltas = openai_compat.delta_parts(delivered)
