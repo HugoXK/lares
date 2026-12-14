@@ -94,6 +94,12 @@ record.
   `.github/workflows/ci.yml` or `nightly.yml` yet** — adding a check that can
   turn every pull request red is an Owner-side direct commit, so nothing on
   `main` runs it automatically today; run it by hand or through `make ci`.
+- **Consent can be granted and withdrawn from the CLI (#617)**: `lares memory
+  shares {list,grant,revoke}` creates and removes a `memory_shares` grant for a
+  character in the caller's tenant. The service methods refuse to grant over
+  another subject's relic (403) and a foreign character (404); revoke is
+  idempotent and never deletes the source relic. A member only lists its own
+  subject; an operator may name another.
 - **The retrieval order is tunable without a code change (#618)**:
   `LARES_SCOPE_WEIGHTS` is a JSON object of scope -> weight, merged over the
   `#22` defaults (`conversation 1.0, character 1.0, user_profile 0.8,
