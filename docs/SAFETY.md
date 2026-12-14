@@ -76,6 +76,11 @@ deployment opts in with `LARES_AGE_GATE=require`; the default remains `off`.
   highest `required_level`, and the widest night window across rows), never one
   market's row; each decision reports the matrix `version`. The rows are
   deployment defaults, not legal advice - review them per market.
+- **Disclosure.** The console renders an explicit "you are talking with an AI
+  character, not a human" notice before the room, with an acknowledgement that
+  is remembered in this browser, plus an `AI companion` badge in the room
+  header. The notice is chrome: the server gate never trusts the local
+  acknowledgement, so clearing storage only shows the text again.
 - **Data.** Evidence is hashed in memory; only `{user_id, tenant_id, result,
   method, evidence_sha256, verified_at, expires_at, min_age, matrix_version}` is
   stored as one `age_verification` event - no evidence, birth date, document, or

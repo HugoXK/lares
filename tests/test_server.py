@@ -1082,6 +1082,32 @@ class StaticConsoleTests(unittest.TestCase):
         self.assertIn("LaresI18nData", module)
         self.assertNotIn('"motto":', module)
 
+    def test_console_discloses_that_the_companion_is_ai(self):
+        status, body, _ = self._get("/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        self.assertIn('id="ai-notice"', page)
+        self.assertIn('data-i18n="ai.notice"', page)
+        self.assertIn('id="ai-notice-ack"', page)
+        self.assertIn('data-i18n="ai.badge"', page)
+        _, body, _ = self._get("/assets/app.js")
+        script = body.decode("utf-8")
+        self.assertIn("lares.aiNotice", script)
+        # #628: the stored acknowledgement has to actually hide the notice, so
+        # the JS keeps toggling the attribute and the served stylesheet must
+        # carry a rule that beats its own author `display: flex`. The comment
+        # on the rule is not enough - a UA `[hidden]` loses to any author
+        # declaration, which is what the review caught.
+        self.assertIn("aiNotice.hidden = aiNoticeAcknowledged()", script)
+        self.assertIn("aiNotice.hidden = true", script)
+        _, body, _ = self._get("/assets/style.css")
+        sheet = body.decode("utf-8")
+        start = sheet.index(".ai-notice[hidden]")
+        self.assertIn("display: none", sheet[start:start + 60])
+        # The guard must be a later rule than the base one, so a reader sees
+        # the fix at the place the bug was introduced.
+        self.assertLess(sheet.index(".ai-notice {"), start)
+
     @unittest.skipUnless(shutil.which("node"), "node is needed to run the boot")
     def test_locale_boot_honours_the_stored_locale(self):
         _, body, _ = self._get("/assets/locale.js")
