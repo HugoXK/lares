@@ -123,17 +123,38 @@ def _span(text: str, term: str) -> Optional[Dict[str, Any]]:
     return {"start": index, "end": index + len(term), "text": text[index:index + len(term)]}
 
 
+def _ordered(text: str, before: str, after: str) -> bool:
+    """``before`` appears no later than ``after`` in the NFKC+casefolded text.
+
+    Presence is ``_mentions``' job; this comparison has to agree with it, or a
+    capitalised phrase is "present" for the pairing but invisible to
+    ``str.find`` on the raw text, which made a reversed order pass. Whitespace
+    is collapsed so a phrase split across a newline still orders.
+    """
+
+    hay = "".join(_normalise(text).split())
+    first = hay.find("".join(_normalise(before).split()))
+    second = hay.find("".join(_normalise(after).split()))
+    if first < 0 or second < 0:
+        return True  # nothing to order: the pairing test already decided
+    return first <= second
+
+
 def _rule(rule_type: str, item: Any) -> CanonRule:
     """One rule from a bare term, a term mapping, or the typed parameters."""
     if rule_type in ("must_mention", "must_not_contain"):
         term = str((item.get("term") if isinstance(item, Mapping) else item) or "")
         params: Dict[str, Any] = {}
     elif rule_type == "custom":
-        if not isinstance(item, Mapping):
-            raise ValueError(f"canon rule {rule_type} must be a mapping")
-        term = str(item.get("pattern") or item.get("regex") or "").strip()
+        # #25: a bare ``custom: <pattern>`` string and a ``{"pattern": ...}``
+        # mapping are both accepted - ``_string_rules`` names ``custom`` as a
+        # legacy prefix, so demanding a mapping there raised on every such card.
+        if isinstance(item, Mapping):
+            term = str(item.get("pattern") or item.get("regex") or "").strip()
+        else:
+            term = str(item or "").strip()
         params = {"pattern": term}
-        re.compile(term)  # malformed input is a compile-time ValueError
+        re.compile(term)  # malformed input is a compile-time error
     else:
         if not isinstance(item, Mapping):
             raise ValueError(f"canon rule {rule_type} must be a mapping")
@@ -237,9 +258,18 @@ def _check_rule(rule: CanonRule, text: str) -> Optional[Dict[str, Any]]:
         ok = not _mentions(text, rule.term)
         span, why = _span(text, rule.term), f"reply must not contain {rule.term!r}"
     elif rule.type == "attribute_equals":
-        field, value = params["field"], params["value"]
-        ok = not _mentions(text, field) or _mentions(text, value)
-        span, why = _span(text, field), f"{field!r} must equal {value!r}"
+        entity, field = params["entity"], params["field"]
+        value = params["value"]
+        # #25: the rule is about *this* entity's attribute. A reply that talks
+        # about someone else's eyes is not evidence either way, so the claim
+        # only counts once the entity is named; naming the field without the
+        # value is the violation.
+        ok = (
+            not _mentions(text, field)
+            or _mentions(text, value)
+            or not _mentions(text, entity)
+        )
+        span, why = _span(text, field), f"{entity!r} {field!r} must equal {value!r}"
     elif rule.type == "relationship_allowed":
         first, second = params["a"], params["b"]
         pair = _mentions(text, first) and _mentions(text, second)
@@ -248,7 +278,7 @@ def _check_rule(rule: CanonRule, text: str) -> Optional[Dict[str, Any]]:
     elif rule.type == "timeline":
         before, after = params["before"], params["after"]
         pair = _mentions(text, before) and _mentions(text, after)
-        ok = not pair or text.find(before) <= text.find(after)
+        ok = not pair or _ordered(text, before, after)
         span, why = _span(text, after), f"{before!r} must precede {after!r}"
     else:
         match = re.search(rule.term, text)
@@ -429,6 +459,13 @@ class PersonaSpec:
             issues.append("boundaries.min_age must be an integer")
         elif min_age < 18:
             issues.append("boundaries.min_age must be >= 18 for the default policy")
+        # #25: compile here so a card that can never answer says so in its own
+        # payload, at creation, instead of failing its first reply with a 500
+        # after the user's message was already stored.
+        try:
+            compile_canon(self)
+        except ValueError as error:
+            issues.append(f"canon does not compile: {error}")
         return issues
 
     @property

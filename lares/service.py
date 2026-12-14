@@ -3620,10 +3620,18 @@ class App:
         """Validate a reply; a hard violation is typed and recorded, never stored.
 
         Only rule ids reach moderation, so blocked text cannot leak into a
-        later prompt.
+        later prompt. A spec whose canon cannot compile is a character bug
+        rather than a reply bug, and it answers ``422 canon_invalid`` instead
+        of raising whatever ``compile_canon`` raised as a raw 500.
         """
 
-        rules = compile_canon(spec)
+        try:
+            rules = compile_canon(spec)
+        except ValueError as error:
+            raise ApiError(
+                422, "canon_invalid", f"character canon does not compile: {error}",
+                extra={"canon_error": str(error)},
+            ) from error
         if not rules:
             return []
         violations = validate_reply(reply, {}, rules)
@@ -3631,7 +3639,7 @@ class App:
         if not hard:
             return violations
         self.repo.append_moderation({
-            "content_type": "message", "content_id": user_message_id,
+            "content_type": "reply", "content_id": user_message_id,
             "action": "rejected", "labels": [item["rule_id"] for item in hard],
             "reporter_id": "system:canon", "reason": "canon violation",
             "created_at": self.now(),
@@ -3648,8 +3656,15 @@ class App:
         engine: Optional[str] = None,
         extraction: Optional[Dict[str, Any]] = None,
         enforce_canon: bool = True,
+        canon_raise: bool = True,
     ) -> Dict[str, Any]:
-        """Persist the assistant turn and run the agent path."""
+        """Persist the assistant turn and run the agent path.
+
+        ``canon_raise=False`` is the streaming shape: the text is already on
+        the wire by the time this runs, so a hard violation cannot become a
+        422. The moderation row is still written and the turn is **not**
+        stored - the payload reports the violations instead.
+        """
 
         resolved_engine = engine or self._engine_name()
         if self._canary_in_reply(context, reply, "reply"):
@@ -3657,9 +3672,25 @@ class App:
         delivered, screen_verdict = self._screen_reply(reply)
         canon_violations: List[Dict[str, Any]] = []
         if enforce_canon and screen_verdict["action"] == "allow":
-            canon_violations = self._enforce_canon(
-                context["spec"], delivered, context["user_message"]["id"]
-            )
+            try:
+                canon_violations = self._enforce_canon(
+                    context["spec"], delivered, context["user_message"]["id"]
+                )
+            except ApiError as error:
+                if canon_raise:
+                    raise
+                violations = list((error.extra or {}).get("violations") or [])
+                return {
+                    "reply": delivered,
+                    "engine": resolved_engine,
+                    "stored": False,
+                    "extraction": {"status": "skipped"},
+                    "memories_used": [],
+                    "memory_written": [],
+                    "relationship": None,
+                    "turn": turn,
+                    "canon_violations": violations,
+                }
         critic = score_reply(context["spec"], delivered)
 
         meta: Dict[str, Any] = {}
@@ -4386,7 +4417,8 @@ class App:
                     context["turn"],
                     engine=engine,
                     extraction=extraction,
-                    enforce_canon=False,
+                    enforce_canon=True,
+                    canon_raise=False,
                 )
                 payload["memories_used"] = [memory.to_dict() for memory in used]
                 if payload["extraction"].get("status") == "applied":
@@ -4517,7 +4549,6 @@ class App:
 
         payload = self._finalize_reply(
             context, reply, turn, engine=engine, extraction=extraction,
-            enforce_canon=False,
         )
         payload.update(
             self._attribution(
