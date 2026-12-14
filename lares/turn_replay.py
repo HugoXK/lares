@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, as_messages
 from .persona import PersonaSpec
-from .usage import estimate_tokens
+from .usage import estimate_tokens, leaf_usage
 
 EXIT_OK = 0
 EXIT_DIFFERENT = 1
@@ -393,11 +393,13 @@ def run_turn_replay(
     turn: int,
     *,
     tenant_id: str = "default",
+    model: str = "stub",
     commit: bool = False,
+    gateway: Any = None,
     max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
     budget_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Reconstruct one turn and re-run it with the deterministic gateway."""
+    """Reconstruct one turn and re-run it; only a commit may call a real model."""
 
     record = repository.get_turn_record(conversation_id, turn, tenant_id=tenant_id)
     if record is None:
@@ -405,6 +407,10 @@ def run_turn_replay(
     check = integrity(record)
     if not check["ok"]:
         raise ReplayRunError("stored hashes do not match the record")
+    if model not in ("stub", "real"):
+        raise ReplayRunError("model must be stub or real")
+    if model == "real" and not commit:
+        raise ReplayRunError("real replay requires --commit")
     rebuilt = _reconstruct(
         repository,
         record,
@@ -416,19 +422,32 @@ def run_turn_replay(
     prompt_hash = digest(prompt_text)
     prompt_matches = prompt_hash == record["prompt_hash"]
 
-    output = DeterministicGateway(budget_tokens=budget_tokens).reply(
-        rebuilt["spec"],
-        rebuilt["memories"],
-        rebuilt["user_text"],
-        history=rebuilt["history"],
-    )
-    usage = {
-        "model": "reference",
-        "calls": 1,
-        "prompt_tokens": estimate_tokens(prompt_text),
-        "completion_tokens": estimate_tokens(output),
-        "cost_micros": 0,
-    }
+    if model == "stub":
+        output = DeterministicGateway(budget_tokens=budget_tokens).reply(
+            rebuilt["spec"],
+            rebuilt["memories"],
+            rebuilt["user_text"],
+            history=rebuilt["history"],
+        )
+        usage = {
+            "model": "reference",
+            "calls": 1,
+            "prompt_tokens": estimate_tokens(prompt_text),
+            "completion_tokens": estimate_tokens(output),
+            "cost_micros": 0,
+        }
+    else:
+        if gateway is None:
+            raise ReplayRunError("real replay needs a gateway")
+        with leaf_usage() as captured:
+            output = gateway.reply(
+                rebuilt["spec"],
+                rebuilt["memories"],
+                rebuilt["user_text"],
+                history=rebuilt["history"],
+            )
+        usage = {"model": str(getattr(gateway, "model", model)), "calls": 1}
+        usage.update(dict(captured))
     output = str(output)
     output_hash = digest(output)
     replay_record = dict(record)
@@ -447,7 +466,7 @@ def run_turn_replay(
             "turn": record["turn"],
             "redacted": bool(record.get("redacted")),
         },
-        "model": "stub",
+        "model": model,
         "committed": bool(commit),
         "prompt_hash": prompt_hash,
         "stored_prompt_hash": record["prompt_hash"],
@@ -469,7 +488,7 @@ def run_turn_replay(
                     "turn_id": record["id"],
                     "conversation_id": record["conversation_id"],
                     "turn": int(record["turn"]),
-                    "model": "stub",
+                    "model": model,
                     "prompt_hash": prompt_hash,
                     "output_hash": output_hash,
                     "prompt_matches": prompt_matches,
