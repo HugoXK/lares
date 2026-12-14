@@ -50,6 +50,7 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_MODEL_NAME` | `deepseek-chat` | model id |
 | `LARES_MODEL_TIMEOUT` | `30` | model timeout in seconds |
 | `LARES_MODEL_MAX_TOKENS` | `2048` | output budget for one reply; a cut reply fails loudly |
+| `LARES_MODEL_CONTINUATIONS` | `0` | extra provider calls that finish a cut reply (`0..8`); each call costs tokens |
 | `LARES_MODEL_REQUIRED` | `false` | `1` refuses to start without a provider instead of serving the deterministic demo |
 | `LARES_MODEL_RETRIES` | `2` | retries on upstream failure (0 disables) |
 | `LARES_MODEL_RETRY_BACKOFF` | `0.2` | exponential backoff base, seconds |
@@ -965,6 +966,43 @@ can show it and offer a retry instead of pretending the answer is complete.
 Raise the budget for a persona that legitimately writes long answers. Do not
 suppress the code: a truncated turn is a content defect, not a transport
 hiccup, and retrying it with the same budget produces the same cut.
+
+### Finishing a cut reply: `LARES_MODEL_CONTINUATIONS`
+
+`LARES_MODEL_CONTINUATIONS` (default `0`, maximum `8`) opts into bounded
+continuation. When a provider stops with `finish_reason: "length"`, the
+gateway sends one more request with the partial reply in history and a narrow
+“continue from exactly here” instruction, and appends the new segment. The
+assembled text is returned to the service as one reply, so screening,
+attribution, persistence, and the usage ledger are unchanged. Each unit is one
+extra provider call and the total output can reach `(n + 1) ×
+LARES_MODEL_MAX_TOKENS`; the default is off so a deployment pays only when it
+asks for this.
+
+If the continuation is still cut, the turn fails as `model_truncated` with the
+whole partial answer attached and is stored as `partial` (P07d-2). An empty
+segment is never continued: a provider that ignores the instruction would
+otherwise spend the budget in a loop.
+
+The replay record describes the turn, not the helper call: `prompt_text` keeps
+the prompt the user's turn assembled and `output_text` is the assembled reply,
+so `replay run` reconstructs the question that produced the answer rather than
+the “continue” instruction. Token usage is summed across every call that
+answered, and `model` is the id of the call that answered last.
+
+Under `LARES_CONTEXT_BUDGET_TOKENS`, the partial reply is the newest history
+turn and the allocator never spends it: the re-ask always carries the text it is
+finishing, even when that turn alone exceeds the budget (`context_over_budget`
+records the overflow the way it does for the persona). Dropping it would send
+“continue from where you stopped” with nothing to continue, and the model would
+start over — `partial` followed by a whole second answer, worse than the
+truncation this feature replaces.
+
+Retry skips a cut (`ModelTruncated.retryable = False`), because the same
+provider with the same budget cuts in the same place. A configured fallback is
+still tried: a different provider may not cut at all, so the turn answers from
+the secondary with the original prompt and the primary's partial segments are
+dropped. The `model_truncated` error is only reported when no provider answers.
 
 ### Preflight: `lares model check`
 

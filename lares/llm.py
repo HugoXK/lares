@@ -184,13 +184,18 @@ def _budgeted_messages(
             )
         )
     count = len(turns)
+    newest = count - 1
     for index, (role, text) in enumerate(turns):
         sections.append(
             BudgetSection(
                 name=f"history:{index:04d}",
                 text=text,
                 utility=(index + 1) / count if count else 0.0,
-                droppable=True,
+                # The newest turn is the immediate context: dropping it hands a
+                # continuation a "continue from where you stopped" with nothing
+                # to continue, so the model restarts and the caller gets
+                # ``partial + a whole new answer`` (CR at a82b17dd).
+                droppable=index != newest,
                 item_id=f"history:{index:04d}",
             )
         )
@@ -765,9 +770,15 @@ class OpenAICompatibleGateway:
                         self.provider,
                     )
                 )
-            self._raise_if_cut(
-                choice.get("finish_reason") if isinstance(choice, dict) else None
-            )
+            try:
+                self._raise_if_cut(
+                    choice.get("finish_reason") if isinstance(choice, dict) else None
+                )
+            except ModelTruncated as error:
+                # The caller needs the text a continuation would append to; a
+                # stream consumer already has it from the deltas.
+                error.extra["partial"] = text
+                raise
             return text
 
     def stream_reply(
@@ -1037,6 +1048,11 @@ def build_gateway(
     resolved_include_usage = (
         config.stream_include_usage if config is not None else True
     )
+    resolved_continuations = (
+        max(0, min(8, int(config.model_continuations)))
+        if config is not None
+        else 0
+    )
     # One token budget for the whole turn (#23). ``None``/0 keeps the legacy
     # character cap, so an operator who never set it sees the old prompt.
     resolved_budget = (
@@ -1049,6 +1065,11 @@ def build_gateway(
         if usage_recorder is None:
             return leaf
         return ObservedGateway(leaf, usage_recorder)
+
+    def continued(leaf: ModelGateway) -> ModelGateway:
+        if resolved_continuations <= 0:
+            return leaf
+        return ContinuingGateway(leaf, continuations=resolved_continuations)
 
     # A half-configured provider is a typo, not a request for the demo: one of
     # the pair set means the other was meant to be. Fail at startup instead of
@@ -1080,19 +1101,23 @@ def build_gateway(
 
     primary: ModelGateway
     if resolved_base and resolved_key:
-        primary = observed(
-            OpenAICompatibleGateway(
-                resolved_base,
-                resolved_key,
-                resolved_model,
-                timeout=resolved_timeout,
-                max_tokens=resolved_max_tokens,
-                budget_tokens=resolved_budget,
-                stream_include_usage=resolved_include_usage,
+        primary = continued(
+            observed(
+                OpenAICompatibleGateway(
+                    resolved_base,
+                    resolved_key,
+                    resolved_model,
+                    timeout=resolved_timeout,
+                    max_tokens=resolved_max_tokens,
+                    budget_tokens=resolved_budget,
+                    stream_include_usage=resolved_include_usage,
+                )
             )
         )
     else:
-        primary = observed(DeterministicGateway(budget_tokens=resolved_budget))
+        primary = continued(
+            observed(DeterministicGateway(budget_tokens=resolved_budget))
+        )
 
     retries = config.model_retries if config else 0
     backoff = config.model_retry_backoff if config else 0.2
@@ -1100,15 +1125,17 @@ def build_gateway(
         primary = RetryingGateway(primary, retries=retries, backoff=backoff)
 
     if fallback_base and fallback_key:
-        secondary = observed(
-            OpenAICompatibleGateway(
-                fallback_base,
-                fallback_key,
-                fallback_model or resolved_model,
-                timeout=resolved_timeout,
-                max_tokens=resolved_max_tokens,
-                budget_tokens=resolved_budget,
-                stream_include_usage=resolved_include_usage,
+        secondary = continued(
+            observed(
+                OpenAICompatibleGateway(
+                    fallback_base,
+                    fallback_key,
+                    fallback_model or resolved_model,
+                    timeout=resolved_timeout,
+                    max_tokens=resolved_max_tokens,
+                    budget_tokens=resolved_budget,
+                    stream_include_usage=resolved_include_usage,
+                )
             )
         )
         if retries > 0:
@@ -1132,6 +1159,168 @@ def build_gateway(
         )
 
     return primary
+
+
+#: A continuation is a narrow instruction, not a new turn. Models asked to
+#: "continue" often summarize or restart; both are worse than the cut answer.
+CONTINUE_PROMPT = (
+    "Continue the previous reply from exactly where it stopped. "
+    "Do not repeat what you already wrote, do not add a preamble, and do not "
+    "summarize. Output only the remaining text."
+)
+
+
+class ContinuingGateway:
+    """Append bounded continuations when a provider stops at its budget (#681).
+
+    A ``ModelTruncated`` is deterministic: the same request with the same
+    budget cuts at the same place, so retrying is waste. This wrapper instead
+    sends one more request with the partial reply in history and a narrow
+    "continue" turn. The assembled text is a single reply to the caller, so the
+    service screens and stores it exactly once. The default is off; an operator
+    opts in with ``LARES_MODEL_CONTINUATIONS`` and pays for the extra calls.
+    """
+
+    def __init__(self, inner: ModelGateway, *, continuations: int = 1) -> None:
+        self.inner = inner
+        self.continuations = max(0, min(8, int(continuations)))
+        self.name = f"continue({getattr(inner, 'name', type(inner).__name__)})"
+        self.provider = getattr(inner, "provider", "reference")
+
+    @staticmethod
+    def _history_with(
+        history: Sequence[Mapping[str, Any]],
+        prompt: str,
+        segment: str,
+    ) -> List[Dict[str, str]]:
+        return list(history) + [
+            {"role": "user", "text": prompt},
+            {"role": "assistant", "text": segment},
+        ]
+
+    @property
+    def model(self) -> Any:
+        """The served model id of the leaf, as the service reports it (#688)."""
+
+        return getattr(self.inner, "model", None)
+
+    def attach_metrics(self, metrics: Any) -> None:
+        """Share the metrics registry with the leaf under this wrapper (#688).
+
+        Without this hop the recorder below never sees the registry, so a
+        continued turn keeps its summed tokens but loses its usage metrics.
+        """
+
+        attach = getattr(self.inner, "attach_metrics", None)
+        if attach is not None:
+            attach(metrics)
+
+    @staticmethod
+    def _snapshot_prompt(collector: Any) -> Any:
+        """Capture the turn's own prompt before the first continuation (#688)."""
+
+        if collector is None:
+            return None
+        return (
+            getattr(collector, "replay_prompt", None),
+            dict(getattr(collector, "replay_params", {}) or {}),
+            getattr(collector, "prompt_hash", None),
+            getattr(collector, "prompt_preview", ""),
+        )
+
+    @staticmethod
+    def _restore_prompt(collector: Any, snapshot: Any) -> None:
+        """Put the turn's prompt back after a helper call overwrote it (#688).
+
+        ``record_prompt`` keeps the last leaf assembly, which is right for a
+        fallback (that call produced the reply) but wrong here: the durable
+        record would otherwise say the user's ask was "Continue the previous
+        reply…". Replay reads that record, so the turn's own prompt has to
+        survive the extra call.
+        """
+
+        if collector is None or snapshot is None:
+            return
+        prompt, params, digest, preview = snapshot
+        collector.replay_prompt = prompt
+        collector.replay_params = params
+        collector.prompt_hash = digest
+        collector.prompt_preview = preview
+
+    def reply(
+        self,
+        spec: PersonaSpec,
+        memories: Sequence[Memory],
+        user_text: str,
+        history: Sequence[Mapping[str, Any]] = (),
+    ) -> str:
+        segments: List[str] = []
+        call_history = list(history)
+        prompt = user_text
+        collector = current_collector()
+        turn_prompt: Any = None
+        try:
+            for attempt in range(self.continuations + 1):
+                try:
+                    segment = self.inner.reply(
+                        spec, memories, prompt, call_history
+                    )
+                except ModelTruncated as error:
+                    segment = str(error.extra.get("partial") or "")
+                    if attempt >= self.continuations or not segment.strip():
+                        error.extra["partial"] = "".join(segments + [segment])
+                        raise
+                    if turn_prompt is None:
+                        turn_prompt = self._snapshot_prompt(collector)
+                    segments.append(segment)
+                    call_history = self._history_with(
+                        call_history, prompt, segment
+                    )
+                    prompt = CONTINUE_PROMPT
+                    continue
+                segments.append(segment)
+                return "".join(segments)
+            raise AssertionError("unreachable")  # pragma: no cover
+        finally:
+            self._restore_prompt(collector, turn_prompt)
+
+    def stream_reply(
+        self,
+        spec: PersonaSpec,
+        memories: Sequence[Memory],
+        user_text: str,
+        history: Sequence[Mapping[str, Any]] = (),
+    ) -> Iterator[str]:
+        segments: List[str] = []
+        call_history = list(history)
+        prompt = user_text
+        collector = current_collector()
+        turn_prompt: Any = None
+        try:
+            for attempt in range(self.continuations + 1):
+                produced: List[str] = []
+                try:
+                    for delta in self.inner.stream_reply(
+                        spec, memories, prompt, call_history
+                    ):
+                        produced.append(str(delta))
+                        yield str(delta)
+                except ModelTruncated as error:
+                    segment = "".join(produced)
+                    if attempt >= self.continuations or not segment.strip():
+                        error.extra["partial"] = "".join(segments + [segment])
+                        raise
+                    if turn_prompt is None:
+                        turn_prompt = self._snapshot_prompt(collector)
+                    segments.append(segment)
+                    call_history = self._history_with(
+                        call_history, prompt, segment
+                    )
+                    prompt = CONTINUE_PROMPT
+                    continue
+                return
+        finally:
+            self._restore_prompt(collector, turn_prompt)
 
 
 class RetryingGateway:
