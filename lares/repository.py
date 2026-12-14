@@ -1313,6 +1313,81 @@ class _PersonaVersionStore:
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]:
         return sorted(self._persona_rows(character_id),
                       key=lambda row: (row["created_at"], row["id"]))
+# P27a (#30): the four visibility levels a world fact may carry. Only
+# ``public`` is free: ``faction``, ``private`` and ``secret`` all need an
+# explicit knowledge edge, because there is no faction-membership table yet
+# and a level nobody enforces is a level that leaks.
+WORLD_VISIBILITIES = ("public", "faction", "private", "secret")
+
+
+def _epoch_or_none(value: Any, field: str) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise BadRequest(f"{field} must be epoch seconds or null") from None
+
+
+def _fact_known(fact: Dict[str, Any], known: bool, as_of: float) -> bool:
+    """The one visibility/timeline rule both adapters share (#30)."""
+
+    start, end = fact.get("valid_from"), fact.get("valid_to")
+    if (start is not None and float(start) > as_of) or (
+        end is not None and float(end) <= as_of
+    ):
+        return False
+    return fact["visibility"] == "public" or known
+
+
+def _world_row(world: Dict[str, Any]) -> Dict[str, Any]:
+    tenant_id = str(world.get("tenant_id") or "").strip()
+    name = str(world.get("name") or "").strip()
+    if not tenant_id or not name:
+        raise BadRequest("a world needs a tenant_id and a name")
+    return {
+        "id": world.get("id") or ("wld_" + uuid.uuid4().hex[:16]),
+        "tenant_id": tenant_id,
+        "name": name,
+    }
+
+
+def _world_fact_row(fact: Dict[str, Any]) -> Dict[str, Any]:
+    world_id = str(fact.get("world_id") or "")
+    text = str(fact.get("fact") or "").strip()
+    visibility = str(fact.get("visibility") or "")
+    if not world_id or not text:
+        raise BadRequest("a fact needs a world_id and text")
+    if visibility not in WORLD_VISIBILITIES:
+        raise BadRequest("visibility must be one of " + ", ".join(WORLD_VISIBILITIES))
+    valid_from = _epoch_or_none(fact.get("valid_from"), "valid_from")
+    valid_to = _epoch_or_none(fact.get("valid_to"), "valid_to")
+    if valid_from is not None and valid_to is not None and valid_from > valid_to:
+        # #30 review: an inverted window would be stored and then never match
+        # the ``valid_from <= now < valid_to`` predicate, which is a silent
+        # hole. Refuse it at write time instead.
+        raise BadRequest("valid_from must not be after valid_to")
+    return {
+        "id": fact.get("id") or ("wfact_" + uuid.uuid4().hex[:16]),
+        "world_id": world_id, "fact": text, "visibility": visibility,
+        "valid_from": valid_from, "valid_to": valid_to,
+    }
+
+
+def _knowledge_row(knowledge: Dict[str, Any]) -> Dict[str, Any]:
+    character_id = str(knowledge.get("character_id") or "")
+    fact_id = str(knowledge.get("fact_id") or "")
+    source = str(knowledge.get("source") or "").strip()
+    if not character_id or not fact_id or not source:
+        raise BadRequest("knowledge needs a character_id, fact_id and source")
+    return {"character_id": character_id, "fact_id": fact_id,
+            "knows": bool(knowledge.get("knows")), "source": source}
+
+
+def _timeline_order(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows.sort(key=lambda row: (
+        row.get("valid_from") is not None, row.get("valid_from") or 0.0, row["id"]))
+    return rows
 
 
 def _validate_webhook_url(url: str) -> str:
@@ -2075,6 +2150,28 @@ class Repository(Protocol):
     def save_relationship(self, relationship: Dict[str, Any]) -> None: ...
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
 
+    def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]: ...
+    def get_world(self, world_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]: ...
+    def save_world_fact(
+        self, fact: Dict[str, Any], *, tenant_id: str
+    ) -> Dict[str, Any]: ...
+    def list_world_facts(
+        self, world_id: str, *, tenant_id: str
+    ) -> List[Dict[str, Any]]: ...
+    def save_character_knowledge(self, knowledge: Dict[str, Any]) -> Dict[str, Any]: ...
+    def list_character_knowledge(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def can_know(
+        self, character_id: str, fact_id: str, as_of: float, *, tenant_id: str
+    ) -> bool: ...
+    def world_facts_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]: ...
+
     def save_state(self, state: LarState) -> None: ...
     def get_state(self, lar_id: str) -> Optional[LarState]: ...
 
@@ -2497,6 +2594,12 @@ class InMemoryRepository(_PersonaVersionStore):
         self.deliveries: Dict[str, Dict[str, Any]] = {}
         self.inbox_items: Dict[str, Dict[str, Any]] = {}
         self.relationships: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        # P27a (#30): worlds are tenant rows; facts carry visibility and a
+        # timeline; knowledge is the explicit edge that turns a private/secret
+        # fact visible. ``world_facts_for`` reads all three, never a fact alone.
+        self.worlds: Dict[str, Dict[str, Any]] = {}
+        self.world_facts: Dict[str, Dict[str, Any]] = {}
+        self.character_knowledge: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.states: Dict[str, LarState] = {}
         self.events: List[Dict[str, Any]] = []
         self.proactive: List[Dict[str, Any]] = []
@@ -3153,6 +3256,88 @@ class InMemoryRepository(_PersonaVersionStore):
     def get_relationship(self, character_id: str, user_id: str) -> Optional[Dict[str, Any]]:
         relationship = self.relationships.get((character_id, user_id))
         return copy.deepcopy(relationship) if relationship else None
+
+    # ------------------------------------------------------- world knowledge
+    def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        value = _world_row(world)
+        with self._list_lock:
+            self.worlds[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def get_world(self, world_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        world = self.worlds.get(world_id)
+        if world is None or (tenant_id is not None and world["tenant_id"] != tenant_id):
+            return None
+        return copy.deepcopy(world)
+
+    def save_world_fact(
+        self, fact: Dict[str, Any], *, tenant_id: str
+    ) -> Dict[str, Any]:
+        value = _world_fact_row(fact)
+        # #30 review: the world lookup carries the tenant, so a caller cannot
+        # attach a fact to another tenant's world by guessing its id. The same
+        # message covers "absent" and "not yours" on purpose.
+        if self.get_world(value["world_id"], tenant_id=tenant_id) is None:
+            raise BadRequest("unknown world_id")
+        with self._list_lock:
+            self.world_facts[value["id"]] = copy.deepcopy(value)
+        return copy.deepcopy(value)
+
+    def _world_visible(
+        self, fact: Dict[str, Any], tenant_id: str, world_id: Optional[str]
+    ) -> bool:
+        world = self.worlds.get(fact["world_id"])
+        return bool(
+            world is not None
+            and world["tenant_id"] == tenant_id
+            and (world_id is None or fact["world_id"] == world_id)
+        )
+
+    def list_world_facts(
+        self, world_id: str, *, tenant_id: str
+    ) -> List[Dict[str, Any]]:
+        return _timeline_order([
+            copy.deepcopy(fact) for fact in self.world_facts.values()
+            if fact["world_id"] == world_id
+            and self._world_visible(fact, tenant_id, world_id)
+        ])
+
+    def save_character_knowledge(self, knowledge: Dict[str, Any]) -> Dict[str, Any]:
+        value = _knowledge_row(knowledge)
+        with self._list_lock:
+            self.character_knowledge[(value["character_id"], value["fact_id"])] = value
+        return copy.deepcopy(value)
+
+    def list_character_knowledge(self, character_id: str) -> List[Dict[str, Any]]:
+        rows = [copy.deepcopy(row) for (owner, _), row in self.character_knowledge.items()
+                if owner == character_id]
+        rows.sort(key=lambda row: row["fact_id"])
+        return rows
+
+    def can_know(
+        self, character_id: str, fact_id: str, as_of: float, *, tenant_id: str
+    ) -> bool:
+        fact = self.world_facts.get(fact_id)
+        if fact is None or not self._world_visible(fact, tenant_id, None):
+            return False
+        edge = self.character_knowledge.get((character_id, fact_id))
+        return _fact_known(fact, bool(edge and edge["knows"]), float(as_of))
+
+    def world_facts_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        moment = float(as_of)
+        rows = [copy.deepcopy(fact) for fact in self.world_facts.values()
+                if self._world_visible(fact, tenant_id, world_id)
+                and _fact_known(fact, bool(
+                    (edge := self.character_knowledge.get((character_id, fact["id"])))
+                    and edge["knows"]), moment)]
+        return _timeline_order(rows)
 
     def save_state(self, state: LarState) -> None:
         self.states[state.lar_id] = LarState.from_dict(state.to_dict())
@@ -6859,6 +7044,103 @@ class SqliteRepository(_PersonaVersionStore):
             "interactions": int(row["interactions"]),
             "last_interaction_at": row["last_interaction_at"],
         }
+
+    # ------------------------------------------------------- world knowledge
+    def save_world(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        value = _world_row(world)
+        self._replace_row("worlds", ("id", "tenant_id", "name"),
+                          (value["id"], value["tenant_id"], value["name"]))
+        return value
+
+    def get_world(self, world_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        sql, params = "SELECT * FROM worlds WHERE id = ?", [world_id]
+        if tenant_id is not None:
+            sql, params = sql + " AND tenant_id = ?", [world_id, tenant_id]
+        row = self._fetchone(sql, tuple(params))
+        return dict(row) if row is not None else None
+
+    def save_world_fact(
+        self, fact: Dict[str, Any], *, tenant_id: str
+    ) -> Dict[str, Any]:
+        value = _world_fact_row(fact)
+        if self.get_world(value["world_id"], tenant_id=tenant_id) is None:
+            raise BadRequest("unknown world_id")
+        self._replace_row(
+            "world_facts", ("id", "world_id", "fact", "visibility", "valid_from", "valid_to"),
+            (value["id"], value["world_id"], value["fact"], value["visibility"],
+             value["valid_from"], value["valid_to"]))
+        return value
+
+    def list_world_facts(
+        self, world_id: str, *, tenant_id: str
+    ) -> List[Dict[str, Any]]:
+        # The join is the tenant filter: a world that is not the caller's is
+        # indistinguishable from one that never existed.
+        return _timeline_order([dict(row) for row in self._fetchall(
+            "SELECT f.* FROM world_facts f JOIN worlds w ON w.id = f.world_id "
+            "WHERE w.tenant_id = ? AND f.world_id = ?", (tenant_id, world_id))])
+
+    def save_character_knowledge(self, knowledge: Dict[str, Any]) -> Dict[str, Any]:
+        value = _knowledge_row(knowledge)
+        self._replace_row(
+            "character_knowledge", ("character_id", "fact_id", "knows", "source"),
+            (value["character_id"], value["fact_id"], int(value["knows"]), value["source"]),
+            conflict="character_id, fact_id")
+        return value
+
+    def list_character_knowledge(self, character_id: str) -> List[Dict[str, Any]]:
+        rows = []
+        for row in self._fetchall(
+                "SELECT * FROM character_knowledge WHERE character_id = ? ORDER BY fact_id",
+                (character_id,)):
+            value = dict(row)
+            value["knows"] = bool(value["knows"])
+            rows.append(value)
+        return rows
+
+    def can_know(
+        self, character_id: str, fact_id: str, as_of: float, *, tenant_id: str
+    ) -> bool:
+        fact = self._fetchone(
+            "SELECT f.* FROM world_facts f JOIN worlds w ON w.id = f.world_id "
+            "WHERE f.id = ? AND w.tenant_id = ?", (fact_id, tenant_id))
+        if fact is None:
+            return False
+        edge = self._fetchone(
+            "SELECT knows FROM character_knowledge WHERE character_id = ? AND fact_id = ?",
+            (character_id, fact_id))
+        return _fact_known(dict(fact), bool(edge and edge["knows"]), float(as_of))
+
+    def world_facts_for(
+        self,
+        character_id: str,
+        as_of: float,
+        *,
+        tenant_id: str,
+        world_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        # The visibility predicate is in the query: a caller that forgets a
+        # Python filter still cannot see a secret fact without an edge. The
+        # inner join scopes every row to the caller's tenant *and* drops a
+        # fact whose world is gone, so an orphan cannot stay visible.
+        sql = (
+            "SELECT f.* FROM world_facts f "
+            "JOIN worlds w ON w.id = f.world_id "
+            "LEFT JOIN character_knowledge k "
+            "ON k.fact_id = f.id AND k.character_id = ? "
+            "WHERE w.tenant_id = ? "
+            "AND (f.valid_from IS NULL OR f.valid_from <= ?) "
+            "AND (f.valid_to IS NULL OR f.valid_to > ?) "
+            "AND (f.visibility = 'public' OR k.knows = 1)"
+        )
+        params: List[Any] = [
+            character_id, tenant_id, float(as_of), float(as_of)
+        ]
+        if world_id is not None:
+            sql, params = sql + " AND f.world_id = ?", params + [world_id]
+        return _timeline_order(
+            [dict(row) for row in self._fetchall(sql, tuple(params))]
+        )
 
     # ------------------------------------------------------------------- state
     def save_state(self, state: LarState) -> None:

@@ -2567,8 +2567,178 @@ class SceneSchemaTests(unittest.TestCase):
         )
 
 
+class WorldFactContract:
+    """P27a (#30): worlds, visibility, knowledge and the timeline, per adapter.
+
+    The review of #30 found the read path had no tenant and no world in it and
+    no test could see that, so every cell of the visibility matrix is asserted
+    here against both adapters rather than probed once by hand.
+    """
+
+    NOW = 1000.0
+
+    def world(self, world_id="world_a", tenant_id="tenant-a"):
+        return self.repo.save_world(
+            {"id": world_id, "tenant_id": tenant_id, "name": "Aurelia's court"}
+        )["id"]
+
+    def fact(self, world_id, text, visibility, tenant_id="tenant-a", **window):
+        return self.repo.save_world_fact(
+            {"world_id": world_id, "fact": text, "visibility": visibility, **window},
+            tenant_id=tenant_id,
+        )
+
+    def know(self, fact_id, character_id="lar_1", knows=True, source="test"):
+        return self.repo.save_character_knowledge(
+            {"character_id": character_id, "fact_id": fact_id,
+             "knows": knows, "source": source}
+        )
+
+    def visible(self, character_id="lar_1", tenant_id="tenant-a",
+                world_id=None, as_of=None):
+        rows = self.repo.world_facts_for(
+            character_id, self.NOW if as_of is None else as_of,
+            tenant_id=tenant_id, world_id=world_id,
+        )
+        return sorted(row["fact"] for row in rows)
+
+    def forget_world(self, world_id):
+        worlds = getattr(self.repo, "worlds", None)
+        if worlds is not None:
+            worlds.pop(world_id, None)
+        else:
+            self.repo._execute("DELETE FROM worlds WHERE id = ?", (world_id,))
+
+    def test_only_public_is_free_and_every_other_level_needs_an_edge(self):
+        world = self.world()
+        facts = {level: self.fact(world, level, level)
+                 for level in repository.WORLD_VISIBILITIES}
+        self.assertEqual(self.visible(), ["public"])
+
+        for level in ("faction", "private", "secret"):
+            self.know(facts[level]["id"])
+        self.assertEqual(self.visible(),
+                         ["faction", "private", "public", "secret"])
+
+        # Revocation keeps the edge row and hides the fact again.
+        self.know(facts["secret"]["id"], knows=False, source="revoked")
+        self.assertEqual(self.visible(), ["faction", "private", "public"])
+        self.assertEqual(
+            [row["knows"] for row in self.repo.list_character_knowledge("lar_1")
+             if row["fact_id"] == facts["secret"]["id"]],
+            [False],
+        )
+
+    def test_the_timeline_is_half_open_and_excludes_the_future(self):
+        world = self.world()
+        self.fact(world, "undated", "public")
+        self.fact(world, "open", "public", valid_from=self.NOW - 10)
+        self.fact(world, "ended", "public", valid_from=self.NOW - 20,
+                  valid_to=self.NOW - 1)
+        # ``valid_to`` is exclusive: ending exactly now already excludes it.
+        self.fact(world, "ends-now", "public", valid_from=self.NOW - 20,
+                  valid_to=self.NOW)
+        self.fact(world, "future", "public", valid_from=self.NOW + 1)
+        self.assertEqual(self.visible(), ["open", "undated"])
+        self.assertEqual(self.visible(as_of=self.NOW + 2),
+                         ["future", "open", "undated"])
+        # A knowledge edge does not override the timeline.
+        future = [row for row in self.repo.list_world_facts(world, tenant_id="tenant-a")
+                  if row["fact"] == "future"][0]
+        self.know(future["id"])
+        self.assertEqual(self.visible(), ["open", "undated"])
+
+    def test_another_tenants_world_is_invisible(self):
+        mine = self.world()
+        theirs = self.world("world_b", tenant_id="tenant-b")
+        self.fact(mine, "mine", "public")
+        self.fact(theirs, "theirs", "public", tenant_id="tenant-b")
+        self.assertEqual(self.visible(), ["mine"])
+        self.assertEqual(self.visible(tenant_id="tenant-b"), ["theirs"])
+        # Naming the other tenant's world does not open a hole either.
+        self.assertEqual(self.visible(world_id=theirs), [])
+        self.assertEqual(self.visible(tenant_id="tenant-b", world_id=mine), [])
+
+    def test_world_id_narrows_the_read(self):
+        first = self.world()
+        second = self.world("world_c", tenant_id="tenant-a")
+        self.fact(first, "first", "public")
+        self.fact(second, "second", "public")
+        self.assertEqual(self.visible(), ["first", "second"])
+        self.assertEqual(self.visible(world_id=first), ["first"])
+        self.assertEqual(self.visible(world_id=second), ["second"])
+
+    def test_a_fact_whose_world_is_gone_is_invisible(self):
+        world = self.world()
+        self.fact(world, "orphan", "public")
+        self.assertEqual(self.visible(), ["orphan"])
+        self.forget_world(world)
+        self.assertEqual(self.visible(), [])
+        self.assertEqual(
+            [row["fact"] for row in self.repo.list_world_facts(
+                world, tenant_id="tenant-a")],
+            [],
+        )
+
+    def test_a_world_is_only_read_back_for_its_own_tenant(self):
+        world = self.world()
+        self.assertEqual(self.repo.get_world(world)["name"], "Aurelia's court")
+        self.assertIsNone(self.repo.get_world(world, tenant_id="tenant-b"))
+        self.assertIsNone(self.repo.get_world("world_missing"))
+
+    def test_an_edge_belongs_to_one_character(self):
+        world = self.world()
+        fact = self.fact(world, "secret", "secret")
+        self.know(fact["id"], character_id="lar_1")
+        self.know(fact["id"], character_id="lar_2", knows=False)
+        self.assertEqual(self.visible(character_id="lar_1"), ["secret"])
+        self.assertEqual(self.visible(character_id="lar_2"), [])
+        # One row per (character, fact): a second write replaces, never fans out.
+        self.know(fact["id"], character_id="lar_1", source="second")
+        rows = [row for row in self.repo.list_character_knowledge("lar_1")
+                if row["fact_id"] == fact["id"]]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["source"], "second")
+
+    def test_can_know_does_not_answer_across_tenants(self):
+        world = self.world()
+        fact = self.fact(world, "public fact", "public")
+        self.assertTrue(self.repo.can_know(
+            "lar_1", fact["id"], self.NOW, tenant_id="tenant-a"))
+        self.assertFalse(self.repo.can_know(
+            "lar_1", fact["id"], self.NOW, tenant_id="tenant-b"))
+
+    def test_a_fact_is_only_written_into_its_own_tenants_world(self):
+        theirs = self.world("world_b", tenant_id="tenant-b")
+        with self.assertRaises(BadRequest):
+            self.fact(theirs, "planted", "public", tenant_id="tenant-a")
+        with self.assertRaises(BadRequest):
+            self.fact("world_does_not_exist", "nowhere", "public")
+        self.assertEqual(self.visible(), [])
+        self.assertEqual(self.visible(tenant_id="tenant-b"), [])
+
+    def test_an_inverted_window_is_refused_at_write_time(self):
+        world = self.world()
+        with self.assertRaises(BadRequest):
+            self.fact(world, "backwards", "public",
+                      valid_from=self.NOW, valid_to=self.NOW - 5)
+        self.assertEqual(self.visible(), [])
+
+    def test_the_timeline_order_is_stable_for_both_adapters(self):
+        world = self.world()
+        self.fact(world, "late", "public", valid_from=self.NOW - 1)
+        self.fact(world, "undated", "public")
+        self.fact(world, "early", "public", valid_from=self.NOW - 9,
+                  valid_to=self.NOW - 2)
+        self.fact(world, "middle", "public", valid_from=self.NOW - 5)
+        order = [row["fact"] for row in self.repo.world_facts_for(
+            "lar_1", self.NOW, tenant_id="tenant-a")]
+        self.assertEqual(order, ["undated", "middle", "late"])
+
+
 class InMemoryRepositoryTests(
-    RepositoryContract, DeliveryContract, ShareContract, SceneContract, PersonaVersionContract, unittest.TestCase
+    RepositoryContract, DeliveryContract, ShareContract, SceneContract,
+    PersonaVersionContract, WorldFactContract, unittest.TestCase,
 ):
     def make_repo(self):
         return InMemoryRepository()
@@ -2619,7 +2789,8 @@ class InMemoryListMemoriesRaceTests(unittest.TestCase):
 
 
 class SqliteRepositoryTests(
-    RepositoryContract, DeliveryContract, ShareContract, SceneContract, PersonaVersionContract, unittest.TestCase
+    RepositoryContract, DeliveryContract, ShareContract, SceneContract,
+    PersonaVersionContract, WorldFactContract, unittest.TestCase,
 ):
     def make_repo(self):
         return SqliteRepository(":memory:")
@@ -3461,11 +3632,14 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (
-                migrations.SCHEMA_VERSION,
-                "immutable persona versions and conversation pinning",
-            ),
+            (migrations.SCHEMA_VERSION, "world facts and character knowledge"),
         )
+        # #30 review: one command per element, because ``Migration.up``
+        # executes each statement on its own connection call.
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[32]), 4)
+        newest_sql = "\n".join(migrations.POSTGRES_MIGRATION_STEPS[32])
+        for table in ("worlds", "world_facts", "character_knowledge"):
+            self.assertIn("CREATE TABLE IF NOT EXISTS " + table, newest_sql)
         approvals = next(
             item for item in migrations.STEPS if item.name == "memory write approvals"
         )
@@ -3491,10 +3665,10 @@ class LoreEntriesMigrationTests(unittest.TestCase):
             "proactive_decisions",
             migrations.POSTGRES_MIGRATION_STEPS[30][0],
         )
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 3)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[31]), 3)
         self.assertIn(
             "persona_versions",
-            migrations.POSTGRES_MIGRATION_STEPS[newest.version][0],
+            migrations.POSTGRES_MIGRATION_STEPS[31][0],
         )
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[27]), 2)
         self.assertIn("scenes", migrations.POSTGRES_MIGRATION_STEPS[27][1])

@@ -124,8 +124,13 @@ class ChecksumMigrationTests(unittest.TestCase):
             rows[30]["checksum"],
             "edaac9fa5ff697dda3b0669c9ea29fc714fcea5db4e7c5ee46d8032f803053aa",
         )
+        # v32 (#30): the world, its facts, and the per-character knowledge edge.
+        self.assertEqual(
+            rows[31]["checksum"],
+            "6146b277bec84904f21f888cd0beffd0096a202189eaf392eb94ed94aa363e9f",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 31)
+        self.assertEqual(SCHEMA_VERSION, 32)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

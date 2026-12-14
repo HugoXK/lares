@@ -441,7 +441,8 @@ TRUNCATE_TABLES = (
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
     "queue_tenants, lore_entries, memory_shares, proactive_deliveries, scenes, "
     "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
-    "proactive_decisions, proactive_outcomes, persona_versions"
+    "proactive_decisions, proactive_outcomes, persona_versions, worlds, "
+    "world_facts, character_knowledge"
 )
 
 
