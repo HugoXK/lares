@@ -6,6 +6,16 @@ index is only useful if a reader can prove how much it gave up, so this module
 samples stored vectors, asks both paths for the same top-k, and reports
 recall@k, top-1 agreement and query latency without writing anything.
 
+The reference is the exact scan, so the sampled universe is exactly what the
+scan can return: `list_memories(include_all=True)`. A superseded or tombstoned
+row keeps its vector until the store prunes it (#746); reading only `active`
+rows on one side and every vector on the other made a healthy store look lossy
+the moment a relic was superseded.
+
+A stored vector is always its own best neighbour, so each query asks the scan
+for `k + 1` rows, drops its own row, and compares the remaining `k`: recall and
+top-1 are about neighbours, not about the trivial self-match.
+
 On SQLite and the in-memory store the two paths are the same scan by
 construction; the report still runs and returns `recall: 1.0`, which is what
 makes the parity claim testable instead of an assumption.
@@ -77,7 +87,11 @@ def verify_embeddings(
     top1_total = 0
     dimensions: List[int] = []
     for tenant in tenants:
-        memories = repo.list_memories(include_all=False, tenant_id=tenant)
+        # The exact scan has no status predicate: every stored vector is a
+        # candidate, including a soft-deleted row that was not pruned yet. The
+        # reference half must be that same universe, or a healthy store reports
+        # a loss the moment a relic is superseded (#746).
+        memories = repo.list_memories(include_all=True, tenant_id=tenant)
         ids = sorted({memory.id for memory in memories})
         vectors = repo.get_embeddings(ids, model=model) if ids else {}
         pairs = [
@@ -91,21 +105,37 @@ def verify_embeddings(
         chosen = _sample(pairs, int(sample))
         hits = 0.0
         top1 = 0
+        scored = 0
         latencies: List[float] = []
-        for _, vector in chosen:
-            expected = rank_embedding_rows(pairs, vector, int(k))
+        for memory_id, vector in chosen:
+            # The query vector is itself a stored row; leaving it in on both
+            # sides would report the trivial self-match as a perfect top-1.
+            neighbours = [
+                (other_id, other_vector)
+                for other_id, other_vector in pairs
+                if other_id != memory_id
+            ]
+            if not neighbours:
+                # One stored vector has no neighbour to recall; counting it as
+                # a hit or a miss would both be a fiction.
+                continue
+            expected = rank_embedding_rows(neighbours, vector, int(k))
             started = time.monotonic()
             actual = repo.exact_embedding_scan(
-                tenant, vector, int(k), model=model
+                tenant, vector, int(k) + 1, model=model
             )
             latencies.append(time.monotonic() - started)
             expected_ids = [row["memory_id"] for row in expected]
-            actual_ids = [row["memory_id"] for row in actual]
-            denominator = max(1, len(expected_ids))
-            hits += len(set(expected_ids) & set(actual_ids)) / denominator
-            if expected_ids and actual_ids and expected_ids[0] == actual_ids[0]:
+            actual_ids = [
+                row["memory_id"]
+                for row in actual
+                if row["memory_id"] != memory_id
+            ][: int(k)]
+            scored += 1
+            hits += len(set(expected_ids) & set(actual_ids)) / len(expected_ids)
+            if actual_ids and expected_ids[0] == actual_ids[0]:
                 top1 += 1
-        count = len(chosen)
+        count = scored
         weighted_hits += hits
         sampled_total += count
         top1_total += top1

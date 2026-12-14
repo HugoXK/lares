@@ -944,10 +944,18 @@ lares embeddings verify --min-recall 0.98     # exit 1 below the gate
 
 On SQLite and the in-memory store both paths are the same scan by
 construction, and the report still runs and returns `recall: 1.0`, so parity is
-measured rather than assumed. A tenant with no vectors is reported as
-`no_data` and does not fail the gate; run `lares db reindex` first. A reported
-recall below `--min-recall` exits `1` and names the tenant, so this is usable
-as a pre-cutover or scheduled check. The command never writes.
+measured rather than assumed. Both halves read the same universe: a superseded
+or tombstoned relic keeps its vector until the store prunes it, so it is
+counted on both sides and `rows` includes it — a soft delete does not move
+this number, a prune does. A sampled vector is never its own neighbour: the
+report asks for `k + 1` rows and drops the query row, so `top1` is `1.0` only
+when the scan agrees about a different row. A tenant with no vectors is
+reported as `no_data` and does not fail the gate; run `lares db reindex` first.
+A tenant whose only vector is the sampled row itself is `no_data` for the same
+reason: there is no neighbour to recall, and reporting `1.0` would hide a
+store that can only ever return itself. A reported recall below `--min-recall`
+exits `1` and names the tenant, so this is usable as a pre-cutover or scheduled
+check. The command never writes.
 
 
 The chat path is synchronous in the reference. Production should stream tokens

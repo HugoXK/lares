@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from lares import cli
 from lares.embedding_verify import verify_embeddings
-from lares.repository import InMemoryRepository
+from lares.repository import InMemoryRepository, SqliteRepository
 from lares.service import App
 
 
@@ -47,7 +47,12 @@ def seeded(count=6):
 
 
 class DropBestResult:
-    """A proxy whose read path loses the top hit, like a bad ANN index."""
+    """A proxy whose read path loses the best neighbour, like a bad ANN index.
+
+    Row 0 is the query's own vector, which the report discards anyway; losing
+    that one would only prove the proxy was wired up. Dropping row 1 removes
+    the best *neighbour*, which is the hit the metric is about (#746).
+    """
 
     def __init__(self, inner):
         self._inner = inner
@@ -59,7 +64,7 @@ class DropBestResult:
         rows = self._inner.exact_embedding_scan(
             tenant_id, vector, k, model=model
         )
-        return rows[1:]
+        return rows[:1] + rows[2:]
 
 
 class VerifyReportTests(unittest.TestCase):
@@ -119,6 +124,86 @@ class VerifyReportTests(unittest.TestCase):
         with self.assertRaises(Exception) as caught:
             verify_embeddings(app)
         self.assertIn("embedding provider", str(caught.exception))
+
+class SoftDeletedRowTests(unittest.TestCase):
+    """#746: a row that left the active set keeps its vector, so both halves of
+    the comparison must read the same universe or a healthy store looks lossy.
+
+    The exact scan has never filtered on status; the reference half used to
+    read only `active` rows, so superseding the lowest-id relic made the
+    expected top-k a list of neighbours that the scan's answer never contained.
+    """
+
+    TEXTS = tuple(
+        "I prefer tea number %d over coffee." % index for index in range(6)
+    )
+
+    def _seeded(self, repository):
+        app = App(embedding_provider=FixedProvider(), repository=repository)
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        for text in self.TEXTS:
+            app.post_message(conversation["id"], {"text": text})
+        return app
+
+    def _deactivate_lowest(self, app, statuses):
+        memories = app.repo.list_memories(include_all=True, tenant_id="default")
+        memories.sort(key=lambda memory: memory.id)
+        for memory, status in zip(memories, statuses):
+            memory.status = status
+            app.repo.save_memory(memory)
+        return [memory.id for memory in memories[: len(statuses)]]
+
+    def _check(self, repository):
+        app = self._seeded(repository)
+        gone = self._deactivate_lowest(app, ("superseded", "tombstoned"))
+        report = verify_embeddings(app, sample=len(self.TEXTS), k=3)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["recall"], 1.0)
+        self.assertEqual(report["top1"], 1.0)
+        # The soft-deleted rows are still in the store, so they are counted on
+        # both sides; pruning them is what would shrink this number.
+        self.assertEqual(report["rows"], len(self.TEXTS))
+        self.assertTrue(gone)
+
+    def test_the_memory_store_counts_soft_deleted_rows_on_both_sides(self):
+        self._check(InMemoryRepository())
+
+    def test_sqlite_counts_soft_deleted_rows_on_both_sides(self):
+        repository = SqliteRepository(":memory:")
+        self.addCleanup(repository.close)
+        self._check(repository)
+
+    def test_a_lone_vector_is_not_counted_as_a_recall_hit(self):
+        app = App(
+            embedding_provider=FixedProvider(),
+            repository=InMemoryRepository(),
+        )
+        character = app.create_character(
+            {
+                "name": "Aurelia",
+                "description": "A quiet archivist.",
+                "system_prompt": "You are Aurelia.",
+                "greeting": "You're back.",
+                "canon": ["Aurelia keeps the ledger."],
+            }
+        )
+        conversation = app.create_conversation({"character_id": character["id"]})
+        app.post_message(conversation["id"], {"text": self.TEXTS[0]})
+        report = verify_embeddings(app, sample=5, k=3)
+        # One stored vector has no neighbour: there is nothing to recall, and
+        # reporting 1.0 would hide a store that only ever returns itself.
+        self.assertEqual(report["status"], "no_data")
+        self.assertIsNone(report["recall"])
+
 
 class VerifyCliTests(unittest.TestCase):
     def _run(self, arguments):
