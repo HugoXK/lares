@@ -170,6 +170,10 @@ REQUEST_LATENCY_BUCKETS = (
 RETRIEVAL_LATENCY_BUCKETS = (
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
 )
+# Time to first token, bounded where the two tier thresholds sit (1.5s standard,
+# 1.0s enterprise) so the p95 the SLO reads is an exact bucket and not an
+# interpolation across it (CR at c577ab62, F2).
+TTFT_BUCKETS = (0.1, 0.25, 0.5, 1.0, 1.5, 2.5, 5.0)
 AUDIT_LATENCY_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0)
 
 
