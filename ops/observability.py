@@ -71,14 +71,21 @@ def parse_alerts(text: str) -> List[Dict[str, object]]:
 
     The rules file is checked in by us, so a small field reader is enough: every
     alert starts with ``- alert:`` and each field is one indented ``key: value``
-    line. Keeping the parser strict is the point -- an unreadable rule is a
-    failure, not something to skip.
+    line. A field written as a block scalar (``expr: |``) keeps its continuation
+    lines, because the metric names the gate looks for live there; reading only
+    the ``|`` would make the check pass on a rule that names nothing. Keeping
+    the parser strict is the point -- an unreadable rule is a failure, not
+    something to skip.
     """
 
     alerts: List[Dict[str, object]] = []
     current: Optional[Dict[str, object]] = None
-    for raw in text.splitlines():
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        raw = lines[index]
         line = raw.strip()
+        index += 1
         if line.startswith("- alert:"):
             current = {"alert": line.split(":", 1)[1].strip()}
             current["labels"] = {}
@@ -89,6 +96,16 @@ def parse_alerts(text: str) -> List[Dict[str, object]]:
             continue
         key, value = line.split(":", 1)
         value = value.strip().strip('"')
+        if value[:1] in ("|", ">") and not value.strip("|>+-"):
+            indent = len(raw) - len(raw.lstrip())
+            block: List[str] = []
+            while index < len(lines):
+                following = lines[index]
+                if following.strip() and len(following) - len(following.lstrip()) <= indent:
+                    break
+                block.append(following.strip())
+                index += 1
+            value = "\n".join(part for part in block if part)
         if key == "severity":
             current["labels"]["severity"] = value  # type: ignore[index]
         elif key == "summary":
