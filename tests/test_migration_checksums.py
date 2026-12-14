@@ -119,8 +119,13 @@ class ChecksumMigrationTests(unittest.TestCase):
         )
         # v30 (#34): the proactive decision/outcome ledger.
         self.assertEqual(rows[29]["checksum"], "ade4944eecdaf50f8a942979516344f18d373521ef831d3749cab11044296879")
+        # v31 (#28): persona version history and the conversation pin.
+        self.assertEqual(
+            rows[30]["checksum"],
+            "edaac9fa5ff697dda3b0669c9ea29fc714fcea5db4e7c5ee46d8032f803053aa",
+        )
         self.assertEqual(len(rows), SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 30)
+        self.assertEqual(SCHEMA_VERSION, 31)
 
 
     def test_helper_hashes_the_executed_text_in_order(self):

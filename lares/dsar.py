@@ -113,6 +113,13 @@ ERASE_EXEMPTIONS: Dict[str, str] = {
         "card content keyed by character_id and carrying no user_id, the same "
         "class as characters; a subject erase has no row to select (#31)"
     ),
+    # #28: immutable spec history keyed by character_id; like ``characters`` it
+    # carries no user column, and a subject erase selects the character, not
+    # the versions derived from it.
+    "persona_versions": (
+        "character-owned immutable spec history; no user_id column and a "
+        "subject erase has no row to select (#28)"
+    ),
     "lar_state": "per-character runtime state; no user linkage today (G3 follow-up in #120)",
     "model_prices": (
         "global effective-dated rate card keyed by model and version; no "
@@ -246,6 +253,11 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "characters": (
         "tenant-owned persona definition; no user linkage, so there is nothing "
         "to return for one subject"
+    ),
+    # #28: derived from the character card, not from a subject, and immutable.
+    "persona_versions": (
+        "immutable character-owned spec history; it has no user linkage, so "
+        "there is nothing to return for one subject (#28)"
     ),
     "lar_state": "per-character runtime state; no user linkage (G3 follow-up in #120)",
     # #58 / #397: derived scheduling state; nothing to return for a subject.

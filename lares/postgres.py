@@ -91,7 +91,8 @@ POSTGRES_SCHEMA = [
         parent_id TEXT,
         turn INTEGER NOT NULL,
         created_at DOUBLE PRECISION NOT NULL,
-        tenant_id TEXT NOT NULL DEFAULT 'default'
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        persona_version_id TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_conversations_character ON conversations(character_id)",
@@ -413,6 +414,22 @@ POSTGRES_SCHEMA = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_inbox_items_user "
     "ON inbox_items(tenant_id, user_id, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS persona_versions (
+        id TEXT PRIMARY KEY,
+        character_id TEXT NOT NULL,
+        semver TEXT NOT NULL,
+        spec_hash TEXT NOT NULL,
+        spec_json TEXT NOT NULL,
+        rules_hash TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        created_by TEXT NOT NULL,
+        notes TEXT NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_persona_versions_spec "
+    "ON persona_versions(character_id, spec_hash) "
+    "WHERE notes NOT LIKE 'rollback:%'",
 ]
 TRUNCATE_TABLES = (
     "memories, messages, conversations, characters, relationships, lar_state, "
@@ -424,7 +441,7 @@ TRUNCATE_TABLES = (
     "api_keys, proactive_prefs, write_decisions, episodes, episode_memories, "
     "queue_tenants, lore_entries, memory_shares, proactive_deliveries, scenes, "
     "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
-    "proactive_decisions, proactive_outcomes"
+    "proactive_decisions, proactive_outcomes, persona_versions"
 )
 
 
@@ -1133,6 +1150,13 @@ class PostgresRepository(SqliteRepository):
         self._execute(upsert_sql(table, columns, conflict), values)
 
     # -------------------------------------------------------------- characters
+    _PERSONA_INSERT_IGNORE = (
+        "INSERT INTO persona_versions "
+        "(id, character_id, semver, spec_hash, spec_json, rules_hash, "
+        "created_at, created_by, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT DO NOTHING"
+    )
+
     def save_character(self, character: Dict[str, Any]) -> None:
         self._upsert(
             "characters",
@@ -1160,6 +1184,7 @@ class PostgresRepository(SqliteRepository):
                 "turn",
                 "created_at",
                 "tenant_id",
+                "persona_version_id",
             ),
             "id",
             (
@@ -1171,6 +1196,7 @@ class PostgresRepository(SqliteRepository):
                 int(conversation["turn"]),
                 float(conversation["created_at"]),
                 conversation.get("tenant_id", "default"),
+                conversation.get("persona_version_id"),
             ),
         )
 
