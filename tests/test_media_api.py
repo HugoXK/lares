@@ -117,6 +117,67 @@ class MediaApiTests(unittest.TestCase):
             400,
         )
 
+    def test_two_interleaved_decisions_leave_one_review_row(self):
+        # Both reviewers see a quarantined asset: the second App is served the
+        # row it read before the first decision committed. The claim decides --
+        # one 200, one 409, and exactly one review row.
+        status, uploaded = self._upload()
+        self.assertEqual(status, 202)
+        Worker(self.app).tick()
+        asset_id = uploaded["asset_id"]
+        stale = self.app.repo.get_media_asset(asset_id)
+        real = self.app.repo.get_media_asset
+        reads = {"n": 0}
+
+        def serve_stale(asset, tenant=None):
+            reads["n"] += 1
+            if asset == asset_id and reads["n"] > 1:
+                return stale  # the loser's view, taken before the winner wrote
+            return real(asset, tenant)
+
+        self.app.repo.get_media_asset = serve_stale
+        other = App(repository=self.app.repo, auth_secret="secret")
+        other.now = self.app.now
+
+        status, won = self._review(asset_id, "approved", "looks fine")
+        self.assertEqual(status, 200)
+        status, refused = other.dispatch(
+            "POST",
+            "/v1/media/reviews/" + asset_id,
+            {"decision": "rejected", "note": "unsafe"},
+            self.reviewer,
+        )
+        self.assertEqual(status, 409)
+        chain = self.app.repo.list_media_reviews("default", asset_id=asset_id)
+        self.assertEqual([row["decision"] for row in chain], ["approved"])
+        self.assertEqual(chain[0]["decision_id"], won["decision_id"])
+        self.assertEqual(real(asset_id, "default")["state"], "approved")
+
+    def test_the_queue_lists_rejected_assets_on_request_and_they_can_be_reversed(self):
+        _, uploaded = self._upload()
+        Worker(self.app).tick()
+        asset_id = uploaded["asset_id"]
+        self.assertEqual(self._review(asset_id, "rejected", "unsafe")[0], 200)
+        quarantined = self.app.dispatch(
+            "GET", "/v1/media/reviews?queue=media", {}, self.reviewer
+        )
+        self.assertEqual(quarantined[1]["assets"], [])
+        rejected = self.app.dispatch(
+            "GET", "/v1/media/reviews?queue=media&state=rejected", {}, self.reviewer
+        )
+        self.assertEqual([row["asset_id"] for row in rejected[1]["assets"]], [asset_id])
+        self.assertEqual(
+            self.app.dispatch(
+                "GET", "/v1/media/reviews?queue=media&state=approved", {}, self.reviewer
+            )[0],
+            400,
+        )
+        # A rejected asset stays reviewable: the review is a human override of
+        # the scanner verdict, so a second look can approve it.
+        self.assertEqual(self._review(asset_id, "approved", "second look")[0], 200)
+        self.assertEqual(self._get(asset_id)[0], 200)
+        self.assertEqual(len(self.app.repo.list_media_reviews("default", asset_id=asset_id)), 2)
+
     def test_a_digest_dedupes_inside_one_tenant_only(self):
         _, first = self._upload()
         _, again = self._upload()

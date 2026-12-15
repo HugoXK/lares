@@ -145,6 +145,7 @@ from .maintenance import (
 )
 from .media import (
     QUARANTINED,
+    REJECTED,
     REVIEW_QUEUES,
     UNKNOWN,
     MediaPolicy,
@@ -9836,9 +9837,13 @@ class App:
             limit = min(100, max(1, int((query.get("limit") or ["50"])[0])))
         except (TypeError, ValueError):
             raise BadRequest("limit must be an integer")
-        assets = self.repo.list_media_assets(current_tenant(), QUARANTINED)[:limit]
+        wanted = str((query.get("state") or [QUARANTINED])[0])
+        if wanted not in (QUARANTINED, REJECTED):
+            raise BadRequest("the queue lists quarantined or rejected assets")
+        assets = self.repo.list_media_assets(current_tenant(), wanted)[:limit]
         return {
             "queue": queue,
+            "state": wanted,
             "assets": [
                 {
                     "asset_id": row["id"],
@@ -9871,12 +9876,27 @@ class App:
         decision_id = "dec_" + uuid.uuid4().hex
         review_id = "review_" + uuid.uuid4().hex
         now = self.now()
-        asset = dict(asset)
-        asset["state"] = state
-        asset["decision"] = state
-        asset["decision_reason"] = note or "reviewed"
-        asset["decided_at"] = now
-        self.repo.save_media_asset(asset)
+        # The read above chose the transition; the store performs it. Of two
+        # reviewers who both read a quarantined asset only one moves it, and
+        # the loser gets ``None`` -- and therefore no review row -- instead of
+        # overwriting the winner's decision with a second, contradictory line.
+        claimed = self.repo.claim_media_asset(
+            asset_id,
+            tenant,
+            from_states=(QUARANTINED, REJECTED),
+            to_state=state,
+            decision=state,
+            decision_reason=note or "reviewed",
+            decided_at=now,
+        )
+        if claimed is None:
+            current = self.repo.get_media_asset(asset_id, tenant)
+            if current is None:
+                raise NotFound("media asset not found")
+            raise Conflict(
+                "asset in state %r cannot be reviewed" % current["state"]
+            )
+        asset = claimed
         self.repo.save_media_review(
             {
                 "id": review_id,

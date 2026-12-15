@@ -3067,6 +3067,17 @@ class Repository(Protocol):
     def list_media_assets(
         self, tenant_id: str, state: Optional[str] = None
     ) -> List[Dict[str, Any]]: ...
+    def claim_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        *,
+        from_states: Sequence[str],
+        to_state: str,
+        decision: str,
+        decision_reason: str,
+        decided_at: float,
+    ) -> Optional[Dict[str, Any]]: ...
     def save_media_review(self, review: Dict[str, Any]) -> None: ...
     def get_media_review(
         self, review_id: str, tenant_id: Optional[str] = None
@@ -5162,6 +5173,38 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
             if row["tenant_id"] == tenant_id and (state is None or row["state"] == state)
         ]
         return sorted(rows, key=lambda row: (-row["created_at"], row["id"]))
+
+    def claim_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        *,
+        from_states: Sequence[str],
+        to_state: str,
+        decision: str,
+        decision_reason: str,
+        decided_at: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Move one asset out of ``from_states``, or answer ``None``.
+
+        The decision is taken under the same lock as the read, so of two
+        reviewers who both saw a quarantined asset exactly one wins; the loser
+        learns it from ``None`` and writes no review row. Compare
+        ``resolve_memory_approval``, which resolves through the same rule.
+        """
+
+        wanted = tuple(str(state) for state in from_states)
+        with self._list_lock:
+            row = self.media_assets.get(str(asset_id))
+            if row is None or row["tenant_id"] != tenant_id:
+                return None
+            if row["state"] not in wanted:
+                return None
+            row["state"] = str(to_state)
+            row["decision"] = str(decision)
+            row["decision_reason"] = str(decision_reason)
+            row["decided_at"] = float(decided_at)
+            return copy.deepcopy(row)
 
     def save_media_review(self, review: Dict[str, Any]) -> None:
         row = copy.deepcopy(review)
@@ -10232,6 +10275,47 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 (str(tenant_id), str(state)),
             )
         return [self._media_from_row(row) for row in rows]
+
+    def claim_media_asset(
+        self,
+        asset_id: str,
+        tenant_id: str,
+        *,
+        from_states: Sequence[str],
+        to_state: str,
+        decision: str,
+        decision_reason: str,
+        decided_at: float,
+    ) -> Optional[Dict[str, Any]]:
+        """One conditional ``UPDATE``: the row either moves or stays put.
+
+        The ``state IN (...)`` predicate is the claim. A loser's update matches
+        no row and answers ``None``, so it writes no review row; two interleaved
+        decisions cannot both commit because the second one's ``state`` no
+        longer matches what it read.
+        """
+
+        wanted = tuple(str(state) for state in from_states)
+        if not wanted:
+            return None
+        marks = ", ".join("?" for _ in wanted)
+        sql = (
+            "UPDATE media_assets SET state = ?, decision = ?, "
+            "decision_reason = ?, decided_at = ? "
+            f"WHERE id = ? AND tenant_id = ? AND state IN ({marks})"
+        )
+        params = (
+            str(to_state),
+            str(decision),
+            str(decision_reason),
+            float(decided_at),
+            str(asset_id),
+            str(tenant_id),
+            *wanted,
+        )
+        if not self._execute_count(sql, params):
+            return None
+        return self.get_media_asset(asset_id, tenant_id)
 
     @staticmethod
     def _media_review_from_row(row: sqlite3.Row) -> Dict[str, Any]:
