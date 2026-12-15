@@ -153,6 +153,44 @@ class MediaApiTests(unittest.TestCase):
         self.assertEqual(chain[0]["decision_id"], won["decision_id"])
         self.assertEqual(real(asset_id, "default")["state"], "approved")
 
+    def test_a_rejection_first_does_not_let_a_stale_approval_land(self):
+        # The other interleaving: the winner rejects (quarantined -> rejected)
+        # and the loser had read ``quarantined``. If the claim accepted either
+        # reviewable state, the loser's approval would still match the row and
+        # commit, leaving two contradictory decisions on one asset.
+        status, uploaded = self._upload()
+        self.assertEqual(status, 202)
+        Worker(self.app).tick()
+        asset_id = uploaded["asset_id"]
+        stale = self.app.repo.get_media_asset(asset_id)
+        real = self.app.repo.get_media_asset
+        reads = {"n": 0}
+
+        def serve_stale(asset, tenant=None):
+            reads["n"] += 1
+            if asset == asset_id and reads["n"] > 1:
+                return stale
+            return real(asset, tenant)
+
+        self.app.repo.get_media_asset = serve_stale
+        other = App(repository=self.app.repo, auth_secret="secret")
+        other.now = self.app.now
+
+        status, won = self._review(asset_id, "rejected", "unsafe")
+        self.assertEqual(status, 200)
+        status, refused = other.dispatch(
+            "POST",
+            "/v1/media/reviews/" + asset_id,
+            {"decision": "approved", "note": "looks fine"},
+            self.reviewer,
+        )
+        self.assertEqual(status, 409)
+        chain = self.app.repo.list_media_reviews("default", asset_id=asset_id)
+        self.assertEqual([row["decision"] for row in chain], ["rejected"])
+        self.assertEqual(chain[0]["decision_id"], won["decision_id"])
+        self.assertEqual(real(asset_id, "default")["state"], "rejected")
+        self.assertEqual(self._get(asset_id)[0], 409)
+
     def test_the_queue_lists_rejected_assets_on_request_and_they_can_be_reversed(self):
         _, uploaded = self._upload()
         Worker(self.app).tick()

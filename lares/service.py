@@ -9883,7 +9883,11 @@ class App:
         claimed = self.repo.claim_media_asset(
             asset_id,
             tenant,
-            from_states=(QUARANTINED, REJECTED),
+            # Pin the transition to the state this request actually read. A
+            # union of the reviewable states would let a rejection (which can
+            # leave the asset rejected) satisfy the claim for a second reviewer
+            # who read ``quarantined``, and their approval would land on top.
+            from_states=(str(asset["state"]),),
             to_state=state,
             decision=state,
             decision_reason=note or "reviewed",
