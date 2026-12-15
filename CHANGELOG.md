@@ -5,6 +5,14 @@
 The first public release will be `0.1.0`. Until then this section is the working
 record.
 
+- **A trace digest is stored as computed (#790)**: a value that is a pure
+  lowercase hex digest (32-128 characters) reaches a span verbatim. The CN
+  mobile rule read eleven digits inside a hash as a phone number and spliced
+  `[redacted:phone:NNNN]` into the middle of it, so the stored digest stopped
+  matching the bytes it described and the `lares audit` hash check reported a
+  correct turn as tampered with. Free text still loses phone numbers: the
+  exemption is the shape of the whole value, not the name of the key.
+
 - **Canon is executable, not just prompt text (#25)**: a structured `canon`
   compiles to typed rules (`must_mention`, `must_not_contain`,
   `attribute_equals`, `relationship_allowed`, `timeline`, `custom`) with
