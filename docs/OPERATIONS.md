@@ -2240,6 +2240,14 @@ result in the same transaction, so a late extraction keeps the turn's earlier
 spans and the stored column holds no readable attributes. A row moved to
 another tenant, or a blob edited in place, raises `CryptoError` on read.
 
+Media uploads are **not** sealed yet: `media_assets.content` is a raw column
+with no seam wrapper, and `lares crypto check` does not scan it, so the report
+cannot see the gap. A deployment running `LARES_AT_REST=seal` therefore refuses
+`POST /v1/media` with `503 media_sealing_unavailable` instead of storing bytes in
+clear behind a report that says the store is sealed. Sealing that column is its
+own slice; until it lands, keep uploads on a deployment that does not set
+`seal`, or accept the refusal there.
+
 ### Sealing rows written before the switch
 
 `lares crypto backfill` rewrites the legacy plaintext rows through the same

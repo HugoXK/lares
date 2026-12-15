@@ -173,4 +173,9 @@ def build_app(config: Optional[Config] = None, *, token: Optional[str] = None) -
         model_version=config.model_name,
         age_gate=age_gate,
         model_required=config.model_required,
+        # The upload route refuses while this mode is ``seal``; pass the same
+        # config the repository seam was built from, so an embedder that
+        # constructs ``Config(at_rest_mode="seal")`` cannot slip past an env
+        # read that still says ``off``.
+        at_rest_mode=config.at_rest_mode,
     )
