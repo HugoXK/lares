@@ -451,6 +451,14 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--verify`: rebuild each prompt from live state
 - `--json`
 
+## lares audit tools
+
+- `-h, --help`: show this help message and exit
+- `--turn`
+- `--limit`: rows to print (default 1000)
+- `--since`
+- `--json`
+
 ## lares audit memory
 
 - `-h, --help`: show this help message and exit

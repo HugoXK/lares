@@ -115,6 +115,12 @@ record.
   row shows the window closed instead of a request that silently vanished.
   Every maintenance pass lapses overdue rows and reports `approvals_expired`.
 
+- **`lares audit tools --turn` reads the tool journal (#55)**: every
+  `tool_call` for a turn is listed by tool, decision, call id, session,
+  argument hash, latency, memory ids and reason — never the argument text. The
+  turn filter runs over a wider scan than the requested page, and a page that
+  hits the scan cap says so instead of reporting an empty turn.
+
 - **The agent forget tool needs confirmation and admin (#55)**: `POST
   /v1/tools/memory/forget` tombstones only with `confirm=true` and the admin
   role; without confirmation it records a pending approval, and a non-admin
