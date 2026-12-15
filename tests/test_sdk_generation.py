@@ -97,7 +97,7 @@ class GeneratedSurfaceTests(unittest.TestCase):
             sys.path.remove(str(SDK))
         operations = self.gen.build_operations(self.spec)
         operations_md = (SDK / "OPERATIONS.md").read_text(encoding="utf-8")
-        self.assertEqual(len(operations), 65)  # + POST /v1/tools/memory/write
+        self.assertEqual(len(operations), 66)  # + POST /v1/tools/approvals/{id}
         for operation in operations:
             with self.subTest(operation=operation.name):
                 self.assertTrue(callable(getattr(LaresClient, operation.name, None)))
