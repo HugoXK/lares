@@ -625,3 +625,11 @@ Writes one override and one `admin.flag.changed` audit event, then answers with 
 
 **Responses**: `200`, `400`, `403`, `404`
 
+## POST /v1/tools/memory/write
+
+Write a relic as an agent tool
+
+The extraction write pipeline behind an agent call. source_turn must resolve to a user turn of this character and evidence must be a well-formed span of that turn; kind, text and provenance are the only inputs, so status, importance and branch are chosen by the pipeline, never by the caller. The call is audited by argument hash.
+
+**Responses**: `200`, `400`, `403`
+
