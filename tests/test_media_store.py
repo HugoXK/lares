@@ -59,9 +59,28 @@ class MediaStoreContract:
         )
         row = self.repo.get_media_asset("asset-1")
         self.assertEqual((row["state"], row["decision"]), ("approved", "approved"))
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValueError):
             self.repo.save_media_asset(asset(id="asset-2"))
         self.repo.save_media_asset(asset(id="asset-3", tenant_id="other"))
+
+    def test_a_cross_tenant_id_reuse_is_refused_and_leaves_the_row_alone(self):
+        # The digest is unique per tenant, the id is unique per store: re-using
+        # another tenant's id must not move their bytes or their scan evidence.
+        self.repo.save_media_asset(asset())
+        with self.assertRaises(ValueError):
+            self.repo.save_media_asset(
+                asset(
+                    tenant_id="other",
+                    sha256="c" * 64,
+                    state="approved",
+                    decision="approved",
+                    decided_at=99.0,
+                )
+            )
+        kept = self.repo.get_media_asset("asset-1")
+        self.assertEqual(kept["tenant_id"], "default")
+        self.assertEqual(kept["state"], "quarantined")
+        self.assertIsNone(self.repo.find_media_asset("other", "c" * 64))
 
     def test_erase_removes_only_the_uploaders_assets(self):
         self.repo.save_media_asset(asset())

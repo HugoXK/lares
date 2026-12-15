@@ -3032,6 +3032,19 @@ class Repository(Protocol):
     def list_moderation(
         self, limit: int = 100, tenant_id: Optional[str] = None
     ) -> List[Dict[str, Any]]: ...
+    def resolve_moderation(
+        self,
+        content_id: str,
+        action: str,
+        actor: str = "",
+        tenant_id: Optional[str] = None,
+    ) -> str: ...
+    def add_block(
+        self, user_id: str, target_id: str, tenant_id: Optional[str] = None
+    ) -> None: ...
+    def is_blocked(
+        self, user_id: str, target_id: str, tenant_id: Optional[str] = None
+    ) -> bool: ...
     def save_media_asset(self, asset: Dict[str, Any]) -> None: ...
     def get_media_asset(
         self, asset_id: str, tenant_id: Optional[str] = None
@@ -3251,6 +3264,13 @@ class Repository(Protocol):
     def list_lore_entries(self, character_id: str) -> List[Dict[str, Any]]: ...
     def prune_jobs(self, before: float, statuses: Sequence[str] = ()) -> int: ...
     def close(self) -> None: ...
+
+
+# #46: the two refusals every media adapter owes its caller. Both are
+# ``ValueError`` - a UNIQUE constraint is a caller error, not a driver fault -
+# and both are worded once here so the memory and SQL adapters cannot drift.
+_MEDIA_DIGEST_TAKEN = "media digest already stored for this tenant"
+_MEDIA_ID_TAKEN = "media asset id already stored for another tenant"
 
 
 class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
@@ -5015,17 +5035,28 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
             return [copy.deepcopy(self.feature_flags[name]) for name in sorted(self.feature_flags)]
 
     def save_media_asset(self, asset: Dict[str, Any]) -> None:
+        """Store one asset under a global ``id``, deduped per tenant by digest.
+
+        ``(tenant_id, sha256)`` is the dedupe key, so a second row carrying the
+        same digest in the same tenant is refused. ``id`` is global: re-using an
+        id that belongs to another tenant would silently move that tenant's
+        bytes and scan evidence out from under it, so it is refused too.
+        """
+
         row = copy.deepcopy(asset)
         row["content"] = bytes(row["content"])
         row["scan_labels"] = list(row.get("scan_labels") or [])
         with self._list_lock:
+            existing = self.media_assets.get(row["id"])
+            if existing is not None and existing["tenant_id"] != row["tenant_id"]:
+                raise ValueError(_MEDIA_ID_TAKEN)
             for other_id, other in self.media_assets.items():
                 if (
                     other_id != row["id"]
                     and other["tenant_id"] == row["tenant_id"]
                     and other["sha256"] == row["sha256"]
                 ):
-                    raise ValueError("media digest already stored for this tenant")
+                    raise ValueError(_MEDIA_DIGEST_TAKEN)
             self.media_assets[row["id"]] = row
 
     def get_media_asset(
@@ -9907,30 +9938,57 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         "decided_at", "retention_until",
     )
 
+    @staticmethod
+    def _media_conflict_is_a_unique_violation(exc: BaseException) -> bool:
+        """SQLite names the class, psycopg carries SQLSTATE 23505 on Postgres."""
+
+        return isinstance(exc, sqlite3.IntegrityError) or (
+            getattr(exc, "pgcode", None) == "23505"
+        )
+
     def save_media_asset(self, asset: Dict[str, Any]) -> None:
+        """Same contract as the memory adapter, enforced by the schema.
+
+        The ``WHERE`` on the upsert makes a cross-tenant id re-use a no-op
+        instead of a silent move: the row keeps its original ``tenant_id``, the
+        update touches nothing, and the caller gets the same ``ValueError`` the
+        memory adapter raises. A duplicate ``(tenant_id, sha256)`` surfaces as
+        the driver's UNIQUE violation, translated here so both adapters refuse
+        in one vocabulary.
+        """
+
         columns = self._MEDIA_COLUMNS
         updates = ", ".join(f"{name} = excluded.{name}" for name in columns[1:])
-        self._execute(
+        sql = (
             f"INSERT INTO media_assets ({', '.join(columns)}) "
             f"VALUES ({', '.join('?' for _ in columns)}) "
-            f"ON CONFLICT(id) DO UPDATE SET {updates}",
-            (
-                asset["id"],
-                asset["tenant_id"],
-                asset.get("user_id", ""),
-                asset["sha256"],
-                asset["mime"],
-                int(asset["size"]),
-                asset["state"],
-                json.dumps(list(asset.get("scan_labels") or [])),
-                asset.get("decision", ""),
-                asset.get("decision_reason", ""),
-                bytes(asset["content"]),
-                float(asset["created_at"]),
-                asset.get("decided_at"),
-                float(asset["retention_until"]),
-            ),
+            f"ON CONFLICT(id) DO UPDATE SET {updates} "
+            "WHERE media_assets.tenant_id = excluded.tenant_id"
         )
+        params = (
+            asset["id"],
+            asset["tenant_id"],
+            asset.get("user_id", ""),
+            asset["sha256"],
+            asset["mime"],
+            int(asset["size"]),
+            asset["state"],
+            json.dumps(list(asset.get("scan_labels") or [])),
+            asset.get("decision", ""),
+            asset.get("decision_reason", ""),
+            bytes(asset["content"]),
+            float(asset["created_at"]),
+            asset.get("decided_at"),
+            float(asset["retention_until"]),
+        )
+        try:
+            written = self._execute_count(sql, params)
+        except Exception as exc:  # noqa: BLE001 - re-raised unless unique
+            if self._media_conflict_is_a_unique_violation(exc):
+                raise ValueError(_MEDIA_DIGEST_TAKEN) from exc
+            raise
+        if not written:
+            raise ValueError(_MEDIA_ID_TAKEN)
 
     def get_media_asset(
         self, asset_id: str, tenant_id: Optional[str] = None
