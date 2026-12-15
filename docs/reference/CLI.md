@@ -442,6 +442,15 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--tenant`
 - `--json`
 
+## lares audit replay
+
+- `-h, --help`: show this help message and exit
+- `--tenant`: tenant to audit (default: all tenants)
+- `--conversation`: limit the audit to one conversation
+- `--limit`: page size (default 1000, max 10000); --verify costs one reconstruction per row
+- `--verify`: rebuild each prompt from live state
+- `--json`
+
 ## lares audit memory
 
 - `-h, --help`: show this help message and exit

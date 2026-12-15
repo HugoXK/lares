@@ -15,6 +15,24 @@ from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, as_messages
 from .persona import PersonaSpec
 from .usage import estimate_tokens, leaf_usage
 
+__all__ = [
+    "DEFAULT_MAX_HISTORY_CHARS",
+    "ReplayRunError",
+    "TurnRefError",
+    "diff_report",
+    "digest",
+    "integrity",
+    "parse_turn_ref",
+    "prompt_messages",
+    "record_report",
+    "reconstruct_turn",
+    "render_diff",
+    "render_record",
+    "render_run",
+    "run_turn_replay",
+    "serialize_prompt",
+]
+
 EXIT_OK = 0
 EXIT_DIFFERENT = 1
 EXIT_UNUSABLE = 2
@@ -44,6 +62,28 @@ def prompt_messages(record: Mapping[str, Any]) -> List[Dict[str, str]]:
         for item in value
         if isinstance(item, dict)
     ]
+
+
+def assembly_params(record: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """The budget and history cap that shaped the record's prompt, if stored.
+
+    A prompt is only reproducible with the knobs that built it. Records written
+    before those knobs were stored cannot be verified: recomputing them with
+    today's configuration reports an operator's config change as drift (#700
+    CR), so the caller says "not recorded" and treats the turn as unavailable
+    instead of guessing.
+    """
+
+    params = record.get("params") or {}
+    if not isinstance(params, Mapping):
+        return None
+    if "budget_tokens" not in params or "max_history_chars" not in params:
+        return None
+    budget = params.get("budget_tokens")
+    return {
+        "budget_tokens": int(budget) if budget else None,
+        "max_history_chars": int(params["max_history_chars"]),
+    }
 
 
 def record_report(record: Mapping[str, Any]) -> Dict[str, Any]:
@@ -318,11 +358,11 @@ class ReplayRunError(ValueError):
     """A replay that cannot run: a missing turn, provider, or permission."""
 
 
-def _prompt_text(messages: Sequence[Mapping[str, Any]]) -> str:
+def serialize_prompt(messages: Sequence[Mapping[str, Any]]) -> str:
     return json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
 
 
-def _reconstruct(
+def reconstruct_turn(
     repository: Any,
     record: Mapping[str, Any],
     *,
@@ -411,14 +451,21 @@ def run_turn_replay(
         raise ReplayRunError("model must be stub or real")
     if model == "real" and not commit:
         raise ReplayRunError("real replay requires --commit")
-    rebuilt = _reconstruct(
+    # The record's own knobs win over the caller's: replaying a turn assembled
+    # under another budget is a different prompt, and reporting that as drift
+    # would blame the operator's current configuration (#700 CR).
+    stored = assembly_params(record)
+    if stored is not None:
+        max_history_chars = stored["max_history_chars"]
+        budget_tokens = stored["budget_tokens"]
+    rebuilt = reconstruct_turn(
         repository,
         record,
         tenant_id=tenant_id,
         max_history_chars=max_history_chars,
         budget_tokens=budget_tokens,
     )
-    prompt_text = _prompt_text(rebuilt["messages"])
+    prompt_text = serialize_prompt(rebuilt["messages"])
     prompt_hash = digest(prompt_text)
     prompt_matches = prompt_hash == record["prompt_hash"]
 
