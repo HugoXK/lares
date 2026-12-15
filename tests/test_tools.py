@@ -7,8 +7,11 @@ never the query or the memory text.
 """
 
 import json
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from lares import tools
 from lares.errors import ApiError
@@ -18,8 +21,8 @@ from lares.service import App, api_key_route_scope
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def make_app():
-    app = App()
+def make_app(**kwargs):
+    app = App(**kwargs)
     character = app.create_character(
         {
             "name": "Aurelia",
@@ -170,6 +173,125 @@ def add_turn(app, character, turn=1, text="I like tea."):
     return conversation_id
 
 
+class ToolWriteCapTests(unittest.TestCase):
+    """The per-turn cap: one lock covers the count, the write and its audit row."""
+
+    def _app(self, **kwargs):
+        app, character = make_app(**kwargs)
+        self.addCleanup(app.repo.close)
+        add_turn(app, character)
+        return app, character
+
+    def _body(self, character, text="I like jasmine tea", **overrides):
+        body = {
+            "character_id": character["id"],
+            "kind": "preference",
+            "text": text,
+            "source_turn": 1,
+            "evidence": {"turn": 1, "start": 0, "end": len(text), "text": text},
+        }
+        body.update(overrides)
+        return body
+
+    def _relics(self, app, character):
+        return [
+            memory
+            for memory in app.repo.list_memories(character["id"])
+            if (memory.meta or {}).get("source") == "tool"
+        ]
+
+    def _write_events(self, app):
+        return [
+            event
+            for event in app.repo.list_events(limit=100)
+            if event["type"] == tools.TOOL_EVENT_TYPE
+        ]
+
+    def test_two_callers_racing_for_the_last_slot_land_one_relic(self):
+        app, character = self._app(tool_writes_per_turn=1)
+        original = App._record_tool_call
+
+        def slow(self, tool, call_id, arguments, decision, started, **extra):
+            # The audit append is the window the review widened: it happens after
+            # the write, and it is what the count reads. Holding the lock across
+            # it is the fix, so the sleep must not open a second window.
+            if decision in tools.WRITE_DECISIONS:
+                time.sleep(0.05)
+            return original(self, tool, call_id, arguments, decision, started, **extra)
+
+        results: list = []
+        barrier = threading.Barrier(2)
+
+        bodies = (self._body(character), self._body(character, text="Ada is my sister"))
+
+        def call(body):
+            barrier.wait()
+            results.append(app.memory_tool_write(body))
+
+        with mock.patch.object(App, "_record_tool_call", slow):
+            threads = [threading.Thread(target=call, args=(body,)) for body in bodies]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(sorted(r["decision"] for r in results), ["capped", "written"])
+        self.assertEqual(len(self._relics(app, character)), 1)
+
+    def test_a_burst_of_cheap_calls_does_not_buy_another_budget(self):
+        app, character = self._app(tool_writes_per_turn=3)
+        first = self._body(character)
+        self.assertEqual(app.memory_tool_write(first)["decision"], "written")
+        # Duplicates are audited with this turn and conversation but write
+        # nothing: a fixed page of them would push the accepted writes out of
+        # the window and hand the caller a fresh budget.
+        for _ in range(500):
+            self.assertEqual(app.memory_tool_write(dict(first))["decision"], "not_written")
+        for text in ("Miso is a cat", "Ada is my sister"):
+            self.assertEqual(
+                app.memory_tool_write(self._body(character, text=text))["decision"],
+                "written",
+            )
+        result = app.memory_tool_write(self._body(character, text="The sky is blue"))
+        self.assertEqual(result["decision"], "capped")
+        self.assertEqual(len(self._relics(app, character)), 3)
+
+    def test_the_audit_row_is_appended_inside_the_write_lock(self):
+        app, character = self._app(tool_writes_per_turn=3)
+        seen = []
+        original = App._record_tool_call
+
+        def watching(self, tool, call_id, arguments, decision, started, **extra):
+            # The count reads this row on the next call, so appending it after
+            # the lock would let two callers pass on the same pre-append count.
+            if decision in tools.WRITE_DECISIONS:
+                seen.append(self._tool_write_lock.locked())
+            return original(self, tool, call_id, arguments, decision, started, **extra)
+
+        with mock.patch.object(App, "_record_tool_call", watching):
+            self.assertEqual(
+                app.memory_tool_write(self._body(character))["decision"], "written"
+            )
+        self.assertEqual(seen, [True])
+
+    def test_a_zero_cap_disables_tool_writes(self):
+        app, character = self._app(tool_writes_per_turn=0)
+        result = app.memory_tool_write(self._body(character))
+        self.assertEqual(result["decision"], "capped")
+        self.assertEqual(self._relics(app, character), [])
+
+    def test_a_capped_call_is_audited_with_the_count_and_no_relic_id(self):
+        app, character = self._app(tool_writes_per_turn=1)
+        first = app.memory_tool_write(self._body(character))
+        app.memory_tool_write(self._body(character, text="Ada is my sister"))
+        payload = self._write_events(app)[0]["payload"]
+        self.assertEqual(payload["decision"], "capped")
+        self.assertEqual(payload["memory_ids"], [])
+        self.assertEqual(payload["writes_this_turn"], 1)
+        written = self._write_events(app)[-1]["payload"]
+        self.assertEqual(written["writes_this_turn"], 1)
+        self.assertEqual(written["memory_ids"], [first["memory_id"]])
+
+
 class ToolWriteTests(unittest.TestCase):
     def setUp(self):
         self.app, self.character = make_app()
@@ -230,6 +352,16 @@ class ToolWriteTests(unittest.TestCase):
             for event in self.app.repo.list_events(limit=100)
             if event["type"] == tools.TOOL_EVENT_TYPE
         ]
+
+    def test_the_per_turn_cap_returns_capped(self):
+        for text in ("Miso is a cat", "Ada is my sister", "April is my birthday"):
+            self.assertEqual(
+                self.app.memory_tool_write(self._body(text=text))["decision"],
+                "written",
+            )
+        result = self.app.memory_tool_write(self._body(text="The sky is blue"))
+        self.assertEqual(result["decision"], "capped")
+        self.assertEqual(len(self._tool_memories()), 3)
 
     def test_the_event_names_the_written_relic_but_not_the_text(self):
         result = self.app.memory_tool_write(self._body(call_id="call_write"))

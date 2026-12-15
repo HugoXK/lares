@@ -107,6 +107,11 @@ record.
   row shows the window closed instead of a request that silently vanished.
   Every maintenance pass lapses overdue rows and reports `approvals_expired`.
 
+- **A tool write stops at the per-turn cap (#55)**: each `tool_call` event
+  records the running count for its turn, the count/write/audit step is one
+  critical section, and the next call answers `capped` until the turn changes;
+  default 3, `LARES_TOOL_WRITES_PER_TURN=0` disables tool writes.
+
 - **The agent write tool goes through extraction (#55)**: `POST
   /v1/tools/memory/write` requires a cited turn and evidence span and hands
   kind/text/provenance to `plan_writes`, not a second write path.

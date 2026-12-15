@@ -259,6 +259,9 @@ CANARY_FALLBACK_REPLY = (
 FORGET_TOPIC_PREVIEW_SAMPLES = 50
 FORGET_TOPIC_CONFIRM_TTL = 300
 MAX_FORGET_TOPIC_LENGTH = 200
+#: How far back the per-turn write counter reads when the rows predate the
+#: stored count. Rows written by this release answer from the newest event.
+MAX_TOOL_EVENT_SCAN = 2000
 
 # The forget-topic preview takes the same filter language as a bulk preview,
 # minus `ids` and `status`: the id set comes from the topic match and the
@@ -868,6 +871,7 @@ class App:
         age_gate: Optional[Any] = None,
         scope_weights: Optional[Mapping[str, float]] = None,
         model_required: bool = False,
+        tool_writes_per_turn: int = memory_tools.DEFAULT_WRITES_PER_TURN,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -949,6 +953,12 @@ class App:
         self.history_max_chars = max(0, int(history_max_chars))
         self.consolidation_min_age_days = max(0.0, float(consolidation_min_age_days))
         self.retention_days = max(0.0, float(retention_days))
+        #: #55: how many write-tool calls one turn may land. The lock makes the
+        #: count-then-write step atomic inside this process; the SQLite
+        #: deployment is a single writer, so that is the deployment boundary
+        #: the cap protects. ``0`` disables tool writes.
+        self.tool_writes_per_turn = max(0, int(tool_writes_per_turn))
+        self._tool_write_lock = threading.Lock()
         self.embedding_provider: EmbeddingProvider = (
             embedding_provider or build_provider()
         )
@@ -1764,6 +1774,7 @@ class App:
                 "write", call_id, arguments, decision, started, reason=reason,
                 memory_ids=[str(memory_id)] if memory_id else (),
                 turn=extra.get("turn"),
+                writes_this_turn=extra.get("writes_this_turn"),
                 session_id=extra.get("conversation_id"),
             )
             return memory_tools.envelope(
@@ -1833,60 +1844,129 @@ class App:
         branch = str(conversation.get("branch_id") or "main")
         tenant_id = current_tenant()
         novel_turn = {"turn": turn, "conversation_id": conversation_id}
-        plan = plan_writes(
-            self.repo.list_memories(
-                character["id"], branch=branch, tenant_id=tenant_id
-            ),
-            [{"kind": kind, "text": text, "evidence": dict(evidence)}],
-            branch_id=branch,
-            source_turn=turn,
-            source_id=source_id,
-            created_at=self.now(),
-            meta={
-                "character_id": character["id"],
-                "user_id": user_id,
-                "conversation_id": conversation_id,
-                "source": "tool",
-            },
-        )
-        rejected = next((row for row in plan.decisions if row.action == "rejected"), None)
-        if rejected is not None:
-            return answered("rejected", rejected.reason_code)
-        if not plan.writes and not plan.superseded:
-            skipped = plan.decisions[0] if plan.decisions else None
+        # One critical section covers the count, the write and the audit row that
+        # the next count reads. Ending it at the write would let two callers read
+        # the same pre-append count and both take the last slot.
+        with self._tool_write_lock:
+            writes = self._tool_writes_this_turn(conversation_id, turn)
+            if writes >= self.tool_writes_per_turn:
+                return answered(
+                    "capped",
+                    "per-turn write cap of %d reached" % self.tool_writes_per_turn,
+                    writes_this_turn=writes,
+                    **novel_turn,
+                )
+            plan = plan_writes(
+                self.repo.list_memories(
+                    character["id"], branch=branch, tenant_id=tenant_id
+                ),
+                [{"kind": kind, "text": text, "evidence": dict(evidence)}],
+                branch_id=branch,
+                source_turn=turn,
+                source_id=source_id,
+                created_at=self.now(),
+                meta={
+                    "character_id": character["id"],
+                    "user_id": user_id,
+                    "conversation_id": conversation_id,
+                    "source": "tool",
+                },
+            )
+            rejected = next(
+                (row for row in plan.decisions if row.action == "rejected"), None
+            )
+            if rejected is not None:
+                return answered("rejected", rejected.reason_code)
+            if not plan.writes and not plan.superseded:
+                skipped = plan.decisions[0] if plan.decisions else None
+                return answered(
+                    "not_written",
+                    skipped.reason_code if skipped is not None else "no_change",
+                    memory_id=skipped.memory_id if skipped is not None else None,
+                    writes_this_turn=writes,
+                    **novel_turn,
+                )
+            record = ExtractionRecord(
+                conversation_id=conversation_id,
+                character_id=character["id"],
+                user_id=user_id,
+                branch_id=branch,
+                turn=turn,
+                text=text,
+                source_id=source_id,
+                tenant_id=tenant_id,
+                created_at=self.now(),
+            )
+            self._apply_plan(plan, record)
+            memory = plan.writes[0] if plan.writes else None
+            if memory is None:
+                return answered(
+                    "not_written",
+                    "no_change",
+                    writes_this_turn=writes,
+                    **novel_turn,
+                )
             return answered(
-                "not_written",
-                skipped.reason_code if skipped is not None else "no_change",
-                memory_id=skipped.memory_id if skipped is not None else None,
+                "written",
+                "written from turn provenance",
+                memory_id=memory.id,
+                provenance={
+                    "source_turn": turn,
+                    "source_id": source_id,
+                    "conversation_id": conversation_id,
+                },
+                memory=memory.to_dict(),
+                writes_this_turn=writes + 1,
                 **novel_turn,
             )
-        record = ExtractionRecord(
-            conversation_id=conversation_id,
-            character_id=character["id"],
-            user_id=user_id,
-            branch_id=branch,
-            turn=turn,
-            text=text,
-            source_id=source_id,
-            tenant_id=tenant_id,
-            created_at=self.now(),
+
+    def _tool_writes_this_turn(self, conversation_id: str, turn: int) -> int:
+        """Accepted write-tool calls for one turn, read from the newest event.
+
+        Every write event records the count it leaves behind, so the newest
+        event of the turn answers the question in one page, and the lock can
+        hold the read, the write and the append together. Older rows (written
+        before the count was stored) are counted in place instead. A page that
+        cannot reach the turn boundary refuses to guess and answers the cap: a
+        loop budget that can be reset by cheap traffic is not a budget.
+        """
+
+        page = self.repo.list_events(
+            session_id=conversation_id,
+            event_type=memory_tools.TOOL_EVENT_TYPE,
+            limit=MAX_TOOL_EVENT_SCAN,
         )
-        self._apply_plan(plan, record)
-        memory = plan.writes[0] if plan.writes else None
-        if memory is None:
-            return answered("not_written", "no_change", **novel_turn)
-        return answered(
-            "written",
-            "written from turn provenance",
-            memory_id=memory.id,
-            provenance={
-                "source_turn": turn,
-                "source_id": source_id,
-                "conversation_id": conversation_id,
-            },
-            memory=memory.to_dict(),
-            **novel_turn,
-        )
+        counted = 0
+        saw_turn = False
+        for event in page:
+            payload = event.get("payload") or {}
+            if payload.get("tool") != "write":
+                continue
+            event_turn = payload.get("turn")
+            if event_turn is None:
+                continue
+            event_turn = int(event_turn)
+            if event_turn < int(turn):
+                return counted
+            if event_turn > int(turn):
+                continue
+            saw_turn = True
+            recorded = payload.get("writes_this_turn")
+            if recorded is not None:
+                return int(recorded)
+            if payload.get("decision") in memory_tools.WRITE_DECISIONS:
+                counted += 1
+        if saw_turn:
+            if len(page) >= MAX_TOOL_EVENT_SCAN:
+                # A full page of legacy rows: the older boundary is out of reach.
+                return self.tool_writes_per_turn
+            return counted
+        if page and int(
+            (page[-1].get("payload") or {}).get("turn") or 0
+        ) > int(turn):
+            # Filled with a later turn's calls: the boundary is out of reach.
+            return self.tool_writes_per_turn
+        return 0
 
     def _record_tool_call(
         self,
@@ -1899,6 +1979,7 @@ class App:
         memory_ids: Sequence[str] = (),
         reason: Optional[str] = None,
         turn: Optional[int] = None,
+        writes_this_turn: Optional[int] = None,
         session_id: Optional[str] = None,
     ) -> None:
         """Append the audit event; the argument itself never enters the row."""
@@ -1915,6 +1996,7 @@ class App:
                     memory_ids=memory_ids,
                     reason=reason,
                     turn=turn,
+                    writes_this_turn=writes_this_turn,
                 ),
                 "session_id": session_id,
                 "created_at": self.now(),
