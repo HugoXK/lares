@@ -279,9 +279,9 @@ class SealedTraces:
     wrapper opens the result. Sealing the preview as an opaque string is safe
     because the merge rule only copies it whole; it never inspects its body.
 
-    Span attributes stay redacted structural data. Encrypting the ``spans_json``
-    blob would have to stay merge-aware inside the adapter, so it is tracked
-    separately rather than half-done here.
+    Span attributes are sealed too, but by the adapter beneath this wrapper:
+    ``spans_json`` has to be opened before the merge inspects span ids and
+    sealed again on the way out, so it stays inside the adapter's transaction.
     """
 
     def __init__(self, inner: Any, at_rest: AtRest) -> None:
