@@ -99,9 +99,13 @@ record.
   idempotent `CREATE TABLE IF NOT EXISTS` text; a database built by the old
   baseline adopts v8 on the next open only after the step's post-check proves
   both tables exist, and no data is rewritten.
-- **Pending memory-tool approvals are durable (#55)**: schema v29 adds
-  `memory_approvals`, erased with its subject; resolution follows in a stacked
-  slice.
+- **Pending memory-tool approvals are durable and resolve once (#55)**: schema
+  v29 adds `memory_approvals`, erased with its subject. The first
+  `approved`/`denied` decision on a pending row wins; a repeat, another tenant,
+  or a decision at or after `expires_at` returns `None`. A decision that arrives
+  too late is recorded as `expired` at `expires_at` rather than applied, so the
+  row shows the window closed instead of a request that silently vanished.
+  Every maintenance pass lapses overdue rows and reports `approvals_expired`.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
