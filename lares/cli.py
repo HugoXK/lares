@@ -3251,6 +3251,9 @@ def _audit_memory(args: argparse.Namespace) -> int:
     return 0
 
 
+_MEDIA_EVENT_TYPES = ("media.uploaded", "media.scanned", "media.reviewed")
+
+
 def _audit_media(args: argparse.Namespace) -> int:
     """Reconstruct one asset's path: upload -> scan -> reviewer decision."""
 
@@ -3258,32 +3261,51 @@ def _audit_media(args: argparse.Namespace) -> int:
     from .factory import build_repository
 
     repository = build_repository(Config.from_env())
+    limit = max(1, int(getattr(args, "limit", 1000)))
+    truncated = False
     try:
         asset = repository.get_media_asset(args.asset, args.tenant)
-        events = repository.list_events(limit=5000)
+        if asset is None:
+            if args.json:
+                print(json.dumps({"asset_id": args.asset, "found": False}))
+            else:
+                print(f"asset       {args.asset}")
+                print("found       no")
+            return 1
+        # Read each media event type on its own, filtered by the store: a page
+        # taken before the filter would let unrelated traffic push an old
+        # asset's chain out of view (#642's shape). A page that came back full
+        # may have cut the oldest events, so say so instead of reporting a
+        # short trail as the whole one.
+        chain = []
+        for event_type in _MEDIA_EVENT_TYPES:
+            rows = repository.list_events(event_type=event_type, limit=limit)
+            if len(rows) >= limit:
+                truncated = True
+            for event in reversed(rows):
+                payload = event.get("payload") or {}
+                if str(payload.get("asset_id") or "") == args.asset:
+                    chain.append(event)
     finally:
         repository.close()
-    if asset is None:
-        if args.json:
-            print(json.dumps({"asset_id": args.asset, "found": False}))
-        else:
-            print(f"asset       {args.asset}")
-            print("found       no")
-        return 1
-    # ``list_events`` answers newest-first across every event type. Keep only
-    # this asset's media events, read them oldest-first, and only then order by
-    # time so events sharing one timestamp keep the order they were appended in.
-    chain = [
-        event
-        for event in events
-        if str(event.get("type") or "").startswith("media.")
-        and str((event.get("payload") or {}).get("asset_id") or "") == args.asset
-    ]
-    chain.reverse()
-    chain.sort(key=lambda event: float(event.get("created_at") or 0.0))
+    # Within one timestamp, type order is the causal order (upload before scan
+    # before review); events of the same type keep the order they were
+    # appended in.
+    chain.sort(
+        key=lambda event: (
+            float(event.get("created_at") or 0.0),
+            _MEDIA_EVENT_TYPES.index(str(event.get("type") or "")),
+        )
+    )
     if args.json:
         visible = {key: value for key, value in asset.items() if key != "content"}
-        print(json.dumps({"asset": visible, "events": chain}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {"asset": visible, "events": chain, "truncated": truncated},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
     print(f"asset       {asset['id']}")
     print(f"tenant      {asset['tenant_id']}")
@@ -3296,6 +3318,11 @@ def _audit_media(args: argparse.Namespace) -> int:
     print(f"decided     {int(asset['decided_at']) if asset['decided_at'] else '-'}")
     print(f"retention   {int(asset['retention_until'])}")
     print(f"events      {len(chain)}")
+    if truncated:
+        print(
+            f"truncated   yes -- at least one media.* type has {limit} events; "
+            "older ones are not shown"
+        )
     for event in chain:
         payload = event.get("payload") or {}
         print(
@@ -4484,7 +4511,14 @@ def build_parser() -> argparse.ArgumentParser:
     audit_media_parser.add_argument(
         "--tenant",
         default=None,
-        help="only resolve the asset in this tenant (default: its own tenant)",
+        help="only resolve the asset in this tenant (default: any tenant)",
+    )
+    audit_media_parser.add_argument(
+        "--limit",
+        type=int,
+        default=1000,
+        metavar="N",
+        help="events read per media type before the trail is truncated (default: 1000)",
     )
     audit_media_parser.add_argument("--json", action="store_true")
 

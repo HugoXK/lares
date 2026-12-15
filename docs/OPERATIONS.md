@@ -2470,6 +2470,10 @@ answers `409 media_not_ready` for anything that is not `approved`.
   retention deadline, then upload, scan and review events in time order, each
   with its `decision_id`, reviewer and note. `--json` carries the same without
   the bytes, `--tenant` narrows the lookup, and an unknown asset exits `1`.
+  Each media event type is read on its own so unrelated traffic cannot push an
+  old chain out of view; `--limit N` (default 1000) bounds that read per type,
+  and a full page is reported (`truncated   yes`, `"truncated": true`) rather
+  than silently showing a shorter trail.
 
 ## Outbound webhooks
 

@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from lares import cli
-from lares.repository import SqliteRepository
+from lares.repository import InMemoryRepository, SqliteRepository
 
 
 def asset(asset_id="asset_1"):
@@ -67,7 +67,9 @@ class MediaAuditTests(unittest.TestCase):
         return repo
 
     def _run(self, **overrides):
-        args = argparse.Namespace(asset="asset_1", tenant="default", json=False)
+        args = argparse.Namespace(
+            asset="asset_1", tenant="default", json=False, limit=1000
+        )
         for key, value in overrides.items():
             setattr(args, key, value)
         repo = self._seed()
@@ -94,7 +96,9 @@ class MediaAuditTests(unittest.TestCase):
         # ``list_events`` is newest-first, and one clock tick can stamp all
         # three events with the same time; the trail must still read upload ->
         # scan -> review instead of trusting a timestamp sort.
-        args = argparse.Namespace(asset="asset_1", tenant="default", json=False)
+        args = argparse.Namespace(
+            asset="asset_1", tenant="default", json=False, limit=1000
+        )
         repo = self._seed(event_time=30.0)
         output = io.StringIO()
         with mock.patch("lares.factory.build_repository", return_value=repo):
@@ -125,6 +129,65 @@ class MediaAuditTests(unittest.TestCase):
         code, text = self._run(asset="asset_missing", json=True)
         self.assertEqual(code, 1)
         self.assertFalse(json.loads(text)["found"])
+
+    def test_unrelated_events_do_not_push_the_chain_out_of_the_page(self):
+        # 5001 turns after the upload used to fill the global page and leave
+        # the asset showing "events 0" while it stayed in the store. The
+        # in-memory adapter keeps this page-boundary test fast; the page is
+        # read the same way on either store.
+        repo = InMemoryRepository()
+        repo.save_media_asset(asset())
+        repo.append_event(
+            {
+                "type": "media.uploaded",
+                "payload": {"asset_id": "asset_1", "decision_id": "job_1"},
+                "created_at": 10.0,
+            }
+        )
+        for index in range(5001):
+            repo.append_event(
+                {
+                    "type": "turn.completed",
+                    "payload": {"session_id": f"s-{index}"},
+                    "created_at": 20.0 + index,
+                }
+            )
+        output = io.StringIO()
+        args = argparse.Namespace(
+            asset="asset_1", tenant="default", json=False, limit=1000
+        )
+        with mock.patch("lares.factory.build_repository", return_value=repo):
+            with contextlib.redirect_stdout(output):
+                code = cli._audit_media(args)
+        self.assertEqual(code, 0)
+        self.assertIn("media.uploaded", output.getvalue())
+        self.assertIn("events      1", output.getvalue())
+
+    def test_a_full_page_is_reported_as_truncated(self):
+        repo = self._seed()
+        output = io.StringIO()
+        args = argparse.Namespace(
+            asset="asset_1", tenant="default", json=False, limit=1
+        )
+        with mock.patch("lares.factory.build_repository", return_value=repo):
+            with contextlib.redirect_stdout(output):
+                code = cli._audit_media(args)
+        self.assertEqual(code, 0)
+        self.assertIn("truncated   yes", output.getvalue())
+
+    def test_json_carries_the_truncation_flag(self):
+        args = argparse.Namespace(
+            asset="asset_1", tenant="default", json=True, limit=1000
+        )
+        repo = self._seed()
+        output = io.StringIO()
+        with mock.patch("lares.factory.build_repository", return_value=repo):
+            with contextlib.redirect_stdout(output):
+                code = cli._audit_media(args)
+        self.assertEqual(code, 0)
+        report = json.loads(output.getvalue())
+        self.assertIs(report["truncated"], False)
+        self.assertEqual(len(report["events"]), 3)
 
 
 if __name__ == "__main__":
