@@ -159,6 +159,32 @@ class MediaStoreContract:
         self.assertEqual(kept["state"], "quarantined")
         self.assertIsNone(self.repo.find_media_asset(self.other_tenant, "c" * 64))
 
+    def test_a_claim_moves_the_row_once_and_the_loser_gets_none(self):
+        # The conditional transition is what makes two interleaved decisions
+        # safe: both read a quarantined row, exactly one UPDATE matches it.
+        self.repo.save_media_asset(self.build())
+        claim = dict(
+            from_states=("quarantined", "rejected"),
+            to_state="approved",
+            decision="approved",
+            decision_reason="looks fine",
+            decided_at=50.0,
+        )
+        won = self.repo.claim_media_asset(self.asset_id, self.tenant, **claim)
+        self.assertIsNotNone(won)
+        self.assertEqual((won["state"], won["decision"]), ("approved", "approved"))
+        self.assertEqual(won["decided_at"], 50.0)
+        self.assertIsNone(self.repo.claim_media_asset(self.asset_id, self.tenant, **claim))
+        self.assertIsNone(
+            self.repo.claim_media_asset(self.asset_id, self.other_tenant, **claim)
+        )
+        self.assertIsNone(
+            self.repo.claim_media_asset("asset-missing", self.tenant, **claim)
+        )
+        kept = self.repo.get_media_asset(self.asset_id, self.tenant)
+        self.assertEqual(kept["state"], "approved")
+        self.assertEqual(kept["decision_reason"], "looks fine")
+
     def test_the_review_chain_is_append_only_and_tenant_scoped(self):
         self.repo.save_media_asset(self.build())
         first = self.build_review()

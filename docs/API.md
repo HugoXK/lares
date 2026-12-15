@@ -82,7 +82,25 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/dsar/:userId/erase` | hard-delete all stored data for a user (owner/admin) |
 | POST | `/v1/maintenance/run` | run one decay + consolidation pass (admin) |
 | POST | `/v1/maintenance/schedule` | enqueue maintenance on the job queue (admin) |
+| GET | `/v1/media/reviews` | review queue: quarantined assets, or `state=rejected`; `queue=`, `limit=` |
+| POST | `/v1/media/reviews/:assetId` | reviewer decision (`approved`/`rejected`); the loser of a race gets 409 |
 
+
+### Media review
+
+Uploads land in `quarantined` and only an `approved` asset serves bytes. A
+decision is a **human override of the scanner verdict**, not a second opinion on
+it: an asset the scanner quarantined can be approved, and a rejected asset stays
+reviewable (`GET /v1/media/reviews?state=rejected` lists them). The scanner's
+`scan_labels` remain on the asset as the record of what was overridden, and each
+decision appends one immutable `media_reviews` row carrying its `decision_id`;
+the queue never returns `content_base64`.
+
+The decision is applied by a conditional store transition rather than by writing
+back the row that was read: of two interleaved decisions exactly one moves the
+asset out of `quarantined`/`rejected`, the other answers `409` and writes no
+review row. A single asset therefore never accumulates two contradictory
+decisions.
 
 ## Memory writes and retrieval
 
@@ -860,6 +878,7 @@ before parsing JSON.
 | `maintenance.applied` | A scheduled maintenance run completed. |
 | `mcp.tool.called` | An MCP tool call was served. |
 | `media.scanned` | A scanner verdict was stored for a media asset. |
+| `media.reviewed` | A reviewer approved or rejected a media asset. |
 | `media.uploaded` | Media bytes were stored in quarantine. |
 | `memory.bulk_deleted` | A confirmed bulk delete tombstoned (or purged) memories. |
 | `memory.bulk_updated` | A signed bulk token updated memories. |
