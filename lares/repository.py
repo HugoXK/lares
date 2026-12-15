@@ -73,6 +73,7 @@ from .migrations import (
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
 from .runtime import LarState
+from .store import _is_unique_violation
 from .tracing import merge_trace_records
 from .usage import (
     model_price_changed,
@@ -9938,14 +9939,6 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         "decided_at", "retention_until",
     )
 
-    @staticmethod
-    def _media_conflict_is_a_unique_violation(exc: BaseException) -> bool:
-        """SQLite names the class, psycopg carries SQLSTATE 23505 on Postgres."""
-
-        return isinstance(exc, sqlite3.IntegrityError) or (
-            getattr(exc, "pgcode", None) == "23505"
-        )
-
     def save_media_asset(self, asset: Dict[str, Any]) -> None:
         """Same contract as the memory adapter, enforced by the schema.
 
@@ -9983,8 +9976,8 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         )
         try:
             written = self._execute_count(sql, params)
-        except Exception as exc:  # noqa: BLE001 - re-raised unless unique
-            if self._media_conflict_is_a_unique_violation(exc):
+        except Exception as exc:  # re-raised unless it is a uniqueness one
+            if _is_unique_violation(exc):
                 raise ValueError(_MEDIA_DIGEST_TAKEN) from exc
             raise
         if not written:
