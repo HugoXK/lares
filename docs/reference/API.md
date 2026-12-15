@@ -645,3 +645,11 @@ Admin only. approved replays the stored write through the extraction pipeline ex
 
 **Responses**: `200`, `400`, `403`, `404`
 
+## POST /v1/tools/memory/correct
+
+Correct a relic as an agent tool
+
+Writes a superseding relic that carries corrected_from and marks the old one superseded; the new relic inherits the original turn provenance. A missing id is rejected. Audited by argument hash.
+
+**Responses**: `200`, `400`, `403`
+

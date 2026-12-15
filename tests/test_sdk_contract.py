@@ -263,6 +263,9 @@ class InProcessContractTests(unittest.TestCase):
             "post_tools_approvals_by_id": lambda: c.post_tools_approvals_by_id(
                 id=approval["id"], body={"status": "denied"}
             ),
+            "post_tools_memory_correct": lambda: c.post_tools_memory_correct(
+                body={"memory_id": memory_id, "text": "I prefer oolong tea."}
+            ),
             "post_safety_screen": lambda: c.post_safety_screen(
                 body={"text": "hello there"}
             ),

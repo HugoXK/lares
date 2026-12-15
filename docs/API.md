@@ -42,6 +42,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |
 | POST | `/v1/tools/memory/search` | agent tool: the same ranked read, in the P52 envelope |
 | POST | `/v1/tools/memory/write` | agent tool: write a relic from a cited turn + evidence span |
+| POST | `/v1/tools/memory/correct` | agent tool: supersede a relic, keeping `corrected_from` |
 | POST | `/v1/tools/approvals/:id` | admin: resolve a pending tool approval (`approved`/`denied`) |
 | POST | `/v1/safety/screen` | run the active policy against text |
 | GET | `/v1/conversations` | list conversations; `character_id=` |
@@ -141,6 +142,15 @@ The span is checked structurally: same turn, and `end - start == len(text)`.
 The text is not compared against the cited turn's words — that is the
 extractor's job and it has the same limit, so the tool proves which turn the
 relic came from, not that the sentence paraphrases it.
+
+`POST /v1/tools/memory/correct` writes a superseding relic with
+`corrected_from` and marks the old one `superseded`; it calls the same
+correction path as `PATCH /v1/memories/:id`, so the new relic inherits the
+original turn provenance. Because a correction always supersedes and can carry
+PII, it is approval-gated like the write tool: the call answers
+`pending_approval` with a durable row, the turn's write cap is charged, and an
+approval replays the correction through the same path. A missing id is
+`rejected`.
 
 `POST /v1/tools/approvals/:id` is admin-only. `approved` replays the stored
 write through the same pipeline exactly once — the pending→approved store

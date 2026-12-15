@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from lares import tools
-from lares.atrest import AtRest, SealedApprovals
+from lares.atrest import AtRest, SealedApprovals, SealedMemories
 from lares.auth import reset_principal, set_principal
 from lares.crypto import CryptoError
 from lares.errors import ApiError, Forbidden
@@ -505,6 +505,181 @@ class SealedToolWriteTests(unittest.TestCase):
         self.assertNotIn("ada@example.com", stored)
         approval = app.repo.get_memory_approval(result["approval_id"])
         self.assertEqual(approval["payload"]["text"], text)
+
+class SealedToolCorrectTests(unittest.TestCase):
+    """The approved correction writes a new relic, so it must be sealed too."""
+
+    def test_an_approved_correction_does_not_store_plaintext(self):
+        inner = InMemoryRepository()
+        self.addCleanup(inner.close)
+        seam = AtRest(FakeCipher())
+        app = App(repository=SealedApprovals(SealedMemories(inner, seam), seam))
+        principal = set_principal({"tenant_id": "default", "roles": ["admin"]})
+        self.addCleanup(reset_principal, principal)
+        character = app.create_character(
+            {"name": "Aurelia", "description": "A quiet archivist.",
+             "system_prompt": "You are Aurelia.", "greeting": "You're back.",
+             "canon": ["Aurelia keeps the ledger."]}
+        )
+        add_turn(app, character)
+        written = app.memory_tool_write(
+            {
+                "character_id": character["id"],
+                "kind": "preference",
+                "text": "I like jasmine tea",
+                "source_turn": 1,
+                "evidence": {
+                    "turn": 1, "start": 0, "end": 18, "text": "I like jasmine tea",
+                },
+            }
+        )
+        pending = app.memory_tool_correct(
+            {"memory_id": written["memory_id"], "text": "I prefer oolong tea"}
+        )
+        self.assertEqual(pending["decision"], "pending_approval")
+        status, result = app.dispatch(
+            "POST", "/v1/tools/approvals/" + pending["approval_id"],
+            {"status": "approved"},
+        )
+        self.assertEqual((status, result["decision"]), (200, "written"))
+        raw = inner.memories[result["memory_id"]].text
+        self.assertTrue(raw.startswith("LAR1:"))
+        self.assertNotIn("oolong", raw)
+
+
+class ToolCorrectTests(unittest.TestCase):
+    """A correction supersedes, so it waits for a person like the write tool."""
+
+    def setUp(self):
+        self.app, self.character = make_app()
+        self.addCleanup(self.app.repo.close)
+        add_turn(self.app, self.character)
+        self._principal = set_principal({"tenant_id": "default", "roles": ["admin"]})
+        self.addCleanup(reset_principal, self._principal)
+        self.written = self.app.memory_tool_write(
+            {
+                "character_id": self.character["id"],
+                "kind": "preference",
+                "text": "I like jasmine tea",
+                "source_turn": 1,
+                "evidence": {
+                    "turn": 1, "start": 0, "end": 18, "text": "I like jasmine tea",
+                },
+            }
+        )
+        self.assertEqual(self.written["decision"], "written")
+
+    def _correct(self, text="I prefer oolong tea"):
+        return self.app.memory_tool_correct(
+            {"memory_id": self.written["memory_id"], "text": text}
+        )
+
+    def _resolve(self, approval_id, status="approved"):
+        return self.app.dispatch(
+            "POST", "/v1/tools/approvals/" + approval_id, {"status": status}
+        )
+
+    def test_a_correction_waits_for_a_person_then_supersedes(self):
+        pending = self._correct()
+        self.assertEqual(pending["decision"], "pending_approval")
+        self.assertEqual(pending["reason"], "supersedes:1")
+        self.assertEqual(
+            len(self.app.repo.list_memory_approvals(tenant_id="default")), 1
+        )
+        # Nothing moves until the approval is answered.
+        untouched = self.app.repo.get_memory(
+            self.written["memory_id"], tenant_id="default"
+        )
+        self.assertEqual(untouched.status, "active")
+
+        status, result = self._resolve(pending["approval_id"])
+        self.assertEqual((status, result["decision"]), (200, "written"))
+        self.assertNotEqual(result["memory_id"], self.written["memory_id"])
+        self.assertEqual(
+            result["provenance"]["corrected_from"], self.written["memory_id"]
+        )
+        self.assertEqual(result["provenance"]["source_turn"], 1)
+        old = self.app.repo.get_memory(self.written["memory_id"], tenant_id="default")
+        self.assertEqual(old.status, "superseded")
+        new = self.app.repo.get_memory(result["memory_id"], tenant_id="default")
+        self.assertEqual(new.meta["corrected_from"], self.written["memory_id"])
+
+    def test_a_pii_correction_names_the_pii_and_denial_writes_nothing(self):
+        pending = self._correct("My email is ada@example.com.")
+        self.assertEqual(pending["decision"], "pending_approval")
+        self.assertIn("pii:email", pending["reason"])
+        self.assertIn("supersedes:1", pending["reason"])
+        status, result = self._resolve(pending["approval_id"], "denied")
+        self.assertEqual((status, result["decision"]), (200, "not_written"))
+        self.assertEqual(result["approval_status"], "denied")
+        old = self.app.repo.get_memory(self.written["memory_id"], tenant_id="default")
+        self.assertEqual(old.status, "active")
+
+    def test_a_correction_is_refused_at_the_cap(self):
+        app, character = make_app(tool_writes_per_turn=1)
+        self.addCleanup(app.repo.close)
+        add_turn(app, character)
+        body = {
+            "character_id": character["id"],
+            "kind": "fact",
+            "text": "I keep a ledger",
+            "source_turn": 1,
+            "evidence": {
+                "turn": 1, "start": 0, "end": 15, "text": "I keep a ledger",
+            },
+        }
+        written = app.memory_tool_write(body)
+        self.assertEqual(written["decision"], "written")
+        result = app.memory_tool_correct(
+            {"memory_id": written["memory_id"], "text": "I keep two ledgers"}
+        )
+        self.assertEqual(result["decision"], "capped")
+        self.assertEqual(result["writes_this_turn"], 1)
+
+    def test_an_approved_correction_is_charged_to_the_turn(self):
+        app, character = make_app(tool_writes_per_turn=2)
+        self.addCleanup(app.repo.close)
+        add_turn(app, character)
+        first = app.memory_tool_write(
+            {
+                "character_id": character["id"],
+                "kind": "fact",
+                "text": "I keep a ledger",
+                "source_turn": 1,
+                "evidence": {
+                    "turn": 1, "start": 0, "end": 15, "text": "I keep a ledger",
+                },
+            }
+        )
+        self.assertEqual(first["decision"], "written")
+        pending = app.memory_tool_correct(
+            {"memory_id": first["memory_id"], "text": "I keep two ledgers"}
+        )
+        self.assertEqual(pending["decision"], "pending_approval")
+        status, result = app.dispatch(
+            "POST", "/v1/tools/approvals/" + pending["approval_id"],
+            {"status": "approved"},
+        )
+        self.assertEqual((status, result["decision"]), (200, "written"))
+        refused = app.memory_tool_write(
+            {
+                "character_id": character["id"],
+                "kind": "fact",
+                "text": "I keep three ledgers",
+                "source_turn": 1,
+                "evidence": {
+                    "turn": 1, "start": 0, "end": 20, "text": "I keep three ledgers",
+                },
+            }
+        )
+        self.assertEqual(refused["decision"], "capped")
+
+    def test_an_unknown_relic_is_rejected(self):
+        result = self.app.memory_tool_correct(
+            {"memory_id": "mem_missing", "text": "I prefer oolong tea"}
+        )
+        self.assertEqual(result["decision"], "rejected")
+        self.assertEqual(result["reason"], "not_found")
 
 
 class ToolApprovalTests(unittest.TestCase):
