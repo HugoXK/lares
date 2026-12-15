@@ -49,6 +49,7 @@ from .auth import (
     ControlTokenInvalid,
     authenticate,
     current_principal,
+    current_roles,
     current_tenant,
     require_role,
     require_scope,
@@ -462,6 +463,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
     ("v1", "tools", "memory", "correct"),
+    ("v1", "tools", "memory", "forget"),
     ("v1", "tools", "approvals", "{id}"),
     ("v1", "safety", "screen"),
     ("v1", "conversations"),
@@ -676,6 +678,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
     ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
     ("POST", ("v1", "tools", "memory", "correct"), "memory:write"),
+    ("POST", ("v1", "tools", "memory", "forget"), "memory:write"),
     ("POST", ("v1", "tools", "approvals", "*"), "approvals:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
@@ -1992,9 +1995,10 @@ class App:
         saw_turn = False
         for event in page:
             payload = event.get("payload") or {}
-            if payload.get("tool") not in ("write", "correct"):
-                # A correction writes a relic for the turn it corrects, so it
-                # is charged and counted like a write.
+            if payload.get("tool") not in ("write", "correct", "forget"):
+                # A correction writes a relic for the turn it corrects, and a
+                # deletion is destructive, so both are charged and counted
+                # like a write.
                 continue
             event_turn = payload.get("turn")
             if event_turn is None:
@@ -2143,6 +2147,139 @@ class App:
             raise ApiError(404, "not_found", "memory not found")
         return old
 
+    def memory_tool_forget(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_forget``: destructive, so it needs confirmation *and* admin.
+
+        A call that passes ``confirm=true`` without the admin role is refused
+        with 403. A call without confirmation records a pending approval and
+        leaves the relic untouched; an admin resolves it through ``POST
+        /v1/tools/approvals/{id}``, so the request is not a dead end. Deleting
+        spends the same turn budget as a write: a loop the cap already stopped
+        cannot keep deleting, and the slot is charged with the deletion.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        memory_id = require_str(payload, "memory_id", max_length=MAX_USER_ID)
+        arguments = {
+            key: payload[key]
+            for key in ("memory_id", "confirm", "call_id")
+            if key in payload
+        }
+        confirmed = payload.get("confirm") is True
+        if confirmed:
+            try:
+                require_role("admin")
+            except Forbidden:
+                self._record_tool_call(
+                    "forget", call_id, arguments, "rejected", started,
+                    reason="forbidden",
+                )
+                raise
+        memory = self.repo.get_memory(memory_id, tenant_id=current_tenant())
+        if memory is None:
+            self._record_tool_call(
+                "forget", call_id, arguments, "rejected", started,
+                reason="not_found",
+            )
+            return memory_tools.envelope(
+                tool="forget", decision="rejected", call_id=call_id,
+                reason="not_found",
+            )
+        conversation_id = str(memory.meta.get("conversation_id") or "")
+        turn = memory.source_turn
+        reasons = ["confirm_required"]
+        if "admin" not in current_roles():
+            reasons.append("admin_required")
+        # The budget read, the deletion and the audit row are one critical
+        # section, like the write tool: two callers cannot both spend the last
+        # slot of a turn.
+        with self._tool_write_lock:
+            writes = (
+                self._tool_writes_this_turn(conversation_id, turn)
+                if conversation_id and turn is not None
+                else 0
+            )
+            if writes >= self.tool_writes_per_turn:
+                capped = "per-turn write cap of %d reached" % (
+                    self.tool_writes_per_turn,
+                )
+                self._record_tool_call(
+                    "forget", call_id, arguments, "capped", started,
+                    reason=capped,
+                    turn=turn,
+                    writes_this_turn=writes,
+                    session_id=conversation_id or None,
+                )
+                return memory_tools.envelope(
+                    tool="forget", decision="capped", call_id=call_id,
+                    reason=capped, writes_this_turn=writes,
+                )
+            if confirmed:
+                try:
+                    self.delete_memory(memory_id)
+                except ApiError as error:
+                    self._record_tool_call(
+                        "forget", call_id, arguments, "rejected", started,
+                        reason=error.code,
+                    )
+                    if error.status == 404:
+                        return memory_tools.envelope(
+                            tool="forget", decision="rejected", call_id=call_id,
+                            reason=error.code,
+                        )
+                    raise
+                self._record_tool_call(
+                    "forget", call_id, arguments, "written", started,
+                    memory_ids=[memory_id], reason="forgotten",
+                    turn=turn, writes_this_turn=writes + 1,
+                    session_id=conversation_id or None,
+                )
+                return memory_tools.envelope(
+                    tool="forget",
+                    decision="written",
+                    call_id=call_id,
+                    reason="forgotten",
+                    memory_id=memory_id,
+                    writes_this_turn=writes + 1,
+                )
+            approval = self.repo.save_memory_approval(
+                {
+                    "tenant_id": current_tenant(),
+                    "user_id": str(memory.meta.get("user_id") or ""),
+                    "character_id": str(memory.meta.get("character_id") or ""),
+                    "tool": "forget",
+                    "payload": {
+                        "call_id": call_id,
+                        "memory_id": memory_id,
+                        "character_id": str(memory.meta.get("character_id") or ""),
+                        "user_id": str(memory.meta.get("user_id") or ""),
+                        "conversation_id": conversation_id,
+                        "branch_id": memory.branch_id,
+                        "source_turn": turn,
+                        "source_id": memory.source_id,
+                    },
+                }
+            )
+            self._record_tool_call(
+                "forget", call_id, arguments, "pending_approval", started,
+                memory_ids=[memory_id], reason=";".join(reasons),
+                turn=turn, writes_this_turn=writes + 1,
+                session_id=conversation_id or None,
+            )
+            return memory_tools.envelope(
+                tool="forget",
+                decision="pending_approval",
+                call_id=call_id,
+                reason=";".join(reasons),
+                memory_id=memory_id,
+                approval_id=approval["id"],
+                writes_this_turn=writes + 1,
+            )
+
     def resolve_tool_approval(
         self, approval_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -2227,6 +2364,8 @@ class App:
                 memory_id, reason = self._apply_approved_write(resolved)
             elif resolved["tool"] == "correct":
                 memory_id, reason = self._apply_approved_correction(resolved)
+            elif resolved["tool"] == "forget":
+                memory_id, reason = self._apply_approved_forget(resolved)
             else:
                 return audited(
                     "not_written", "unsupported_tool", writes,
@@ -2323,6 +2462,21 @@ class App:
         except ApiError as error:
             return None, error.code
         return str(result["memory"]["id"]), "corrected"
+
+    def _apply_approved_forget(
+        self, approval: Dict[str, Any]
+    ) -> Tuple[Optional[str], str]:
+        """Replay one approved forget: the deletion stays the only writer."""
+
+        payload = approval.get("payload") or {}
+        memory_id = str(payload.get("memory_id") or "")
+        if not memory_id:
+            return None, "payload_invalid"
+        try:
+            self.delete_memory(memory_id)
+        except ApiError as error:
+            return None, error.code
+        return memory_id, "forgotten"
 
     def _record_tool_call(
         self,
@@ -10585,6 +10739,9 @@ class App:
 
             if method == "POST" and parts == ["v1", "tools", "memory", "correct"]:
                 return 200, self.memory_tool_correct(body)
+
+            if method == "POST" and parts == ["v1", "tools", "memory", "forget"]:
+                return 200, self.memory_tool_forget(body)
 
             if (
                 method == "POST"

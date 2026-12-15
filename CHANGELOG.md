@@ -115,6 +115,12 @@ record.
   row shows the window closed instead of a request that silently vanished.
   Every maintenance pass lapses overdue rows and reports `approvals_expired`.
 
+- **The agent forget tool needs confirmation and admin (#55)**: `POST
+  /v1/tools/memory/forget` tombstones only with `confirm=true` and the admin
+  role; without confirmation it records a pending approval, and a non-admin
+  that confirms gets 403. A deletion spends a slot in the same per-turn budget
+  as a write, so a loop the cap stopped cannot keep deleting.
+
 - **The agent correct tool reuses the correction path (#55)**: `POST
   /v1/tools/memory/correct` writes a superseding relic with `corrected_from`
   and marks the old one superseded. A correction always supersedes, so it takes
