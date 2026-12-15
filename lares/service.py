@@ -45,6 +45,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import __version__, apikeys, dsar, flags, openai_compat
 from . import tools as memory_tools
 from .age import AgeGateRefused
+from .atrest import AT_REST_ENV
+from .atrest import OFF as AT_REST_OFF
+from .atrest import SEAL as AT_REST_SEAL
 from .auth import (
     ROLES,
     ControlTokenExpired,
@@ -899,6 +902,7 @@ class App:
         tool_writes_per_turn: int = memory_tools.DEFAULT_WRITES_PER_TURN,
         media_scanner: Optional[Any] = None,
         media_policy: Optional[MediaPolicy] = None,
+        at_rest_mode: Optional[str] = None,
     ) -> None:
         self.token = token
         self.auth_secret = auth_secret
@@ -934,6 +938,18 @@ class App:
         # adapter, so a deployment that configures nothing quarantines.
         self.media_scanner = media_scanner
         self._media_policy = media_policy
+        # The media port has no sealing wrapper yet: ``media_assets.content``
+        # is a raw column while messages, memories, approvals, traces and
+        # previews go through the seam. A ``seal`` deployment would therefore
+        # hold uploads in clear while ``crypto check`` reported the payload
+        # surfaces sealed, so the upload route refuses until the sealing slice
+        # lands (slice 4a review). Read at construction like the API-key
+        # switch, so a request cannot turn the check off.
+        self.at_rest_mode = (
+            str(os.environ.get(AT_REST_ENV, AT_REST_OFF)).strip().lower()
+            if at_rest_mode is None
+            else str(at_rest_mode).strip().lower()
+        )
         self._scope_weights_fixed = scope_weights is not None
         self._scope_weights_raw = (
             None if self._scope_weights_fixed else os.environ.get(SCOPE_WEIGHTS_ENV)
@@ -9149,10 +9165,41 @@ class App:
         except (binascii.Error, ValueError):
             raise BadRequest("content_base64 is not valid base64")
 
+    @staticmethod
+    def _deduplicated_media(
+        asset: Mapping[str, Any], digest: str
+    ) -> Dict[str, Any]:
+        """The answer for bytes the tenant already stored.
+
+        Both the pre-check and the adapter's digest conflict answer with this
+        shape, so a client that retried during the concurrent window sees the
+        same body as one that arrived a moment later.
+        """
+
+        return {
+            "asset_id": asset["id"],
+            "state": asset["state"],
+            "sha256": digest,
+            "mime": asset["mime"],
+            "size": asset["size"],
+            "deduplicated": True,
+        }
+
     def upload_media(self, body: Mapping[str, Any]) -> Dict[str, Any]:
         """Store bytes in quarantine and queue a scan; never serve them yet."""
 
         require_scope("media:write")
+        if self.at_rest_mode == AT_REST_SEAL:
+            # ``media_assets.content`` has no seam wrapper, so a sealed
+            # deployment would persist the upload in clear while
+            # ``crypto check`` reported every payload surface sealed. Refusing
+            # is the honest answer until that column is sealed.
+            raise ApiError(
+                503,
+                "media_sealing_unavailable",
+                "media uploads are refused while LARES_AT_REST=seal: "
+                "media_assets.content is not sealed yet",
+            )
         tenant = current_tenant()
         user_id = str(current_principal().get("sub") or "")
         data = self._decode_media(body)
@@ -9164,34 +9211,40 @@ class App:
         digest = content_digest(data)
         existing = self.repo.find_media_asset(tenant, digest)
         if existing is not None:
-            return {
-                "asset_id": existing["id"],
-                "state": existing["state"],
-                "sha256": digest,
-                "mime": existing["mime"],
-                "size": existing["size"],
-                "deduplicated": True,
-            }
+            return self._deduplicated_media(existing, digest)
         now = self.now()
         asset_id = "asset_" + uuid.uuid4().hex
-        self.repo.save_media_asset(
-            {
-                "id": asset_id,
-                "tenant_id": tenant,
-                "user_id": user_id,
-                "sha256": digest,
-                "mime": mime,
-                "size": len(data),
-                "state": QUARANTINED,
-                "scan_labels": [],
-                "decision": UNKNOWN,
-                "decision_reason": "scan pending",
-                "content": data,
-                "created_at": now,
-                "decided_at": None,
-                "retention_until": retention_deadline(now, policy),
-            }
-        )
+        asset = {
+            "id": asset_id,
+            "tenant_id": tenant,
+            "user_id": user_id,
+            "sha256": digest,
+            "mime": mime,
+            "size": len(data),
+            "state": QUARANTINED,
+            "scan_labels": [],
+            "decision": UNKNOWN,
+            "decision_reason": "scan pending",
+            "content": data,
+            "created_at": now,
+            "decided_at": None,
+            "retention_until": retention_deadline(now, policy),
+        }
+        try:
+            self.repo.save_media_asset(asset)
+        except ValueError:
+            # Two uploads of the same bytes can both miss the read above. The
+            # adapter's per-tenant digest uniqueness is the real gate, so the
+            # loser answers the row the winner stored instead of a 500.
+            existing = self.repo.find_media_asset(tenant, digest)
+            if existing is None:
+                raise ApiError(
+                    409,
+                    "media_conflict",
+                    "an asset with this digest was created and removed "
+                    "while the upload was being stored",
+                )
+            return self._deduplicated_media(existing, digest)
         job = self.repo.enqueue_job(
             {
                 "type": "media_scan",

@@ -102,6 +102,41 @@ class MediaUploadTests(unittest.TestCase):
         self.assertEqual(self._upload()[0], 413)
         self.assertEqual(self.app.repo.list_media_assets("default"), [])
 
+    def test_a_sealed_store_refuses_the_upload_before_any_bytes_are_stored(self):
+        # media_assets.content has no seam wrapper, so a seal deployment would
+        # keep uploads in clear while crypto check called the store sealed.
+        # Refusing is the honest answer until that column is sealed.
+        sealed = App(
+            repository=InMemoryRepository(), auth_secret="secret", at_rest_mode="seal"
+        )
+        sealed.now = lambda: 100.0
+        status, refused = sealed.dispatch(
+            "POST",
+            "/v1/media",
+            {"content_base64": encoded(), "mime": "image/png"},
+            self.member,
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(refused["error"]["code"], "media_sealing_unavailable")
+        self.assertEqual(sealed.repo.list_media_assets("default"), [])
+
+    def test_a_duplicate_that_misses_the_pre_check_still_deduplicates(self):
+        self.assertEqual(self._upload()[0], 202)
+        real = self.app.repo.find_media_asset
+        calls = {"n": 0}
+
+        def blind_once(tenant, digest):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None  # the loser of the concurrent window
+            return real(tenant, digest)
+
+        self.app.repo.find_media_asset = blind_once
+        status, again = self._upload()
+        self.assertEqual(status, 202)
+        self.assertTrue(again["deduplicated"])
+        self.assertEqual(len(self.app.repo.list_media_assets("default")), 1)
+
     def test_an_unknown_asset_is_not_found_and_a_missing_job_is_skipped(self):
         self.assertEqual(self._get("asset_missing")[0], 404)
         self.assertIn(
