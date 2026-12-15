@@ -89,6 +89,36 @@
         }
       }
     },
+    "/v1/tools/memory/search": {
+      "post": {
+        "tags": [
+          "memories"
+        ],
+        "summary": "Search relics as an agent tool",
+        "description": "The same ranked read as POST /v1/retrieve, wrapped in the P52 tool envelope (tool, call_id, decision, memory_id, provenance, reason). Read-only: decision is always not_written and the call is audited by argument hash, never by query text.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetrieveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool result with ranked relics"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/v1/safety/screen": {
       "post": {
         "tags": [

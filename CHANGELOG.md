@@ -106,6 +106,10 @@ record.
   too late is recorded as `expired` at `expires_at` rather than applied, so the
   row shows the window closed instead of a request that silently vanished.
   Every maintenance pass lapses overdue rows and reports `approvals_expired`.
+- **The first agent memory tool is a read (#55)**: `POST
+  /v1/tools/memory/search` returns the chat ranking inside the shared tool
+  envelope (`tool`, `call_id`, `decision`, `memory_id`, `provenance`,
+  `reason`) and audits each call by argument hash, never by query text.
 - **A reply cannot be silently truncated any more (#681)**: the output budget
   is `LARES_MODEL_MAX_TOKENS` (default `2048`, previously a hard-coded `512`)
   and is passed to the primary and fallback providers. Both call paths check
