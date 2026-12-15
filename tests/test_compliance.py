@@ -6,6 +6,8 @@ tree it was signed for. A pack that verified after a matrix change would be a
 worse-than-useless release gate.
 """
 
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -13,6 +15,7 @@ import unittest
 from unittest import mock
 
 from lares import compliance
+from lares.cli import main
 from lares.compliance import (
     PACK_FILE,
     SIGNATURE_FILE,
@@ -24,7 +27,7 @@ from lares.compliance import (
     verify_pack,
     write_pack,
 )
-from lares.evidence import KEY_ENV
+from lares.evidence import KEY_ENV, KEY_FILE_ENV
 
 KEY = "00112233445566778899aabbccddeeff"
 COMMIT = "a" * 40
@@ -128,6 +131,33 @@ class SigningTests(unittest.TestCase):
         with self.assertRaises(ArtifactError) as caught:
             verify_pack(self.directory, commit=COMMIT)
         self.assertEqual(caught.exception.field, "signature")
+
+    def test_the_cli_builds_and_verifies(self):
+        argv = ["compliance", "build", "--out", self.directory, "--require", "age"]
+        self.assertEqual(main(argv + ["--commit", COMMIT]), 0)
+        self.assertEqual(
+            main(["compliance", "verify", self.directory, "--commit", COMMIT]), 0
+        )
+        self.assertEqual(
+            main(["compliance", "verify", self.directory, "--commit", OTHER]), 1
+        )
+
+    def test_the_cli_reports_a_missing_key_without_a_traceback(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(KEY_ENV, None)
+            os.environ.pop(KEY_FILE_ENV, None)
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                build_code = main(
+                    ["compliance", "build", "--out", self.directory, "--commit", COMMIT]
+                )
+                verify_code = main(
+                    ["compliance", "verify", self.directory, "--commit", COMMIT]
+                )
+        self.assertEqual((build_code, verify_code), (1, 1))
+        self.assertIn("compliance: key: no evidence key", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
 
 
 class GateTests(unittest.TestCase):
