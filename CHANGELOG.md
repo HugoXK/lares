@@ -107,6 +107,12 @@ record.
   row shows the window closed instead of a request that silently vanished.
   Every maintenance pass lapses overdue rows and reports `approvals_expired`.
 
+- **A sensitive tool write waits for approval (#55)**: a write carrying PII,
+  or one that would supersede an active relic, answers `pending_approval` with
+  a durable `memory_approvals` row and stores nothing; the per-turn cap counts
+  a pending write because it can still land, and the pending payload -- the
+  flagged text itself -- is sealed at rest under `LARES_AT_REST=seal`.
+
 - **A tool write stops at the per-turn cap (#55)**: each `tool_call` event
   records the running count for its turn, the count/write/audit step is one
   critical section, and the next call answers `capped` until the turn changes;

@@ -2225,6 +2225,11 @@ be mistaken for encryption. `lares_at_rest_writes_total{kind}` and
 `lares_at_rest_opens_total{kind,state="sealed|legacy"}` show coverage; a
 sustained `legacy` series means rows still predate the switch.
 
+A pending tool approval (`memory_approvals.payload_json`) is sealed the same
+way: the payload is the request the PII detector just flagged, so it is framed
+under the row's tenant and opened for `get`/`list`/resolve and the DSAR export.
+A row written before the switch keeps its plain object until it is rewritten.
+
 `turn_traces.prompt_preview` is sealed the same way, under the trace row's own
 tenant. It is a redacted summary rather than the prompt, but it still quotes the
 caller, so it is treated as payload: the wrapper seals it on write, keeps the

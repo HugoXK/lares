@@ -14,8 +14,11 @@ from pathlib import Path
 from unittest import mock
 
 from lares import tools
+from lares.atrest import AtRest, SealedApprovals
+from lares.crypto import CryptoError
 from lares.errors import ApiError
 from lares.memory import Memory
+from lares.repository import InMemoryRepository
 from lares.service import App, api_key_route_scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -273,6 +276,15 @@ class ToolWriteCapTests(unittest.TestCase):
             )
         self.assertEqual(seen, [True])
 
+    def test_a_pending_approval_takes_a_slot_in_the_cap(self):
+        app, character = self._app(tool_writes_per_turn=1)
+        flagged = self._body(character, text="My card is 4111 1111 1111 1111.")
+        self.assertEqual(
+            app.memory_tool_write(flagged)["decision"], "pending_approval"
+        )
+        result = app.memory_tool_write(self._body(character, text="Ada is my sister"))
+        self.assertEqual(result["decision"], "capped")
+
     def test_a_zero_cap_disables_tool_writes(self):
         app, character = self._app(tool_writes_per_turn=0)
         result = app.memory_tool_write(self._body(character))
@@ -353,6 +365,35 @@ class ToolWriteTests(unittest.TestCase):
             if event["type"] == tools.TOOL_EVENT_TYPE
         ]
 
+    def test_a_pii_write_waits_for_approval_and_stores_nothing(self):
+        text = "My card is 4111 1111 1111 1111."
+        result = self.app.memory_tool_write(self._body(text=text))
+        self.assertEqual(result["decision"], "pending_approval")
+        self.assertIn("pii:card", result["reason"])
+        approval = self.app.repo.get_memory_approval(result["approval_id"])
+        self.assertEqual((approval["tool"], approval["status"]), ("write", "pending"))
+        self.assertEqual(approval["payload"]["text"], text)
+        self.assertEqual(self._tool_memories(), [])
+
+    def test_a_superseding_write_waits_for_approval(self):
+        first = self.app.memory_tool_write(self._body(text="I like jasmine tea"))
+        self.assertEqual(first["decision"], "written")
+        add_turn(self.app, self.character, turn=2, text="I dislike jasmine tea")
+        text = "I dislike jasmine tea"
+        result = self.app.memory_tool_write(
+            {
+                "character_id": self.character["id"],
+                "kind": "preference",
+                "text": text,
+                "source_turn": 2,
+                "evidence": {"turn": 2, "start": 0, "end": len(text), "text": text},
+            }
+        )
+        self.assertEqual(result["decision"], "pending_approval")
+        self.assertIn("supersedes:1", result["reason"])
+        old = self.app.repo.get_memory(first["memory_id"], tenant_id="default")
+        self.assertEqual(old.status, "active")
+
     def test_the_per_turn_cap_returns_capped(self):
         for text in ("Miso is a cat", "Ada is my sister", "April is my birthday"):
             self.assertEqual(
@@ -419,3 +460,47 @@ class ToolWriteTests(unittest.TestCase):
             api_key_route_scope("POST", ["v1", "tools", "memory", "write"]),
             (True, "memory:write"),
         )
+
+
+class FakeCipher:
+    """Reversible and tenant-bound, like the real adapter for these tests."""
+
+    def seal(self, tenant_id, plaintext):
+        return b"F|" + tenant_id.encode("utf-8") + b"|" + bytes(plaintext)
+
+    def open(self, tenant_id, blob):
+        prefix = b"F|" + tenant_id.encode("utf-8") + b"|"
+        if not bytes(blob).startswith(prefix):
+            raise CryptoError("blob belongs to another tenant")
+        return bytes(blob)[len(prefix) :]
+
+
+class SealedToolWriteTests(unittest.TestCase):
+    """The pending payload holds the flagged text, so the route seals it too."""
+
+    def test_a_pending_payload_is_not_stored_in_plaintext(self):
+        inner = InMemoryRepository()
+        self.addCleanup(inner.close)
+        app = App(repository=SealedApprovals(inner, AtRest(FakeCipher())))
+        character = app.create_character(
+            {"name": "Aurelia", "description": "A quiet archivist.",
+             "system_prompt": "You are Aurelia.", "greeting": "You're back.",
+             "canon": ["Aurelia keeps the ledger."]}
+        )
+        add_turn(app, character)
+        text = "My email is ada@example.com."
+        result = app.memory_tool_write(
+            {
+                "character_id": character["id"],
+                "kind": "fact",
+                "text": text,
+                "source_turn": 1,
+                "evidence": {"turn": 1, "start": 0, "end": len(text), "text": text},
+            }
+        )
+        self.assertEqual(result["decision"], "pending_approval")
+        stored = json.dumps(inner.memory_approvals[result["approval_id"]])
+        self.assertIn("LAR1:", stored)
+        self.assertNotIn("ada@example.com", stored)
+        approval = app.repo.get_memory_approval(result["approval_id"])
+        self.assertEqual(approval["payload"]["text"], text)

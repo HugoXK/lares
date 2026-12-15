@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from .age import AgeGate, load_matrix
 from .atrest import (
+    SealedApprovals,
     SealedMemories,
     SealedMessages,
     SealedTraces,
@@ -83,8 +84,11 @@ def build_repository(
     # Message text is sealed here, at the storage boundary, so every route --
     # including a branch copy or a DSAR export added later -- sees plaintext
     # and stores ciphertext (P46b-2a).
-    return SealedTraces(
-        SealedMemories(SealedMessages(repository, at_rest), at_rest), at_rest
+    return SealedApprovals(
+        SealedTraces(
+            SealedMemories(SealedMessages(repository, at_rest), at_rest), at_rest
+        ),
+        at_rest,
     )
 
 
