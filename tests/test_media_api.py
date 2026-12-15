@@ -102,18 +102,35 @@ class MediaUploadTests(unittest.TestCase):
         self.assertEqual(self._upload()[0], 413)
         self.assertEqual(self.app.repo.list_media_assets("default"), [])
 
-    def test_a_sealed_store_refuses_the_upload_before_any_bytes_are_stored(self):
-        # media_assets.content has no seam wrapper, so a seal deployment would
-        # keep uploads in clear while crypto check called the store sealed.
-        # Refusing is the honest answer until that column is sealed.
-        sealed = App(
-            repository=InMemoryRepository(), auth_secret="secret", at_rest_mode="seal"
-        )
-        sealed.now = lambda: 100.0
+    def test_a_sealed_deployment_refuses_the_upload_before_any_bytes_are_stored(self):
+        # Assembled the way a library caller writes it: the seam follows the
+        # config object, so the gate has to come from that same object and not
+        # from an env read that still says "off". The body is not valid base64,
+        # so a 503 also pins the order -- the refusal happens before the bytes
+        # are decoded (a 400 here would mean the gate ran too late).
+        import os
+        from unittest import mock
+
+        from lares import factory
+        from lares.config import Config
+
+        class IdleSeam:
+            enabled = False
+
+        with mock.patch.dict(os.environ, {"LARES_AT_REST": "off"}), mock.patch.object(
+            factory, "build_at_rest", return_value=IdleSeam()
+        ), mock.patch.object(
+            factory, "build_raw_repository", return_value=InMemoryRepository()
+        ), mock.patch.object(
+            factory, "build_gateway", return_value=None
+        ):
+            sealed = factory.build_app(
+                Config(auth_secret="secret", at_rest_mode="seal")
+            )
         status, refused = sealed.dispatch(
             "POST",
             "/v1/media",
-            {"content_base64": encoded(), "mime": "image/png"},
+            {"content_base64": "***", "mime": "image/png"},
             self.member,
         )
         self.assertEqual(status, 503)
@@ -142,31 +159,6 @@ class MediaUploadTests(unittest.TestCase):
         self.assertIn(
             "skipped", self.app.scan_media_asset("asset_missing", "default")
         )
-
-
-class MediaSealWiringTests(unittest.TestCase):
-    """The refusal has to follow the config the repository was built from."""
-
-    def test_build_app_passes_the_configured_mode_even_when_the_env_is_off(self):
-        import os
-        from unittest import mock
-
-        from lares import factory
-        from lares.config import Config
-        from lares.repository import InMemoryRepository
-
-        class Idle:
-            enabled = False
-
-        with mock.patch.dict(os.environ, {"LARES_AT_REST": "off"}), mock.patch.object(
-            factory, "build_at_rest", return_value=Idle()
-        ), mock.patch.object(
-            factory, "build_raw_repository", return_value=InMemoryRepository()
-        ), mock.patch.object(factory, "build_gateway", return_value=None):
-            app = factory.build_app(
-                Config(database_url="sqlite://", at_rest_mode="seal")
-            )
-        self.assertEqual(app.at_rest_mode, "seal")
 
 
 if __name__ == "__main__":
