@@ -616,7 +616,8 @@ rule after the constrained regeneration budget was spent (`docs/PERSONA.md`
 section 6). `violations` lists each `rule_id`, `severity`, and a bounded
 `evidence_span`; no assistant message is stored. A reply delivered from the
 validated card greeting after a failed repair is stored with
-`meta.canon_fallback: true`. A native stream ends with an `error` frame carrying the same code, and
+`meta.canon_fallback: true`. A native stream ends with a `done` frame
+whose payload carries `stored: false` and `canon_violations`, and
 `POST /v1/chat/completions` returns `400 canon_violation` before its first
 delta when the verdict is known. Soft-rule violations are delivered and listed
 in `canon_violations`; they never raise.
