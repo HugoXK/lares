@@ -2625,6 +2625,13 @@ class Repository(Protocol):
     ) -> Dict[str, Any]:
         """One receipt per dedupe key; a replay keeps ``attempts``."""
 
+    def suppress_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str, reason: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record a suppression receipt, or return an existing one untouched."""
+
     def get_delivery(
         self, delivery_id: str, *, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
@@ -3687,6 +3694,27 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
     ) -> Dict[str, Any]:
         row = _delivery_row(
             decision_id, channel, dedupe_key, now, tenant_id, user_id, character_id
+        )
+        existing = next(
+            (dict(item) for item in self.deliveries.values()
+             if item["dedupe_key"] == dedupe_key),
+            None,
+        )
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self.deliveries[row["id"]] = row
+        return dict(row)
+
+    def suppress_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str, reason: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id,
+            character_id, state="suppressed", attempts=0, last_error=reason,
         )
         existing = next(
             (dict(item) for item in self.deliveries.values()
@@ -7563,6 +7591,36 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
     ) -> Dict[str, Any]:
         row = _delivery_row(
             decision_id, channel, dedupe_key, now, tenant_id, user_id, character_id
+        )
+        existing = self._delivery_by_key(dedupe_key)
+        if existing is not None:
+            return _replayed_delivery(existing, decision_id, channel, dedupe_key)
+        self._execute(
+            "INSERT INTO proactive_deliveries (id, decision_id, tenant_id, "
+            "user_id, character_id, channel, dedupe_key, state, attempts, "
+            "last_error, created_at, delivered_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT (dedupe_key) DO NOTHING",
+            tuple(row[key] for key in (
+                "id", "decision_id", "tenant_id", "user_id", "character_id",
+                "channel", "dedupe_key", "state", "attempts", "last_error",
+                "created_at", "delivered_at",
+            )),
+        )
+        stored = self._delivery_by_key(dedupe_key)
+        if stored is None:  # the unique key or our insert guarantees a row
+            raise RuntimeError("delivery receipt vanished after insert")
+        return stored
+
+    def suppress_delivery(
+        self, decision_id: str, channel: str, dedupe_key: str, reason: str,
+        now: Optional[float] = None, *, tenant_id: Optional[str] = None,
+        user_id: Optional[str] = None, character_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        row = _delivery_row(
+            decision_id, channel, dedupe_key, now, tenant_id, user_id,
+            character_id, state="suppressed", attempts=0, last_error=reason,
         )
         existing = self._delivery_by_key(dedupe_key)
         if existing is not None:
