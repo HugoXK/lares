@@ -22,6 +22,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from .turn_replay import (
     ReplayRunError,
+    assembly_params,
     digest,
     integrity,
     prompt_messages,
@@ -38,25 +39,6 @@ DEFAULT_LIMIT = 1000
 LIMIT_CEILING = 10_000
 
 
-def _recorded_budget(record: Mapping[str, Any], *, fallback: Optional[int]) -> Optional[int]:
-    """The budget that produced this turn, not the one configured today.
-
-    A record written after the budgeted assembler landed carries the budget it
-    was assembled under. Using today's ``LARES_CONTEXT_BUDGET_TOKENS`` instead
-    would report a config bump as replay drift, which no data change explains.
-    Only records that predate the field fall back to the caller's value.
-    """
-    params = record.get("params")
-    if isinstance(params, Mapping):
-        try:
-            recorded = int(params.get("budget_tokens"))
-        except (TypeError, ValueError):
-            recorded = 0
-        if recorded > 0:
-            return recorded
-    return fallback
-
-
 def build_replay_audit(
     repository: Any,
     *,
@@ -64,8 +46,15 @@ def build_replay_audit(
     conversation_id: Optional[str] = None,
     limit: int = DEFAULT_LIMIT,
     verify: bool = False,
-    budget_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
+    """Summarise the turns one page of ``list_turn_records`` returned.
+
+    ``--verify`` rebuilds each prompt with the budget and history cap the record
+    itself carries. A record written before those knobs were stored is reported
+    as unavailable rather than recomputed with today's configuration, which
+    would turn a config change into a false drift (#700 CR).
+    """
+
     page = repository.list_turn_records(
         tenant_id=tenant_id, conversation_id=conversation_id, limit=int(limit) + 1
     )
@@ -100,12 +89,18 @@ def build_replay_audit(
         if not verify:
             continue
         replayed["checked"] += 1
+        stored = assembly_params(record)
+        if stored is None:
+            replayed["unavailable"] += 1
+            reasons["assembly_not_recorded"] += 1
+            continue
         try:
             rebuilt = reconstruct_turn(
                 repository,
                 record,
                 tenant_id=str(record.get("tenant_id") or tenant_id or "default"),
-                budget_tokens=_recorded_budget(record, fallback=budget_tokens),
+                max_history_chars=stored["max_history_chars"],
+                budget_tokens=stored["budget_tokens"],
             )
             matches = (
                 digest(serialize_prompt(rebuilt["messages"])) == record["prompt_hash"]

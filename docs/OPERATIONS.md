@@ -1536,11 +1536,13 @@ with more rows than `--limit` it prints `truncated at N (more exist)`, reports
 `10000`, because `--verify` reconstructs one prompt per row. `--tenant` defaults
 to all tenants, unlike the sibling `audit` subcommands.
 
-`--verify` buys reproducibility by rebuilding each prompt under the budget the
-turn was assembled with, read from the record's own `params.budget_tokens`, and
-falls back to `LARES_CONTEXT_BUDGET_TOKENS` only for records that predate that
-field. Without it, a routine budget change would surface as replay drift that no
-data change explains.
+`--verify` buys reproducibility by rebuilding each prompt under the budget and
+history cap the turn was assembled with, read from the record's own `params`.
+Today's `LARES_CONTEXT_BUDGET_TOKENS` is never substituted -- a routine budget
+change would otherwise surface as replay drift that no data change explains. A
+record written before those knobs were stored is reported as `unavailable` with
+the reason `assembly_not_recorded`, because nothing in it says how its prompt
+was built. `lares replay run` applies the same rule to a single turn.
 
 ## Retrieval inspection (P16)
 

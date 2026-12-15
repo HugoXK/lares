@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from lares import cli
+from lares import cli, replay_report
 from lares.llm import DeterministicGateway
 from lares.replay_report import (
     EXIT_DRIFT,
@@ -69,25 +69,44 @@ class ReplayAuditTests(unittest.TestCase):
         self.assertEqual(report["status"], "ok")
         self.assertEqual(replay_audit_exit(report), 0)
 
-    def test_the_recorded_budget_beats_todays_config(self):
-        for turn in (1, 2):
-            record = dict(self.repo.get_turn_record(self.conversation["id"], turn))
-            record["params"] = dict(record.get("params") or {}, budget_tokens=120)
-            self.repo.save_turn_record(record)
-        report = build_replay_audit(
-            self.repo, verify=True, budget_tokens=40
+    def test_the_verifier_rebuilds_with_the_record_s_own_knobs(self):
+        # #700 CR: the rebuild gets the numbers the record carries, not the ones
+        # configured today. Re-saving a row recomputes its hashes, so the wiring
+        # is what this pins: the values handed to ``reconstruct_turn``.
+        record = dict(self.repo.get_turn_record(self.conversation["id"], 2))
+        record["params"] = dict(
+            record.get("params") or {}, budget_tokens=1, max_history_chars=77
         )
-        self.assertEqual(report["replay"]["drifted"], 0)
-        self.assertEqual(report["replay"]["reproducible"], 2)
-        self.assertEqual(report["status"], "ok")
+        self.repo.save_turn_record(record)
+        seen = []
+        real = replay_report.reconstruct_turn
 
-    def test_a_record_without_a_budget_falls_back_to_the_caller(self):
-        # Records written before the budget was stored carry no
-        # ``params.budget_tokens``; only those use today's configuration.
-        report = build_replay_audit(self.repo, verify=True, budget_tokens=40)
-        self.assertGreater(report["replay"]["drifted"], 0)
-        self.assertEqual(report["status"], "drift")
-        self.assertEqual(replay_audit_exit(report), EXIT_DRIFT)
+        def spy(repository, row, **kwargs):
+            seen.append(kwargs)
+            return real(repository, row, **kwargs)
+
+        with patch.object(replay_report, "reconstruct_turn", side_effect=spy):
+            report = build_replay_audit(self.repo, verify=True)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(
+            sorted(str(item["budget_tokens"]) for item in seen), ["1", "None"]
+        )
+        self.assertIn(77, [item["max_history_chars"] for item in seen])
+        # The row asked for a budget its prompt was not assembled with, so it
+        # drifts on that record's own terms; the environment decided nothing.
+        self.assertEqual(report["replay"]["drifted"], 1)
+        self.assertEqual(report["reasons"]["prompt_drift"], 1)
+
+    def test_a_record_without_assembly_knobs_is_unavailable_not_drift(self):
+        # #700 CR: an old record cannot be verified; guessing today's config
+        # would mislabel it, so it is unavailable and says why.
+        record = dict(self.repo.get_turn_record(self.conversation["id"], 1))
+        record["params"] = {"model": "reference"}
+        self.repo.save_turn_record(record)
+        report = build_replay_audit(self.repo, verify=True)
+        self.assertEqual(report["replay"]["unavailable"], 1)
+        self.assertEqual(report["replay"]["drifted"], 0)
+        self.assertEqual(report["reasons"]["assembly_not_recorded"], 1)
 
     def test_an_empty_store_renders_without_rows(self):
         empty = SqliteRepository(os.path.join(self.tmp.name, "empty.db"))
@@ -155,15 +174,27 @@ class ReplayAuditCliTests(unittest.TestCase):
         app.post_message(self.conversation_id, {"text": "I prefer tea."})
         repository.close()
 
-    def _run(self, argv):
+    def _run(self, argv, env_extra=None):
         buffer, errors = io.StringIO(), io.StringIO()
         env = {"LARES_DATABASE_URL": "sqlite:///" + self.path}
+        env.update(env_extra or {})
         with patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(
             buffer
         ), contextlib.redirect_stderr(errors):
             code = cli.main(argv)
         self.errors = errors.getvalue()
         return code, buffer.getvalue()
+
+    def test_a_changed_budget_is_not_reported_as_drift(self):
+        # #700 CR, as an operator sees it: the turn was recorded without a
+        # budget and today's environment says one token. The record still wins.
+        code, output = self._run(
+            ["audit", "replay", "--verify"],
+            {"LARES_CONTEXT_BUDGET_TOKENS": "1"},
+        )
+        self.assertEqual(code, 0, self.errors)
+        self.assertIn("reproducible 1", output)
+        self.assertIn("status      ok", output)
 
     def test_audit_replay_reports_and_exits_clean(self):
         code, output = self._run(["audit", "replay", "--verify"])

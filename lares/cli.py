@@ -1788,7 +1788,6 @@ def _replay_turn(args: argparse.Namespace) -> int:
                     model=args.model,
                     commit=args.commit,
                     gateway=gateway,
-                    budget_tokens=config.context_budget_tokens,
                 )
             except ReplayRunError as error:
                 print("error: " + str(error), file=sys.stderr)
@@ -2164,7 +2163,6 @@ def _audit_replay(args: argparse.Namespace) -> int:
             conversation_id=args.conversation,
             limit=args.limit,
             verify=args.verify,
-            budget_tokens=config.context_budget_tokens,
         )
     finally:
         repository.close()

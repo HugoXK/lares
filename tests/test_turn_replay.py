@@ -159,6 +159,13 @@ class ReplayRunTests(unittest.TestCase):
         self.assertEqual(first["output"], second["output"])
         self.assertEqual(first["usage"], second["usage"])
 
+    def test_the_record_s_own_budget_wins_over_the_caller_s(self):
+        # #700 CR: the prompt is rebuilt from the knobs the record carries, so a
+        # caller with today's configuration cannot turn a config change into
+        # drift. ``budget_tokens=1`` would shred the stored prompt if it won.
+        report = self._run(budget_tokens=1)
+        self.assertTrue(report["prompt_matches"])
+
     def test_default_replay_writes_nothing(self):
         before = (
             len(self.repo.list_messages(self.conversation["id"])),
