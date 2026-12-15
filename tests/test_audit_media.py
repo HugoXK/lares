@@ -38,7 +38,7 @@ class MediaAuditTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "lares.db")
 
-    def _seed(self):
+    def _seed(self, event_time=None):
         repo = SqliteRepository(self.path)
         repo.save_media_asset(asset())
         for created_at, event_type, payload in (
@@ -52,12 +52,17 @@ class MediaAuditTests(unittest.TestCase):
                     "state": "approved",
                     "decision": "approved",
                     "decision_id": "dec_1",
+                    "reviewer": "mod-1",
                     "note": "ok",
                 },
             ),
         ):
             repo.append_event(
-                {"type": event_type, "payload": payload, "created_at": created_at}
+                {
+                    "type": event_type,
+                    "payload": payload,
+                    "created_at": event_time if event_time is not None else created_at,
+                }
             )
         return repo
 
@@ -82,6 +87,31 @@ class MediaAuditTests(unittest.TestCase):
         ]
         self.assertEqual(types, ["media.uploaded", "media.scanned", "media.reviewed"])
         self.assertIn("decision_id=dec_1", text)
+        self.assertIn("reviewer=mod-1", text)
+        self.assertIn("note=ok", text)
+
+    def test_events_sharing_a_timestamp_keep_the_order_they_were_appended_in(self):
+        # ``list_events`` is newest-first, and one clock tick can stamp all
+        # three events with the same time; the trail must still read upload ->
+        # scan -> review instead of trusting a timestamp sort.
+        args = argparse.Namespace(asset="asset_1", tenant="default", json=False)
+        repo = self._seed(event_time=30.0)
+        output = io.StringIO()
+        with mock.patch("lares.factory.build_repository", return_value=repo):
+            with contextlib.redirect_stdout(output):
+                code = cli._audit_media(args)
+        self.assertEqual(code, 0)
+        types = [
+            line.split("  ")[1]
+            for line in output.getvalue().splitlines()
+            if "media." in line
+        ]
+        self.assertEqual(types, ["media.uploaded", "media.scanned", "media.reviewed"])
+
+    def test_the_asset_resolves_by_id_when_the_tenant_is_not_named(self):
+        code, text = self._run(tenant=None)
+        self.assertEqual(code, 0)
+        self.assertIn("asset_1", text)
 
     def test_json_omits_the_bytes_and_not_found_exits_one(self):
         code, text = self._run(json=True)

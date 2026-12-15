@@ -488,7 +488,7 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 
 - `-h, --help`: show this help message and exit
 - `--asset`
-- `--tenant`
+- `--tenant`: only resolve the asset in this tenant (default: its own tenant)
 - `--json`
 
 ## lares audit decisions

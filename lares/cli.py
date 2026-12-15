@@ -3270,11 +3270,16 @@ def _audit_media(args: argparse.Namespace) -> int:
             print(f"asset       {args.asset}")
             print("found       no")
         return 1
+    # ``list_events`` answers newest-first across every event type. Keep only
+    # this asset's media events, read them oldest-first, and only then order by
+    # time so events sharing one timestamp keep the order they were appended in.
     chain = [
         event
         for event in events
-        if str((event.get("payload") or {}).get("asset_id") or "") == args.asset
+        if str(event.get("type") or "").startswith("media.")
+        and str((event.get("payload") or {}).get("asset_id") or "") == args.asset
     ]
+    chain.reverse()
     chain.sort(key=lambda event: float(event.get("created_at") or 0.0))
     if args.json:
         visible = {key: value for key, value in asset.items() if key != "content"}
@@ -3286,6 +3291,7 @@ def _audit_media(args: argparse.Namespace) -> int:
     print(f"state       {asset['state']}")
     print(f"mime        {asset['mime']} ({asset['size']} bytes)")
     print(f"sha256      {asset['sha256']}")
+    print(f"labels      {', '.join(asset.get('scan_labels') or []) or '-'}")
     print(f"created     {int(asset['created_at'])}")
     print(f"decided     {int(asset['decided_at']) if asset['decided_at'] else '-'}")
     print(f"retention   {int(asset['retention_until'])}")
@@ -4475,7 +4481,11 @@ def build_parser() -> argparse.ArgumentParser:
         "media", help="one asset's upload, scan, and reviewer decision chain"
     )
     audit_media_parser.add_argument("--asset", required=True)
-    audit_media_parser.add_argument("--tenant", default="default")
+    audit_media_parser.add_argument(
+        "--tenant",
+        default=None,
+        help="only resolve the asset in this tenant (default: its own tenant)",
+    )
     audit_media_parser.add_argument("--json", action="store_true")
 
 
