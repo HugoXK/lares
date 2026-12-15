@@ -75,6 +75,10 @@ ERASE_COVERED: Dict[str, str] = {
     # Selection is through the erased conversation ids (``turn_id`` starts with
     # ``<conversation>:``), so an erase removes the bytes, not just the lookup.
     "stream_frames": "stream_frames",
+    # #46: the asset row holds the bytes and the scan evidence; deleting the
+    # row deletes the media. Selection is the uploader's ``user_id``, not the
+    # tenant, so a tenant's other members keep their own uploads.
+    "media_assets": "media_assets",
 }
 
 # table -> one-line reason it is not erased by the subject's erase.
@@ -224,6 +228,12 @@ EXPORT_EXEMPTIONS: Dict[str, str] = {
     "stream_frames": (
         "transient replay frames of messages the conversation section already "
         "carries; exporting them again would duplicate the same text (#625)"
+    ),
+    # #46: bytes are not JSON. Erase removes the asset and its decision chain;
+    # a download section belongs with the media API (follow-up on the card).
+    "media_assets": (
+        "raw image/audio bytes and their moderation decision; erase deletes "
+        "them, but the JSON envelope does not carry binary payloads (#46)"
     ),
     # #234: counters and lease slots carry no subject content to return.
     "rate_limit_buckets": (
@@ -379,6 +389,10 @@ ERASE_WITHOUT_EXPORT: Dict[str, str] = {
     "turn_records": (
         "turn_records: derived from the exported messages and retrieval "
         "snapshot; its prompt can quote a relic the subject does not own (#56)"
+    ),
+    "media_assets": (
+        "media_assets: erase deletes the bytes and the decision chain; the JSON "
+        "envelope does not carry binary payloads (#46)"
     ),
     "embeddings": "carried by memory_embeddings: derived from the exported memories themselves",
     "messages": "carried by conversations: every conversation embeds its messages",

@@ -156,6 +156,15 @@ jobs:
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
         run: python -m unittest discover -s tests -p "test_stream_frames.py" -v
+      - name: Media store contract (Postgres half)
+        # #724 review F2: the contract class in tests/test_media_store.py is
+        # skipUnless(DSN), so the default matrix and `make ci` never ran it -
+        # which is how a duplicate-digest translation that only worked on
+        # SQLite passed every required context. This job is the one with a
+        # server.
+        env:
+          LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares
+        run: python -m unittest discover -s tests -p "test_media_store.py" -v
       - name: Migration checksum tests (fresh-database index assertions)
         env:
           LARES_TEST_POSTGRES_DSN: postgresql://lares:lares@127.0.0.1:5432/lares

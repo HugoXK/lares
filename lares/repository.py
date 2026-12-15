@@ -73,6 +73,7 @@ from .migrations import (
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
 from .runtime import LarState
+from .store import _is_unique_violation
 from .tracing import merge_trace_records
 from .usage import (
     model_price_changed,
@@ -3056,7 +3057,13 @@ class Repository(Protocol):
     def is_blocked(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> bool: ...
-
+    def save_media_asset(self, asset: Dict[str, Any]) -> None: ...
+    def get_media_asset(
+        self, asset_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def find_media_asset(
+        self, tenant_id: str, sha256: str
+    ) -> Optional[Dict[str, Any]]: ...
     def get_feature_flag(self, name: str) -> Optional[Dict[str, Any]]: ...
     def set_feature_flag(
         self, name: str, enabled: bool, actor: str = "", now: Optional[float] = None
@@ -3271,6 +3278,13 @@ class Repository(Protocol):
     def close(self) -> None: ...
 
 
+# #46: the two refusals every media adapter owes its caller. Both are
+# ``ValueError`` - a UNIQUE constraint is a caller error, not a driver fault -
+# and both are worded once here so the memory and SQL adapters cannot drift.
+_MEDIA_DIGEST_TAKEN = "media digest already stored for this tenant"
+_MEDIA_ID_TAKEN = "media asset id already stored for another tenant"
+
+
 class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
     """Thread-unsafe in-memory adapter for tests and single-process demos."""
 
@@ -3312,6 +3326,7 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         self.transactions: List[Dict[str, Any]] = []
         self.moderation: List[Dict[str, Any]] = []
         self.feature_flags: Dict[str, Dict[str, Any]] = {}
+        self.media_assets: Dict[str, Dict[str, Any]] = {}
         self.blocks: set = set()
         self.idempotency: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
@@ -5081,6 +5096,47 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         with self._list_lock:
             return [copy.deepcopy(self.feature_flags[name]) for name in sorted(self.feature_flags)]
 
+    def save_media_asset(self, asset: Dict[str, Any]) -> None:
+        """Store one asset under a global ``id``, deduped per tenant by digest.
+
+        ``(tenant_id, sha256)`` is the dedupe key, so a second row carrying the
+        same digest in the same tenant is refused. ``id`` is global: re-using an
+        id that belongs to another tenant would silently move that tenant's
+        bytes and scan evidence out from under it, so it is refused too.
+        """
+
+        row = copy.deepcopy(asset)
+        row["content"] = bytes(row["content"])
+        row["scan_labels"] = list(row.get("scan_labels") or [])
+        with self._list_lock:
+            existing = self.media_assets.get(row["id"])
+            if existing is not None and existing["tenant_id"] != row["tenant_id"]:
+                raise ValueError(_MEDIA_ID_TAKEN)
+            for other_id, other in self.media_assets.items():
+                if (
+                    other_id != row["id"]
+                    and other["tenant_id"] == row["tenant_id"]
+                    and other["sha256"] == row["sha256"]
+                ):
+                    raise ValueError(_MEDIA_DIGEST_TAKEN)
+            self.media_assets[row["id"]] = row
+
+    def get_media_asset(
+        self, asset_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self.media_assets.get(str(asset_id))
+        if row is None or (tenant_id is not None and row["tenant_id"] != tenant_id):
+            return None
+        return copy.deepcopy(row)
+
+    def find_media_asset(
+        self, tenant_id: str, sha256: str
+    ) -> Optional[Dict[str, Any]]:
+        for row in self.media_assets.values():
+            if row["tenant_id"] == tenant_id and row["sha256"] == sha256:
+                return copy.deepcopy(row)
+        return None
+
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> None:
@@ -5956,6 +6012,16 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         for memory_id in memory_ids:
             del self.memories[memory_id]
         erased["memories"] = len(memory_ids)
+
+        with self._list_lock:
+            media_ids = [
+                asset_id
+                for asset_id, row in self.media_assets.items()
+                if row.get("user_id") == user_id
+            ]
+            for asset_id in media_ids:
+                del self.media_assets[asset_id]
+        erased["media_assets"] = len(media_ids)
 
         message_ids = [
             message["id"]
@@ -9973,6 +10039,99 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
             for row in rows
         ]
 
+    # ----------------------------------------------------------------- media
+    @staticmethod
+    def _media_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "user_id": row["user_id"],
+            "sha256": row["sha256"],
+            "mime": row["mime"],
+            "size": int(row["size"]),
+            "state": row["state"],
+            "scan_labels": json.loads(row["scan_labels"] or "[]"),
+            "decision": row["decision"],
+            "decision_reason": row["decision_reason"],
+            "content": bytes(row["content"]),
+            "created_at": row["created_at"],
+            "decided_at": row["decided_at"],
+            "retention_until": row["retention_until"],
+        }
+
+    _MEDIA_COLUMNS = (
+        "id", "tenant_id", "user_id", "sha256", "mime", "size", "state",
+        "scan_labels", "decision", "decision_reason", "content", "created_at",
+        "decided_at", "retention_until",
+    )
+
+    def save_media_asset(self, asset: Dict[str, Any]) -> None:
+        """Same contract as the memory adapter, enforced by the schema.
+
+        The ``WHERE`` on the upsert makes a cross-tenant id re-use a no-op
+        instead of a silent move: the row keeps its original ``tenant_id``, the
+        update touches nothing, and the caller gets the same ``ValueError`` the
+        memory adapter raises. A duplicate ``(tenant_id, sha256)`` surfaces as
+        the driver's UNIQUE violation, translated here so both adapters refuse
+        in one vocabulary.
+        """
+
+        columns = self._MEDIA_COLUMNS
+        updates = ", ".join(f"{name} = excluded.{name}" for name in columns[1:])
+        sql = (
+            f"INSERT INTO media_assets ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)}) "
+            f"ON CONFLICT(id) DO UPDATE SET {updates} "
+            "WHERE media_assets.tenant_id = excluded.tenant_id"
+        )
+        params = (
+            asset["id"],
+            asset["tenant_id"],
+            asset.get("user_id", ""),
+            asset["sha256"],
+            asset["mime"],
+            int(asset["size"]),
+            asset["state"],
+            json.dumps(list(asset.get("scan_labels") or [])),
+            asset.get("decision", ""),
+            asset.get("decision_reason", ""),
+            bytes(asset["content"]),
+            float(asset["created_at"]),
+            asset.get("decided_at"),
+            float(asset["retention_until"]),
+        )
+        try:
+            written = self._execute_count(sql, params)
+        except Exception as exc:  # re-raised unless it is a uniqueness one
+            if _is_unique_violation(exc):
+                raise ValueError(_MEDIA_DIGEST_TAKEN) from exc
+            raise
+        if not written:
+            raise ValueError(_MEDIA_ID_TAKEN)
+
+    def get_media_asset(
+        self, asset_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT * FROM media_assets WHERE id = ?", (str(asset_id),)
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM media_assets WHERE id = ? AND tenant_id = ?",
+                (str(asset_id), str(tenant_id)),
+            )
+        return None if row is None else self._media_from_row(row)
+
+    def find_media_asset(
+        self, tenant_id: str, sha256: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT * FROM media_assets WHERE tenant_id = ? AND sha256 = ?",
+            (str(tenant_id), str(sha256)),
+        )
+        return None if row is None else self._media_from_row(row)
+
     def resolve_moderation(
         self,
         content_id: str,
@@ -11118,6 +11277,11 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 "DELETE FROM usage_records WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id, user_id),
+            ),
+            (
+                "media_assets",
+                "DELETE FROM media_assets WHERE user_id = ?",
+                (user_id,),
             ),
             (
                 "traces",
