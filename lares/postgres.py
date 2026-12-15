@@ -509,7 +509,7 @@ TRUNCATE_TABLES = (
     "inbox_items, memory_approvals, leases, feature_flags, stream_frames, "
     "proactive_decisions, proactive_outcomes, persona_versions, worlds, "
     "world_facts, character_knowledge, relationship_events, "
-    "audit_ledger, voice_exemplars, media_assets"
+    "audit_ledger, voice_exemplars, media_assets, media_reviews"
 )
 
 
@@ -3244,6 +3244,12 @@ class PostgresRepository(SqliteRepository):
             (
                 "approvals",
                 "DELETE FROM memory_approvals WHERE user_id = %s",
+                (user_id,),
+            ),
+            (
+                "media_reviews",
+                "DELETE FROM media_reviews WHERE asset_id IN "
+                "(SELECT id FROM media_assets WHERE user_id = %s)",
                 (user_id,),
             ),
             (

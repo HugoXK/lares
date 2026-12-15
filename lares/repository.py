@@ -3064,6 +3064,21 @@ class Repository(Protocol):
     def find_media_asset(
         self, tenant_id: str, sha256: str
     ) -> Optional[Dict[str, Any]]: ...
+    def list_media_assets(
+        self, tenant_id: str, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]: ...
+    def save_media_review(self, review: Dict[str, Any]) -> None: ...
+    def get_media_review(
+        self, review_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
+    def list_media_reviews(
+        self,
+        tenant_id: str,
+        asset_id: Optional[str] = None,
+        queue: Optional[str] = None,
+        state: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]: ...
     def get_feature_flag(self, name: str) -> Optional[Dict[str, Any]]: ...
     def set_feature_flag(
         self, name: str, enabled: bool, actor: str = "", now: Optional[float] = None
@@ -3327,6 +3342,7 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         self.moderation: List[Dict[str, Any]] = []
         self.feature_flags: Dict[str, Dict[str, Any]] = {}
         self.media_assets: Dict[str, Dict[str, Any]] = {}
+        self.media_reviews: Dict[str, Dict[str, Any]] = {}
         self.blocks: set = set()
         self.idempotency: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
@@ -5137,6 +5153,66 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
                 return copy.deepcopy(row)
         return None
 
+    def list_media_assets(
+        self, tenant_id: str, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.media_assets.values()
+            if row["tenant_id"] == tenant_id and (state is None or row["state"] == state)
+        ]
+        return sorted(rows, key=lambda row: (-row["created_at"], row["id"]))
+
+    def save_media_review(self, review: Dict[str, Any]) -> None:
+        row = copy.deepcopy(review)
+        row.setdefault("tenant_id", "default")
+        with self._list_lock:
+            existing = self.media_reviews.get(row["id"])
+            if existing is None:
+                self.media_reviews[row["id"]] = row
+                return
+            # The identity columns are written once: who decided, on which
+            # asset, in which queue, and the audit handle are the evidence. A
+            # re-save resolves the decision only, on the same column whitelist
+            # as the SQL ``ON CONFLICT ... DO UPDATE`` below, and keeps the
+            # recorded decision time when the caller carries none.
+            merged = copy.deepcopy(existing)
+            merged["state"] = row["state"]
+            merged["decision"] = row["decision"]
+            merged["note"] = row.get("note", "")
+            decided_at = row.get("decided_at")
+            if decided_at is not None:
+                merged["decided_at"] = decided_at
+            self.media_reviews[row["id"]] = merged
+
+    def get_media_review(
+        self, review_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        row = self.media_reviews.get(str(review_id))
+        if row is None or (tenant_id is not None and row["tenant_id"] != tenant_id):
+            return None
+        return copy.deepcopy(row)
+
+    def list_media_reviews(
+        self,
+        tenant_id: str,
+        asset_id: Optional[str] = None,
+        queue: Optional[str] = None,
+        state: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(row)
+            for row in self.media_reviews.values()
+            if row["tenant_id"] == tenant_id
+            and (asset_id is None or row["asset_id"] == asset_id)
+            and (queue is None or row["queue"] == queue)
+            and (state is None or row["state"] == state)
+        ]
+        return sorted(
+            rows, key=lambda row: (-row["created_at"], row["id"])
+        )[: max(0, int(limit))]
+
     def add_block(
         self, user_id: str, target_id: str, tenant_id: Optional[str] = None
     ) -> None:
@@ -6019,8 +6095,16 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
                 for asset_id, row in self.media_assets.items()
                 if row.get("user_id") == user_id
             ]
+            review_ids = [
+                review_id
+                for review_id, row in self.media_reviews.items()
+                if row.get("asset_id") in media_ids
+            ]
+            for review_id in review_ids:
+                del self.media_reviews[review_id]
             for asset_id in media_ids:
                 del self.media_assets[asset_id]
+        erased["media_reviews"] = len(review_ids)
         erased["media_assets"] = len(media_ids)
 
         message_ids = [
@@ -10132,6 +10216,103 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
         )
         return None if row is None else self._media_from_row(row)
 
+    def list_media_assets(
+        self, tenant_id: str, state: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        if state is None:
+            rows = self._fetchall(
+                "SELECT * FROM media_assets WHERE tenant_id = ? "
+                "ORDER BY created_at DESC, id",
+                (str(tenant_id),),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM media_assets WHERE tenant_id = ? AND state = ? "
+                "ORDER BY created_at DESC, id",
+                (str(tenant_id), str(state)),
+            )
+        return [self._media_from_row(row) for row in rows]
+
+    @staticmethod
+    def _media_review_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "tenant_id": row["tenant_id"],
+            "asset_id": row["asset_id"],
+            "queue": row["queue"],
+            "state": row["state"],
+            "reviewer": row["reviewer"],
+            "decision": row["decision"],
+            "note": row["note"],
+            "decision_id": row["decision_id"],
+            "created_at": row["created_at"],
+            "decided_at": row["decided_at"],
+        }
+
+    def save_media_review(self, review: Dict[str, Any]) -> None:
+        self._execute(
+            "INSERT INTO media_reviews (id, tenant_id, asset_id, queue, state, "
+            "reviewer, decision, note, decision_id, created_at, decided_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET state = excluded.state, "
+            "decision = excluded.decision, note = excluded.note, "
+            "decided_at = COALESCE(excluded.decided_at, "
+            "media_reviews.decided_at)",
+            (
+                review["id"],
+                review.get("tenant_id", "default"),
+                review["asset_id"],
+                review["queue"],
+                review["state"],
+                review["reviewer"],
+                review["decision"],
+                review.get("note", ""),
+                review["decision_id"],
+                float(review["created_at"]),
+                review.get("decided_at"),
+            ),
+        )
+
+    def get_media_review(
+        self, review_id: str, tenant_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if tenant_id is None:
+            row = self._fetchone(
+                "SELECT * FROM media_reviews WHERE id = ?", (str(review_id),)
+            )
+        else:
+            row = self._fetchone(
+                "SELECT * FROM media_reviews WHERE id = ? AND tenant_id = ?",
+                (str(review_id), str(tenant_id)),
+            )
+        return None if row is None else self._media_review_from_row(row)
+
+    def list_media_reviews(
+        self,
+        tenant_id: str,
+        asset_id: Optional[str] = None,
+        queue: Optional[str] = None,
+        state: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["tenant_id = ?"]
+        params: List[Any] = [str(tenant_id)]
+        for column, value in (
+            ("asset_id", asset_id),
+            ("queue", queue),
+            ("state", state),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(str(value))
+        params.append(max(0, int(limit)))
+        rows = self._fetchall(
+            f"SELECT * FROM media_reviews WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_at DESC, id LIMIT ?",
+            tuple(params),
+        )
+        return [self._media_review_from_row(row) for row in rows]
+
     def resolve_moderation(
         self,
         content_id: str,
@@ -11277,6 +11458,12 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 "DELETE FROM usage_records WHERE user_id = ? OR conversation_id IN "
                 "(SELECT id FROM conversations WHERE user_id = ?)",
                 (user_id, user_id),
+            ),
+            (
+                "media_reviews",
+                "DELETE FROM media_reviews WHERE asset_id IN "
+                "(SELECT id FROM media_assets WHERE user_id = ?)",
+                (user_id,),
             ),
             (
                 "media_assets",
