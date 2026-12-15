@@ -461,6 +461,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
+    ("v1", "tools", "memory", "correct"),
     ("v1", "tools", "approvals", "{id}"),
     ("v1", "safety", "screen"),
     ("v1", "conversations"),
@@ -674,6 +675,7 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "characters", "*", "memories"), "memory:write"),
     ("POST", ("v1", "tools", "memory", "search"), "memory:read"),
     ("POST", ("v1", "tools", "memory", "write"), "memory:write"),
+    ("POST", ("v1", "tools", "memory", "correct"), "memory:write"),
     ("POST", ("v1", "tools", "approvals", "*"), "approvals:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
@@ -1990,7 +1992,9 @@ class App:
         saw_turn = False
         for event in page:
             payload = event.get("payload") or {}
-            if payload.get("tool") != "write":
+            if payload.get("tool") not in ("write", "correct"):
+                # A correction writes a relic for the turn it corrects, so it
+                # is charged and counted like a write.
                 continue
             event_turn = payload.get("turn")
             if event_turn is None:
@@ -2017,6 +2021,127 @@ class App:
             # Filled with a later turn's calls: the boundary is out of reach.
             return self.tool_writes_per_turn
         return 0
+
+    def memory_tool_correct(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """``relic_correct``: a superseding relic a person approves first.
+
+        ``correct_memory`` owns the rule (new relic carries ``corrected_from``,
+        the old one becomes ``superseded``, the new one inherits the original
+        provenance), but a correction always supersedes and can carry PII, the
+        two things the write tool makes a person approve. So this tool takes the
+        same gate: it validates the request, records a ``pending_approval`` row
+        and lets ``POST /v1/tools/approvals/{id}`` replay it. A missing id is an
+        honest ``rejected`` answer, not a 404 that hides the tool contract.
+        """
+
+        started = time.monotonic()
+        call_id = (
+            optional_str(payload, "call_id", max_length=memory_tools.MAX_CALL_ID)
+            or memory_tools.new_call_id()
+        )
+        arguments = {
+            key: payload[key]
+            for key in ("memory_id", "text", "call_id")
+            if key in payload
+        }
+
+        def answered(decision: str, reason: str, **extra: Any) -> Dict[str, Any]:
+            memory_id = extra.get("memory_id")
+            self._record_tool_call(
+                "correct", call_id, arguments, decision, started, reason=reason,
+                memory_ids=[str(memory_id)] if memory_id else (),
+                turn=extra.get("turn"),
+                writes_this_turn=extra.get("writes_this_turn"),
+                session_id=extra.get("conversation_id"),
+            )
+            return memory_tools.envelope(
+                tool="correct", decision=decision, call_id=call_id, reason=reason,
+                **extra,
+            )
+
+        try:
+            old = self._correction_target(
+                require_str(payload, "memory_id", max_length=MAX_USER_ID),
+                require_str(payload, "text", max_length=MAX_TEXT),
+            )
+        except ApiError as error:
+            if error.status in (403, 404):
+                return answered("rejected", error.code)
+            raise
+        text = require_str(payload, "text", max_length=MAX_TEXT)
+        tenant_id = current_tenant()
+        character_id = str(old.meta.get("character_id") or "")
+        conversation_id = str(old.meta.get("conversation_id") or "")
+        turn = old.source_turn
+        # A correction always supersedes, and the replacement text can carry
+        # PII: both are approval-gated on the write tool, so they are here too.
+        sensitive = sorted(
+            {"pii:" + str(row["pii_class"]) for row in detect_pii(text)}
+            | {"supersedes:1"}
+        )
+        writes = 0
+        # The claim, the charge and the write are one critical section, like the
+        # write tool: a correction writes a relic for the turn it corrects.
+        with self._tool_write_lock:
+            if conversation_id and turn is not None:
+                writes = self._tool_writes_this_turn(conversation_id, turn)
+                if writes >= self.tool_writes_per_turn:
+                    return answered(
+                        "capped",
+                        "per-turn write cap of %d reached"
+                        % self.tool_writes_per_turn,
+                        writes_this_turn=writes,
+                        turn=turn,
+                        conversation_id=conversation_id,
+                    )
+            approval = self.repo.save_memory_approval(
+                {
+                    "tenant_id": tenant_id,
+                    "user_id": str(old.meta.get("user_id") or ""),
+                    "character_id": character_id,
+                    "tool": "correct",
+                    "payload": {
+                        "call_id": call_id,
+                        "memory_id": old.id,
+                        "text": text,
+                        "character_id": character_id,
+                        "user_id": str(old.meta.get("user_id") or ""),
+                        "conversation_id": conversation_id,
+                        "branch_id": old.branch_id,
+                        "source_turn": turn,
+                        "source_id": old.source_id,
+                    },
+                }
+            )
+            return answered(
+                "pending_approval",
+                "; ".join(sensitive),
+                writes_this_turn=writes + 1,
+                approval_id=approval["id"],
+                memory_id=old.id,
+                turn=turn,
+                conversation_id=conversation_id,
+                provenance={
+                    "source_turn": turn,
+                    "source_id": old.source_id,
+                    "corrected_from": old.id,
+                },
+            )
+
+    def _correction_target(self, memory_id: str, text: str) -> Memory:
+        """Validate one correction without writing: the guards ``correct`` has."""
+
+        old = self.repo.get_memory(memory_id, tenant_id=current_tenant())
+        if old is None:
+            raise ApiError(404, "not_found", "memory not found")
+        character_id = old.meta.get("character_id")
+        if current_principal() and character_id:
+            self._require_character(str(character_id))
+        caller = self._member_scope()
+        owner = str(old.meta.get("user_id") or "")
+        if caller is not None and owner and owner != caller:
+            raise ApiError(404, "not_found", "memory not found")
+        return old
 
     def resolve_tool_approval(
         self, approval_id: str, payload: Dict[str, Any]
@@ -2098,25 +2223,31 @@ class App:
                 return audited(
                     "not_written", "denied", writes, approval_status="denied"
                 )
-            if resolved["tool"] != "write":
+            if resolved["tool"] == "write":
+                memory_id, reason = self._apply_approved_write(resolved)
+            elif resolved["tool"] == "correct":
+                memory_id, reason = self._apply_approved_correction(resolved)
+            else:
                 return audited(
                     "not_written", "unsupported_tool", writes,
                     approval_status="approved",
                 )
-            memory_id, reason = self._apply_approved_write(resolved)
             # The pending answer already took this slot, so the replay uses it
             # instead of charging the turn twice.
+            provenance = {
+                "source_turn": resolved["payload"].get("source_turn"),
+                "source_id": resolved["payload"].get("source_id"),
+                "conversation_id": resolved["payload"].get("conversation_id"),
+            }
+            if resolved["tool"] == "correct":
+                provenance["corrected_from"] = resolved["payload"].get("memory_id")
             return audited(
                 "written" if memory_id else "not_written",
                 reason,
                 writes,
                 approval_status="approved",
                 memory_id=memory_id,
-                provenance={
-                    "source_turn": resolved["payload"].get("source_turn"),
-                    "source_id": resolved["payload"].get("source_id"),
-                    "conversation_id": resolved["payload"].get("conversation_id"),
-                },
+                provenance=provenance,
             )
 
     def _apply_approved_write(
@@ -2175,6 +2306,23 @@ class App:
         self._apply_plan(plan, record)
         memory = plan.writes[0] if plan.writes else None
         return (memory.id if memory is not None else None, "written from turn provenance")
+
+    def _apply_approved_correction(
+        self, approval: Dict[str, Any]
+    ) -> Tuple[Optional[str], str]:
+        """Replay one approved correction; the supersede rule still owns it."""
+
+        payload = approval.get("payload") or {}
+        memory_id = str(payload.get("memory_id") or "")
+        text = str(payload.get("text") or "")
+        if not memory_id or not text:
+            return None, "payload_invalid"
+        try:
+            self._correction_target(memory_id, text)
+            result = self.correct_memory(memory_id, {"text": text})
+        except ApiError as error:
+            return None, error.code
+        return str(result["memory"]["id"]), "corrected"
 
     def _record_tool_call(
         self,
@@ -10434,6 +10582,9 @@ class App:
 
             if method == "POST" and parts == ["v1", "tools", "memory", "write"]:
                 return 200, self.memory_tool_write(body)
+
+            if method == "POST" and parts == ["v1", "tools", "memory", "correct"]:
+                return 200, self.memory_tool_correct(body)
 
             if (
                 method == "POST"
