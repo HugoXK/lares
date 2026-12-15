@@ -1,3 +1,14 @@
+"""The Postgres arm of the suite; everything here needs LARES_TEST_POSTGRES_DSN.
+
+``PostgresMediaStoreTests`` is imported, not redefined: it lives with its SQLite
+and memory siblings in ``test_media_store.py``, and this import is what makes
+the ``postgres integration`` job run it. A dedicated step in
+``.github/workflows/ci.yml`` is not an option from a pull request - ``R0
+workflow`` refuses any workflow body that differs from the base
+(``scripts/merge_gate.py``, #532/#550), so the wiring has to live in a file the
+existing DSN steps already select.
+"""
+
 import hashlib
 import json
 import os
@@ -8,6 +19,7 @@ from contextlib import contextmanager
 from unittest import mock
 
 import test_outbox
+from test_media_store import PostgresMediaStoreTests  # noqa: F401 - see docstring
 from test_outbox import AdapterFailureContract, event
 from test_repository import RepositoryContract, ShareContract
 
