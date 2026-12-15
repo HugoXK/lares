@@ -5167,7 +5167,23 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         row = copy.deepcopy(review)
         row.setdefault("tenant_id", "default")
         with self._list_lock:
-            self.media_reviews[row["id"]] = row
+            existing = self.media_reviews.get(row["id"])
+            if existing is None:
+                self.media_reviews[row["id"]] = row
+                return
+            # The identity columns are written once: who decided, on which
+            # asset, in which queue, and the audit handle are the evidence. A
+            # re-save resolves the decision only, on the same column whitelist
+            # as the SQL ``ON CONFLICT ... DO UPDATE`` below, and keeps the
+            # recorded decision time when the caller carries none.
+            merged = copy.deepcopy(existing)
+            merged["state"] = row["state"]
+            merged["decision"] = row["decision"]
+            merged["note"] = row.get("note", "")
+            decided_at = row.get("decided_at")
+            if decided_at is not None:
+                merged["decided_at"] = decided_at
+            self.media_reviews[row["id"]] = merged
 
     def get_media_review(
         self, review_id: str, tenant_id: Optional[str] = None
@@ -10240,7 +10256,8 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET state = excluded.state, "
             "decision = excluded.decision, note = excluded.note, "
-            "decided_at = excluded.decided_at",
+            "decided_at = COALESCE(excluded.decided_at, "
+            "media_reviews.decided_at)",
             (
                 review["id"],
                 review.get("tenant_id", "default"),

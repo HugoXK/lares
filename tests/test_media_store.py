@@ -112,6 +112,34 @@ class MediaStoreContract:
             self.build(id=self.asset_id + "-3", tenant_id=self.other_tenant)
         )
 
+    def test_the_store_lists_a_tenants_assets_newest_first(self):
+        # The review queue reads this with state="quarantined"; with no state it
+        # is the tenant's whole inventory, both newest first. Also proves the
+        # filter never leaks across tenants.
+        self.repo.save_media_asset(self.build(created_at=10.0))
+        self.repo.save_media_asset(
+            self.build(id=self.asset_id + "-2", sha256="b" * 64, created_at=20.0)
+        )
+        self.repo.save_media_asset(
+            self.build(
+                id=self.asset_id + "-3",
+                sha256="c" * 64,
+                created_at=30.0,
+                state="approved",
+                decision="approved",
+                decided_at=30.0,
+            )
+        )
+        self.assertEqual(
+            [row["id"] for row in self.repo.list_media_assets(self.tenant, "quarantined")],
+            [self.asset_id + "-2", self.asset_id],
+        )
+        self.assertEqual(
+            [row["id"] for row in self.repo.list_media_assets(self.tenant)],
+            [self.asset_id + "-3", self.asset_id + "-2", self.asset_id],
+        )
+        self.assertEqual(self.repo.list_media_assets(self.other_tenant), [])
+
     def test_a_cross_tenant_id_reuse_is_refused_and_leaves_the_row_alone(self):
         # The digest is unique per tenant, the id is unique per store: re-using
         # another tenant's id must not move their bytes or their scan evidence.
@@ -160,15 +188,48 @@ class MediaStoreContract:
 
     def test_a_review_is_immutable_evidence_except_for_resolution_fields(self):
         # Re-saving the same decision id records a new outcome (state, decision,
-        # note) but never a new reviewer: who looked at the evidence is part of
-        # the evidence.
+        # note) but never a new reviewer, asset, queue or audit handle: who
+        # looked at which evidence, and when it was opened, is part of the
+        # evidence. Both adapters share one column whitelist.
+        review_id = "r-" + self.id().rsplit(".", 1)[-1]
         self.repo.save_media_review(self.build_review())
         self.repo.save_media_review(
-            self.build_review(state="rejected", decision="rejected", note="second look")
+            self.build_review(
+                state="rejected",
+                decision="rejected",
+                note="second look",
+                reviewer="moderator-9",
+                asset_id=self.asset_id + "-other",
+                queue="other",
+                created_at=99.0,
+                decision_id="decision-9",
+                tenant_id=self.other_tenant,
+            )
+        )
+        row = self.repo.get_media_review(review_id, tenant_id=self.tenant)
+        self.assertEqual(
+            (row["state"], row["decision"], row["note"]),
+            ("rejected", "rejected", "second look"),
+        )
+        self.assertEqual(row["reviewer"], "moderator-1")
+        self.assertEqual(row["asset_id"], self.asset_id)
+        self.assertEqual(row["queue"], "media")
+        self.assertEqual(row["decision_id"], "decision-1")
+        self.assertEqual(row["created_at"], 30.0)
+        self.assertEqual(row["tenant_id"], self.tenant)
+        self.assertIsNone(self.repo.get_media_review(review_id, tenant_id=self.other_tenant))
+
+    def test_a_re_save_without_a_decision_time_keeps_the_recorded_one(self):
+        # ``decided_at`` records when the decision was taken; a later save that
+        # carries only a note must not erase it. SQL uses COALESCE, the memory
+        # adapter keeps the stored value, so both agree on the timestamp.
+        self.repo.save_media_review(self.build_review(decided_at=42.0))
+        self.repo.save_media_review(
+            self.build_review(decided_at=None, note="resolved without a clock")
         )
         row = self.repo.get_media_review("r-" + self.id().rsplit(".", 1)[-1])
-        self.assertEqual((row["state"], row["decision"]), ("rejected", "rejected"))
-        self.assertEqual(row["reviewer"], "moderator-1")
+        self.assertEqual(row["decided_at"], 42.0)
+        self.assertEqual(row["note"], "resolved without a clock")
 
     def test_erase_removes_reviews_for_the_uploaders_assets(self):
         self.repo.save_media_asset(self.build())

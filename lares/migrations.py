@@ -1141,10 +1141,12 @@ POSTGRES_V37_MEDIA = (
     "CREATE INDEX IF NOT EXISTS idx_media_assets_retention "
     "ON media_assets(tenant_id, retention_until)",
 )
-# #46 (P43): the review chain. A decision is append-only: the asset row keeps
-# the current state, and this table keeps who decided what, when, and why, so
-# ``lares audit media --asset`` can reconstruct the path without mutating the
-# evidence. ``decision_id`` is the audit handle; ``tenant_id`` keeps a queue
+# #46 (P43): the review chain. The evidence is append-only: a row is written
+# once with who decided what, on which asset, and when it was opened, and a
+# later save resolves the same row in place (state, decision, note, decided_at)
+# on one column whitelist shared by every adapter. The asset row keeps the
+# current state, and this table keeps the path, so ``lares audit media --asset``
+# can reconstruct it without rewriting who reviewed what. ``decision_id`` is the audit handle; ``tenant_id`` keeps a queue
 # query inside one tenant even when two tenants store the same digest.
 MIGRATION_V38_MEDIA_REVIEWS = """
 CREATE TABLE IF NOT EXISTS media_reviews (
