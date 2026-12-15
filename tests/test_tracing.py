@@ -143,6 +143,23 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(cleaned["nested"]["text"], "[number]")
         self.assertEqual(cleaned["note"], "call [number]")
 
+    def test_a_hex_digest_is_stored_verbatim(self):
+        # #790: a 64-char digest whose digits happen to spell a CN mobile
+        # number was stored as ``...a1fb[redacted:phone:3824]f1e3...``, which is
+        # no longer the digest of the bytes it claims to describe. A digest is
+        # shape-distinguishable from prose, so the exemption is by value.
+        digest = "a" * 20 + "13800138000" + "b" * 33
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(
+            clean_attributes({"tool.argument_hash": digest})["tool.argument_hash"],
+            digest,
+        )
+        nested = clean_attributes({"nested": {"reply_hash": digest}})
+        self.assertEqual(nested["nested"]["reply_hash"], digest)
+        # Free text keeps losing phone numbers: the exemption is the shape of
+        # the whole value, not the name of the key.
+        self.assertIn("[number]", redact_text("call 13800138000"))
+
     def test_nested_attributes_never_grow_without_bound(self):
         cleaned = clean_attributes(
             {"nested": {"a": {"b": {"c": "deep"}}, "items": list(range(100))}}
