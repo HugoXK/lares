@@ -164,6 +164,9 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         repo, entered, release, applied = self.make_repo(), threading.Event(), threading.Event(), []
         self.addCleanup(repo.close)
         repo.save_relationship({"character_id": "c_dsar", "user_id": "u_dsar", "trust": 0.5, "intimacy": 0.2, "updated_at": 1.0})
+        # Built before the transition starts: a later constructor would run
+        # migration DDL that queues behind the paused transaction instead.
+        second, erased, waiting, passed = PostgresRepository(DSN), {}, threading.Event(), threading.Event()
         original = repo.save_relationship
         def pause(row):
             entered.set()
@@ -174,11 +177,9 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
             "c_dsar", "u_dsar", "vulnerability", 1, now=1000.0)[0].applied))
         worker.start()
         self.assertTrue(entered.wait(10), "transition never started")
-        # No migrations: the second repository's DDL would queue behind the paused transaction.
-        second, erased, waiting = PostgresRepository(DSN, apply_migrations=False), {}, threading.Event()
         def erase():
             lock = second._lock_subject
-            second._lock_subject = lambda user: (waiting.set(), lock(user))
+            second._lock_subject = lambda user: (waiting.set(), lock(user), passed.set())
             try:
                 erased.update(second.hard_delete_user_data("u_dsar"))
             finally:
@@ -186,7 +187,7 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         eraser = threading.Thread(target=erase)
         eraser.start()
         self.assertTrue(waiting.wait(10), "DSAR never reached the subject lock")
-        time.sleep(0.2)
+        self.assertFalse(passed.wait(1.0), "DSAR erase passed the subject lock while the transition was paused")
         self.assertTrue(eraser.is_alive(), "DSAR erase interleaved with transition")
         release.set()
         worker.join(10)
