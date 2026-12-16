@@ -2503,6 +2503,32 @@ def _audit_turn(args: argparse.Namespace) -> int:
 
 
 
+def _audit_persona(args: argparse.Namespace) -> int:
+    """Print canon rules, violations, and repair attempts for one turn (#25).
+
+    Tenant-scoped so foreign and missing turns fail alike; reply text never
+    enters the report.
+    """
+
+    from .config import Config
+    from .factory import build_repository
+    from .persona_report import build_persona_report, render_persona_report
+
+    tenant = (args.tenant or os.environ.get("LARES_TENANT_ID") or "default").strip() or "default"
+    repository = build_repository(Config.from_env())
+    try:
+        trace = repository.get_turn_trace(args.turn, tenant_id=tenant)
+    finally:
+        repository.close()
+    if trace is None:
+        print(f"error: turn not found in tenant {tenant}", file=sys.stderr)
+        return 2
+    report = build_persona_report(trace)
+    print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)
+          if args.json else render_persona_report(report))
+    return 0
+
+
 def _audit_tools(args: argparse.Namespace) -> int:
     """Print the agent tool calls recorded for one turn.
 
@@ -4478,6 +4504,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit_turn_parser.add_argument("--json", action="store_true")
 
+    audit_persona_parser = audit_sub.add_parser(
+        "persona", help="canon rules, violations, and repair attempts for one turn")
+    audit_persona_parser.add_argument("--turn", required=True, help="turn id (<conversation>:<turn>)")
+    audit_persona_parser.add_argument(
+        "--tenant", default=None,
+        help="tenant whose turn to read (default: LARES_TENANT_ID or default)")
+    audit_persona_parser.add_argument("--json", action="store_true")
+
     audit_cache_parser = audit_sub.add_parser(
         "cache", help="embedding and retrieval cache counters for one tenant"
     )
@@ -5418,6 +5452,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _audit_retrieval(args)
         if args.action == "turn":
             return _audit_turn(args)
+        if args.action == "persona":
+            return _audit_persona(args)
         if args.action == "cache":
             return _audit_cache(args)
 
