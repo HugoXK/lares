@@ -22,6 +22,8 @@ from lares.repository import (
     STYLE_FEATURES,
     DeliveryConflict,
     InMemoryRepository,
+    PersonaPatchConflict,
+    PersonaPatchError,
     PersonaVersionNotFound,
     SqliteRepository,
     _style_centroid,
@@ -2593,6 +2595,80 @@ class PersonaVersionContract:
         with self.assertRaises(PersonaVersionNotFound):
             self.repo.rollback_persona_version("chr_pv", "pv_missing")
 
+    def test_persona_patch_preview_apply_is_review_bound_and_idempotent(self):
+        base = self.repo.save_persona_version(
+            character_id="chr_patch",
+            spec={"name": "Aurelia", "traits": {"warm": True},
+                  "canon": ["must_mention: Aurelia"]})
+        patch = {"traits": {"wry": True}, "voice": "dry",
+                 "canon": ["must_mention: Aurelia"]}
+        preview = self.repo.preview_persona_patch("chr_patch", base["id"], patch)
+        self.assertEqual(
+            [row["field"] for row in preview["changes"]],
+            ["traits", "voice"])
+        self.assertEqual(preview["semver"], "1.1.0")
+        self.assertIsNone(preview["existing_version_id"])
+        self.assertEqual(len(preview["reviewed_hash"]), 64)
+        self.assertEqual(
+            len(self.repo.list_persona_versions("chr_patch")), 1)
+        self.assertEqual(self.repo.get_persona_version(base["id"])["spec"],
+                         base["spec"])
+        with self.assertRaises(PersonaPatchConflict):
+            self.repo.apply_persona_patch(
+                "chr_patch", base["id"], patch, reviewed_hash="0" * 64)
+        self.assertEqual(
+            len(self.repo.list_persona_versions("chr_patch")), 1)
+        applied = self.repo.apply_persona_patch(
+            "chr_patch", base["id"], patch,
+            reviewed_hash=preview["reviewed_hash"],
+            created_by="ops", notes="reviewed change")
+        self.assertNotEqual(applied["id"], base["id"])
+        self.assertEqual(applied["semver"], "1.1.0")
+        self.assertEqual((applied["created_by"], applied["notes"]),
+                         ("ops", "reviewed change"))
+        self.assertEqual(applied["spec"]["traits"], {"warm": True, "wry": True})
+        self.assertEqual(applied["spec"]["voice"], "dry")
+        with self.assertRaises(PersonaPatchConflict):
+            self.repo.apply_persona_patch(
+                "chr_patch", base["id"], patch,
+                reviewed_hash=preview["reviewed_hash"])
+        revert = {"traits": {"wry": None}, "voice": None,
+                  "canon": ["must_mention: Aurelia"]}
+        back = self.repo.preview_persona_patch("chr_patch", applied["id"], revert)
+        self.assertEqual(back["existing_version_id"], base["id"])
+        self.assertEqual(back["semver"], "1.0.0")
+        self.assertEqual(
+            self.repo.apply_persona_patch(
+                "chr_patch", applied["id"], revert,
+                reviewed_hash=back["reviewed_hash"])["id"],
+            base["id"])
+        self.assertEqual(
+            len(self.repo.list_persona_versions("chr_patch")), 2)
+
+    def test_persona_patch_rejects_bad_input_and_canon_conflicts(self):
+        base = self.repo.save_persona_version(
+            character_id="chr_patch_bad",
+            spec={"name": "Aurelia", "canon": ["must_mention: Aurelia"]})
+        foreign = self.repo.save_persona_version(
+            character_id="chr_patch_other", spec={"name": "Other"})
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.preview_persona_patch("chr_patch_bad", "pv_missing", {})
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.preview_persona_patch(
+                "chr_patch_bad", foreign["id"], {"name": "Other"})
+        with self.assertRaises(PersonaPatchConflict):
+            self.repo.apply_persona_patch(
+                "chr_patch_bad", base["id"], {"name": "Changed"},
+                reviewed_hash="")
+        for bad in ([], {}, {"name": "Aurelia"},
+                    {"x": float("nan")}, {"x": {1: "a"}},
+                    {"canon": ["must_mention: Aurelia",
+                               "must_not_contain: Aurelia"]}):
+            with self.subTest(patch=bad):
+                with self.assertRaises(PersonaPatchError):
+                    self.repo.preview_persona_patch(
+                        "chr_patch_bad", base["id"], bad)
+
 
     # --------------------------------------------------------- voice exemplars
     def voice_row(self, exemplar_id, text, tags=("market",), created_at=1.0,
@@ -3553,6 +3629,42 @@ class SqliteRepositoryTests(
 ):
     def make_repo(self):
         return SqliteRepository(":memory:")
+
+    def test_concurrent_patch_apply_keeps_one_reviewed_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lares.db")
+            first = SqliteRepository(path)
+            second = SqliteRepository(path)
+            self.addCleanup(first.close)
+            self.addCleanup(second.close)
+            base = first.save_persona_version(
+                character_id="chr_patch_race", spec={"voice": "dry"})
+            preview = first.preview_persona_patch(
+                "chr_patch_race", base["id"], {"voice": "warm"})
+            results, errors = [], []
+            barrier = threading.Barrier(2)
+
+            def worker(repo):
+                try:
+                    barrier.wait(timeout=5)
+                    results.append(repo.apply_persona_patch(
+                        "chr_patch_race", base["id"], {"voice": "warm"},
+                        reviewed_hash=preview["reviewed_hash"]))
+                except Exception as exc:  # pragma: no cover - failure path
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(repo,))
+                       for repo in (first, second)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10.0)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], PersonaPatchConflict)
+            rows = first.list_persona_versions("chr_patch_race")
+            self.assertEqual([row["semver"] for row in rows],
+                             ["1.0.0", "1.0.1"])
 
     def faulty_connection(self, real, fail_on):
         class Faulty:

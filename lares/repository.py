@@ -73,6 +73,15 @@ from .migrations import (
     steps,
 )
 from .migrations import SCHEMA_V1 as SCHEMA_V1
+from .persona_patch import (
+    PersonaPatchError as PersonaPatchError,
+)
+from .persona_patch import (
+    merge_persona_spec,
+    normalize_persona_patch,
+    patch_changes,
+    persona_patch_review_hash,
+)
 from .runtime import LarState
 from .store import _is_unique_violation
 from .tracing import merge_trace_records
@@ -308,6 +317,13 @@ class PersonaVersionNotFound(LookupError):
     def __init__(self, version_id: str) -> None:
         super().__init__(f"persona version not found: {version_id}")
         self.version_id = version_id
+
+
+class PersonaPatchConflict(ValueError):
+    """A persona patch does not match its reviewed preview or current base (#28)."""
+
+    def __init__(self, message: str = "persona patch conflicts with current state") -> None:
+        super().__init__(message)
 
 
 def migration_lock_wait(default: float = 30.0) -> float:
@@ -1470,6 +1486,85 @@ class _PersonaVersionStore:
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]:
         return sorted(self._persona_rows(character_id),
                       key=lambda row: (row["created_at"], row["id"]))
+
+    def _patch_preview(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]:
+        character_id = str(character_id or "")
+        if not character_id:
+            raise ValueError("character_id must be a non-empty string")
+        base = self.get_persona_version(str(base_version_id or ""))
+        if base["character_id"] != character_id:
+            raise PersonaVersionNotFound(str(base_version_id))
+        rows = self.list_persona_versions(character_id)
+        if not rows or rows[-1]["id"] != base["id"]:
+            raise PersonaPatchConflict(
+                "base persona version is no longer current; preview again"
+            )
+        clean = normalize_persona_patch(patch)
+        candidate = merge_persona_spec(base["spec"], clean)
+        spec_hash = canonical_spec_hash(candidate)
+        existing = None
+        for row in rows:
+            if row["spec_hash"] == spec_hash and not str(
+                row.get("notes") or ""
+            ).startswith("rollback:"):
+                existing = row
+                break
+        semver = (
+            existing["semver"] if existing is not None
+            else next_persona_semver(
+                (row["semver"] for row in rows),
+                previous=latest_persona_spec(rows), spec=candidate,
+            )
+        )
+        reviewed = persona_patch_review_hash(
+            character_id, base["id"], base["spec_hash"], clean, spec_hash
+        )
+        return {
+            "character_id": character_id,
+            "base_version_id": base["id"],
+            "base_spec_hash": base["spec_hash"],
+            "patch": clean,
+            "spec": candidate,
+            "spec_hash": spec_hash,
+            "changes": patch_changes(base["spec"], candidate),
+            "semver": semver,
+            "existing_version_id": existing["id"] if existing is not None else None,
+            "reviewed_hash": reviewed,
+        }
+
+    def preview_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]:
+        """Read-only preview of a patch, bound to a reviewable hash (#28)."""
+
+        return self._patch_preview(character_id, base_version_id, patch)
+
+    def apply_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any, *,
+        reviewed_hash: str, created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]:
+        """Apply only the exact patch a reviewer previewed (#28)."""
+
+        if not isinstance(reviewed_hash, str) or not reviewed_hash.strip():
+            raise PersonaPatchConflict("reviewed_hash is required")
+        with self.transaction():
+            preview = self._patch_preview(character_id, base_version_id, patch)
+            if preview["reviewed_hash"] != reviewed_hash.strip():
+                raise PersonaPatchConflict(
+                    "patch does not match the reviewed preview; preview again"
+                )
+            if preview["existing_version_id"] is not None:
+                return self.get_persona_version(preview["existing_version_id"])
+            return self.save_persona_version(
+                character_id=preview["character_id"],
+                spec=preview["spec"],
+                semver=preview["semver"],
+                created_by=created_by,
+                notes=notes,
+            )
+
 # P27a (#30): the four visibility levels a world fact may carry. Only
 # ``public`` is free: ``faction``, ``private`` and ``secret`` all need an
 # explicit knowledge edge, because there is no faction-membership table yet
@@ -2565,6 +2660,13 @@ class Repository(Protocol):
     ) -> Dict[str, Any]: ...
     def get_persona_version(self, version_id: str) -> Dict[str, Any]: ...
     def list_persona_versions(self, character_id: str) -> List[Dict[str, Any]]: ...
+    def preview_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any
+    ) -> Dict[str, Any]: ...
+    def apply_persona_patch(
+        self, character_id: str, base_version_id: str, patch: Any, *,
+        reviewed_hash: str, created_by: str = "system", notes: str = "",
+    ) -> Dict[str, Any]: ...
     def diff_persona_versions(
         self, old_id: str, new_id: str
     ) -> List[Tuple[str, Any, Any]]: ...

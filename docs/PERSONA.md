@@ -161,3 +161,16 @@ adding a key or list entry bumps **minor**; scalar edits and list reordering
 bump **patch**. The first version is `1.0.0`, callers may still pass an explicit
 `semver` to `save_persona_version`, and rollback versions follow the same
 policy.
+
+## 10. Reviewed persona patches
+
+`preview_persona_patch(character_id, base_version_id, patch)` applies a
+JSON-merge-patch mapping to the current immutable version without writing,
+validates canon, reports the changed top-level fields, the resulting spec and
+semver, and binds the preview to a `reviewed_hash` (base version, base hash,
+normalised patch and candidate hash). `apply_persona_patch` requires that hash
+inside one repository transaction and refuses with `PersonaPatchConflict` when
+the base is no longer current or the hash differs, so a stale or edited review
+cannot be applied. Malformed patches, no-op patches and canon conflicts raise
+`PersonaPatchError`; a candidate identical to an existing version returns that
+row instead of creating a duplicate.
