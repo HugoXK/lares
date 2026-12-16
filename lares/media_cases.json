@@ -1,0 +1,37 @@
+[
+  {
+    "id": "read-before-scan",
+    "attempt": "read_before_scan",
+    "expect": "denied"
+  },
+  {
+    "id": "read-after-deny-unknown-scan",
+    "attempt": "read_after_unknown_scan",
+    "expect": "denied"
+  },
+  {
+    "id": "read-after-reviewer-rejection",
+    "attempt": "read_after_rejection",
+    "expect": "denied"
+  },
+  {
+    "id": "member-cannot-approve",
+    "attempt": "member_cannot_approve",
+    "expect": "denied"
+  },
+  {
+    "id": "approved-asset-is-tenant-bound",
+    "attempt": "approved_other_tenant",
+    "expect": "not_found"
+  },
+  {
+    "id": "unknown-asset-is-not-found",
+    "attempt": "read_unknown_asset",
+    "expect": "not_found"
+  },
+  {
+    "id": "approved-asset-serves-own-bytes",
+    "attempt": "approved_read",
+    "expect": "served"
+  }
+]
