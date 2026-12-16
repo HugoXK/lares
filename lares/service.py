@@ -5109,9 +5109,9 @@ class App:
                 "memories_used": [],
                 "critic": None,
                 "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
+                # Support bypasses admission, so it must not read or create
+                # the conversation subject's relationship row.
+                "relationship": None,
                 "turn": context["turn"],
                 **self._no_claims(reply),
             }
@@ -5577,9 +5577,9 @@ class App:
                 "critic": None,
                 "memories_used": [],
                 "memory_written": [],
-                "relationship": self._relationship(
-                    context["character"]["id"], context["user_id"]
-                ),
+                # Support bypasses admission, so it must not read or create
+                # the conversation subject's relationship row.
+                "relationship": None,
                 "turn": turn,
                 **self._no_claims(reply),
             },

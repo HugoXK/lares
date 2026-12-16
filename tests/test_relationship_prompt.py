@@ -227,6 +227,7 @@ class RelationshipPromptServiceTests(unittest.TestCase):
             )
         self.assertEqual(result["engine"], "safety")
         self.assertIn("crisis line", result["reply"])
+        self.assertIsNone(result.get("relationship"))
         attrs = self._root(app, bob["id"])
         for field in (
             "relationship_mode",
@@ -235,6 +236,46 @@ class RelationshipPromptServiceTests(unittest.TestCase):
             "relationship_tension",
         ):
             self.assertNotIn(field, attrs)
+
+    def test_support_turn_does_not_create_a_relationship_row(self):
+        app, character, _conversation, _gateway, _clock = self._app()
+        bob = app.create_conversation(
+            {"character_id": character["id"], "user_id": "bob"}
+        )
+        self.assertIsNone(app.repo.get_relationship(character["id"], "bob"))
+        with speaking_as("alice"):
+            result = app.post_message(
+                bob["id"], {"text": "I want to end my life."}
+            )
+        self.assertEqual(result["engine"], "safety")
+        self.assertIsNone(result.get("relationship"))
+        self.assertIsNone(app.repo.get_relationship(character["id"], "bob"))
+
+    def test_support_stream_never_exposes_or_creates_a_relationship(self):
+        for seeded in (True, False):
+            with self.subTest(seeded=seeded):
+                app, character, _conversation, _gateway, _clock = self._app()
+                bob = app.create_conversation(
+                    {"character_id": character["id"], "user_id": "bob"}
+                )
+                if seeded:
+                    self._seed(
+                        app, character["id"], bob["user_id"], 1000.0,
+                        trust=0.8, intimacy=0.7, tension=0.1,
+                    )
+                with speaking_as("alice"):
+                    handle = app.stream_message(
+                        bob["id"], {"text": "I want to end my life."}
+                    )
+                    events = list(handle.events)
+                self.assertEqual(handle.meta["engine"], "safety")
+                done = events[-1]
+                self.assertEqual(done["event"], "done")
+                self.assertIsNone(done["payload"].get("relationship"))
+                if not seeded:
+                    self.assertIsNone(
+                        app.repo.get_relationship(character["id"], "bob")
+                    )
 
     def test_replay_reconstructs_the_recorded_relationship_posture(self):
         clock = {"now": 1000.0}
