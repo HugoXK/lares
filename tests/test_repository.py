@@ -22,6 +22,8 @@ from lares.repository import (
     STYLE_FEATURES,
     DeliveryConflict,
     InMemoryRepository,
+    PersonaExperimentConflict,
+    PersonaExperimentNotFound,
     PersonaVersionNotFound,
     SqliteRepository,
     _style_centroid,
@@ -2549,6 +2551,52 @@ class PersonaVersionContract:
         with self.assertRaises(PersonaVersionNotFound):
             self.repo.rollback_persona_version("chr_pv", "pv_missing")
 
+    def test_persona_experiment_store_is_immutable_across_adapters(self):
+        control = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "dry"})
+        treatment = self.repo.save_persona_version(
+            character_id="chr_exp", spec={"voice": "warm"})
+        payload = {"name": "onboarding", "arms": [
+            {"name": "treatment", "persona_version_id": treatment["id"],
+             "weight": 2},
+            {"name": "control", "persona_version_id": control["id"]}]}
+        first = self.repo.save_persona_experiment(
+            character_id="chr_exp", payload=payload)
+        again = self.repo.save_persona_experiment(
+            character_id="chr_exp",
+            payload={**payload, "arms": list(reversed(payload["arms"]))})
+        self.assertEqual((first["id"], first["definition_hash"]),
+                         (again["id"], again["definition_hash"]))
+        self.assertEqual(
+            [a["name"] for a in first["definition"]["arms"]],
+            ["control", "treatment"])
+        self.assertEqual(self.repo.get_persona_experiment(
+            "chr_exp", "onboarding")["id"], first["id"])
+        self.assertEqual(self.repo.list_persona_experiments("chr_exp"),
+                         [first])
+        foreign = self.repo.save_persona_version(
+            character_id="chr_foreign", spec={"voice": "cold"})
+        with self.assertRaises(PersonaExperimentConflict):
+            self.repo.save_persona_experiment(
+                character_id="chr_exp", payload={**payload, "salt": "v2"})
+        with self.assertRaises(PersonaExperimentNotFound):
+            self.repo.get_persona_experiment("chr_exp", "missing")
+        with self.assertRaises(PersonaVersionNotFound):
+            self.repo.save_persona_experiment(
+                character_id="chr_exp", payload={
+                    "name": "foreign", "arms": [
+                        {"name": "a", "persona_version_id": control["id"]},
+                        {"name": "b", "persona_version_id": foreign["id"]}]})
+        for character_id, bad in (
+            ("chr_exp", {**payload, "arms": payload["arms"][:1]}),
+            ("", payload),
+        ):
+            with self.assertRaises(ValueError):
+                self.repo.save_persona_experiment(
+                    character_id=character_id, payload=bad)
+        self.assertEqual(
+            [r["name"] for r in self.repo.list_persona_experiments("chr_exp")],
+            ["onboarding"])
 
     # --------------------------------------------------------- voice exemplars
     def voice_row(self, exemplar_id, text, tags=("market",), created_at=1.0,
@@ -4347,7 +4395,8 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         newest = migrations.STEPS[-1]
         self.assertEqual(
             (newest.version, newest.name),
-            (migrations.SCHEMA_VERSION, "media review chain"),
+            (migrations.SCHEMA_VERSION,
+             "persona experiments and exposure ledger"),
         )
         self.assertEqual(
             len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]),
@@ -4379,7 +4428,7 @@ class LoreEntriesMigrationTests(unittest.TestCase):
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[24]), 1)
         self.assertIn("feature_flags", migrations.POSTGRES_MIGRATION_STEPS[24][0])
         self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[26]), 2)
-        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 3)
+        self.assertEqual(len(migrations.POSTGRES_MIGRATION_STEPS[newest.version]), 4)
         self.assertIn(
             "proactive_deliveries",
             migrations.POSTGRES_MIGRATION_STEPS[26][0],
