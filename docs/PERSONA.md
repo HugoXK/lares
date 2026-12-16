@@ -163,3 +163,7 @@ keeps its arm across restarts. `assignment_record` returns the exposure fields
 (`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
 `verify_assignment` re-checks a stored exposure. Invalid definitions raise
 `ExperimentError`.
+
+## 10. Experiment reports
+
+`lares.experiment_report.experiment_report` joins an experiment definition to stored exposure rows and optional conversation outcomes. Each exposure is re-derived with `verify_assignment`; stale definition hashes, wrong algorithms, unknown arms, mismatched versions, duplicate ids/conversations, malformed timestamps and outcomes for unexposed conversations raise typed `ExperimentReportError`. The report returns per-arm configured weight share, observed exposure share and delta, outcome counts, and per-metric mean/n (booleans become 1/0 rates; missing metrics report n=0 with mean `None`), never conversation ids.
