@@ -9157,6 +9157,10 @@ class App:
         relationship = None
         if (isinstance(character_id, str) and character_id
                 and isinstance(user_id, str) and user_id):
+            # The relationship read is user-scoped: naming another subject is
+            # a read admission decision, not a free lookup (#803 review B1).
+            if current_principal():
+                self._admission_subject(user_id)
             decayed = self.repo.decayed_relationship(character_id, user_id, now)
             relationship = {
                 "trust": round(float(decayed["trust"]), 6),
