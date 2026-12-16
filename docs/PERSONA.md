@@ -152,7 +152,7 @@ outcome.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
 
-## 7. Pinned persona versions
+## 8. Pinned persona versions
 
 New conversations pin the current `persona_versions` row; chat, streaming and
 regenerate compile that spec and record `persona_version_id`, `spec_hash` and
