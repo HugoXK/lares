@@ -151,3 +151,7 @@ outcome.
   transcripts, not synthetic ones.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
+
+## 8. Persona spec schema upcasters
+
+Stored persona versions are immutable JSON; `lares.spec_upcast` migrates a deep copy on read through one registered step per schema version and never mutates the stored document. Unversioned specs are treated as current, v0 legacy flat or `spec.data`/`data` card wrappers upcast to flat v1 fields, and future versions, downgrades, missing or failing upcasters, invalid canon and non-JSON values raise typed `PersonaSpecMigrationError` instead of crashing. `upcast_stored_spec_json` returns canonical JSON for a stored text document.
