@@ -69,6 +69,17 @@ similarity, token cost and text. Both resolve the character in
 `--tenant`/`LARES_TENANT_ID`, exit `2` `character_not_found` otherwise, escape
 control characters in human output, and never write.
 
+### Promoting an approved turn
+
+`lares voice promote --character <id> --conversation <id> --turn <n> --scene
+<tag> [--scene <tag>] --consent [--id ID] [--actor NAME] [--tenant T] [--json]`
+copies one stored assistant reply into the bank as an `approved`, consented row
+dated by the turn, with the style vector computed from the reply. It refuses a
+turn of another character, a reply that no longer matches the record's output
+hash, a reply carrying a canary marker, an empty reply, an id that already
+belongs to another character, and any call without a scene tag or `--consent`.
+Each promotion writes one `voice_exemplar_promoted` decision.
+
 ## 4. Persona lock
 
 "Persona lock" means the character survives a model swap. The mechanism:
