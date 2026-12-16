@@ -224,9 +224,16 @@ from .relationship_acts import (
     classify_dialogue_act,
 )
 from .relationship_policy import plan_transition
+from .relationships import (
+    DEFAULT_EVENT_LIMIT,
+    RelationshipQueryError,
+    check_event_limit,
+    relationship_view,
+)
 from .repository import (
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
+    PersonaVersionNotFound,
     Repository,
 )
 from .residency import ResidencyPolicy, request_region
@@ -374,7 +381,6 @@ READERLESS_SCOPES = tuple(
     scope for scope in TURN_SCOPES if scope != "conversation"
 )
 
-
 def retrieval_reader(
     scopes: Iterable[str],
     conversation_id: Optional[str],
@@ -398,7 +404,6 @@ GROUNDING_RECORD_FIELDS = frozenset(
 )
 GROUNDING_STATUSES = frozenset("grounded partial unsupported no_claims unavailable".split())
 
-
 def _json_servable(payload: Any) -> bool:
     """True when the transport can encode the payload as strict JSON.
 
@@ -413,7 +418,6 @@ def _json_servable(payload: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return True
-
 
 def _servable_grounding(grounded: Any) -> bool:
     """False when a scorer record cannot be served as the Grounding schema.
@@ -505,6 +509,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "conversations", "{conversation_id}", "regenerate"),
     ("v1", "conversations", "{conversation_id}", "branch"),
     ("v1", "conversations", "{conversation_id}", "rollback"),
+    ("v1", "conversations", "{conversation_id}", "persona"),
     ("v1", "memories", "{memory_id}"),
     ("v1", "memories", "{memory_id}", "pin"),
     ("v1", "memories", "{memory_id}", "unpin"),
@@ -539,7 +544,6 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "webhooks", "{provider}"),
 )
 
-
 def route_template(path: str) -> str:
     """Return the bounded metrics label for ``path``.
 
@@ -558,7 +562,6 @@ def route_template(path: str) -> str:
         ):
             return "/" + "/".join(template)
     return "unmatched"
-
 
 def _observe_latency(metric: str, buckets: tuple):
     """Time one method into a histogram, including when it raises.
@@ -583,7 +586,6 @@ def _observe_latency(metric: str, buckets: tuple):
 
     return decorate
 
-
 @dataclass
 class ExtractionRecord:
     """A queued extraction job: everything the agent path needs to write."""
@@ -607,7 +609,6 @@ class ExtractionRecord:
     # start at the turn instant or the reply would not see it.
     created_at: Optional[float] = None
 
-
 @dataclass
 class StreamHandle:
     """A streaming reply: meta first, then chunk/done/error frames."""
@@ -615,7 +616,6 @@ class StreamHandle:
     meta: Dict[str, Any]
     events: Iterator[Dict[str, Any]]
     payload: Dict[str, Any] = field(default_factory=dict)
-
 
 def memory_write_inputs(
     memory: Memory, record: ExtractionRecord, tenant_id: str
@@ -639,7 +639,6 @@ def memory_write_inputs(
         "source_turn": int(memory.source_turn),
         "source_id": memory.source_id,
     }
-
 
 def retrieval_inputs(
     character_id: str,
@@ -668,7 +667,6 @@ def retrieval_inputs(
         "max_chars": int(max_chars),
     }
 
-
 def safety_refusal_inputs(
     conversation: Mapping[str, Any],
     text: str,
@@ -691,7 +689,6 @@ def safety_refusal_inputs(
         "text": text,
         "labels": sorted(str(label) for label in verdict.get("labels") or ()),
     }
-
 
 LOGGER = logging.getLogger("lares.service")
 
@@ -723,11 +720,11 @@ API_KEY_ROUTE_SCOPES: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("POST", ("v1", "tools", "approvals", "*"), "approvals:write"),
     ("POST", ("v1", "chat", "completions"), "chat:write"),
     ("POST", ("v1", "conversations", "*", "stream"), "chat:write"),
+    ("POST", ("v1", "conversations", "*", "persona"), "chat:write"),
     # Reading your own principal needs no scope: it is how a caller checks
     # which key it is holding and what that key may do.
     ("GET", ("v1", "auth", "me"), ""),
 )
-
 
 def api_key_route_scope(
     method: str, parts: Sequence[str]
@@ -740,7 +737,6 @@ def api_key_route_scope(
         if all(want == "*" or want == part for want, part in zip(pattern, parts)):
             return True, (scope or None)
     return False, None
-
 
 def _bearer_token(headers: Mapping[str, str]) -> Optional[str]:
     """The bearer credential a request presents, or ``None`` (#283).
@@ -758,10 +754,8 @@ def _bearer_token(headers: Mapping[str, str]) -> Optional[str]:
         return token or None
     return None
 
-
 KEY_QUERY_PARAMS = ("token", "api_key", "key")
 KEY_USE_STAMP_SECONDS = 60.0
-
 
 def _refuse_key_in_query_string(
     headers: Mapping[str, str], query: Mapping[str, Any]
@@ -782,18 +776,15 @@ def _refuse_key_in_query_string(
             "never in the query string"
         )
 
-
 def _presents_api_key(headers: Mapping[str, str]) -> bool:
     """Whether the request presents a ``lares_`` key rather than no credential."""
 
     token = _bearer_token(headers)
     return token is not None and token.startswith(apikeys.KEY_PREFIX)
 
-
 REQUIRE_API_KEYS_ENV = "LARES_REQUIRE_API_KEYS"
 _FALSE_SWITCH_VALUES = frozenset({"0", "false", "no", "off"})
 _TRUE_SWITCH_VALUES = frozenset({"1", "true", "yes", "on"})
-
 
 def api_keys_required(value: Optional[str] = None) -> bool:
     """Whether the deployment promises "no unauthenticated admin, ever" (#392).
@@ -819,7 +810,6 @@ def api_keys_required(value: Optional[str] = None) -> bool:
             "treating it as enabled"
         )
     return True
-
 
 class _ApiKeyIndex(Mapping[str, Mapping[str, Any]]):
     """``key_prefix -> row`` over ``api_keys`` (#283).
@@ -854,9 +844,6 @@ class _ApiKeyIndex(Mapping[str, Mapping[str, Any]]):
         row = self._repository._fetchone("SELECT COUNT(*) AS n FROM api_keys")
         return int(row["n"] or 0) if row is not None else 0
 
-
-
-
 def _canary_free(record: Any, text: str) -> str:
     """Return ``text`` with the turn's marker removed, if it carries one."""
 
@@ -884,7 +871,6 @@ def _gateway_is_deterministic(gateway: Any) -> bool:
         )
     inner = getattr(gateway, "inner", None)
     return inner is not None and _gateway_is_deterministic(inner)
-
 
 class App:
     """Repository-backed Lares service."""
@@ -3754,7 +3740,20 @@ class App:
             "created_at": self.now(),
             "tenant_id": current_tenant(),
         }
-        self.repo.save_conversation(conversation)
+        if payload.get("persona_version_id") is not None:
+            conversation["persona_version_id"] = require_str(
+                payload, "persona_version_id", max_length=128
+            )
+        else:
+            versions = self.repo.list_persona_versions(character["id"])
+            if versions:
+                conversation["persona_version_id"] = versions[-1]["id"]
+        try:
+            self.repo.save_conversation(conversation)
+        except PersonaVersionNotFound:
+            raise ApiError(
+                404, "persona_version_not_found", "persona version not found"
+            ) from None
         return self._conversation_summary(conversation)
 
     def list_conversations(self, character_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -3834,6 +3833,112 @@ class App:
             "turn": int(conversation["turn"]),
             "message_count": len(self.repo.list_messages(conversation["id"])),
             "created_at": conversation["created_at"],
+            "persona_version_id": conversation.get("persona_version_id"),
+        }
+
+    def _conversation_persona(
+        self, conversation: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], PersonaSpec, Optional[Dict[str, Any]]]:
+        """Compile the pinned version; legacy unpinned rows use the current card."""
+        character = self._require_character(conversation["character_id"])
+        version_id = conversation.get("persona_version_id")
+        if not version_id:
+            return character, PersonaSpec.from_card(character["card"]), None
+        try:
+            version = self.repo.get_persona_version(str(version_id))
+        except PersonaVersionNotFound:
+            raise ApiError(
+                409, "persona_version_missing",
+                "conversation pins a persona version that no longer exists",
+            ) from None
+        if version["character_id"] != conversation["character_id"]:
+            raise ApiError(
+                409, "persona_version_mismatch",
+                "persona version belongs to another character",
+            )
+        return character, PersonaSpec.from_card(version["spec"]), version
+
+    @staticmethod
+    def _persona_trace_attributes(
+        version: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if version is None:
+            return {}
+        return {"persona_version_id": version["id"],
+                "persona_spec_hash": version["spec_hash"],
+                "persona_rules_hash": version["rules_hash"]}
+
+    def upgrade_conversation_persona(
+        self, conversation_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Explicitly switch a conversation to another version of its Lar (#28).
+
+        ``expected_persona_version_id`` makes the switch a compare-and-set;
+        switching to the current version is an idempotent no-op.
+        """
+        conversation = self._require_conversation(conversation_id)
+        self._require_character(conversation["character_id"])
+        target_id = require_str(payload, "persona_version_id", max_length=128)
+        expected = payload.get("expected_persona_version_id")
+        if expected is not None:
+            expected = require_str(payload, "expected_persona_version_id", max_length=128)
+        current = conversation.get("persona_version_id")
+        try:
+            target = self.repo.get_persona_version(target_id)
+        except PersonaVersionNotFound:
+            raise ApiError(404, "persona_version_not_found", "persona version not found") from None
+        if target["character_id"] != conversation["character_id"]:
+            raise ApiError(404, "persona_version_not_found", "persona version not found")
+        if expected is not None and str(current or "") != expected:
+            raise ApiError(
+                409, "persona_version_conflict",
+                "conversation persona changed; re-read and retry",
+            )
+        if target_id == current:
+            return {
+                "conversation": self._conversation_summary(conversation),
+                "previous_persona_version_id": current,
+                "decision_id": None,
+                "changed": False,
+            }
+        actor = str(current_principal().get("sub") or "operator")
+        tenant = current_tenant()
+        if not self.repo.compare_and_set_conversation_persona(
+            conversation_id, tenant_id=tenant, expected=current, target=target_id
+        ):
+            raise ApiError(
+                409, "persona_version_conflict",
+                "conversation persona changed; re-read and retry",
+            )
+        decision = DecisionRecord.build(
+            tenant_id=tenant, actor=actor, action="persona_upgrade",
+            subject=conversation_id,
+            inputs={"conversation_id": conversation_id,
+                    "character_id": conversation["character_id"],
+                    "from_persona_version_id": current,
+                    "to_persona_version_id": target_id},
+            policy_version=self.policy_version, model_version=self.model_version,
+            scores={}, outcome="upgraded",
+            trace_id=current_trace_id() or new_request_id(), created_at=self.now())
+        decision_id = (
+            record_decision(self.repo, decision, session_id=conversation_id)
+            or decision.decision_id
+        )
+        self._append_event(
+            "conversation.persona.upgraded",
+            {"actor": actor, "tenant_id": tenant, "decision_id": decision_id,
+             "target": conversation_id,
+             "character_id": conversation["character_id"],
+             "before": current, "after": target_id, "semver": target["semver"],
+             "spec_hash": target["spec_hash"], "rules_hash": target["rules_hash"]},
+            session_id=conversation_id,
+        )
+        updated = self._require_conversation(conversation_id)
+        return {
+            "conversation": self._conversation_summary(updated),
+            "previous_persona_version_id": current,
+            "decision_id": decision_id,
+            "changed": True,
         }
 
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
@@ -4063,6 +4168,16 @@ class App:
                 written.append(memory)
                 self._memories_changed()
 
+        def undo_written() -> None:
+            for memory in written:
+                status, meta = before[memory.id]
+                memory.status = status
+                memory.meta = dict(meta)
+                # Restore only a row that still exists: an erase that removed
+                # it after this call wrote must not get its relic re-inserted.
+                if self.repo.save_memory_if_present(memory):
+                    self._memories_changed()
+
         messages = [
             message
             for message in self.repo.list_messages(conversation_id)
@@ -4077,17 +4192,17 @@ class App:
         # worse: the erase would land after a check that already passed and
         # the rollback would report success over an erased conversation.
         if not self.repo.replace_messages(conversation_id, messages):
-            for memory in written:
-                status, meta = before[memory.id]
-                memory.status = status
-                memory.meta = dict(meta)
-                # Restore only a row that still exists: an erase that removed
-                # it after this call wrote must not get its relic re-inserted.
-                if self.repo.save_memory_if_present(memory):
-                    self._memories_changed()
+            undo_written()
             raise ApiError(404, "not_found", "conversation not found")
-        conversation["turn"] = to_turn
-        self.repo.save_conversation(conversation)
+        # Only advance the turn counter: a concurrent persona upgrade committed
+        # while this rollback was working must not be overwritten by our stale
+        # conversation snapshot. Missing/foreign rows still answer typed 404.
+        if not self.repo.save_conversation_turn(
+            conversation_id, tenant_id=current_tenant(), turn=to_turn
+        ):
+            undo_written()
+            raise ApiError(404, "not_found", "conversation not found")
+        conversation = self._require_conversation(conversation_id)
 
         self._append_event(
             "conversation.rolled_back",
@@ -4350,8 +4465,8 @@ class App:
         """Shared chat-path prelude: validate, screen, admit, persist the turn."""
 
         conversation = self._require_conversation(conversation_id)
-        character = self._require_character(conversation["character_id"])
-        spec = PersonaSpec.from_card(character["card"])
+        character, spec, version = self._conversation_persona(conversation)
+        persona_trace = self._persona_trace_attributes(version)
         # System-only marker for this turn. It is scanned in the reply,
         # memory writes, and the stored trace; a hit is a critical event.
         canary = new_canary()
@@ -4405,9 +4520,16 @@ class App:
             else self._injection_verdict(conversation, history, text)
         )
 
-        conversation["turn"] = int(conversation["turn"]) + 1
-        self.repo.save_conversation(conversation)
-        turn = int(conversation["turn"])
+        turn = int(conversation["turn"]) + 1
+        if not self.repo.save_conversation_turn(
+            conversation_id,
+            tenant_id=str(
+                conversation.get("tenant_id") or current_tenant() or "default"
+            ),
+            turn=turn,
+        ):
+            raise ApiError(404, "not_found", "conversation not found")
+        conversation["turn"] = turn
         branch = conversation["branch_id"]
         user_id = conversation["user_id"]
 
@@ -4415,6 +4537,7 @@ class App:
             "conversation": conversation,
             "character": character,
             "spec": spec,
+            "persona_trace": persona_trace,
             "text": text,
             "verdict": verdict,
             "crisis": crisis,
@@ -4461,7 +4584,7 @@ class App:
 
     # --------------------------------------------------------------- provenance
     def _start_trace(self, context: Dict[str, Any]) -> Any:
-        return start_turn_trace(
+        trace = start_turn_trace(
             self.repo,
             conversation_id=context["conversation"]["id"],
             turn=context["turn"],
@@ -4473,6 +4596,8 @@ class App:
             exporter=self.trace_exporter,
             sample_rate=self.trace_sample_rate,
         )
+        trace.set(context.get("persona_trace") or {})
+        return trace
 
     def _count_trace_drop(self, reason: str) -> None:
         """Count a dropped trace without letting the counter break the turn."""
@@ -6309,8 +6434,8 @@ class App:
         self, conversation_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
         conversation = self._require_conversation(conversation_id)
-        character = self._require_character(conversation["character_id"])
-        spec = PersonaSpec.from_card(character["card"])
+        character, spec, version = self._conversation_persona(conversation)
+        persona_trace = self._persona_trace_attributes(version)
         # Regenerate takes its own turn, so it mints the same system-only
         # marker the chat prelude does: the prompt carries it, the reply and
         # the turn record are scanned for it, and the repair loop must stop
@@ -6369,6 +6494,7 @@ class App:
                 "turn": turn,
                 "engine": self._engine_name(),
                 "regenerated": True,
+                **persona_trace,
             }
         )
         with capture_trace(trace):
@@ -9047,10 +9173,22 @@ class App:
         return relationship
 
     def get_relationship(
-        self, character_id: str, user_id: str = "keeper"
+        self,
+        character_id: str,
+        user_id: str = "keeper",
+        *,
+        limit: int = DEFAULT_EVENT_LIMIT,
     ) -> Dict[str, Any]:
+        """Return stored state, decayed dimensions, and recent events (#29)."""
+
         self._require_character(character_id)
-        return self._relationship(character_id, user_id)
+        return relationship_view(
+            self.repo,
+            character_id,
+            user_id,
+            now=self.now(),
+            limit=limit,
+        )
 
     def apply_relationship_event(
         self,
@@ -10554,7 +10692,6 @@ class App:
             files("lares").joinpath("openapi.json").read_text(encoding="utf-8")
         )
 
-
     # ------------------------------------------------------------ admin (#67)
     #: How many rows one admin read looks at before it filters and paginates.
     #: The admin views read lists the repository already serves; there is no
@@ -11368,6 +11505,14 @@ class App:
                 return 200, self.get_conversation(parts[2])
 
             if (
+                method == "POST"
+                and len(parts) == 4
+                and parts[:2] == ["v1", "conversations"]
+                and parts[3] == "persona"
+            ):
+                return 200, self.upgrade_conversation_persona(parts[2], body)
+
+            if (
                 method == "GET"
                 and len(parts) == 4
                 and parts[:2] == ["v1", "conversations"]
@@ -11518,7 +11663,13 @@ class App:
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "relationships"]:
                 user_id = query.get("user_id", ["keeper"])[0]
-                return 200, self.get_relationship(parts[2], user_id)
+                try:
+                    limit = check_event_limit(
+                        self._query_int(query, "limit", DEFAULT_EVENT_LIMIT)
+                    )
+                except RelationshipQueryError as error:
+                    raise ApiError(400, "bad_request", str(error))
+                return 200, self.get_relationship(parts[2], user_id, limit=limit)
 
             if method == "POST" and parts == ["v1", "proactive", "decide"]:
                 return 200, self.decide_proactive(body)

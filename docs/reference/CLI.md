@@ -484,6 +484,17 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `--limit`
 - `--json`
 
+## lares audit relationship
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--user`
+- `--tenant`: verify the character belongs to this tenant (default: any)
+- `--limit`: event rows to show from the newest end (0-5000, default: 200)
+- `--now`: epoch seconds for the decay view (default: current clock)
+- `--half-life`: decay half-life in seconds (default: 604800)
+- `--json`
+
 ## lares audit media
 
 - `-h, --help`: show this help message and exit
@@ -635,6 +646,27 @@ Print the provenance of one memory: its kind and text, the turn that wrote it, a
 - `-h, --help`: show this help message and exit
 - `path`
 - `--out`
+- `--json`
+
+## lares persona
+
+- `-h, --help`: show this help message and exit
+
+## lares persona diff
+
+- `-h, --help`: show this help message and exit
+- `--from`: older persona version id
+- `--to`: newer persona version id
+- `--json`
+
+## lares persona rollback
+
+- `-h, --help`: show this help message and exit
+- `--character`
+- `--to`
+- `--actor`
+- `--notes`
+- `--tenant`
 - `--json`
 
 ## lares crypto

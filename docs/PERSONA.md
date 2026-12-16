@@ -166,3 +166,15 @@ apology (repair), boundary violation, and milestone. Harm cues outrank an
 apology in the same utterance, negated or ambiguous text yields no act, the
 classification decision is audited, and deltas still pass through the shared
 guards.
+
+Operators can inspect the stored state, its decayed view, and the decoded recent
+event log with `GET /v1/relationships/{characterId}`.
+
+## 8. Pinned persona versions
+
+New conversations pin the current `persona_versions` row; chat, streaming and
+regenerate compile that spec and record `persona_version_id`, `spec_hash` and
+`rules_hash` on the turn trace. `POST /v1/conversations/:id/persona` switches
+the pin explicitly (optional `expected_persona_version_id` compare-and-set),
+emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
+current version as a no-op.

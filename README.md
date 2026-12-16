@@ -673,7 +673,7 @@ curl -s -X POST http://127.0.0.1:8787/v1/conversations/conv_.../messages \
 | POST | `/v1/memories/undo` | restore a soft delete inside the 24-hour window |
 | GET / POST | `/v1/memories/do-not-remember` | list or add write-admission rules |
 | DELETE | `/v1/memories/do-not-remember/:patternId` | remove a rule |
-| GET | `/v1/relationships/:characterId` | affinity and level |
+| GET | `/v1/relationships/:characterId` | state, decayed view, recent events (`user_id=`, `limit=`) |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history |
 | GET | `/v1/events` | life-log events (`session_id`, `limit`) |
