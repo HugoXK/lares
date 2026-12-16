@@ -4396,7 +4396,8 @@ class App:
                 if close is not None:
                     close()
                 reply = "".join(parts)
-                if not reply.strip():
+                sampled = bool(reply.strip())
+                if not sampled:
                     reply = STREAM_ERROR_REPLY
                 payload = self._finalize_reply(
                     context,
@@ -4404,7 +4405,7 @@ class App:
                     context["turn"],
                     engine=engine,
                     extraction=extraction,
-                    sample=not leaked,
+                    sample=sampled and not leaked,
                 )
                 payload["memories_used"] = [memory.to_dict() for memory in used]
                 if payload["extraction"].get("status") == "applied":
@@ -4530,11 +4531,13 @@ class App:
         extraction: Optional[Dict[str, Any]],
         candidates: List[Dict[str, Any]],
         used: Sequence[Any],
+        *,
+        sample: bool = True,
     ) -> Dict[str, Any]:
         """Screen, store, extract, and attribute exactly as the native path does."""
 
         payload = self._finalize_reply(
-            context, reply, turn, engine=engine, extraction=extraction
+            context, reply, turn, engine=engine, extraction=extraction, sample=sample
         )
         payload.update(
             self._attribution(
@@ -4807,7 +4810,8 @@ class App:
                         close()
 
         raw = "".join(parts)
-        if not raw.strip():
+        sampled = bool(raw.strip())
+        if not sampled:
             raw = STREAM_ERROR_REPLY
         if self._canary_in_reply(context, raw, "reply"):
             raw = CANARY_FALLBACK_REPLY
@@ -4818,7 +4822,8 @@ class App:
             # and return no frames: the server drops the connection.
             with capture_trace(trace):
                 self._compat_finalize(
-                    context, raw, turn, engine, extraction, candidates, used
+                    context, raw, turn, engine, extraction, candidates, used,
+                    sample=sampled,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -4828,7 +4833,8 @@ class App:
         if stream_error is not None:
             with capture_trace(trace):
                 self._compat_finalize(
-                    context, raw, turn, engine, extraction, candidates, used
+                    context, raw, turn, engine, extraction, candidates, used,
+                    sample=sampled,
                 )
             trace.status = "error"
             self._finish_trace(trace)
@@ -4862,7 +4868,8 @@ class App:
             if not state["attempted"]:
                 state["attempted"] = True
                 state["result"] = self._compat_finalize(
-                    context, raw, turn, engine, extraction, candidates, used
+                    context, raw, turn, engine, extraction, candidates, used,
+                    sample=sampled,
                 )
             return state["result"]
 
