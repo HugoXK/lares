@@ -137,6 +137,16 @@ Character summary
 
 **Responses**: `200`, `404`
 
+## PATCH /v1/characters/{characterId}
+
+Edit a Lar
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `400`, `404`, `422`
+
 ## GET /v1/characters/{characterId}/memories
 
 List relics

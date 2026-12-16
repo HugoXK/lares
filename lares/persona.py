@@ -79,6 +79,10 @@ _COMPOUND_FIELDS = {
 class CanonConflict(ValueError):
     """Two rules in one spec can never both be satisfied."""
 
+    def __init__(self, message: str, *, rule_ids: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.rule_ids = tuple(rule_ids)
+
 
 @dataclass(frozen=True)
 class CanonRule:
@@ -257,7 +261,8 @@ def compile_canon(source: Any) -> CompiledCanon:
         other = mentioned.get(_phrase(rule.term))
         if rule.type == "must_not_contain" and other is not None:
             raise CanonConflict(
-                f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold"
+                f"canon conflict: {other.rule_id} and {rule.rule_id} cannot both hold",
+                rule_ids=(other.rule_id, rule.rule_id),
             )
     payload = [{"rule_id": rule.rule_id, "type": rule.type,
                 "severity": rule.severity, "term": rule.term,

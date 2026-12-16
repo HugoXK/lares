@@ -613,6 +613,82 @@
             "description": "Not found"
           }
         }
+      },
+      "patch": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "Edit a Lar",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "description": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "personality": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "system_prompt": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "greeting": {
+                    "type": "string",
+                    "maxLength": 8000
+                  },
+                  "canon": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CharacterDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "422": {
+            "description": "Contradictory or invalid canon"
+          }
+        }
       }
     },
     "/v1/characters/{characterId}/memories": {

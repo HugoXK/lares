@@ -200,6 +200,7 @@ from .payments import handle_stripe_event, verify_stripe_signature
 from .persona import (
     MAX_CANON_REPAIRS,
     MAX_REPAIR_RULES,
+    CanonConflict,
     CanonStreamGuard,
     PersonaSpec,
     compile_canon,
@@ -463,6 +464,8 @@ BULK_PREVIEW_DIFFS = 50
 BULK_CONFIRM_TTL = 300
 BULK_PATCH_FIELDS = ("text", "importance", "pinned")
 BULK_OPERATIONS = ("patch", "delete")
+CHARACTER_EDIT_POLICY = "character-edit"
+CHARACTER_EDIT_POLICY_VERSION = "character-edit/1"
 
 # Prometheus label values must not carry user or tenant ids: the raw request
 # path yields one series per id (unbounded cardinality) and hands the id to any
@@ -3678,6 +3681,8 @@ class App:
             }
 
         spec = PersonaSpec.from_card(card)
+        if payload.get("card") is None:
+            self._check_canon_or_conflict(spec)
         character = {
             "id": "lar_" + uuid.uuid4().hex[:12],
             "name": spec.name,
@@ -3688,6 +3693,85 @@ class App:
         self.repo.save_character(character)
         self.repo.save_state(LarState(lar_id=character["id"]))
         return self._character_summary(character)
+
+    def update_character(
+        self, character_id: str, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Edit a Lar's native fields as a new persona version.
+
+        Refuses contradictory canon before any write with 422
+        ``canon_conflict`` and the conflicting rule ids so a client (including
+        the console) can resolve it. Existing conversations keep their pin.
+        """
+
+        character = self._require_character(character_id)
+        payload = payload if isinstance(payload, dict) else {}
+        fields = ("name", "description", "personality", "system_prompt",
+                  "greeting", "canon")
+        unknown = sorted(set(payload) - set(fields))
+        if unknown:
+            raise ApiError(400, "bad_request",
+                           "unknown character field(s): " + ", ".join(unknown))
+        if not payload:
+            raise ApiError(400, "bad_request",
+                           "at least one character field is required")
+        card = copy.deepcopy(character.get("card") or {})
+        node = card.get("spec") if isinstance(card.get("spec"), dict) else card
+        data = node.get("data") if isinstance(node.get("data"), dict) else node
+        changed: List[str] = []
+        if "name" in payload:
+            data["name"] = require_str(payload, "name", max_length=MAX_NAME)
+            changed.append("name")
+        for key, limit in (("description", MAX_DESCRIPTION),
+                           ("personality", MAX_PROMPT),
+                           ("system_prompt", MAX_PROMPT)):
+            if key in payload:
+                data[key] = optional_str(payload, key, max_length=limit) or ""
+                changed.append(key)
+        if "greeting" in payload:
+            field = "greeting" if "greeting" in data and "first_mes" not in data else "first_mes"
+            data[field] = optional_str(payload, "greeting", max_length=MAX_TEXT) or ""
+            changed.append("greeting")
+        if "canon" in payload:
+            data["canon"] = validate_canon(payload.get("canon"))
+            data.pop("canon_rules", None)
+            changed.append("canon")
+        spec = PersonaSpec.from_card(card)
+        self._check_canon_or_conflict(spec)
+        updated = copy.deepcopy(character)
+        updated["name"] = spec.name
+        updated["card"] = card
+        with self.repo.transaction():
+            self.repo.save_character(updated)
+            record_decision(self.repo, DecisionRecord.build(
+                tenant_id=current_tenant(),
+                actor=str(current_principal().get("sub") or "operator"),
+                action="character_updated", subject=character_id,
+                inputs={"character_id": character_id, "fields": changed,
+                        "rules_hash": spec.rules_hash},
+                policy_version=CHARACTER_EDIT_POLICY_VERSION,
+                model_version=CHARACTER_EDIT_POLICY,
+                scores={"fields": float(len(changed)),
+                        "canon_items": float(len(spec.canon))},
+                outcome="updated",
+                trace_id=current_trace_id() or new_request_id(),
+                created_at=self.now(),
+            ))
+        return self.get_character(character_id)
+
+    def _check_canon_or_conflict(self, spec: PersonaSpec) -> None:
+        """Refuse a canon that cannot compile, naming conflicting rules."""
+        try:
+            compile_canon(spec)
+        except CanonConflict as error:
+            raise ApiError(
+                422, "canon_conflict", str(error),
+                extra={"canon_error": str(error),
+                       "rule_ids": list(error.rule_ids)},
+            ) from error
+        except ValueError as error:
+            raise ApiError(422, "canon_invalid", str(error),
+                           extra={"canon_error": str(error)}) from error
 
     def list_characters(self) -> List[Dict[str, Any]]:
         return [
@@ -11216,6 +11300,9 @@ class App:
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
                 return 200, self.get_character(parts[2])
+
+            if method == "PATCH" and len(parts) == 3 and parts[:2] == ["v1", "characters"]:
+                return 200, self.update_character(parts[2], body)
 
             if (
                 method == "POST"
