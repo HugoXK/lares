@@ -2322,6 +2322,49 @@ def style_similarity(left: Mapping[str, Any], right: Mapping[str, Any]) -> float
     return round(1.0 / (1.0 + distance), 4)
 
 
+def score_style(reply: str, target: Any) -> Dict[str, Any]:
+    """Score one reply against a target style (P24b, #27).
+
+    ``target`` is either the text to compare against or a style vector already
+    computed by :func:`compute_style_vector`. ``similarity`` uses the same
+    ``1 / (1 + distance)`` as exemplar ranking; ``mismatches`` lists at most
+    three features with a non-zero scaled distance, so an operator can see
+    what to fix without reading all six scalars. Deterministic for one pair.
+    """
+
+    reply_style = compute_style_vector(reply)
+    target_style = (
+        dict(target)
+        if isinstance(target, Mapping)
+        else compute_style_vector(str(target or ""))
+    )
+    left = _style_numbers(reply_style)
+    right = _style_numbers(target_style)
+    mismatches = []
+    for index, key in enumerate(_STYLE_SCALARS):
+        scale = _STYLE_SCALES.get(key, 1.0)
+        distance = abs(right[index] - left[index])
+        if distance:
+            mismatches.append(
+                {
+                    "feature": key,
+                    "reply": round(left[index] * scale, 6),
+                    "target": round(right[index] * scale, 6),
+                    "delta": round(
+                        (right[index] - left[index]) * scale, 6
+                    ),
+                    "distance": round(distance, 6),
+                }
+            )
+    mismatches.sort(key=lambda item: (-item["distance"], item["feature"]))
+    return {
+        "similarity": style_similarity(reply_style, target_style),
+        "mismatches": mismatches[:3],
+        "reply_style": reply_style,
+        "target_style": target_style,
+    }
+
+
 def _style_centroid(vectors: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
     """Average the six scalars and return them in vector units.
 
