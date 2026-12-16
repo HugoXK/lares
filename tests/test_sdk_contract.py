@@ -162,6 +162,11 @@ class InProcessContractTests(unittest.TestCase):
             ),
             "post_characters_by_character_id_experiments": lambda: c.post_characters_by_character_id_experiments(character_id=character_id, body=self.experiment_body),
             "get_characters_by_character_id_experiments": lambda: c.get_characters_by_character_id_experiments(character_id=character_id),
+            "get_characters_by_character_id_experiments_by_experiment_name_exposures": (
+                lambda: c.get_characters_by_character_id_experiments_by_experiment_name_exposures(
+                    character_id=character_id, experiment_name="sdk"
+                )
+            ),
             "get_characters_by_character_id_memories": (
                 lambda: c.get_characters_by_character_id_memories(
                     character_id=character_id

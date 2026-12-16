@@ -733,6 +733,60 @@
         }
       }
     },
+    "/v1/characters/{characterId}/experiments/{experimentName}/exposures": {
+      "get": {
+        "tags": [
+          "characters"
+        ],
+        "summary": "List persona experiment exposures",
+        "description": "Admin-only. One experiment's exposure ledger in creation order.",
+        "parameters": [
+          {
+            "name": "characterId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "experimentName",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page"
+          },
+          "403": {
+            "description": "Admin role required"
+          },
+          "404": {
+            "description": "Character or experiment not found"
+          }
+        }
+      }
+    },
     "/v1/characters/{characterId}/memories": {
       "get": {
         "tags": [
@@ -952,6 +1006,10 @@
                   },
                   "user_id": {
                     "type": "string"
+                  },
+                  "experiment": {
+                    "type": "string",
+                    "description": "Optional experiment name; deterministically assigns and pins an arm version and records an exposure."
                   }
                 }
               }
@@ -960,7 +1018,7 @@
         },
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created conversation; includes the experiment assignment when requested"
           }
         }
       }

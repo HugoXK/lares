@@ -1724,7 +1724,10 @@ Admins define immutable A/B definitions with `POST /v1/characters/:id/experiment
 `GET` at the same path. Identical replays return the stored row; changing arms or
 salt under an existing name is a 409. The first definition appends one
 `persona_experiment_created` `decision.recorded` event, visible through
-`lares audit decisions --action persona_experiment_created`.
+`lares audit decisions --action persona_experiment_created`. Start a
+conversation with `"experiment": "<name>"` to pin its assigned arm version and
+record one exposure plus a `persona_exposure_recorded` decision record; admins
+read the ledger through `GET /v1/characters/:id/experiments/:name/exposures`.
 
 ## Evidence bundles
 

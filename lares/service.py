@@ -129,6 +129,7 @@ from .experiments import (
     ASSIGNMENT_ALGORITHM,
     EXPERIMENT_VERSION,
     ExperimentError,
+    assignment_record,
     parse_experiment,
 )
 from .extractor import Extractor, HeuristicExtractor, evidence_error
@@ -230,6 +231,7 @@ from .repository import (
     InMemoryRepository,
     PersonaExperimentConflict,
     PersonaExperimentNotFound,
+    PersonaExposureConflict,
     PersonaVersionNotFound,
     Repository,
 )
@@ -497,6 +499,7 @@ ROUTE_TEMPLATES: Tuple[Tuple[str, ...], ...] = (
     ("v1", "characters", "{character_id}"),
     ("v1", "characters", "{character_id}", "memories"),
     ("v1", "characters", "{character_id}", "experiments"),
+    ("v1", "characters", "{character_id}", "experiments", "{experiment_name}", "exposures"),
     ("v1", "retrieve"),
     ("v1", "tools", "memory", "search"),
     ("v1", "tools", "memory", "write"),
@@ -3799,6 +3802,21 @@ class App:
         self._require_character(character_id)
         return self.repo.list_persona_experiments(character_id)
 
+    def list_persona_exposures(
+        self, character_id: str, experiment_name: str
+    ) -> List[Dict[str, Any]]:
+        """List one experiment's exposure ledger, oldest first."""
+
+        require_role("admin")
+        self._require_character(character_id)
+        try:
+            experiment = self.repo.get_persona_experiment(
+                character_id, experiment_name
+            )
+        except PersonaExperimentNotFound as error:
+            raise ApiError(404, "persona_experiment_not_found", str(error)) from error
+        return self.repo.list_persona_exposures(experiment["id"])
+
     # ------------------------------------------------------------ conversations
     def create_conversation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         character = self._require_character(str(payload.get("character_id") or ""))
@@ -3821,8 +3839,86 @@ class App:
             "created_at": self.now(),
             "tenant_id": current_tenant(),
         }
-        self.repo.save_conversation(conversation)
-        return self._conversation_summary(conversation)
+        experiment_name = payload.get("experiment")
+        experiment_row = None
+        exposure = None
+        if experiment_name is not None:
+            if not isinstance(experiment_name, str) or not experiment_name.strip():
+                raise ApiError(
+                    400, "bad_request", "experiment must be a non-empty string"
+                )
+            experiment_name = experiment_name.strip()
+            try:
+                experiment_row = self.repo.get_persona_experiment(
+                    character["id"], experiment_name
+                )
+            except PersonaExperimentNotFound as error:
+                raise ApiError(404, "persona_experiment_not_found", str(error)) from error
+            try:
+                parsed = parse_experiment(experiment_row["definition"])
+            except ExperimentError as error:
+                raise ApiError(409, "persona_exposure_conflict", str(error)) from error
+            if parsed.definition_hash != experiment_row["definition_hash"]:
+                raise ApiError(
+                    409,
+                    "persona_exposure_conflict",
+                    "stored experiment hash does not match its definition",
+                )
+            conversation["persona_version_id"] = assignment_record(
+                parsed, conversation["id"]
+            )["persona_version_id"]
+        with self.repo.transaction():
+            try:
+                self.repo.save_conversation(conversation)
+            except PersonaVersionNotFound as error:
+                raise ApiError(404, "persona_version_not_found", str(error)) from error
+            if experiment_row is not None:
+                try:
+                    exposure = self.repo.record_persona_exposure(
+                        character_id=character["id"],
+                        name=experiment_name,
+                        conversation_id=conversation["id"],
+                        tenant_id=current_tenant(),
+                    )
+                except PersonaExperimentNotFound as error:
+                    raise ApiError(404, "persona_experiment_not_found", str(error)) from error
+                except PersonaExposureConflict as error:
+                    raise ApiError(409, "persona_exposure_conflict", str(error)) from error
+                actor = str(current_principal().get("sub") or "operator")
+                record_decision(
+                    self.repo,
+                    DecisionRecord.build(
+                        tenant_id=current_tenant(), actor=actor,
+                        action="persona_exposure_recorded",
+                        subject=exposure["id"],
+                        inputs={
+                            "experiment_id": experiment_row["id"],
+                            "experiment": experiment_row["name"],
+                            "character_id": character["id"],
+                            "conversation_id": conversation["id"],
+                            "arm": exposure["arm"],
+                            "persona_version_id": exposure["persona_version_id"],
+                            "experiment_hash": exposure["experiment_hash"],
+                        },
+                        policy_version=EXPERIMENT_VERSION,
+                        model_version=ASSIGNMENT_ALGORITHM,
+                        scores={"arms": float(len(parsed.arms))},
+                        outcome="assigned",
+                        trace_id=current_trace_id() or new_request_id(),
+                        created_at=self.now(),
+                    ),
+                    session_id=conversation["id"],
+                )
+        summary = self._conversation_summary(conversation)
+        if exposure is not None and experiment_row is not None:
+            summary["experiment"] = {
+                "name": experiment_row["name"],
+                "arm": exposure["arm"],
+                "persona_version_id": exposure["persona_version_id"],
+                "exposure_id": exposure["id"],
+                "definition_hash": exposure["experiment_hash"],
+            }
+        return summary
 
     def list_conversations(self, character_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return [
@@ -11286,6 +11382,21 @@ class App:
                     )
                     return 200, {"items": items, "next_cursor": next_cursor}
                 return 201, self.create_persona_experiment(parts[2], body)
+
+            if (
+                method == "GET"
+                and len(parts) == 6
+                and parts[:2] == ["v1", "characters"]
+                and parts[3] == "experiments"
+                and parts[5] == "exposures"
+            ):
+                items, next_cursor = paginate(
+                    self.list_persona_exposures(parts[2], unquote(parts[4])),
+                    limit=self._query_int(query, "limit", 20),
+                    cursor=query.get("cursor", [None])[0],
+                    sort_key="persona_exposures",
+                )
+                return 200, {"items": items, "next_cursor": next_cursor}
 
             if (
                 method == "POST"
