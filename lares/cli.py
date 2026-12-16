@@ -2312,6 +2312,128 @@ def _drift(args: argparse.Namespace) -> int:
     return 0
 
 
+VOICE_DECISION_ACTIONS = ("voice_exemplars", "voice_exemplar_promoted")
+
+
+def _voice_audit(args: argparse.Namespace) -> int:
+    """Print one character's voice bank, style profile and voice decisions (#27).
+
+    The card asks for the voice state to be auditable without application
+    logs: this is the read-only join of the bank, the profile it produces, and
+    the decisions that selected or promoted exemplars for this character in
+    this tenant. Decision payloads are the journal's own 13-field records, so
+    nothing here can show text the journal does not already carry.
+    """
+
+    from .config import Config
+    from .decision import DECISION_EVENT_TYPE
+    from .factory import build_repository
+    from .persona import PersonaSpec
+    from .repository import compute_style_vector
+
+    def fail(message: str, code: str = "character_not_found") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    limit = max(0, int(args.limit))
+    resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+    repository = build_repository(Config.from_env())
+    try:
+        character = repository.get_character(args.character, tenant_id=resolved)
+        if character is None:
+            return fail("character not found")
+        tenant = str(character.get("tenant_id") or resolved or "default")
+        spec = PersonaSpec.from_card(character.get("card") or {})
+        consented = repository.list_exemplars(args.character)
+        everything = repository.list_exemplars(
+            args.character, include_unconsented=True
+        )
+        events = repository.list_events(
+            event_type=DECISION_EVENT_TYPE, limit=max(limit, DECISION_SCAN_LIMIT)
+        )
+    finally:
+        repository.close()
+
+    corpus = "\n\n".join(str(row.get("text") or "") for row in consented)
+    if not corpus:
+        corpus = "\n".join(
+            str(part)
+            for part in (
+                spec.identity.get("description"),
+                spec.traits.get("personality"),
+                spec.voice.get("system_prompt"),
+                spec.voice.get("style"),
+                spec.voice.get("post_history_instructions"),
+            )
+            if part
+        )
+    decisions: List[Dict[str, Any]] = []
+    for event in events:
+        payload = event.get("payload") or {}
+        if payload.get("tenant_id") != tenant:
+            continue
+        if payload.get("subject") != args.character:
+            continue
+        if payload.get("action") not in VOICE_DECISION_ACTIONS:
+            continue
+        decisions.append(payload)
+        if len(decisions) >= limit:
+            break
+
+    document = {
+        "character_id": args.character,
+        "name": spec.name,
+        "tenant_id": tenant,
+        "bank": {
+            "consented": len(consented),
+            "unconsented": len(everything) - len(consented),
+            "scenes": sorted({tag for row in everything for tag in row["scene_tags"]}),
+        },
+        "style_source": "exemplars" if consented else "card",
+        "style": compute_style_vector(corpus),
+        "decisions": decisions,
+    }
+    if args.json:
+        print(json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    bank = document["bank"]
+    scenes = ", ".join(_escape_terminal_text(tag) for tag in bank["scenes"])
+    print(
+        "character: {} ({})".format(
+            args.character, _escape_terminal_text(document["name"])
+        )
+    )
+    print("tenant: " + _escape_terminal_text(tenant))
+    print(
+        "bank: consented={} unconsented={} scenes={}".format(
+            bank["consented"], bank["unconsented"], scenes or "-"
+        )
+    )
+    print("style source: " + document["style_source"])
+    print("decisions: {}".format(len(decisions)))
+    for payload in decisions:
+        scores = payload.get("scores") or {}
+        rendered = " ".join(
+            "{}={}".format(_escape_terminal_text(name), _escape_terminal_text(value))
+            for name, value in sorted(scores.items())
+        )
+        print(
+            "{}  {:<24} {:<9} actor={} {} decision={}".format(
+                _format_stamp(float(payload.get("created_at") or 0.0)),
+                _escape_terminal_text(payload.get("action", "-")),
+                _escape_terminal_text(payload.get("outcome", "-")),
+                _escape_terminal_text(payload.get("actor", "-")),
+                rendered,
+                _escape_terminal_text(payload.get("decision_id", "-")),
+            )
+        )
+    return 0
+
+
 def _voice_promote(args: argparse.Namespace) -> int:
     """Promote one approved assistant turn into a character's exemplar bank (#27).
 
@@ -5127,6 +5249,14 @@ def build_parser() -> argparse.ArgumentParser:
     voice_promote.add_argument("--actor", default="operator")
     voice_promote.add_argument("--tenant", default=None)
     voice_promote.add_argument("--json", action="store_true")
+    voice_audit = voice_sub.add_parser(
+        "audit",
+        help="print a character's voice bank, style profile and voice decisions",
+    )
+    voice_audit.add_argument("--character", required=True)
+    voice_audit.add_argument("--limit", type=int, default=20)
+    voice_audit.add_argument("--tenant", default=None)
+    voice_audit.add_argument("--json", action="store_true")
 
     character_parser = subparsers.add_parser(
         "character", help="lint, diff, or import a character card offline"
@@ -5848,6 +5978,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _voice(args)
         if args.action == "promote":
             return _voice_promote(args)
+        if args.action == "audit":
+            return _voice_audit(args)
         _subparser(parser, "voice").print_help()
         return 2
 

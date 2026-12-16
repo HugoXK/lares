@@ -80,6 +80,15 @@ hash, a reply carrying a canary marker, an empty reply, an id that already
 belongs to another character, and any call without a scene tag or `--consent`.
 Each promotion writes one `voice_exemplar_promoted` decision.
 
+### Auditing the voice state
+
+`lares voice audit --character <id> [--limit N] [--tenant T] [--json]` joins the
+three things an operator needs without application logs: the bank (consented and
+unconsented counts, scene tags), the style profile those rows produce, and the
+`voice_exemplars` and `voice_exemplar_promoted` decisions recorded for this
+character in this tenant. Decisions print as the journal's own records, so no
+exemplar text is echoed.
+
 ## 4. Persona lock
 
 "Persona lock" means the character survives a model swap. The mechanism:
