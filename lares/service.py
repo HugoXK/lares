@@ -9810,26 +9810,37 @@ class App:
             return {"asset_id": asset_id, "skipped": "asset not found"}
         outcome = scan_asset(self.media_scanner, asset["content"], asset["mime"])
         state = state_after_scan(outcome)
-        asset = dict(asset)
-        asset["state"] = state
-        asset["scan_labels"] = list(outcome.labels)
-        asset["decision"] = outcome.decision
-        asset["decision_reason"] = outcome.reason
-        asset["decided_at"] = self.now()
-        self.repo.save_media_asset(asset)
-        stored = self._append_event(
+        decision_id = "scan_" + uuid.uuid4().hex
+        updated = self.repo.transition_media_asset(
+            asset_id,
+            tenant_id,
+            (QUARANTINED,),
+            {
+                "state": state,
+                "scan_labels": list(outcome.labels),
+                "decision": outcome.decision,
+                "decision_reason": outcome.reason,
+                "decided_at": self.now(),
+            },
+        )
+        if updated is None:
+            # A reviewer (or an earlier scan attempt) already moved the asset.
+            # Overwriting it would erase a human decision with a late verdict.
+            return {"asset_id": asset_id, "skipped": "state changed during scan"}
+        self._append_event(
             "media.scanned",
             {
                 "asset_id": asset_id,
                 "tenant_id": tenant_id,
                 "state": state,
                 "decision": outcome.decision,
+                "decision_id": decision_id,
                 "labels": list(outcome.labels),
                 "scores": dict(outcome.scores),
                 "sha256": asset["sha256"],
             },
         )
-        return {"asset_id": asset_id, "state": state, "decision_id": stored["id"]}
+        return {"asset_id": asset_id, "state": state, "decision_id": decision_id}
 
     def list_media_reviews(self, query: Mapping[str, Any]) -> Dict[str, Any]:
         require_scope("media:review")
