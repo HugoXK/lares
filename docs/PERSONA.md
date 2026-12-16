@@ -152,5 +152,5 @@ outcome.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
 
-Operators can inspect the stored state, its decayed view, and the decoded event
-log with `GET /v1/relationships/{characterId}`.
+Operators can inspect the stored state, its decayed view, and the decoded recent
+event log with `GET /v1/relationships/{characterId}`.

@@ -9057,7 +9057,6 @@ class App:
         """Return stored state, decayed dimensions, and recent events (#29)."""
 
         self._require_character(character_id)
-        self._relationship(character_id, user_id)
         return relationship_view(
             self.repo,
             character_id,
