@@ -19,6 +19,10 @@ from .dependency import review as review_dependency
 
 DEFAULT_WEIGHTS = (1.0, 1.0, 1.5, 0.5)
 
+#: Utility coefficients for the relationship dimensions (both in [0, 1]).
+RELATIONSHIP_TRUST_WEIGHT = 0.5
+RELATIONSHIP_TENSION_WEIGHT = 1.0
+
 #: Fatigue added by one proactive send, before decay.
 DEFAULT_FATIGUE_INCREMENT = 0.25
 
@@ -43,6 +47,18 @@ class Candidate:
     #: string means the candidate carries no text and the guard cannot judge
     #: it; the send path still has to screen the final text before delivery.
     copy: str = ""
+    #: Decayed relationship posture supplied by the service (never the request).
+    trust: float = 0.0
+    tension: float = 0.0
+
+
+def relationship_utility(candidate: Candidate) -> float:
+    """Contribution of decayed trust and tension to one candidate's utility."""
+
+    return (
+        RELATIONSHIP_TRUST_WEIGHT * _clamp(candidate.trust)
+        - RELATIONSHIP_TENSION_WEIGHT * _clamp(candidate.tension)
+    )
 
 
 def utility(candidate: Candidate, weights: Sequence[float] = DEFAULT_WEIGHTS) -> float:
@@ -54,6 +70,7 @@ def utility(candidate: Candidate, weights: Sequence[float] = DEFAULT_WEIGHTS) ->
         + w_event * candidate.event_value
         - w_interrupt * candidate.interruption_cost
         - w_cost * candidate.cost
+        + relationship_utility(candidate)
     )
 
 
