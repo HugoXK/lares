@@ -129,6 +129,27 @@ it passes the same canon gate, with `meta.canon_fallback: true` on the message;
 otherwise the turn ends `422 canon_violation` and no assistant message is
 stored. Soft rules are reported in `canon_violations` and never block or repair.
 
+A character can tune canon severity without rewriting every rule through its
+card's `canon_policy`:
+
+```json
+{"canon_policy": {
+  "mode": "shadow",
+  "overrides": {
+    "must_not_contain": "soft",
+    "must_mention:Aurelia": "hard"
+  }
+}}
+```
+
+`overrides` accepts a rule type or an exact `<type>:<term>` rule id; an exact
+rule id wins over its type, and an override replaces the rule's own severity.
+`mode: "shadow"` forces every compiled rule to `soft`, so violations are still
+reported and audited but never repaired or blocked. The policy is validated with
+the canon (unknown keys, modes, or severities are a `422 canon_invalid` on the
+turn), is part of the compiled `rules_hash`, and changes the persona version's
+`rules_hash` while preserving its stored spec.
+
 A streaming reply cannot be un-sent: `must_not_contain` is checked at sentence
 boundaries, whole-reply rules at `finish()`, and a violation ends the native
 stream with an `error` frame (`code: "canon_violation"`) instead of storing the

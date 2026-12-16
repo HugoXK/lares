@@ -69,6 +69,8 @@ CANON_RULE_TYPES = (
     "custom",
 )
 CANON_SEVERITIES = ("hard", "soft")
+CANON_POLICY_MODES = ("enforce", "shadow")
+CANON_POLICY_KEYS = ("mode", "overrides")
 _COMPOUND_FIELDS = {
     "attribute_equals": ("entity", "field", "value"),
     "relationship_allowed": ("a", "b", "type"),
@@ -214,19 +216,73 @@ def _string_rules(strings: Sequence[Any]) -> List[CanonRule]:
     return rules
 
 
+def _canon_policy(raw: Any) -> Tuple[str, Dict[str, str]]:
+    """Validate the per-character severity policy from a card (#25)."""
+
+    if raw is None:
+        return "enforce", {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("canon_policy must be an object")
+    unknown = sorted(set(raw) - set(CANON_POLICY_KEYS))
+    if unknown:
+        raise ValueError(
+            "unknown canon_policy key(s): " + ", ".join(str(key) for key in unknown)
+        )
+    mode_raw = raw.get("mode", "enforce")
+    if not isinstance(mode_raw, str):
+        raise ValueError("canon_policy.mode must be a string")
+    mode = mode_raw.strip().lower()
+    if mode not in CANON_POLICY_MODES:
+        raise ValueError(
+            "canon_policy.mode must be one of " + ", ".join(CANON_POLICY_MODES)
+        )
+    raw_overrides = raw.get("overrides", {})
+    if raw_overrides is None:
+        raw_overrides = {}
+    if not isinstance(raw_overrides, Mapping):
+        raise ValueError("canon_policy.overrides must be an object")
+    overrides: Dict[str, str] = {}
+    for key, value in raw_overrides.items():
+        name = str(key or "").strip()
+        if not name:
+            raise ValueError("canon_policy.overrides keys must be non-empty")
+        severity = str(value or "").strip().lower()
+        if severity not in CANON_SEVERITIES:
+            raise ValueError(
+                f"canon_policy.overrides[{name!r}] has unknown severity {value!r}"
+            )
+        overrides[name] = severity
+    return mode, overrides
+
+
+def _policy_rule(rule: CanonRule, mode: str, overrides: Mapping[str, str]) -> CanonRule:
+    if mode == "shadow":
+        severity = "soft"
+    else:
+        severity = overrides.get(rule.rule_id, overrides.get(rule.type, rule.severity))
+    if severity == rule.severity:
+        return rule
+    return CanonRule(rule.rule_id, rule.type, severity, rule.term, rule.params)
+
+
 def compile_canon(source: Any) -> CompiledCanon:
     """Compile a spec, card, rules mapping or canon list into typed rules.
 
     The structured canon (``{"canon": {"must_mention": [...]}}``), a plain
     rules mapping, a ``PersonaSpec`` and a legacy string canon are accepted.
-    Unknown types, severities and malformed parameters are rejected here.
+    Unknown types, severities, policy keys and malformed parameters are
+    rejected here. ``canon_policy`` can switch a character to shadow mode or
+    override severities by rule type or exact rule id.
     """
 
     mapping: Dict[str, Any] = {}
     strings: Sequence[Any] = ()
+    policy: Any = None
     if isinstance(source, PersonaSpec):
         mapping, strings = dict(source.canon_rules), source.canon
+        policy = source.canon_policy
     elif isinstance(source, Mapping):
+        policy = source.get("canon_policy")
         if "canon" in source:
             inner = source["canon"]
             if isinstance(inner, Mapping):
@@ -241,6 +297,7 @@ def compile_canon(source: Any) -> CompiledCanon:
     elif isinstance(source, (list, tuple)):
         strings = list(source)
 
+    mode, overrides = _canon_policy(policy)
     unknown = [key for key in mapping if key not in CANON_RULE_TYPES]
     if unknown:
         raise ValueError("unknown canon rule type(s): " + ", ".join(sorted(unknown)))
@@ -250,6 +307,8 @@ def compile_canon(source: Any) -> CompiledCanon:
         for item in mapping.get(rule_type, [])
     ]
     rules.extend(_string_rules(strings))
+    if mode != "enforce" or overrides:
+        rules = [_policy_rule(rule, mode, overrides) for rule in rules]
     mentioned = {
         _phrase(rule.term): rule for rule in rules if rule.type == "must_mention"
     }
@@ -515,6 +574,8 @@ class PersonaSpec:
     #: never appear in a reply, memory row, log, or trace; the service scans
     #: those surfaces and raises a critical event on a hit.
     canary: str = ""
+    #: Per-character canon delivery policy (``mode`` and ``overrides``, #25).
+    canon_policy: Any = field(default_factory=dict)
 
     @classmethod
     def from_card(cls, card: Dict[str, Any]) -> "PersonaSpec":
@@ -598,6 +659,7 @@ class PersonaSpec:
             canon_rules=canon_rules,
             examples=examples,
             greeting=greeting,
+            canon_policy=copy.deepcopy(data.get("canon_policy") or {}),
         )
 
     def validate(self) -> List[str]:
