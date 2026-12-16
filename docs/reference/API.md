@@ -288,12 +288,13 @@ Returns the relic's kind, text and scope plus the turn that produced it: source_
 
 ## GET /v1/relationships/{characterId}
 
-Affinity and level
+Relationship state, decayed view, and recent events
 
 **Parameters**
 
 - `characterId` in `path` (required)
 - `user_id` in `query`
+- `limit` in `query`
 
 **Responses**: `200`
 

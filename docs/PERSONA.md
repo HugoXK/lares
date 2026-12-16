@@ -152,6 +152,9 @@ outcome.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
 
+Operators can inspect the stored state, its decayed view, and the decoded recent
+event log with `GET /v1/relationships/{characterId}`.
+
 ## 8. Pinned persona versions
 
 New conversations pin the current `persona_versions` row; chat, streaming and

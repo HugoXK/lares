@@ -69,7 +69,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/memories/do-not-remember` | list do-not-remember admission rules |
 | POST | `/v1/memories/do-not-remember` | add an admission rule |
 | DELETE | `/v1/memories/do-not-remember/:patternId` | remove an admission rule |
-| GET | `/v1/relationships/:characterId` | affinity and level |
+| GET | `/v1/relationships/:characterId` | state, decayed view, recent events (`user_id=`, `limit=`) |
 | POST | `/v1/proactive/decide` | run the proactive policy |
 | GET | `/v1/proactive` | proactive decision history; `character_id=` |
 | GET | `/v1/events` | life-log events; `session_id=`, `limit=` |
