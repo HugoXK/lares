@@ -151,3 +151,15 @@ outcome.
   transcripts, not synthetic ones.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
+
+## 8. Model-judge trait rubric
+
+`lares.drift_judge` complements the deterministic style features with a
+model-judge rubric over four traits (`warmth`, `formality`, `verbosity`,
+`playfulness`, each 0-5). `TraitRubricJudge` samples the configured gateway
+(default 3, capped at 5), averages the valid samples, reports per-trait stdev
+and a confidence that combines sample agreement with the valid-sample fraction.
+Malformed JSON, out-of-range scores and gateway failures are counted as invalid
+samples without exposing raw output; zero valid samples raises `RubricError`
+rather than recording a fake zero. The prompt contains only bounded character
+identity and reply text, marked as data.
