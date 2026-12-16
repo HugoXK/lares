@@ -610,6 +610,20 @@ class CanonStreamTests(unittest.TestCase):
         self.assertEqual(len(rejected), 1)
         self.assertEqual(rejected[0]["labels"], ["must_not_contain:AI"])
 
+    def test_a_streamed_hard_violation_is_an_audited_evaluation(self):
+        app, conversation = self._app(
+            "Hello there. I am an AI. Goodbye.", {"must_not_contain": ["AI"]})
+        self._frames(app, conversation)
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        spans = [s for s in stored["spans"] if s["name"] == "canon.evaluate"]
+        self.assertEqual(len(spans), 1)
+        attrs = spans[0]["attributes"]
+        self.assertEqual((attrs["outcome"], attrs["attempt"], attrs["hard"],
+                          attrs["rules"], attrs["streamed"]),
+                         ("violation", 1, 1, ["must_not_contain:AI"], True))
+        self.assertEqual(attrs["violations"],
+                         [{"rule_id": "must_not_contain:AI", "severity": "hard"}])
+
     def test_a_term_split_across_deltas_never_reaches_the_wire(self):
         # The CR's counterexample, at the service level: ``FixedGateway`` has
         # no ``stream_reply``, so the default space splitter handed the guard
@@ -823,6 +837,37 @@ class CanonRepairTests(unittest.TestCase):
         span = [s for s in stored["spans"] if s["name"] == "canon.repair"][0]
         self.assertEqual(span["attributes"]["rules"], ["must_not_contain:AI"])
         self.assertEqual(len(span["attributes"]["rules_hash"]), 16)
+
+    def test_each_canon_candidate_is_an_audited_evaluation(self):
+        app, conversation, _gateway = self._app(
+            "I am an AI.", "Aurelia keeps the ledger.",
+            canon={"must_not_contain": ["AI"], "custom": [{"pattern": "dragon"}]})
+        app.post_message(conversation["id"], {"text": "hi"})
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        spans = [s for s in stored["spans"] if s["name"] == "canon.evaluate"]
+        self.assertEqual([s["attributes"]["outcome"] for s in spans],
+                         ["violation", "clean"])
+        first, last = (s["attributes"] for s in spans)
+        self.assertEqual(first["rules"], ["must_not_contain:AI", "custom:dragon"])
+        self.assertEqual((first["attempt"], first["hard"], first["soft"]), (1, 1, 0))
+        self.assertEqual(first["violations"],
+                         [{"rule_id": "must_not_contain:AI", "severity": "hard"}])
+        self.assertFalse(first["rules_truncated"])
+        self.assertEqual(len(first["rules_hash"]), 16)
+        self.assertEqual((last["attempt"], last["hard"], last["violations"]),
+                         (2, 0, []))
+        self.assertNotIn("streamed", last)
+
+    def test_soft_violations_are_recorded_on_a_clean_evaluation(self):
+        app, conversation, _gateway = self._app(
+            "Hello there.",
+            canon={"must_mention": [{"term": "Aurelia", "severity": "soft"}]})
+        app.post_message(conversation["id"], {"text": "hi"})
+        stored = app.repo.get_turn_trace(turn_key(conversation["id"], 1))
+        attrs = [s for s in stored["spans"] if s["name"] == "canon.evaluate"][0][
+            "attributes"]
+        self.assertEqual((attrs["outcome"], attrs["hard"], attrs["soft"]),
+                         ("clean", 0, 1))
 
     def test_a_clean_greeting_is_delivered_when_repairs_exhaust(self):
         app, conversation, gateway = self._app(
