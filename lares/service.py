@@ -4593,11 +4593,18 @@ class App:
     def _canon_eval_attributes(
         rules: Any, attempt: int, outcome: str,
         found: Sequence[Dict[str, Any]], *, streamed: bool = False,
+        evaluated: Optional[Sequence[Any]] = None,
     ) -> Dict[str, Any]:
-        """Bounded trace fields for one canon evaluation (#25)."""
+        """Bounded trace fields for one canon evaluation (#25).
+
+        ``rules`` is the compiled ruleset that supplies ``rules_hash``;
+        ``evaluated`` is the subset that actually ran for this outcome and
+        defaults to the full set when omitted.
+        """
 
         items = list(found)
-        rule_ids = [rule.rule_id for rule in rules]
+        checked = rules if evaluated is None else evaluated
+        rule_ids = [rule.rule_id for rule in checked]
         attrs: Dict[str, Any] = {
             "attempt": attempt, "outcome": outcome,
             "rules": rule_ids, "rules_count": len(rule_ids),
@@ -4650,23 +4657,26 @@ class App:
         collector = current_collector()
 
         def record_evaluation(
-            attempt: int, outcome: str, found: Sequence[Dict[str, Any]]
+            attempt: int, outcome: str, found: Sequence[Dict[str, Any]],
+            evaluated: Optional[Sequence[Any]] = None,
         ) -> None:
             if collector is not None:
                 attrs = self._canon_eval_attributes(
-                    rules, attempt, outcome, found)
+                    rules, attempt, outcome, found, evaluated=evaluated)
                 with collector.span("canon.evaluate", attrs):
                     pass
 
         for index in range(MAX_CANON_REPAIRS + 1):
             if canary and scan_output(candidate, [canary]):
                 leaked = True
-                record_evaluation(index + 1, "canary", [])
+                # Canon was never run on a leaked candidate.
+                record_evaluation(index + 1, "canary", [], evaluated=())
                 break
             delivered, verdict = self._screen_reply(candidate)
             if verdict["action"] != "allow":
                 screened = True
-                record_evaluation(index + 1, "screened", [])
+                # A policy-screened candidate never reaches canon.
+                record_evaluation(index + 1, "screened", [], evaluated=())
                 break
             found = validate_reply(delivered, {}, rules)
             hard = [
@@ -4776,6 +4786,7 @@ class App:
         violations: Sequence[Dict[str, Any]],
         *,
         trace: Optional[Any] = None,
+        evaluated: Optional[Sequence[Any]] = None,
     ) -> None:
         """Record a streamed hard violation; only rule ids are stored (#25)."""
 
@@ -4795,7 +4806,8 @@ class App:
             return
         rules = self._canon_rules(context["spec"])
         attrs = self._canon_eval_attributes(
-            rules, 1, "violation", violations, streamed=True)
+            rules, 1, "violation", violations, streamed=True,
+            evaluated=evaluated)
         with collector.span("canon.evaluate", attrs):
             pass
 
@@ -5576,6 +5588,7 @@ class App:
             rules = compile_canon(context["spec"])
             guard = CanonStreamGuard(rules)
             canon_blocked: Optional[List[Dict[str, Any]]] = None
+            canon_evaluated: Optional[Sequence[Any]] = None
             try:
                 stream = streamer(
                     context["spec"],
@@ -5596,6 +5609,7 @@ class App:
                     violation = guard.feed(delta)
                     if violation is not None:
                         canon_blocked = [violation]
+                        canon_evaluated = guard.prefix_rules
                         break
                     if not canary:
                         yield {"event": "chunk", "text": delta}
@@ -5621,6 +5635,7 @@ class App:
                     violation = guard.finish()
                     if violation is not None:
                         canon_blocked = [violation]
+                        canon_evaluated = guard.rules
                 if canon_blocked is None and not leaked and rules:
                     # Whole-reply rules (must_mention, timeline, ...) can only
                     # be decided once the reply is complete. Like the
@@ -5635,6 +5650,8 @@ class App:
                             for item in validate_reply(screened, {}, rules)
                             if item["severity"] == "hard"
                         ] or None
+                        if canon_blocked is not None:
+                            canon_evaluated = rules
                 if canon_blocked is not None:
                     # Same terminal shape as the rest of the streaming paths
                     # (#774): the text is already on the wire, so the answer is
@@ -5672,7 +5689,8 @@ class App:
                     # The partial text is already on the wire; the turn is
                     # rejected and no assistant message is stored, exactly as
                     # the non-streaming hard gate would do.
-                    self._record_stream_canon(context, canon_blocked)
+                    self._record_stream_canon(
+                        context, canon_blocked, evaluated=canon_evaluated)
                     return
                 reply = "".join(parts)
                 if not reply.strip():
