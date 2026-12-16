@@ -4180,6 +4180,16 @@ class App:
                 written.append(memory)
                 self._memories_changed()
 
+        def undo_written() -> None:
+            for memory in written:
+                status, meta = before[memory.id]
+                memory.status = status
+                memory.meta = dict(meta)
+                # Restore only a row that still exists: an erase that removed
+                # it after this call wrote must not get its relic re-inserted.
+                if self.repo.save_memory_if_present(memory):
+                    self._memories_changed()
+
         messages = [
             message
             for message in self.repo.list_messages(conversation_id)
@@ -4194,17 +4204,17 @@ class App:
         # worse: the erase would land after a check that already passed and
         # the rollback would report success over an erased conversation.
         if not self.repo.replace_messages(conversation_id, messages):
-            for memory in written:
-                status, meta = before[memory.id]
-                memory.status = status
-                memory.meta = dict(meta)
-                # Restore only a row that still exists: an erase that removed
-                # it after this call wrote must not get its relic re-inserted.
-                if self.repo.save_memory_if_present(memory):
-                    self._memories_changed()
+            undo_written()
             raise ApiError(404, "not_found", "conversation not found")
-        conversation["turn"] = to_turn
-        self.repo.save_conversation(conversation)
+        # Only advance the turn counter: a concurrent persona upgrade committed
+        # while this rollback was working must not be overwritten by our stale
+        # conversation snapshot. Missing/foreign rows still answer typed 404.
+        if not self.repo.save_conversation_turn(
+            conversation_id, tenant_id=current_tenant(), turn=to_turn
+        ):
+            undo_written()
+            raise ApiError(404, "not_found", "conversation not found")
+        conversation = self._require_conversation(conversation_id)
 
         self._append_event(
             "conversation.rolled_back",
