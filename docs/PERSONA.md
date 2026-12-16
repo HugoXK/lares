@@ -151,3 +151,10 @@ outcome.
   transcripts, not synthetic ones.
 - **Model-specific hacks**: patches that fix one model and break another. Gate
   every patch behind the eval set.
+
+## Relationship transitions
+
+`App.apply_relationship_event(...)` maps event types to bounded deltas via
+`lares/relationship_policy.py`: harm lowers trust and raises tension, repair
+restores trust once inside 24 hours, benefits halve per type per day, and harm
+is never discounted; duplicate turns and rapid repeats are skipped and audited.

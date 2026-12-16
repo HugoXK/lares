@@ -1603,6 +1603,8 @@ class _RelationshipStore:
         delta: Dict[str, Any],
         source_turn: int,
         conversation_id: Optional[str] = None,
+        *,
+        now: Optional[float] = None,
     ) -> Dict[str, Any]:
         if type not in RELATIONSHIP_EVENT_TYPES:
             raise ValueError(f"unknown relationship event type: {type}")
@@ -1626,8 +1628,8 @@ class _RelationshipStore:
             # #777: the column exists so a reader can tell when the state last
             # moved. Every writer has to stamp it, or a probe that seeds an old
             # value sees the row frozen while trust and interactions advance.
-            now = time.time()
-            state["updated_at"] = now
+            stamp = time.time() if now is None else float(now)
+            state["updated_at"] = stamp
             self.save_relationship(state)
             self._insert_relationship_event(
                 {
@@ -1640,7 +1642,7 @@ class _RelationshipStore:
                     ),
                     "source_turn": turn,
                     "conversation_id": conversation_id,
-                    "created_at": now,
+                    "created_at": stamp,
                 }
             )
         return copy.deepcopy(state)
@@ -2813,7 +2815,8 @@ class Repository(Protocol):
     def apply_event(
         self, character_id: str, user_id: str, type: str,
         delta: Dict[str, Any], source_turn: int,
-        conversation_id: Optional[str] = None,
+        conversation_id: Optional[str] = None, *,
+        now: Optional[float] = None,
     ) -> Dict[str, Any]: ...
     def list_relationship_events(
         self, character_id: str, user_id: str
