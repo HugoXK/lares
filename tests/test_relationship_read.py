@@ -140,6 +140,10 @@ class RelationshipReadServiceTests(unittest.TestCase):
         self.assertEqual(payload["tension"], 0.0)
         self.assertEqual(payload["events"], [])
         self.assertEqual(payload["events_total"], 0)
+        self.assertIsNone(app.repo.get_relationship(character["id"], "newcomer"))
+        self.assertEqual(
+            app.repo.list_relationship_events(character["id"], "newcomer"), []
+        )
         status, payload = app.dispatch("GET", "/v1/relationships/chr_missing")
         self.assertEqual(status, 404)
         self.assertEqual(payload["error"]["code"], "not_found")
