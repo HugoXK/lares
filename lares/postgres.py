@@ -1291,6 +1291,12 @@ class PostgresRepository(SqliteRepository):
         "created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT DO NOTHING"
     )
+    _PERSONA_EXPOSURE_INSERT_IGNORE = (
+        "INSERT INTO persona_exposures "
+        "(id, experiment_id, conversation_id, arm, persona_version_id, "
+        "algorithm, experiment_hash, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
+    )
 
     def save_character(self, character: Dict[str, Any]) -> None:
         self._upsert(
