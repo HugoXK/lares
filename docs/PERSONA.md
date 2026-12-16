@@ -153,4 +153,5 @@ outcome.
   every patch behind the eval set.
 
 Operators can inspect the stored state, its decayed view, and the decoded event
-log with `GET /v1/relationships/{characterId}`.
+log with `GET /v1/relationships/{characterId}` or
+`lares relationships show --character <id> --user <id>`.

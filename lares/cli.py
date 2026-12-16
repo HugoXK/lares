@@ -2262,6 +2262,57 @@ def _audit_writes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _relationships(args: argparse.Namespace) -> int:
+    """Show one relationship's state, decayed view, and readable history (#29)."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .relationships import (
+        RelationshipQueryError,
+        as_json,
+        check_event_limit,
+        format_relationship,
+        relationship_view,
+    )
+
+    def fail(message: str, code: str = "not_found") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    if args.action != "show":
+        print(
+            "usage: lares relationships show --character <id> [--user <id>]",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        limit = check_event_limit(args.limit)
+    except RelationshipQueryError as error:
+        return fail(str(error), "bad_request")
+    repository = build_repository(Config.from_env())
+    try:
+        if repository.get_character(args.character, tenant_id=args.tenant) is None:
+            return fail("character not found")
+        view = relationship_view(
+            repository,
+            args.character,
+            args.user,
+            now=time.time() if args.now is None else args.now,
+            limit=limit,
+        )
+    finally:
+        repository.close()
+    if args.json:
+        print(as_json(view))
+    else:
+        print(format_relationship(view))
+    return 0
+
+
 def _drift(args: argparse.Namespace) -> int:
     """Print the persisted style baseline, z-scores and drift alarm."""
 
@@ -4695,6 +4746,28 @@ def build_parser() -> argparse.ArgumentParser:
     drift_report_parser.add_argument("--tenant", default=None)
     drift_report_parser.add_argument("--json", action="store_true")
 
+    relationships_parser = subparsers.add_parser(
+        "relationships",
+        help="show a relationship state, decayed view, and event history",
+    )
+    relationships_sub = relationships_parser.add_subparsers(dest="action")
+    relationships_show = relationships_sub.add_parser(
+        "show",
+        help="state, decayed dimensions, and recent events for one pair",
+    )
+    relationships_show.add_argument("--character", required=True)
+    relationships_show.add_argument("--user", default="keeper")
+    relationships_show.add_argument(
+        "--limit", type=int, default=20,
+        help="recent events to show (0-200)",
+    )
+    relationships_show.add_argument(
+        "--now", type=float, default=None,
+        help="epoch seconds for the decay view (default: current clock)",
+    )
+    relationships_show.add_argument("--tenant", default=None)
+    relationships_show.add_argument("--json", action="store_true")
+
     character_parser = subparsers.add_parser(
         "character", help="lint, diff, or import a character card offline"
     )
@@ -4893,6 +4966,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "keys":
         return _keys(args)
+    if args.command == "relationships":
+        if args.action == "show":
+            return _relationships(args)
+        _subparser(parser, "relationships").print_help()
+        return 2
+
     if args.command == "drift":
         return _drift(args)
 
