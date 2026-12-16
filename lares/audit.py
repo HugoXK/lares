@@ -371,7 +371,8 @@ def verify_export(
     A bundle that starts at ``first_seq > 1`` is anchored by that header; one
     that starts at 1 must still begin at :data:`GENESIS`. The count and the
     tail hash are checked as well, so a truncated or extended file is not
-    mistaken for a complete chain.
+    mistaken for a complete chain. An empty bundle has no tail row: it verifies
+    only against an empty manifest anchored at :data:`GENESIS` (#47 review).
     """
 
     first_seq = header.get("first_seq")
@@ -384,12 +385,19 @@ def verify_export(
         problems.append(
             "manifest count %s, bundle %s" % (header.get("count"), report["count"])
         )
-    if header.get("last_hash") != report["last_hash"]:
+    expected_last_hash = GENESIS if report["count"] == 0 else report["last_hash"]
+    if header.get("last_hash") != expected_last_hash:
         problems.append(
             "manifest last_hash %s, bundle %s"
-            % (header.get("last_hash"), report["last_hash"])
+            % (header.get("last_hash"), expected_last_hash)
         )
-    if report["count"] and report["first_seq"] != first_seq:
+    if report["count"] == 0:
+        if first_seq is not None or header.get("last_seq") is not None:
+            problems.append(
+                "manifest first_seq %s, last_seq %s, bundle is empty"
+                % (first_seq, header.get("last_seq"))
+            )
+    elif report["first_seq"] != first_seq:
         problems.append(
             "manifest first_seq %s, bundle %s" % (first_seq, report["first_seq"])
         )

@@ -70,6 +70,25 @@ class VerifyExportTests(unittest.TestCase):
         rows = build(3)
         self.assertTrue(audit.verify_export(rows, audit.manifest(rows))["ok"])
 
+    def test_an_empty_bundle_verifies_against_the_empty_manifest(self):
+        header = audit.manifest([], generated_at=1.0)
+        report = audit.verify_export([], header)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["count"], 0)
+        self.assertTrue(report["manifest_ok"])
+        self.assertEqual(report["problems"], [])
+
+    def test_an_empty_bundle_rejects_non_empty_anchors_tail_or_rows(self):
+        header = audit.manifest([], generated_at=1.0)
+        for changed in (
+            {"first_seq": 1},
+            {"last_seq": 3},
+            {"last_hash": "f" * 64},
+        ):
+            report = audit.verify_export([], dict(header, **changed))
+            self.assertFalse(report["ok"], changed)
+        self.assertFalse(audit.verify_export(build(1), header)["ok"])
+
     def test_a_mid_chain_bundle_uses_the_manifest_anchor(self):
         rows = build(4)[2:]
         self.assertFalse(verify_chain(rows)["ok"])
@@ -116,6 +135,24 @@ class WriteBundleTests(unittest.TestCase):
         with open(manifest_path, encoding="utf-8") as handle:
             stored = json.load(handle)
         self.assertEqual(stored, header)
+        self.assertTrue(audit.verify_export(reloaded, stored)["ok"])
+
+    def test_an_empty_export_writes_an_empty_bundle_and_manifest(self):
+        header, manifest_path = audit.write_bundle([], self.out)
+        self.assertEqual(
+            (header["first_seq"], header["last_seq"], header["last_hash"],
+             header["count"]),
+            (None, None, GENESIS, 0),
+        )
+        for path in (self.out, manifest_path):
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(self.out, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "")
+        with open(manifest_path, encoding="utf-8") as handle:
+            stored = json.load(handle)
+        self.assertEqual(stored, header)
+        with open(self.out, encoding="utf-8") as handle:
+            reloaded = audit.load_bundle(handle.read())
         self.assertTrue(audit.verify_export(reloaded, stored)["ok"])
 
     def test_a_bundle_that_does_not_verify_is_removed(self):
