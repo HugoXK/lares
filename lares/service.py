@@ -3756,16 +3756,17 @@ class App:
             conversation["persona_version_id"] = require_str(
                 payload, "persona_version_id", max_length=128
             )
+        else:
+            versions = self.repo.list_persona_versions(character["id"])
+            if versions:
+                conversation["persona_version_id"] = versions[-1]["id"]
         try:
             self.repo.save_conversation(conversation)
         except PersonaVersionNotFound:
             raise ApiError(
                 404, "persona_version_not_found", "persona version not found"
             ) from None
-        stored = self.repo.get_conversation(
-            conversation["id"], tenant_id=current_tenant()
-        )
-        return self._conversation_summary(stored or conversation)
+        return self._conversation_summary(conversation)
 
     def list_conversations(self, character_id: Optional[str] = None) -> List[Dict[str, Any]]:
         return [

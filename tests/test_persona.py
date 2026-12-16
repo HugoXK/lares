@@ -970,13 +970,11 @@ class PersonaUpgradeTests(unittest.TestCase):
         stored = app.repo.get_character(character_id)
         stored["card"]["system_prompt"] = prompt
         app.repo.save_character(stored)
-        return [row for row in app.repo.list_persona_versions(character_id)
-                if row["spec"].get("system_prompt") == prompt][-1]
+        return [r for r in app.repo.list_persona_versions(character_id) if r["spec"].get("system_prompt") == prompt][-1]
 
     def _root(self, app, conversation_id, turn=1):
         stored = app.repo.get_turn_trace(turn_key(conversation_id, turn))
-        return [s for s in stored["spans"]
-                if s["name"] == "chat.turn"][0]["attributes"]
+        return [s for s in stored["spans"] if s["name"] == "chat.turn"][0]["attributes"]
 
     def test_a_pinned_conversation_keeps_its_version_after_an_edit(self):
         app, character, gateway = self._app()
@@ -986,8 +984,7 @@ class PersonaUpgradeTests(unittest.TestCase):
         self.assertTrue(old_id)
         newer = self._edit(app, character["id"], "You are Aurelia. V2.")
         self.assertNotEqual(newer["id"], old_id)
-        self.assertEqual(app.get_conversation(conversation["id"])
-                         ["persona_version_id"], old_id)
+        self.assertEqual(app.get_conversation(conversation["id"])["persona_version_id"], old_id)
         app.post_message(conversation["id"], {"text": "hi"})
         self.assertIn("V1", gateway.prompts[-1])
         self.assertNotIn("V2", gateway.prompts[-1])
@@ -1007,20 +1004,17 @@ class PersonaUpgradeTests(unittest.TestCase):
         status, created = app.dispatch(
             "POST", "/v1/conversations",
             {"character_id": character["id"], "persona_version_id": old["id"]})
-        self.assertEqual((status, created["persona_version_id"]),
-                         (201, old["id"]))
+        self.assertEqual((status, created["persona_version_id"]), (201, old["id"]))
         app.post_message(created["id"], {"text": "hi"})
         self.assertIn("V1", gateway.prompts[-1])
         app.regenerate(created["id"], {})
         self.assertIn("V1", gateway.prompts[-1])
         self.assertNotIn("V2", gateway.prompts[-1])
-        self.assertEqual(self._root(app, created["id"])["persona_version_id"],
-                         old["id"])
+        self.assertEqual(self._root(app, created["id"])["persona_version_id"], old["id"])
         status, payload = app.dispatch(
             "POST", "/v1/conversations",
             {"character_id": character["id"], "persona_version_id": "pv_nope"})
-        self.assertEqual((status, payload["error"]["code"]),
-                         (404, "persona_version_not_found"))
+        self.assertEqual((status, payload["error"]["code"]), (404, "persona_version_not_found"))
 
     def test_explicit_upgrade_switches_the_pin_and_is_audited(self):
         app, character, gateway = self._app()
@@ -1040,11 +1034,9 @@ class PersonaUpgradeTests(unittest.TestCase):
         self.assertTrue(payload["decision_id"].startswith("dec_"))
         app.post_message(conversation["id"], {"text": "hi"})
         self.assertIn("V2", gateway.prompts[-1])
-        self.assertEqual(self._root(app, conversation["id"])
-                         ["persona_version_id"], newer["id"])
-        decisions = [e["payload"] for e in app.repo.list_events(
-            event_type="decision.recorded")
-            if e["payload"].get("action") == "persona_upgrade"]
+        self.assertEqual(self._root(app, conversation["id"])["persona_version_id"], newer["id"])
+        decisions = [e["payload"] for e in app.repo.list_events(event_type="decision.recorded")
+                     if e["payload"].get("action") == "persona_upgrade"]
         self.assertEqual(len(decisions), 1)
         self.assertEqual((decisions[0]["subject"], decisions[0]["outcome"]),
                          (conversation["id"], "upgraded"))
@@ -1058,8 +1050,7 @@ class PersonaUpgradeTests(unittest.TestCase):
         self.assertEqual(upgrades[0]["tenant_id"], "default")
         status, again = app.dispatch("POST", path,
                                      {"persona_version_id": newer["id"]})
-        self.assertEqual((status, again["changed"], again["decision_id"]),
-                         (200, False, None))
+        self.assertEqual((status, again["changed"], again["decision_id"]), (200, False, None))
         self.assertEqual(len(app.repo.list_events(
             event_type="conversation.persona.upgraded")), 1)
 
@@ -1074,15 +1065,12 @@ class PersonaUpgradeTests(unittest.TestCase):
         status, payload = app.dispatch(
             "POST", path, {"persona_version_id": newer["id"],
                            "expected_persona_version_id": "pv_stale"})
-        self.assertEqual((status, payload["error"]["code"]),
-                         (409, "persona_version_conflict"))
-        self.assertEqual(app.get_conversation(conversation["id"])
-                         ["persona_version_id"], old_id)
+        self.assertEqual((status, payload["error"]["code"]), (409, "persona_version_conflict"))
+        self.assertEqual(app.get_conversation(conversation["id"])["persona_version_id"], old_id)
         for target in (foreign, "pv_missing"):
             status, payload = app.dispatch(
                 "POST", path, {"persona_version_id": target})
-            self.assertEqual((status, payload["error"]["code"]),
-                             (404, "persona_version_not_found"))
+            self.assertEqual((status, payload["error"]["code"]), (404, "persona_version_not_found"))
         status, _payload = app.dispatch("POST", path, {})
         self.assertEqual(status, 400)
 
