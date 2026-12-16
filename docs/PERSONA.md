@@ -161,3 +161,15 @@ adding a key or list entry bumps **minor**; scalar edits and list reordering
 bump **patch**. The first version is `1.0.0`, callers may still pass an explicit
 `semver` to `save_persona_version`, and rollback versions follow the same
 policy.
+
+Operators can inspect the stored state, its decayed view, and the decoded recent
+event log with `GET /v1/relationships/{characterId}`.
+
+## 8. Pinned persona versions
+
+New conversations pin the current `persona_versions` row; chat, streaming and
+regenerate compile that spec and record `persona_version_id`, `spec_hash` and
+`rules_hash` on the turn trace. `POST /v1/conversations/:id/persona` switches
+the pin explicitly (optional `expected_persona_version_id` compare-and-set),
+emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
+current version as a no-op.

@@ -301,6 +301,7 @@ EVENT_CATALOG: Dict[str, str] = {
     "billing.webhook": "A billing provider webhook was processed.",
     "budget.rejected": "A turn was rejected by a budget policy.",
     "conversation.branched": "A conversation was branched.",
+    "conversation.persona.upgraded": "A conversation switched persona version.",
     "conversation.rolled_back": "A conversation was rolled back.",
     "crisis.acknowledged": "An operator marked a crisis escalation handled.",
     "crisis.escalated": "A self-harm turn was routed to crisis resources.",
