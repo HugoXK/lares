@@ -161,7 +161,6 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
         return repository
 
     def test_a_paused_transition_serialises_with_dsar_erase(self):
-        from lares.postgres import PostgresRepository
         repo, entered, release, applied = self.make_repo(), threading.Event(), threading.Event(), []
         self.addCleanup(repo.close)
         repo.save_relationship({"character_id": "c_dsar", "user_id": "u_dsar", "trust": 0.5, "intimacy": 0.2, "updated_at": 1.0})
@@ -175,7 +174,8 @@ class PostgresRepositoryTests(RepositoryContract, ShareContract, unittest.TestCa
             "c_dsar", "u_dsar", "vulnerability", 1, now=1000.0)[0].applied))
         worker.start()
         self.assertTrue(entered.wait(10), "transition never started")
-        erased, second, waiting = {}, PostgresRepository(DSN), threading.Event()
+        # No migrations: the second repository's DDL would queue behind the paused transaction.
+        second, erased, waiting = PostgresRepository(DSN, apply_migrations=False), {}, threading.Event()
         def erase():
             lock = second._lock_subject
             second._lock_subject = lambda user: (waiting.set(), lock(user))
