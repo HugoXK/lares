@@ -1123,6 +1123,60 @@ class PersonaUpgradeTests(unittest.TestCase):
             len(self._events(app, "conversation.persona.upgraded")),
         ), (1, 1))
 
+    def test_bulk_upgrade_previews_then_applies_and_replays_as_stale(self):
+        app, ch, _gw, conv, newer = self._setup(token="dev", auth_secret="secret")
+        old_id = conv["persona_version_id"]
+        second = app.create_conversation({"character_id": ch["id"], "persona_version_id": old_id})
+        already = app.create_conversation({"character_id": ch["id"], "persona_version_id": newer["id"]})
+        path = f"/v1/characters/{ch['id']}/persona/upgrade"
+        auth = {"Authorization": "Bearer dev"}
+        status, preview = app.dispatch("POST", path, {"persona_version_id": newer["id"]}, auth)
+        self.assertEqual((status, preview["dry_run"], preview["matched"], preview["by_current_version"], len(preview["samples"])), (200, True, 2, {old_id: 2}, 2))
+        self.assertEqual((app.get_conversation(conv["id"])["persona_version_id"], self._events(app, "conversation.persona.upgraded")), (old_id, []))
+        status, applied = app.dispatch("POST", path, {"token": preview["token"]}, auth)
+        self.assertEqual((status, applied["dry_run"], applied["changed"], applied["conversation_ids"], applied["persona_version_id"]), (200, False, 2, sorted([conv["id"], second["id"]]), newer["id"]))
+        self.assertEqual((app.get_conversation(conv["id"])["persona_version_id"], app.get_conversation(second["id"])["persona_version_id"], app.get_conversation(already["id"])["persona_version_id"]), (newer["id"], newer["id"], newer["id"]))
+        upgrades = self._events(app, "conversation.persona.upgraded")
+        decisions = self._events(app, "decision.recorded", "persona_bulk_upgrade")
+        self.assertEqual((sorted(e["target"] for e in upgrades), len({e["decision_id"] for e in upgrades}), upgrades[0]["after"], upgrades[0]["before"], upgrades[0]["bulk"]), (sorted([conv["id"], second["id"]]), 1, newer["id"], old_id, True))
+        self.assertEqual((len(decisions), decisions[0]["subject"], decisions[0]["outcome"], upgrades[0]["decision_id"]), (1, ch["id"], "upgraded", applied["decision_id"]))
+        status, stale = app.dispatch("POST", path, {"token": preview["token"]}, auth)
+        self.assertEqual((status, stale["error"]["code"], stale["error"]["ids"]), (409, "preview_stale", sorted([conv["id"], second["id"]])))
+        self.assertEqual(len(self._events(app, "conversation.persona.upgraded")), 2)
+
+    def test_a_stale_bulk_preview_rolls_back_the_whole_batch(self):
+        app, ch, _gw, conv, newer = self._setup(token="dev", auth_secret="secret")
+        old_id = conv["persona_version_id"]
+        second = app.create_conversation({"character_id": ch["id"], "persona_version_id": old_id})
+        first, last = sorted([conv, second], key=lambda item: item["id"])
+        path = f"/v1/characters/{ch['id']}/persona/upgrade"
+        auth = {"Authorization": "Bearer dev"}
+        _, preview = app.dispatch("POST", path, {"persona_version_id": newer["id"]}, auth)
+        status, _ = app.dispatch("POST", f"/v1/conversations/{last['id']}/persona", {"persona_version_id": newer["id"]}, auth)
+        self.assertEqual(status, 200)
+        status, payload = app.dispatch("POST", path, {"token": preview["token"]}, auth)
+        self.assertEqual((status, payload["error"]["code"], payload["error"]["ids"]), (409, "preview_stale", [last["id"]]))
+        self.assertEqual((app.get_conversation(first["id"])["persona_version_id"], app.get_conversation(last["id"])["persona_version_id"], len(self._events(app, "decision.recorded", "persona_bulk_upgrade")), len(self._events(app, "conversation.persona.upgraded"))), (old_id, newer["id"], 0, 1))
+
+    def test_bulk_upgrade_is_tenant_scoped_and_refuses_foreign_targets(self):
+        app, _ch, _gw = self._app(token="dev", auth_secret="secret")
+        def headers(tenant):
+            payload = app.dispatch("POST", "/v1/auth/session", {"user_id": "u", "tenant_id": tenant, "roles": ["member"]}, {"Authorization": "Bearer dev"})[1]
+            return {"Authorization": "Bearer " + payload["token"]}
+        headers_a, headers_b = headers("ta"), headers("tb")
+        ch = app.dispatch("POST", "/v1/characters", {"card": {"name": "Aurelia", "system_prompt": "You are Aurelia."}}, headers_a)[1]
+        conv = app.dispatch("POST", "/v1/conversations", {"character_id": ch["id"]}, headers_a)[1]
+        newer = self._edit(app, ch["id"], "You are Aurelia. V2.")
+        path = f"/v1/characters/{ch['id']}/persona/upgrade"
+        status, preview = app.dispatch("POST", path, {"persona_version_id": newer["id"]}, headers_a)
+        self.assertEqual((status, preview["matched"]), (200, 1))
+        self.assertEqual(app.dispatch("POST", path, {"token": preview["token"]}, headers_b)[0], 404)
+        foreign = app.dispatch("POST", "/v1/characters", {"card": {"name": "Marek"}}, headers_a)[1]
+        foreign_id = app.repo.list_persona_versions(foreign["id"])[-1]["id"]
+        self.assertEqual(app.dispatch("POST", path, {"persona_version_id": foreign_id}, headers_a)[1]["error"]["code"], "persona_version_not_found")
+        self.assertEqual(app.dispatch("POST", path, {"token": "not-a-token"}, headers_a)[1]["error"]["code"], "invalid_token")
+        self.assertEqual(app.repo.get_conversation(conv["id"], tenant_id="ta")["persona_version_id"], conv["persona_version_id"])
+
     def test_upgrade_is_tenant_scoped(self):
         app, _ch, _gw = self._app(token="dev", auth_secret="secret")
         def headers(tenant):
