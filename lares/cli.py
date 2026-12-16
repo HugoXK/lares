@@ -2799,6 +2799,118 @@ def _character(args: argparse.Namespace) -> int:
     return 3 if args.action == "import" else exit_code(findings)
 
 
+def _persona(args: argparse.Namespace) -> int:
+    """Diff and roll back immutable persona versions (#28)."""
+
+    from .config import Config
+    from .decision import DecisionRecord, record_decision
+    from .factory import build_repository
+    from .observability import new_request_id
+    from .repository import PersonaVersionNotFound
+
+    def fail(message: str, code: str = "persona_version_not_found") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    config = Config.from_env()
+    repository = build_repository(config)
+    try:
+        if args.action == "diff":
+            try:
+                changes = repository.diff_persona_versions(
+                    args.from_id, args.to_id
+                )
+            except PersonaVersionNotFound:
+                return fail("persona version not found")
+            document = {
+                "from": args.from_id,
+                "to": args.to_id,
+                "changes": [
+                    {"field": field, "from": before, "to": after}
+                    for field, before, after in changes
+                ],
+            }
+            if args.json:
+                print(json.dumps(document, ensure_ascii=False, sort_keys=True))
+                return 0
+            if not changes:
+                print("no changes")
+            for field, before, after in changes:
+                print(f"{field}: {json.dumps(before, ensure_ascii=False)} -> "
+                      f"{json.dumps(after, ensure_ascii=False)}")
+            return 0
+        if args.action == "rollback":
+            resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+            character = repository.get_character(
+                args.character, tenant_id=resolved
+            )
+            if character is None:
+                return fail("character not found", "character_not_found")
+            tenant = character.get("tenant_id") or resolved or "default"
+            try:
+                versions = repository.list_persona_versions(args.character)
+                previous = versions[-1]["id"] if versions else None
+                rolled = repository.rollback_persona_version(
+                    args.character,
+                    args.version_id,
+                    created_by=args.actor,
+                    notes=args.notes,
+                )
+            except PersonaVersionNotFound:
+                return fail("persona version not found for this character")
+            decision = DecisionRecord.build(
+                tenant_id=tenant,
+                actor=args.actor,
+                action="persona_rollback",
+                subject=args.character,
+                inputs={
+                    "character_id": args.character,
+                    "from_persona_version_id": previous,
+                    "to_persona_version_id": args.version_id,
+                    "new_persona_version_id": rolled["id"],
+                },
+                policy_version=config.policy_version,
+                model_version=config.model_name,
+                scores={},
+                outcome="rolled_back",
+                trace_id=new_request_id(),
+            )
+            decision_id = (
+                record_decision(repository, decision)
+                or decision.decision_id
+            )
+            document = {
+                "character_id": args.character,
+                "previous_persona_version_id": previous,
+                "rolled_back_to_version_id": args.version_id,
+                "version": rolled,
+                "decision_id": decision_id,
+            }
+            if args.json:
+                print(json.dumps(document, ensure_ascii=False,
+                                 sort_keys=True))
+                return 0
+            print(
+                "rolled back {}: {} -> {} ({})".format(
+                    args.character,
+                    previous or "-",
+                    rolled["id"],
+                    rolled["semver"],
+                )
+            )
+            print(f"source version: {args.version_id}")
+            print(f"created_by: {rolled['created_by']}")
+            print(f"decision: {decision_id}")
+            return 0
+        return 2
+    finally:
+        repository.close()
+
+
 def _memory_undo(args: argparse.Namespace) -> int:
     """Undo the most recent memory write inside the 24h window (#300)."""
 
@@ -4736,6 +4848,29 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser.add_argument("--out", default="characters")
     import_parser.add_argument("--json", action="store_true")
 
+    persona_parser = subparsers.add_parser(
+        "persona", help="diff and roll back immutable persona versions"
+    )
+    persona_sub = persona_parser.add_subparsers(dest="action")
+    persona_diff = persona_sub.add_parser(
+        "diff", help="field-level diff between two persona versions"
+    )
+    persona_diff.add_argument("--from", dest="from_id", required=True,
+                              help="older persona version id")
+    persona_diff.add_argument("--to", dest="to_id", required=True,
+                              help="newer persona version id")
+    persona_diff.add_argument("--json", action="store_true")
+    persona_rollback = persona_sub.add_parser(
+        "rollback",
+        help="restore a persona version as a new append-only version",
+    )
+    persona_rollback.add_argument("--character", required=True)
+    persona_rollback.add_argument("--to", dest="version_id", required=True)
+    persona_rollback.add_argument("--actor", default="operator")
+    persona_rollback.add_argument("--notes", default="")
+    persona_rollback.add_argument("--tenant", default=None)
+    persona_rollback.add_argument("--json", action="store_true")
+
     crypto_parser = subparsers.add_parser(
         "crypto", help="inspect tenant-payload sealing (no decryption)"
     )
@@ -5399,6 +5534,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "character":
         return _character(args)
+
+    if args.command == "persona":
+        if args.action in ("diff", "rollback"):
+            return _persona(args)
+        _subparser(parser, "persona").print_help()
+        return 2
 
     if args.command == "trace":
         if args.action == "show":
