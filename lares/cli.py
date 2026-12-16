@@ -3254,6 +3254,49 @@ def _audit_memory(args: argparse.Namespace) -> int:
 _MEDIA_EVENT_TYPES = ("media.uploaded", "media.scanned", "media.reviewed")
 
 
+def _audit_relationship(args: argparse.Namespace) -> int:
+    """Render one relationship's event log, state curve, and decay."""
+
+    from .config import Config
+    from .factory import build_repository
+    from .relationship_report import (
+        RelationshipAuditError,
+        build_relationship_audit,
+        render_relationship_audit,
+    )
+    from .repository import RELATIONSHIP_HALF_LIFE
+
+    def fail(message: str, code: str = "bad_request") -> int:
+        if args.json:
+            print(json.dumps({"error": {"code": code, "message": message}},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: " + message, file=sys.stderr)
+        return 2
+
+    resolved = args.tenant or os.environ.get("LARES_TENANT_ID")
+    repository = build_repository(Config.from_env())
+    try:
+        character = repository.get_character(args.character, tenant_id=resolved)
+        if character is None:
+            return fail("character not found", "character_not_found")
+        try:
+            report = build_relationship_audit(
+                repository, args.character, args.user,
+                tenant_id=character.get("tenant_id") or resolved or "default",
+                now=time.time() if args.now is None else args.now,
+                limit=args.limit,
+                half_life=(RELATIONSHIP_HALF_LIFE if args.half_life is None
+                           else args.half_life),
+            )
+        except RelationshipAuditError as error:
+            return fail(str(error))
+    finally:
+        repository.close()
+    print(render_relationship_audit(report, as_json=args.json))
+    return 0
+
+
 def _audit_media(args: argparse.Namespace) -> int:
     """Reconstruct one asset's path: upload -> scan -> reviewer decision."""
 
@@ -4504,6 +4547,17 @@ def build_parser() -> argparse.ArgumentParser:
     audit_memory_parser.add_argument("--limit", type=int, default=200)
     audit_memory_parser.add_argument("--json", action="store_true")
 
+    audit_relationship_parser = audit_sub.add_parser(
+        "relationship",
+        help="event log, replayed state curve, and decay for one relationship")
+    audit_relationship_parser.add_argument("--character", required=True)
+    audit_relationship_parser.add_argument("--user", default="keeper")
+    audit_relationship_parser.add_argument("--tenant", default=None, help="verify the character belongs to this tenant (default: any)")
+    audit_relationship_parser.add_argument("--limit", type=int, default=200, help="event rows to show from the newest end (0-5000, default: 200)")
+    audit_relationship_parser.add_argument("--now", type=float, default=None, help="epoch seconds for the decay view (default: current clock)")
+    audit_relationship_parser.add_argument("--half-life", dest="half_life", type=float, default=None, help="decay half-life in seconds (default: 604800)")
+    audit_relationship_parser.add_argument("--json", action="store_true")
+
     audit_media_parser = audit_sub.add_parser(
         "media", help="one asset's upload, scan, and reviewer decision chain"
     )
@@ -5427,6 +5481,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.action == "media":
             return _audit_media(args)
+
+        if args.action == "relationship":
+            return _audit_relationship(args)
 
         _subparser(parser, "audit").print_help()
         return 2
