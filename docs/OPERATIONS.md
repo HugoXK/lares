@@ -2141,6 +2141,21 @@ lares bench --suite controls
 pattern)` constraint, so re-adding a rule is idempotent. DSAR erase removes the
 subject's rules and DSAR export includes a `patterns` section.
 
+### Relationship audit
+
+`lares audit relationship --character <id> [--user keeper] [--tenant <id>]`
+renders the event log with each decoded delta and cumulative state after it (a
+replayed state curve from neutral, clamped to `[0, 1]` like `apply_event`),
+plus stored state and deterministic decay at `--now` / `--half-life`. `--limit`
+keeps newest rows (default 200, 0–5000) and reports `truncated`; `--json`
+returns the same structure. `--tenant` (or `LARES_TENANT_ID`) pins the lookup
+and refuses other tenants with `character_not_found`; the audit is read-only.
+
+```sh
+lares audit relationship --character chr_aurelia --user keeper --now 1700000000
+lares audit relationship --character chr_aurelia --limit 20 --json
+```
+
 A rule is enforced against the subject that wrote it, so a rule whose subject no
 longer stores anything is inert: stored, listed, and unable to match. The listing
 says so. `GET /v1/memories/do-not-remember` returns `subject_present` per rule -

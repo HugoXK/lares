@@ -56,6 +56,7 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | POST | `/v1/conversations/:id/regenerate` | regenerate the last assistant reply |
 | POST | `/v1/conversations/:id/branch` | fork a branch (copy-on-write) |
 | POST | `/v1/conversations/:id/rollback` | rollback to a turn (tombstone) |
+| POST | `/v1/conversations/:id/persona` | switch persona version (compare-and-set, audited) |
 | PATCH | `/v1/memories/:id` | correct a relic (supersede) |
 | DELETE | `/v1/memories/:id` | tombstone a relic |
 | POST | `/v1/memories/:id/pin` | pin a relic (pinned relics never decay) |
@@ -870,6 +871,7 @@ before parsing JSON.
 | `billing.webhook` | A provider billing webhook was processed. |
 | `budget.rejected` | A turn was rejected by a budget policy. |
 | `conversation.branched` | A conversation was branched. |
+| `conversation.persona.upgraded` | A conversation switched persona version. |
 | `conversation.rolled_back` | A conversation was rolled back to an earlier turn. |
 | `crisis.acknowledged` | An operator marked a crisis escalation handled. |
 | `crisis.escalated` | A self-harm turn was routed to crisis resources. |
