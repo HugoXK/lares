@@ -191,6 +191,7 @@ class Config:
     embedding_model: Optional[str] = None
     embedding_dim: int = 256
     embedding_timeout: float = 5.0
+    voice_scene_embeddings: bool = False
     async_extraction: bool = False
     trace_enabled: bool = True
     trace_sample_rate: float = 1.0
@@ -357,6 +358,7 @@ class Config:
             embedding_model=os.getenv("LARES_EMBEDDING_MODEL") or None,
             embedding_dim=max(16, _env_int("LARES_EMBEDDING_DIM", 256)),
             embedding_timeout=max(0.1, _env_float("LARES_EMBEDDING_TIMEOUT", 5.0)),
+            voice_scene_embeddings=_env_bool("LARES_VOICE_SCENE_EMBEDDINGS", False),
             retention_days=max(0.0, _env_float("LARES_RETENTION_DAYS", 90.0)),
             tool_writes_per_turn=max(
                 0, _env_int("LARES_TOOL_WRITES_PER_TURN", 3)

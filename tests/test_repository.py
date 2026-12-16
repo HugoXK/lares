@@ -13,6 +13,7 @@ from unittest import mock
 
 from lares import migrations, repository
 from lares.audit import GENESIS, verify_chain
+from lares.embeddings import DeterministicEmbedder
 from lares.errors import BadRequest, EmbeddingDimensionMismatch
 from lares.lore import entries_from_card
 from lares.memory import admit_write, new_memory, shared_scope_ids, visible_in_scope
@@ -2656,6 +2657,64 @@ class PersonaVersionContract:
         values = [p["style_similarity"] for p in picks]
         self.assertEqual(values, sorted(values, reverse=True))
         self.assertTrue(all(p["reason"] for p in picks))
+
+    def test_scene_similarity_ranks_a_scene_no_tag_names(self):
+        # Same style on both rows, so without an embedder only recency decides
+        # and the unrelated tag wins; "night market" is closer to "market".
+        style = dict(_VOICE_BASE_STYLE)
+        self.voice_row("ex_night", "A night market sample.", ["night market"],
+                       1.0, style=style)
+        self.voice_row("ex_gate", "A gate sample.", ["gate"], 2.0, style=style)
+        plain = self.repo.select_exemplars("lar_voice", "market", 2, 64)
+        self.assertEqual([p["id"] for p in plain], ["ex_gate", "ex_night"])
+        self.assertEqual([p["scene_similarity"] for p in plain], [0.0, 0.0])
+        self.assertNotIn("scene similarity", plain[0]["reason"])
+        picks = self.repo.select_exemplars(
+            "lar_voice", "market", 2, 64, embedder=DeterministicEmbedder())
+        self.assertEqual([p["id"] for p in picks], ["ex_night", "ex_gate"])
+        self.assertGreater(picks[0]["scene_similarity"], 0.0)
+        self.assertEqual(picks[1]["scene_similarity"], 0.0)
+        self.assertIn("scene similarity", picks[0]["reason"])
+
+    def test_an_exact_scene_tag_still_outranks_scene_similarity(self):
+        self.voice_row("ex_exact", "On scene.", ["market"], 1.0)
+        self.voice_row("ex_close", "A night market sample.", ["night market"], 2.0)
+        picks = self.repo.select_exemplars(
+            "lar_voice", "market", 2, 64, embedder=DeterministicEmbedder())
+        self.assertEqual([p["id"] for p in picks], ["ex_exact", "ex_close"])
+
+    def test_the_scene_and_every_tag_go_out_in_one_batched_call(self):
+        self.voice_row("ex_night", "A night market sample.", ["night market"])
+        self.voice_row("ex_gate", "A gate sample.", ["gate"])
+        self.voice_row("ex_gate2", "Another gate sample.", ["gate"])
+
+        class Recorder:
+            name = "recorder"
+
+            def __init__(self):
+                self.calls = []
+
+            def embed(self, texts):
+                self.calls.append(list(texts))
+                return DeterministicEmbedder().embed(texts)
+
+        recorder = Recorder()
+        self.repo.select_exemplars(
+            "lar_voice", "market", 3, 64, embedder=recorder)
+        self.assertEqual(recorder.calls, [["market", "gate", "night market"]])
+
+    def test_a_provider_answering_the_wrong_shape_is_refused(self):
+        self.voice_row("ex_one", "Keep your voice down.")
+
+        class Broken:
+            name = "broken"
+
+            def embed(self, texts):
+                return [[0.0, 1.0]]
+
+        with self.assertRaises(ValueError):
+            self.repo.select_exemplars(
+                "lar_voice", "market", 2, 64, embedder=Broken())
 
 
 class ShareContract:
