@@ -1721,10 +1721,13 @@ repeatable: it re-seals every row of the tenant and reports what it rewrote, so
 an interrupted run can simply be started again.
 
 Recycling the retired key is a separate, deliberate step: after a successful
-`crypto rekey`, `crypto check --tenant acme --require-sealed` should report no
-legacy plaintext, and only then should the retired entry be removed from the
-`0600` file. A shred deletes the whole file, including every retired
-generation.
+`crypto rekey`, `crypto check --tenant acme --require-current-key` must report
+that every sealed row is under the current key (and `--require-sealed` must
+report no legacy plaintext), and only then should the retired entry be removed
+from the `0600` file. The `--require-current-key` gate reads each sealed frame's
+key id without decrypting it, so `rotate --no-rekey` or an interrupted rekey
+exits 1 and keeps the retired entry in place. A shred deletes the whole file,
+including every retired generation.
 
 
 Crypto-shredding is the one destructive key action that is implemented:

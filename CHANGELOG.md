@@ -16,8 +16,11 @@ record.
   key current and re-seals the tenant's rows under it; `--no-rekey` stops after
   the rotation and leaves the dual-read window open. `lares crypto rekey` runs
   the re-seal alone with `--dry-run` and `--batch`. A rotation that would rekey
-  refuses to start unless `LARES_AT_REST=seal`, so a mistaken rotation cannot
-  leave rows in a half-claimed state.
+  validates its batch and builds the raw and sealed repositories before touching
+  the key file, so bad input or a missing cipher cannot leave a tenant rotated
+  with no rows re-sealed. `crypto check --require-current-key` reports sealed
+  rows still framed under a retired key, so the retired entry is only dropped
+  after a successful rekey.
 
 - **Re-seal a tenant after rotation (#622)**: `lares.rekey.rekey` reads each
   payload row through the normal open path (which resolves the retired key id)

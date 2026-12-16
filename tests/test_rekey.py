@@ -2,15 +2,26 @@
 
 import base64
 import hashlib
+import importlib.util
+import io
+import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from lares.atrest import PREFIX, AtRest, SealedMemories, SealedMessages, SealedTraces
+from lares.atrest_report import frame_key_id
+from lares.cli import main
+from lares.config import Config
 from lares.crypto import CryptoError
+from lares.factory import build_repository
 from lares.memory import Memory
 from lares.rekey import rekey
 from lares.repository import SqliteRepository
+
+HAVE_CRYPTO = importlib.util.find_spec("cryptography") is not None
 
 
 class Material:
@@ -239,6 +250,182 @@ class RekeyTests(unittest.TestCase):
         self.assertEqual(report["messages"], 0)
         self.assertEqual(report["traces"], 0)
         self.assertEqual(self.raw.list_messages("conv_1"), [])
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "the optional 'crypto' extra is not installed")
+class CryptoCliTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        os.chmod(self.root, 0o700)
+        self.key_dir = os.path.join(self.root, "keys")
+        os.mkdir(self.key_dir, 0o700)
+        self.db_path = os.path.join(self.root, "lares.db")
+        self.env = {
+            "LARES_AT_REST": "seal",
+            "LARES_CIPHER": "aead",
+            "LARES_INSECURE_KEYS": "",
+            "LARES_KEY_DIR": self.key_dir,
+            "LARES_DATABASE_URL": "sqlite:///" + self.db_path,
+        }
+        self.write_key("t1", key_id="kid-1")
+
+    def write_key(self, tenant, *, key_id):
+        path = os.path.join(self.key_dir, tenant + ".key")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "key_id": key_id,
+                    "key": base64.b64encode(os.urandom(32)).decode("ascii"),
+                    "created_at": 1.0,
+                },
+                handle,
+            )
+        os.chmod(path, 0o600)
+
+    def read_key(self, tenant="t1"):
+        with open(
+            os.path.join(self.key_dir, tenant + ".key"), encoding="utf-8"
+        ) as handle:
+            return json.load(handle)
+
+    def seed(self):
+        sealed = build_repository(Config.from_env())
+        try:
+            sealed.save_character(
+                {
+                    "id": "char_1",
+                    "name": "Aurelia",
+                    "card": {},
+                    "created_at": 1.0,
+                    "tenant_id": "t1",
+                }
+            )
+            sealed.save_conversation(conversation("conv_1", "t1"))
+            sealed.append_message(message("msg_1", "conv_1", "jasmine tea"))
+        finally:
+            sealed.close()
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def raw_message_text(self):
+        repository = SqliteRepository(self.db_path)
+        try:
+            return repository._fetchone(
+                "SELECT text FROM messages WHERE id = ?", ("msg_1",)
+            )["text"]
+        finally:
+            repository.close()
+
+    def test_rotate_rejects_nonpositive_batch_before_rotating(self):
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            self.seed()
+            before = self.read_key()
+            rc, _out, err = self.run_cli(
+                ["crypto", "rotate", "--tenant", "t1", "--batch", "0"]
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(self.read_key(), before)
+            self.assertIn("batch must be positive", err)
+
+    def test_rotate_without_a_cipher_does_not_rotate(self):
+        env = dict(self.env, LARES_CIPHER="")
+        with mock.patch.dict(os.environ, env, clear=False):
+            before = self.read_key()
+            rc, _out, err = self.run_cli(["crypto", "rotate", "--tenant", "t1"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(self.read_key(), before)
+            self.assertIn("LARES_INSECURE_KEYS", err)
+
+    def test_no_rekey_fails_the_current_key_gate_until_rekey_runs(self):
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            self.seed()
+            rc, out, _err = self.run_cli(
+                ["crypto", "rotate", "--tenant", "t1", "--no-rekey", "--json"]
+            )
+            self.assertEqual(rc, 0)
+            rotated = json.loads(out)
+            self.assertEqual(rotated["old_key_id"], "kid-1")
+            key = self.read_key()
+            self.assertEqual(key["key_id"], rotated["key_id"])
+            self.assertEqual(key["retired"][0]["key_id"], "kid-1")
+
+            rc, out, _err = self.run_cli(
+                ["crypto", "check", "--tenant", "t1", "--require-sealed"]
+            )
+            self.assertEqual(rc, 0)
+            rc, out, _err = self.run_cli(
+                [
+                    "crypto",
+                    "check",
+                    "--tenant",
+                    "t1",
+                    "--require-current-key",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 1)
+            report = json.loads(out)
+            self.assertTrue(
+                any("retired key" in problem for problem in report["problems"])
+            )
+            self.assertEqual(
+                frame_key_id(self.raw_message_text()), "kid-1"
+            )
+
+            rc, _out, _err = self.run_cli(["crypto", "rekey", "--tenant", "t1"])
+            self.assertEqual(rc, 0)
+            rc, _out, _err = self.run_cli(
+                ["crypto", "check", "--tenant", "t1", "--require-current-key"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                frame_key_id(self.raw_message_text()), rotated["key_id"]
+            )
+
+    def test_rotate_rekeys_and_reports_json(self):
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            self.seed()
+            rc, out, _err = self.run_cli(
+                ["crypto", "rotate", "--tenant", "t1", "--json"]
+            )
+            self.assertEqual(rc, 0)
+            report = json.loads(out)
+            self.assertEqual(report["old_key_id"], "kid-1")
+            self.assertEqual(report["rekey"]["messages"], 1)
+            self.assertEqual(self.read_key()["key_id"], report["key_id"])
+            self.assertEqual(frame_key_id(self.raw_message_text()), report["key_id"])
+
+    def test_rekey_dry_run_counts_without_a_cipher(self):
+        repository = SqliteRepository(self.db_path)
+        try:
+            repository.save_conversation(conversation("conv_1", "t1"))
+            repository._execute(
+                "INSERT INTO messages "
+                "(id, conversation_id, role, text, turn, engine, created_at, meta) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("msg_1", "conv_1", "user", "plain", 1, None, 1.0, "{}"),
+            )
+        finally:
+            repository.close()
+        env = dict(self.env, LARES_CIPHER="")
+        with mock.patch.dict(os.environ, env, clear=False):
+            rc, out, _err = self.run_cli(
+                ["crypto", "rekey", "--tenant", "t1", "--dry-run", "--json"]
+            )
+            self.assertEqual(rc, 0)
+            report = json.loads(out)
+            self.assertTrue(report["dry_run"])
+            self.assertEqual(report["messages"], 1)
+            rc, _out, _err = self.run_cli(
+                ["crypto", "rekey", "--tenant", "t1", "--batch", "0"]
+            )
+            self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

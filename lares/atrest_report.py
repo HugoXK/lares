@@ -15,9 +15,12 @@ after the key is gone and can prove a shred instead of trusting it.
 
 from __future__ import annotations
 
+import base64
+import binascii
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .atrest import PREFIX
+from .crypto import AEAD_MAGIC, AEAD_VERSION
 
 #: One raw ``SELECT`` per payload column: the base SQL, the tenant predicate to
 #: add when a single tenant is asked for, and any condition every scan needs.
@@ -124,6 +127,92 @@ def coverage(
         "legacy": sum(row["legacy"] for row in tenants),
         "total": sum(row["total"] for row in tenants),
     }
+
+
+def frame_key_id(value: Any) -> Optional[str]:
+    """The key id in a sealed frame header, or ``None`` if it is unreadable.
+
+    Only the header is inspected; the payload is never decrypted. A value
+    without the sealed prefix is not a frame and returns ``None`` too, so
+    callers should check ``startswith(PREFIX)`` first when they need to tell a
+    legacy row from a malformed frame.
+    """
+
+    if not isinstance(value, str) or not value.startswith(PREFIX):
+        return None
+    try:
+        blob = base64.urlsafe_b64decode(value[len(PREFIX) :].encode("ascii"))
+    except (ValueError, binascii.Error):
+        return None
+    head = len(AEAD_MAGIC)
+    if not blob.startswith(AEAD_MAGIC) or len(blob) < head + 2:
+        return None
+    version, id_length = blob[head], blob[head + 1]
+    start = head + 2
+    if version != AEAD_VERSION or not id_length or len(blob) < start + id_length:
+        return None
+    try:
+        return blob[start : start + id_length].decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return None
+
+
+def current_key_problems(
+    repository: Any, *, tenant_id: Optional[str] = None, keyring: Any
+) -> List[str]:
+    """Reasons sealed rows are not under ``keyring``'s current key; empty is clean.
+
+    A sealed row whose frame carries a retired key id still needs that retired
+    key to be readable, so the documented cleanup must not drop it until this
+    gate passes. Rows whose header or current key cannot be examined fail
+    closed instead of being counted as current.
+    """
+
+    stale: Dict[str, int] = {}
+    unreadable: Dict[str, int] = {}
+    missing: set[str] = set()
+    current: Dict[str, Optional[str]] = {}
+
+    def current_id(owner: str) -> Optional[str]:
+        if owner not in current:
+            load = getattr(keyring, "load", None)
+            value = None
+            if load is not None:
+                try:
+                    value = str(getattr(load(owner), "key_id", "") or "") or None
+                except Exception:  # pragma: no cover - fail closed on key errors
+                    value = None
+            current[owner] = value
+        return current[owner]
+
+    for name in _QUERIES:
+        for row in _rows(repository, name, tenant_id):
+            value = row["value"]
+            if not (isinstance(value, str) and value.startswith(PREFIX)):
+                continue
+            owner = str(row["tenant_id"] or "default")
+            wanted = current_id(owner)
+            key_id = frame_key_id(value)
+            if wanted is None:
+                missing.add(owner)
+            elif key_id is None:
+                unreadable[owner] = unreadable.get(owner, 0) + 1
+            elif key_id != wanted:
+                stale[owner] = stale.get(owner, 0) + 1
+    reasons: List[str] = []
+    for owner in sorted(missing):
+        reasons.append("the current key for tenant %s is not available" % owner)
+    for owner in sorted(unreadable):
+        reasons.append(
+            "%d sealed row(s) for tenant %s have an unreadable key id"
+            % (unreadable[owner], owner)
+        )
+    for owner in sorted(stale):
+        reasons.append(
+            "%d sealed row(s) for tenant %s still use a retired key"
+            % (stale[owner], owner)
+        )
+    return reasons
 
 
 def readable_after_shred(
