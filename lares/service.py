@@ -3915,6 +3915,13 @@ class App:
             }
         actor = str(current_principal().get("sub") or "operator")
         tenant = current_tenant()
+        if not self.repo.compare_and_set_conversation_persona(
+            conversation_id, tenant_id=tenant, expected=current, target=target_id
+        ):
+            raise ApiError(
+                409, "persona_version_conflict",
+                "conversation persona changed; re-read and retry",
+            )
         decision = DecisionRecord.build(
             tenant_id=tenant, actor=actor, action="persona_upgrade",
             subject=conversation_id,
@@ -3925,8 +3932,6 @@ class App:
             policy_version=self.policy_version, model_version=self.model_version,
             scores={}, outcome="upgraded",
             trace_id=current_trace_id() or new_request_id(), created_at=self.now())
-        conversation["persona_version_id"] = target_id
-        self.repo.save_conversation(conversation)
         decision_id = (
             record_decision(self.repo, decision, session_id=conversation_id)
             or decision.decision_id

@@ -2495,6 +2495,13 @@ class PersonaVersionContract:
             {"tenant_id": "t-pv", "character_id": "chr_pv"})
         self.assertEqual(newer["persona_version_id"], second["id"])
 
+    def test_conditional_pin_switch_is_tenant_scoped_and_checks_expected(self):
+        one, two = [self.repo.save_persona_version(character_id="chr_cas", spec={"voice": v}) for v in ("dry", "warm")]
+        cid = self.repo.create_conversation({"tenant_id": "t", "character_id": "chr_cas", "persona_version_id": one["id"]})["id"]
+        cas = self.repo.compare_and_set_conversation_persona
+        self.assertEqual((cas(cid, tenant_id="other", expected=one["id"], target=two["id"]), cas(cid, tenant_id="t", expected=None, target=two["id"]), cas(cid, tenant_id="t", expected=one["id"], target=two["id"]), self.repo.get_conversation(cid, tenant_id="t")["persona_version_id"]), (False, False, True, two["id"]))
+        self.assertFalse(cas(cid, tenant_id="t", expected=one["id"], target=one["id"]))
+
     def test_a_pin_must_name_a_version_of_this_very_character(self):
         mine = self.repo.save_persona_version(
             character_id="chr_pin", spec={"voice": "dry"})

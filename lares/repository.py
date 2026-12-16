@@ -2528,6 +2528,8 @@ class Repository(Protocol):
     ) -> List[Dict[str, Any]]: ...
 
     def save_conversation(self, conversation: Dict[str, Any]) -> None: ...
+    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool: ...
+
     def get_conversation(
         self, conversation_id: str, tenant_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]: ...
@@ -3466,7 +3468,22 @@ class InMemoryRepository(_PersonaVersionStore, _RelationshipStore):
         value = copy.deepcopy(conversation)
         value.setdefault("tenant_id", "default")
         value["persona_version_id"] = self._resolve_conversation_pin(value)
-        self.conversations[value["id"]] = value
+        with self._list_lock:
+            self.conversations[value["id"]] = value
+
+    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool:
+        with self._list_lock:
+            row = self.conversations.get(conversation_id)
+            if row is None:
+                return False
+            if str(row.get("tenant_id") or "default") != str(tenant_id):
+                return False
+            if row.get("persona_version_id") != expected:
+                return False
+            updated = copy.deepcopy(row)
+            updated["persona_version_id"] = target
+            self.conversations[conversation_id] = updated
+            return True
 
     def _persona_get(self, version_id: str) -> Optional[Dict[str, Any]]:
         return copy.deepcopy(self.persona_versions.get(version_id))
@@ -7306,6 +7323,13 @@ class SqliteRepository(_PersonaVersionStore, _RelationshipStore):
                 pin,
             ),
         )
+
+    def compare_and_set_conversation_persona(self, conversation_id: str, *, tenant_id: str, expected: Optional[str], target: str) -> bool:
+        return self._execute_count(
+            "UPDATE conversations SET persona_version_id = ? "
+            "WHERE id = ? AND tenant_id = ? AND persona_version_id IS ?",
+            (target, conversation_id, str(tenant_id or "default"), expected),
+        ) > 0
 
     @staticmethod
     def _conversation_from_row(row: sqlite3.Row) -> Dict[str, Any]:
