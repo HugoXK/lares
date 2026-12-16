@@ -219,6 +219,12 @@ from .promptguard import (
     scan_output,
     scan_surfaces,
 )
+from .relationships import (
+    DEFAULT_EVENT_LIMIT,
+    RelationshipQueryError,
+    check_event_limit,
+    relationship_view,
+)
 from .repository import (
     OUTBOX_DEAD_LETTER_ATTEMPTS,
     InMemoryRepository,
@@ -9042,10 +9048,22 @@ class App:
         return relationship
 
     def get_relationship(
-        self, character_id: str, user_id: str = "keeper"
+        self,
+        character_id: str,
+        user_id: str = "keeper",
+        *,
+        limit: int = DEFAULT_EVENT_LIMIT,
     ) -> Dict[str, Any]:
+        """Return stored state, decayed dimensions, and recent events (#29)."""
+
         self._require_character(character_id)
-        return self._relationship(character_id, user_id)
+        return relationship_view(
+            self.repo,
+            character_id,
+            user_id,
+            now=self.now(),
+            limit=limit,
+        )
 
     # -------------------------------------------------------------- proactivity
     def decide_proactive(
@@ -11400,7 +11418,13 @@ class App:
 
             if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "relationships"]:
                 user_id = query.get("user_id", ["keeper"])[0]
-                return 200, self.get_relationship(parts[2], user_id)
+                try:
+                    limit = check_event_limit(
+                        self._query_int(query, "limit", DEFAULT_EVENT_LIMIT)
+                    )
+                except RelationshipQueryError as error:
+                    raise ApiError(400, "bad_request", str(error))
+                return 200, self.get_relationship(parts[2], user_id, limit=limit)
 
             if method == "POST" and parts == ["v1", "proactive", "decide"]:
                 return 200, self.decide_proactive(body)
