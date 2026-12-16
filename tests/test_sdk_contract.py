@@ -126,6 +126,9 @@ class InProcessContractTests(unittest.TestCase):
             {"type": "noop", "payload": {}, "tenant_id": "default"}
         )
         replay_job_id = str(replay_job["id"])
+        persona_version_id = self.app.repo.list_persona_versions(
+            character_id
+        )[-1]["id"]
         approval = self.app.repo.save_memory_approval(
             {
                 "tenant_id": "default",
@@ -182,6 +185,12 @@ class InProcessContractTests(unittest.TestCase):
             "post_conversations_by_conversation_id_regenerate": (
                 lambda: c.post_conversations_by_conversation_id_regenerate(
                     conversation_id=conversation_id
+                )
+            ),
+            "post_conversations_by_conversation_id_persona": (
+                lambda: c.post_conversations_by_conversation_id_persona(
+                    conversation_id=conversation_id,
+                    body={"persona_version_id": persona_version_id},
                 )
             ),
             "post_conversations_by_conversation_id_branch": (

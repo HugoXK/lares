@@ -160,3 +160,15 @@ All adapters lock the row, clear the dimensions and legacy affinity fields in
 one transaction, and append a `reset` event negating the prior state so replay
 returns to neutral. The service records a `relationship_reset` decision
 (visible via `lares audit decisions`) or fails `503 audit_unavailable`.
+
+Operators can inspect the stored state, its decayed view, and the decoded recent
+event log with `GET /v1/relationships/{characterId}`.
+
+## 8. Pinned persona versions
+
+New conversations pin the current `persona_versions` row; chat, streaming and
+regenerate compile that spec and record `persona_version_id`, `spec_hash` and
+`rules_hash` on the turn trace. `POST /v1/conversations/:id/persona` switches
+the pin explicitly (optional `expected_persona_version_id` compare-and-set),
+emits `decision.recorded` and `conversation.persona.upgraded`, and treats the
+current version as a no-op.
