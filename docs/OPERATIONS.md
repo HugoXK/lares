@@ -2360,6 +2360,14 @@ A backup carries what the database carries: outbound webhook signing secrets
 key, not a verifier (ADR 0006). Encrypt backups and treat a restore target with
 the same care as the token store.
 
+## Relationship inspection
+
+`GET /v1/relationships/{characterId}?user_id=<id>&limit=<n>` returns the stored
+`trust`, `intimacy`, `tension`, and legacy affinity fields plus a deterministic
+`decayed` view computed at the server clock `as_of` and the newest decoded
+events (`events_total` counts the full log, `limit` defaults to 20 and is bounded
+to 0–200).
+
 ## Data subject requests (DSAR)
 
 `GET /v1/dsar/:userId/export` and `POST /v1/dsar/:userId/erase` are
