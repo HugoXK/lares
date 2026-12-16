@@ -3695,8 +3695,8 @@ class App:
         """Fold one delivered reply into the character's drift baseline.
 
         The read, the card write and the ``persona.drift`` event share one
-        transaction, so concurrent turns cannot lose a sample or persist an
-        alarm without its audit record. The event carries aggregate scores
+        transaction, so concurrent in-process turns cannot lose a sample or
+        persist an alarm without its audit record. The event carries aggregate scores
         only, never reply text or a user identifier.
         """
 
