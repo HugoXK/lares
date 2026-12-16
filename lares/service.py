@@ -3788,10 +3788,12 @@ class App:
         return self._conversation_summary(self._require_conversation(conversation_id))
 
     def get_turn_trace(self, turn_id: str) -> Dict[str, Any]:
-        """Read one turn's local provenance, tenant-scoped.
+        """Read one turn's local provenance, tenant- and subject-scoped.
 
         ``turnId`` is the composite ``<conversation_id>:<turn>`` the service
-        has always used to identify a turn.
+        has always used to identify a turn. A trace can carry relationship
+        dimensions, so a member may read only a conversation its own subject
+        owns; admins and service tokens keep the wider read.
         """
 
         trace = self.repo.get_turn_trace(
@@ -3801,7 +3803,8 @@ class App:
             raise ApiError(404, "not_found", "turn trace not found")
         conversation_id = trace.get("conversation_id")
         if conversation_id:
-            self._require_conversation(str(conversation_id))
+            conversation = self._require_conversation(str(conversation_id))
+            self._admission_subject(conversation["user_id"])
         return trace
 
     def get_turn_retrieval(self, turn_id: str) -> Dict[str, Any]:
@@ -4520,6 +4523,7 @@ class App:
         # Safety support replies cost nothing, so a budget rejection must not
         # turn a self-harm message away. Everything else is gated before the
         # turn is persisted, so a 402 leaves no dangling user message.
+        relationship_trace: Dict[str, Any] = {}
         if verdict["action"] != "support":
             # Admission control runs after the safety verdict and before the
             # turn is persisted (#356): a principal that may not speak for this
@@ -4530,16 +4534,19 @@ class App:
                 conversation["user_id"], "chat", now, session_id=conversation["id"]
             )
             self._check_budget(conversation, character, now)
+            # #29: render the relationship state valid at this turn's clock
+            # into the prompt and the trace. Reading the decayed view writes
+            # nothing, so a refused or read-only turn cannot create a
+            # relationship row. A support turn is deliberately admitted
+            # without an owner check, so it must not read or attach another
+            # subject's relationship state.
+            relationship = self.repo.decayed_relationship(
+                character["id"], conversation["user_id"], now
+            )
+            spec.relationship_state = render_relationship_state(relationship)
+            relationship_trace = relationship_trace_attributes(relationship)
 
         history = self._history(conversation_id)
-        # #29: render the relationship state valid at this turn's clock into
-        # the prompt and the trace. Reading the decayed view writes nothing,
-        # so a refused or read-only turn cannot create a relationship row.
-        relationship = self.repo.decayed_relationship(
-            character["id"], conversation["user_id"], now
-        )
-        spec.relationship_state = render_relationship_state(relationship)
-        relationship_trace = relationship_trace_attributes(relationship)
         # The self-harm reply outranks everything else, so that turn is not
         # also labelled as an injection attempt.
         injection = (
@@ -6464,6 +6471,10 @@ class App:
         self, conversation_id: str, payload: Dict[str, Any]
     ) -> Dict[str, Any]:
         conversation = self._require_conversation(conversation_id)
+        # Regenerating mints a turn and calls the model on the conversation's
+        # behalf, so the caller must first be admitted to its subject. This is
+        # before the persona/relationship reads and before any trace is started.
+        self._admission_subject(conversation["user_id"])
         character, spec, version = self._conversation_persona(conversation)
         persona_trace = self._persona_trace_attributes(version)
         # Regenerate takes its own turn, so it mints the same system-only

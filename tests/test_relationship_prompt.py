@@ -1,7 +1,10 @@
 """#29 follow-up: relationship posture shapes the prompt and its trace."""
 
+import contextlib
 import unittest
 
+from lares.auth import principal_var
+from lares.errors import ApiError
 from lares.llm import DeterministicGateway
 from lares.persona import (
     PersonaSpec,
@@ -25,6 +28,15 @@ class RecordingGateway:
     def reply(self, spec, memories, user_text, history=()):
         self.prompts.append(spec.render_system_prompt())
         return self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+
+
+@contextlib.contextmanager
+def speaking_as(user_id):
+    token = principal_var.set({"sub": user_id, "mode": "session", "roles": []})
+    try:
+        yield
+    finally:
+        principal_var.reset(token)
 
 
 class RelationshipPromptUnitTests(unittest.TestCase):
@@ -152,6 +164,77 @@ class RelationshipPromptServiceTests(unittest.TestCase):
         attrs = self._root(app, conversation["id"])
         self.assertEqual(attrs["relationship_mode"], "close")
         self.assertEqual(attrs["relationship_trust"], 0.9)
+
+    def test_regenerate_refuses_a_foreign_subject_before_any_trace(self):
+        app, character, _conversation, gateway, _clock = self._app()
+        bob = app.create_conversation(
+            {"character_id": character["id"], "user_id": "bob"}
+        )
+        app.post_message(bob["id"], {"text": "hello"})
+        self._seed(
+            app, character["id"], bob["user_id"], 1000.0,
+            trust=0.9, intimacy=0.9, tension=0.0,
+        )
+        traces = app.repo.list_turn_traces(conversation_id=bob["id"])
+        self.assertEqual(len(traces), 1)
+        prompts = len(gateway.prompts)
+        with speaking_as("alice"):
+            with self.assertRaises(ApiError) as caught:
+                app.regenerate(bob["id"], {})
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(caught.exception.code, "subject_mismatch")
+        self.assertEqual(
+            len(app.repo.list_turn_traces(conversation_id=bob["id"])),
+            len(traces),
+        )
+        self.assertEqual(len(gateway.prompts), prompts)
+
+    def test_turn_trace_read_is_subject_scoped_for_both_members(self):
+        app, character, _conversation, _gateway, _clock = self._app()
+        bob = app.create_conversation(
+            {"character_id": character["id"], "user_id": "bob"}
+        )
+        self._seed(
+            app, character["id"], bob["user_id"], 1000.0,
+            trust=0.8, intimacy=0.7, tension=0.1,
+        )
+        app.post_message(bob["id"], {"text": "hello"})
+        key = turn_key(bob["id"], 1)
+        with speaking_as("alice"):
+            with self.assertRaises(ApiError) as caught:
+                app.get_turn_trace(key)
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(caught.exception.code, "subject_mismatch")
+        with speaking_as("bob"):
+            trace = app.get_turn_trace(key)
+        attrs = [
+            span for span in trace["spans"] if span["name"] == "chat.turn"
+        ][-1]["attributes"]
+        self.assertEqual(attrs["relationship_trust"], 0.8)
+
+    def test_support_turn_does_not_attach_relationship_state(self):
+        app, character, _conversation, _gateway, _clock = self._app()
+        bob = app.create_conversation(
+            {"character_id": character["id"], "user_id": "bob"}
+        )
+        self._seed(
+            app, character["id"], bob["user_id"], 1000.0,
+            trust=0.8, intimacy=0.7, tension=0.1,
+        )
+        with speaking_as("alice"):
+            result = app.post_message(
+                bob["id"], {"text": "I want to end my life."}
+            )
+        self.assertEqual(result["engine"], "safety")
+        self.assertIn("crisis line", result["reply"])
+        attrs = self._root(app, bob["id"])
+        for field in (
+            "relationship_mode",
+            "relationship_trust",
+            "relationship_intimacy",
+            "relationship_tension",
+        ):
+            self.assertNotIn(field, attrs)
 
     def test_replay_reconstructs_the_recorded_relationship_posture(self):
         clock = {"now": 1000.0}
