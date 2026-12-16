@@ -26,6 +26,20 @@ including `character_book` entries.
 at the character budget. Production assembles sections through the harness
 (`ctx.systemPrompt`) so they can be cached and diffed.
 
+### Voice exemplars in the prompt
+
+A character opts in by id (`LARES_VOICE_EXEMPLAR_CHARACTERS`) after human review.
+A chat turn may carry a `scene` tag; the service selects at most three consented
+rows, re-checks character and consent, charges each rendered block against
+`LARES_VOICE_EXEMPLAR_MAX_TOKENS`, and injects a kept row as an assistant message
+inside `<data kind="exemplar" trust="untrusted">` under the untrusted-data rule.
+An unlisted character stays prompt-only byte for byte, and a tight
+`LARES_CONTEXT_BUDGET_TOKENS` drops exemplars before memory or history.
+
+An opted-in turn writes one `voice_exemplars` decision (input hash, versions,
+count, tokens, budget) for `lares audit decisions --action voice_exemplars`; the
+id/text snapshot in its params lets replay skip a bank that has since changed.
+
 ## 3. Critique
 
 `score_reply` is a deterministic baseline:

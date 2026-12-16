@@ -24,6 +24,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Seque
 
 from .config import Config
 from .context_budget import Section as BudgetSection
+from .context_budget import estimate_tokens as estimate_context_tokens
 from .context_budget import plan as plan_sections
 from .errors import ModelFiltered, ModelTruncated, StreamIncomplete, UpstreamError
 from .fixtures import ChatRequest, FixtureStore
@@ -44,6 +45,9 @@ MAX_OUTPUT_TOKENS = 131072
 RELIC_UTILITY_TOP = 2.0
 RELIC_UTILITY_STEP = 0.001
 RELIC_UTILITY_FLOOR = 1.01
+#: #27 P24c: exemplars are style guidance, so they drop before memory or history.
+VOICE_EXEMPLAR_K = 3
+VOICE_EXEMPLAR_UTILITY = 0.01
 _CHUNK_RE = re.compile(r"\S+\s*|\s+")
 LOGGER = logging.getLogger("lares.llm")
 
@@ -87,6 +91,28 @@ def _memory_block(memories: Sequence[Memory]) -> str:
     return _untrusted_section(
         [wrap_retrieved("memory", memory.text) for memory in memories]
     )
+
+
+def voice_exemplar_content(text: str) -> str:
+    """One clearly delimited, untrusted few-shot exemplar message (#27 P24c)."""
+
+    return _untrusted_section([wrap_retrieved("exemplar", str(text or ""))])
+
+
+def voice_exemplar_cost(text: str) -> int:
+    """Context-budget tokens one rendered exemplar message charges."""
+
+    return estimate_context_tokens(voice_exemplar_content(text))
+
+
+def voice_exemplar_snapshot(spec: PersonaSpec) -> List[Dict[str, str]]:
+    """The replayable ``[{"id", "text"}]`` snapshot of a turn's exemplars."""
+
+    return [
+        {"id": str(item.get("id") or ""), "text": str(item.get("text") or "")}
+        for item in getattr(spec, "voice_exemplars", None) or ()
+        if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+    ]
 
 
 def fit_history(
@@ -141,6 +167,10 @@ def _legacy_messages(
     if memories:
         system = f"{system}\n\n## Relevant memories\n{_memory_block(memories)}"
     messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
+    messages.extend(
+        {"role": "assistant", "content": voice_exemplar_content(item["text"])}
+        for item in voice_exemplar_snapshot(spec)
+    )
     messages.extend(fit_history(history or (), max_history_chars))
     messages.append({"role": "user", "content": user_text})
     return messages
@@ -167,9 +197,20 @@ def _budgeted_messages(
 
     turns = _history_turns(history)
     relics = list(memories or ())
+    exemplars = voice_exemplar_snapshot(spec)
     sections = [
         BudgetSection(name="system", text=spec.render_system_prompt(), droppable=False)
     ]
+    for index, item in enumerate(exemplars):
+        sections.append(
+            BudgetSection(
+                name=f"exemplars:{index:04d}",
+                text=voice_exemplar_content(item["text"]),
+                utility=max(0.001, VOICE_EXEMPLAR_UTILITY - 0.001 * index),
+                droppable=True,
+                item_id=item["id"] or f"exemplar-{index}",
+            )
+        )
     for index, memory in enumerate(relics):
         sections.append(
             BudgetSection(
@@ -211,6 +252,11 @@ def _budgeted_messages(
         )
     messages: List[Dict[str, str]] = [{"role": "system", "content": system_text}]
     kept_names = {row["name"] for row in kept}
+    for index, item in enumerate(exemplars):
+        if f"exemplars:{index:04d}" in kept_names:
+            messages.append(
+                {"role": "assistant", "content": voice_exemplar_content(item["text"])}
+            )
     for index, (role, text) in enumerate(turns):
         if f"history:{index:04d}" in kept_names:
             messages.append({"role": role, "content": text})
@@ -296,6 +342,9 @@ def _record_prompt(
             spec, memories, user_text, history, max_history_chars
         )
     knobs = dict(params or {})
+    exemplars = voice_exemplar_snapshot(spec)
+    if exemplars:
+        knobs.setdefault("voice_exemplars", exemplars)
     # The audit replays a stored turn with the budget it was assembled under;
     # recording it here is what lets ``audit replay --verify`` tell a data
     # change from a LARES_CONTEXT_BUDGET_TOKENS change. A turn assembled without
@@ -310,7 +359,8 @@ def _record_prompt(
     attributes: Dict[str, Any] = {
         "model": model,
         "message_count": len(messages),
-        "history_messages": max(0, len(messages) - 2),
+        "history_messages": max(0, len(messages) - 2 - len(exemplars)),
+        "exemplar_messages": len(exemplars),
     }
     if allocation is not None:
         # An over-budget turn is a decision, not an error: it stays on the trace

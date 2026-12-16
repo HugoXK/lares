@@ -77,6 +77,8 @@ same contract scales to Postgres and Redis behind an API gateway.
 | `LARES_TRACE_TENANT_ATTRIBUTE_ALLOWLIST` | unset | JSON tenant -> attribute list overrides |
 | `LARES_TRACE_REDACT_PATTERNS` | unset | JSON array of extra PII regexes |
 | `LARES_HISTORY_MAX_CHARS` | `2400` | conversation history budget |
+| `LARES_VOICE_EXEMPLAR_CHARACTERS` | unset | character ids reviewed for prompt voice exemplars; empty is prompt-only |
+| `LARES_VOICE_EXEMPLAR_MAX_TOKENS` | `256` | cap for the rendered exemplar blocks of one turn |
 | `LARES_EMBEDDING_BASE_URL` | unset | OpenAI-compatible embeddings base URL |
 | `LARES_EMBEDDING_API_KEY` | unset | embeddings API key |
 | `LARES_EMBEDDING_MODEL` | unset | embeddings model id |
@@ -1686,11 +1688,9 @@ lares audit cache --tenant acme --json
 
 `decision.recorded` events are the audit trail the application logs are not: one
 13-field record per consequential action, appended to the existing `events`
-journal, so no table and no `SCHEMA_VERSION` bump are involved. Three actions
-are written today — `memory_write` (the write really happened; recorded after the
-rows are saved), `retrieval` (which memories the model was allowed to see), and
-`safety_refusal` (a message the policy blocked, recorded before the 403 leaves
-the service).
+journal, so no table and no `SCHEMA_VERSION` bump are involved. Actions
+include `memory_write`, `retrieval`, and `safety_refusal`; `voice_exemplars`
+records which consented exemplars an opted-in turn may see, and at what cost.
 
 Each record carries `tenant_id`, `actor`, `action`, `subject`, `inputs_hash`,
 `policy_version`, `model_version`, `scores`, `outcome`, `trace_id`,
@@ -1705,6 +1705,7 @@ provenance, not deduplication.
 # One line per record: time, action, tenant, outcome, subject, inputs, trace.
 lares audit decisions
 lares audit decisions --action retrieval --since 2026-12-01
+lares audit decisions --action voice_exemplars --json
 lares audit decisions --tenant default --limit 50 --json
 # Every decision of one turn: binds through the turn's trace id, not the key.
 lares audit decisions --turn conv_abc:3

@@ -135,7 +135,13 @@ from .grounding import (
 )
 from .injection import SCORE_THRESHOLD, SCORER_VERSION, score_conversation
 from .keyring import KEY_DIR_ENV, Keyring
-from .llm import DEFAULT_MAX_HISTORY_CHARS, DeterministicGateway, ModelGateway
+from .llm import (
+    DEFAULT_MAX_HISTORY_CHARS,
+    VOICE_EXEMPLAR_K,
+    DeterministicGateway,
+    ModelGateway,
+    voice_exemplar_cost,
+)
 from .loadshed import LoadShedder, Overloaded
 from .maintenance import (
     enqueue_maintenance as enqueue_maintenance_job,
@@ -905,6 +911,8 @@ class App:
         clock: Optional[Any] = None,
         async_extraction: bool = False,
         history_max_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        voice_exemplar_characters: Optional[Iterable[str]] = None,
+        voice_exemplar_max_tokens: int = 256,
         consolidation_min_age_days: float = 14.0,
         retention_days: float = 90.0,
         embedding_provider: Optional[EmbeddingProvider] = None,
@@ -1020,6 +1028,12 @@ class App:
         self._clock = clock or time.time
         self.async_extraction = bool(async_extraction)
         self.history_max_chars = max(0, int(history_max_chars))
+        # #27 P24c: exemplar injection is opt-in per reviewed character; an
+        # empty set keeps every prompt prompt-only.
+        self.voice_exemplar_characters = frozenset(
+            str(item) for item in (voice_exemplar_characters or ()) if str(item)
+        )
+        self.voice_exemplar_max_tokens = max(0, int(voice_exemplar_max_tokens))
         self.consolidation_min_age_days = max(0.0, float(consolidation_min_age_days))
         self.retention_days = max(0.0, float(retention_days))
         #: #55: how many write-tool calls one turn may land. The lock makes the
@@ -3096,6 +3110,83 @@ class App:
             )
             record_decision(self.repo, decision, session_id=record.conversation_id)
 
+    def _attach_context_exemplars(self, context: Dict[str, Any]) -> None:
+        self._attach_voice_exemplars(
+            context["spec"], context["character"]["id"],
+            str(context.get("scene") or ""),
+            conversation_id=context["conversation"]["id"],
+        )
+
+    def _attach_voice_exemplars(
+        self,
+        spec: PersonaSpec,
+        character_id: str,
+        scene: str,
+        *,
+        conversation_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """Select consented voice exemplars for one opted-in character turn.
+
+        One audited decision carries the input hash and scores, never exemplar
+        text; a disabled character or empty bank stays prompt-only.
+        """
+
+        if (
+            character_id not in self.voice_exemplar_characters
+            or self.voice_exemplar_max_tokens <= 0
+        ):
+            return []
+        picks = self.repo.select_exemplars(
+            character_id,
+            scene,
+            k=VOICE_EXEMPLAR_K,
+            token_budget=self.voice_exemplar_max_tokens,
+        )
+        selected: List[Dict[str, str]] = []
+        used = 0
+        for pick in picks:
+            # Re-check at the injection boundary: a broken adapter must not
+            # cross the consent or character line.
+            if not isinstance(pick, Mapping) or pick.get("consent") is not True:
+                continue
+            if str(pick.get("character_id") or "") != character_id:
+                continue
+            text = str(pick.get("text") or "")
+            cost = voice_exemplar_cost(text)
+            if not text.strip() or used + cost > self.voice_exemplar_max_tokens:
+                continue
+            selected.append({"id": str(pick.get("id") or ""), "text": text})
+            used += cost
+        spec.voice_exemplars = selected
+        collector = current_collector()
+        trace_id = getattr(collector, "trace_id", None) or new_request_id()
+        tenant_id = getattr(collector, "tenant_id", None) or current_tenant()
+        decision = DecisionRecord.build(
+            tenant_id=str(tenant_id or "default"),
+            actor="system",
+            action="voice_exemplars",
+            subject=character_id,
+            inputs={
+                "script": "voice_exemplars",
+                "character_id": character_id,
+                "scene": scene,
+                "k": VOICE_EXEMPLAR_K,
+                "token_budget": self.voice_exemplar_max_tokens,
+            },
+            policy_version=self.policy_version,
+            model_version=self.model_version,
+            scores={
+                "selected_count": float(len(selected)),
+                "selected_tokens": float(used),
+                "token_budget": float(self.voice_exemplar_max_tokens),
+            },
+            outcome="selected" if selected else "empty",
+            trace_id=trace_id,
+            created_at=self.now(),
+        )
+        record_decision(self.repo, decision, session_id=conversation_id)
+        return selected
+
     def _record_retrieval_decision(
         self,
         character_id: str,
@@ -4359,6 +4450,7 @@ class App:
         spec.canary = canary
 
         text = require_str(payload, "text", max_length=MAX_TEXT)
+        scene = optional_str(payload, "scene", max_length=MAX_NAME) or ""
 
         verdict = screen(text, self.policy)
         # One classification drives the reply and the resource list, so a turn
@@ -4425,6 +4517,7 @@ class App:
             "user_id": user_id,
             "injection": injection,
             "canary": canary,
+            "scene": scene,
         }
 
     def _begin_user_turn(self, context: Dict[str, Any]) -> Dict[str, Any]:
@@ -4958,6 +5051,7 @@ class App:
         if context.get("injection") and context["injection"]["blocked"]:
             return self._refuse_injection(context)
 
+        self._attach_context_exemplars(context)
         extraction = self._contradiction_extraction(context, context["turn"], now)
         candidates: List[Dict[str, Any]] = []
         used = self._retrieve_memories(
@@ -5302,6 +5396,7 @@ class App:
             return handle
 
         with capture_trace(trace):
+            self._attach_context_exemplars(context)
             extraction = self._contradiction_extraction(context, context["turn"], now)
             candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
@@ -6070,6 +6165,7 @@ class App:
         # ``_post_message_body``; only this non-support branch still needs it.
         with capture_trace(trace):
             self._begin_user_turn(context)
+            self._attach_context_exemplars(context)
             extraction = self._contradiction_extraction(context, turn)
             candidates: List[Dict[str, Any]] = []
             used = self._retrieve_memories(
@@ -6374,6 +6470,9 @@ class App:
         )
         with capture_trace(trace):
             try:
+                self._attach_voice_exemplars(
+                    spec, character["id"], "", conversation_id=conversation_id
+                )
                 candidates: List[Dict[str, Any]] = []
                 used = self._retrieve_memories(
                     character["id"],

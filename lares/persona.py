@@ -515,6 +515,9 @@ class PersonaSpec:
     #: never appear in a reply, memory row, log, or trace; the service scans
     #: those surfaces and raises a critical event on a hit.
     canary: str = ""
+    #: Voice exemplars selected for this turn (#27 P24c). Transient: never part
+    #: of the card; empty leaves the prompt byte-for-byte prompt-only.
+    voice_exemplars: List[Dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_card(cls, card: Dict[str, Any]) -> "PersonaSpec":
