@@ -1717,6 +1717,15 @@ visible instead of silently truncating the answer. A lost audit append is
 counted (`decision_event_failures`) and logged, and never fails the action it
 describes.
 
+### Persona experiments
+
+Admins define immutable A/B definitions with `POST /v1/characters/:id/experiments`
+(2-20 weighted arms naming versions owned by that character) and list them with
+`GET` at the same path. Identical replays return the stored row; changing arms or
+salt under an existing name is a 409. The first definition appends one
+`persona_experiment_created` `decision.recorded` event, visible through
+`lares audit decisions --action persona_experiment_created`.
+
 ## Evidence bundles
 
 A claim about a finished feature is only checkable if it pins what was measured

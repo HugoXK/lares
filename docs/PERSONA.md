@@ -163,3 +163,8 @@ keeps its arm across restarts. `assignment_record` returns the exposure fields
 (`algorithm`, `experiment`, `experiment_hash`, `arm`, `persona_version_id`);
 `verify_assignment` re-checks a stored exposure. Invalid definitions raise
 `ExperimentError`. Adapters persist definitions in `persona_experiments` and exposure rows in `persona_exposures` (one per experiment and conversation, erased with the conversation). `record_persona_exposure` re-checks the stored definition, confirms the conversation belongs to the character and tenant, and returns the existing row on replay; `get_persona_exposure` and `list_persona_exposures` read the ledger.
+
+The admin API defines and lists these experiments through
+`POST`/`GET /v1/characters/:id/experiments`; the first definition writes one
+`persona_experiment_created` decision record (`decision_id`, input hash,
+policy/model version, arm count).

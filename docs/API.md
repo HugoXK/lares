@@ -37,6 +37,8 @@ Environment variables are documented in [`OPERATIONS.md`](OPERATIONS.md).
 | GET | `/v1/characters` | list Lares |
 | POST | `/v1/characters` | create a Lar (native card or `card`) |
 | GET | `/v1/characters/:id` | character summary + persona detail |
+| GET | `/v1/characters/:id/experiments` | admin: list immutable persona experiment definitions (paginated) |
+| POST | `/v1/characters/:id/experiments` | admin: define a persona experiment (idempotent; audited) |
 | GET | `/v1/characters/:id/memories` | relics; `branch=`, `status=all` |
 | POST | `/v1/characters/:id/memories` | write one relic; requires turn provenance (`source_turn_id`: turn number, `<conversation>:<turn>`, or a user-message id) |
 | POST | `/v1/retrieve` | scored relics + citations for a query (read-only); `top_k`, `budget_tokens` |

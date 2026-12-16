@@ -137,6 +137,30 @@ Character summary
 
 **Responses**: `200`, `404`
 
+## GET /v1/characters/{characterId}/experiments
+
+List persona experiments
+
+Admin-only. One character's immutable experiment definitions in creation order.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `200`, `403`, `404`
+
+## POST /v1/characters/{characterId}/experiments
+
+Define a persona experiment
+
+Admin-only. Idempotent for an identical definition; changing arms or salt under the same name answers 409. Every arm names a persona version owned by the character.
+
+**Parameters**
+
+- `characterId` in `path` (required)
+
+**Responses**: `201`, `400`, `403`, `404`, `409`
+
 ## GET /v1/characters/{characterId}/memories
 
 List relics
